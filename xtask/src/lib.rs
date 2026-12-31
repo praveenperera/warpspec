@@ -1,6 +1,13 @@
 //! Repository automation for warpspec, run as `cargo xtask <task>` (see `cargo xtask --help`);
 //! the library half exists so the integration tests can drive the same code the binary runs
 
+#![deny(
+    clippy::dbg_macro,
+    clippy::fn_params_excessive_bools,
+    clippy::match_bool,
+    clippy::rest_pat_in_fully_bound_structs
+)]
+
 pub mod arch;
 mod audit;
 mod audit_shards;

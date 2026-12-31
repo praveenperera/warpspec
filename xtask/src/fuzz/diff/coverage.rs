@@ -6,8 +6,6 @@
 //! Every total is derived from those counts, so `compared == matched + mismatched` holds by
 //! construction and a refusal or a timeout can never pass for a comparison
 
-use std::fmt;
-
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -32,6 +30,8 @@ impl WorkerCoverage {
 }
 
 /// How one comparison ended
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Terminal {
@@ -53,15 +53,7 @@ pub enum Terminal {
 
 impl Terminal {
     pub fn label(self) -> &'static str {
-        match self {
-            Terminal::Matched => "matched",
-            Terminal::Mismatched => "mismatched",
-            Terminal::Refused => "refused",
-            Terminal::Unsupported => "unsupported",
-            Terminal::TimedOut => "timed_out",
-            Terminal::NoReference => "no_reference",
-            Terminal::Skipped => "skipped",
-        }
+        self.into()
     }
 
     /// Whether both sides answered, so the comparison counts toward coverage
@@ -252,59 +244,29 @@ pub struct Threshold {
 /// Why a tally falls short of its [`Threshold`]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(strum_macros::Display)]
 pub enum Shortfall {
     /// Nothing compared, whatever ran
-    NoComparisons {
-        attempted: u64,
-    },
+    #[strum(to_string = "0 comparisons of {attempted} attempted")]
+    NoComparisons { attempted: u64 },
     /// Only wide searches compared in a mixed campaign
-    NoOriginalComparisons {
-        attempted: u64,
-    },
+    #[strum(to_string = "0 comparisons of {attempted} original cases; only wide searches compared")]
+    NoOriginalComparisons { attempted: u64 },
     /// Wide searches ran but no matching run shared work
-    NoParallelDispatch {
-        wide_attempts: u64,
-    },
-    TooFewComparisons {
-        compared: u64,
-        min: u64,
-    },
+    #[strum(
+        to_string = "{wide_attempts} wide searches attempted, no matching run reported workers_ran >= 2 and parallel_batches > 0"
+    )]
+    NoParallelDispatch { wide_attempts: u64 },
+    #[strum(to_string = "{compared} comparisons, fewer than the minimum {min}")]
+    TooFewComparisons { compared: u64, min: u64 },
+    #[strum(
+        to_string = "{compared} of {attempted} attempted compared, under the minimum {min_pct}%"
+    )]
     LowCoverage {
         compared: u64,
         attempted: u64,
         min_pct: u8,
     },
-}
-
-impl fmt::Display for Shortfall {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Shortfall::NoComparisons { attempted } => {
-                write!(f, "0 comparisons of {attempted} attempted")
-            }
-            Shortfall::NoOriginalComparisons { attempted } => {
-                write!(
-                    f,
-                    "0 comparisons of {attempted} original cases; only wide searches compared"
-                )
-            }
-            Shortfall::NoParallelDispatch { wide_attempts } => write!(
-                f,
-                "{wide_attempts} wide searches attempted, no matching run reported workers_ran >= 2 and parallel_batches > 0"
-            ),
-            Shortfall::TooFewComparisons { compared, min } => {
-                write!(f, "{compared} comparisons, fewer than the minimum {min}")
-            }
-            Shortfall::LowCoverage {
-                compared,
-                attempted,
-                min_pct,
-            } => write!(
-                f,
-                "{compared} of {attempted} attempted compared, under the minimum {min_pct}%"
-            ),
-        }
-    }
 }
 
 impl Threshold {

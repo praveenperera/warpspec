@@ -754,7 +754,8 @@ pub const TEST_HELPERS: &[TestHelper] = &[
 ];
 
 /// Which rule a violation breaks, with the rule's subject
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 pub enum RuleKind {
     /// A workspace package has no dependency policy
     UnclassifiedLayer,
@@ -832,24 +833,7 @@ pub enum RuleKind {
 impl RuleKind {
     /// A short stable name for the report
     pub fn slug(&self) -> &'static str {
-        match self {
-            RuleKind::UnclassifiedLayer => "unclassified-layer",
-            RuleKind::UnlistedDependency => "unlisted-dependency",
-            RuleKind::ForbiddenDependency { .. } => "forbidden-dependency",
-            RuleKind::MissingDependency { .. } => "missing-dependency",
-            RuleKind::UnknownCrate { .. } => "unknown-crate",
-            RuleKind::RetiredModule { .. } => "retired-module",
-            RuleKind::BackendSlotWalk { .. } => "backend-slot-walk",
-            RuleKind::BackendBuildDecode { .. } => "backend-build-decode",
-            RuleKind::LegacyMechanism(_) => "legacy-mechanism",
-            RuleKind::PipelineStageInversion { .. } => "pipeline-stage-inversion",
-            RuleKind::SingleOwner { .. } => "single-owner",
-            RuleKind::StaleTestHelper { .. } => "stale-test-helper",
-            RuleKind::UnreachedFunction { .. } => "unreached-function",
-            RuleKind::OptionalTestBinary(_) => "optional-test-binary",
-            RuleKind::MissingSource => "missing-source",
-            RuleKind::UnparsableSource => "unparsable-source",
-        }
+        self.into()
     }
 }
 
@@ -1184,17 +1168,12 @@ pub fn run(root: &Path) -> Result<ExitCode> {
     Ok(ExitCode::FAILURE)
 }
 
-struct Layer {
-    name: &'static str,
-    normal: &'static [&'static str],
-    build: &'static [&'static str],
-}
-
-// list direct edges only, including target-specific and optional dependencies
-const LAYERS: &[Layer] = &[
-    Layer {
-        name: "warpspec",
-        normal: &[
+// Direct normal edges, including target-specific and optional dependencies.
+// No crate may take a workspace build dependency.
+const LAYERS: &[(&str, &[&str])] = &[
+    (
+        "warpspec",
+        &[
             "warpspec-abi",
             "warpspec-cachefile",
             "warpspec-cranelift",
@@ -1214,26 +1193,16 @@ const LAYERS: &[Layer] = &[
             "warpspec-trace",
             "warpspec-value",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-abi",
-        normal: &[],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-cachefile",
-        normal: &[],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-cranelift",
-        normal: &["warpspec-abi", "warpspec-intern", "warpspec-lir"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-cuda",
-        normal: &[
+    ),
+    ("warpspec-abi", &[]),
+    ("warpspec-cachefile", &[]),
+    (
+        "warpspec-cranelift",
+        &["warpspec-abi", "warpspec-intern", "warpspec-lir"],
+    ),
+    (
+        "warpspec-cuda",
+        &[
             "warpspec-cachefile",
             "warpspec-gpu",
             "warpspec-lir",
@@ -1241,11 +1210,10 @@ const LAYERS: &[Layer] = &[
             "warpspec-store",
             "warpspec-trace",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-gen",
-        normal: &[
+    ),
+    (
+        "warpspec-gen",
+        &[
             "warpspec-abi",
             "warpspec-intern",
             "warpspec-lir",
@@ -1253,37 +1221,30 @@ const LAYERS: &[Layer] = &[
             "warpspec-trace",
             "warpspec-value",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-gpu",
-        normal: &[
+    ),
+    (
+        "warpspec-gpu",
+        &[
             "warpspec-abi",
             "warpspec-lir",
             "warpspec-store",
             "warpspec-trace",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-host",
-        normal: &[
+    ),
+    (
+        "warpspec-host",
+        &[
             "warpspec-abi",
             "warpspec-intern",
             "warpspec-store",
             "warpspec-tableau",
             "warpspec-trace",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-intern",
-        normal: &["warpspec-value"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-interp",
-        normal: &[
+    ),
+    ("warpspec-intern", &["warpspec-value"]),
+    (
+        "warpspec-interp",
+        &[
             "warpspec-abi",
             "warpspec-modules",
             "warpspec-sema",
@@ -1292,16 +1253,11 @@ const LAYERS: &[Layer] = &[
             "warpspec-tlc-value",
             "warpspec-value",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-lir",
-        normal: &["warpspec-abi", "warpspec-trace"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-metal",
-        normal: &[
+    ),
+    ("warpspec-lir", &["warpspec-abi", "warpspec-trace"]),
+    (
+        "warpspec-metal",
+        &[
             "warpspec-abi",
             "warpspec-cachefile",
             "warpspec-gpu",
@@ -1309,68 +1265,33 @@ const LAYERS: &[Layer] = &[
             "warpspec-store",
             "warpspec-trace",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-modules",
-        normal: &["warpspec-syntax"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-pcal",
-        normal: &[],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-ptx",
-        normal: &["warpspec-abi", "warpspec-lir"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-sema",
-        normal: &[
+    ),
+    ("warpspec-modules", &["warpspec-syntax"]),
+    ("warpspec-pcal", &[]),
+    ("warpspec-ptx", &["warpspec-abi", "warpspec-lir"]),
+    (
+        "warpspec-sema",
+        &[
             "warpspec-abi",
             "warpspec-modules",
             "warpspec-syntax",
             "warpspec-value",
         ],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-store",
-        normal: &[],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-syntax",
-        normal: &[],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-tableau",
-        normal: &["warpspec-sema"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-tlc-value",
-        normal: &["warpspec-modules", "warpspec-sema", "warpspec-value"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-trace",
-        normal: &["warpspec-abi"],
-        build: &[],
-    },
-    Layer {
-        name: "warpspec-value",
-        normal: &[],
-        build: &[],
-    },
+    ),
+    ("warpspec-store", &[]),
+    ("warpspec-syntax", &[]),
+    ("warpspec-tableau", &["warpspec-sema"]),
+    (
+        "warpspec-tlc-value",
+        &["warpspec-modules", "warpspec-sema", "warpspec-value"],
+    ),
+    ("warpspec-trace", &["warpspec-abi"]),
+    ("warpspec-value", &[]),
 ];
 
 fn check_layers(deps: &WorkspaceDeps, found: &mut Found) {
     for (from, edges) in &deps.crates {
-        let Some(layer) = LAYERS.iter().find(|layer| layer.name == from) else {
+        let Some(&(_, normal)) = LAYERS.iter().find(|(name, _)| *name == from) else {
             found.add(
                 RuleKind::UnclassifiedLayer,
                 Location::Crate(from.clone()),
@@ -1381,8 +1302,8 @@ fn check_layers(deps: &WorkspaceDeps, found: &mut Found) {
         };
         for (to, kind) in edges {
             let (label, allowed) = match kind {
-                DepKind::Normal => ("normal", layer.normal),
-                DepKind::Build => ("build", layer.build),
+                DepKind::Normal => ("normal", normal),
+                DepKind::Build => ("build", &[][..]),
                 DepKind::Dev => continue,
             };
             if deps.contains(to) && !allowed.contains(&to.as_str()) {

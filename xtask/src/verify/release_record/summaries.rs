@@ -114,6 +114,8 @@ pub(super) struct CorpusRuns {
 }
 
 /// The four configurations a release compares on the corpus
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CorpusConfig {
@@ -131,12 +133,7 @@ impl CorpusConfig {
     pub(super) const ALL: [Self; 4] = [Self::Default, Self::Jit, Self::Cpu, Self::CpuJit];
 
     pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Jit => "jit",
-            Self::Cpu => "cpu",
-            Self::CpuJit => "cpu_jit",
-        }
+        self.into()
     }
 
     /// The mode and CPU backend this configuration requests
@@ -192,6 +189,8 @@ pub(super) enum RequestedCpu {
     Jit,
 }
 
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Side {
     Baseline,
@@ -215,10 +214,7 @@ impl Version {
 
 impl Side {
     pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Baseline => "baseline",
-            Self::Candidate => "candidate",
-        }
+        self.into()
     }
 
     fn policy(

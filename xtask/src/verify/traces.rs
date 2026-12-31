@@ -27,116 +27,35 @@ pub const TRACE_HEADER: &str = "cfg\ttlc states\tour states\tnote\tverdict";
 
 /// The fixtures' TLC logs, by cfg; corpus cfgs find theirs by slug in `results/tlc/examples/`
 const FIXTURE_LOGS: &[(&str, &str)] = &[
-    (
-        "specs/regress/TraceDeadlock.cfg",
-        "regress/trace_deadlock-w1.log",
-    ),
-    ("specs/regress/TraceRich.cfg", "regress/trace_rich-w1.log"),
-    (
-        "specs/regress/TraceActionNames.cfg",
-        "regress/trace_action_names-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundLt.cfg",
-        "regress/inv_bound_lt-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundLe.cfg",
-        "regress/inv_bound_le-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundIn.cfg",
-        "regress/inv_bound_in-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundNat.cfg",
-        "regress/inv_bound_nat-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundInit.cfg",
-        "regress/inv_bound_init-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundCon.cfg",
-        "regress/inv_bound_con-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundConViol.cfg",
-        "regress/inv_bound_con_viol-w1.log",
-    ),
-    (
-        "specs/regress/InvBoundSeen.cfg",
-        "regress/inv_bound_seen-w1.log",
-    ),
-    (
-        "specs/regress/TraceValues.cfg",
-        "regress/trace_values-w1.log",
-    ),
-    (
-        "specs/regress/ParamStateTrace.cfg",
-        "regress/param_state_trace-w1.log",
-    ),
-    (
-        "specs/regress/VariantMsgsTrace.cfg",
-        "regress/variant_msgs_trace-w1.log",
-    ),
-    (
-        "specs/regress/MapZSeqTrace.cfg",
-        "regress/map_zseq_trace-w1.log",
-    ),
-    ("specs/regress/MapBound.cfg", "regress/map_bound-w1.log"),
-    (
-        "specs/regress/MapMixedTrace.cfg",
-        "regress/map_mixed_trace-w1.log",
-    ),
-    (
-        "specs/regress/TracePruned.cfg",
-        "regress/trace_pruned-w1.log",
-    ),
-    (
-        "specs/regress/PrunedVariant.cfg",
-        "regress/pruned_variant-w1.log",
-    ),
-    (
-        "specs/regress/ChooseNoneInv.cfg",
-        "regress/choose_none_inv-w1.log",
-    ),
-    (
-        "specs/regress/ChooseNoneTuple.cfg",
-        "regress/choose_none_tuple-w1.log",
-    ),
-    (
-        "specs/regress/ViewViolation.cfg",
-        "regress/view_violation-w1.log",
-    ),
-    (
-        "specs/regress/SparseSetTrace.cfg",
-        "regress/sparse_set_trace-w1.log",
-    ),
-    (
-        "specs/regress/SparseCompTrace.cfg",
-        "regress/sparse_comp_trace-w1.log",
-    ),
-    (
-        "specs/regress/RuntimeFcnTrace.cfg",
-        "regress/runtime_fcn_trace-w1.log",
-    ),
-    (
-        "specs/regress/SparseNestedTrace.cfg",
-        "regress/sparse_nested_trace-w1.log",
-    ),
-    (
-        "specs/regress/IntBelowInitInv.cfg",
-        "regress/int_below_init_inv-w1.log",
-    ),
-    (
-        "specs/regress/MixedEnumBoolEq.cfg",
-        "regress/mixed_enum_bool_eq-w1.log",
-    ),
-    (
-        "specs/regress/GuardedEnumCounter.cfg",
-        "regress/guarded_enum_counter-w1.log",
-    ),
+    ("TraceDeadlock", "trace_deadlock"),
+    ("TraceRich", "trace_rich"),
+    ("TraceActionNames", "trace_action_names"),
+    ("InvBoundLt", "inv_bound_lt"),
+    ("InvBoundLe", "inv_bound_le"),
+    ("InvBoundIn", "inv_bound_in"),
+    ("InvBoundNat", "inv_bound_nat"),
+    ("InvBoundInit", "inv_bound_init"),
+    ("InvBoundCon", "inv_bound_con"),
+    ("InvBoundConViol", "inv_bound_con_viol"),
+    ("InvBoundSeen", "inv_bound_seen"),
+    ("TraceValues", "trace_values"),
+    ("ParamStateTrace", "param_state_trace"),
+    ("VariantMsgsTrace", "variant_msgs_trace"),
+    ("MapZSeqTrace", "map_zseq_trace"),
+    ("MapBound", "map_bound"),
+    ("MapMixedTrace", "map_mixed_trace"),
+    ("TracePruned", "trace_pruned"),
+    ("PrunedVariant", "pruned_variant"),
+    ("ChooseNoneInv", "choose_none_inv"),
+    ("ChooseNoneTuple", "choose_none_tuple"),
+    ("ViewViolation", "view_violation"),
+    ("SparseSetTrace", "sparse_set_trace"),
+    ("SparseCompTrace", "sparse_comp_trace"),
+    ("RuntimeFcnTrace", "runtime_fcn_trace"),
+    ("SparseNestedTrace", "sparse_nested_trace"),
+    ("IntBelowInitInv", "int_below_init_inv"),
+    ("MixedEnumBoolEq", "mixed_enum_bool_eq"),
+    ("GuardedEnumCounter", "guarded_enum_counter"),
 ];
 
 /// Options for `cargo xtask verify traces`
@@ -160,8 +79,12 @@ pub struct TlcState {
 }
 
 fn log_of(root: &Path, cfg: &str) -> PathBuf {
-    if let Some((_, rel)) = FIXTURE_LOGS.iter().find(|(c, _)| *c == cfg) {
-        return root.join("results/tlc").join(rel);
+    if let Some(stem) = cfg
+        .strip_prefix("specs/regress/")
+        .and_then(|s| s.strip_suffix(".cfg"))
+        && let Some((_, log)) = FIXTURE_LOGS.iter().find(|(name, _)| *name == stem)
+    {
+        return root.join(format!("results/tlc/regress/{log}-w1.log"));
     }
 
     root.join(format!("results/tlc/examples/{}-w1.log", util::slug(cfg)))
@@ -775,8 +698,9 @@ pub fn trace_check(root: &Path, opts: &TraceOpts) -> Result<bool> {
                 .filter(|c| has_safety_trace(root, c))
                 .collect();
             for (cfg, _) in FIXTURE_LOGS {
-                if !seen.contains(*cfg) {
-                    out.push((*cfg).to_string());
+                let path = format!("specs/regress/{cfg}.cfg");
+                if !seen.contains(&path) {
+                    out.push(path);
                 }
             }
             out

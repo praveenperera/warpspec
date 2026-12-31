@@ -486,6 +486,8 @@ impl From<Archives> for Vec<ArchiveRecord> {
 }
 
 /// A GitHub Actions run's conclusion, as the API reports a finished run
+#[derive(strum_macros::Display)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Conclusion {
@@ -498,22 +500,6 @@ pub enum Conclusion {
     Neutral,
     Stale,
     StartupFailure,
-}
-
-impl fmt::Display for Conclusion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Success => "success",
-            Self::Failure => "failure",
-            Self::Cancelled => "cancelled",
-            Self::Skipped => "skipped",
-            Self::TimedOut => "timed_out",
-            Self::ActionRequired => "action_required",
-            Self::Neutral => "neutral",
-            Self::Stale => "stale",
-            Self::StartupFailure => "startup_failure",
-        })
-    }
 }
 
 /// One finished GitHub Actions workflow run
@@ -575,6 +561,8 @@ impl From<WorkflowRuns> for Vec<WorkflowRun> {
 }
 
 /// How a soundness-audit shard's job ended
+#[derive(strum_macros::Display)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShardStatus {
@@ -583,18 +571,6 @@ pub enum ShardStatus {
     Skipped,
     Cancelled,
     TimedOut,
-}
-
-impl fmt::Display for ShardStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Passed => "passed",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-        })
-    }
 }
 
 /// One shard's result, its index counting from 1 as `scripts/ci_tests.py run soundness_audit K/N`
@@ -696,6 +672,8 @@ use summaries::Summaries;
 pub(crate) use summaries::collect;
 
 /// A comparison suite a release must report
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComparisonSuite {
@@ -720,12 +698,7 @@ impl ComparisonSuite {
 
     /// Its key in the record
     pub fn key(self) -> &'static str {
-        match self {
-            Self::TlcSuite => "tlc_suite",
-            Self::FuzzDiff => "fuzz_diff",
-            Self::Fuzztla => "fuzztla",
-            Self::CrossProduct => "cross_product",
-        }
+        self.into()
     }
 }
 
@@ -753,6 +726,8 @@ impl FromStr for ComparisonSuite {
 }
 
 /// A check that runs on dedicated hardware through the queue rather than in GitHub Actions
+#[derive(strum_macros::Display)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareCheckName {
@@ -766,18 +741,6 @@ pub enum HardwareCheckName {
     CargoLessSmoke,
     /// Performance and peak RSS against the previous release
     PerfRss,
-}
-
-impl fmt::Display for HardwareCheckName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::DirectPtx => "direct_ptx",
-            Self::Nvrtc => "nvrtc",
-            Self::MetalMacos => "metal_macos",
-            Self::CargoLessSmoke => "cargo_less_smoke",
-            Self::PerfRss => "perf_rss",
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -931,231 +894,116 @@ impl Policy {
 /// A reason a record does not let the release ship
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(strum_macros::Display)]
 pub enum Violation {
+    #[strum(to_string = "the record is for commit {found}, not {expected}")]
     CommitMismatch {
         expected: CommitSha,
         found: CommitSha,
     },
-    VersionMismatch {
-        expected: Version,
-        found: Version,
-    },
+    #[strum(to_string = "the record is for version {found}, not {expected}")]
+    VersionMismatch { expected: Version, found: Version },
+    #[strum(to_string = "the record lists no release archive")]
     NoArchives,
-    ArchiveNotRecorded {
-        filename: ArchiveName,
-    },
+    #[strum(to_string = "the record does not list {filename}")]
+    ArchiveNotRecorded { filename: ArchiveName },
+    #[strum(
+        to_string = "archive {filename} does not match a release target for warpspec v{version}"
+    )]
     ArchiveNotForVersion {
         filename: ArchiveName,
         version: Version,
     },
-    ArchiveMissing {
-        filename: ArchiveName,
-    },
+    #[strum(to_string = "archive {filename} is not in the archives directory")]
+    ArchiveMissing { filename: ArchiveName },
+    #[strum(to_string = "archive {filename} is {actual} bytes on disk, the record says {recorded}")]
     ArchiveSizeChanged {
         filename: ArchiveName,
         recorded: u64,
         actual: u64,
     },
+    #[strum(
+        to_string = "archive {filename} hashes to {actual} on disk, the record says {recorded}"
+    )]
     ArchiveHashChanged {
         filename: ArchiveName,
         recorded: Sha256Digest,
         actual: Sha256Digest,
     },
-    UnrecordedArchive {
-        filename: String,
-    },
+    #[strum(to_string = "{filename} is in the archives directory but not in the record")]
+    UnrecordedArchive { filename: String },
+    #[strum(to_string = "{file} line {line} is not \"<sha256>  <name>\": {text:?}")]
     ChecksumLineMalformed {
         file: String,
         line: usize,
         text: String,
     },
-    ChecksumListedTwice {
-        file: String,
-        filename: String,
-    },
-    ChecksumUnrecorded {
-        file: String,
-        filename: String,
-    },
-    ChecksumMissing {
-        file: String,
-        filename: ArchiveName,
-    },
+    #[strum(to_string = "{file} lists {filename} more than once")]
+    ChecksumListedTwice { file: String, filename: String },
+    #[strum(to_string = "{file} lists {filename}, which the record does not")]
+    ChecksumUnrecorded { file: String, filename: String },
+    #[strum(to_string = "{file} does not list archive {filename}")]
+    ChecksumMissing { file: String, filename: ArchiveName },
+    #[strum(to_string = "{file} lists {filename} as {listed}, but its bytes hash to {actual}")]
     ChecksumMismatch {
         file: String,
         filename: ArchiveName,
         listed: Sha256Digest,
         actual: Sha256Digest,
     },
-    WorkflowMissing {
-        name: Label,
-    },
+    #[strum(to_string = "no run of the required workflow \"{name}\" is recorded")]
+    WorkflowMissing { name: Label },
+    #[strum(
+        to_string = "workflow \"{name}\" run {run_id} ran on {head_sha}, not the release commit {expected}"
+    )]
     WorkflowStale {
         name: Label,
         run_id: NonZeroU64,
         head_sha: CommitSha,
         expected: CommitSha,
     },
+    #[strum(
+        to_string = "workflow \"{name}\" run {run_id} attempt {attempt} concluded {conclusion}, not success"
+    )]
     WorkflowNotSuccessful {
         name: Label,
         run_id: NonZeroU64,
         attempt: NonZeroU32,
         conclusion: Conclusion,
     },
+    #[strum(to_string = "soundness-audit shard {index}/{total_shards} has no recorded result")]
     ShardMissing {
         index: u32,
         total_shards: NonZeroU32,
     },
+    #[strum(to_string = "soundness-audit shard {index} is {status} with {failed} failed tests")]
     ShardNotPassed {
         index: u32,
         status: ShardStatus,
         failed: u64,
     },
-    ShardUnderCovered {
-        index: u32,
-    },
-    InvalidSummary {
-        detail: String,
-    },
+    #[strum(to_string = "unexpected test inventory or commit for soundness-audit shard {index}")]
+    ShardUnderCovered { index: u32 },
+    #[strum(to_string = "{detail}")]
+    InvalidSummary { detail: String },
+    #[strum(
+        to_string = "{suite} compared {compared} cases with TLC, fewer than the {min_compared} required"
+    )]
     ComparisonTooFew {
         suite: ComparisonSuite,
         compared: u64,
         min_compared: u64,
     },
+    #[strum(
+        to_string = "the hardware check {check} ran on {commit_sha}, not the release commit {expected}"
+    )]
     HardwareStale {
         check: HardwareCheckName,
         commit_sha: CommitSha,
         expected: CommitSha,
     },
-    HardwareFailed {
-        check: HardwareCheckName,
-    },
-}
-
-impl fmt::Display for Violation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CommitMismatch { expected, found } => {
-                write!(f, "the record is for commit {found}, not {expected}")
-            }
-            Self::VersionMismatch { expected, found } => {
-                write!(f, "the record is for version {found}, not {expected}")
-            }
-            Self::NoArchives => f.write_str("the record lists no release archive"),
-            Self::ArchiveNotRecorded { filename } => {
-                write!(f, "the record does not list {filename}")
-            }
-            Self::ArchiveNotForVersion { filename, version } => {
-                write!(
-                    f,
-                    "archive {filename} does not match a release target for warpspec v{version}"
-                )
-            }
-            Self::ArchiveMissing { filename } => {
-                write!(f, "archive {filename} is not in the archives directory")
-            }
-            Self::ArchiveSizeChanged {
-                filename,
-                recorded,
-                actual,
-            } => write!(
-                f,
-                "archive {filename} is {actual} bytes on disk, the record says {recorded}"
-            ),
-            Self::ArchiveHashChanged {
-                filename,
-                recorded,
-                actual,
-            } => write!(
-                f,
-                "archive {filename} hashes to {actual} on disk, the record says {recorded}"
-            ),
-            Self::UnrecordedArchive { filename } => write!(
-                f,
-                "{filename} is in the archives directory but not in the record"
-            ),
-            Self::ChecksumLineMalformed { file, line, text } => write!(
-                f,
-                "{file} line {line} is not \"<sha256>  <name>\": {text:?}"
-            ),
-            Self::ChecksumListedTwice { file, filename } => {
-                write!(f, "{file} lists {filename} more than once")
-            }
-            Self::ChecksumUnrecorded { file, filename } => {
-                write!(f, "{file} lists {filename}, which the record does not")
-            }
-            Self::ChecksumMissing { file, filename } => {
-                write!(f, "{file} does not list archive {filename}")
-            }
-            Self::ChecksumMismatch {
-                file,
-                filename,
-                listed,
-                actual,
-            } => write!(
-                f,
-                "{file} lists {filename} as {listed}, but its bytes hash to {actual}"
-            ),
-            Self::WorkflowMissing { name } => {
-                write!(f, "no run of the required workflow \"{name}\" is recorded")
-            }
-            Self::WorkflowStale {
-                name,
-                run_id,
-                head_sha,
-                expected,
-            } => write!(
-                f,
-                "workflow \"{name}\" run {run_id} ran on {head_sha}, not the release commit {expected}"
-            ),
-            Self::WorkflowNotSuccessful {
-                name,
-                run_id,
-                attempt,
-                conclusion,
-            } => write!(
-                f,
-                "workflow \"{name}\" run {run_id} attempt {attempt} concluded {conclusion}, not success"
-            ),
-            Self::ShardMissing {
-                index,
-                total_shards,
-            } => write!(
-                f,
-                "soundness-audit shard {index}/{total_shards} has no recorded result"
-            ),
-            Self::ShardNotPassed {
-                index,
-                status,
-                failed,
-            } => write!(
-                f,
-                "soundness-audit shard {index} is {status} with {failed} failed tests"
-            ),
-            Self::ShardUnderCovered { index } => write!(
-                f,
-                "unexpected test inventory or commit for soundness-audit shard {index}"
-            ),
-            Self::InvalidSummary { detail } => f.write_str(detail),
-            Self::ComparisonTooFew {
-                suite,
-                compared,
-                min_compared,
-            } => write!(
-                f,
-                "{suite} compared {compared} cases with TLC, fewer than the {min_compared} required"
-            ),
-            Self::HardwareStale {
-                check,
-                commit_sha,
-                expected,
-            } => write!(
-                f,
-                "the hardware check {check} ran on {commit_sha}, not the release commit {expected}"
-            ),
-            Self::HardwareFailed { check } => write!(f, "the hardware check {check} failed"),
-        }
-    }
+    #[strum(to_string = "the hardware check {check} failed")]
+    HardwareFailed { check: HardwareCheckName },
 }
 
 /// A record that failed verification, with every reason; never empty

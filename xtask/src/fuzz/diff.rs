@@ -60,6 +60,8 @@ use crate::verify::trace_validate::oracle::{Failure, Reason};
 use coverage::{Shortfall, Tally, Terminal, Threshold, WorkerCoverage};
 
 /// One comparison between a reference run and a warpspec run
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 #[derive(
     Clone,
     Copy,
@@ -101,45 +103,11 @@ impl std::fmt::Display for Check {
 
 impl Check {
     pub fn all() -> Vec<Check> {
-        vec![
-            Check::Bfs,
-            Check::Threads,
-            Check::ThreadsJit,
-            Check::ThreadsInterp,
-            Check::Compact,
-            Check::Spill,
-            Check::Continue,
-            Check::Dfid,
-            Check::Jit,
-            Check::Interp,
-            Check::DefaultInts,
-            Check::ColdAuto,
-            Check::ContinueDeadlock,
-            Check::ContinueTlc,
-            Check::Simulate,
-            Check::Generate,
-        ]
+        Self::value_variants().to_vec()
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Check::Bfs => "bfs",
-            Check::Threads => "threads",
-            Check::ThreadsJit => "threads-jit",
-            Check::ThreadsInterp => "threads-interp",
-            Check::Compact => "compact",
-            Check::Spill => "spill",
-            Check::Continue => "continue",
-            Check::Dfid => "dfid",
-            Check::Jit => "jit",
-            Check::Interp => "interp",
-            Check::DefaultInts => "default-ints",
-            Check::ColdAuto => "cold-auto",
-            Check::ContinueDeadlock => "continue-deadlock",
-            Check::ContinueTlc => "continue-tlc",
-            Check::Simulate => "simulate",
-            Check::Generate => "generate",
-        }
+        self.into()
     }
 
     pub(super) fn requires_compiler(self) -> bool {
@@ -555,21 +523,21 @@ impl Drop for Session<'_> {
 }
 
 /// What a check compares
-struct Rules {
-    pass_depth: bool,
-    violations: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    FirstFailure,
+    Continued,
+    Dfid,
+    Walk,
 }
 
 impl Rules {
     fn for_check(check: Check) -> Self {
-        let continued = matches!(
-            check,
-            Check::Continue | Check::ContinueDeadlock | Check::ContinueTlc
-        );
-        Self {
-            // TLC omits the depth of a completed DFID run
-            pass_depth: check != Check::Dfid,
-            violations: continued,
+        match check.mode().search {
+            Search::Bfs => Self::FirstFailure,
+            Search::Continue | Search::ContinueDeadlock => Self::Continued,
+            Search::Dfid => Self::Dfid,
+            Search::Simulate | Search::Generate => Self::Walk,
         }
     }
 }
@@ -761,7 +729,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             Outcome::EvalError(_) | Outcome::Assumption | Outcome::Rejected(_)
         )
     };
-    let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
+    let full_search = (*rules == Rules::Continued && !stopped(reference) && !stopped(ws))
         || (same
             && (matches!(reference.outcome, Outcome::Pass | Outcome::Postcondition)
                 || (matches!(reference.outcome, Outcome::Temporal(_)) && !reference.finite_trace)));
@@ -772,7 +740,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             format!("{:?}", ws.effects),
         ));
     }
-    if matches!(check, Check::Simulate | Check::Generate) {
+    if *rules == Rules::Walk {
         if reference.generated != ws.generated
             || (reference.generated.is_none() && !stopped(reference))
         {
@@ -804,7 +772,8 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         // TLC prints depth 1 for a search with no distinct state, warpspec 0
         let empty = r.is_some_and(|s| s.distinct == 0) && w.is_some_and(|s| s.distinct == 0);
         let depths = pick(|s| s.depth);
-        if rules.pass_depth && !(empty && depths == (Some(1), Some(0))) {
+        // TLC omits the depth of a completed DFID run
+        if *rules != Rules::Dfid && !(empty && depths == (Some(1), Some(0))) {
             field(Field::Depth, depths);
         }
     }
@@ -824,7 +793,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
         {
             out.push(mismatch(Field::ExitCode, a.to_string(), b.to_string()));
         }
-        if !rules.violations {
+        if *rules != Rules::Continued {
             match (&reference.outcome, &ws.outcome) {
                 // TLC's list only bounds the answer; the replay shows which property failed
                 (Outcome::Invariant(_), Outcome::Invariant(b))
@@ -850,16 +819,15 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
                 _ => {}
             }
         }
-        let walk = matches!(check, Check::Simulate | Check::Generate);
         if reference.finite_trace != ws.finite_trace {
             out.push(mismatch(
                 Field::Trace,
                 format!("finite: {}", reference.finite_trace),
                 format!("finite: {}", ws.finite_trace),
             ));
-        } else if (!rules.violations || reference.before_stop.is_some())
+        } else if (*rules != Rules::Continued || reference.before_stop.is_some())
             && reference.finite_trace
-            && !walk
+            && *rules != Rules::Walk
         {
             if reference.trace.is_none()
                 || reference.trace != ws.trace
@@ -875,7 +843,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     }
     // a run stopped before its search lists no violations, as TLC's lists none
     let listed = |r: &Run| r.violations.clone().unwrap_or_default();
-    if rules.violations
+    if *rules == Rules::Continued
         && (reference.before_stop.is_some()
             || ws
                 .before_stop
@@ -891,7 +859,7 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
     }
     // the compatibility command prints the earlier traces too, so their depths must match
     let native_stop = check != Check::ContinueTlc && reference.before_stop.is_some();
-    if rules.violations && !native_stop && listed(reference) != listed(ws) {
+    if *rules == Rules::Continued && !native_stop && listed(reference) != listed(ws) {
         out.push(mismatch(
             Field::Violations,
             format!("{:?}", reference.violations),

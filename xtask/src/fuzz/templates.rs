@@ -1118,6 +1118,8 @@ Inv == /\ x = <<{arg}, {arg}>>
 }
 
 /// Which generator `fuzz diff` draws its specs from
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 #[derive(
     Clone,
     Copy,
@@ -1220,37 +1222,7 @@ impl Template {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Template::Random => "random",
-            Template::ContinuedDeadlock => "continued-deadlock",
-            Template::CommunityIo => "community-io",
-            Template::StatementCache => "statement-cache",
-            Template::MixedFailures => "mixed-failures",
-            Template::SimulationOrder => "simulation-order",
-            Template::Override => "override",
-            Template::ModuleOverrides => "module-overrides",
-            Template::Symmetry => "symmetry",
-            Template::HostileText => "hostile-text",
-            Template::Multiplicity => "multiplicity",
-            Template::RuntimeSetTuple => "runtime-set-tuple",
-            Template::LazyFunction => "lazy-function",
-            Template::StoredFunction => "stored-function",
-            Template::MadeStrings => "made-strings",
-            Template::InfiniteCompare => "infinite-compare",
-            Template::Subseq => "subseq",
-            Template::Community => "community",
-            Template::Temporal => "temporal",
-            Template::TlcgetKey => "tlcget-key",
-            Template::RuntimeClassSet => "runtime-class-set",
-            Template::SetQuantifier => "set-quantifier",
-            Template::Bitwise => "bitwise",
-            Template::BagQueries => "bag-queries",
-            Template::QueryOverflow => "query-overflow",
-            Template::InitOrder => "init-order",
-            Template::PrunedAction => "pruned-action",
-            Template::FilterFault => "filter-fault",
-            Template::ModelOrSet => "model-or-set",
-        }
+        self.into()
     }
 
     /// The checks whose TLC answer depends on TLC's random successor order, so TLC can answer
@@ -1259,36 +1231,10 @@ impl Template {
     /// Under `-dfid` TLC takes successors in a random order, so which member of an orbit stands
     /// for it, and so an asymmetric invariant's verdict, changes between TLC's own runs
     pub fn random_tlc_order(self) -> &'static [Check] {
-        match self {
-            Template::Symmetry => &[Check::Dfid],
-            Template::Random
-            | Template::Override
-            | Template::ModuleOverrides
-            | Template::HostileText
-            | Template::Multiplicity
-            | Template::RuntimeSetTuple
-            | Template::LazyFunction
-            | Template::StoredFunction
-            | Template::MadeStrings
-            | Template::InfiniteCompare
-            | Template::Subseq
-            | Template::Community
-            | Template::Temporal
-            | Template::TlcgetKey
-            | Template::ContinuedDeadlock
-            | Template::CommunityIo
-            | Template::StatementCache
-            | Template::MixedFailures
-            | Template::SimulationOrder
-            | Template::SetQuantifier
-            | Template::Bitwise
-            | Template::BagQueries
-            | Template::QueryOverflow
-            | Template::InitOrder
-            | Template::PrunedAction
-            | Template::FilterFault
-            | Template::ModelOrSet
-            | Template::RuntimeClassSet => &[],
+        if self == Self::Symmetry {
+            &[Check::Dfid]
+        } else {
+            &[]
         }
     }
 
@@ -1326,54 +1272,30 @@ impl Template {
     /// The modes relevant to each family when no checks are named
     pub fn default_checks(self) -> Vec<Check> {
         use Check::*;
-        match self {
-            Self::StoredFunction => vec![
-                Bfs,
-                Jit,
-                Interp,
-                ColdAuto,
-                Compact,
-                Spill,
-                Continue,
-                ContinueTlc,
-                Simulate,
-                Dfid,
-            ],
-            Self::SimulationOrder => vec![Simulate, Generate],
+        let extra: &[Check] = match self {
+            Self::SimulationOrder => return vec![Simulate, Generate],
             // check the compatibility CLI's exit code after a continued overflow
-            Self::QueryOverflow => vec![ContinueTlc],
-            Self::InitOrder => vec![
-                Bfs,
-                Jit,
-                Interp,
-                ColdAuto,
-                Threads,
-                ThreadsJit,
-                ThreadsInterp,
-            ],
-            Self::PrunedAction => vec![
-                Bfs,
-                Jit,
-                Interp,
-                ColdAuto,
-                Threads,
-                ThreadsJit,
-                ThreadsInterp,
-                Compact,
-                Spill,
-            ],
-            Self::ContinuedDeadlock => {
-                vec![Bfs, Jit, Interp, ColdAuto, ContinueDeadlock, ContinueTlc]
+            Self::QueryOverflow => return vec![ContinueTlc],
+            Self::StoredFunction => &[Compact, Spill, Continue, ContinueTlc, Simulate, Dfid],
+            Self::InitOrder => &[Threads, ThreadsJit, ThreadsInterp],
+            Self::PrunedAction => &[Threads, ThreadsJit, ThreadsInterp, Compact, Spill],
+            Self::ContinuedDeadlock => &[ContinueDeadlock, ContinueTlc],
+            Self::MixedFailures => &[ContinueTlc],
+            Self::CommunityIo | Self::StatementCache => &[],
+            _ => {
+                return Check::value_variants()
+                    .iter()
+                    .copied()
+                    // only the typed generator bounds its arithmetic
+                    .filter(|c| *c != DefaultInts || self == Self::Random)
+                    .filter(|c| !matches!(c, Simulate | Generate | ContinueDeadlock | ContinueTlc))
+                    .collect();
             }
-            Self::MixedFailures => vec![Bfs, Jit, Interp, ColdAuto, ContinueTlc],
-            Self::CommunityIo | Self::StatementCache => vec![Bfs, Jit, Interp, ColdAuto],
-            _ => Check::all()
-                .into_iter()
-                // the typed generator bounds its arithmetic; adversarial families deliberately overflow
-                .filter(|c| *c != DefaultInts || self == Self::Random)
-                .filter(|c| !matches!(c, Simulate | Generate | ContinueDeadlock | ContinueTlc))
-                .collect(),
-        }
+        };
+        [Bfs, Jit, Interp, ColdAuto]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .collect()
     }
 
     /// Derive the recorded case seed without depending on campaign size or other results
@@ -1992,9 +1914,10 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
         ("mixed_superset", r"T \subseteq V"),
     ]);
     // a set operator fails on the model value, which most cases leave to the guard
-    let (guarded, guard) = match rng.chance(1, 8) {
-        true => ("mixed_unguarded", "TRUE"),
-        false => ("mixed_guarded", "x # 0"),
+    let (guarded, guard) = if rng.chance(1, 8) {
+        ("mixed_unguarded", "TRUE")
+    } else {
+        ("mixed_guarded", "x # 0")
     };
     let (used, next, inv, deadlock) = *rng.pick(&[
         (

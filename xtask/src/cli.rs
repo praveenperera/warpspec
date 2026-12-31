@@ -700,6 +700,14 @@ pub struct TlcSuiteArgs {
     pub baseline: Option<PathBuf>,
 }
 
+fn generator(bin: Option<PathBuf>) -> Result<PathBuf> {
+    bin.map_or_else(util::default_gen_bin, Ok)
+}
+
+fn selected(cfgs: Option<Vec<String>>) -> Option<Vec<String>> {
+    cfgs.filter(|c| c.iter().any(|s| !s.is_empty()))
+}
+
 fn code(ok: bool) -> ExitCode {
     if ok {
         ExitCode::SUCCESS
@@ -711,31 +719,31 @@ fn code(ok: bool) -> ExitCode {
 /// Runs a parsed command line
 pub fn run(cli: Cli) -> Result<ExitCode> {
     // a release record names its own files and is checked where the release assets are
-    if let Cmd::Verify(VerifyCmd::ReleaseRecord(cmd)) = &cli.cmd {
+    if let Cmd::Verify(VerifyCmd::ReleaseRecord(cmd)) = cli.cmd {
         let accepted = match cmd {
             ReleaseRecordCmd::Generate(a) => release_record::generate(&GenerateOpts {
-                expected: Expected {
-                    previous: a.policy.previous_commit.clone(),
-                    commit: a.commit.clone(),
-                    version: a.version.clone(),
-                },
-                evidence: a.evidence.clone(),
-                archives_dir: a.archives_dir.clone(),
-                out: a.out.clone(),
-                created_at: a.created_at.clone(),
                 policy: a.policy.policy(),
-                report: a.policy.report.clone(),
+                expected: Expected {
+                    previous: a.policy.previous_commit,
+                    commit: a.commit,
+                    version: a.version,
+                },
+                evidence: a.evidence,
+                archives_dir: a.archives_dir,
+                out: a.out,
+                created_at: a.created_at,
+                report: a.policy.report,
             })?,
             ReleaseRecordCmd::Verify(a) => release_record::verify_file(&VerifyOpts {
-                record: a.record.clone(),
-                expected: Expected {
-                    previous: a.policy.previous_commit.clone(),
-                    commit: a.commit.clone(),
-                    version: a.version.clone(),
-                },
-                archives_dir: a.archives_dir.clone(),
                 policy: a.policy.policy(),
-                report: a.policy.report.clone(),
+                record: a.record,
+                expected: Expected {
+                    previous: a.policy.previous_commit,
+                    commit: a.commit,
+                    version: a.version,
+                },
+                archives_dir: a.archives_dir,
+                report: a.policy.report,
             })?,
         };
         return Ok(code(accepted));
@@ -752,15 +760,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
 
     // FuzzTLA runs the adapter from a copy inside its corpus, with no checkout around it
     if let Cmd::Fuzz(command) = cli.cmd {
-        let root = match command {
-            FuzzCommand::Adapter(_)
-            | FuzzCommand::Setup(_)
-            | FuzzCommand::MatrixPlan(_)
-            | FuzzCommand::MatrixShard(_)
-            | FuzzCommand::MatrixAggregate(_) => None,
-            _ => Some(util::repo_root(root_arg.as_deref())?),
-        };
-        return fuzz::run(root.as_deref(), command);
+        return fuzz::run(root_arg.as_deref(), command);
     }
     let root = util::repo_root(root_arg.as_deref())?;
     let cache = util::cache_dir()?;
@@ -811,18 +811,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 suites.push(suites::prepare(&root, name, a.pstack_dir.as_deref())?);
             }
             let tools = trace_validate::tools_dir(&root, a.tools)?;
-            let out_dir = match a.out_dir {
-                Some(d) => util::absolute(&d)?,
-                None => root.join("results/conformance"),
+            let output = |explicit: Option<PathBuf>, default: PathBuf| {
+                explicit.map_or(Ok(default), |p| util::absolute(&p))
             };
-            let json_out = match a.json {
-                Some(p) => util::absolute(&p)?,
-                None => out_dir.join("summary.json"),
-            };
-            let markdown_out = match a.markdown {
-                Some(p) => util::absolute(&p)?,
-                None => out_dir.join("report.md"),
-            };
+            let out_dir = output(a.out_dir, root.join("results/conformance"))?;
+            let json_out = output(a.json, out_dir.join("summary.json"))?;
+            let markdown_out = output(a.markdown, out_dir.join("report.md"))?;
             let cm = util::community_modules(&root);
             let opts = ConformanceOpts {
                 backend: a.backend,
@@ -858,10 +852,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 out,
                 timeout,
             } => {
-                let gen_bin = match gen_bin {
-                    Some(g) => g,
-                    None => util::default_gen_bin()?,
-                };
+                let gen_bin = generator(gen_bin)?;
                 generate::sweep(
                     &root,
                     &gen_bin,
@@ -877,10 +868,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 timeout,
             } => {
                 let opts = PtxSweepOpts {
-                    gen_bin: util::absolute(&match gen_bin {
-                        Some(g) => g,
-                        None => util::default_gen_bin()?,
-                    })?,
+                    gen_bin: util::absolute(&generator(gen_bin)?)?,
                     ptxas,
                     archs,
                     timeout: Duration::from_secs(timeout),
@@ -893,10 +881,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Verify(v) => match v {
             VerifyCmd::SweepCheck(a) => {
                 let opts = SweepOpts {
-                    gen_bin: util::absolute(&match a.gen_bin {
-                        Some(g) => g,
-                        None => util::default_gen_bin()?,
-                    })?,
+                    gen_bin: util::absolute(&generator(a.gen_bin)?)?,
                     target_prefix: a.target.unwrap_or(cache.join("target-host-sweep")),
                     threads: a.threads,
                     batch: a.batch,
@@ -910,7 +895,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         "results/gen/sweep-check.tsv"
                     })),
-                    cfgs: a.cfgs.filter(|c| c.iter().any(|s| !s.is_empty())),
+                    cfgs: selected(a.cfgs),
                     liveness_engine: a.liveness_engine,
                     spill: a.spill,
                     auto_ram: a.auto_ram,
@@ -986,7 +971,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     "results/gen/trace-check.tsv"
                 };
                 let opts = TraceOpts {
-                    cfgs: a.cfgs.filter(|c| c.iter().any(|s| !s.is_empty())),
+                    cfgs: selected(a.cfgs),
                     tsv: a.tsv.unwrap_or(root.join(file)),
                     timeout: Duration::from_secs(a.timeout),
                     metal: a.warpspec,
@@ -1000,31 +985,29 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     Duration::from_secs(a.tlc_timeout),
                 )
                 .map_err(|e| color_eyre::eyre::eyre!(e))?;
-                let saved = !a.report.is_empty();
-                let cases = if saved {
-                    a.report
-                        .iter()
-                        .map(|p| trace_validate::report_case(p))
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    match a.cfgs.filter(|c| c.iter().any(|s| !s.is_empty())) {
+                let (cases, warpspec, tsv) = if a.report.is_empty() {
+                    let cases = match selected(a.cfgs) {
                         Some(cfgs) => trace_validate::named_cases(&root, &cfgs)?,
                         None => trace_validate::default_cases(&root)?,
-                    }
-                };
-                let warpspec = if saved {
-                    None
-                } else {
-                    Some(Warpspec {
+                    };
+                    let ws = Warpspec {
                         bin: trace_validate::warpspec_bin(&root, a.warpspec)?,
                         cache_dir: a.cache_dir,
                         timeout: Duration::from_secs(a.timeout),
-                    })
-                };
-                let tsv = match (a.tsv, saved) {
-                    (Some(t), _) => Some(t),
-                    (None, false) => Some(root.join("results/gen/trace-validate.tsv")),
-                    (None, true) => None,
+                    };
+                    (
+                        cases,
+                        Some(ws),
+                        a.tsv
+                            .or_else(|| Some(root.join("results/gen/trace-validate.tsv"))),
+                    )
+                } else {
+                    let cases = a
+                        .report
+                        .iter()
+                        .map(|p| trace_validate::report_case(p))
+                        .collect::<Result<_>>()?;
+                    (cases, None, a.tsv)
                 };
                 let opts = ValidateOpts {
                     cases,

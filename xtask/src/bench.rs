@@ -142,77 +142,47 @@ fn cpu(root: &RepoRoot, bin: &Path, check: HostCheck, tag: &Tag, args: &[String]
     tee_stdout(bin, check, args, &out.join(format!("{tag}.json")))
 }
 
-/// One run of the LamportMutex suite
-struct LmStep {
-    tag: String,
-    args: Vec<String>,
-}
-
-fn lm_suite_steps() -> Vec<LmStep> {
-    let cpu = |tag: String, args: &[&str]| LmStep {
-        tag,
-        args: args.iter().map(|&a| a.to_owned()).collect(),
-    };
-    let mut steps = Vec::new();
-    for variant in ["inline", "mask"] {
-        for r in 1..=2 {
-            let mut args = vec![
-                "--n",
-                "4",
-                "--max-clock",
-                "5",
-                "--threads",
-                "24",
-                "--slots",
-                "1073741824",
-            ];
-            if variant == "inline" {
-                args.push("--inline");
-            }
-
-            steps.push(cpu(format!("lm-n4-c5-t24-{variant}-run{r}"), &args));
-        }
-    }
-
-    steps.extend([
-        cpu(
-            "lm-n4-c4-t24-inline".to_owned(),
-            &[
-                "--n",
-                "4",
-                "--max-clock",
-                "4",
-                "--threads",
-                "24",
-                "--inline",
-            ],
-        ),
-        cpu(
-            "lm-n4-c4-t1-inline".to_owned(),
-            &["--n", "4", "--max-clock", "4", "--threads", "1", "--inline"],
-        ),
-        cpu(
-            "lm-n4-c5-t1-inline".to_owned(),
-            &[
-                "--n",
-                "4",
-                "--max-clock",
-                "5",
-                "--threads",
-                "1",
-                "--slots",
-                "1073741824",
-                "--inline",
-            ],
-        ),
-    ]);
-    steps
+#[derive(Clone, Copy)]
+enum Layout {
+    Inline,
+    Mask,
 }
 
 /// The LamportMutex CPU arms, one after another so they don't share cores; stops at the first
 /// failure
 fn lm_cpu_suite(root: &RepoRoot, bin: &Path) -> Result<()> {
-    for LmStep { tag, args } in lm_suite_steps() {
+    use Layout::{Inline, Mask};
+    for (clock, threads, layout, run) in [
+        (5, 24, Inline, Some(1)),
+        (5, 24, Inline, Some(2)),
+        (5, 24, Mask, Some(1)),
+        (5, 24, Mask, Some(2)),
+        (4, 24, Inline, None),
+        (4, 1, Inline, None),
+        (5, 1, Inline, None),
+    ] {
+        let mut args = vec![
+            "--n".into(),
+            "4".into(),
+            "--max-clock".into(),
+            clock.to_string(),
+            "--threads".into(),
+            threads.to_string(),
+        ];
+        if clock == 5 {
+            args.extend(["--slots".into(), "1073741824".into()]);
+        }
+        let variant = match layout {
+            Layout::Inline => {
+                args.push("--inline".into());
+                "inline"
+            }
+            Layout::Mask => "mask",
+        };
+        let mut tag = format!("lm-n4-c{clock}-t{threads}-{variant}");
+        if let Some(n) = run {
+            tag.push_str(&format!("-run{n}"));
+        }
         let tag = tag.parse::<Tag>().map_err(|e| eyre!(e))?;
         cpu(root, bin, HostCheck::LamportMutex, &tag, &args)?;
     }

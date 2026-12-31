@@ -785,48 +785,21 @@ pub fn check_tlc(
     module: &Path,
     seeds: TlcSeedOpts,
 ) -> Result<Outcome> {
-    let cfg = &util::absolute(cfg)?;
-    let module = &util::absolute(module)?;
-    let text = fs::read_to_string(cfg).wrap_err_with(|| format!("read {}", cfg.display()))?;
-    let ours = cfg.with_extension("warpspec.cfg");
-    let checked = without_deadlock(&text);
-    fs::write(&ours, &checked).wrap_err_with(|| format!("write {}", ours.display()))?;
-    let kept = match &opts.archive {
-        Some(archive) => {
-            let source = fs::read_to_string(module)
-                .wrap_err_with(|| format!("read {}", module.display()))?;
-            let dir = archive.join(archive_key(&source)).join(cfg_key(&checked));
-            fs::create_dir_all(&dir).wrap_err_with(|| format!("create {}", dir.display()))?;
-            fs::write(dir.join("FuzzInput.tla"), &source)?;
-            fs::write(dir.join("FuzzInput.cfg"), &checked)?;
-            Some(dir)
-        }
-        None => None,
-    };
-
-    let mut cmd = warpspec_tlc_command(opts, module, &ours, seeds);
-    if let Some(dir) = module.parent() {
-        cmd.current_dir(dir);
-    }
-    let dir = module
-        .parent()
-        .map(|d| format!("{}/", d.display()))
-        .unwrap_or_default();
-    let outcome = match util::capture(&mut cmd, Some(opts.timeout))? {
-        Waited::TimedOut => Outcome::Timeout {
-            seconds: opts.timeout.as_secs(),
-        },
-        Waited::Done(c) => Outcome::from_tlc_output(&c.stdout, &c.stderr, c.status.code()),
-    };
-    let outcome = outcome.without_prefix(&dir);
-    if let Some(kept) = kept {
-        fs::write(kept.join(ARCHIVED_VERDICT), outcome.verdict().label())?;
-    }
-    Ok(outcome)
+    run(opts, cfg, module, Protocol::Tlc(seeds))
 }
 
 /// Checks `module` under `cfg` with warpspec on one CPU thread
 pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
+    run(opts, cfg, module, Protocol::Json)
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    Json,
+    Tlc(TlcSeedOpts),
+}
+
+fn run(opts: &AdapterOpts, cfg: &Path, module: &Path, protocol: Protocol) -> Result<Outcome> {
     let cfg = &util::absolute(cfg)?;
     let module = &util::absolute(module)?;
     let text = fs::read_to_string(cfg).wrap_err_with(|| format!("read {}", cfg.display()))?;
@@ -846,7 +819,10 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
         None => None,
     };
 
-    let mut cmd = warpspec_command(opts, module, &ours);
+    let mut cmd = match protocol {
+        Protocol::Json => warpspec_command(opts, module, &ours),
+        Protocol::Tlc(seeds) => warpspec_tlc_command(opts, module, &ours, seeds),
+    };
     if let Some(dir) = module.parent() {
         cmd.current_dir(dir);
     }
@@ -855,11 +831,14 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
         .parent()
         .map(|d| format!("{}/", d.display()))
         .unwrap_or_default();
-    let outcome = match util::capture(&mut cmd, Some(opts.timeout))? {
-        Waited::TimedOut => Outcome::Timeout {
+    let outcome = match (protocol, util::capture(&mut cmd, Some(opts.timeout))?) {
+        (_, Waited::TimedOut) => Outcome::Timeout {
             seconds: opts.timeout.as_secs(),
         },
-        Waited::Done(c) => {
+        (Protocol::Tlc(_), Waited::Done(c)) => {
+            Outcome::from_tlc_output(&c.stdout, &c.stderr, c.status.code())
+        }
+        (Protocol::Json, Waited::Done(c)) => {
             let outcome = Outcome::from_report(&c.stdout, c.status.code());
             match (&outcome, c.status.code()) {
                 // a signal or a panic leaves no report, or one the exit status contradicts

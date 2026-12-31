@@ -264,6 +264,8 @@ pub enum TlcMode {
 }
 
 /// What compiles the model a warpspec check runs (`--cpu-backend`)
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CpuBackend {
@@ -278,12 +280,7 @@ pub enum CpuBackend {
 impl CpuBackend {
     /// The name `--cpu-backend` takes and the JSON report gives
     pub fn name(self) -> &'static str {
-        match self {
-            CpuBackend::Rustc => "rustc",
-            CpuBackend::Jit => "jit",
-            CpuBackend::Interp => "interp",
-            CpuBackend::Auto => "auto",
-        }
+        self.into()
     }
 }
 

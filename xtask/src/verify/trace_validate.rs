@@ -11,7 +11,6 @@ mod driver;
 pub mod oracle;
 pub mod report;
 
-use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -115,7 +114,8 @@ pub struct ValidateOpts {
 }
 
 /// A row's verdict
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum_macros::Display)]
+#[strum(serialize_all = "UPPERCASE")]
 pub enum RowVerdict {
     /// TLC confirms the counterexample
     Pass,
@@ -125,17 +125,6 @@ pub enum RowVerdict {
     Unavailable,
     /// warpspec printed no counterexample and none was required
     Skip,
-}
-
-impl fmt::Display for RowVerdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Unavailable => "UNAVAILABLE",
-            Self::Skip => "SKIP",
-        })
-    }
 }
 
 /// One validated case
@@ -339,26 +328,25 @@ fn run_warpspec(ws: &Warpspec, case: &Case) -> Result<Value, String> {
 }
 
 fn check_case(opts: &ValidateOpts, index: usize, case: &Case) -> Row {
-    let fail = |detail: String| Row {
-        name: case.name.clone(),
-        counterexample: "-".into(),
-        states: "-".into(),
-        verdict: RowVerdict::Fail,
-        detail,
-    };
     let report = match (&case.report, &opts.warpspec) {
-        (Some(path), _) => match fs::read_to_string(path)
+        (Some(path), _) => fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
-        {
-            Ok(v) => v,
-            Err(e) => return fail(format!("reading {}: {e}", path.display())),
-        },
-        (None, Some(ws)) => match run_warpspec(ws, case) {
-            Ok(v) => v,
-            Err(e) => return fail(e),
-        },
-        (None, None) => return fail("no report and no warpspec binary".into()),
+            .map_err(|e| format!("reading {}: {e}", path.display())),
+        (None, Some(ws)) => run_warpspec(ws, case),
+        (None, None) => Err("no report and no warpspec binary".into()),
+    };
+    let report = match report {
+        Ok(value) => value,
+        Err(detail) => {
+            return Row {
+                name: case.name.clone(),
+                counterexample: "-".into(),
+                states: "-".into(),
+                verdict: RowVerdict::Fail,
+                detail,
+            };
+        }
     };
     // the index keeps apart cases whose names slug alike, such as `a-b.json` and `a_b.json`
     let work = opts
