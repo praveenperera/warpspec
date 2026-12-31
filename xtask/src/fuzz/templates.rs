@@ -1299,6 +1299,11 @@ impl Template {
                 why: "random_tlc_order",
                 detail: "TLC's -dfid explores successors in a random order, so SYMMETRY orbit representatives vary between runs",
             })
+        } else if self == Template::MadeStrings && check.requires_compiler() {
+            Some(SkipReason {
+                why: "constructed_string_order",
+                detail: "Compiled searches cannot order strings first constructed during the search as TLC does",
+            })
         } else if self == Template::Temporal {
             match check {
                 Check::Dfid => Some(SkipReason {

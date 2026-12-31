@@ -1317,10 +1317,43 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     let error = report.error.unwrap_or_default();
     let message = one_line(error.message.as_deref().unwrap_or(""));
     let violation_kind = report.violation.as_ref().and_then(|v| v.kind.clone());
+    // a failure that stopped the search leaves its counts under who counted them, one alone
+    let totals = match (&raw["stats"], &raw["compiled_bfs"], &raw["stopped_bfs"]) {
+        (Value::Null, v @ Value::Object(_), Value::Null)
+        | (Value::Null, Value::Null, v @ Value::Object(_)) => v,
+        (v, Value::Null, Value::Null) if report.invariants_before_stop.is_none() => v,
+        _ => {
+            return Run::new(
+                Outcome::Fault,
+                "missing or ambiguous interrupted search counts",
+            );
+        }
+    };
+    let evidence = match Evidence::warpspec(raw, totals) {
+        Ok(evidence) => evidence,
+        Err(detail) => return Run::new(Outcome::Fault, detail),
+    };
     let outcome = match report.result.as_str() {
         "ok" => Outcome::Pass,
         "violation" => match (report.exit_code, report.violation) {
-            (10, Some(v)) if v.kind.as_deref() == Some("postcondition") => Outcome::Postcondition,
+            (10, violation) => match (evidence.unwitnessed(), violation) {
+                (Some(_), None) => Outcome::Postcondition,
+                (Some(name), Some(v))
+                    if v.kind.as_deref() == Some("possible")
+                        && v.property.as_deref() == Some(name) =>
+                {
+                    Outcome::Postcondition
+                }
+                (None, Some(v)) if v.kind.as_deref() == Some("postcondition") => {
+                    Outcome::Postcondition
+                }
+                _ => {
+                    return Run::new(
+                        Outcome::Fault,
+                        "missing or inconsistent postcondition failure",
+                    );
+                }
+            },
             (12, Some(v)) => Outcome::Invariant(v.property.unwrap_or_default()),
             (13, Some(v)) => Outcome::Temporal(v.property.unwrap_or_default()),
             _ => Outcome::Fault,
@@ -1375,22 +1408,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
             CpuBackend::Jit | CpuBackend::Rustc => true,
         };
     run.before_stop = report.invariants_before_stop;
-    // a failure that stopped the search leaves its counts under who counted them, one alone
-    let totals = match (&raw["stats"], &raw["compiled_bfs"], &raw["stopped_bfs"]) {
-        (Value::Null, v @ Value::Object(_), Value::Null)
-        | (Value::Null, Value::Null, v @ Value::Object(_)) => v,
-        (v, Value::Null, Value::Null) if run.before_stop.is_none() => v,
-        _ => {
-            return Run::new(
-                Outcome::Fault,
-                "missing or ambiguous interrupted search counts",
-            );
-        }
-    };
-    run.evidence = match Evidence::warpspec(raw, totals) {
-        Ok(evidence) => evidence,
-        Err(detail) => return Run::new(Outcome::Fault, detail),
-    };
+    run.evidence = evidence;
     let counts = match Option::<ReportStats>::deserialize(totals) {
         Ok(counts) => counts,
         Err(e) => return Run::new(Outcome::Fault, format!("invalid search counts: {e}")),
@@ -2125,6 +2143,55 @@ mod tests {
             parse_tlc(rejected, Some(151), TlcMode::Bfs).outcome,
             Outcome::Rejected(151)
         );
+    }
+
+    #[test]
+    fn unwitnessed_possible_is_a_named_postcondition_failure() {
+        let tlc = parse_tlc(
+            "[P |-> 0]\nError: The _POSSIBLE predicate P at line 4, col 6 to line 4, col 10 of module Fuzz was never witnessed.\n\
+             2 states generated, 1 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 1.\n",
+            Some(10),
+            TlcMode::Bfs,
+        );
+        assert_eq!(tlc.outcome, Outcome::Postcondition);
+        assert_eq!(tlc.evidence.unwitnessed(), Some("P"));
+        assert_eq!(
+            tlc.stats,
+            Some(Stats {
+                generated: 2,
+                distinct: 1,
+                depth: Some(1)
+            })
+        );
+        let mut report = serde_json::json!({
+            "result":"violation", "exit_code":10, "cpu_backend":"interp", "violation":null,
+            "threads":1,"workers_ran":1,"parallel_batches":0,
+            "stats":{"generated":2,"distinct":1,"depth":1}, "prints":["[P |-> 0]"],
+            "postcondition":{"checked":[{"name":"P","location":"line 4, col 6 to line 4, col 10 of module Fuzz",
+                "kind":"possible","outcome":"false","message":null}],"printed":["[P |-> 0]"],"error":null}
+        });
+        let parse = |r: &Value| parse_report_value(r, Some(10), CpuBackend::Interp);
+        for violation in [
+            Value::Null,
+            serde_json::json!({"kind":"possible","property":"P"}),
+        ] {
+            report["violation"] = violation;
+            let ws = parse(&report);
+            assert_eq!(ws.outcome, tlc.outcome);
+            assert_eq!(ws.stats, tlc.stats);
+            assert_eq!(
+                ws.evidence.postcondition_failure,
+                tlc.evidence.postcondition_failure
+            );
+        }
+        report["violation"]["property"] = "Q".into();
+        assert_eq!(parse(&report).outcome, Outcome::Fault);
+        report["violation"] = Value::Null;
+        report["postcondition"]["checked"][0]["outcome"] = "true".into();
+        assert_eq!(parse(&report).outcome, Outcome::Fault);
+        report["postcondition"] = Value::Null;
+        assert_eq!(parse(&report).outcome, Outcome::Fault);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.0] - 2026-12-30
+## [0.5.0] - 2026-12-31
 
 This release replaces the compiler. Every compiled backend now runs the same typed, verified intermediate code, so more specs compile. The interpreter follows TLC's evaluation order in many more cases, and a check that cannot establish an answer stops instead of guessing.
 
@@ -18,6 +18,9 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Compiler and backends
 
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
+- On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`).
+- Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
+- The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
 - More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
 - The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
@@ -76,6 +79,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A spec, cfg or imported module can be a named pipe or another input that can be read only once. `check`, `check --gpu-report`, `gen` and `warpspec tlc` read each file once, where they waited forever for a second copy.
 - A `_TLCTrace.tla`, `_Possible.tla` or Java override class added during a check no longer leaves tier 0 or the code cache with an answer for the old set of files.
 - `warpspec tlc --cpu-backend jit` and `rustc` stop with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
+- When an evaluation error stops `Init`, `-dump` keeps the initial states accepted before the error, as TLC does.
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
 - Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.
 - File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories.
