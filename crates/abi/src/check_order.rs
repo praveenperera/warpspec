@@ -697,21 +697,9 @@ pub enum ViolatedCheck {
 }
 
 impl ViolatedCheck {
-    /// The name the runner's JSON report gives this check
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Invariant => "invariant",
-            Self::ActionProperty => "action_property",
-        }
-    }
-
-    /// Parses [`Self::as_wire`]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "invariant" => Some(Self::Invariant),
-            "action_property" => Some(Self::ActionProperty),
-            _ => None,
-        }
+    wire_tags! {
+        Invariant => "invariant",
+        ActionProperty => "action_property",
     }
 }
 
@@ -729,25 +717,11 @@ pub enum ReplayCheck {
 }
 
 impl ReplayCheck {
-    /// The name the runner's JSON report gives this check
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Invariant => "invariant",
-            Self::PrunedInvariant => "pruned_invariant",
-            Self::ActionProperty => "action_property",
-            Self::Next => "next",
-        }
-    }
-
-    /// Parses [`Self::as_wire`]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "invariant" => Some(Self::Invariant),
-            "pruned_invariant" => Some(Self::PrunedInvariant),
-            "action_property" => Some(Self::ActionProperty),
-            "next" => Some(Self::Next),
-            _ => None,
-        }
+    wire_tags! {
+        Invariant => "invariant",
+        PrunedInvariant => "pruned_invariant",
+        ActionProperty => "action_property",
+        Next => "next",
     }
 }
 
