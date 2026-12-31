@@ -142,3 +142,61 @@ fn missing_trace_fails_the_first_assumption_that_reads_n() {
     assert!(r.stats.init.is_none());
     assert!(r.trace.is_none());
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "large filtered initial search in the interpreter"
+)]
+fn bakery_answers_on_every_cpu_backend() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus/examples/specifications");
+    if !root.is_dir() {
+        eprintln!("skipped: no corpus/examples checkout");
+        return;
+    }
+    let path = root.join("Bakery-Boulangerie/MCBakery");
+    let tla = path.with_extension("tla");
+    let cfg = path.with_extension("cfg");
+    for backend in ["jit", "auto", "interp"] {
+        let cache = tempfile::tempdir().expect("cache dir");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check"])
+            .arg(&tla)
+            .arg(&cfg)
+            .args([
+                "--cpu",
+                "--json",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "4",
+            ])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .output()
+            .expect("run warpspec");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{backend}: {e}: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        if backend == "auto" {
+            assert!(
+                matches!(v["cpu_backend"].as_str(), Some("jit" | "interp")),
+                "{backend}: {v}"
+            );
+        } else {
+            assert_eq!(v["cpu_backend"], backend, "{backend}: {v}");
+        }
+        assert_eq!(v["stats"]["distinct"], 655_200, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 3_403_584, "{backend}: {v}");
+        assert_eq!(v["stats"]["depth"], 1, "{backend}: {v}");
+        assert_eq!(v["stats"]["init_generated"], 655_200, "{backend}: {v}");
+    }
+}

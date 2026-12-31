@@ -500,7 +500,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.part == 'core' && 90 || 60 }}
+    timeout-minutes: ${{ matrix.part == 'core' && 120 || 60 }}
     defaults:
       run:
         shell: bash

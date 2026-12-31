@@ -1855,37 +1855,21 @@ Inv == TRUE
 }
 
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    ignore = "large filtered initial search in the interpreter"
-)]
-fn bakery_answers_on_the_interpreter_and_stops_cleanly_on_forced_jit() {
+fn bakery_checks_exact_counts_on_jit() {
     let root = crate::harness::repo().join("corpus/examples/specifications");
     if !root.is_dir() {
         eprintln!("skipped: no corpus/examples checkout");
         return;
     }
     let path = root.join("Bakery-Boulangerie/MCBakery");
-    for backend in ["jit", AUTO_COLD, "interp"] {
-        let (code, v) = crate::support::check(
-            &path.with_extension("tla"),
-            &path.with_extension("cfg"),
-            backend,
-            &["--threads".into(), "4".into()],
-        );
-        if backend == "jit" {
-            assert_eq!(code, Some(1), "{v}");
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "generation");
-            assert_eq!(v["error"]["reason"], "unsupported");
-            for key in ["stats", "violation", "trace", "compiled_bfs", "stopped_bfs"] {
-                assert!(v[key].is_null(), "{key}: {v}");
-            }
-        } else {
-            Answer::new(0, (655_200, 3_403_584, 1)).assert(backend, code, &v);
-            assert_eq!(v["result"], "ok");
-            assert_eq!(v["cpu_backend"], "interp");
-            assert_eq!(v["stats"]["init_generated"], 655_200);
-        }
-    }
+    let (code, v) = crate::support::check(
+        &path.with_extension("tla"),
+        &path.with_extension("cfg"),
+        "jit",
+        &["--threads".into(), "4".into()],
+    );
+    Answer::new(0, (655_200, 3_403_584, 1)).assert("jit", code, &v);
+    assert_eq!(v["result"], "ok");
+    assert_eq!(v["cpu_backend"], "jit");
+    assert_eq!(v["stats"]["init_generated"], 655_200);
 }

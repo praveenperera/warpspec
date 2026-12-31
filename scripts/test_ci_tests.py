@@ -375,6 +375,14 @@ class TimingWeightedShards(unittest.TestCase):
             process.return_value.wait.return_value = 0
             ci.run_exact("soundness_audit", ["a::case"], 1, [])
 
+    def test_soundness_audit_has_no_ignored_tests(self):
+        ignored = []
+        pattern = re.compile(r"#\[(?:cfg_attr\([^]]*,\s*)?ignore\b")
+        for path in sorted((ci.ROOT / "tests/soundness_audit").rglob("*.rs")):
+            if pattern.search(path.read_text()):
+                ignored.append(path.relative_to(ci.ROOT).as_posix())
+        self.assertEqual(ignored, [])
+
 
     def test_lpt_isolates_heavy_tests_and_covers_all_once(self):
         names = ["a_heavy", "b_heavy", "c_med", "d_med", "e_fast", "f_fast", "g_new"]
