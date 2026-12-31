@@ -26,27 +26,40 @@ fails the job, and refuses libtest arguments that could change which tests run (
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
+  ci_tests.py validate                      checks CI wiring, timings and audit skip policy
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
   ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
+  ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
   ci_tests.py fast-audit                    runs fixed soundness regressions
   ci_tests.py audit-matrix FILE             plans workers for the selected audit modules
   ci_tests.py affected-audit FILE [K/N]     runs the modules from select-audit (optionally sharded)
+  ci_tests.py audit-modules NAME ... [K/N]  runs just the named audit modules
+  ci_tests.py audit BASE                    selects and runs affected modules
+  ci_tests.py pre-push BASE                 checks the selection before running local checks
   ci_tests.py plan SUITE                    lists SUITE's shards and checks that they cover it
+
+Append --full before any -- separator to allow a large local audit selection.
 """
 
 import json
 import math
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -55,8 +68,7 @@ TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 # (8 timing-weighted check shards cap every shard at the single longest test, ~19.5 min)
 SHARDED = {"check": 8, "tlc": 3}
 
-# the release audit has over 800 tests. Some take 15 to 30 minutes across backends,
-# so use 18 shards to leave time for compilation and the other tests in each job
+# Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 
 # Linux suites excluded from cli because they run in their own shards
@@ -131,19 +143,18 @@ SUMMARY = re.compile(
 )
 
 
-def fail(message):
+def fail(message: str) -> NoReturn:
     print(f"ci_tests.py: {message}", file=sys.stderr)
     sys.exit(2)
 
 
-def cargo(*args, capture=False, env=None):
+def cargo(*args: str, capture: bool = False, env: dict[str, str] | None = None) -> str:
     """Runs cargo from the repository root; its stdout when `capture`"""
     command = ["cargo", *args]
     print("+ " + " ".join(command), file=sys.stderr, flush=True)
-    if capture:
-        return subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
-    subprocess.run(command, cwd=ROOT, check=True, env=env)
-    return None
+    result = subprocess.run(command, cwd=ROOT, check=True, env=env, text=True,
+                            stdout=subprocess.PIPE if capture else None)
+    return result.stdout or ""
 
 
 def test_targets(package, manifest="Cargo.toml"):
@@ -186,6 +197,48 @@ def validate_groups():
     for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS)]:
         if n < 1:
             fail(f"{suite} must have at least 1 shard, not {n}")
+
+
+def validate_workflow(source):
+    """Check the job dependencies in ci.yml's single-line needs lists."""
+    blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
+    jobs = dict(zip(blocks[1::2], blocks[2::2]))
+
+    def needs(job):
+        match = re.search(r"^    needs: (.+)$", jobs[job], re.M)
+        return [v.strip() for v in match[1].strip("[]").split(",")] if match else []
+
+    if not {"preflight", "ci-required"} <= jobs.keys():
+        fail("missing preflight or ci-required")
+    for job in jobs.keys() - {"preflight", "choose-runner", "ci-required"}:
+        if "preflight" not in needs(job):
+            fail(f"{job} must depend on preflight")
+    expected = jobs.keys() - {"ci-required"}
+    if sorted(needs("ci-required")) != sorted(expected):
+        fail("ci-required must require every other job exactly once")
+    required = jobs["ci-required"]
+    check = f'length == {len(expected)} and all(.[]; .result == "success")'
+    command = f"jq -e '{check}' <<< \"$RESULTS\""
+    if "    if: always()\n" not in required or command not in map(str.strip, required.splitlines()):
+        fail("ci-required must always check every job for success")
+
+
+def validate_audit(root):
+    """Catch ignored audit cases before compiling, including conditional attributes."""
+    pattern = re.compile(r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*,\s*)?ignore\b")
+    for path in [root / "soundness_audit.rs", *sorted((root / "soundness_audit").rglob("*.rs"))]:
+        if match := pattern.search(path.read_text()):
+            line = match.string.count("\n", 0, match.start()) + 1
+            fail(f"{path}:{line}: remove #[ignore] from soundness_audit")
+
+
+def validate():
+    validate_groups()
+    for suite in ("check", "cli", "soundness_audit"):
+        if not load_timings(suite):
+            fail(f"missing timings for {suite}")
+    validate_audit(ROOT / "tests")
+    validate_workflow((ROOT / ".github/workflows/ci.yml").read_text())
 
 
 def cli_suites():
@@ -282,7 +335,8 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
 
 def windows_matrix(pull_request=False):
     validate_groups()
-    parts = [{"name": "core", "part": "core", "save": True}]
+    parts = [{"name": part, "part": part, "save": part == "core-fast"}
+             for part in ("core-fast", "core-slow")]
     if pull_request:
         parts.append({"name": "tlc", "part": "tlc", "save": False})
     else:
@@ -292,17 +346,83 @@ def windows_matrix(pull_request=False):
     print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
 
 
-def listed(suite):
-    """The tests in warpspec's `suite`, as libtest lists them, sorted"""
-    out = cargo("test", "--locked", "-p", "warpspec", "--test", suite, "--",
-                "--list", "--format", "terse", capture=True)
-    names = sorted(line[: -len(": test")] for line in out.splitlines() if line.endswith(": test"))
+@contextmanager
+def private_target() -> Iterator[Path]:
+    """Reuse one warm target only while holding its lock through the last test."""
+    parent = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve()
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        import fcntl
+
+        with (parent / "local-tests.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                target = parent / "local-tests"
+                target.mkdir(exist_ok=True)
+                yield target
+                return
+    with tempfile.TemporaryDirectory(prefix="tests-", dir=parent) as temporary:
+        yield Path(temporary)
+
+
+@contextmanager
+def local_build() -> Iterator[None]:
+    """Keep the CLI embedded by CARGO_BIN_EXE_warpspec private until tests exit."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # The workflows already give each job its own checkout and cache.
+        yield
+        return
+    with private_target() as target:
+        paths = {"CARGO_TARGET_DIR": str(target), "CARGO_BUILD_BUILD_DIR": str(target),
+                 "WARPSPEC_TEST_CACHE_DIR": str(target / "cli-test-cache")}
+        previous = {key: os.environ.get(key) for key in paths}
+        os.environ.update(paths)
+        try:
+            yield
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    del os.environ[key]
+                else:
+                    os.environ[key] = value
+
+
+@dataclass(frozen=True)
+class TestBinary:
+    suite: str
+    executable: Path
+    names: list[str]
+
+
+def listed(suite: str) -> TestBinary:
+    """Compile once and use Cargo's exact artifact for both preflight and execution."""
+    output = cargo("test", "--locked", "-p", "warpspec", "--test", suite,
+                   "--no-run", "--message-format=json-render-diagnostics", capture=True)
+    artifacts = [Path(msg["executable"]) for msg in map(json.loads, output.splitlines())
+                 if msg["reason"] == "compiler-artifact" and msg.get("executable")
+                 and msg["target"]["name"] == suite and "test" in msg["target"]["kind"]]
+    if len(artifacts) != 1:
+        fail(f"expected one {suite} test binary, found {artifacts}")
+    binary = artifacts[0]
+
+    def inventory(*flags: str) -> list[str]:
+        out = subprocess.check_output([binary, "--list", "--format", "terse", *flags],
+                                      cwd=ROOT, text=True)
+        return sorted(line.removesuffix(": test") for line in out.splitlines()
+                      if line.endswith(": test"))
+
+    names = inventory()
     if not names:
         fail(f"{suite} lists no tests")
-    return names
+    if suite in {"soundness_audit", "tlc"} and (ignored := inventory("--ignored")):
+        fail(f"ignored {suite} tests: {', '.join(ignored)}")
+    return TestBinary(suite, binary, names)
 
 
-def load_timings(suite, path=None):
+def load_timings(suite: str, path: str | Path | None = None) -> dict[str, float]:
     """Recorded per-test durations in seconds for `suite`, or `{}` when none exist"""
     source = TIMINGS_PATH if path is None else Path(path)
     if not source.is_file():
@@ -310,6 +430,12 @@ def load_timings(suite, path=None):
     raw = json.loads(source.read_text())
     if not isinstance(raw, dict):
         fail(f"{source} must contain a JSON object keyed by suite name")
+    # The Rust release inventory hashes the partition under "soundness_audit".
+    # CI timings must not change those evidence shards. Hosted run 52979622573
+    # supplies CLI summary seconds and audit times inferred from two libtest
+    # workers (each completion starts the next listed test), floored at 0.01s.
+    if suite == "soundness_audit" and "ci_soundness_audit" in raw:
+        suite = "ci_soundness_audit"
     suite_map = raw.get(suite)
     if suite_map is None:
         return {}
@@ -329,7 +455,8 @@ def load_timings(suite, path=None):
     return timings
 
 
-def shards(names, n, timings=None):
+def shards(names: list[str], n: int, timings: dict[str, float] | None = None, *,
+           threads: int = 1) -> list[list[str]]:
     """`names` split into `n` shards: LPT-balanced by `timings` when recorded, else round-robin"""
     if len(set(names)) != len(names):
         fail("duplicate test name")
@@ -343,7 +470,15 @@ def shards(names, n, timings=None):
     default_weight = values[mid] + values[(len(values) - 1) // 2]
     weights = {name: 2 * w for name, w in micros.items()}
     ordered = sorted(names, key=lambda name: (-weights.get(name, default_weight), name))
-    buckets = [[] for _ in range(n)]
+    # libtest starts cases alphabetically, so a very long test can start late.
+    # Reserve a worker job when that test alone outlasts the other jobs at
+    # full parallelism. Otherwise use ordinary longest-first packing.
+    if threads > 1 and n > 1 and len(names) >= n:
+        longest, *rest = ordered
+        other_work = sum(weights.get(name, default_weight) for name in rest)
+        if weights.get(longest, default_weight) * threads * (n - 1) >= other_work:
+            return [[longest], *shards(rest, n - 1, timings, threads=threads)]
+    buckets: list[list[str]] = [[] for _ in range(n)]
     loads = [0] * n
     for name in ordered:
         idx = min(range(n), key=lambda i: (loads[i], len(buckets[i]), i))
@@ -352,7 +487,11 @@ def shards(names, n, timings=None):
     return [sorted(bucket) for bucket in buckets]
 
 
-def parse_shard(part, shard, expected):
+def suite_shards(suite, names, n, timings):
+    return shards(names, n, timings, threads=SHARD_THREADS.get(suite, 1))
+
+
+def parse_shard(part: str, shard: str | None, expected: int) -> int:
     if shard is None:
         fail(f"{part} runs as shards: run {part} K/{expected}")
     try:
@@ -366,7 +505,7 @@ def parse_shard(part, shard, expected):
     return k
 
 
-def check_shard_args(extra):
+def check_shard_args(extra: list[str]) -> None:
     """Refuses a libtest argument that could change which tests a shard runs"""
     i = 0
     while i < len(extra):
@@ -381,41 +520,42 @@ def check_shard_args(extra):
                  f"it accepts: {', '.join(sorted(SHARD_FLAGS | SHARD_OPTIONS))}")
 
 
-def shard_names(part, suite):
+def shard_names(part: str, names: list[str]) -> list[str]:
     """Apply the hosted macOS exclusions before balancing, retaining the full libtest count."""
-    names = listed(suite)
     if part == "macos-tlc":
-        return [name for name in names if "metal" not in name and "real_rustc" not in name], len(names)
-    return names, len(names)
+        return [name for name in names if "metal" not in name and "real_rustc" not in name]
+    return names
 
 
-def run_shard(part, shard, extra):
+def run_shard(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     suite, n = SHARDED_PARTS[part]
     k = parse_shard(part, shard, n)
     check_shard_args(extra)
     threads = SHARD_THREADS.get(suite)
     if threads is not None and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
         extra = [*extra, f"--test-threads={threads}"]
-    names, total = shard_names(part, suite)
+    binary = listed(suite)
+    names = shard_names(part, binary.names)
     timings = load_timings(suite)
-    mine = shards(names, n, timings)[k - 1]
+    mine = suite_shards(suite, names, n, timings)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
     if not mine:
         fail(f"empty shard {shard}")
-    run_exact(suite, mine, total, extra)
+    if suite == "soundness_audit":
+        preview_audit(mine, full)
+    run_exact(binary, mine, extra)
 
 
-def run_exact(suite, names, total, extra):
-    """Runs exactly `names` of warpspec's `suite`, which holds `total` tests, and fails unless
-    libtest ran each of them and filtered out the rest"""
-    command = ["cargo", "test", "--locked", "-p", "warpspec", "--test", suite, "--", "--exact",
-               *names, *extra]
-    print(f"+ cargo test --locked -p warpspec --test {suite} -- --exact <{len(names)} tests> "
+def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
+    """Require libtest to run the selected tests and filter out the rest."""
+    suite, total = binary.suite, len(binary.names)
+    command = [str(binary.executable), "--exact", *names, *extra]
+    print(f"+ {binary.executable} --exact <{len(names)} tests> "
           + " ".join(extra), file=sys.stderr, flush=True)
-    env = dict(os.environ)
-    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
+    proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
                             bufsize=1)
     summaries = []
+    assert proc.stdout is not None
     for line in proc.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
@@ -435,11 +575,14 @@ def run_exact(suite, names, total, extra):
         sys.exit(status)
 
 
-def cli_shards():
-    """The suites of each `cli` shard, with every suite no other group runs in exactly one"""
+def cli_names():
+    """The integration suites no other group runs."""
     elsewhere = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
-    suites = [s for s in cli_suites() if s not in elsewhere]
-    return shards(suites, CLI_SHARDS, load_timings("cli"))
+    return [s for s in cli_suites() if s not in elsewhere]
+
+
+def cli_shards():
+    return shards(cli_names(), CLI_SHARDS, load_timings("cli"))
 
 
 def run_cli(shard, extra):
@@ -460,13 +603,13 @@ def run_cli(shard, extra):
             cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
 
 
-def run(part, shard, extra):
+def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     validate_groups()
     if part == "cli":
         run_cli(shard, extra)
         return
     if part in SHARDED_PARTS:
-        run_shard(part, shard, extra)
+        run_shard(part, shard, extra, full)
         return
     if shard is not None:
         fail(f"{part} is not sharded")
@@ -505,26 +648,30 @@ def run(part, shard, extra):
 def plan(part):
     """Prints the shards of a part and checks that every test is in exactly one"""
     validate_groups()
-    if part not in SHARDED_PARTS:
+    if part == "cli":
+        suite, n, names = part, CLI_SHARDS, cli_names()
+    elif part in SHARDED_PARTS:
+        suite, n = SHARDED_PARTS[part]
+        names = shard_names(part, listed(suite).names)
+    else:
         fail(f"{part} is not sharded")
-    suite, n = SHARDED_PARTS[part]
-    names, _ = shard_names(part, suite)
+    unit = "suites" if part == "cli" else "tests"
     timings = load_timings(suite)
     use_timings = bool(timings) and any(name in timings for name in names)
     default_weight = statistics.median(timings.values()) if use_timings else 0.0
-    split = shards(names, n, timings)
+    split = suite_shards(suite, names, n, timings)
     seen = [name for shard in split for name in shard]
     if sorted(seen) != names or len(set(seen)) != len(seen):
         fail(f"{suite}'s shards do not cover its {len(names)} tests exactly once")
     for k, shard in enumerate(split, 1):
         if use_timings:
             est = sum(timings.get(name, default_weight) for name in shard)
-            print(f"{suite} {k}/{len(split)}: {len(shard)} tests (~{est:.1f}s)")
+            print(f"{suite} {k}/{len(split)}: {len(shard)} {unit} (~{est:.1f}s)")
         else:
-            print(f"{suite} {k}/{len(split)}: {len(shard)} tests")
+            print(f"{suite} {k}/{len(split)}: {len(shard)} {unit}")
         for name in shard:
             print(f"  {name}")
-    print(f"{suite}: {len(names)} tests in {len(split)} shards, each in exactly one")
+    print(f"{suite}: {len(names)} {unit} in {len(split)} shards, each in exactly one")
 
 
 FAST_AUDIT = {
@@ -534,13 +681,14 @@ FAST_AUDIT = {
 }
 
 
-def run_fixed(suite, selected, extra):
-    names = listed(suite)
+def run_fixed(suite: str, selected: set[str], extra: list[str], full: bool = False) -> None:
+    binary = listed(suite)
+    names = binary.names
     missing = selected.difference(names)
     if missing:
         fail(f"no {suite} tests named {sorted(missing)}")
-    run_exact(suite, sorted(selected), len(names), extra)
     if suite == "soundness_audit":
+        preview_audit(sorted(selected), full)
         # select-audit requires a rule for each source module; libtest sees cfg and macros too
         modules = {p.stem for p in (ROOT / "tests" / suite).glob("*.rs")} - {"support"}
         if sys.platform != "linux":
@@ -549,6 +697,7 @@ def run_fixed(suite, selected, extra):
         missing = modules - {name.partition("::")[0] for name in names}
         if missing:
             fail(f"no compiled audit tests for {sorted(missing)}")
+    run_exact(binary, sorted(selected), extra)
 
 
 def audit_test_count(module):
@@ -578,14 +727,46 @@ def audit_matrix(modules):
         size = max(audit_test_count(module), len(recorded))
         tests += size
         duration += sum(recorded) + max(0, size - len(recorded)) * fallback
+    # Even a small selection may contain one case longer than a worker's
+    # wall-time budget. Leave another worker for the rest of the module.
+    longest = max((max(times) for times in costs.values() if times), default=0)
+    duration = max(duration, longest * SHARD_THREADS["soundness_audit"])
     n = max(1, min(limit, tests, math.ceil(duration / target)))
     print("audit_shards=" + json.dumps([f"{k}/{n}" for k in range(1, n + 1)]))
     print("audit_modules=" + json.dumps(requested))
 
 
-def audit(modules, shard=None):
-    names = listed("soundness_audit")
-    requested = set(Path(modules).read_text().splitlines())
+MAX_PR_TESTS = 200
+MAX_PR_TEST_SECONDS = 600
+AUDIT_COMMANDS = {"pre-push", "audit", "audit-modules", "affected-audit", "fast-audit"}
+
+
+def preview_audit(selected: list[str], full: bool) -> None:
+    timings = load_timings("soundness_audit")
+    fallback = statistics.median(timings.values()) if timings else 5.0
+    seconds = sum(timings.get(name, fallback) for name in selected)
+    estimated = sum(name not in timings for name in selected)
+    modules = sorted({name.partition("::")[0] for name in selected})
+    print(f"soundness_audit [{', '.join(modules) or 'none'}]: {len(selected)} tests, "
+          f"~{seconds:.0f}s serial ({estimated} unmeasured at {fallback:g}s each)",
+          file=sys.stderr, flush=True)
+    slow = [name for name in selected if timings.get(name, 0) > MAX_PR_TEST_SECONDS]
+    if (full or os.environ.get("WARPSPEC_ALLOW_LARGE_PR_AUDIT") == "1"
+            or os.environ.get("GITHUB_ACTIONS") == "true"):
+        return
+    command = f"python3 scripts/ci_tests.py audit-modules {shlex.join(modules)}"
+    override = ("To allow the original selection, append --full before any -- separator "
+                "or set WARPSPEC_ALLOW_LARGE_PR_AUDIT=1.")
+    if slow:
+        fail(f"tests over {MAX_PR_TEST_SECONDS}s: {', '.join(slow)}. "
+             f"Remove slow modules from:\n  {command}\n{override}")
+    if len(selected) > MAX_PR_TESTS:
+        parts = math.ceil(len(selected) / MAX_PR_TESTS)
+        fail(f"more than {MAX_PR_TESTS} tests. Narrow the modules or split the run "
+             f"(repeat for each shard):\n  {command} 1/{parts}\n{override}")
+
+
+def select_audit(names: list[str], requested: set[str], shard: str | None) -> list[str]:
     selected = sorted(n for n in names if n.partition("::")[0] in requested)
     missing = requested - {n.partition("::")[0] for n in selected}
     if missing:
@@ -597,32 +778,84 @@ def audit(modules, shard=None):
             fail(f"a shard is K/N, not {shard!r}")
         if n < 1 or not 1 <= k <= n:
             fail(f"no shard {k} of {n}")
-        mine = shards(selected, n, load_timings("soundness_audit"))[k - 1]
+        mine = suite_shards("soundness_audit", selected, n, load_timings("soundness_audit"))[k - 1]
         print(
             f"soundness_audit affected shard {k}/{n}: {len(mine)} of {len(selected)} selected tests",
             file=sys.stderr,
             flush=True,
         )
         selected = mine
-    if selected:
-        extra = [f"--test-threads={SHARD_THREADS['soundness_audit']}"]
-        run_exact("soundness_audit", selected, len(names), extra)
+    return selected
 
 
-def main(argv):
+def audit(requested: set[str], shard: str | None, full: bool, *,
+          pre_push_base: str | None = None) -> int:
+    binary = listed("soundness_audit") if requested else None
+    selected = select_audit(binary.names if binary else [], requested, shard)
+    preview_audit(selected, full)
+    if pre_push_base is not None:
+        subprocess.run(["just", "fmt-check", "clippy", "gates", pre_push_base,
+                        "touched-crates", pre_push_base], cwd=ROOT, check=True,
+                       env=dict(os.environ, WARPSPEC_PRE_PUSH_TARGET="1"))
+    if binary and selected:
+        run_exact(binary, selected, [f"--test-threads={SHARD_THREADS['soundness_audit']}"])
+    return len(selected)
+
+
+def head() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
+def local_audit(base: str, full: bool, pre_push: bool) -> None:
+    sha = head() if pre_push else None
+    modules = cargo("xtask", "select-audit", "--base", base, capture=True)
+    count = audit(set(modules.splitlines()), None, full, pre_push_base=base if pre_push else None)
+    if pre_push:
+        if sha != head():
+            fail("HEAD changed during pre-push. Run just pre-push again.")
+        print(f"Passed at {sha}: fmt, clippy, architecture, internal IDs, scripts, "
+              f"touched crates, audit policy, {count} affected audit tests")
+
+
+def main(argv: list[str]) -> None:
+    command = argv[0] if argv else ""
+    if command in AUDIT_COMMANDS or argv[:2] in (["run", "soundness_audit"], ["plan", "soundness_audit"]):
+        validate_audit(ROOT / "tests")
+    if command in AUDIT_COMMANDS or command in {"run", "plan"}:
+        with local_build():
+            dispatch(argv)
+    else:
+        dispatch(argv)
+
+
+def dispatch(argv: list[str]) -> None:
     args, extra = argv, []
     if "--" in argv:
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
+    full = args[-1:] == ["--full"]
+    if full:
+        if args[0] not in AUDIT_COMMANDS and args[:2] != ["run", "soundness_audit"]:
+            fail("--full applies only to audit runs")
+        args = args[:-1]
     match args:
+        case ["--help"] | ["-h"] if not extra:
+            print(__doc__)
+        case ["validate"] if not extra:
+            validate()
         case ["audit-matrix", modules] if not extra:
             audit_matrix(modules)
         case ["fast-audit"] if not extra:
-            run_fixed("soundness_audit", FAST_AUDIT, [])
+            run_fixed("soundness_audit", FAST_AUDIT, [], full)
+        case ["pre-push" | "audit", base] if not extra:
+            local_audit(base, full, args[0] == "pre-push")
+        case ["audit-modules", *requested] if requested and not extra:
+            shard = requested.pop() if len(requested) > 1 and "/" in requested[-1] else None
+            audit(set(requested), shard, full)
         case ["affected-audit", modules] if not extra:
-            audit(modules)
+            audit(set(Path(modules).read_text().splitlines()), None, full)
         case ["affected-audit", modules, shard] if not extra:
-            audit(modules, shard)
+            audit(set(Path(modules).read_text().splitlines()), shard, full)
         case ["matrix"] if not extra:
             matrix()
         case ["matrix", "--include-soundness"] if not extra:
@@ -638,9 +871,9 @@ def main(argv):
         case ["windows-matrix", "--pull-request"] if not extra:
             windows_matrix(pull_request=True)
         case ["run", part]:
-            run(part, None, extra)
+            run(part, None, extra, full)
         case ["run", part, shard]:
-            run(part, shard, extra)
+            run(part, shard, extra, full)
         case ["plan", suite] if not extra:
             plan(suite)
         case _:
