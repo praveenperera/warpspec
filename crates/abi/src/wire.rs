@@ -1,4 +1,6 @@
 //! The private runner protocol, shared by native and subprocess checks
+mod canonical;
+pub mod envelope;
 pub mod observe;
 use crate::check_order::{ReplayCheck, ViolatedCheck};
 use crate::{
@@ -2953,6 +2955,30 @@ pub mod claim {
         /// Successors in generation order
         pub emissions: Vec<Emission>,
     }
+
+    impl Expansion {
+        /// The emissions the search admitted or pruned, and how the row ends after them
+        pub fn settled(&self) -> (&[Emission], RowEnding<'_>) {
+            match self.emissions.split_last() {
+                Some((last, settled)) if last.candidate.admission == Admission::BeforeInsertion => {
+                    (settled, RowEnding::Raised(last))
+                }
+                _ => (&self.emissions, RowEnding::Settled),
+            }
+        }
+    }
+
+    /// How the emissions of a row end
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RowEnding<'a> {
+        /// Every emission was admitted or pruned, whatever a later check made of the last one
+        Settled,
+        /// A constraint or the VIEW raised on this last emission before the state had a
+        /// fingerprint. TLC counts the state as generated and stops there, so the state is no
+        /// node or step of the search
+        Raised(&'a Emission),
+    }
+
     /// How this expansion is charged
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(
@@ -3116,6 +3142,22 @@ pub mod claim {
         /// No emissions
         Deadlock,
     }
+
+    impl ExpansionFault {
+        /// The VIEW raised on the `state` that `occurrence` generated: the emission the row
+        /// ends with, and the failure, which holds of no other emission
+        pub fn view(occurrence: Occurrence, state: Vec<u64>, fault: Fault) -> (Emission, Self) {
+            let emission = Emission {
+                occurrence,
+                candidate: Candidate {
+                    state,
+                    admission: Admission::BeforeInsertion,
+                },
+            };
+            (emission, Self::Check(SuccessorCheck::View { fault }))
+        }
+    }
+
     /// A failed breadth-first expansion backed by a [`StopPath`]
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -3338,9 +3380,7 @@ pub mod claim {
             }
             // serde's buffered enum payloads accept positional structs and numeric tags.
             // compare shapes after typed parsing (which also rejects duplicate fields)
-            let input: serde_json::Value =
-                serde_json::from_slice(bytes).map_err(ClaimError::Malformed)?;
-            if serde_json::to_value(&record).map_err(ClaimError::Malformed)? != input {
+            if !super::canonical::spells(bytes, &record) {
                 return Err(ClaimError::Malformed(serde::de::Error::custom(
                     "noncanonical claim shape",
                 )));

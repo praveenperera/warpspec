@@ -1138,25 +1138,33 @@ impl HostExit {
         self.checkpoint.as_ref()
     }
 
-    /// Keep the inner JSON intact so duplicate keys cannot disappear in a JSON value
+    /// The envelope as one message, its claim kept as text
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let registers = match &self.registers {
-            Registers::Unchanged {} => json!({"kind":"unchanged"}),
-            Registers::Unavailable {} => json!({"kind":"unavailable"}),
-            Registers::Recorded { entries } => json!({"kind":"recorded","entries":entries}),
-        };
-        let seen_states = match &self.seen_states {
-            SeenStates::Recorded { states } => json!({"kind":"recorded","states":states}),
-            SeenStates::Verify {} => json!({"kind":"verify"}),
-            SeenStates::NotTracked {} => json!({"kind":"not_tracked"}),
-            SeenStates::Unavailable {} => json!({"kind":"unavailable"}),
-        };
-        let walk_fault = self.walk_fault.as_ref().map(|f| json!({
-            "which": f.which, "behavior": f.behavior, "generated": f.generated,
-        }));
-        Ok(serde_json::to_vec(
-            &json!({"version":HOST_VERSION,"index":self.index,"liveness":self.liveness,"claim":serde_json::to_string(&self.claim)?,"registers":registers,"seen_states":seen_states,"arena":self.arena,"checkpoint":self.checkpoint,"walk_fault":walk_fault}),
-        )?)
+        use warpspec_abi::wire::envelope::{self, Envelope};
+        Ok(serde_json::to_vec(&Envelope {
+            version: HOST_VERSION,
+            index: self.index,
+            liveness: self.liveness.as_ref(),
+            claim: &serde_json::to_string(&self.claim)?,
+            registers: match &self.registers {
+                Registers::Unchanged {} => envelope::Registers::Unchanged {},
+                Registers::Recorded { entries } => envelope::Registers::Recorded { entries },
+                Registers::Unavailable {} => envelope::Registers::Unavailable {},
+            },
+            seen_states: match &self.seen_states {
+                SeenStates::Recorded { states } => envelope::SeenStates::Recorded { states },
+                SeenStates::Verify {} => envelope::SeenStates::Verify {},
+                SeenStates::NotTracked {} => envelope::SeenStates::NotTracked {},
+                SeenStates::Unavailable {} => envelope::SeenStates::Unavailable {},
+            },
+            arena: self.arena.as_deref(),
+            checkpoint: self.checkpoint.as_ref(),
+            walk_fault: self.walk_fault.as_ref().map(|f| envelope::WalkFault {
+                which: &f.which,
+                behavior: f.behavior,
+                generated: f.generated,
+            }),
+        })?)
     }
 }
 
