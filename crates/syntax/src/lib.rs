@@ -1,3 +1,10 @@
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns,
+    clippy::unneeded_field_pattern
+)]
+
 //! A TLA+ front end in Rust, with no Java at run time: a port of SANY, the parser and
 //! semantic analyzer of the TLA+ tools
 //!

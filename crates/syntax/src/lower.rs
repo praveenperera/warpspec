@@ -1125,7 +1125,7 @@ impl Module {
                 .enumerate()
                 .filter_map(|(i, d)| match d {
                     Decl::Sym { name, .. } => Some((name.as_str(), i)),
-                    _ => None,
+                    Decl::Instance { .. } => None,
                 })
                 .collect();
             self.instance_order = self
