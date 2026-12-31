@@ -27,6 +27,7 @@ to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue ru
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
   ci_tests.py validate                      checks CI wiring, timings and audit skip policy
+  ci_tests.py fast-local [--base REF] [--paths PATH ...] [--dry-run] [--force]
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
   ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
@@ -46,6 +47,8 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
 Append --full before any -- separator to allow a large local audit selection.
 """
 
+import argparse
+import hashlib
 import json
 import math
 import os
@@ -105,6 +108,7 @@ SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"
 # audit tests can each build an optimized host, so leave room for two
 # builds on a 16 GB runner rather than starting one per CPU
 SHARD_THREADS = {"check": 1, "soundness_audit": 2}
+NO_IGNORED = ("soundness_audit", "tlc")
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
@@ -203,6 +207,13 @@ def validate_workflow(source):
     """Check the job dependencies in ci.yml's single-line needs lists."""
     blocks = re.split(r"^  ([\w-]+):$", source.split("\njobs:\n", 1)[-1], flags=re.M)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
+    for line in source.splitlines():
+        if re.search(r"--(?:skip|ignored)\b", line):
+            if line == "  SKIP_SLOW: --skip real_rustc":
+                continue
+            if line not in jobs.get("macos", "").splitlines() or not re.fullmatch(
+                    r" +cargo test .+ -- --skip metal(?: \$SKIP_SLOW(?: --test-threads=1)?)?", line):
+                fail(f"unexpected test exclusion: {line.strip()}")
 
     def needs(job):
         match = re.search(r"^    needs: (.+)$", jobs[job], re.M)
@@ -213,6 +224,8 @@ def validate_workflow(source):
     for job in jobs.keys() - {"preflight", "choose-runner", "ci-required"}:
         if "preflight" not in needs(job):
             fail(f"{job} must depend on preflight")
+        if "    strategy:\n" in jobs[job] and "      fail-fast: false\n" not in jobs[job]:
+            fail(f"{job} must let independent shards finish")
     expected = jobs.keys() - {"ci-required"}
     if sorted(needs("ci-required")) != sorted(expected):
         fail("ci-required must require every other job exactly once")
@@ -223,18 +236,22 @@ def validate_workflow(source):
         fail("ci-required must always check every job for success")
 
 
-def validate_audit(root):
-    """Catch ignored audit cases before compiling, including conditional attributes."""
+def validate_audit(root: Path) -> None:
+    """Check suites that prohibit ignored tests before compiling their binaries."""
     pattern = re.compile(r"#\s*!?\s*\[\s*(?:cfg_attr\s*\([^\]]*,\s*)?ignore\b")
-    for path in [root / "soundness_audit.rs", *sorted((root / "soundness_audit").rglob("*.rs"))]:
-        if match := pattern.search(path.read_text()):
-            line = match.string.count("\n", 0, match.start()) + 1
-            fail(f"{path}:{line}: remove #[ignore] from soundness_audit")
+    for suite in NO_IGNORED:
+        sources = [root / f"{suite}.rs", *sorted((root / suite).rglob("*.rs"))]
+        for path in sources:
+            if not path.is_file():
+                fail(f"missing test source {path}")
+            if match := pattern.search(path.read_text()):
+                line = match.string.count("\n", 0, match.start()) + 1
+                fail(f"{path}:{line}: remove #[ignore] from {suite}")
 
 
 def validate():
     validate_groups()
-    for suite in ("check", "cli", "soundness_audit"):
+    for suite in ("check", "cli", "soundness_audit", "windows-tlc"):
         if not load_timings(suite):
             fail(f"missing timings for {suite}")
     validate_audit(ROOT / "tests")
@@ -297,6 +314,15 @@ def audit_summary(directory, sha, ids):
         fail("invalid, failed or missing audit results")
 
 
+def check_jobs(parts):
+    seen = set()
+    for job in parts:
+        key = job["part"], job.get("shard", "")
+        if key in seen:
+            fail(f"duplicate job for {job['name']}")
+        seen.add(key)
+
+
 def matrix(include_soundness=False, soundness_only=False, ids=""):
     validate_groups()
     parts = []
@@ -330,6 +356,7 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
                 saved_cli = True
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
                               "cache": "cli", "save": save})
+    check_jobs(parts)
     print("matrix=" + json.dumps({"include": parts}, separators=(",", ":")))
 
 
@@ -343,13 +370,17 @@ def windows_matrix(pull_request=False):
         for k in range(1, WINDOWS_TLC_SHARDS + 1):
             shard = f"{k}/{WINDOWS_TLC_SHARDS}"
             parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
+    check_jobs(parts)
     print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
 
 
 @contextmanager
 def private_target() -> Iterator[Path]:
     """Reuse one warm target only while holding its lock through the last test."""
-    parent = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve()
+    parent = ROOT / "target"
+    if shared := os.environ.get("CARGO_TARGET_DIR"):
+        tree = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
+        parent = Path(shared).resolve() / f"warpspec-{tree}"
     parent.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
         import fcntl
@@ -369,9 +400,9 @@ def private_target() -> Iterator[Path]:
 
 
 @contextmanager
-def local_build() -> Iterator[None]:
+def local_build(*, local: bool = False) -> Iterator[None]:
     """Keep the CLI embedded by CARGO_BIN_EXE_warpspec private until tests exit."""
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    if not local and os.environ.get("GITHUB_ACTIONS") == "true":
         # The workflows already give each job its own checkout and cache.
         yield
         return
@@ -417,7 +448,7 @@ def listed(suite: str) -> TestBinary:
     names = inventory()
     if not names:
         fail(f"{suite} lists no tests")
-    if suite in {"soundness_audit", "tlc"} and (ignored := inventory("--ignored")):
+    if suite in NO_IGNORED and (ignored := inventory("--ignored")):
         fail(f"ignored {suite} tests: {', '.join(ignored)}")
     return TestBinary(suite, binary, names)
 
@@ -491,6 +522,10 @@ def suite_shards(suite, names, n, timings):
     return shards(names, n, timings, threads=SHARD_THREADS.get(suite, 1))
 
 
+def part_timings(part: str) -> dict[str, float]:
+    return load_timings("tlc" if part == "macos-tlc" else part)
+
+
 def parse_shard(part: str, shard: str | None, expected: int) -> int:
     if shard is None:
         fail(f"{part} runs as shards: run {part} K/{expected}")
@@ -536,7 +571,7 @@ def run_shard(part: str, shard: str | None, extra: list[str], full: bool) -> Non
         extra = [*extra, f"--test-threads={threads}"]
     binary = listed(suite)
     names = shard_names(part, binary.names)
-    timings = load_timings(suite)
+    timings = part_timings(part)
     mine = suite_shards(suite, names, n, timings)[k - 1]
     print(f"{suite} shard {k}/{n}: {len(mine)} of {len(names)} tests", file=sys.stderr, flush=True)
     if not mine:
@@ -546,12 +581,7 @@ def run_shard(part: str, shard: str | None, extra: list[str], full: bool) -> Non
     run_exact(binary, mine, extra)
 
 
-def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
-    """Require libtest to run the selected tests and filter out the rest."""
-    suite, total = binary.suite, len(binary.names)
-    command = [str(binary.executable), "--exact", *names, *extra]
-    print(f"+ {binary.executable} --exact <{len(names)} tests> "
-          + " ".join(extra), file=sys.stderr, flush=True)
+def libtest_results(command):
     proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
                             bufsize=1)
     summaries = []
@@ -561,7 +591,16 @@ def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
         sys.stdout.flush()
         if m := SUMMARY.match(line):
             summaries.append(tuple(int(x) for x in m.groups()))
-    status = proc.wait()
+    return proc.wait(), summaries
+
+
+def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
+    """Require libtest to run the selected tests and filter out the rest."""
+    suite, total = binary.suite, len(binary.names)
+    command = [str(binary.executable), "--exact", *names, *extra]
+    print(f"+ {binary.executable} --exact <{len(names)} tests> "
+          + " ".join(extra), file=sys.stderr, flush=True)
+    status, summaries = libtest_results(command)
     if len(summaries) != 1:
         fail(f"{suite} printed {len(summaries)} test summaries, not 1 (exit {status})")
     passed, failed, ignored, filtered = summaries[0]
@@ -569,7 +608,7 @@ def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
     if (ran, filtered) != (len(names), total - len(names)):
         fail(f"{suite} was given {len(names)} of {total} tests, but libtest ran {ran} and "
              f"filtered out {filtered}")
-    if suite in {"soundness_audit", "tlc"} and ignored:
+    if suite in NO_IGNORED and ignored:
         fail(f"{ignored} ignored {suite} tests")
     if status != 0:
         sys.exit(status)
@@ -586,6 +625,7 @@ def cli_shards():
 
 
 def run_cli(shard, extra):
+    check_shard_args(extra)
     k = parse_shard("cli", shard, CLI_SHARDS)
     suites = cli_shards()[k - 1]
     print(f"cli shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
@@ -656,7 +696,7 @@ def plan(part):
     else:
         fail(f"{part} is not sharded")
     unit = "suites" if part == "cli" else "tests"
-    timings = load_timings(suite)
+    timings = part_timings(part)
     use_timings = bool(timings) and any(name in timings for name in names)
     default_weight = statistics.median(timings.values()) if use_timings else 0.0
     split = suite_shards(suite, names, n, timings)
@@ -817,11 +857,232 @@ def local_audit(base: str, full: bool, pre_push: bool) -> None:
               f"touched crates, audit policy, {count} affected audit tests")
 
 
+@dataclass(frozen=True)
+class Check:
+    name: str
+    owner: str
+    command: tuple[str, ...]
+
+    def failure(self, code: int) -> None:
+        repro = shlex.join(self.command)
+        print(json.dumps(dict(check=self.name, owner=self.owner, exit=code, repro=repro)),
+              file=sys.stderr, flush=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            message = f"{self.name} failed ({code}) in {self.owner}. Reproduce with {repro}"
+            escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error::{escaped}", flush=True)
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                with Path(summary).open("a", encoding="utf-8") as output:
+                    print(f"### {self.name} failed in {self.owner}\n\n    {repro}\n", file=output)
+
+
+def git(*args: str) -> bytes:
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def git_paths(*args: str) -> set[str]:
+    return {os.fsdecode(p) for p in git(*args).split(b"\0") if p}
+
+
+def snapshot(base: str) -> tuple[set[str], str]:
+    revision = head()
+    diff = ("diff", "--name-only", "--no-renames", "-z")
+    committed = git_paths(*diff, f"{base}...{revision}", "--")
+    dirty = (git_paths(*diff, "--cached", "--") | git_paths(*diff, "--")
+             | git_paths("ls-files", "-z", "--others", "--exclude-standard"))
+    digest = hashlib.sha256(git("ls-files", "--stage", "-z"))
+    digest.update(json.dumps([revision, base, sorted(committed)]).encode())
+    for name in sorted(dirty):
+        path = ROOT / name
+        if path.is_file():
+            state = (path.stat().st_mode, hashlib.sha256(path.read_bytes()).hexdigest())
+        else:
+            state = None
+        digest.update(json.dumps([name, state]).encode())
+    return committed | dirty, digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class CargoTarget:
+    root: Path
+    flags: tuple[str, ...]
+
+    @property
+    def suite(self) -> str | None:
+        return self.flags[1] if self.flags[0] == "--test" else None
+
+
+def cargo_target(path: Path) -> CargoTarget | None:
+    parts = path.parts
+    if not parts or path.suffix == ".md":
+        return None
+    if parts[0] == "crates" and len(parts) >= 3:
+        root = Path(*parts[:2])
+    elif parts[0] == "xtask":
+        root = Path("xtask/fetch-corpus" if parts[1:2] == ("fetch-corpus",) else "xtask")
+    elif parts[0] in {"src", "tests", "build.rs", "Cargo.toml", "Cargo.lock"}:
+        root = Path(".")
+    else:
+        return None
+    relative = path.relative_to(root).parts
+    if relative[:1] == ("tests",) and len(relative) >= 2:
+        suite = Path(relative[1]).stem
+        if (ROOT / root / "tests" / f"{suite}.rs").is_file():
+            return CargoTarget(root, ("--test", suite))
+    binary = relative[:2] in {("src", "main.rs"), ("src", "bin")}
+    if binary or not (ROOT / root / "src/lib.rs").is_file():
+        return CargoTarget(root, ("--bins",))
+    return CargoTarget(root, ("--lib",))
+
+
+def impact(paths: set[str]) -> Iterator[Check]:
+    import tomllib
+
+    if any(p.startswith("scripts/") for p in paths):
+        yield Check("scripts", "scripts/", ("python3", "-m", "unittest", "discover", "-s", "scripts"))
+    workflows = sorted(p for p in paths if p.startswith(".github/workflows/")
+                       and p.endswith((".yml", ".yaml")) and (ROOT / p).is_file())
+    if workflows:
+        yield Check("actionlint", ".github/workflows/", ("actionlint", *workflows))
+    yield Check("check-arch", "xtask/", ("cargo", "xtask", "check-arch"))
+    yield Check("check-internal-ids", "xtask/", ("cargo", "xtask", "check-internal-ids",
+                                                "--include-untracked"))
+    targets: dict[CargoTarget, list[Path]] = {}
+    for name in sorted(paths):
+        path = Path(name)
+        if target := cargo_target(path):
+            targets.setdefault(target, []).append(path)
+    for target, files in targets.items():
+        manifest = target.root / "Cargo.toml"
+        if not (ROOT / manifest).is_file():
+            continue
+        try:
+            package = tomllib.loads((ROOT / manifest).read_text())["package"]["name"]
+        except (ValueError, KeyError, TypeError):
+            yield Check("manifest", str(manifest), ("cargo", "metadata", "--locked", "--no-deps",
+                                                    "--format-version", "1", "--manifest-path", str(manifest)))
+            continue
+        args = ("--locked", "--manifest-path", str(manifest), "-p", package, *target.flags)
+        if package == "warpspec-host":
+            args += ("--features", "dynamic,lean")
+        owner = str(target.root) if target.root != Path(".") else "src/"
+        if target.suite:
+            owner = str(target.root / "tests" / target.suite)
+        yield Check("clippy", owner, ("cargo", "clippy", *args, "--", "-D", "warnings"))
+        if package == "warpspec" and target.suite == "soundness_audit":
+            modules = {Path(p.parts[2]).stem for p in files if len(p.parts) >= 3}
+            modules -= {"support", "fixtures"}
+            if modules:
+                yield Check("audit", owner, ("python3", "scripts/ci_tests.py", "audit-modules",
+                                              *sorted(modules)))
+            if not modules or any(len(p.parts) == 2 or p.parts[2] in {"support.rs", "fixtures"}
+                                  for p in files):
+                yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
+            continue
+        if package in {"warpspec-metal", "warpspec-cuda"} or target.suite in GPU_ONLY_SUITES:
+            continue
+        filters = ()
+        if target.flags == ("--lib",):
+            if package == "warpspec-gen":
+                specialize = all("specialize" in p.parts or p.name == "specialize.rs" for p in files)
+                filters = ("pipeline::specialize::" if specialize else "pipeline::",)
+            elif package == "warpspec-interp":
+                filters = ("eval::", "closure")
+        elif package == "warpspec" and target.suite == "check":
+            filters = ("--exact", "orbit_liveness_flag_is_unknown")
+        elif package == "warpspec" and target.suite == "tlc":
+            filters = ("--exact", "a_cfg_tlc_cannot_read_stops_it_before_sany")
+        yield Check("test", owner, ("cargo", "test", *args, "--", *filters))
+
+
+def run_checks(checks: list[Check]) -> bool:
+    passed = True
+    for check in checks:
+        print("+ " + shlex.join(check.command), file=sys.stderr, flush=True)
+        try:
+            if check.command[:2] == ("python3", "scripts/ci_tests.py"):
+                dispatch(list(check.command[2:]))
+            elif check.name == "test" and check.command[-1] != "--":
+                status, summaries = libtest_results(check.command)
+                if status:
+                    raise subprocess.CalledProcessError(status, check.command)
+                if not any(passed for passed, _, _, _ in summaries):
+                    fail(f"no tests passed for {check.owner}")
+            else:
+                subprocess.run(check.command, cwd=ROOT, check=True)
+        except subprocess.CalledProcessError as error:
+            check.failure(error.returncode)
+        except SystemExit as error:
+            check.failure(int(error.code or 1))
+        except (OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            check.failure(1)
+        else:
+            continue
+        passed = False
+    return passed
+
+
+def fingerprint(tree: str, paths: set[str], checks: list[Check]) -> str | None:
+    digest = hashlib.sha256()
+    env = {k: v for k, v in os.environ.items()
+           if k.startswith(("CARGO_", "RUST", "WARPSPEC_", "TLA2TOOLS_", "PYTHON"))}
+    digest.update(json.dumps([tree, sorted(paths), [c.command for c in checks], sys.version, env],
+                             sort_keys=True).encode())
+    versions = [("rustc", "-vV"), ("cargo", "--version")]
+    if any(c.name == "clippy" for c in checks):
+        versions.append(("cargo", "clippy", "--version"))
+    if any(c.name == "actionlint" for c in checks):
+        versions.append(("actionlint", "-version"))
+    for command in versions:
+        try:
+            digest.update(subprocess.check_output(command, cwd=ROOT))
+        except (OSError, subprocess.CalledProcessError):
+            return None
+    return digest.hexdigest()
+
+
+def fast_local(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="ci_tests.py fast-local")
+    parser.add_argument("--base", default="origin/master")
+    parser.add_argument("--paths", nargs="+")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    options = parser.parse_args(argv)
+    changed, tree = snapshot(options.base)
+    paths = set(options.paths) if options.paths else changed
+    preflight = Check("preflight", "scripts/ci_tests.py", ("python3", "scripts/ci_tests.py", "validate"))
+    checks = list(impact(paths))
+    if options.dry_run:
+        for check in [preflight, *checks]:
+            print(f"{check.owner}  {shlex.join(check.command)}")
+        return
+    with local_build(local=True):
+        stamp = Path(os.environ["CARGO_TARGET_DIR"]) / "fast-local.sha256"
+        key = fingerprint(tree, paths, checks)
+        if key and not options.force and stamp.is_file() and stamp.read_text() == key:
+            print("fast-local: reused (unchanged)")
+            return
+        stamp.unlink(missing_ok=True)
+        valid = run_checks([preflight])
+        if not valid:
+            checks = [c for c in checks if c.name not in {"test", "audit", "fast-audit"}]
+        if not run_checks(checks) or not valid:
+            sys.exit(1)
+        if snapshot(options.base)[1] != tree:
+            fail("inputs changed during fast-local, rerun the checks")
+        if key:
+            stamp.write_text(key)
+        print(f"fast-local: passed {len(checks) + 1} checks")
+
+
 def main(argv: list[str]) -> None:
     command = argv[0] if argv else ""
-    if command in AUDIT_COMMANDS or argv[:2] in (["run", "soundness_audit"], ["plan", "soundness_audit"]):
-        validate_audit(ROOT / "tests")
+    if command == "fast-local":
+        fast_local(argv[1:])
+        return
     if command in AUDIT_COMMANDS or command in {"run", "plan"}:
+        validate_audit(ROOT / "tests")
         with local_build():
             dispatch(argv)
     else:
@@ -881,8 +1142,44 @@ def dispatch(argv: list[str]) -> None:
             sys.exit(2)
 
 
-if __name__ == "__main__":
+def ci_check(argv: list[str]) -> Check:
+    label = " ".join(argv[:3])
+    repro = list(argv)
+    owner = "scripts/ci_tests.py"
+    match argv:
+        case ["run", part, *_]:
+            if part in SHARDED_PARTS:
+                owner = f"tests/{SHARDED_PARTS[part][0]}.rs"
+            elif part == "windows-tlc-smoke":
+                owner = "tests/tlc.rs"
+            elif part in CRATE_JOBS:
+                owner = ", ".join(CRATE_JOBS[part])
+            elif part in {"crates", "xtask"}:
+                owner = part + "/"
+            else:
+                owner = "tests/" + ", ".join(CLI_JOBS.get(part, ("CLI",)))
+            if part == "soundness_audit" and "--full" not in repro:
+                repro.insert(repro.index("--") if "--" in repro else len(repro), "--full")
+        case ["affected-audit", modules, *shard]:
+            owner = "tests/soundness_audit/"
+            if Path(modules).is_file():
+                repro = ["audit-modules", *Path(modules).read_text().splitlines(), *shard, "--full"]
+        case ["fast-audit"]:
+            owner = "tests/soundness_audit/"
+    return Check(label, owner, ("python3", "scripts/ci_tests.py", *repro))
+
+
+def entrypoint(argv: list[str]) -> None:
     try:
-        main(sys.argv[1:])
-    except subprocess.CalledProcessError as e:
-        sys.exit(e.returncode or 1)
+        main(argv)
+    except (Exception, SystemExit) as error:
+        code = error.code if isinstance(error, SystemExit) else getattr(error, "returncode", 1)
+        if code and os.environ.get("GITHUB_ACTIONS") == "true" and argv[:1] != ["fast-local"]:
+            ci_check(argv).failure(code)
+        if isinstance(error, subprocess.CalledProcessError):
+            sys.exit(code or 1)
+        raise
+
+
+if __name__ == "__main__":
+    entrypoint(sys.argv[1:])

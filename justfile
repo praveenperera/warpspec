@@ -18,6 +18,11 @@ clippy:
     cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
     cargo clippy --locked --manifest-path xtask/fetch-corpus/Cargo.toml --all-targets -- -D warnings
 
+# Run incremental checks for the current diff
+[positional-arguments]
+fast-check *args:
+    python3 scripts/ci_tests.py fast-local "$@"
+
 # Run fast static and script gates (mirrors CI lint job)
 gates base="origin/master":
     #!/usr/bin/env bash

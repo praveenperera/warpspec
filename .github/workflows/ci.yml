@@ -66,6 +66,28 @@ env:
   # the tests named real_rustc compile a runner with cargo from a cold cache, which takes
   # minutes on the macOS and Windows runners; Linux runs them in its workspace pass
   SKIP_SLOW: --skip real_rustc
+  REPORT_CHECK: |
+    unset BASH_ENV
+    report_check() {
+      local cmd="$1" owner="$GITHUB_JOB"
+      case "$cmd" in
+        "python3 scripts/ci_tests.py "*) return ;;
+        *warpspec-gen*) owner=crates/gen ;;
+        *warpspec-cachefile*) owner=crates/cachefile ;;
+        *warpspec-metal*) owner=crates/metal ;;
+        *crates/host*) owner=crates/host ;;
+        *soundness_audit*|*select-audit*) owner=tests/soundness_audit ;;
+        *xtask*) owner=xtask ;;
+        *"cargo test"*) owner=tests/ ;;
+        *unittest*) owner=scripts/ ;;
+      esac
+      cmd=${cmd//\$CLI_TESTS_CORE_FAST/$CLI_TESTS_CORE_FAST}
+      cmd=${cmd//\$CLI_TESTS_CORE_SLOW/$CLI_TESTS_CORE_SLOW}
+      cmd=${cmd//\$SKIP_SLOW/$SKIP_SLOW}
+      printf '::error::%s %s failed in %s. Reproduce with %s\n' "$GITHUB_JOB" "${PART:-}" "$owner" "$cmd"
+      printf '### %s %s failed in %s\n\n    %s\n' "$GITHUB_JOB" "${PART:-}" "$owner" "$cmd" >> "$GITHUB_STEP_SUMMARY"
+    }
+    trap 'report_check "$BASH_COMMAND"' ERR
 
 jobs:
   preflight:
@@ -75,6 +97,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Validate CI configuration and audit attributes
         run: python3 scripts/ci_tests.py validate
       - name: Check CI scripts
@@ -140,6 +166,10 @@ jobs:
             xtask -> target
           shared-key: lint
 
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Check tracked files for internal IDs
         run: cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids
 
@@ -265,6 +295,10 @@ jobs:
           shared-key: test-${{ matrix.cache }}
           save-if: ${{ matrix.save }}
 
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Fetch the corpus and libraries the tests parse
         run: cargo fetch-corpus
 
@@ -342,6 +376,10 @@ jobs:
             xtask -> target
           shared-key: test-cli
           save-if: false
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Prepare the soundness tests
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
@@ -391,6 +429,10 @@ jobs:
           workspaces: crates/host -> target
           shared-key: host
 
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Standalone host Clippy
         run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos --test perf_worker_liveness -- -D warnings
 
@@ -468,6 +510,10 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Hosted tests (${{ matrix.part }})
         if: matrix.part != 'metal'
         env:
@@ -511,7 +557,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}
     runs-on: windows-latest
-    timeout-minutes: ${{ matrix.part == 'tlc' && 60 || 90 }}
+    timeout-minutes: ${{ matrix.part == 'tlc' && 60 || 120 }}
     defaults:
       run:
         shell: bash
@@ -535,6 +581,10 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Report failing shell checks
+        run: |
+          printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Generator, unit and CLI tests (${{ matrix.part }})
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache

@@ -45,6 +45,12 @@ Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar
 
 ## Checking a change before handoff
 
+Use `just fast-check` for incremental feedback. It runs the architecture and
+internal-ID checks, then checks the packages, scripts and workflows selected
+from the diff. Use `just fast-check --dry-run` to inspect the commands and
+`just fast-check --force` to repeat a successful run. See
+[Fast feedback](../docs/fast-feedback.md) for scope, reuse and shard commands.
+
 Changes to `xtask/fetch-corpus` run formatting and Clippy with that tool’s own manifest.
 
 `cargo xtask verify handoff` maps each file changed since `--base` (default `origin/master`,
@@ -381,7 +387,8 @@ separate workspaces and run their assigned tests without local size limits.
 
 Use the script for parallel local shards. Each job owns its Cargo target,
 intermediate outputs and test cache until it exits. On POSIX one job can reuse
-the locked `local-tests` directory under `CARGO_TARGET_DIR` (default `target`).
+the locked `target/local-tests` directory. With an explicit `CARGO_TARGET_DIR`,
+each worktree has its own subdirectory there.
 Concurrent jobs and other platforms use temporary directories there. Shards
 list and execute the same prebuilt test binary. For parallel Cargo commands
 outside the script, give each job its own target and build directories.
