@@ -60,13 +60,18 @@ class WindowsShards(unittest.TestCase):
             ci.main(["matrix"])
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "cli", "cache_eviction", "widen", "xtask",
+                         ["crates", *["cli"] * 4, "cache_eviction", "widen", "xtask",
                           *["check"] * 8, *["tlc"] * 3])
+        cli = [job for job in jobs if job["part"] == "cli"]
+        self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
+        self.assertEqual([job["name"] for job in jobs if job["cache"] == "cli" and job["save"]],
+                         ["cli 1/4"])
         suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen",
                   "cross_product", "upgrade", "cuda_matrix", "metal_matrix"]
         with patch.object(ci, "test_targets", return_value=suites), \
                 patch.object(ci, "cargo") as cargo:
-            ci.main(["run", "cli"])
+            with redirect_stderr(io.StringIO()):
+                ci.main(["run", "cli", "1/4"])
             cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
                                           "--test", "alias")
             for job, suites in [("widen", ["widen", "cross_product"]),
@@ -78,6 +83,30 @@ class WindowsShards(unittest.TestCase):
                 self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
                 if job == "cache_eviction":
                     self.assertIn("--test-threads=1", calls[0].args)
+
+    def test_cli_shards_run_every_other_suite_once(self):
+        elsewhere = {"check", "tlc", "soundness_audit", "cache_eviction", "upgrade", "widen",
+                     "cross_product", "cuda_matrix", "metal_matrix"}
+        suites = sorted(p.stem for p in (ci.ROOT / "tests").glob("*.rs"))
+        recorded = set(ci.load_timings("cli"))
+        self.assertLessEqual(recorded, set(suites) - elsewhere)
+        suites = sorted([*suites, "a_new_suite"])
+        ran, bins = [], 0
+        with patch.object(ci, "test_targets", return_value=suites), \
+                patch.object(ci, "cargo") as cargo, redirect_stderr(io.StringIO()):
+            for k in range(1, 5):
+                cargo.reset_mock()
+                ci.main(["run", "cli", f"{k}/4"])
+                cargo.assert_called_once()
+                args = list(cargo.call_args.args)
+                self.assertIn("--test", args)
+                bins += args.count("--bins")
+                ran += [args[i + 1] for i, arg in enumerate(args) if arg == "--test"]
+            for shard in ([], ["5/4"], ["1/3"]):
+                with self.assertRaises(SystemExit):
+                    ci.main(["run", "cli", *shard])
+        self.assertEqual(sorted(ran), sorted(set(suites) - elsewhere))
+        self.assertEqual(bins, 1)
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
         core, *jobs = self.matrix()

@@ -4,7 +4,8 @@
 The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
 
   crates             cargo test for every workspace crate but warpspec, doc tests included
-  cli                warpspec's unit tests and unsharded CPU integration suites
+  cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
+                     suites balanced by recorded duration; the first runs the unit tests too
   widen, cache_eviction  paired CLI suites, each with its own cache
   macos-tlc K/2      half of tlc.rs on hosted macOS
   xtask              xtask's tests but the ones that need TLC
@@ -12,14 +13,14 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
   windows-tlc K/6    one sixth of tlc.rs on Windows outside pull requests
   <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
-A suite is split test by test: its tests, as `--list` names them, are sorted and either
+A sharded suite is split test by test: its tests, as `--list` names them, are sorted and either
 packed by recorded duration from `scripts/ci_test_timings.json` (longest-processing-time
 first, with unmeasured tests weighted at the suite median) or split round-robin (`K`th shard
 taking every `N`th test) when no timings are recorded for that suite. Each test runs in
 exactly one shard and a new test or module joins one automatically. Each shard then checks
 that libtest ran exactly the tests it was given, so a filter that matched more or fewer
 fails the job, and refuses libtest arguments that could change which tests run (filters,
-`--skip`, `--exact`, `--ignored`). A new suite under tests/ runs in `cli` unless it is added
+`--skip`, `--exact`, `--ignored`). A new suite under tests/ joins one `cli` shard unless it is added
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
@@ -59,7 +60,11 @@ RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 # Linux suites excluded from cli because they run in their own shards
 ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
 
-# Windows splits tlc independently of the Linux cli job
+# jobs the suites outside every other group share. One job running them all ran past 90
+# minutes on hosted runners
+CLI_SHARDS = 4
+
+# Windows splits tlc independently of the Linux cli jobs
 WINDOWS_TLC_SHARDS = 6
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
@@ -169,7 +174,7 @@ def validate_groups():
     if separate_overlap:
         fail("suites in both sharded groups and CLI_JOBS: "
              + ", ".join(sorted(separate_overlap)))
-    for suite, n in SHARDED_PARTS.values():
+    for suite, n in [*SHARDED_PARTS.values(), ("cli", CLI_SHARDS)]:
         if n < 1:
             fail(f"{suite} must have at least 1 shard, not {n}")
 
@@ -235,11 +240,13 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
     parts = []
     if not soundness_only:
         # each cache key is saved by one job only; the shards and separate CLI suites
-        # build what `cli` builds
+        # restore what the first `cli` shard saves
         parts.append({"name": "crates", "part": "crates", "shard": "",
                       "cache": "crates", "save": True})
-        parts.append({"name": "cli", "part": "cli", "shard": "",
-                      "cache": "cli", "save": True})
+        for k in range(1, CLI_SHARDS + 1):
+            shard = f"{k}/{CLI_SHARDS}"
+            parts.append({"name": f"cli {shard}", "part": "cli", "shard": shard,
+                          "cache": "cli", "save": k == 1})
         for suite in sorted(CLI_JOBS):
             parts.append({"name": suite, "part": suite, "shard": "",
                           "cache": "cli", "save": False})
@@ -418,8 +425,36 @@ def run_exact(suite, names, total, extra):
         sys.exit(status)
 
 
+def cli_shards():
+    """The suites of each `cli` shard, with every suite no other group runs in exactly one"""
+    elsewhere = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
+    suites = [s for s in cli_suites() if s not in elsewhere]
+    return shards(suites, CLI_SHARDS, load_timings("cli"))
+
+
+def run_cli(shard, extra):
+    k = parse_shard("cli", shard, CLI_SHARDS)
+    suites = cli_shards()[k - 1]
+    print(f"cli shard {shard}: {', '.join(suites)}", file=sys.stderr, flush=True)
+    tests = [arg for s in suites if s not in SERIAL_CLI for arg in ("--test", s)]
+    if k == 1:
+        tests.insert(0, "--bins")
+    tail = ["--", *extra] if extra else []
+    # cargo runs every target when it is given none
+    if tests:
+        cargo("test", "--locked", "-p", "warpspec", *tests, *tail)
+    has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
+    serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
+    for s in suites:
+        if s in SERIAL_CLI:
+            cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
+
+
 def run(part, shard, extra):
     validate_groups()
+    if part == "cli":
+        run_cli(shard, extra)
+        return
     if part in SHARDED_PARTS:
         run_shard(part, shard, extra)
         return
@@ -431,17 +466,6 @@ def run(part, shard, extra):
         run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
     elif part == "crates":
         cargo("test", "--locked", "--workspace", "--exclude", "warpspec", *tail)
-    elif part == "cli":
-        excluded = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
-        all_suites = [s for s in cli_suites() if s not in excluded]
-        parallel_suites = [s for s in all_suites if s not in SERIAL_CLI]
-        serial_suites = [s for s in all_suites if s in SERIAL_CLI]
-        tests = [arg for s in parallel_suites for arg in ("--test", s)]
-        cargo("test", "--locked", "-p", "warpspec", "--bins", *tests, *tail)
-        has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
-        serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
-        for s in serial_suites:
-            cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
     elif part in CLI_JOBS:
         cli_suites()
         root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
