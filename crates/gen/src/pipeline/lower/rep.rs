@@ -23,9 +23,10 @@ use super::mask::{Universe, UniverseId, words};
 use super::stop::LR;
 use super::walk::u64v;
 use crate::pipeline::analysis::MAX_SET_BITS;
+use crate::pipeline::core_ir::visit::{Use, Visit};
 use crate::pipeline::core_ir::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain,
-    Effect, End, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
+    FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
 };
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
@@ -1243,24 +1244,18 @@ impl ElemBounds {
     }
 }
 
-/// Per-sort sequence capacities and element bounds
+/// All values of one sort share a register form. Layouts, constants and
+/// producers contribute lower bounds that can only grow along coercions.
 #[derive(Default)]
-struct SeqRooms {
+struct Capacities {
     caps: Vec<(Sort, u32)>,
-    layout_caps: Vec<(Sort, u32)>,
     flows: Vec<(Sort, Sort)>,
-    elem_bounds: Vec<(Sort, ElemBounds)>,
 }
 
-impl SeqRooms {
+impl Capacities {
     fn get(&self, sort: &Sort) -> u32 {
-        (self.caps.iter())
-            .find(|(s, _)| s == sort)
-            .map_or(0, |(_, n)| *n)
-    }
-
-    fn layout_cap(&self, sort: &Sort) -> u32 {
-        (self.layout_caps.iter())
+        self.caps
+            .iter()
             .find(|(s, _)| s == sort)
             .map_or(0, |(_, n)| *n)
     }
@@ -1275,35 +1270,86 @@ impl SeqRooms {
         }
     }
 
-    fn reserve_layout(&mut self, sort: &Sort, cap: u32) {
-        self.reserve(sort, cap);
-        if cap == 0 {
-            return;
+    fn edge(&mut self, from: &Sort, to: &Sort) {
+        if !self.flows.iter().any(|(x, y)| x == from && y == to) {
+            self.flows.push((from.clone(), to.clone()));
         }
-        match self.layout_caps.iter_mut().find(|(s, _)| s == sort) {
-            Some((_, n)) => *n = (*n).max(cap),
-            None => self.layout_caps.push((sort.clone(), cap)),
+    }
+
+    fn propagate(&mut self, mut widen: impl FnMut(&Sort, &Sort) -> bool) {
+        let flows = std::mem::take(&mut self.flows);
+        loop {
+            let mut changed = false;
+            for (from, to) in &flows {
+                let cap = self.get(from);
+                if cap > self.get(to) {
+                    self.reserve(to, cap);
+                    changed = true;
+                }
+                changed |= widen(from, to);
+            }
+            if !changed {
+                break;
+            }
         }
+    }
+}
+
+#[derive(Default)]
+struct ElementBounds(Vec<(Sort, ElemBounds)>);
+
+impl ElementBounds {
+    fn bounds(&self, sort: &Sort) -> Option<&ElemBounds> {
+        self.0.iter().find(|(s, _)| s == sort).map(|(_, b)| b)
     }
 
     fn record_bounds(&mut self, sort: &Sort, bounds: ElemBounds) -> bool {
         if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) {
             return false;
         }
-        match self.elem_bounds.iter_mut().find(|(s, _)| s == sort) {
+        match self.0.iter_mut().find(|(s, _)| s == sort) {
             Some((_, existing)) => existing.union(&bounds),
             None => {
-                self.elem_bounds.push((sort.clone(), bounds));
+                self.0.push((sort.clone(), bounds));
                 true
             }
         }
+    }
+}
+
+/// Most coercions transfer both kinds of capacity. A projection may only
+/// contribute sequence bounds, and Tail drops the first sequence element
+/// while retaining the set capacities of the full source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    Both,
+    Sets,
+    Sequences,
+}
+
+#[derive(Default)]
+struct Rooms {
+    sets: Capacities,
+    seqs: Capacities,
+    elements: ElementBounds,
+}
+
+impl Rooms {
+    fn propagate_sequences(&mut self) {
+        self.seqs.propagate(|from, to| {
+            self.elements
+                .bounds(from)
+                .cloned()
+                .is_some_and(|b| self.elements.record_bounds(to, b))
+        });
     }
 
     fn widen_elem_const(&mut self, sort: &Sort, c: &CanonValue) {
         if let Sort::Seq(elem) = sort {
             let info = ValInfo::from_const_as(elem, c);
             if info != ValInfo::Bottom {
-                self.record_bounds(sort, ElemBounds::from_val_info(elem, &info));
+                self.elements
+                    .record_bounds(sort, ElemBounds::from_val_info(elem, &info));
             }
         }
     }
@@ -1315,26 +1361,30 @@ impl SeqRooms {
         match (sort, info) {
             (Sort::Seq(elem), ValInfo::Seq { elem: ve, .. }) => {
                 if **ve != ValInfo::Bottom {
-                    self.record_bounds(sort, ElemBounds::from_val_info(elem, ve));
+                    self.elements
+                        .record_bounds(sort, ElemBounds::from_val_info(elem, ve));
                     self.widen_from_info(elem, ve);
                 }
             }
             (Sort::Seq(elem), ValInfo::Tuple(xs)) => {
                 for x in xs {
                     if *x != ValInfo::Bottom {
-                        self.record_bounds(sort, ElemBounds::from_val_info(elem, x));
+                        self.elements
+                            .record_bounds(sort, ElemBounds::from_val_info(elem, x));
                         self.widen_from_info(elem, x);
                     }
                 }
             }
             (Sort::Seq(elem), ValInfo::Fun(vr)) => {
                 if **vr != ValInfo::Bottom {
-                    self.record_bounds(sort, ElemBounds::from_val_info(elem, vr));
+                    self.elements
+                        .record_bounds(sort, ElemBounds::from_val_info(elem, vr));
                     self.widen_from_info(elem, vr);
                 }
             }
             (Sort::Seq(elem), _) => {
-                self.record_bounds(sort, ElemBounds::from_val_info(elem, &ValInfo::Unknown));
+                self.elements
+                    .record_bounds(sort, ElemBounds::from_val_info(elem, &ValInfo::Unknown));
                 self.widen_from_info(elem, &ValInfo::Unknown);
             }
             (Sort::Tuple(ss), ValInfo::Tuple(vs)) if ss.len() == vs.len() => {
@@ -1413,142 +1463,136 @@ impl SeqRooms {
 
     fn flow_tail(&mut self, from: &Sort, to: &Sort) {
         if let (Sort::Tuple(xs), Sort::Seq(te)) = (from, to) {
-            self.reserve(
+            self.seqs.reserve(
                 to,
                 u32::try_from(xs.len().saturating_sub(1)).unwrap_or(u32::MAX),
             );
-            xs.iter().skip(1).for_each(|x| self.flow(x, te));
+            if let Some((first, rest)) = xs.split_first() {
+                self.transfer(first, te, Transfer::Sets);
+                rest.iter().for_each(|x| self.flow(x, te));
+            }
         } else {
             self.flow(from, to);
         }
     }
 
-    fn bounds(&self, sort: &Sort) -> Option<&ElemBounds> {
-        self.elem_bounds
-            .iter()
-            .find(|(s, _)| s == sort)
-            .map(|(_, b)| b)
+    fn flow(&mut self, from: &Sort, to: &Sort) {
+        self.transfer(from, to, Transfer::Both);
     }
 
-    fn flow(&mut self, from: &Sort, to: &Sort) {
+    fn transfer(&mut self, from: &Sort, to: &Sort, kind: Transfer) {
         if from == to || matches!(from, Sort::Bottom) || matches!(to, Sort::Dynamic) {
             return;
         }
         match (from, to) {
             (Sort::Seq(fe), Sort::Seq(te)) => {
-                let edge = (from.clone(), to.clone());
-                if !self.flows.contains(&edge) {
-                    self.flows.push(edge);
+                if kind != Transfer::Sets {
+                    self.seqs.edge(from, to);
                 }
-                self.flow(fe, te);
+                self.transfer(fe, te, kind);
+            }
+            (Sort::Set(fe), Sort::Set(te)) => {
+                if kind != Transfer::Sequences {
+                    self.sets.edge(from, to);
+                }
+                self.transfer(fe, te, kind);
             }
             (Sort::Tuple(xs), Sort::Seq(te)) => {
-                self.reserve(to, u32::try_from(xs.len()).unwrap_or(u32::MAX));
-                xs.iter().for_each(|x| self.flow(x, te));
+                if kind != Transfer::Sets {
+                    self.seqs
+                        .reserve(to, u32::try_from(xs.len()).unwrap_or(u32::MAX));
+                }
+                xs.iter().for_each(|x| self.transfer(x, te, kind));
             }
-            (Sort::Seq(fe), Sort::Tuple(ys)) => {
-                ys.iter().for_each(|y| self.flow(fe, y));
+            (Sort::Seq(fe) | Sort::Function { range: fe, .. }, Sort::Tuple(ys)) => {
+                ys.iter().for_each(|y| self.transfer(fe, y, kind));
             }
-            (Sort::Set(fe), Sort::Set(te)) => self.flow(fe, te),
             (Sort::Tuple(xs), Sort::Tuple(ys)) if xs.len() == ys.len() => {
-                xs.iter().zip(ys).for_each(|(x, y)| self.flow(x, y));
+                xs.iter()
+                    .zip(ys)
+                    .for_each(|(x, y)| self.transfer(x, y, kind));
             }
-            (Sort::Record(fs), Sort::Record(gs))
-                if fs.len() == gs.len() && fs.keys().eq(gs.keys()) =>
-            {
+            (Sort::Record(fs), Sort::Record(gs)) if fs.keys().eq(gs.keys()) => {
                 fs.values()
                     .zip(gs.values())
-                    .for_each(|(x, y)| self.flow(x, y));
+                    .for_each(|(x, y)| self.transfer(x, y, kind));
             }
             (Sort::Record(fs), Sort::Variants(rows)) => {
-                if let Some(gs) = rows
-                    .iter()
-                    .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
-                {
-                    fs.values()
-                        .zip(gs.values())
-                        .for_each(|(x, y)| self.flow(x, y));
-                }
+                self.transfer_row(fs, rows, kind);
             }
-            (Sort::Variants(frows), Sort::Variants(trows)) => {
-                for fs in frows {
-                    if let Some(gs) = trows
-                        .iter()
-                        .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
-                    {
-                        fs.values()
-                            .zip(gs.values())
-                            .for_each(|(x, y)| self.flow(x, y));
-                    }
+            (Sort::Variants(fs), Sort::Variants(rows)) => {
+                for row in fs {
+                    self.transfer_row(row, rows, kind);
                 }
             }
             (Sort::Tuple(xs), Sort::Function { range, .. }) => {
-                xs.iter().for_each(|x| self.flow(x, range));
+                xs.iter().for_each(|x| self.transfer(x, range, kind));
             }
             (Sort::Record(fs), Sort::Function { range, .. }) => {
-                fs.values().for_each(|x| self.flow(x, range));
+                fs.values().for_each(|x| self.transfer(x, range, kind));
             }
-            (Sort::Function { range: fr, .. }, Sort::Function { range: tr, .. }) => {
-                self.flow(fr, tr);
-            }
-            (Sort::Function { range: fr, .. }, Sort::Tuple(ys)) => {
-                ys.iter().for_each(|y| self.flow(fr, y));
-            }
-            (Sort::Function { range: fr, .. }, Sort::Seq(te)) => {
-                self.flow(fr, te);
+            (
+                Sort::Function { range: fr, .. },
+                Sort::Function { range: tr, .. } | Sort::Seq(tr),
+            ) => {
+                self.transfer(fr, tr, kind);
             }
             _ => {}
         }
     }
 
-    fn propagate(&mut self) {
-        let flows = self.flows.clone();
-        loop {
-            let mut changed = false;
-            for (from, to) in &flows {
-                let cap = self.get(from);
-                if cap > self.get(to) {
-                    self.reserve(to, cap);
-                    changed = true;
-                }
-                if let Some(fb) = self.bounds(from).cloned()
-                    && self.record_bounds(to, fb)
-                {
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
+    fn transfer_row(
+        &mut self,
+        row: &BTreeMap<String, Sort>,
+        rows: &[BTreeMap<String, Sort>],
+        kind: Transfer,
+    ) {
+        if let Some(target) = rows.iter().find(|r| r.keys().eq(row.keys())) {
+            for (x, y) in row.values().zip(target.values()) {
+                self.transfer(x, y, kind);
             }
         }
     }
 
-    fn constant(&mut self, c: &CanonValue) {
-        let sort = sorts::of_value(c);
-        self.constant_as(&sort, c);
+    fn coerce(&mut self, v: &CoreVal, target: &Sort) {
+        self.flow(&sorts::of(v), target);
+        if let CoreVal::Static(c) = v {
+            self.constant_as(target, c, Transfer::Sequences);
+        }
     }
 
-    fn constant_as(&mut self, sort: &Sort, c: &CanonValue) {
-        held_parts(sort, c, &mut |sort, v| {
-            if let (Sort::Seq(_), Node::Seq(xs)) = (sort, v.node()) {
-                self.reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
+    fn constant(&mut self, c: &CanonValue) {
+        self.constant_as(&sorts::of_value(c), c, Transfer::Both);
+    }
+
+    fn constant_as(&mut self, sort: &Sort, c: &CanonValue, kind: Transfer) {
+        held_parts(sort, c, &mut |sort, v| match (sort, v.node()) {
+            (Sort::Seq(_), Node::Seq(xs)) if kind != Transfer::Sets => {
+                self.seqs
+                    .reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
                 xs.iter().for_each(|x| self.widen_elem_const(sort, x));
             }
+            (Sort::Set(_), Node::Set(xs)) if kind != Transfer::Sequences => {
+                self.sets
+                    .reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
+            }
+            _ => {}
         });
     }
 
     fn layout(&mut self, s: &Sort, r: &VarRepr) {
         stored_parts(s, r, &mut |sort, part| match part {
-            Stored::Value(v) => self.constant_as(sort, v),
+            Stored::Value(v) => self.constant_as(sort, v, Transfer::Both),
             Stored::Elements { max_len, elem } => {
-                self.reserve_layout(sort, max_len);
+                self.seqs.reserve(sort, max_len);
                 if let Sort::Seq(e) = sort
                     && max_len > 0
                 {
-                    self.record_bounds(sort, ElemBounds::from_repr(e, elem));
+                    self.elements
+                        .record_bounds(sort, ElemBounds::from_repr(e, elem));
                 }
             }
-            Stored::Members(_) => {}
+            Stored::Members(cap) => self.sets.reserve(sort, cap),
         });
     }
 }
@@ -2056,7 +2100,7 @@ impl ValInfo {
 fn collect_bounds(
     p: &CoreProgram,
     layout: &LayoutPlan,
-    seq_rooms: &mut SeqRooms,
+    rooms: &mut Rooms,
     joined: u32,
 ) -> Vec<(Sort, ValInfo)> {
     let vars: HashMap<VarId, ValInfo> = layout
@@ -2065,31 +2109,15 @@ fn collect_bounds(
         .iter()
         .map(|v| (v.var, ValInfo::from_repr(&v.sort, &v.repr)))
         .collect();
-    let mut infos = HashMap::<TempId, ValInfo>::new();
-    for s in &p.next {
-        seq_ops_action(&s.body, &vars, seq_rooms, joined, &mut infos);
-    }
-    for inv in &p.invariants {
-        seq_ops_block(&inv.body, &vars, seq_rooms, joined, &mut infos);
-    }
-    if let Some(v) = &p.view {
-        let out = seq_ops_block(v, &vars, seq_rooms, joined, &mut infos);
-        if let Some(view) = &layout.view {
-            for var in &view.vars {
-                if matches!(var.sort, Sort::Seq(_))
-                    && let Some(n) = out.seq_len()
-                {
-                    seq_rooms.reserve(&var.sort, n);
-                }
-                seq_rooms.widen_from_info(&var.sort, &out);
-            }
-        }
-    }
-    if let Some(live) = &p.live {
-        for body in live.blocks() {
-            seq_ops_block(body, &vars, seq_rooms, joined, &mut infos);
-        }
-    }
+    let mut bounds = Bounds {
+        vars,
+        rooms,
+        joined,
+        infos: HashMap::new(),
+        view: layout.view.as_ref(),
+    };
+    bounds.search(p);
+    let mut infos = bounds.infos;
     let mut stored = Vec::new();
     for var in layout
         .schema
@@ -2118,638 +2146,480 @@ fn collect_bounds(
     sets
 }
 
-fn val_info(v: &CoreVal, infos: &HashMap<TempId, ValInfo>) -> ValInfo {
-    match v {
-        CoreVal::Static(c) => ValInfo::from_const_as(&sorts::of_value(c), c),
-        CoreVal::Dynamic(t, sort) => infos.get(t).cloned().unwrap_or_else(|| match sort {
-            Sort::Bottom => ValInfo::Bottom,
-            Sort::Seq(e) if **e == Sort::Bottom => ValInfo::Seq {
-                max_len: Some(0),
-                elem: Box::new(ValInfo::Bottom),
-            },
-            Sort::Bool => ValInfo::Bool,
-            Sort::Str | Sort::Model | Sort::Symbol => ValInfo::Atom(None),
-            Sort::Tuple(xs) => ValInfo::Tuple(vec![ValInfo::Unknown; xs.len()]),
-            Sort::Int
-            | Sort::Set(_)
-            | Sort::Seq(_)
-            | Sort::Record(_)
-            | Sort::Variants(_)
-            | Sort::Function { .. }
-            | Sort::Dynamic => ValInfo::Unknown,
-        }),
-    }
-}
-
-fn bind_iter_plan(plan: &IterPlan, infos: &mut HashMap<TempId, ValInfo>) {
-    for b in &plan.bounds {
-        let bound_info = match &b.domain {
-            Domain::Interval { lo, hi } => match (val_info(lo, infos), val_info(hi, infos)) {
-                (ValInfo::Int { min: lo_min, .. }, ValInfo::Int { max: hi_max, .. }) => {
-                    if lo_min <= hi_max {
-                        ValInfo::Int {
-                            min: lo_min,
-                            max: hi_max,
-                        }
-                    } else {
-                        ValInfo::Bottom
-                    }
-                }
-                _ => ValInfo::Unknown,
-            },
-            Domain::Set(s) => val_info(s, infos).set_elem(),
-        };
-        infos.insert(b.elem, bound_info);
-    }
-}
-
-fn seq_ops_action(
-    a: &Action,
-    vars: &HashMap<VarId, ValInfo>,
-    seq_rooms: &mut SeqRooms,
+struct Bounds<'a> {
+    vars: HashMap<VarId, ValInfo>,
+    rooms: &'a mut Rooms,
     joined: u32,
-    infos: &mut HashMap<TempId, ValInfo>,
-) {
-    match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => {}
-        Action::Do(stmts, rest) => {
-            seq_ops_stmts(stmts, vars, seq_rooms, joined, infos);
-            seq_ops_action(rest, vars, seq_rooms, joined, infos);
-        }
-        Action::Choose(xs) => xs
-            .iter()
-            .for_each(|x| seq_ops_action(x, vars, seq_rooms, joined, infos)),
-        Action::If { then, els, .. } => {
-            seq_ops_action(then, vars, seq_rooms, joined, infos);
-            seq_ops_action(els, vars, seq_rooms, joined, infos);
-        }
-        Action::ForEach { plan, body } => {
-            bind_iter_plan(plan, infos);
-            seq_ops_action(body, vars, seq_rooms, joined, infos);
-        }
-        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => {}
-        Action::Generate(Generated::Complete { judge, .. }) => {
-            seq_ops_judge(judge, vars, seq_rooms, joined, infos);
-        }
-    }
+    infos: HashMap<TempId, ValInfo>,
+    view: Option<&'a crate::pipeline::types::StateSchema>,
 }
 
-fn seq_ops_judge(
-    j: &Judge,
-    vars: &HashMap<VarId, ValInfo>,
-    seq_rooms: &mut SeqRooms,
-    joined: u32,
-    infos: &mut HashMap<TempId, ValInfo>,
-) {
-    match j {
-        Judge::Constraint { check, .. } => seq_ops_judge(check, vars, seq_rooms, joined, infos),
-        Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
-        Judge::Do(stmts, rest) => {
-            seq_ops_stmts(stmts, vars, seq_rooms, joined, infos);
-            seq_ops_judge(rest, vars, seq_rooms, joined, infos);
-        }
-        Judge::If { then, els, .. } => {
-            seq_ops_judge(then, vars, seq_rooms, joined, infos);
-            seq_ops_judge(els, vars, seq_rooms, joined, infos);
+impl Visit<'_> for Bounds<'_> {
+    fn view(&mut self, body: &Block) {
+        let out = self.result(body);
+        for var in self.view.into_iter().flat_map(|v| &v.vars) {
+            if matches!(var.sort, Sort::Seq(_))
+                && let Some(n) = out.seq_len()
+            {
+                self.rooms.seqs.reserve(&var.sort, n);
+            }
+            self.rooms.widen_from_info(&var.sort, &out);
         }
     }
-}
 
-fn seq_ops_block(
-    b: &Block,
-    vars: &HashMap<VarId, ValInfo>,
-    seq_rooms: &mut SeqRooms,
-    joined: u32,
-    infos: &mut HashMap<TempId, ValInfo>,
-) -> ValInfo {
-    seq_ops_stmts(&b.stmts, vars, seq_rooms, joined, infos);
-    match &b.end {
-        End::Yield(v) => val_info(v, infos),
-        End::Raise(_) => ValInfo::Bottom,
-        End::If { then, els, .. } => {
-            let a = seq_ops_block(then, vars, seq_rooms, joined, infos);
-            let c = seq_ops_block(els, vars, seq_rooms, joined, infos);
-            a.join(&c)
+    fn plan(&mut self, plan: &IterPlan) {
+        for b in &plan.bounds {
+            let value = match &b.domain {
+                Domain::Interval { lo, hi } => self.interval(lo, hi),
+                Domain::Set(s) => self.info(s).set_elem(),
+            };
+            self.infos.insert(b.elem, value);
         }
     }
-}
 
-fn seq_ops_stmts(
-    stmts: &[Stmt],
-    vars: &HashMap<VarId, ValInfo>,
-    seq_rooms: &mut SeqRooms,
-    joined: u32,
-    infos: &mut HashMap<TempId, ValInfo>,
-) {
-    for s in stmts {
-        match s {
-            Stmt::Let { dst, sort, def } => match def {
-                Def::Expr(expr) => {
-                    let info = match expr {
-                        CoreExpr::ReadVar(var) | CoreExpr::ReadPrime(var) => {
-                            vars.get(var).cloned().unwrap_or(ValInfo::Unknown)
-                        }
-                        CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => val_info(v, infos),
-                        CoreExpr::MakeSeq(vs) => {
-                            let elem_infos: Vec<ValInfo> =
-                                vs.iter().map(|v| val_info(v, infos)).collect();
-                            let len = u32::try_from(vs.len()).unwrap_or(u32::MAX);
-                            if matches!(sort, Sort::Seq(_)) {
-                                seq_rooms.reserve(sort, len);
-                                let joined_elem = elem_infos
-                                    .into_iter()
-                                    .fold(ValInfo::Bottom, |acc, x| acc.join(&x));
-                                ValInfo::Seq {
-                                    max_len: Some(len),
-                                    elem: Box::new(joined_elem),
-                                }
-                            } else {
-                                ValInfo::Tuple(elem_infos)
-                            }
-                        }
-                        CoreExpr::MakeRecord(fs) => ValInfo::Record(
-                            fs.iter()
-                                .map(|(n, v)| (n.clone(), val_info(v, infos)))
-                                .collect(),
-                        ),
-                        CoreExpr::Unary(CoreUnOp::Tail, v) => {
-                            let vinfo = val_info(v, infos);
-                            match vinfo {
-                                ValInfo::Tuple(xs) => {
-                                    let len = u32::try_from(xs.len().saturating_sub(1))
-                                        .unwrap_or(u32::MAX);
-                                    seq_rooms.reserve(sort, len);
-                                    let joined_elem = xs
-                                        .into_iter()
-                                        .skip(1)
-                                        .fold(ValInfo::Bottom, |acc, x| acc.join(&x));
-                                    ValInfo::Seq {
-                                        max_len: Some(len),
-                                        elem: Box::new(joined_elem),
-                                    }
-                                }
-                                ValInfo::Seq { max_len, elem } => {
-                                    let len = max_len.map(|n| n.saturating_sub(1));
-                                    if let Some(n) = len {
-                                        seq_rooms.reserve(sort, n);
-                                    }
-                                    ValInfo::Seq { max_len: len, elem }
-                                }
-                                ValInfo::Bottom => ValInfo::Seq {
-                                    max_len: Some(0),
-                                    elem: Box::new(ValInfo::Bottom),
-                                },
-                                ValInfo::Unknown
-                                | ValInfo::Bool
-                                | ValInfo::Int { .. }
-                                | ValInfo::Atom(_)
-                                | ValInfo::Record(_)
-                                | ValInfo::Set(_)
-                                | ValInfo::Fun(_) => ValInfo::Seq {
-                                    max_len: None,
-                                    elem: Box::new(ValInfo::Unknown),
-                                },
-                            }
-                        }
-                        CoreExpr::Unary(CoreUnOp::Head, v) => match val_info(v, infos) {
-                            ValInfo::Tuple(xs) if !xs.is_empty() => xs[0].clone(),
-                            ValInfo::Seq { elem, .. } => *elem,
-                            ValInfo::Bottom => ValInfo::Bottom,
-                            ValInfo::Unknown
-                            | ValInfo::Bool
-                            | ValInfo::Int { .. }
-                            | ValInfo::Atom(_)
-                            | ValInfo::Tuple(_)
-                            | ValInfo::Record(_)
-                            | ValInfo::Set(_)
-                            | ValInfo::Fun(_) => ValInfo::Unknown,
-                        },
-                        CoreExpr::Unary(CoreUnOp::Len, v) => match val_info(v, infos) {
-                            ValInfo::Tuple(xs) => {
-                                let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
-                                ValInfo::Int { min: n, max: n }
-                            }
-                            ValInfo::Seq {
-                                max_len: Some(m), ..
-                            } => ValInfo::Int {
-                                min: 0,
-                                max: i64::from(m),
-                            },
-                            ValInfo::Bottom => ValInfo::Int { min: 0, max: 0 },
-                            ValInfo::Unknown
-                            | ValInfo::Bool
-                            | ValInfo::Int { .. }
-                            | ValInfo::Atom(_)
-                            | ValInfo::Seq { max_len: None, .. }
-                            | ValInfo::Record(_)
-                            | ValInfo::Set(_)
-                            | ValInfo::Fun(_) => ValInfo::Unknown,
-                        },
-                        CoreExpr::Unary(CoreUnOp::Not, _) => ValInfo::Bool,
-                        CoreExpr::Unary(CoreUnOp::Neg, x) => match val_info(x, infos) {
-                            ValInfo::Int { min, max } => {
-                                match (max.checked_neg(), min.checked_neg()) {
-                                    (Some(lo), Some(hi)) => ValInfo::Int { min: lo, max: hi },
-                                    _ => ValInfo::Unknown,
-                                }
-                            }
-                            ValInfo::Bottom => ValInfo::Bottom,
-                            ValInfo::Unknown
-                            | ValInfo::Bool
-                            | ValInfo::Atom(_)
-                            | ValInfo::Seq { .. }
-                            | ValInfo::Tuple(_)
-                            | ValInfo::Record(_)
-                            | ValInfo::Set(_)
-                            | ValInfo::Fun(_) => ValInfo::Unknown,
-                        },
-                        CoreExpr::Unary(
-                            CoreUnOp::BitNot | CoreUnOp::Card | CoreUnOp::Domain,
-                            _,
-                        ) => ValInfo::Unknown,
-                        CoreExpr::Except { base, key, value } => {
-                            let binfo = val_info(base, infos);
-                            let vinfo = val_info(value, infos);
-                            match binfo {
-                                ValInfo::Seq { max_len, elem } => ValInfo::Seq {
-                                    max_len,
-                                    elem: Box::new(elem.join(&vinfo)),
-                                },
-                                ValInfo::Tuple(mut xs) => {
-                                    if let CoreVal::Static(c) = key
-                                        && let Node::Int(i) = c.node()
-                                        && i >= 1
-                                        && (i as usize) <= xs.len()
-                                    {
-                                        xs[i as usize - 1] = vinfo;
-                                    } else {
-                                        for x in &mut xs {
-                                            *x = x.join(&vinfo);
-                                        }
-                                    }
-                                    ValInfo::Tuple(xs)
-                                }
-                                ValInfo::Record(mut fs) => {
-                                    if let CoreVal::Static(c) = key
-                                        && let Node::Str(n) = c.node()
-                                    {
-                                        if let Some(slot) = fs.get_mut(n.as_str()) {
-                                            *slot = vinfo;
-                                        }
-                                    } else {
-                                        for f in fs.values_mut() {
-                                            *f = f.join(&vinfo);
-                                        }
-                                    }
-                                    ValInfo::Record(fs)
-                                }
-                                ValInfo::Fun(r) => ValInfo::Fun(Box::new(r.join(&vinfo))),
-                                ValInfo::Bottom
-                                | ValInfo::Unknown
-                                | ValInfo::Bool
-                                | ValInfo::Int { .. }
-                                | ValInfo::Atom(_)
-                                | ValInfo::Set(_) => ValInfo::Unknown,
-                            }
-                        }
-                        CoreExpr::Insert { base, value, .. } => {
-                            let vinfo = val_info(value, infos);
-                            match val_info(base, infos) {
-                                ValInfo::Bottom => ValInfo::Fun(Box::new(vinfo)),
-                                ValInfo::Fun(r) => ValInfo::Fun(Box::new(r.join(&vinfo))),
-                                ValInfo::Tuple(xs) => {
-                                    let r =
-                                        xs.into_iter().fold(ValInfo::Bottom, |acc, x| acc.join(&x));
-                                    ValInfo::Fun(Box::new(r.join(&vinfo)))
-                                }
-                                ValInfo::Seq { elem, .. } => {
-                                    ValInfo::Fun(Box::new(elem.join(&vinfo)))
-                                }
-                                ValInfo::Unknown
-                                | ValInfo::Bool
-                                | ValInfo::Int { .. }
-                                | ValInfo::Atom(_)
-                                | ValInfo::Record(_)
-                                | ValInfo::Set(_) => ValInfo::Unknown,
-                            }
-                        }
-                        CoreExpr::Select {
-                            then_val, else_val, ..
-                        } => val_info(then_val, infos).join(&val_info(else_val, infos)),
-                        CoreExpr::First(set) => val_info(set, infos).set_elem(),
-                        CoreExpr::Binary(CoreBinOp::Apply, f, k) => match val_info(f, infos) {
-                            ValInfo::Fun(r) => *r,
-                            ValInfo::Seq { elem, .. } => *elem,
-                            ValInfo::Tuple(xs) => {
-                                if let CoreVal::Static(c) = k
-                                    && let Node::Int(i) = c.node()
-                                    && i >= 1
-                                    && (i as usize) <= xs.len()
-                                {
-                                    xs[i as usize - 1].clone()
-                                } else {
-                                    xs.into_iter().fold(ValInfo::Bottom, |acc, x| acc.join(&x))
-                                }
-                            }
-                            ValInfo::Record(fs) => {
-                                if let CoreVal::Static(c) = k
-                                    && let Node::Str(n) = c.node()
-                                {
-                                    fs.get(n.as_str()).cloned().unwrap_or(ValInfo::Unknown)
-                                } else {
-                                    fs.into_values()
-                                        .fold(ValInfo::Bottom, |acc, x| acc.join(&x))
-                                }
-                            }
-                            ValInfo::Bottom
-                            | ValInfo::Unknown
-                            | ValInfo::Bool
-                            | ValInfo::Int { .. }
-                            | ValInfo::Atom(_)
-                            | ValInfo::Set(_) => ValInfo::Unknown,
-                        },
-                        CoreExpr::Binary(CoreBinOp::Append, x, y) => {
-                            let xinfo = val_info(x, infos);
-                            let yinfo = val_info(y, infos);
-                            let cap_limit = joined
-                                .max(seq_rooms.layout_cap(sort))
-                                .max(seq_rooms.get(sort));
-                            let bound = xinfo.seq_len().map(|n| n.saturating_add(1));
-                            let reserve = bound.map_or(cap_limit, |b| b.min(cap_limit));
-                            seq_rooms.reserve(sort, reserve);
-                            ValInfo::Seq {
-                                max_len: bound.map(|b| b.min(cap_limit)),
-                                elem: Box::new(xinfo.seq_elem().join(&yinfo)),
-                            }
-                        }
-                        CoreExpr::Binary(CoreBinOp::Concat, x, y) => {
-                            let xinfo = val_info(x, infos);
-                            let yinfo = val_info(y, infos);
-                            let cap_limit = joined
-                                .max(seq_rooms.layout_cap(sort))
-                                .max(seq_rooms.get(sort));
-                            let bound = xinfo
-                                .seq_len()
-                                .zip(yinfo.seq_len())
-                                .map(|(a, b)| a.saturating_add(b));
-                            let reserve = bound.map_or(cap_limit, |b| b.min(cap_limit));
-                            seq_rooms.reserve(sort, reserve);
-                            ValInfo::Seq {
-                                max_len: bound.map(|b| b.min(cap_limit)),
-                                elem: Box::new(xinfo.seq_elem().join(&yinfo.seq_elem())),
-                            }
-                        }
-                        CoreExpr::Binary(CoreBinOp::Range, lo, hi) => {
-                            match (val_info(lo, infos), val_info(hi, infos)) {
-                                (
-                                    ValInfo::Int { min: lo_min, .. },
-                                    ValInfo::Int { max: hi_max, .. },
-                                ) => {
-                                    if lo_min <= hi_max {
-                                        ValInfo::Set(Box::new(ValInfo::Int {
-                                            min: lo_min,
-                                            max: hi_max,
-                                        }))
-                                    } else {
-                                        ValInfo::Set(Box::new(ValInfo::Bottom))
-                                    }
-                                }
-                                _ => ValInfo::Set(Box::new(ValInfo::Unknown)),
-                            }
-                        }
-                        CoreExpr::Binary(
-                            CoreBinOp::Eq
-                            | CoreBinOp::Ne
-                            | CoreBinOp::Lt
-                            | CoreBinOp::Le
-                            | CoreBinOp::Gt
-                            | CoreBinOp::Ge
-                            | CoreBinOp::In
-                            | CoreBinOp::SubsetEq
-                            | CoreBinOp::And
-                            | CoreBinOp::Or,
-                            _,
-                            _,
-                        ) => ValInfo::Bool,
-                        CoreExpr::Binary(CoreBinOp::Add, x, y) => {
-                            match (val_info(x, infos), val_info(y, infos)) {
-                                (
-                                    ValInfo::Int { min: a0, max: a1 },
-                                    ValInfo::Int { min: b0, max: b1 },
-                                ) => match (a0.checked_add(b0), a1.checked_add(b1)) {
-                                    (Some(min), Some(max)) => ValInfo::Int { min, max },
-                                    _ => ValInfo::Unknown,
-                                },
-                                (ValInfo::Bottom, _) | (_, ValInfo::Bottom) => ValInfo::Bottom,
-                                _ => ValInfo::Unknown,
-                            }
-                        }
-                        CoreExpr::Binary(CoreBinOp::Sub, x, y) => {
-                            match (val_info(x, infos), val_info(y, infos)) {
-                                (
-                                    ValInfo::Int { min: a0, max: a1 },
-                                    ValInfo::Int { min: b0, max: b1 },
-                                ) => match (a0.checked_sub(b1), a1.checked_sub(b0)) {
-                                    (Some(min), Some(max)) => ValInfo::Int { min, max },
-                                    _ => ValInfo::Unknown,
-                                },
-                                (ValInfo::Bottom, _) | (_, ValInfo::Bottom) => ValInfo::Bottom,
-                                _ => ValInfo::Unknown,
-                            }
-                        }
-                        CoreExpr::Binary(CoreBinOp::Mul, x, y) => {
-                            match (val_info(x, infos), val_info(y, infos)) {
-                                (
-                                    ValInfo::Int { min: a0, max: a1 },
-                                    ValInfo::Int { min: b0, max: b1 },
-                                ) => {
-                                    let corners = [
-                                        a0.checked_mul(b0),
-                                        a0.checked_mul(b1),
-                                        a1.checked_mul(b0),
-                                        a1.checked_mul(b1),
-                                    ];
-                                    match corners.into_iter().collect::<Option<Vec<_>>>() {
-                                        Some(ps) => ValInfo::Int {
-                                            min: *ps.iter().min().expect("4 corners"),
-                                            max: *ps.iter().max().expect("4 corners"),
-                                        },
-                                        None => ValInfo::Unknown,
-                                    }
-                                }
-                                (ValInfo::Bottom, _) | (_, ValInfo::Bottom) => ValInfo::Bottom,
-                                _ => ValInfo::Unknown,
-                            }
-                        }
-                        CoreExpr::Binary(CoreBinOp::Mod, x, y) => {
-                            match (val_info(x, infos), val_info(y, infos)) {
-                                (ValInfo::Int { .. }, ValInfo::Int { min: b0, max: b1 })
-                                    if b0 > 0 =>
-                                {
-                                    ValInfo::Int {
-                                        min: 0,
-                                        max: b1 - 1,
-                                    }
-                                }
-                                (ValInfo::Bottom, _) | (_, ValInfo::Bottom) => ValInfo::Bottom,
-                                _ => ValInfo::Unknown,
-                            }
-                        }
-                        CoreExpr::Binary(
-                            CoreBinOp::Bit(_) | CoreBinOp::Div | CoreBinOp::Pow,
-                            _,
-                            _,
-                        ) => ValInfo::Unknown,
-                        CoreExpr::Set(set) => match &set.source {
-                            SetSource::Listed(xs) => {
-                                let elem = xs
-                                    .iter()
-                                    .fold(ValInfo::Bottom, |acc, x| acc.join(&val_info(x, infos)));
-                                ValInfo::Set(Box::new(elem))
-                            }
-                            SetSource::Combine(op, x, y) => {
-                                let xe = val_info(x, infos).set_elem();
-                                let elem = match op {
-                                    crate::pipeline::core_ir::SetOp::Union => {
-                                        xe.join(&val_info(y, infos).set_elem())
-                                    }
-                                    crate::pipeline::core_ir::SetOp::Intersect
-                                    | crate::pipeline::core_ir::SetOp::Difference => xe,
-                                };
-                                ValInfo::Set(Box::new(elem))
-                            }
-                            SetSource::Flatten(v) => {
-                                ValInfo::Set(Box::new(val_info(v, infos).set_elem().set_elem()))
-                            }
-                            SetSource::Power(v) => ValInfo::Set(Box::new(val_info(v, infos))),
-                            SetSource::Image { graph, .. } => {
-                                let elem = graph.iter().fold(ValInfo::Bottom, |acc, (_, y)| {
-                                    acc.join(&val_info(&CoreVal::Static(y.clone()), infos))
-                                });
-                                ValInfo::Set(Box::new(elem))
-                            }
-                            SetSource::Comprehension { kind, plan, body } => {
-                                bind_iter_plan(plan, infos);
-                                let body_info = seq_ops_block(body, vars, seq_rooms, joined, infos);
-                                let elem = match kind {
-                                    Collect::Filter => {
-                                        if let [b] = plan.bounds.as_slice() {
-                                            infos.get(&b.elem).cloned().unwrap_or(ValInfo::Unknown)
-                                        } else {
-                                            ValInfo::Unknown
-                                        }
-                                    }
-                                    Collect::Map => body_info,
-                                };
-                                ValInfo::Set(Box::new(elem))
-                            }
-                        },
-                        CoreExpr::Arena { .. } => ValInfo::Unknown,
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            let (id, sort, info) = match s {
+                Stmt::Let { dst, sort, def } => {
+                    let value = match def {
+                        Def::Expr(expr) => self.evaluate(expr, sort),
+                        Def::ReadRegister { .. } => ValInfo::Unknown,
                     };
-                    seq_rooms.widen_from_info(sort, &info);
-                    infos.insert(*dst, info);
+                    (*dst, sort, value)
                 }
-                Def::ReadRegister { .. } => {
-                    seq_rooms.widen_from_info(sort, &ValInfo::Unknown);
-                    infos.insert(*dst, ValInfo::Unknown);
-                }
-            },
-            Stmt::If {
-                join,
-                sort,
-                then,
-                els,
-                ..
-            } => {
-                let a = seq_ops_block(then, vars, seq_rooms, joined, infos);
-                let c = seq_ops_block(els, vars, seq_rooms, joined, infos);
-                let out = a.join(&c);
-                seq_rooms.widen_from_info(sort, &out);
-                infos.insert(*join, out);
-            }
-            Stmt::Fold { acc, plan, body } => match plan {
-                FoldPlan::Quantifier { plan, .. } => {
-                    bind_iter_plan(plan, infos);
-                    seq_ops_block(body, vars, seq_rooms, joined, infos);
-                }
-                FoldPlan::Value {
-                    seed, sort, source, ..
-                } => {
-                    if let FoldSource::Members(plan) = source {
-                        bind_iter_plan(plan, infos);
+                Stmt::If {
+                    join,
+                    sort,
+                    then,
+                    els,
+                    ..
+                } => (*join, sort, self.result(then).join(&self.result(els))),
+                Stmt::Fold { acc, plan, body } => match plan {
+                    FoldPlan::Quantifier { plan, .. } => {
+                        self.plan(plan);
+                        self.block(body);
+                        continue;
                     }
-                    let seed_info = val_info(seed, infos);
-                    if matches!(sort, Sort::Seq(_)) {
-                        // inside a fold, the accumulator grows across iterations so its length is
-                        // unknown; iterate until element bounds reach a fixpoint, or widen to
-                        // Unknown and walk the body once more so body temporaries are widened too
-                        let mut acc_elem = seed_info.seq_elem();
-                        let mut converged = false;
-                        for _ in 0..2 {
-                            infos.insert(
-                                *acc,
-                                ValInfo::Seq {
-                                    max_len: None,
-                                    elem: Box::new(acc_elem.clone()),
-                                },
-                            );
-                            let body_info = seq_ops_block(body, vars, seq_rooms, joined, infos);
-                            let next_elem = acc_elem.join(&body_info.seq_elem());
-                            if next_elem == acc_elem {
-                                converged = true;
-                                break;
+                    FoldPlan::Value { seed, sort, source } => {
+                        if let FoldSource::Members(plan) = source {
+                            self.plan(plan);
+                        }
+                        let info = self.fold(*acc, sort, seed, body);
+                        if matches!(sort, Sort::Seq(_)) {
+                            self.rooms.seqs.reserve(sort, self.joined);
+                        }
+                        (*acc, sort, info)
+                    }
+                },
+                Stmt::Witness { dst, search } => {
+                    self.action(&search.body);
+                    self.infos.insert(*dst, ValInfo::Unknown);
+                    continue;
+                }
+                Stmt::Check { .. } | Stmt::Effect { .. } => continue,
+            };
+            self.rooms.widen_from_info(sort, &info);
+            self.infos.insert(id, info);
+        }
+    }
+}
+
+impl Bounds<'_> {
+    fn info(&self, v: &CoreVal) -> ValInfo {
+        match v {
+            CoreVal::Static(c) => ValInfo::from_const_as(&sorts::of_value(c), c),
+            CoreVal::Dynamic(t, sort) => self.infos.get(t).cloned().unwrap_or_else(|| match sort {
+                Sort::Bottom => ValInfo::Bottom,
+                Sort::Seq(e) if **e == Sort::Bottom => ValInfo::Seq {
+                    max_len: Some(0),
+                    elem: Box::new(ValInfo::Bottom),
+                },
+                Sort::Bool => ValInfo::Bool,
+                Sort::Str | Sort::Model | Sort::Symbol => ValInfo::Atom(None),
+                Sort::Tuple(xs) => ValInfo::Tuple(vec![ValInfo::Unknown; xs.len()]),
+                Sort::Int
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. }
+                | Sort::Dynamic => ValInfo::Unknown,
+            }),
+        }
+    }
+
+    fn result(&mut self, b: &Block) -> ValInfo {
+        self.stmts(&b.stmts);
+        match &b.end {
+            End::Yield(v) => self.info(v),
+            End::Raise(_) => ValInfo::Bottom,
+            End::If { then, els, .. } => self.result(then).join(&self.result(els)),
+        }
+    }
+
+    // A sequence accumulator can grow each iteration. Track only its element
+    // bounds and reserve the full capacity after analyzing the body.
+    fn fold(&mut self, acc: TempId, sort: &Sort, seed: &CoreVal, body: &Block) -> ValInfo {
+        let normalize = |v: ValInfo| {
+            if matches!(sort, Sort::Seq(_)) {
+                ValInfo::Seq {
+                    max_len: None,
+                    elem: Box::new(v.seq_elem()),
+                }
+            } else {
+                v
+            }
+        };
+        let mut info = normalize(self.info(seed));
+        for _ in 0..2 {
+            self.infos.insert(acc, info.clone());
+            let next = info.join(&normalize(self.result(body)));
+            if next == info {
+                return info;
+            }
+            info = next;
+        }
+        // Widen the body temporaries too when the accumulator did not converge.
+        let unknown = normalize(ValInfo::Unknown);
+        self.infos.insert(acc, unknown.clone());
+        self.block(body);
+        unknown
+    }
+
+    fn interval(&self, lo: &CoreVal, hi: &CoreVal) -> ValInfo {
+        match (self.info(lo), self.info(hi)) {
+            (ValInfo::Int { min, .. }, ValInfo::Int { max, .. }) => {
+                if min <= max {
+                    ValInfo::Int { min, max }
+                } else {
+                    ValInfo::Bottom
+                }
+            }
+            _ => ValInfo::Unknown,
+        }
+    }
+
+    fn arithmetic(
+        &self,
+        x: &CoreVal,
+        y: &CoreVal,
+        range: impl FnOnce(i64, i64, i64, i64) -> Option<(i64, i64)>,
+    ) -> ValInfo {
+        match (self.info(x), self.info(y)) {
+            (ValInfo::Int { min: a, max: b }, ValInfo::Int { min: c, max: d }) => {
+                range(a, b, c, d).map_or(ValInfo::Unknown, |(min, max)| ValInfo::Int { min, max })
+            }
+            (ValInfo::Bottom, _) | (_, ValInfo::Bottom) => ValInfo::Bottom,
+            _ => ValInfo::Unknown,
+        }
+    }
+
+    fn extend(&mut self, sort: &Sort, left: ValInfo, len: Option<u32>, elem: ValInfo) -> ValInfo {
+        let limit = self.joined.max(self.rooms.seqs.get(sort));
+        let max_len = left
+            .seq_len()
+            .zip(len)
+            .map(|(a, b)| a.saturating_add(b).min(limit));
+        self.rooms.seqs.reserve(sort, max_len.unwrap_or(limit));
+        ValInfo::Seq {
+            max_len,
+            elem: Box::new(left.seq_elem().join(&elem)),
+        }
+    }
+
+    fn members(&mut self, source: &SetSource) -> ValInfo {
+        use crate::pipeline::core_ir::SetOp;
+        match source {
+            SetSource::Listed(xs) => xs
+                .iter()
+                .fold(ValInfo::Bottom, |acc, x| acc.join(&self.info(x))),
+            SetSource::Combine(op, x, y) => {
+                let left = self.info(x).set_elem();
+                match op {
+                    SetOp::Union => left.join(&self.info(y).set_elem()),
+                    SetOp::Intersect | SetOp::Difference => left,
+                }
+            }
+            SetSource::Flatten(v) => self.info(v).set_elem().set_elem(),
+            SetSource::Power(v) => self.info(v),
+            SetSource::Image { graph, .. } => graph.iter().fold(ValInfo::Bottom, |acc, (_, y)| {
+                acc.join(&ValInfo::from_const_as(&sorts::of_value(y), y))
+            }),
+            SetSource::Comprehension { kind, plan, body } => {
+                self.plan(plan);
+                let out = self.result(body);
+                match kind {
+                    Collect::Map => out,
+                    Collect::Filter => match plan.bounds.as_slice() {
+                        [b] => self.infos.get(&b.elem).cloned().unwrap_or(ValInfo::Unknown),
+                        _ => ValInfo::Unknown,
+                    },
+                }
+            }
+        }
+    }
+
+    fn evaluate(&mut self, expr: &CoreExpr, sort: &Sort) -> ValInfo {
+        match expr {
+            CoreExpr::ReadVar(var) | CoreExpr::ReadPrime(var) => {
+                self.vars.get(var).cloned().unwrap_or(ValInfo::Unknown)
+            }
+            CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => self.info(v),
+            CoreExpr::MakeSeq(vs) => {
+                let elem_infos: Vec<ValInfo> = vs.iter().map(|v| self.info(v)).collect();
+                let len = u32::try_from(vs.len()).unwrap_or(u32::MAX);
+                if matches!(sort, Sort::Seq(_)) {
+                    self.rooms.seqs.reserve(sort, len);
+                    let joined_elem = elem_infos
+                        .into_iter()
+                        .fold(ValInfo::Bottom, |acc, x| acc.join(&x));
+                    ValInfo::Seq {
+                        max_len: Some(len),
+                        elem: Box::new(joined_elem),
+                    }
+                } else {
+                    ValInfo::Tuple(elem_infos)
+                }
+            }
+            CoreExpr::MakeRecord(fs) => {
+                ValInfo::Record(fs.iter().map(|(n, v)| (n.clone(), self.info(v))).collect())
+            }
+            CoreExpr::Unary(CoreUnOp::Tail, v) => {
+                let vinfo = self.info(v);
+                match vinfo {
+                    ValInfo::Tuple(xs) => {
+                        let len = u32::try_from(xs.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                        self.rooms.seqs.reserve(sort, len);
+                        let joined_elem = xs
+                            .into_iter()
+                            .skip(1)
+                            .fold(ValInfo::Bottom, |acc, x| acc.join(&x));
+                        ValInfo::Seq {
+                            max_len: Some(len),
+                            elem: Box::new(joined_elem),
+                        }
+                    }
+                    ValInfo::Seq { max_len, elem } => {
+                        let len = max_len.map(|n| n.saturating_sub(1));
+                        if let Some(n) = len {
+                            self.rooms.seqs.reserve(sort, n);
+                        }
+                        ValInfo::Seq { max_len: len, elem }
+                    }
+                    ValInfo::Bottom => ValInfo::Seq {
+                        max_len: Some(0),
+                        elem: Box::new(ValInfo::Bottom),
+                    },
+                    ValInfo::Unknown
+                    | ValInfo::Bool
+                    | ValInfo::Int { .. }
+                    | ValInfo::Atom(_)
+                    | ValInfo::Record(_)
+                    | ValInfo::Set(_)
+                    | ValInfo::Fun(_) => ValInfo::Seq {
+                        max_len: None,
+                        elem: Box::new(ValInfo::Unknown),
+                    },
+                }
+            }
+            CoreExpr::Unary(CoreUnOp::Head, v) => match self.info(v) {
+                ValInfo::Tuple(xs) if !xs.is_empty() => xs[0].clone(),
+                ValInfo::Seq { elem, .. } => *elem,
+                ValInfo::Bottom => ValInfo::Bottom,
+                ValInfo::Unknown
+                | ValInfo::Bool
+                | ValInfo::Int { .. }
+                | ValInfo::Atom(_)
+                | ValInfo::Tuple(_)
+                | ValInfo::Record(_)
+                | ValInfo::Set(_)
+                | ValInfo::Fun(_) => ValInfo::Unknown,
+            },
+            CoreExpr::Unary(CoreUnOp::Len, v) => match self.info(v) {
+                ValInfo::Tuple(xs) => {
+                    let n = i64::try_from(xs.len()).unwrap_or(i64::MAX);
+                    ValInfo::Int { min: n, max: n }
+                }
+                ValInfo::Seq {
+                    max_len: Some(m), ..
+                } => ValInfo::Int {
+                    min: 0,
+                    max: i64::from(m),
+                },
+                ValInfo::Bottom => ValInfo::Int { min: 0, max: 0 },
+                ValInfo::Unknown
+                | ValInfo::Bool
+                | ValInfo::Int { .. }
+                | ValInfo::Atom(_)
+                | ValInfo::Seq { max_len: None, .. }
+                | ValInfo::Record(_)
+                | ValInfo::Set(_)
+                | ValInfo::Fun(_) => ValInfo::Unknown,
+            },
+            CoreExpr::Unary(CoreUnOp::Not, _) => ValInfo::Bool,
+            CoreExpr::Unary(CoreUnOp::Neg, x) => match self.info(x) {
+                ValInfo::Int { min, max } => match (max.checked_neg(), min.checked_neg()) {
+                    (Some(lo), Some(hi)) => ValInfo::Int { min: lo, max: hi },
+                    _ => ValInfo::Unknown,
+                },
+                ValInfo::Bottom => ValInfo::Bottom,
+                ValInfo::Unknown
+                | ValInfo::Bool
+                | ValInfo::Atom(_)
+                | ValInfo::Seq { .. }
+                | ValInfo::Tuple(_)
+                | ValInfo::Record(_)
+                | ValInfo::Set(_)
+                | ValInfo::Fun(_) => ValInfo::Unknown,
+            },
+            CoreExpr::Unary(CoreUnOp::BitNot | CoreUnOp::Card | CoreUnOp::Domain, _) => {
+                ValInfo::Unknown
+            }
+            CoreExpr::Except { base, key, value } => {
+                let binfo = self.info(base);
+                let vinfo = self.info(value);
+                match binfo {
+                    ValInfo::Seq { max_len, elem } => ValInfo::Seq {
+                        max_len,
+                        elem: Box::new(elem.join(&vinfo)),
+                    },
+                    ValInfo::Tuple(mut xs) => {
+                        if let CoreVal::Static(c) = key
+                            && let Node::Int(i) = c.node()
+                            && i >= 1
+                            && (i as usize) <= xs.len()
+                        {
+                            xs[i as usize - 1] = vinfo;
+                        } else {
+                            for x in &mut xs {
+                                *x = x.join(&vinfo);
                             }
-                            acc_elem = next_elem;
                         }
-                        if !converged {
-                            acc_elem = ValInfo::Unknown;
-                            infos.insert(
-                                *acc,
-                                ValInfo::Seq {
-                                    max_len: None,
-                                    elem: Box::new(ValInfo::Unknown),
-                                },
-                            );
-                            seq_ops_block(body, vars, seq_rooms, joined, infos);
+                        ValInfo::Tuple(xs)
+                    }
+                    ValInfo::Record(mut fs) => {
+                        if let CoreVal::Static(c) = key
+                            && let Node::Str(n) = c.node()
+                        {
+                            if let Some(slot) = fs.get_mut(n.as_str()) {
+                                *slot = vinfo;
+                            }
+                        } else {
+                            for f in fs.values_mut() {
+                                *f = f.join(&vinfo);
+                            }
                         }
-                        let cap_limit = joined
-                            .max(seq_rooms.layout_cap(sort))
-                            .max(seq_rooms.get(sort));
-                        seq_rooms.reserve(sort, cap_limit);
-                        let out = ValInfo::Seq {
-                            max_len: None,
-                            elem: Box::new(acc_elem),
-                        };
-                        seq_rooms.widen_from_info(sort, &out);
-                        infos.insert(*acc, out);
+                        ValInfo::Record(fs)
+                    }
+                    ValInfo::Fun(r) => ValInfo::Fun(Box::new(r.join(&vinfo))),
+                    ValInfo::Bottom
+                    | ValInfo::Unknown
+                    | ValInfo::Bool
+                    | ValInfo::Int { .. }
+                    | ValInfo::Atom(_)
+                    | ValInfo::Set(_) => ValInfo::Unknown,
+                }
+            }
+            CoreExpr::Insert { base, value, .. } => {
+                let vinfo = self.info(value);
+                match self.info(base) {
+                    ValInfo::Bottom => ValInfo::Fun(Box::new(vinfo)),
+                    ValInfo::Fun(r) => ValInfo::Fun(Box::new(r.join(&vinfo))),
+                    ValInfo::Tuple(xs) => {
+                        let r = xs.into_iter().fold(ValInfo::Bottom, |acc, x| acc.join(&x));
+                        ValInfo::Fun(Box::new(r.join(&vinfo)))
+                    }
+                    ValInfo::Seq { elem, .. } => ValInfo::Fun(Box::new(elem.join(&vinfo))),
+                    ValInfo::Unknown
+                    | ValInfo::Bool
+                    | ValInfo::Int { .. }
+                    | ValInfo::Atom(_)
+                    | ValInfo::Record(_)
+                    | ValInfo::Set(_) => ValInfo::Unknown,
+                }
+            }
+            CoreExpr::Select {
+                then_val, else_val, ..
+            } => self.info(then_val).join(&self.info(else_val)),
+            CoreExpr::First(set) => self.info(set).set_elem(),
+            CoreExpr::Binary(CoreBinOp::Apply, f, k) => match self.info(f) {
+                ValInfo::Fun(r) => *r,
+                ValInfo::Seq { elem, .. } => *elem,
+                ValInfo::Tuple(xs) => {
+                    if let CoreVal::Static(c) = k
+                        && let Node::Int(i) = c.node()
+                        && i >= 1
+                        && (i as usize) <= xs.len()
+                    {
+                        xs[i as usize - 1].clone()
                     } else {
-                        let mut acc_info = seed_info;
-                        let mut converged = false;
-                        for _ in 0..2 {
-                            infos.insert(*acc, acc_info.clone());
-                            let body_info = seq_ops_block(body, vars, seq_rooms, joined, infos);
-                            let next = acc_info.join(&body_info);
-                            if next == acc_info {
-                                converged = true;
-                                break;
-                            }
-                            acc_info = next;
-                        }
-                        if !converged {
-                            acc_info = ValInfo::Unknown;
-                            infos.insert(*acc, ValInfo::Unknown);
-                            seq_ops_block(body, vars, seq_rooms, joined, infos);
-                        }
-                        seq_rooms.widen_from_info(sort, &acc_info);
-                        infos.insert(*acc, acc_info);
+                        xs.into_iter().fold(ValInfo::Bottom, |acc, x| acc.join(&x))
                     }
                 }
+                ValInfo::Record(fs) => {
+                    if let CoreVal::Static(c) = k
+                        && let Node::Str(n) = c.node()
+                    {
+                        fs.get(n.as_str()).cloned().unwrap_or(ValInfo::Unknown)
+                    } else {
+                        fs.into_values()
+                            .fold(ValInfo::Bottom, |acc, x| acc.join(&x))
+                    }
+                }
+                ValInfo::Bottom
+                | ValInfo::Unknown
+                | ValInfo::Bool
+                | ValInfo::Int { .. }
+                | ValInfo::Atom(_)
+                | ValInfo::Set(_) => ValInfo::Unknown,
             },
-            Stmt::Witness { dst, search } => {
-                seq_ops_action(&search.body, vars, seq_rooms, joined, infos);
-                infos.insert(*dst, ValInfo::Unknown);
+            CoreExpr::Binary(CoreBinOp::Append, x, y) => {
+                self.extend(sort, self.info(x), Some(1), self.info(y))
             }
-            Stmt::Check { .. } | Stmt::Effect { .. } => {}
+            CoreExpr::Binary(CoreBinOp::Concat, x, y) => {
+                let right = self.info(y);
+                self.extend(sort, self.info(x), right.seq_len(), right.seq_elem())
+            }
+            CoreExpr::Binary(CoreBinOp::Range, lo, hi) => {
+                ValInfo::Set(Box::new(self.interval(lo, hi)))
+            }
+            CoreExpr::Binary(
+                CoreBinOp::Eq
+                | CoreBinOp::Ne
+                | CoreBinOp::Lt
+                | CoreBinOp::Le
+                | CoreBinOp::Gt
+                | CoreBinOp::Ge
+                | CoreBinOp::In
+                | CoreBinOp::SubsetEq
+                | CoreBinOp::And
+                | CoreBinOp::Or,
+                _,
+                _,
+            ) => ValInfo::Bool,
+            CoreExpr::Binary(CoreBinOp::Add, x, y) => self.arithmetic(x, y, |a, b, c, d| {
+                Some((a.checked_add(c)?, b.checked_add(d)?))
+            }),
+            CoreExpr::Binary(CoreBinOp::Sub, x, y) => self.arithmetic(x, y, |a, b, c, d| {
+                Some((a.checked_sub(d)?, b.checked_sub(c)?))
+            }),
+            CoreExpr::Binary(CoreBinOp::Mul, x, y) => self.arithmetic(x, y, |a, b, c, d| {
+                let corners = [
+                    a.checked_mul(c)?,
+                    a.checked_mul(d)?,
+                    b.checked_mul(c)?,
+                    b.checked_mul(d)?,
+                ];
+                Some((*corners.iter().min()?, *corners.iter().max()?))
+            }),
+            CoreExpr::Binary(CoreBinOp::Mod, x, y) => {
+                self.arithmetic(x, y, |_, _, c, d| (c > 0).then(|| (0, d - 1)))
+            }
+            CoreExpr::Binary(CoreBinOp::Bit(_) | CoreBinOp::Div | CoreBinOp::Pow, _, _) => {
+                ValInfo::Unknown
+            }
+            CoreExpr::Set(set) => ValInfo::Set(Box::new(self.members(&set.source))),
+            CoreExpr::Arena { .. } => ValInfo::Unknown,
         }
     }
 }
@@ -2838,8 +2708,7 @@ pub enum CompoundKeys {
 /// a register holds
 pub struct Universes {
     pub(super) seed: Option<std::cell::RefCell<super::arena::Seed>>,
-    rooms: SetRooms,
-    seq_rooms: SeqRooms,
+    rooms: Rooms,
     packed_seqs: Vec<SeqPack>,
     seq_packs: HashMap<Sort, PackId>,
     bools: Vec<CanonValue>,
@@ -2875,8 +2744,7 @@ impl Universes {
         // a permutation may move a value the layout holds to one the model never names
         seen.extend(symmetry.into_iter().flat_map(Group::atoms).cloned());
         let mut fields = std::collections::BTreeSet::new();
-        let mut rooms = SetRooms::default();
-        let mut seq_rooms = SeqRooms::default();
+        let mut rooms = Rooms::default();
         let mut set_members = Vec::new();
         let mut fun_keys = Vec::new();
         for var in layout
@@ -2890,12 +2758,10 @@ impl Universes {
             repr_values(&var.repr, &mut |v| {
                 scalars(v, &mut seen, &mut fields);
                 rooms.constant(v);
-                seq_rooms.constant(v);
                 function_keys(v, &mut fun_keys);
             });
             repr_keys(&var.repr, &mut fun_keys);
             rooms.layout(&var.sort, &var.repr);
-            seq_rooms.layout(&var.sort, &var.repr);
             stored_parts(&var.sort, &var.repr, &mut |sort, part| {
                 if let Stored::Value(v) = part {
                     held_parts(sort, v, &mut |sort, v| {
@@ -2921,80 +2787,54 @@ impl Universes {
                     constant_functions.push(sort);
                     constants.push(c.clone());
                     rooms.constant(c);
-                    seq_rooms.constant(c);
                     function_keys(c, &mut fun_keys);
                     // a bare integer elsewhere (a bound, an addend) is no member of any set
-                    if keyish || !matches!(c.node(), Node::Int(_)) {
+                    if keyish == Use::Key || !matches!(c.node(), Node::Int(_)) {
                         scalars(c, &mut seen, &mut fields);
                     }
                 }
             }
             Seen::Key(c) => {
                 rooms.constant(c);
-                seq_rooms.constant(c);
                 scalars(c, &mut seen, &mut fields);
                 function_keys(c, &mut fun_keys);
                 fun_keys.push(c.clone());
             }
-            Seen::Producer(sort, n) => rooms.reserve(sort, n),
-            Seen::Coerce(v, target) => {
-                rooms.flow(&sorts::of(v), target);
-                seq_rooms.flow(&sorts::of(v), target);
-                if let CoreVal::Static(c) = v {
-                    seq_rooms.constant_as(target, c);
-                }
-            }
+            Seen::Producer(sort, n) => rooms.sets.reserve(sort, n),
+            Seen::Coerce(v, target) => rooms.coerce(v, target),
             Seen::Let(_, sort, expr) => match expr {
-                CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => {
-                    rooms.flow(&sorts::of(v), sort);
-                    seq_rooms.flow(&sorts::of(v), sort);
-                    if let CoreVal::Static(c) = v {
-                        seq_rooms.constant_as(sort, c);
-                    }
-                }
+                CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => rooms.coerce(v, sort),
                 CoreExpr::Select {
                     then_val, else_val, ..
                 } => {
-                    rooms.flow(&sorts::of(then_val), sort);
-                    rooms.flow(&sorts::of(else_val), sort);
-                    seq_rooms.flow(&sorts::of(then_val), sort);
-                    seq_rooms.flow(&sorts::of(else_val), sort);
-                    for v in [then_val, else_val] {
-                        if let CoreVal::Static(c) = v {
-                            seq_rooms.constant_as(sort, c);
-                        }
-                    }
+                    rooms.coerce(then_val, sort);
+                    rooms.coerce(else_val, sort);
                 }
                 CoreExpr::First(v) => {
-                    rooms.reserve(&sorts::of(v), 1);
+                    rooms.sets.reserve(&sorts::of(v), 1);
                     let elem = sorts::elem(&sorts::of(v));
                     rooms.flow(&elem, sort);
-                    seq_rooms.flow(&elem, sort);
                 }
                 CoreExpr::Set(s) => match &s.source {
                     SetSource::Power(v) => {
-                        rooms.reserve(&sorts::of(v), 1);
+                        rooms.sets.reserve(&sorts::of(v), 1);
                         if let Sort::Set(elem) = sort {
-                            seq_rooms.flow(&sorts::of(v), elem);
+                            rooms.transfer(&sorts::of(v), elem, Transfer::Sequences);
                         }
                     }
                     SetSource::Flatten(v) => {
                         let elem = sorts::elem(&sorts::of(v));
-                        rooms.reserve(&elem, 1);
+                        rooms.sets.reserve(&elem, 1);
                         rooms.flow(&elem, sort);
-                        seq_rooms.flow(&elem, sort);
                     }
                     SetSource::Combine(_, x, y) => {
                         rooms.flow(&sorts::of(x), sort);
                         rooms.flow(&sorts::of(y), sort);
-                        seq_rooms.flow(&sorts::of(x), sort);
-                        seq_rooms.flow(&sorts::of(y), sort);
                     }
                     SetSource::Listed(xs) => {
                         if let Sort::Set(elem) = sort {
                             for x in xs {
                                 rooms.flow(&sorts::of(x), elem);
-                                seq_rooms.flow(&sorts::of(x), elem);
                             }
                         }
                     }
@@ -3002,8 +2842,7 @@ impl Universes {
                         if let Sort::Set(elem) = sort {
                             for (_, y) in graph {
                                 rooms.flow(&sorts::of_value(y), elem);
-                                seq_rooms.flow(&sorts::of_value(y), elem);
-                                seq_rooms.constant_as(elem, y);
+                                rooms.constant_as(elem, y, Transfer::Sequences);
                             }
                         }
                     }
@@ -3014,7 +2853,6 @@ impl Universes {
                             && let Domain::Set(s) = &b.domain
                         {
                             rooms.flow(&sorts::elem(&sorts::of(s)), elem);
-                            seq_rooms.flow(&sorts::elem(&sorts::of(s)), elem);
                         }
                     }
                 },
@@ -3022,13 +2860,13 @@ impl Universes {
                     if let Sort::Tuple(ts) = sort {
                         vs.iter().zip(ts).for_each(|(v, t)| {
                             rooms.flow(&sorts::of(v), t);
-                            seq_rooms.flow(&sorts::of(v), t);
                         });
                     } else if let Sort::Seq(elem) = sort {
-                        seq_rooms.reserve(sort, u32::try_from(vs.len()).unwrap_or(u32::MAX));
+                        rooms
+                            .seqs
+                            .reserve(sort, u32::try_from(vs.len()).unwrap_or(u32::MAX));
                         vs.iter().for_each(|v| {
                             rooms.flow(&sorts::of(v), elem);
-                            seq_rooms.flow(&sorts::of(v), elem);
                         });
                     }
                 }
@@ -3037,63 +2875,55 @@ impl Universes {
                         for (n, v) in fs {
                             if let Some(t) = gs.get(n) {
                                 rooms.flow(&sorts::of(v), t);
-                                seq_rooms.flow(&sorts::of(v), t);
                             }
                         }
                     }
                 }
                 CoreExpr::Except { base, key, value } => {
                     rooms.flow(&sorts::of(base), sort);
-                    seq_rooms.flow(&sorts::of(base), sort);
                     if let Sort::Function { range, .. } | Sort::Seq(range) = sort {
                         rooms.flow(&sorts::of(value), range);
-                        seq_rooms.flow(&sorts::of(value), range);
                     } else if let Sort::Record(gs) = sort
                         && let CoreVal::Static(k) = key
                         && let Node::Str(n) = k.node()
                         && let Some(t) = gs.get(n.as_str())
                     {
                         rooms.flow(&sorts::of(value), t);
-                        seq_rooms.flow(&sorts::of(value), t);
                     }
                 }
                 CoreExpr::Insert { base, value, .. } => {
                     rooms.flow(&sorts::of(base), sort);
-                    seq_rooms.flow(&sorts::of(base), sort);
                     if let Sort::Function { range, .. } = sort {
                         rooms.flow(&sorts::of(value), range);
-                        seq_rooms.flow(&sorts::of(value), range);
                     }
                 }
                 CoreExpr::Binary(CoreBinOp::Append, x, y) => {
                     rooms.flow(&sorts::of(x), sort);
-                    seq_rooms.flow(&sorts::of(x), sort);
                     if let Sort::Seq(elem) = sort {
                         rooms.flow(&sorts::of(y), elem);
-                        seq_rooms.flow(&sorts::of(y), elem);
                     }
                 }
                 CoreExpr::Binary(CoreBinOp::Concat, x, y) => {
                     rooms.flow(&sorts::of(x), sort);
                     rooms.flow(&sorts::of(y), sort);
-                    seq_rooms.flow(&sorts::of(x), sort);
-                    seq_rooms.flow(&sorts::of(y), sort);
                 }
                 CoreExpr::Binary(CoreBinOp::Apply, f, k) => match sorts::of(f) {
                     Sort::Seq(elem) | Sort::Function { range: elem, .. } => {
-                        seq_rooms.flow(&elem, sort);
+                        rooms.transfer(&elem, sort, Transfer::Sequences);
                     }
                     Sort::Tuple(xs) => {
-                        xs.iter().for_each(|x| seq_rooms.flow(x, sort));
+                        xs.iter()
+                            .for_each(|x| rooms.transfer(x, sort, Transfer::Sequences));
                     }
                     Sort::Record(fs) => {
                         if let CoreVal::Static(c) = k
                             && let Node::Str(n) = c.node()
                             && let Some(t) = fs.get(n.as_str())
                         {
-                            seq_rooms.flow(t, sort);
+                            rooms.transfer(t, sort, Transfer::Sequences);
                         } else {
-                            fs.values().for_each(|t| seq_rooms.flow(t, sort));
+                            fs.values()
+                                .for_each(|t| rooms.transfer(t, sort, Transfer::Sequences));
                         }
                     }
                     Sort::Variants(rows) => {
@@ -3102,10 +2932,11 @@ impl Universes {
                                 && let Node::Str(n) = c.node()
                             {
                                 if let Some(t) = fs.get(n.as_str()) {
-                                    seq_rooms.flow(t, sort);
+                                    rooms.transfer(t, sort, Transfer::Sequences);
                                 }
                             } else {
-                                fs.values().for_each(|t| seq_rooms.flow(t, sort));
+                                fs.values()
+                                    .for_each(|t| rooms.transfer(t, sort, Transfer::Sequences));
                             }
                         }
                     }
@@ -3121,18 +2952,18 @@ impl Universes {
                 CoreExpr::Unary(CoreUnOp::Head, v) => {
                     let elem = sorts::apply(&sorts::of(v));
                     rooms.flow(&elem, sort);
-                    seq_rooms.flow(&elem, sort);
                 }
                 CoreExpr::Unary(CoreUnOp::Tail, v) => {
-                    rooms.flow(&sorts::of(v), sort);
-                    seq_rooms.flow_tail(&sorts::of(v), sort);
+                    rooms.flow_tail(&sorts::of(v), sort);
                     if let CoreVal::Static(c) = v
                         && let Node::Seq(xs) = c.node()
                         && !xs.is_empty()
                     {
-                        seq_rooms.reserve(sort, u32::try_from(xs.len() - 1).unwrap_or(u32::MAX));
+                        rooms
+                            .seqs
+                            .reserve(sort, u32::try_from(xs.len() - 1).unwrap_or(u32::MAX));
                         for x in &xs[1..] {
-                            seq_rooms.widen_elem_const(sort, x);
+                            rooms.widen_elem_const(sort, x);
                         }
                     }
                 }
@@ -3155,17 +2986,16 @@ impl Universes {
             if let Sort::Function { dom, .. } = sort {
                 for key in &fun_keys {
                     if sorts::join(dom, &sorts::of_value(key)) == **dom {
-                        rooms.constant_as(dom, key);
-                        seq_rooms.constant_as(dom, key);
+                        rooms.constant_as(dom, key, Transfer::Both);
                     }
                 }
             }
         }
-        let bounds = collect_bounds(program, layout, &mut seq_rooms, registers.joined);
-        seq_rooms.propagate();
+        let bounds = collect_bounds(program, layout, &mut rooms, registers.joined);
+        rooms.propagate_sequences();
         let domain_seq_cap = domain_seq_sorts
             .iter()
-            .map(|s| seq_rooms.get(s))
+            .map(|s| rooms.seqs.get(s))
             .max()
             .unwrap_or(0);
         if !domain_seq_sorts.is_empty() {
@@ -3234,7 +3064,6 @@ impl Universes {
             compounds: Vec::new(),
             listed: Vec::new(),
             rooms,
-            seq_rooms,
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),
             domain_seq_cap,
@@ -3307,13 +3136,13 @@ impl Universes {
                         && u.keys(k).len() <= MAX_UNIVERSE
                     {
                         let n = u.keys(k).len() as u32;
-                        u.rooms.reserve(&Sort::Set(dom.clone()), n);
+                        u.rooms.sets.reserve(&Sort::Set(dom.clone()), n);
                     }
                 }
                 Sort::Variants(rows) => {
                     let widest = rows.iter().map(|fields| fields.len()).max().unwrap_or(0);
                     let n = u32::try_from(widest).unwrap_or(u32::MAX);
-                    u.rooms.reserve(&Sort::Set(Box::new(Sort::Str)), n);
+                    u.rooms.sets.reserve(&Sort::Set(Box::new(Sort::Str)), n);
                 }
                 Sort::Bottom
                 | Sort::Bool
@@ -3330,9 +3159,10 @@ impl Universes {
         }
         if u.domain_seq_cap > 0 {
             u.rooms
+                .sets
                 .reserve(&Sort::Set(Box::new(Sort::Int)), u.domain_seq_cap);
         }
-        u.rooms.propagate();
+        u.rooms.sets.propagate(|_, _| false);
         u.build_seq_packs(program, layout, &static_sorts, symmetry);
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
@@ -3368,8 +3198,8 @@ impl Universes {
                     .map(|v| &v.sort),
             )
             .chain(static_sorts)
-            .chain(self.seq_rooms.caps.iter().map(|(s, _)| s))
-            .chain(self.seq_rooms.elem_bounds.iter().map(|(s, _)| s))
+            .chain(self.rooms.seqs.caps.iter().map(|(s, _)| s))
+            .chain(self.rooms.elements.0.iter().map(|(s, _)| s))
         {
             collection_sorts(sort, &mut all);
         }
@@ -3377,7 +3207,7 @@ impl Universes {
             let Sort::Seq(ref elem) = sort else {
                 continue;
             };
-            let cap = self.seq_rooms.get(&sort);
+            let cap = self.rooms.seqs.get(&sort);
             if cap == 0 {
                 continue;
             }
@@ -3386,7 +3216,8 @@ impl Universes {
                 continue;
             }
             let Some(bounds) = self
-                .seq_rooms
+                .rooms
+                .elements
                 .bounds(&sort)
                 .cloned()
                 .or_else(|| ElemBounds::default_for_sort(elem))
@@ -3416,7 +3247,7 @@ impl Universes {
         if matches!(sort, Sort::Seq(elem) if **elem == Sort::Bottom) {
             return SeqSpec::unpacked(0);
         }
-        let cap = self.seq_rooms.get(sort);
+        let cap = self.rooms.seqs.get(sort);
         match self.seq_packs.get(sort).copied() {
             Some(id) => SeqSpec::packed(cap, id),
             None => SeqSpec::unpacked(cap),
@@ -3827,139 +3658,6 @@ fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, Declin
     Ok(xs)
 }
 
-/// The most members a register set listing them holds, by sort. All values of one sort share
-/// a register form, including conditional arms and converted set-combine operands
-#[derive(Default)]
-struct SetRooms {
-    caps: Vec<(Sort, u32)>,
-    flows: Vec<(Sort, Sort)>,
-}
-
-impl SetRooms {
-    fn get(&self, sort: &Sort) -> u32 {
-        (self.caps.iter())
-            .find(|(s, _)| s == sort)
-            .map_or(0, |(_, n)| *n)
-    }
-
-    fn reserve(&mut self, sort: &Sort, cap: u32) {
-        match self.caps.iter_mut().find(|(s, _)| s == sort) {
-            Some((_, n)) => *n = (*n).max(cap),
-            None => self.caps.push((sort.clone(), cap)),
-        }
-    }
-
-    /// Records that a value of sort `from` is coerced into sort `to`, so any set sort inside
-    /// `to` must reserve at least as much room as the corresponding set sort inside `from`
-    fn flow(&mut self, from: &Sort, to: &Sort) {
-        if from == to || matches!(from, Sort::Bottom) || matches!(to, Sort::Dynamic) {
-            return;
-        }
-        match (from, to) {
-            (Sort::Set(fe), Sort::Set(te)) => {
-                let edge = (from.clone(), to.clone());
-                if !self.flows.contains(&edge) {
-                    self.flows.push(edge);
-                }
-                self.flow(fe, te);
-            }
-            (Sort::Seq(fe), Sort::Seq(te)) => self.flow(fe, te),
-            (Sort::Tuple(xs), Sort::Tuple(ys)) if xs.len() == ys.len() => {
-                xs.iter().zip(ys).for_each(|(x, y)| self.flow(x, y));
-            }
-            (Sort::Tuple(xs), Sort::Seq(te)) => {
-                xs.iter().for_each(|x| self.flow(x, te));
-            }
-            (Sort::Seq(fe), Sort::Tuple(ys)) => {
-                ys.iter().for_each(|y| self.flow(fe, y));
-            }
-            (Sort::Record(fs), Sort::Record(gs))
-                if fs.len() == gs.len() && fs.keys().eq(gs.keys()) =>
-            {
-                fs.values()
-                    .zip(gs.values())
-                    .for_each(|(x, y)| self.flow(x, y));
-            }
-            (Sort::Record(fs), Sort::Variants(rows)) => {
-                if let Some(gs) = rows
-                    .iter()
-                    .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
-                {
-                    fs.values()
-                        .zip(gs.values())
-                        .for_each(|(x, y)| self.flow(x, y));
-                }
-            }
-            (Sort::Variants(frows), Sort::Variants(trows)) => {
-                for fs in frows {
-                    if let Some(gs) = trows
-                        .iter()
-                        .find(|gs| gs.len() == fs.len() && gs.keys().eq(fs.keys()))
-                    {
-                        fs.values()
-                            .zip(gs.values())
-                            .for_each(|(x, y)| self.flow(x, y));
-                    }
-                }
-            }
-            (Sort::Tuple(xs), Sort::Function { range, .. }) => {
-                xs.iter().for_each(|x| self.flow(x, range));
-            }
-            (Sort::Record(fs), Sort::Function { range, .. }) => {
-                fs.values().for_each(|x| self.flow(x, range));
-            }
-            (Sort::Function { range: fr, .. }, Sort::Function { range: tr, .. }) => {
-                self.flow(fr, tr);
-            }
-            (Sort::Function { range: fr, .. }, Sort::Tuple(ys)) => {
-                ys.iter().for_each(|y| self.flow(fr, y));
-            }
-            (Sort::Function { range: fr, .. }, Sort::Seq(te)) => {
-                self.flow(fr, te);
-            }
-            _ => {}
-        }
-    }
-
-    /// Propagates capacities along every recorded coercion edge to a fixpoint
-    fn propagate(&mut self) {
-        let flows = self.flows.clone();
-        loop {
-            let mut changed = false;
-            for (from, to) in &flows {
-                let cap = self.get(from);
-                if cap > self.get(to) {
-                    self.reserve(to, cap);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-    }
-
-    fn constant(&mut self, c: &CanonValue) {
-        self.constant_as(&sorts::of_value(c), c);
-    }
-
-    fn constant_as(&mut self, sort: &Sort, c: &CanonValue) {
-        held_parts(sort, c, &mut |sort, v| {
-            if let (Sort::Set(_), Node::Set(xs)) = (sort, v.node()) {
-                self.reserve(sort, u32::try_from(xs.len()).unwrap_or(u32::MAX));
-            }
-        });
-    }
-
-    fn layout(&mut self, s: &Sort, r: &VarRepr) {
-        stored_parts(s, r, &mut |sort, part| match part {
-            Stored::Value(v) => self.constant_as(sort, v),
-            Stored::Members(cap) => self.reserve(sort, cap),
-            Stored::Elements { .. } => {}
-        });
-    }
-}
-
 /// Calls `f` on `v`, held in the register form of `sort`, and on every part of it with the
 /// sort whose form [`Rep::konst`] holds that part in. That is the sort at the part's place in
 /// `sort`, which joins every value there and may be wider than the part's own
@@ -4149,40 +3847,38 @@ fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
     }
 }
 
-/// What a walk over a model's statements meets: a bound expression, or an operand with whether
-/// it stands where a set member or function key does
-pub enum Seen<'a> {
-    /// The temporary a node is bound to, its sort and the node
-    Let(TempId, &'a Sort, &'a CoreExpr),
-    /// The value a successor gives a variable, which [`Seen::Val`] also visits
-    State(usize, &'a CoreVal),
-    Producer(&'a Sort, u32),
-    /// A value coerced into a target sort (e.g., an `If` arm or `Fold` accumulator)
-    Coerce(&'a CoreVal, &'a Sort),
-    /// A constant key put into a function
-    Key(&'a CanonValue),
-    Val(&'a CoreVal, bool),
-}
+pub(super) use crate::pipeline::core_ir::visit::Seen;
 
 /// Calls `f` on every bound expression and every operand a run evaluates, with whether an
 /// operand stands where a set member or function key does. Init's states are packed as the
 /// module is built, so no register holds a value of its walk
 pub fn visit_program(p: &CoreProgram, f: &mut impl FnMut(Seen<'_>)) {
-    for s in &p.next {
-        visit_action(&s.body, f);
-    }
-    for inv in &p.invariants {
-        visit_block(&inv.body, f);
-    }
-    // a VIEW value is stored, so a constant one needs its atoms
-    if let Some(v) = &p.view {
-        visit_block(v, f);
-    }
-    if let Some(live) = &p.live {
-        for body in live.blocks() {
-            visit_block(body, f);
+    struct Report<F>(F);
+    impl<'a, F: FnMut(Seen<'_>)> Visit<'a> for Report<F> {
+        fn seen(&mut self, event: Seen<'a>) {
+            (self.0)(event);
+        }
+
+        fn image(&mut self, graph: &'a [(CanonValue, CanonValue)]) {
+            for (x, y) in graph {
+                (self.0)(Seen::Val(&CoreVal::Static(x.clone()), Use::Key));
+                (self.0)(Seen::Val(&CoreVal::Static(y.clone()), Use::Value));
+            }
+        }
+
+        // Reserve all yields before visiting the first branch, in layout order.
+        fn yields(&mut self, b: &'a Block, sort: &'a Sort) {
+            match &b.end {
+                End::Yield(v) => self.seen(Seen::Coerce(v, sort)),
+                End::Raise(_) => {}
+                End::If { then, els, .. } => {
+                    self.yields(then, sort);
+                    self.yields(els, sort);
+                }
+            }
         }
     }
+    Report(f).search(p);
 }
 
 impl Rep {
@@ -4309,217 +4005,18 @@ pub(super) fn meet_rep(u: &Universes, tree: &Tree, ra: Rep, rb: Rep) -> LR<Rep> 
 
 /// The temporaries of `p` read only as the set of a membership test
 pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
-    let mut tests: HashMap<TempId, usize> = HashMap::new();
-    let mut reads: HashMap<TempId, usize> = HashMap::new();
-    visit_program(p, &mut |seen| match seen {
-        Seen::Let(_, _, CoreExpr::Binary(CoreBinOp::In, _, CoreVal::Dynamic(set, _))) => {
-            *tests.entry(*set).or_default() += 1;
+    let mut tests = HashSet::new();
+    let mut other = HashSet::new();
+    visit_program(p, &mut |seen| {
+        if let Seen::Val(CoreVal::Dynamic(t, _), role) = seen {
+            match role {
+                Use::MembershipSet => tests.insert(*t),
+                Use::Key | Use::Value => other.insert(*t),
+            };
         }
-        Seen::Val(CoreVal::Dynamic(t, _), _) => *reads.entry(*t).or_default() += 1,
-        Seen::Let(..)
-        | Seen::State(..)
-        | Seen::Producer(..)
-        | Seen::Coerce(..)
-        | Seen::Key(_)
-        | Seen::Val(CoreVal::Static(_), _) => {}
     });
-    // a test's set is one of the operands read
-    tests.retain(|t, n| reads.get(t) == Some(n));
-    tests.into_keys().collect()
-}
-
-fn visit_plan(plan: &IterPlan, f: &mut impl FnMut(Seen<'_>)) {
-    (plan.bounds.iter().flat_map(|b| b.domain.operands())).for_each(|v| f(Seen::Val(v, false)));
-}
-
-fn visit_action(a: &Action, f: &mut impl FnMut(Seen<'_>)) {
-    match a {
-        Action::Disabled | Action::Raise(_) | Action::Found => {}
-        Action::Do(stmts, rest) => {
-            visit_stmts(stmts, f);
-            visit_action(rest, f);
-        }
-        Action::Choose(xs) => xs.iter().for_each(|x| visit_action(x, f)),
-        Action::If { cond, then, els } => {
-            f(Seen::Val(cond, false));
-            visit_action(then, f);
-            visit_action(els, f);
-        }
-        Action::ForEach { plan, body } => {
-            visit_plan(plan, f);
-            visit_action(body, f);
-        }
-        Action::Generate(Generated::Intermediate) => {}
-        Action::Generate(Generated::Incomplete { assigned, .. }) => assigned
-            .iter()
-            .flatten()
-            .for_each(|v| f(Seen::Val(v, false))),
-        Action::Generate(Generated::Complete { state, judge }) => {
-            for (i, v) in state.iter().enumerate() {
-                f(Seen::Val(v, false));
-                f(Seen::State(i, v));
-            }
-            visit_judge(judge, f);
-        }
-    }
-}
-
-fn visit_judge(j: &Judge, f: &mut impl FnMut(Seen<'_>)) {
-    match j {
-        Judge::Constraint { check, .. } => visit_judge(check, f),
-        Judge::Keep | Judge::Prune | Judge::Raise(_) => {}
-        Judge::Do(stmts, rest) => {
-            visit_stmts(stmts, f);
-            visit_judge(rest, f);
-        }
-        Judge::If { cond, then, els } => {
-            f(Seen::Val(cond, false));
-            visit_judge(then, f);
-            visit_judge(els, f);
-        }
-    }
-}
-
-fn visit_block(b: &Block, f: &mut impl FnMut(Seen<'_>)) {
-    visit_stmts(&b.stmts, f);
-    match &b.end {
-        End::Yield(v) => f(Seen::Val(v, false)),
-        End::Raise(_) => {}
-        End::If { cond, then, els } => {
-            f(Seen::Val(cond, false));
-            visit_block(then, f);
-            visit_block(els, f);
-        }
-    }
-}
-
-fn visit_yields(b: &Block, target: &Sort, f: &mut impl FnMut(Seen<'_>)) {
-    match &b.end {
-        End::Yield(v) => f(Seen::Coerce(v, target)),
-        End::Raise(_) => {}
-        End::If { then, els, .. } => {
-            visit_yields(then, target, f);
-            visit_yields(els, target, f);
-        }
-    }
-}
-
-fn visit_stmts(stmts: &[Stmt], f: &mut impl FnMut(Seen<'_>)) {
-    for s in stmts {
-        match s {
-            Stmt::Let { dst, sort, def } => match def {
-                Def::Expr(expr) => {
-                    f(Seen::Let(*dst, sort, expr));
-                    if let CoreExpr::Set(set) = expr {
-                        f(Seen::Producer(sort, set.capacity));
-                        if let Sort::Set(elem) = sort
-                            && let SetSource::Comprehension {
-                                kind: Collect::Map,
-                                body,
-                                ..
-                            } = &set.source
-                        {
-                            visit_yields(body, elem, f);
-                        }
-                    }
-                    visit_expr(expr, f);
-                }
-                Def::ReadRegister { .. } => {}
-            },
-            Stmt::Check { cond, .. } => f(Seen::Val(cond, false)),
-            Stmt::Effect { effect, .. } => match effect {
-                Effect::Print { value, label } => {
-                    f(Seen::Val(value, false));
-                    f(Seen::Val(label, false));
-                }
-                Effect::PrintT { value } | Effect::WriteRegister { value, .. } => {
-                    f(Seen::Val(value, false));
-                }
-            },
-            Stmt::If {
-                cond,
-                sort,
-                then,
-                els,
-                ..
-            } => {
-                f(Seen::Val(cond, false));
-                visit_yields(then, sort, f);
-                visit_yields(els, sort, f);
-                visit_block(then, f);
-                visit_block(els, f);
-            }
-            Stmt::Fold { plan, body, .. } => {
-                match plan {
-                    FoldPlan::Quantifier { plan, .. } => visit_plan(plan, f),
-                    FoldPlan::Value {
-                        seed, sort, source, ..
-                    } => {
-                        f(Seen::Val(seed, false));
-                        f(Seen::Coerce(seed, sort));
-                        visit_yields(body, sort, f);
-                        match source {
-                            FoldSource::Members(plan) => visit_plan(plan, f),
-                            FoldSource::Copies { count, .. } => f(Seen::Val(count, false)),
-                        }
-                    }
-                }
-                visit_block(body, f);
-            }
-            Stmt::Witness { search, .. } => visit_action(&search.body, f),
-        }
-    }
-}
-
-fn visit_expr(e: &CoreExpr, f: &mut impl FnMut(Seen<'_>)) {
-    match e {
-        CoreExpr::Val(v) | CoreExpr::Unary(_, v) => f(Seen::Val(v, false)),
-        CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
-        CoreExpr::Binary(op, a, b) => {
-            f(Seen::Val(a, *op == CoreBinOp::In));
-            f(Seen::Val(b, *op == CoreBinOp::Apply));
-        }
-        CoreExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => {
-            f(Seen::Val(cond, false));
-            f(Seen::Val(then_val, false));
-            f(Seen::Val(else_val, false));
-        }
-        CoreExpr::First(x) => f(Seen::Val(x, false)),
-        CoreExpr::Set(set) => {
-            super::super::core_ir::each_operand(e, &mut |x| f(Seen::Val(x, false)));
-            match &set.source {
-                SetSource::Comprehension { body, .. } => visit_block(body, f),
-                SetSource::Image { graph, .. } => {
-                    for (x, y) in graph {
-                        f(Seen::Val(&CoreVal::Static(x.clone()), true));
-                        f(Seen::Val(&CoreVal::Static(y.clone()), false));
-                    }
-                }
-                SetSource::Listed(_)
-                | SetSource::Combine(..)
-                | SetSource::Flatten(_)
-                | SetSource::Power(_) => {}
-            }
-        }
-        CoreExpr::MakeSeq(vs) => vs.iter().for_each(|v| f(Seen::Val(v, false))),
-        CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| f(Seen::Val(v, false))),
-        CoreExpr::Except { base, key, value } => {
-            f(Seen::Val(base, false));
-            f(Seen::Val(key, true));
-            f(Seen::Val(value, false));
-        }
-        CoreExpr::Insert { base, key, value } => {
-            f(Seen::Val(base, false));
-            f(Seen::Key(key));
-            f(Seen::Val(value, false));
-        }
-        CoreExpr::Convert { value, .. } => f(Seen::Val(value, false)),
-        CoreExpr::Arena { args, .. } => args.iter().for_each(|v| f(Seen::Val(v, false))),
-    }
+    tests.retain(|id| !other.contains(id));
+    tests
 }
 
 /// A register field or universe index must fit the LIR operand
@@ -4635,7 +4132,7 @@ impl Rep {
             Sort::Model => Rep::Atom(Kind::Model),
             Sort::Symbol => Rep::Atom(Kind::Symbol),
             Sort::Set(e) => {
-                let mut cap = u.rooms.get(sort);
+                let mut cap = u.rooms.sets.get(sort);
                 match Kind::of(e) {
                     Some(Kind::Int) => cap = cap.max(u.domain_seq_cap),
                     Some(k) if u.values(k).len() <= MAX_UNIVERSE => return Ok(Rep::Set(k)),
@@ -4896,8 +4393,7 @@ mod tests {
                 keys: Vec::new(),
             }],
             listed: Vec::new(),
-            rooms: SetRooms::default(),
-            seq_rooms: SeqRooms::default(),
+            rooms: Rooms::default(),
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),
             domain_seq_cap: 0,
@@ -4956,10 +4452,10 @@ mod tests {
         let set_dyn = Sort::Set(Box::new(Sort::Dynamic));
         let unrelated = Sort::Set(Box::new(Sort::Str));
 
-        let mut rooms = SetRooms::default();
-        rooms.reserve(&set_a, 5);
-        rooms.reserve(&set_b, 2);
-        rooms.reserve(&set_pair, 7);
+        let mut rooms = Rooms::default();
+        rooms.sets.reserve(&set_a, 5);
+        rooms.sets.reserve(&set_b, 2);
+        rooms.sets.reserve(&set_pair, 7);
 
         // direct IF / set-combine conversion from record set to variant-record set
         rooms.flow(&set_a, &set_variants);
@@ -4972,12 +4468,12 @@ mod tests {
         let nested_dst = Sort::Tuple(vec![set_dyn.clone(), Sort::Int]);
         rooms.flow(&nested_src, &nested_dst);
 
-        rooms.propagate();
+        rooms.sets.propagate(|_, _| false);
 
-        assert_eq!(rooms.get(&set_variants), 5);
-        assert_eq!(rooms.get(&set_seq), 7);
-        assert_eq!(rooms.get(&set_dyn), 7);
-        assert_eq!(rooms.get(&unrelated), 0);
+        assert_eq!(rooms.sets.get(&set_variants), 5);
+        assert_eq!(rooms.sets.get(&set_seq), 7);
+        assert_eq!(rooms.sets.get(&set_dyn), 7);
+        assert_eq!(rooms.sets.get(&unrelated), 0);
     }
 
     #[test]
@@ -4995,10 +4491,13 @@ mod tests {
             let sort = Sort::Set(Box::new(elem.clone()));
             let bits = Width::new(universe.len() as u32);
             let repr = VarRepr::BitSet { universe, bits };
-            let (mut sets, mut seqs) = (SetRooms::default(), SeqRooms::default());
-            sets.layout(&sort, &repr);
-            seqs.layout(&sort, &repr);
-            (sets.get(&sort), sets.get(elem), seqs.get(elem))
+            let mut rooms = Rooms::default();
+            rooms.layout(&sort, &repr);
+            (
+                rooms.sets.get(&sort),
+                rooms.sets.get(elem),
+                rooms.seqs.get(elem),
+            )
         };
         let row = |name: &str| BTreeMap::from([(name.to_owned(), Sort::Int)]);
         let joined = Box::new(Sort::Variants(vec![row("a"), row("b")]));
@@ -5021,13 +4520,34 @@ mod tests {
         let small = Sort::Seq(Box::new(Sort::Bool));
         let large = Sort::Seq(Box::new(Sort::Int));
         let tuple_src = Sort::Tuple(vec![Sort::Bool, Sort::Bool]);
-        let mut rooms = SeqRooms::default();
-        rooms.reserve_layout(&small, 4);
-        rooms.reserve_layout(&large, 30);
+        let mut rooms = Rooms::default();
+        rooms.seqs.reserve(&small, 4);
+        rooms.seqs.reserve(&large, 30);
         rooms.flow(&tuple_src, &small);
-        rooms.propagate();
-        assert_eq!(rooms.get(&small), 4);
-        assert_eq!(rooms.get(&large), 30);
+        rooms.propagate_sequences();
+        assert_eq!(rooms.seqs.get(&small), 4);
+        assert_eq!(rooms.seqs.get(&large), 30);
+    }
+
+    #[test]
+    fn tail_skips_the_first_sequence_bound_but_keeps_nested_set_capacity() {
+        let seq = |elem| Sort::Seq(Box::new(elem));
+        let set = |elem| Sort::Set(Box::new(elem));
+        let first = set(seq(Sort::Int));
+        let rest = set(seq(Sort::Bool));
+        let joined = set(seq(Sort::Dynamic));
+        let mut rooms = Rooms::default();
+        rooms.sets.reserve(&first, 7);
+        rooms.sets.reserve(&rest, 2);
+        rooms.seqs.reserve(&seq(Sort::Int), 8);
+        rooms.seqs.reserve(&seq(Sort::Bool), 3);
+        let tail = seq(joined.clone());
+        rooms.flow_tail(&Sort::Tuple(vec![first, rest]), &tail);
+        rooms.propagate_sequences();
+        rooms.sets.propagate(|_, _| false);
+        assert_eq!(rooms.seqs.get(&tail), 1);
+        assert_eq!(rooms.seqs.get(&seq(Sort::Dynamic)), 3);
+        assert_eq!(rooms.sets.get(&joined), 7);
     }
 
     #[test]
@@ -5035,30 +4555,38 @@ mod tests {
         let seq_int = Sort::Seq(Box::new(Sort::Int));
         let seq_dyn = Sort::Seq(Box::new(Sort::Dynamic));
         let triple = Sort::Tuple(vec![Sort::Int, Sort::Int, Sort::Int]);
-        let mut rooms = SeqRooms::default();
+        let mut rooms = Rooms::default();
         rooms.flow_tail(&triple, &seq_int);
-        rooms.record_bounds(&seq_int, ElemBounds::Int { min: 0, max: 2 });
+        rooms
+            .elements
+            .record_bounds(&seq_int, ElemBounds::Int { min: 0, max: 2 });
         rooms.flow(&seq_int, &seq_dyn);
-        rooms.propagate();
-        assert_eq!(rooms.get(&seq_int), 2);
-        assert_eq!(rooms.get(&seq_dyn), 2);
+        rooms.propagate_sequences();
+        assert_eq!(rooms.seqs.get(&seq_int), 2);
+        assert_eq!(rooms.seqs.get(&seq_dyn), 2);
         assert_eq!(
-            rooms.bounds(&seq_int),
+            rooms.elements.bounds(&seq_int),
             Some(&ElemBounds::Int { min: 0, max: 2 })
         );
         assert_eq!(
-            rooms.bounds(&seq_dyn),
+            rooms.elements.bounds(&seq_dyn),
             Some(&ElemBounds::Int { min: 0, max: 2 })
         );
 
         // An unknown-range integer flowing into Sort::Seq(Int) widens it to Unsupported (unpacked),
         // while Bool/Str stay packable across unknown values.
         rooms.widen_from_info(&seq_int, &ValInfo::Unknown);
-        assert_eq!(rooms.bounds(&seq_int), Some(&ElemBounds::Unsupported));
+        assert_eq!(
+            rooms.elements.bounds(&seq_int),
+            Some(&ElemBounds::Unsupported)
+        );
 
         let seq_str = Sort::Seq(Box::new(Sort::Str));
         rooms.widen_from_info(&seq_str, &ValInfo::Unknown);
-        assert_eq!(rooms.bounds(&seq_str), Some(&ElemBounds::Atom(None)));
+        assert_eq!(
+            rooms.elements.bounds(&seq_str),
+            Some(&ElemBounds::Atom(None))
+        );
     }
 
     #[test]
@@ -5079,11 +4607,11 @@ mod tests {
             range: Box::new(seq_repr),
         };
 
-        let mut rooms = SeqRooms::default();
+        let mut rooms = Rooms::default();
         rooms.layout(&tuple_sort, &fn_repr);
-        assert_eq!(rooms.get(&seq_sort), 5);
+        assert_eq!(rooms.seqs.get(&seq_sort), 5);
         assert_eq!(
-            rooms.bounds(&seq_sort),
+            rooms.elements.bounds(&seq_sort),
             Some(&ElemBounds::Int { min: 1, max: 4 })
         );
 

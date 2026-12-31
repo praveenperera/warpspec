@@ -29,7 +29,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_abi::{BuildOutcome, FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::{pack_build, saturating_add_u32};
 use warpspec_lir::build::state::read;
 use warpspec_lir::build::{
@@ -289,19 +289,29 @@ impl Lowering<'_> {
     }
 }
 
+/// A slot has exactly one consumer. Measurement always has a meter,
+/// while search and replay only need one for buffered rows.
+#[derive(Clone)]
+pub(super) enum Delivery {
+    Search(Rc<SinkWalk>),
+    Measure(Rc<Meter>),
+    Build(Rc<Cursor>),
+}
+
+impl Delivery {
+    fn meter(&self) -> Option<&Meter> {
+        match self {
+            Self::Measure(meter) => Some(meter),
+            Self::Search(sink) => sink.meter.as_ref(),
+            Self::Build(cursor) => cursor.meter.as_ref(),
+        }
+    }
+}
+
 /// Which function a walk lowers into
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Role {
-    /// `successors`: each event calls the sink, and every stop returns the count so far
-    Search,
-    /// A pure row measured before the first ordered build can restart it
-    Measure,
-    /// The walk of `build` and `fault`: a stop leaves its site in `t[0]` and answers an
-    /// overflow beside its fault code
-    Build,
-    /// Outlined walk of `build` and `fault` taking state and cursor by value and returning
-    /// `(ended, t, it)` so call-mode optimization keeps the walk outlined
-    BuildValue,
+    Slot(Delivery),
     /// A replay of one check, where a stop answers its fault code
     Fault,
     /// A liveness atom helper, answering its fault code and recording whether lowering
@@ -322,35 +332,60 @@ pub enum Role {
 }
 
 /// The cursor of a slot walk: the emission it returns at and the one it is at
-#[derive(Clone)]
 pub struct Cursor {
     pub it: StagedLocal,
     pub want: StagedLocal,
     pub at: StagedLocal,
-    /// When set, `fail_kind` and `incomplete` overwrite `t[0]` with the error-site marker only
-    /// when true so `fault` keeps `t` intact as the failed concrete successor
-    pub mark_site: Option<StagedLocal>,
+    /// Only build marks the fault site. Fault replay keeps the concrete successor intact.
+    pub mark_site: StagedLocal,
+    pub meter: Option<Meter>,
+}
+
+impl Lowering<'_> {
+    /// Outlined walks return the updated state and cursor by value.
+    pub(super) fn build_result(
+        &self,
+        ended: StagedVal,
+        t: &StagedLocal,
+        it: &StagedLocal,
+    ) -> StagedVal {
+        if self.codecs.pass() == Pass::Value {
+            StagedVal::tuple(vec![ended, t.get(), it.get()])
+        } else {
+            ended
+        }
+    }
 }
 
 /// What a `successors` walk keeps across every slot: the successors generated so far, which
 /// every stop returns
-#[derive(Clone)]
 pub struct SinkWalk {
     pub count: TypedLocal<u32>,
     /// The checks TLC makes on a pruned successor, none where the module leaves them out
     pub pruned: Option<PrunedChecks>,
     /// Whether to return the row's progress to the enclosing search
     pub chunked: bool,
+    pub meter: Option<Meter>,
 }
 
 impl SinkWalk {
-    pub(super) fn chunk_result(&self, stopped: bool, meter: Option<&Meter>) -> StagedVal {
-        let mut fields = vec![self.count.get().into_val(), StagedVal::bool(stopped)];
-        if let Some(meter) = meter {
+    pub(super) fn result(&self, stopped: bool) -> StagedVal {
+        let count = self.count.get().into_val();
+        if !self.chunked {
+            return count;
+        }
+        let mut fields = vec![count, StagedVal::bool(stopped)];
+        if let Some(meter) = &self.meter {
             fields.push(meter.used.get().into_val());
         }
         StagedVal::tuple(fields)
     }
+}
+
+pub(super) enum Measurement {
+    More,
+    End,
+    Full,
 }
 
 /// A row's retained words, shared across all alternatives of its walk
@@ -377,8 +412,13 @@ impl Meter {
         Ty::Tuple(vec![Ty::Bool, Ty::Bool, Ty::Int(Int::U64)])
     }
 
-    /// Whether the row has `ended`, whether it `fits` so far and the words it retains
-    pub(super) fn measured(&self, ended: bool, fits: bool) -> StagedVal {
+    /// The wire result is (ended, fits, retained).
+    pub(super) fn measured(&self, status: Measurement) -> StagedVal {
+        let (ended, fits) = match status {
+            Measurement::More => (false, true),
+            Measurement::End => (true, true),
+            Measurement::Full => (true, false),
+        };
         StagedVal::tuple(vec![
             StagedVal::bool(ended),
             StagedVal::bool(fits),
@@ -458,6 +498,12 @@ enum Witnesses {
     Count(StagedLocal),
 }
 
+/// Only a block can emit a loop, a call to the arena or a fit check.
+enum Conversion<'b, 'f, 'm> {
+    Pure,
+    Block(&'b mut BlockBuilder<'f, 'm>),
+}
+
 /// One walk's view of the function it lowers into
 #[derive(Clone)]
 pub struct Ctx<'m> {
@@ -466,9 +512,6 @@ pub struct Ctx<'m> {
     /// Absent from a shared statement that reads none of it
     pub s: Option<StagedLocal>,
     pub t: Option<StagedLocal>,
-    pub cursor: Option<Cursor>,
-    pub sink: Option<SinkWalk>,
-    pub(super) meter: Option<Meter>,
     /// Whether the walk is past the point its successor was generated (its constraints and
     /// VIEW), where a TLC error stops at the generated site rather than Next's
     generated: bool,
@@ -501,16 +544,12 @@ impl<'m> Ctx<'m> {
         role: Role,
         s: impl Into<Option<StagedLocal>>,
         t: Option<StagedLocal>,
-        cursor: Option<Cursor>,
     ) -> Self {
         Ctx {
             l,
             role,
             s: s.into(),
             t,
-            cursor,
-            sink: None,
-            meter: None,
             generated: false,
             found: None,
             temps: HashMap::new(),
@@ -519,11 +558,20 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// A `successors` walk into the successor `t`
-    pub fn search(l: &'m Lowering<'m>, s: StagedLocal, t: StagedLocal, sink: SinkWalk) -> Self {
-        let mut cx = Ctx::new(l, Role::Search, s, Some(t), None);
-        cx.sink = Some(sink);
-        cx
+    pub(super) fn successor(
+        l: &'m Lowering<'m>,
+        s: StagedLocal,
+        t: StagedLocal,
+        delivery: Delivery,
+    ) -> Self {
+        Self::new(l, Role::Slot(delivery), s, Some(t))
+    }
+
+    fn delivery(&self) -> LR<(&Delivery, &StagedLocal)> {
+        let (Role::Slot(delivery), Some(t)) = (&self.role, &self.t) else {
+            return bug("a successor outside a slot walk");
+        };
+        Ok((delivery, t))
     }
 
     /// The state the walk is on
@@ -1115,11 +1163,13 @@ impl<'m> Ctx<'m> {
             };
             axes.push((bound.elem, lo, hi));
         }
-        let Some(cursor) = self.cursor.clone() else {
+        let Delivery::Build(cursor) = self.delivery()?.0 else {
             return bug("a product ordinal outside a build");
         };
         let mut present = StagedVal::bool(true);
-        let mut ordinal = cursor.want.get();
+        let at = cursor.at.clone();
+        let want = cursor.want.get();
+        let mut ordinal = want.clone();
         // the first bound varies fastest. Dividing one axis at a time never
         // forms the product, even when it would overflow the cursor
         for (elem, lo, hi) in axes {
@@ -1145,7 +1195,7 @@ impl<'m> Ctx<'m> {
                 )?
                 .get();
         }
-        b.assign_local(&cursor.at, cursor.want.get())?;
+        b.assign_local(&at, want)?;
         let here = present.and(ordinal.eq(u64v(0))?)?;
         carry(|k| b.if_then(here, |b| k.hold(self.action(b, body))))?;
         Ok(true)
@@ -1188,10 +1238,12 @@ impl<'m> Ctx<'m> {
         }
         let copies = b.let_typed("copies", copies)?;
         let wide = copies.get().eq(cap);
-        if let Some(cursor) = &self.cursor {
+        let (delivery, t) = self.delivery()?;
+        if let Delivery::Build(cursor) = delivery {
             // a build must name a single ordinal so a random draw proves its whole prefix
             let current = TypedVal::<u64>::from_val(cursor.want.get())?;
             let it = cursor.it.clone();
+            let t = t.clone();
             return carry(|k| {
                 b.if_then(current.clone().lt(copies.get()).into_val(), |b| {
                     let next = current.wrapping_add(TypedVal::lit(1u64));
@@ -1207,7 +1259,10 @@ impl<'m> Ctx<'m> {
                         TypedVal::lit(1u32),
                     );
                     let packed = pack_build(b, TypedVal::lit(warpspec_abi::BUILT), count)?;
-                    k.hold(self.ret_build(b, packed.cast::<u64>().into_val()))
+                    b.ret(
+                        self.l
+                            .build_result(packed.cast::<u64>().into_val(), &t, &it),
+                    )
                 })
             });
         }
@@ -1216,13 +1271,13 @@ impl<'m> Ctx<'m> {
         let end = wide.clone().select(TypedVal::lit(1u64), copies.get());
         // all copies are kept. Reserve the family before allocating its first state
         self.charge(b, true, end.clone())?;
-        if matches!(self.role, Role::Measure) {
-            return carry(|k| b.if_then(wide.into_val(), |b| k.hold(self.stop_measuring(b, true))));
+        if let Delivery::Measure(meter) = delivery {
+            return Ok(b.if_then(wide.into_val(), |b| b.ret(meter.measured(Measurement::End)))?);
         }
         carry(|k| {
             b.for_range("copy", TypedVal::lit(0u64), end, |b, _| {
                 k.hold(self.complete(b, repeat.state))?;
-                k.hold(self.emit_charged(b, warpspec_abi::BUILT))
+                k.hold(self.emit_charged(b, BuildOutcome::Built))
             })?;
             b.if_then(wide.into_val(), |b| {
                 k.hold(self.fail_kind(b, FaultKind::EncodingLimit))
@@ -1376,19 +1431,17 @@ impl<'m> Ctx<'m> {
                 }
                 None => bug("a witness outside a region of witnesses"),
             },
-            Action::Generate(Generated::Intermediate) => match self.role {
-                Role::Search => self.count_generated(b),
-                Role::Build | Role::BuildValue => self.emit_charged(b, warpspec_abi::DISABLED),
-                Role::Measure => Ok(()),
-                Role::Fault
-                | Role::LiveAtom(_)
-                | Role::InitialView
-                | Role::Check(_)
-                | Role::Atom(_)
-                | Role::Fingerprint
-                | Role::Region(_) => bug("intermediate outside a successor walk"),
+            Action::Generate(Generated::Intermediate) => match self.delivery()?.0 {
+                Delivery::Search(_) => self.count_generated(b),
+                Delivery::Build(_) => self.emit_charged(b, BuildOutcome::Intermediate),
+                Delivery::Measure(_) => Ok(()),
             },
-            Action::Generate(Generated::Incomplete { .. }) => self.incomplete(b),
+            Action::Generate(Generated::Incomplete { .. }) => {
+                // An incomplete successor counts as generated. Its site tells the host
+                // that this encoding fault is TLC's unassigned-variable error.
+                self.count_generated(b)?;
+                self.fail_at(b, FaultKind::EncodingLimit, warpspec_abi::INCOMPLETE_SITE)
+            }
             Action::Generate(Generated::Complete { state, judge }) => {
                 self.complete(b, state)?;
                 self.judge(b, judge)
@@ -1412,9 +1465,7 @@ impl<'m> Ctx<'m> {
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
     /// counts it as generated
     fn complete(&mut self, b: &mut BlockBuilder<'_, '_>, state: &[CoreVal]) -> LR<()> {
-        let Some(t) = self.t.clone() else {
-            return bug("a successor outside a slot walk");
-        };
+        let t = self.delivery()?.1;
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
         }
@@ -1426,18 +1477,18 @@ impl<'m> Ctx<'m> {
         {
             let var = VarId::from_index(i);
             match v {
-                CoreVal::Dynamic(id, _) if self.updated(b, &t, *id, i)? => continue,
+                CoreVal::Dynamic(id, _) if self.updated(b, t, *id, i)? => continue,
                 CoreVal::Static(c) => {
                     if let Some(words) = self.l.vars().packed(var, c) {
                         for w in words {
-                            w.store(b, &t, self.l.words)?;
+                            w.store(b, t, self.l.words)?;
                         }
                         continue;
                     }
                 }
                 CoreVal::Dynamic(..) => {}
             }
-            self.assign(b, &t, (var, None), (field, rep), v)?;
+            self.assign(b, t, (var, None), (field, rep), v)?;
         }
         self.count_generated(b)?;
         self.generated = true;
@@ -1549,8 +1600,8 @@ impl<'m> Ctx<'m> {
     fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
         match j {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
-            Judge::Keep => self.emission(b, warpspec_abi::BUILT),
-            Judge::Prune => self.emission(b, warpspec_abi::CONSTRAINED),
+            Judge::Keep => self.emission(b, BuildOutcome::Built),
+            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
             Judge::Raise(site) => self.fail(b, Some(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
@@ -1564,17 +1615,9 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// Ends the measured row, whose later candidates the search never reaches where it `fits`
-    fn stop_measuring(&self, b: &mut BlockBuilder<'_, '_>, fits: bool) -> LR<()> {
-        let Some(meter) = &self.meter else {
-            return bug("a measured row without a meter");
-        };
-        Ok(b.ret(meter.measured(true, fits))?)
-    }
-
     pub(super) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        if matches!(self.role, Role::Measure) {
-            return self.stop_measuring(b, false);
+        if let Delivery::Measure(meter) = self.delivery()?.0 {
+            return Ok(b.ret(meter.measured(Measurement::Full))?);
         }
         self.fail_kind(
             b,
@@ -1586,7 +1629,7 @@ impl<'m> Ctx<'m> {
     }
 
     fn charge(&self, b: &mut BlockBuilder<'_, '_>, kept: bool, copies: TypedVal<u64>) -> LR<()> {
-        let Some(meter) = &self.meter else {
+        let Some(meter) = self.delivery()?.0.meter() else {
             return Ok(());
         };
         // a copy count is at most 2^30 and a retained state fits in u32 words
@@ -1598,45 +1641,28 @@ impl<'m> Ctx<'m> {
 
     /// Counts the successor as generated, where the search counts one
     fn count_generated(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        if !matches!(self.role, Role::Search) {
+        let Delivery::Search(sink) = self.delivery()?.0 else {
             return Ok(());
-        }
-        let Some(sink) = &self.sink else {
-            return bug("a search walk without a sink");
         };
         let total = saturating_add_u32(b, sink.count.get(), TypedVal::lit(1u32))?;
         b.assign_typed(&sink.count, total)?;
         Ok(b.sink_generated()?)
     }
 
-    /// Leaves the search with the successors counted so far
-    fn leave_search(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        let Some(sink) = &self.sink else {
-            return bug("a search walk without a sink");
-        };
-        if sink.chunked {
-            Ok(b.ret(sink.chunk_result(true, self.meter.as_ref()))?)
-        } else {
-            Ok(b.ret(sink.count.get().into_val())?)
-        }
-    }
-
     /// An emission: the build returns here when the cursor names it, and the search hands
     /// the successor to its sink
-    fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
-        self.charge(b, outcome == warpspec_abi::BUILT, TypedVal::lit(1u64))?;
+    fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: BuildOutcome) -> LR<()> {
+        self.charge(b, outcome == BuildOutcome::Built, TypedVal::lit(1u64))?;
         self.emit_charged(b, outcome)
     }
 
-    fn emit_charged(&self, b: &mut BlockBuilder<'_, '_>, outcome: u32) -> LR<()> {
+    fn emit_charged(&self, b: &mut BlockBuilder<'_, '_>, outcome: BuildOutcome) -> LR<()> {
         // TLC fingerprints a successor the constraints keep, evaluating its VIEW there
-        let keyed = outcome == warpspec_abi::BUILT;
-        match self.role {
-            Role::Measure => Ok(()),
-            Role::Search => {
-                let (Some(sink), Some(t)) = (&self.sink, &self.t) else {
-                    return bug("a search walk without a successor");
-                };
+        let keyed = outcome == BuildOutcome::Built;
+        let (delivery, t) = self.delivery()?;
+        match delivery {
+            Delivery::Measure(_) => Ok(()),
+            Delivery::Search(sink) => {
                 if keyed {
                     self.view_checks(b)?;
                     return Ok(b.sink_emit(t.get())?);
@@ -1647,18 +1673,12 @@ impl<'m> Ctx<'m> {
                 // TLC checks the invariants on a successor the constraints prune, and stops
                 // at the first it breaks
                 let code = checks.code(b, self.state()?, t)?;
-                carry(|k| {
-                    b.if_then(code.clone().ne(StagedVal::u32(0))?, |b| {
-                        b.sink_pruned(code)?;
-                        k.hold(self.leave_search(b))
-                    })
-                })
+                Ok(b.if_then(code.clone().ne(StagedVal::u32(0))?, |b| {
+                    b.sink_pruned(code)?;
+                    b.ret(sink.result(true))
+                })?)
             }
-            Role::Build | Role::BuildValue => {
-                let Some(c) = &self.cursor else {
-                    return bug("a successor outside a slot walk");
-                };
-                let it = c.it.clone();
+            Delivery::Build(c) => {
                 let here = c.at.get().eq(c.want.get())?;
                 carry(|k| {
                     b.if_then(here, |b| {
@@ -1666,84 +1686,18 @@ impl<'m> Ctx<'m> {
                             k.hold(self.view_checks(b))?;
                         }
                         b.assign(
-                            it.place().index(u64v(0))?,
+                            c.it.place().index(u64v(0))?,
                             c.at.get().wrapping_add(u64v(1))?,
                         )?;
-                        k.hold(self.ret_build(b, u64v(one(outcome).into())))
+                        b.ret(self.l.build_result(
+                            u64v(warpspec_abi::pack_build(outcome, 1).into()),
+                            t,
+                            &c.it,
+                        ))
                     })
                 })?;
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
-            Role::Fault
-            | Role::LiveAtom(_)
-            | Role::InitialView
-            | Role::Check(_)
-            | Role::Atom(_)
-            | Role::Fingerprint
-            | Role::Region(_) => bug("a successor outside a slot walk"),
-        }
-    }
-
-    /// Returns from a slot walk, packing `(ended, t, it)` when the walk is outlined by value
-    fn ret_build(&self, b: &mut BlockBuilder<'_, '_>, ended: StagedVal) -> LR<()> {
-        match self.role {
-            Role::Build => Ok(b.ret(ended)?),
-            Role::BuildValue => {
-                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
-                    return bug("a build without a successor");
-                };
-                Ok(b.ret(StagedVal::tuple(vec![ended, t.get(), c.it.get()]))?)
-            }
-            Role::Measure
-            | Role::Search
-            | Role::Fault
-            | Role::LiveAtom(_)
-            | Role::InitialView
-            | Role::Region(_)
-            | Role::Fingerprint
-            | Role::Atom(_)
-            | Role::Check(_) => bug("a build return outside a slot walk"),
-        }
-    }
-
-    /// A successor that leaves a variable unassigned, which TLC counts as generated and then
-    /// stops on with its error
-    fn incomplete(&mut self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        match self.role {
-            Role::Measure => self.stop_measuring(b, true),
-            Role::Search => {
-                self.count_generated(b)?;
-                b.sink_overflow()?;
-                self.leave_search(b)
-            }
-            Role::Build | Role::BuildValue => {
-                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
-                    return bug("a build without a successor");
-                };
-                match &c.mark_site {
-                    Some(mark) => b.if_then(mark.get(), |b| {
-                        b.assign(
-                            t.place().index(u64v(0))?,
-                            u64v(warpspec_abi::INCOMPLETE_SITE),
-                        )
-                    })?,
-                    None => b.assign(
-                        t.place().index(u64v(0))?,
-                        u64v(warpspec_abi::INCOMPLETE_SITE),
-                    )?,
-                }
-                b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
-                // the host reads an incomplete successor from its site, as an encoding check
-                // whose error is TLC's
-                self.ret_build(b, stopped(warpspec_abi::FAULT_OVERFLOW))
-            }
-            Role::Fault
-            | Role::LiveAtom(_)
-            | Role::InitialView
-            | Role::Check(_)
-            | Role::Atom(_)
-            | Role::Fingerprint
-            | Role::Region(_) => bug("a successor outside a slot walk"),
         }
     }
 
@@ -1837,7 +1791,7 @@ impl<'m> Ctx<'m> {
             let x = cx.boolean(v)?;
             Ok(b.guard(x, |b| b.ret(StagedVal::u32(code)))?)
         };
-        Self::new(l, Role::Check(code), s, t, None).block_then(b, body, &holds)
+        Self::new(l, Role::Check(code), s, t).block_then(b, body, &holds)
     }
 
     /// Lowers `body`, one of a property's or a temporal atom's, handing its truth value to
@@ -1895,25 +1849,23 @@ impl<'m> Ctx<'m> {
 
     fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
         match &self.role {
-            // leave faults to the real walk, in order with earlier candidates
-            Role::Measure => self.stop_measuring(b, true),
-            // a successor generated before the stop was counted where it was generated
-            Role::Search => {
-                b.sink_overflow()?;
-                self.leave_search(b)
-            }
-            Role::Build | Role::BuildValue => {
-                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
-                    return bug("a build without a successor");
-                };
-                match &c.mark_site {
-                    Some(mark) => b.if_then(mark.get(), |b| {
-                        b.assign(t.place().index(u64v(0))?, u64v(at))
-                    })?,
-                    None => b.assign(t.place().index(u64v(0))?, u64v(at))?,
+            Role::Slot(_) => {
+                let (delivery, t) = self.delivery()?;
+                match delivery {
+                    // Leave faults to the real walk, in order with earlier candidates.
+                    Delivery::Measure(meter) => Ok(b.ret(meter.measured(Measurement::End))?),
+                    Delivery::Search(sink) => {
+                        b.sink_overflow()?;
+                        Ok(b.ret(sink.result(true))?)
+                    }
+                    Delivery::Build(c) => {
+                        b.if_then(c.mark_site.get(), |b| {
+                            b.assign(t.place().index(u64v(0))?, u64v(at))
+                        })?;
+                        b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
+                        Ok(b.ret(self.l.build_result(stopped(kind.to_code()), t, &c.it))?)
+                    }
                 }
-                b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
-                self.ret_build(b, stopped(kind.to_code()))
             }
             Role::Fault | Role::InitialView => Ok(b.ret(StagedVal::u32(kind.to_code()))?),
             Role::LiveAtom(stopped) => {
@@ -1960,7 +1912,7 @@ impl<'m> Ctx<'m> {
             return bug("a region with no emitted faults cannot fail");
         };
         // these answer alike whatever the fault is
-        if !matches!(self.role, Role::Search | Role::Atom(_)) {
+        if !matches!(self.role, Role::Atom(_) | Role::Slot(Delivery::Search(_))) {
             for kind in others {
                 let hit = code.clone().eq(StagedVal::u32(kind.to_code()))?;
                 carry(|held| b.if_then(hit, |b| held.hold(self.fail_kind(b, *kind))))?;
@@ -1992,9 +1944,17 @@ impl<'m> Ctx<'m> {
         v: &CoreVal,
         rep: &Rep,
     ) -> LR<StagedVal> {
+        self.read_as(&mut Conversion::Block(b), v, rep)
+    }
+
+    fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+        self.read_as(&mut Conversion::Pure, v, rep)
+    }
+
+    fn read_as(&self, mode: &mut Conversion<'_, '_, '_>, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         match v {
             CoreVal::Dynamic(t, sort) => match self.temps.get(t) {
-                Some(l) => self.coerce_in(b, l.get(), &l.rep, sort, rep),
+                Some(l) => self.coerce(mode, l.get(), &l.rep, sort, rep),
                 None => bug("a temporary read before it is bound"),
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
@@ -2014,6 +1974,17 @@ impl<'m> Ctx<'m> {
         sort: &Sort,
         rep: &Rep,
     ) -> LR<StagedVal> {
+        self.coerce(&mut Conversion::Block(b), val, from, sort, rep)
+    }
+
+    fn coerce(
+        &self,
+        mode: &mut Conversion<'_, '_, '_>,
+        val: StagedVal,
+        from: &Rep,
+        sort: &Sort,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
         if from == rep {
             return Ok(val);
         }
@@ -2022,14 +1993,149 @@ impl<'m> Ctx<'m> {
         }
         let u = self.u();
         match (from, rep) {
-            (_, Rep::Handle) => self.interned(b, from, val),
-            (Rep::Handle, _) => self.typed(b, val, rep, None),
+            (Rep::Atom(kind), Rep::Atom(Kind::Symbol)) => {
+                let models = super::rep::index(self.u().values(Kind::Model).len())?;
+                match super::rep::join::symbol_offset(*kind, models) {
+                    Some(0) => Ok(val),
+                    Some(offset) => Ok(val.wrapping_add(StagedVal::u32(offset))?),
+                    None => bug("invalid symbol conversion"),
+                }
+            }
             (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
                 Ok(rep.zero(u)?)
             }
-            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..)) if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) => {
+            (Rep::Seq(..), Rep::Seq(..) | Rep::Fun(..))
+                if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom)
+                    && (matches!(rep, Rep::Seq(..)) || matches!(mode, Conversion::Block(_))) =>
+            {
                 Ok(rep.zero(u)?)
             }
+            (Rep::Record(_), Rep::Variants(rows)) => {
+                let Some(i) = rows
+                    .iter()
+                    .position(|r| r == from)
+                    .or_else(|| rows.iter().position(|r| r.same_fields(from)))
+                else {
+                    return self.l.no("unknown record shape");
+                };
+                let row = self.coerce(mode, val, from, sort, &rows[i])?;
+                Ok(Rep::variant(rows, i, row, u)?)
+            }
+            (Rep::Record(fs), Rep::Record(gs)) if from.same_fields(rep) => {
+                // A block may be converting the active payload of a variant.
+                let fields = match (&*mode, sort) {
+                    (Conversion::Block(_), _) => sorts::rows(sort)
+                        .iter()
+                        .find(|row| row.keys().eq(fs.iter().map(|(name, _)| name))),
+                    (Conversion::Pure, Sort::Record(map)) => Some(map),
+                    _ => None,
+                };
+                let mut parts = Vec::with_capacity(fs.len());
+                for (i, ((name, src), (_, dst))) in fs.iter().zip(gs).enumerate() {
+                    let st = fields.and_then(|m| m.get(name)).unwrap_or(&Sort::Dynamic);
+                    parts.push(self.coerce(
+                        mode,
+                        val.clone().field(super::rep::index(i)?)?,
+                        src,
+                        st,
+                        dst,
+                    )?);
+                }
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e)) => {
+                let mut parts = Vec::with_capacity(fs.len());
+                for (i, (name, r)) in fs.iter().enumerate() {
+                    let st = if let Sort::Record(map) = sort {
+                        map.get(name)
+                    } else {
+                        None
+                    };
+                    parts.push(self.coerce(
+                        mode,
+                        val.clone().field(super::rep::index(i)?)?,
+                        r,
+                        st.unwrap_or(&Sort::Dynamic),
+                        e,
+                    )?);
+                }
+                let names = self.l.tree.names();
+                let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
+                self.graph_vals(parts, keys, *k, e)
+            }
+            (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
+                let parts = self.tuple_parts(mode, val, sort, rs.iter().zip(ts))?;
+                Ok(StagedVal::tuple(parts))
+            }
+            (Rep::Tuple(rs), Rep::Seq(e, spec))
+                if rs.len() <= spec.cap as usize
+                    && (matches!(mode, Conversion::Block(_))
+                        || spec.pack.is_none_or(|id| u.seq_pack(id).elem.always_fits())) =>
+            {
+                let parts =
+                    self.tuple_parts(mode, val, sort, rs.iter().map(|r| (r, e.as_ref())))?;
+                match (spec.pack, mode) {
+                    (Some(id), Conversion::Block(b)) => {
+                        u.seq_pack(id)
+                            .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None))
+                    }
+                    (Some(id), Conversion::Pure) => Ok(u.seq_pack(id).pack_elems_pure(&parts)?),
+                    (None, _) => Ok(Rep::seq(e, spec.cap, parts, u)?),
+                }
+            }
+            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
+                let parts =
+                    self.tuple_parts(mode, val, sort, rs.iter().map(|r| (r, e.as_ref())))?;
+                let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
+                self.graph_vals(parts, keys, *k, e)
+            }
+            _ => match mode {
+                Conversion::Pure => self
+                    .l
+                    .no(format!("a value held as {from:?} used as {rep:?}")),
+                Conversion::Block(b) => self.convert_in_block(b, val, from, sort, rep),
+            },
+        }
+    }
+
+    fn tuple_parts<'a>(
+        &self,
+        mode: &mut Conversion<'_, '_, '_>,
+        val: StagedVal,
+        sort: &Sort,
+        parts: impl Iterator<Item = (&'a Rep, &'a Rep)>,
+    ) -> LR<Vec<StagedVal>> {
+        parts
+            .enumerate()
+            .map(|(i, (src, dst))| {
+                let st = if let Sort::Tuple(xs) = sort {
+                    xs.get(i)
+                } else {
+                    None
+                };
+                self.coerce(
+                    mode,
+                    val.clone().field(super::rep::index(i)?)?,
+                    src,
+                    st.unwrap_or(&Sort::Dynamic),
+                    dst,
+                )
+            })
+            .collect()
+    }
+
+    fn convert_in_block(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        val: StagedVal,
+        from: &Rep,
+        sort: &Sort,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
+        let u = self.u();
+        match (from, rep) {
+            (_, Rep::Handle) => self.interned(b, from, val),
+            (Rep::Handle, _) => self.typed(b, val, rep, None),
             (Rep::Mask(src), Rep::Mask(dst)) => {
                 let (bits, inside) = self.remap(b, val, *src, *dst)?;
                 if let Some(inside) = inside {
@@ -2169,48 +2275,6 @@ impl<'m> Ctx<'m> {
                 }
                 Ok(StagedVal::tuple(parts))
             }
-            (Rep::Record(fs), Rep::Record(gs))
-                if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b) =>
-            {
-                let field_sorts = sorts::rows(sort)
-                    .iter()
-                    .find(|row| row.keys().eq(fs.iter().map(|(name, _)| name)));
-                let mut parts = Vec::with_capacity(fs.len());
-                for (i, ((name, fr), (_, gr))) in fs.iter().zip(gs).enumerate() {
-                    let fsort = field_sorts
-                        .and_then(|m| m.get(name))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, fr, fsort, gr)?);
-                }
-                Ok(StagedVal::tuple(parts))
-            }
-            (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
-                let elem_sorts = if let Sort::Tuple(xs) = sort {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(rs.len());
-                for (i, (fr, tr)) in rs.iter().zip(ts).enumerate() {
-                    let esort = elem_sorts
-                        .and_then(|xs| xs.get(i))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, fr, esort, tr)?);
-                }
-                Ok(StagedVal::tuple(parts))
-            }
-            (Rep::Record(fs), Rep::Variants(rows)) => {
-                if let Some(i) = rows.iter().position(|row| row == from) {
-                    return Ok(Rep::variant(rows, i, val, u)?);
-                }
-                let Some(i) = rows.iter().position(|row| {
-                    matches!(row, Rep::Record(gs) if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b))
-                }) else {
-                    return self.l.no("unknown record shape");
-                };
-                let coerced = self.coerce_in(b, val, from, sort, &rows[i])?;
-                Ok(Rep::variant(rows, i, coerced, u)?)
-            }
             // a value of a form the target has no place for is one the state cannot hold
             (Rep::Variants(rows), Rep::Variants(_) | Rep::Record(_)) => {
                 let targets = rep.forms();
@@ -2232,202 +2296,6 @@ impl<'m> Ctx<'m> {
                     })?;
                 }
                 Ok(out.get())
-            }
-            (Rep::Tuple(rs), Rep::Seq(e, spec)) if rs.len() <= spec.cap as usize => {
-                let elem_sorts = if let Sort::Tuple(xs) = sort {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(rs.len());
-                for (i, r) in rs.iter().enumerate() {
-                    let esort = elem_sorts
-                        .and_then(|xs| xs.get(i))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, esort, e)?);
-                }
-                match spec.pack {
-                    Some(id) => u
-                        .seq_pack(id)
-                        .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
-                    None => Ok(Rep::seq(e, spec.cap, parts, u)?),
-                }
-            }
-            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
-                let elem_sorts = if let Sort::Tuple(xs) = sort {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(rs.len());
-                for (i, r) in rs.iter().enumerate() {
-                    let esort = elem_sorts
-                        .and_then(|xs| xs.get(i))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, esort, e)?);
-                }
-                let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
-                self.graph_vals(parts, keys, *k, e)
-            }
-            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e)) => {
-                let field_sorts = if let Sort::Record(map) = sort {
-                    Some(map)
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(fs.len());
-                for (i, (name, r)) in fs.iter().enumerate() {
-                    let fsort = field_sorts
-                        .and_then(|m| m.get(name))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce_in(b, val.clone().field(i as u32)?, r, fsort, e)?);
-                }
-                let names = self.l.tree.names();
-                let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
-                self.graph_vals(parts, keys, *k, e)
-            }
-            _ => self.coerce(val, from, sort, rep),
-        }
-    }
-
-    /// `v` in the register form `rep`; a tuple of one element form is the sequence it is
-    fn operand(&self, v: &CoreVal, rep: &Rep) -> LR<StagedVal> {
-        match v {
-            CoreVal::Dynamic(t, sort) => match self.temps.get(t) {
-                Some(l) => self.coerce(l.get(), &l.rep, sort, rep),
-                None => bug("a temporary read before it is bound"),
-            },
-            CoreVal::Static(c) => match rep.konst(c, self.u())? {
-                Some(x) => Ok(x),
-                None => self.l.no(format!("the constant {c} in its use's form")),
-            },
-        }
-    }
-
-    /// Converts a register value `val` of form `from` (and sort `sort`) into `rep`
-    fn coerce(&self, val: StagedVal, from: &Rep, sort: &Sort, rep: &Rep) -> LR<StagedVal> {
-        if from == rep {
-            return Ok(val);
-        }
-        if *sort == Sort::Bottom {
-            return Ok(rep.zero(self.u())?);
-        }
-        match (from, rep) {
-            (Rep::Atom(kind), Rep::Atom(Kind::Symbol)) => {
-                let models = super::rep::index(self.u().values(Kind::Model).len())?;
-                match super::rep::join::symbol_offset(*kind, models) {
-                    Some(0) => Ok(val),
-                    Some(offset) => Ok(val.wrapping_add(StagedVal::u32(offset))?),
-                    None => bug("invalid symbol conversion"),
-                }
-            }
-            (Rep::Members(..), Rep::Set(_) | Rep::Mask(_) | Rep::Members(..)) if matches!(sort, Sort::Set(e) if **e == Sort::Bottom) => {
-                Ok(rep.zero(self.u())?)
-            }
-            (Rep::Seq(..), Rep::Seq(..)) if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) => {
-                Ok(rep.zero(self.u())?)
-            }
-            (Rep::Record(fs), Rep::Record(gs))
-                if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b) =>
-            {
-                let field_sorts = if let Sort::Record(map) = sort {
-                    Some(map)
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(fs.len());
-                for (i, ((name, fr), (_, gr))) in fs.iter().zip(gs).enumerate() {
-                    let fsort = field_sorts
-                        .and_then(|m| m.get(name))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce(val.clone().field(i as u32)?, fr, fsort, gr)?);
-                }
-                Ok(StagedVal::tuple(parts))
-            }
-            (Rep::Tuple(rs), Rep::Tuple(ts)) if rs.len() == ts.len() => {
-                let elem_sorts = if let Sort::Tuple(xs) = sort {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(rs.len());
-                for (i, (fr, tr)) in rs.iter().zip(ts).enumerate() {
-                    let esort = elem_sorts
-                        .and_then(|xs| xs.get(i))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce(val.clone().field(i as u32)?, fr, esort, tr)?);
-                }
-                Ok(StagedVal::tuple(parts))
-            }
-            (Rep::Record(fs), Rep::Variants(rows)) => {
-                if let Some(i) = rows.iter().position(|row| row == from) {
-                    return Ok(Rep::variant(rows, i, val, self.u())?);
-                }
-                let Some(i) = rows.iter().position(|row| {
-                    matches!(row, Rep::Record(gs) if fs.len() == gs.len() && fs.iter().zip(gs).all(|((a, _), (b, _))| a == b))
-                }) else {
-                    return self.l.no("unknown record shape");
-                };
-                let coerced = self.coerce(val, from, sort, &rows[i])?;
-                Ok(Rep::variant(rows, i, coerced, self.u())?)
-            }
-            (Rep::Tuple(rs), Rep::Seq(e, spec))
-                if rs.len() <= spec.cap as usize
-                    && spec
-                        .pack
-                        .is_none_or(|id| self.u().seq_pack(id).elem.always_fits()) =>
-            {
-                let elem_sorts = if let Sort::Tuple(xs) = sort {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(rs.len());
-                for (i, r) in rs.iter().enumerate() {
-                    let esort = elem_sorts
-                        .and_then(|xs| xs.get(i))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce(val.clone().field(i as u32)?, r, esort, e)?);
-                }
-                match spec.pack {
-                    Some(id) => Ok(self.u().seq_pack(id).pack_elems_pure(&parts)?),
-                    None => Ok(Rep::seq(e, spec.cap, parts, self.u())?),
-                }
-            }
-            // a tuple or record is the function on its positions or names, which a
-            // function whose domain changes may be
-            (Rep::Tuple(rs), Rep::Fun(k @ Keys::Scalar(Kind::Int), e)) => {
-                let elem_sorts = if let Sort::Tuple(xs) = sort {
-                    Some(xs.as_slice())
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(rs.len());
-                for (i, r) in rs.iter().enumerate() {
-                    let esort = elem_sorts
-                        .and_then(|xs| xs.get(i))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce(val.clone().field(i as u32)?, r, esort, e)?);
-                }
-                let keys = (1i32..).take(rs.len()).map(|i| Some(self.l.tree.int(i)));
-                self.graph_vals(parts, keys, *k, e)
-            }
-            (Rep::Record(fs), Rep::Fun(k @ Keys::Scalar(Kind::Str), e)) => {
-                let field_sorts = if let Sort::Record(map) = sort {
-                    Some(map)
-                } else {
-                    None
-                };
-                let mut parts = Vec::with_capacity(fs.len());
-                for (i, (name, r)) in fs.iter().enumerate() {
-                    let fsort = field_sorts
-                        .and_then(|m| m.get(name))
-                        .unwrap_or(&Sort::Dynamic);
-                    parts.push(self.coerce(val.clone().field(i as u32)?, r, fsort, e)?);
-                }
-                let names = self.l.tree.names();
-                let keys = fs.iter().map(|(n, _)| self.l.tree.str(names.get(n)?).ok());
-                self.graph_vals(parts, keys, *k, e)
             }
             _ => self
                 .l
@@ -3332,7 +3200,7 @@ impl<'m> Ctx<'m> {
         };
         if let Some(target) = target
             && rep != target
-            && let Ok(coerced) = self.coerce(x.clone(), rep, sort, target)
+            && let Ok(coerced) = self.coerce(&mut Conversion::Pure, x.clone(), rep, sort, target)
         {
             return self.place_value(b, target, coerced, set);
         }
