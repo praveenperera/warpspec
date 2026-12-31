@@ -46,7 +46,12 @@ pub(crate) use self::forms::{
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
-pub(crate) use self::shape::{MAX_SET_BITS, Maps, Row, Shape, ShapeId, Shapes, Span, joined};
+use self::shape::{Guessed, GuessedShape};
+// every pass after the layout reads proven shapes alone, so there a shape means one of those
+pub(crate) use self::shape::{
+    MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
+    Row, Shape, Span, joined,
+};
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
@@ -559,15 +564,15 @@ impl fmt::Debug for ProgramFacts<'_, '_> {
 
 /// Guesses of the values each state variable takes, which choose its layout and nothing else
 pub(super) struct LayoutHints<'i> {
-    shapes: Shapes<'i>,
-    vars: Vec<ShapeId>,
+    shapes: shape::Shapes<'i, Guessed>,
+    vars: Vec<GuessedShape>,
     /// Pre-widen shapes observed in the initial exact rounds, preserving concrete integer bounds
     /// when a growing side is later left open
-    exact_vars: Vec<ShapeId>,
+    exact_vars: Vec<GuessedShape>,
     /// What the VIEW gives on those states, where the cfg names one
-    view: Option<ShapeId>,
+    view: Option<GuessedShape>,
     /// What the VIEW gives on the states of [`Self::exact_vars`]
-    exact_view: Option<ShapeId>,
+    exact_view: Option<GuessedShape>,
 }
 
 /// The sort and bounds a value is laid out for, none where the hints saw it take no value
@@ -583,7 +588,7 @@ impl LayoutHints<'_> {
     ) -> (Vec<Projected>, Option<Projected>, Option<Vec<CanonValue>>) {
         self.shapes.symbols = symbols;
         let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
-        let mut one = |v: ShapeId, exact: Option<ShapeId>, maps: Maps| {
+        let mut one = |v: GuessedShape, exact: Option<GuessedShape>, maps: Maps| {
             Some(self.shapes.project_with(v, exact, maps)).filter(|(sort, _)| *sort != Sort::Bottom)
         };
         let vars = self

@@ -1,9 +1,10 @@
-//! What the stored forms say of the values a walk computes
+//! What the stored forms prove of the values a walk computes
 //!
-//! Each temporary has a [`ShapeId`] that every value it may take belongs to, read from the
-//! layout where it reads the state and carried through each node bound. A store checks its
-//! value against the layout, so these shapes hold of every run and may size a register, bound
-//! an unrolled walk or answer a test
+//! Each temporary has a [`ProvenShape`] that every value it may take belongs to, read from the
+//! layout where it reads the state and carried through each node bound by operators that keep
+//! every result. A store checks its value against the layout, so these shapes hold of every run
+//! and may size a register, bound an unrolled walk or answer a test. The guesses a layout is
+//! chosen from are shapes of another type, which nothing here takes
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -12,7 +13,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
 use super::{Spec, sorts};
 use crate::pipeline::analysis::{
-    BitCall, MAX_SET_BITS, RecursionPlan, Row, Shape, ShapeId, Shapes, Span, joined,
+    BitCall, MAX_SET_BITS, ProvenShape, ProvenShapes, RecursionPlan, Row, Shape, Span, joined,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreBuilder, CoreExpr, CoreUnOp, CoreVal, Domain, End, SetOp,
@@ -37,8 +38,8 @@ pub(super) enum Compared {
 /// What the stored forms say of a program's temporaries, which the verifier proves each
 /// unchecked operation total with
 pub(crate) struct Stored<'a> {
-    shapes: Shapes<'a>,
-    held: HashMap<TempId, ShapeId>,
+    shapes: ProvenShapes<'a>,
+    held: HashMap<TempId, ProvenShape>,
     joined: u32,
 }
 
@@ -52,7 +53,7 @@ pub(crate) struct Registers {
 }
 
 impl Stored<'_> {
-    fn shape(&mut self, v: &CoreVal) -> Option<ShapeId> {
+    fn shape(&mut self, v: &CoreVal) -> Option<ProvenShape> {
         match v {
             CoreVal::Static(c) => Some(self.shapes.value(c.clone())),
             CoreVal::Dynamic(t, _) => self.held.get(t).copied(),
@@ -87,9 +88,9 @@ impl Stored<'_> {
 
     fn integers(
         &self,
-        shape: ShapeId,
+        shape: ProvenShape,
         out: &mut BTreeSet<i32>,
-        seen: &mut HashSet<ShapeId>,
+        seen: &mut HashSet<ProvenShape>,
     ) -> Option<()> {
         if !seen.insert(shape) {
             return Some(());
@@ -205,8 +206,26 @@ fn set_members_of(v: &CanonValue, out: &mut BTreeSet<i32>) {
     }
 }
 
+/// What comparing any value of `a` with any value of `b` gives
+fn compared(shapes: &ProvenShapes<'_>, a: ProvenShape, b: ProvenShape) -> Compared {
+    let (Some(xs), Some(ys)) = (shapes.list(a, COMPARED), shapes.list(b, COMPARED)) else {
+        return Compared::Unknown;
+    };
+    let mut equal = false;
+    for (x, y) in xs.iter().flat_map(|x| ys.iter().map(move |y| (x, y))) {
+        match shapes.tree.eq(x, y) {
+            Ok(same) => equal |= same,
+            Err(_) => return Compared::Unknown,
+        }
+    }
+    match equal {
+        true => Compared::Sometimes,
+        false => Compared::Never,
+    }
+}
+
 /// Whether every value of `elem` is in the known `set`, or none is
-fn all_in(shapes: &Shapes<'_>, elem: ShapeId, set: &CanonValue) -> Option<bool> {
+fn all_in(shapes: &ProvenShapes<'_>, elem: ProvenShape, set: &CanonValue) -> Option<bool> {
     let xs = shapes.list(elem, MAX_SET_BITS)?;
     let mut held = xs
         .iter()
@@ -228,9 +247,9 @@ impl Spec<'_> {
     }
 
     /// The shape of the values a variable stored as `repr` holds
-    pub(super) fn stored(&mut self, repr: &VarRepr) -> ShapeId {
+    pub(super) fn stored(&mut self, repr: &VarRepr) -> ProvenShape {
         let values = |s: &mut Self, vs: &[CanonValue]| {
-            let ids: Vec<ShapeId> = vs.iter().map(|v| s.shapes.value(v.clone())).collect();
+            let ids: Vec<ProvenShape> = vs.iter().map(|v| s.shapes.value(v.clone())).collect();
             s.shapes.join_all(ids)
         };
         let size = |n: usize| u32::try_from(n).ok();
@@ -270,12 +289,12 @@ impl Spec<'_> {
                 let range = self.stored(range);
                 self.shapes.map(universe.clone(), range)
             }
-            VarRepr::Interned => Shapes::DYNAMIC,
+            VarRepr::Interned => ProvenShapes::DYNAMIC,
         }
     }
 
     /// The shape of every value of `sort`
-    fn sorted(&mut self, sort: &Sort) -> ShapeId {
+    fn sorted(&mut self, sort: &Sort) -> ProvenShape {
         let shape = match sort {
             Sort::Bool => return self.shapes.booleans(),
             Sort::Int => Shape::Int(Span::OPEN),
@@ -304,7 +323,7 @@ impl Spec<'_> {
     }
 
     /// The shape of the values `v` may take
-    pub(super) fn shape(&mut self, v: &CoreVal) -> ShapeId {
+    pub(super) fn shape(&mut self, v: &CoreVal) -> ProvenShape {
         match v {
             CoreVal::Static(c) => self.shapes.value(c.clone()),
             CoreVal::Dynamic(t, sort) => match self.held.get(t) {
@@ -315,8 +334,8 @@ impl Spec<'_> {
     }
 
     /// Records that every value of the temporary `t` belongs to `shape`
-    pub(super) fn holds(&mut self, t: TempId, shape: ShapeId) {
-        if shape != Shapes::DYNAMIC {
+    pub(super) fn holds(&mut self, t: TempId, shape: ProvenShape) {
+        if shape != ProvenShapes::DYNAMIC {
             let previous = self.held.insert(t, shape);
             if previous != Some(shape)
                 && let Some(log) = &mut self.changes
@@ -417,7 +436,7 @@ impl Spec<'_> {
     }
 
     /// Whether every value described by `shape` is representable in `sort`
-    fn shape_matches_sort(&self, shape: ShapeId, sort: &Sort) -> bool {
+    fn shape_matches_sort(&self, shape: ProvenShape, sort: &Sort) -> bool {
         if matches!(sort, Sort::Dynamic) {
             return true;
         }
@@ -475,14 +494,14 @@ impl Spec<'_> {
     }
 
     /// A temporary of `sort` some statement will give values of `shape`
-    pub(super) fn temp(&mut self, sort: Sort, shape: ShapeId) -> TempId {
+    pub(super) fn temp(&mut self, sort: Sort, shape: ProvenShape) -> TempId {
         let t = self.b.fresh_temp(sort);
         self.holds(t, shape);
         t
     }
 
     /// The shape of the members a loop over `domain` visits
-    pub(super) fn member_shape(&mut self, domain: &Domain) -> ShapeId {
+    pub(super) fn member_shape(&mut self, domain: &Domain) -> ProvenShape {
         match domain {
             Domain::Set(set) => {
                 let set = self.shape(set);
@@ -497,7 +516,7 @@ impl Spec<'_> {
     }
 
     /// The most members a set of `shape` has
-    pub(super) fn capacity(&mut self, shape: ShapeId) -> Option<u32> {
+    pub(super) fn capacity(&mut self, shape: ProvenShape) -> Option<u32> {
         self.shapes.most(shape)
     }
 
@@ -516,21 +535,7 @@ impl Spec<'_> {
     /// What comparing any value of `a` with any value of `b` gives
     pub(super) fn compares(&mut self, a: &CoreVal, b: &CoreVal) -> Compared {
         let (a, b) = (self.shape(a), self.shape(b));
-        let (Some(xs), Some(ys)) = (self.shapes.list(a, COMPARED), self.shapes.list(b, COMPARED))
-        else {
-            return Compared::Unknown;
-        };
-        let mut equal = false;
-        for (x, y) in xs.iter().flat_map(|x| ys.iter().map(move |y| (x, y))) {
-            match self.tree.eq(x, y) {
-                Ok(same) => equal |= same,
-                Err(_) => return Compared::Unknown,
-            }
-        }
-        match equal {
-            true => Compared::Sometimes,
-            false => Compared::Never,
-        }
+        compared(&self.shapes, a, b)
     }
 
     /// Whether every value `x` may take is in the known `set`, or none is
@@ -576,9 +581,9 @@ impl Spec<'_> {
     }
 
     /// The shape of what the arena computes, which follows its operands' as a register's does
-    fn arena_shape(&mut self, op: ArenaOp, args: &[CoreVal]) -> ShapeId {
+    fn arena_shape(&mut self, op: ArenaOp, args: &[CoreVal]) -> ProvenShape {
         use BuiltinId as B;
-        let xs: Vec<ShapeId> = args.iter().map(|x| self.shape(x)).collect();
+        let xs: Vec<ProvenShape> = args.iter().map(|x| self.shape(x)).collect();
         let b = match op {
             ArenaOp::Eq
             | ArenaOp::In
@@ -593,7 +598,7 @@ impl Spec<'_> {
             ArenaOp::First => return self.shapes.elem(xs[0]),
             ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
             ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),
-            ArenaOp::Single | ArenaOp::Merge => return Shapes::DYNAMIC,
+            ArenaOp::Single | ArenaOp::Merge => return ProvenShapes::DYNAMIC,
             ArenaOp::Combine(SetOp::Union) => B::Union,
             ArenaOp::Combine(SetOp::Intersect) => B::Intersect,
             ArenaOp::Combine(SetOp::Difference) => B::SetMinus,
@@ -611,7 +616,7 @@ impl Spec<'_> {
         self.shapes.builtin(b, &xs)
     }
 
-    fn computed_shape(&mut self, expr: &CoreExpr, sort: &Sort) -> ShapeId {
+    fn computed_shape(&mut self, expr: &CoreExpr, sort: &Sort) -> ProvenShape {
         use BuiltinId as B;
         match expr {
             CoreExpr::Val(v) => self.shape(v),
@@ -694,7 +699,7 @@ impl Spec<'_> {
                 self.inserted(f, key, v)
             }
             CoreExpr::Convert { value, .. } => match self.shape(value) {
-                Shapes::DYNAMIC => self.sorted(sort),
+                ProvenShapes::DYNAMIC => self.sorted(sort),
                 shape if self.shape_matches_sort(shape, sort) => shape,
                 _ => self.sorted(sort),
             },
@@ -704,7 +709,7 @@ impl Spec<'_> {
 
     /// The outcomes of the integer comparison `x op y`, one where the operands' stored forms
     /// already decide it
-    fn ordered_shape(&mut self, op: CoreBinOp, x: &CoreVal, y: &CoreVal) -> ShapeId {
+    fn ordered_shape(&mut self, op: CoreBinOp, x: &CoreVal, y: &CoreVal) -> ProvenShape {
         let (x, y) = (self.shape(x), self.shape(y));
         let (Some(x), Some(y)) = (self.shapes.span(x), self.shapes.span(y)) else {
             return self.shapes.booleans();
@@ -725,7 +730,7 @@ impl Spec<'_> {
     }
 
     /// The functions of `f` with `key` added, which `f` is known not to hold
-    fn inserted(&mut self, f: ShapeId, key: &CanonValue, v: ShapeId) -> ShapeId {
+    fn inserted(&mut self, f: ProvenShape, key: &CanonValue, v: ProvenShape) -> ProvenShape {
         let f = self.shapes.open(f);
         let (mut keys, range) = match self.shapes.get(f) {
             Shape::Fun { keys, range } => (keys.to_vec(), *range),
@@ -736,12 +741,12 @@ impl Spec<'_> {
                     .shapes
                     .map(joined(keys, std::slice::from_ref(key)), range);
             }
-            Shape::Seq { len: Some(0), .. } => (Vec::new(), Shapes::BOTTOM),
-            _ => return Shapes::DYNAMIC,
+            Shape::Seq { len: Some(0), .. } => (Vec::new(), ProvenShapes::BOTTOM),
+            _ => return ProvenShapes::DYNAMIC,
         };
         keys.push(key.clone());
         let Some(keys) = self.shapes.sorted(keys) else {
-            return Shapes::DYNAMIC;
+            return ProvenShapes::DYNAMIC;
         };
         let range = self.shapes.join(range, v);
         self.shapes.add(Shape::Fun {
@@ -750,11 +755,11 @@ impl Spec<'_> {
         })
     }
 
-    pub(super) fn set_shape(&mut self, source: &SetSource) -> ShapeId {
+    pub(super) fn set_shape(&mut self, source: &SetSource) -> ProvenShape {
         use BuiltinId as B;
         match source {
             SetSource::Listed(xs) => {
-                let ids: Vec<ShapeId> = xs.iter().map(|x| self.shape(x)).collect();
+                let ids: Vec<ProvenShape> = xs.iter().map(|x| self.shape(x)).collect();
                 let elem = self.shapes.join_all(ids);
                 self.shapes.set(elem, u32::try_from(xs.len()).ok())
             }
@@ -769,7 +774,7 @@ impl Spec<'_> {
             SetSource::Image { base, graph } => {
                 let images: HashSet<&CanonValue> = graph.iter().map(|(_, y)| y).collect();
                 let distinct = u32::try_from(images.len()).ok();
-                let ids: Vec<ShapeId> = (images.into_iter())
+                let ids: Vec<ProvenShape> = (images.into_iter())
                     .map(|y| self.shapes.value(y.clone()))
                     .collect();
                 let elem = self.shapes.join_all(ids);
@@ -796,10 +801,10 @@ impl Spec<'_> {
                 let elem = match (kind, &body.end) {
                     (Collect::Filter, _) => match plan.bounds.as_slice() {
                         [b] => self.member_shape(&b.domain),
-                        _ => Shapes::DYNAMIC,
+                        _ => ProvenShapes::DYNAMIC,
                     },
                     (Collect::Map, End::Yield(v)) => self.shape(v),
-                    (Collect::Map, End::If { .. } | End::Raise(_)) => Shapes::DYNAMIC,
+                    (Collect::Map, End::If { .. } | End::Raise(_)) => ProvenShapes::DYNAMIC,
                 };
                 self.shapes.set(elem, contexts)
             }
@@ -807,8 +812,11 @@ impl Spec<'_> {
     }
 
     /// The shape of the values the layout stores for `v`
-    pub(super) fn var_shape(&self, v: VarId) -> ShapeId {
-        self.vars.get(v.index()).copied().unwrap_or(Shapes::DYNAMIC)
+    pub(super) fn var_shape(&self, v: VarId) -> ProvenShape {
+        self.vars
+            .get(v.index())
+            .copied()
+            .unwrap_or(ProvenShapes::DYNAMIC)
     }
 }
 
