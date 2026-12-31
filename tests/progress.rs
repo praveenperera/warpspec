@@ -318,16 +318,20 @@ fn the_rustc_runner_reports_through_its_stderr() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_stderr_pipe_does_not_hold_back_the_report() {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::process::Stdio;
 
+    // of the pipe's one page, room for a few progress lines and fewer than any search reports
+    const PIPE: usize = 4096;
+    const ROOM: usize = 400;
+
     for (backend, engine) in [("jit", "Cranelift JIT"), ("interp", "interpreter")] {
-        let (mut unread, err) = std::io::pipe().expect("a pipe");
-        // a page of room fills after a few dozen progress lines
+        let (mut unread, mut err) = std::io::pipe().expect("a pipe");
         // SAFETY: fcntl on a pipe descriptor this function owns
-        let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
-        assert!(sized >= 4096, "F_SETPIPE_SZ failed");
+        let sized = unsafe { libc::fcntl(err.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE as i32) };
+        assert_eq!(sized, PIPE as i32, "F_SETPIPE_SZ failed");
+        err.write_all(&[b'\n'; PIPE - ROOM]).unwrap();
         let mut child = warpspec(&[
             "check",
             "tests/specs/tlc/Plane.tla",
@@ -355,8 +359,15 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
         assert_eq!(status.code(), Some(0), "{backend}: {text}\n{log}");
         assert!(text.contains("No error has been found"), "{text}");
         assert!(text.contains("3721 distinct states found"), "{text}");
-        assert!(log.len() >= 3900, "{backend}: {log}");
-        assert!(log.contains(&format!("[{engine}]")), "{log}");
+        let lines: Vec<&str> = log.trim_start_matches('\n').lines().collect();
+        assert!(
+            lines.iter().all(|l| l.ends_with(&format!("[{engine}]"))),
+            "{backend}: {log}"
+        );
+        // a write no longer than the room blocks until all of it fits, so the pipe was full to
+        // the reporter once less than a line of room was left
+        let line = lines.iter().map(|l| l.len() + 1).max().expect("a line");
+        assert!(PIPE - log.len() < line, "{backend}: {log}");
     }
 }
 

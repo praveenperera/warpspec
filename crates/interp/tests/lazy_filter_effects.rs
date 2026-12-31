@@ -2,8 +2,6 @@
 //! effect runs between the members' continuations. Every answer here is TLC's (tla2tools.jar,
 //! one worker)
 
-use std::path::PathBuf;
-
 use warpspec_interp::{Limits, Options, Report, Stop, Verdict, check};
 
 /// Holds <<1,0>> at once and <<2,0>> only once register 1 is set
@@ -12,27 +10,32 @@ const ONCE_SET: &str = r"{t \in {1,2} \X {0} : t = <<1,0>> \/ TLCGet(1) = 1}";
 /// Prints the first component of each member it tests
 const PRINTING: &str = r"{t \in {1,2,3} \X {0} : PrintT(t[1])}";
 
+/// A spec in a directory of its own, removed with it, so tests that run at once and name their
+/// cases alike never share one
 struct Model {
-    dir: PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl Model {
     fn new(name: &str, body: &str, invariant: Option<&str>) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "warpspec_filter_effects_{}_{name}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("a spec directory");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("warpspec_filter_effects_{name}_"))
+            .tempdir()
+            .expect("a spec directory");
         let inv = invariant.unwrap_or("TRUE");
         std::fs::write(
-            dir.join("M.tla"),
+            dir.path().join("M.tla"),
             format!(
                 "---- MODULE M ----\nEXTENDS Integers, FiniteSets, TLC\nVARIABLES x, y\n\
                  ASSUME TLCSet(1, 0)\n{body}\nInv == {inv}\n====\n"
             ),
         )
         .expect("a spec");
-        std::fs::write(dir.join("M.cfg"), "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("a cfg");
+        std::fs::write(
+            dir.path().join("M.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .expect("a cfg");
         Self { dir }
     }
 
@@ -59,14 +62,13 @@ impl Model {
             no_deadlock: true,
             ..Options::default()
         };
-        let report = check(
-            &self.dir.join("M.tla"),
-            &self.dir.join("M.cfg"),
+        let dir = self.dir.path();
+        check(
+            &dir.join("M.tla"),
+            &dir.join("M.cfg"),
             &options,
             Limits::default(),
-        );
-        std::fs::remove_dir_all(&self.dir).expect("remove the spec directory");
-        report
+        )
     }
 
     #[track_caller]

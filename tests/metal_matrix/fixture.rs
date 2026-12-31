@@ -168,14 +168,16 @@ Low == f[P2] < 2
 ====
 ";
 
-/// The Metal module of the swapped counters, checking one asymmetric invariant
-pub fn orbit(check: OrbitCheck) -> RunnableGpu {
+/// The swapped counters with their Metal module, checking one asymmetric invariant
+pub fn orbit(check: OrbitCheck) -> (CompiledPackage, RunnableGpu) {
     let cfg = format!(
         "CONSTANTS P1 = P1 P2 = P2\nINIT Init\nNEXT Next\nSYMMETRY Swap\nINVARIANT {check:?}\nCHECK_DEADLOCK FALSE\n"
     );
-    package("Orbit", ORBIT, &cfg, None)
+    let package = package("Orbit", ORBIT, &cfg, None);
+    let gpu = package
         .runnable_gpu(Dialect::Msl)
-        .unwrap_or_else(|e| panic!("Orbit {check:?}: {e}"))
+        .unwrap_or_else(|e| panic!("Orbit {check:?}: {e}"));
+    (package, gpu)
 }
 
 /// SpillAllPruned's verified module with the one initial state its CONSTRAINT prunes,

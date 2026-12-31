@@ -101,6 +101,7 @@ mod metal {
         BfsExit, EngineStop, ExitClaim, SearchExit, Stop as ClaimStop,
     };
     use warpspec_abi::{CapacityKind, InvFailure, SiteRef};
+    use warpspec_gen::pipeline::CompiledPackage;
     use warpspec_gpu::LevelStop;
     use warpspec_lir::{Dialect, RunnableGpu, meta::InitCutoff};
     use warpspec_metal::{
@@ -281,6 +282,29 @@ View == Weight[x]
         (first.code, first.path.states)
     }
 
+    /// The kept orbit member of each packed state of Orbit, as `(f[P1], f[P2])`
+    fn orbit_members(package: &CompiledPackage, states: &[Vec<u64>]) -> Vec<(i64, i64)> {
+        let counter = |f: &Val, p: &str| {
+            let Val::Fun(entries) = f else {
+                panic!("f is a function: {f:?}")
+            };
+            match entries.iter().find(|(k, _)| *k == Val::Model(p.into())) {
+                Some((_, Val::Int(n))) => *n,
+                other => panic!("f[{p}] is a counter: {other:?} in {entries:?}"),
+            }
+        };
+        states
+            .iter()
+            .map(|s| {
+                let vars = package.layout().try_decode(s).unwrap();
+                let [("f", f)] = &vars[..] else {
+                    panic!("Orbit has the one variable f: {vars:?}")
+                };
+                (counter(f, "P1"), counter(f, "P2"))
+            })
+            .collect()
+    }
+
     /// Every fixture compiles, verifies and seals as an MSL artifact without a device, with
     /// the layout and reductions the GPU tests rely on
     #[test]
@@ -328,8 +352,16 @@ View == Weight[x]
         assert_eq!(shape(&view_err), (1, false, true, 1));
         assert!(!view_err.meta().view_init_error);
         for check in [OrbitCheck::Lead, OrbitCheck::Low] {
-            let art = fixture::orbit(check);
+            let (package, art) = fixture::orbit(check);
             assert_eq!(shape(&art), (1, true, false, 1));
+            // f[P1] in the low six bits and f[P2] in the six above
+            assert_eq!(
+                orbit_members(
+                    &package,
+                    &[vec![1], vec![2], vec![1 << 6], vec![(1 << 6) | 2]]
+                ),
+                [(1, 0), (2, 0), (0, 1), (2, 1)]
+            );
             assert_eq!(art.meta().invariant_names, [format!("{check:?}")]);
             assert_eq!(art.meta().tlc_action_ids, [0, 1]);
             assert!(!art.meta().check_deadlock);
@@ -339,7 +371,7 @@ View == Weight[x]
             (x, art.meta().init.len(), art.meta().init_generated),
             (1, 0, 1)
         );
-        for art in [fixture::orbit(OrbitCheck::Lead), art] {
+        for art in [fixture::orbit(OrbitCheck::Lead).1, art] {
             fixture::request(&art, &[]);
             fixture::model(&art);
         }
@@ -942,7 +974,7 @@ Inv == h = 0
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn symmetry_keeps_tlc_orbit_members() {
         let dir = tempfile::tempdir().unwrap();
-        let lead = fixture::orbit(OrbitCheck::Lead);
+        let (_, lead) = fixture::orbit(OrbitCheck::Lead);
         let model = fixture::model(&lead);
         let exit = settle(&lead, &[], &growing(64)).unwrap();
         assert_eq!(exit.claim().outcome(), &finished(9, 6, 5));
@@ -952,7 +984,7 @@ Inv == h = 0
             assert_eq!(totals(&out.totals), (9, 6, 5), "{spill:?}");
         }
 
-        let low = fixture::orbit(OrbitCheck::Low);
+        let (package, low) = fixture::orbit(OrbitCheck::Low);
         let model = fixture::model(&low);
         let exit = settle(&low, &[], &growing(64)).unwrap();
         assert!(
@@ -963,19 +995,11 @@ Inv == h = 0
             "{:?}",
             exit.claim()
         );
+        let (code, path) = first_failure(&model);
+        assert_eq!(code, 1);
         assert_eq!(
-            first_failure(&model),
-            // 31 bits a counter, P1 in the low field and P2 in the upper field
-            (
-                1,
-                vec![
-                    vec![0],
-                    vec![1],
-                    vec![2],
-                    vec![(1u64 << 31) | 2],
-                    vec![(2u64 << 31) | 2],
-                ]
-            )
+            orbit_members(&package, &path),
+            [(0, 0), (1, 0), (2, 0), (2, 1), (2, 2)]
         );
         for spill in [None, Some((dir.path(), 1))] {
             let out = compact::run(&model, &compact_options(1024, spill)).unwrap();

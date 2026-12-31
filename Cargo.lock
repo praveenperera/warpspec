@@ -1607,6 +1607,7 @@ version = "0.5.0"
 dependencies = [
  "hashbrown 0.16.1",
  "serde_json",
+ "tempfile",
  "warpspec-abi",
  "warpspec-modules",
  "warpspec-sema",

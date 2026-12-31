@@ -15,6 +15,7 @@ const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 const DYNAMIC: &[&str] = &["interp", AUTO_COLD];
 const JIT: &[&str] = &["jit"];
 const COMPILERS: &[&str] = &["jit", "rustc"];
+const ALL: &[&str] = &["interp", AUTO_COLD, "jit", "rustc"];
 
 /// The last key of a bag that grows with `n`, which counts from 0 to 3, up to ten keys
 const TEN: &str = "(IF n > 2 THEN 10 ELSE 8 + n)";
@@ -40,6 +41,8 @@ enum Want {
 
 const NO_PLAN: Want = Want::Declined("generation", "unsupported");
 const NO_BUILTIN: Want = Want::Declined("runner", "unsupported");
+/// The compiled search reached a bag whose size it cannot settle against the limit
+const UNSETTLED: Want = Want::Declined("runner", "unsettled");
 
 fn check(next: &str, inv: &str, engine: &str) -> (Option<i32>, Value) {
     check_from("n = 0", next, inv, engine)
@@ -95,6 +98,15 @@ fn assert_passed(at: &str, (code, v): &(Option<i32>, Value), totals: (u64, u64, 
     assert!(v["error"].is_null() && v["trace"].is_null(), "{at}: {v}");
 }
 
+/// Asserts a stop that carries no part of an answer
+fn assert_declined(at: &str, (code, v): &(Option<i32>, Value), kind: &str, reason: &str) {
+    assert_eq!(*code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+    assert_eq!(v["error"]["reason"], reason, "{at}: {v}");
+    assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
+}
+
 /// Checks `predicate`, true wherever it has a value, on each engine
 fn verify(predicate: &str, site: Site, engines: &[&str], want: Want) {
     let count = r"n < 3 /\ n' = n + 1";
@@ -114,14 +126,7 @@ fn verify(predicate: &str, site: Site, engines: &[&str], want: Want) {
                 };
                 assert_limited(&at, &answer, exit, 3);
             }
-            Want::Declined(kind, reason) => {
-                let (code, v) = &answer;
-                assert_eq!(*code, Some(1), "{at}: {v}");
-                assert_eq!(v["result"], "stopped", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-                assert_eq!(v["error"]["reason"], reason, "{at}: {v}");
-                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
-            }
+            Want::Declined(kind, reason) => assert_declined(&at, &answer, kind, reason),
         }
     }
 }
@@ -131,8 +136,7 @@ fn bag_addition_grows_past_the_limit_in_a_guard() {
     for last in [TEN, ELEVEN] {
         let sum = format!("(SetToBag(1..6) (+) SetToBag(7..{last})) # <<>>");
         verify(&sum, Site::Guard, DYNAMIC, Want::Passed);
-        let declined = Want::Declined("runner", "unsettled");
-        verify(&sum, Site::Guard, COMPILERS, declined);
+        verify(&sum, Site::Guard, COMPILERS, UNSETTLED);
     }
 }
 
@@ -155,19 +159,24 @@ fn a_constant_bag_keeps_its_operators_limit() {
         "(SetToBag(1..6) (+) SetToBag(7..12)) # <<>>",
         r"CopiesIn(11, [i \in 1..10 |-> 1] (+) (11 :> 1)) = 1",
     ] {
-        for engine in [DYNAMIC, COMPILERS].concat() {
+        for engine in ALL {
             let at = format!("{sum} on {engine}");
             assert_passed(&at, &check("n' = n", sum, engine), (1, 2, 1));
         }
     }
-    for limited in [
-        "BagUnion({SetToBag(1..6), SetToBag(7..12)}) # <<>>",
-        "BagOfAll(LAMBDA e : e, SetToBag(1..11)) # <<>>",
-        r"([i \in 1..10 |-> 1] @@ (11 :> 1)) # <<>>",
+    for (limited, planned) in [
+        ("BagUnion({SetToBag(1..6), SetToBag(7..12)}) # <<>>", false),
+        ("BagOfAll(LAMBDA e : e, SetToBag(1..11)) # <<>>", false),
+        (r"([i \in 1..10 |-> 1] @@ (11 :> 1)) # <<>>", true),
     ] {
-        for engine in DYNAMIC {
+        for engine in ALL {
             let at = format!("{limited} on {engine}");
-            assert_limited(&at, &check("n' = n", limited, engine), 75, 1);
+            let answer = check("n' = n", limited, engine);
+            if planned || DYNAMIC.contains(engine) {
+                assert_limited(&at, &answer, 75, 1);
+            } else {
+                assert_declined(&at, &answer, "generation", "unsupported");
+            }
         }
     }
 }
@@ -254,17 +263,17 @@ fn fold_bag_walks_a_listed_bag_in_order() {
 /// `@@` grows the same bounded vector, while `(-)` and `\sqsubseteq` grow none
 #[test]
 fn neighboring_function_operators_keep_their_limits() {
-    for site in [Site::Guard, Site::Invariant] {
+    for (site, declined) in [(Site::Guard, NO_BUILTIN), (Site::Invariant, NO_PLAN)] {
         let merge = |last| format!("(SetToBag(1..6) @@ SetToBag(7..{last})) # <<>>");
-        verify(&merge(TEN), site, DYNAMIC, Want::Passed);
-        verify(&merge(TEN), site, JIT, Want::Passed);
+        verify(&merge(TEN), site, ALL, Want::Passed);
         verify(&merge(ELEVEN), site, DYNAMIC, Want::Limited);
+        verify(&merge(ELEVEN), site, COMPILERS, UNSETTLED);
 
         let difference = format!("(SetToBag(1..{ELEVEN}) (-) SetToBag(1..1)) # <<>>");
-        verify(&difference, site, DYNAMIC, Want::Passed);
-        verify(&difference, site, JIT, Want::Passed);
+        verify(&difference, site, ALL, Want::Passed);
         let subset = format!(r"~(SetToBag(1..{ELEVEN}) \sqsubseteq SetToBag(1..2))");
         verify(&subset, site, DYNAMIC, Want::Passed);
+        verify(&subset, site, JIT, declined);
     }
 }
 
@@ -277,12 +286,19 @@ fn set_to_bag_lists_its_operand() {
     let twice = format!(r"n \in {subsets} \cup {subsets}");
     let members = r#"n' = ToString(BagToSet(SetToBag(0..1)))"#;
     let limited_by_n = r"n < 2 /\ n' = n + 1";
-    for (init, next, inv, totals) in [
-        ("n = 0", limited_by_n, text, (3, 3, 3)),
-        (&twice, "n' = n", "TRUE", (2, 4, 1)),
-        (r#"n \in {"", "{0, 1}"}"#, members, "TRUE", (2, 4, 1)),
+    // no compiler takes `ToString`
+    for (init, next, inv, totals, engines) in [
+        ("n = 0", limited_by_n, text, (3, 3, 3), DYNAMIC),
+        (&twice, "n' = n", "TRUE", (2, 4, 1), ALL),
+        (
+            r#"n \in {"", "{0, 1}"}"#,
+            members,
+            "TRUE",
+            (2, 4, 1),
+            DYNAMIC,
+        ),
     ] {
-        for engine in DYNAMIC {
+        for engine in engines {
             let at = format!("{init}, {next}, {inv} on {engine}");
             assert_passed(&at, &check_from(init, next, inv, engine), totals);
         }
@@ -297,7 +313,7 @@ fn bag_domains_take_the_form_tlc_builds() {
     let listed = "DOMAIN SetToBag(SUBSET {k})";
     for set in [lambda, listed] {
         let next = format!(r"n' \in ({set}) \cup ({set})");
-        for engine in DYNAMIC {
+        for engine in ALL {
             let at = format!("{next} on {engine}");
             assert_passed(&at, &check_with_two("{}", &next, "TRUE", engine), (2, 5, 2));
         }
@@ -319,19 +335,26 @@ fn bag_domains_take_the_form_tlc_builds() {
 #[test]
 fn an_empty_bag_ignores_an_update_at_any_key() {
     let update = |f: &str| format!(r#"[{f} EXCEPT !["a"] = 1] = <<>>"#);
-    for engine in DYNAMIC {
-        for bag in [
-            "SetToBag(1..0)",
-            "SetToBag(3..k)",
-            "(SetToBag(3..k) (+) EmptyBag)",
-            "(SetToBag({k}) (-) SetToBag({k}))",
-            "BagUnion({})",
-        ] {
-            let inv = update(bag);
+    for (bag, planned) in [
+        ("SetToBag(1..0)", true),
+        ("SetToBag(3..k)", true),
+        ("(SetToBag(3..k) (+) EmptyBag)", false),
+        ("(SetToBag({k}) (-) SetToBag({k}))", false),
+        ("BagUnion({})", true),
+    ] {
+        let inv = update(bag);
+        for engine in ALL {
             let at = format!("{inv} on {engine}");
-            assert_passed(&at, &check_with_two("0", "n' = n", &inv, engine), (1, 2, 1));
+            let answer = check_with_two("0", "n' = n", &inv, engine);
+            if planned || DYNAMIC.contains(engine) {
+                assert_passed(&at, &answer, (1, 2, 1));
+            } else {
+                assert_declined(&at, &answer, "generation", "unsupported");
+            }
         }
-        let inv = update(r"[e \in 3..k |-> 1]");
+    }
+    let inv = update(r"[e \in 3..k |-> 1]");
+    for engine in ALL {
         let answer = check_with_two("0", "n' = n", &inv, engine);
         let reason = "Attempted to apply function with integer domain to the non-integer argument";
         assert_fails_at_start(&format!("{inv} on {engine}"), &answer, reason);
@@ -355,22 +378,33 @@ fn a_failing_function_on_a_bag_domain_ends_the_check() {
     let zero = r"The second argument of \div is 0.";
     let over = |set: &str| format!(r"DOMAIN [z \in {set} |-> 1 \div Cardinality(z)] # {{}}");
     let sized = |set: &str| format!(r"n' = Cardinality(DOMAIN [z \in {set} |-> 1 \div 0])");
-    for engine in DYNAMIC {
-        for set in ["SUBSET {n}", "SUBSET {1}"] {
-            let inv = over(&format!("DOMAIN SetToBag({set})"));
+    for (set, planned) in [("SUBSET {n}", false), ("SUBSET {1}", true)] {
+        let inv = over(&format!("DOMAIN SetToBag({set})"));
+        for engine in ALL {
             let at = format!("{inv} on {engine}");
-            assert_fails_at_start(&at, &check(next, &inv, engine), zero);
+            let answer = check(next, &inv, engine);
+            if planned || DYNAMIC.contains(engine) {
+                assert_fails_at_start(&at, &answer, zero);
+            } else {
+                assert_declined(&at, &answer, "runner", "unsupported");
+            }
         }
-        let step = sized("DOMAIN SetToBag(SUBSET {k})");
-        let at = format!("{step} on {engine}");
-        assert_fails_at_start(&at, &check_with_two("0", &step, "TRUE", engine), zero);
-        let inv = over("SUBSET {n}");
-        let at = format!("{inv} on {engine}");
-        assert_passed(&at, &check(next, &inv, engine), (2, 2, 2));
     }
-    for domain in ["SUBSET {k}", "1..k", r"(1..2) \X {k}"] {
-        let step = sized(&format!(r"BagToSet([y \in {domain} |-> 1])"));
-        let answer = check_with_two("0", &step, "TRUE", "interp");
-        assert_fails_at_start(&step, &answer, zero);
+    let unread = over("SUBSET {n}");
+    for engine in ALL {
+        let at = format!("{unread} on {engine}");
+        assert_passed(&at, &check(next, &unread, engine), (2, 2, 2));
+    }
+    for domain in [
+        "DOMAIN SetToBag(SUBSET {k})",
+        r"BagToSet([y \in SUBSET {k} |-> 1])",
+        r"BagToSet([y \in 1..k |-> 1])",
+        r"BagToSet([y \in (1..2) \X {k} |-> 1])",
+    ] {
+        let step = sized(domain);
+        for engine in ALL {
+            let at = format!("{step} on {engine}");
+            assert_fails_at_start(&at, &check_with_two("0", &step, "TRUE", engine), zero);
+        }
     }
 }
