@@ -169,7 +169,7 @@ fn execute(
         Engine::Rustc => store.keeps_runners(),
     });
     let cache_key = wants_cache_key
-        .then(|| cache.and_then(|store| store.input_key(&input, compilation)))
+        .then(|| cache.and_then(|store| store.input_key(ready.source_deps(), &input, compilation)))
         .flatten();
     let warm_code_key = matches!(engine, Engine::Jit)
         .then(|| cache_key.as_ref().map(|k| k.key().clone()))
@@ -402,7 +402,7 @@ fn execute(
         let messages = ready.startup_messages();
         Some((
             code_key.clone(),
-            ready.source_deps().clone(),
+            std::sync::Arc::clone(ready.source_deps()),
             crate::cache::WarmStartupMeta {
                 code_key: code_key.to_string(),
                 name: input.identity.name.clone(),

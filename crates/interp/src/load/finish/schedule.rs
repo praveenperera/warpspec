@@ -422,11 +422,6 @@ impl Loader<'_> {
             copies,
             uses,
         } = definitions;
-        // TLC reads the whole cfg before it computes anything
-        if let Some(message) = &self.cfg_faults.oversized {
-            walk.fail(StartupError::Raised(message.clone()));
-            return Ok(walk.finish(self.plan.clone()));
-        }
         let effects = op_effects(ops);
         let makes_strings = op_makes_strings(ops, &self.interner);
         let repeat_shows = op_repeat_shows(ops, assumes, seeded, &makes_strings);

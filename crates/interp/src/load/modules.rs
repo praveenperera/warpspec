@@ -87,13 +87,25 @@ impl Inputs {
                 "cannot read {cfg_name}: stream did not contain valid UTF-8"
             ))
         })?;
-        let cfg =
-            cfg::parse_with_range(&cfg_name, &cfg_text, opts.integers.range()).map_err(|d| {
-                match cfg::out_of_range_numeral(&d.diagnostic) {
-                    Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
-                    None => Stop::ConfigFile(d.kind, d.to_string()),
-                }
-            })?;
+        let mut budget = Budget::outside_eval(opts.integers);
+        budget.max_set_size = opts.max_set_size;
+        let limits = cfg::Limits {
+            integers: opts.integers.range(),
+            set: &|n| {
+                budget
+                    .check_set_size(n)
+                    .map_err(|fault| fault.message().to_string())
+            },
+        };
+        let cfg = cfg::parse_within(&cfg_name, &cfg_text, limits).map_err(|e| {
+            if e.kind == cfg::ErrorKind::OversizedSet {
+                return Stop::OversizedCfgSet(e.diagnostic.message);
+            }
+            match cfg::out_of_range_numeral(&e.diagnostic) {
+                Some(n) => numeral_error(opts.integers, n, crate::NumeralSite::Cfg),
+                None => Stop::ConfigFile(e.kind, e.to_string()),
+            }
+        })?;
         let spec_library = opts.library();
         // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
         // extending the root module and `_Possible`, whose operators wrap them
@@ -217,20 +229,6 @@ impl Inputs {
 }
 
 impl super::SourceDeps {
-    /// What startup of `spec` under `cfg` with `opts` would depend on, reading only the files
-    /// `policy` allows. It resolves modules as startup itself does, so two equal answers mean
-    /// two startups that load the same text
-    pub fn read(spec: &Path, cfg: &Path, opts: &Options, policy: ReadPolicy) -> L<Self> {
-        let inputs = Inputs::read(spec, cfg, opts, policy)?;
-        if !inputs.checked.accepted() {
-            return Err(Inputs::rejected(inputs.checked.errors()));
-        }
-        let absent_overrides = inputs.absent_overrides(opts)?;
-        inputs.loaded_modules(opts)?;
-        inputs.interned_names(opts)?;
-        Ok(inputs.source_deps(absent_overrides))
-    }
-
     /// The recorded files as a snapshot of `spec`, which reads nothing
     pub fn snapshot(&self, spec: &Path) -> Snapshot {
         let files = self.files.iter().map(|(p, b)| (p.as_path(), b.as_slice()));
@@ -264,7 +262,18 @@ fn parsed_modules(checked: &Checked) -> HashMap<String, Rc<warpspec_syntax::ast:
 
 /// Loads the spec `spec` under the cfg `cfg_path` for `mode`
 pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
-    let inputs = Inputs::read(spec, cfg_path, opts, ReadPolicy::Any)?;
+    load_under(spec, cfg_path, opts, mode, ReadPolicy::Any)
+}
+
+/// [`load`], reading only the files `policy` allows
+pub(crate) fn load_under(
+    spec: &Path,
+    cfg_path: &Path,
+    opts: &Options,
+    mode: LoadMode,
+    policy: ReadPolicy,
+) -> L<Program> {
+    let inputs = Inputs::read(spec, cfg_path, opts, policy)?;
     let (cfg, checked) = (&inputs.cfg, &inputs.checked);
     let option_modules = inputs.spec_library.beside_root();
     if !checked.accepted() {
@@ -484,9 +493,6 @@ pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode)
         interner,
         opts.integers,
     )?;
-    let mut limit = Budget::outside_eval(opts.integers);
-    limit.max_set_size = opts.max_set_size;
-    loader.cfg_faults.oversized = super::CfgFaults::oversized(cfg, limit);
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(checked);
@@ -498,7 +504,7 @@ pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode)
         .iter()
         .filter_map(|f| f.path.clone())
         .collect();
-    program.source_deps = inputs.source_deps(absent_overrides);
+    program.source_deps = Arc::new(inputs.source_deps(absent_overrides));
     Ok(program)
 }
 
@@ -805,7 +811,6 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
 
 #[cfg(test)]
 mod tests {
-    use super::super::SourceDeps;
     use super::*;
 
     #[test]
@@ -850,11 +855,6 @@ mod tests {
             }
             let program = load(&spec, &cfg, &opts, LoadMode::Bfs).unwrap();
             let deps = &program.source_deps;
-            assert_eq!(
-                &SourceDeps::read(&spec, &cfg, &opts, ReadPolicy::RereadableOnly).unwrap(),
-                deps,
-                "{case}"
-            );
             assert_eq!(deps.root_bytes, root.as_bytes(), "{case}");
             assert_eq!(deps.cfg_bytes, cfg_text.as_bytes(), "{case}");
             let mut files = vec![(dir.join("Dep.tla"), dep.clone().into_bytes())];

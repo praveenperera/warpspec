@@ -274,6 +274,7 @@ impl From<Stop> for Failure {
             },
             Stop::Config(_)
             | Stop::ConfigFile(..)
+            | Stop::OversizedCfgSet(_)
             | Stop::MissingNext
             | Stop::ConstantCheck { .. } => StopKind::Config,
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
@@ -671,7 +672,7 @@ impl Execution {
             .map_err(|e| Failure::runner(e.message()))?;
         self.generate_s = start.elapsed().as_secs_f64();
         let build = Instant::now();
-        let keyed = store.and_then(|s| s.keyed(&input, plan, &package));
+        let keyed = store.and_then(|s| s.keyed(ready.source_deps(), &input, plan, &package));
         if cpu == Cpu::Rustc {
             let source = rustc::prepare(&package, &request)
                 .map_err(|e| Failure::from(crate::dispatch::Run::from(e)))?;

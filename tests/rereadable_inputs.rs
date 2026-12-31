@@ -1,7 +1,7 @@
 //! A spec, a cfg or an imported module that can be read only once, such as a named pipe, is read
-//! only by the startup that evaluates it. The cache, the warm fast path and tier 0's probe read
-//! apart from that startup, so they leave such an input alone, and what they do read covers
-//! every file and every absent path startup depends on
+//! only by the startup that evaluates it. The warm fast path and tier 0's probe read apart from
+//! that startup, so they leave such an input alone, and what they do read covers every file and
+//! every absent path startup depends on
 #![cfg(unix)]
 
 #[path = "support/harness.rs"]

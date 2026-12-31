@@ -513,6 +513,7 @@ impl SpillDevice for Metal<'_> {
                 Arg::Buf(&self.miss_len),
                 Arg::Buf(&self.set),
                 Arg::Bytes(bytes_of(&self.cgeo)),
+                Arg::Buf(&self.stats),
             ],
             &self.grid,
             0,
@@ -554,6 +555,7 @@ impl SpillDevice for Metal<'_> {
         unsafe {
             self.cand_len.slice_mut::<u32>(1)[0] = keep;
             self.miss_len.slice_mut::<u32>(1)[0] = 0;
+            self.stats.slice_mut::<u32>(STATS_WORDS).fill(0);
         }
         let mut fb = self.gpu.batch()?;
         fb.dispatch(
@@ -566,11 +568,16 @@ impl SpillDevice for Metal<'_> {
                 Arg::Buf(&self.miss_len),
                 Arg::Buf(&self.set),
                 Arg::Bytes(bytes_of(&self.cgeo)),
+                Arg::Buf(&self.stats),
             ],
             u64::from(keep),
             self.group,
         );
         self.gpu_s += fb.finish()?.gpu_s;
+        let err = read_stats(&self.stats).err;
+        if err != 0 {
+            bail!("fingerprinting a kept candidate failed (error bits {err:#x})");
+        }
         // SAFETY: the filter batch finished and wrote at most `keep <= cands` misses
         unsafe {
             let n_miss = self.miss_len.slice::<u32>(1)[0] as usize;

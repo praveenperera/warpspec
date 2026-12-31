@@ -9,19 +9,21 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 use warpspec_abi::effect_gate::LiveGrant;
 use warpspec_abi::{EffectGate, EffectGateError, ProbeLedger, SpeculativeReuseProof};
-use warpspec_interp::{NoEffects, ProbeAnswer, ProbeFailure, RunConfig};
+use warpspec_interp::{NoEffects, ProbeAnswer, ProbeFailure, Probed, RunConfig, SourceDeps};
 
 /// A completed probe whose answer stays private until this check selects it
 #[derive(Debug)]
 pub struct Probe {
     proof: SpeculativeReuseProof,
     answer: ProbeAnswer,
+    sources: Arc<SourceDeps>,
 }
 
 impl Probe {
@@ -33,8 +35,21 @@ impl Probe {
         cfg: &Path,
         config: RunConfig<NoEffects>,
     ) -> Result<Self, ProbeFailure> {
-        let (proof, answer) = warpspec_interp::probe(ledger, spec, cfg, config)?;
-        Ok(Self { proof, answer })
+        let Probed {
+            proof,
+            answer,
+            sources,
+        } = warpspec_interp::probe(ledger, spec, cfg, config)?;
+        Ok(Self {
+            proof,
+            answer,
+            sources,
+        })
+    }
+
+    /// The sources the probe loaded, which its answer is for
+    pub fn sources(&self) -> &Arc<SourceDeps> {
+        &self.sources
     }
 
     /// Release the answer once, only to the issuing gate and only while it has no winner

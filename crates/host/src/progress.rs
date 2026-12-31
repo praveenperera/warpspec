@@ -34,11 +34,21 @@ pub enum Snapshot {
     /// A depth-first search with `init` distinct initial states, iterating to behaviors of
     /// `depth` states
     Dfid { depth: u64, generated: u64, distinct: u64, init: u64 },
-    /// A simulation, after `traces` behaviors
-    Simulate { generated: u64, traces: u64 },
+    /// A simulation, after `traces` behaviors from the `init` initial states it generated
+    Simulate { generated: u64, traces: u64, init: Option<u64> },
 }
 
 impl Snapshot {
+    /// The counts of a simulation whose counts were `before`, after `traces` more behaviors that
+    /// generated `generated` states
+    fn walked(before: Option<Self>, generated: u64, traces: u64) -> Self {
+        let (g, t, init) = match before {
+            Some(Snapshot::Simulate { generated, traces, init }) => (generated, traces, init),
+            Some(Snapshot::Bfs { .. } | Snapshot::Dfid { .. }) | None => (0, 0, None),
+        };
+        Snapshot::Simulate { generated: g + generated, traces: t + traces, init }
+    }
+
     fn to_json(self) -> Value {
         match self {
             Snapshot::Bfs { depth, generated, distinct, queue, init, init_generated } => {
@@ -47,7 +57,9 @@ impl Snapshot {
             Snapshot::Dfid { depth, generated, distinct, init } => {
                 json!({"kind": "dfid", "depth": depth, "generated": generated, "distinct": distinct, "init": init})
             }
-            Snapshot::Simulate { generated, traces } => json!({"kind": "simulate", "generated": generated, "traces": traces}),
+            Snapshot::Simulate { generated, traces, init } => {
+                json!({"kind": "simulate", "generated": generated, "traces": traces, "init": init})
+            }
         }
     }
 }
@@ -82,7 +94,7 @@ impl Event {
                     init_generated: n("init_generated"),
                 },
                 "dfid" => Snapshot::Dfid { depth: n("depth")?, generated: n("generated")?, distinct: n("distinct")?, init: n("init")? },
-                "simulate" => Snapshot::Simulate { generated: n("generated")?, traces: n("traces")? },
+                "simulate" => Snapshot::Simulate { generated: n("generated")?, traces: n("traces")?, init: n("init") },
                 _ => return None,
             }))
         })())
@@ -332,6 +344,11 @@ pub fn last_level() -> Option<Value> {
     }
 }
 
+/// Records a simulation that generated its `init` initial states and starts to walk from them
+pub fn walks_start(init: u64) {
+    publish(Snapshot::Simulate { generated: init, traces: 0, init: Some(init) });
+}
+
 /// Adds a block of simulated behaviors to the simulation's counts
 pub fn simulated(generated: u64, traces: u64) {
     let hook = hook();
@@ -340,11 +357,7 @@ pub fn simulated(generated: u64, traces: u64) {
     }
     let snapshot = {
         let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
-        let (g, t) = match l.snapshot {
-            Some(Snapshot::Simulate { generated, traces }) => (generated, traces),
-            _ => (0, 0),
-        };
-        let s = Snapshot::Simulate { generated: g + generated, traces: t + traces };
+        let s = Snapshot::walked(l.snapshot, generated, traces);
         l.snapshot = Some(s);
         l.placed = false;
         l.dirty = hook.is_none();
@@ -363,10 +376,21 @@ mod tests {
     fn lines_carry_each_kind_of_count() {
         let bfs = Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1), init_generated: Some(2) }.to_json();
         assert_eq!(bfs, json!({"kind": "bfs", "depth": 3, "generated": 10, "distinct": 7, "queue": 2, "init": 1, "init_generated": 2}));
-        let sim = Snapshot::Simulate { generated: 5, traces: 1 }.to_json();
-        assert_eq!(sim, json!({"kind": "simulate", "generated": 5, "traces": 1}));
+        let sim = Snapshot::Simulate { generated: 5, traces: 1, init: Some(2) }.to_json();
+        assert_eq!(sim, json!({"kind": "simulate", "generated": 5, "traces": 1, "init": 2}));
         let dfid = Snapshot::Dfid { depth: 4, generated: 9, distinct: 6, init: 2 }.to_json();
         assert_eq!(dfid, json!({"kind": "dfid", "depth": 4, "generated": 9, "distinct": 6, "init": 2}));
+    }
+
+    #[test]
+    fn a_simulations_later_counts_keep_its_initial_states() {
+        let started = Snapshot::Simulate { generated: 3, traces: 0, init: Some(3) };
+        let first = Snapshot::walked(Some(started), 8, 2);
+        assert_eq!(first, Snapshot::Simulate { generated: 11, traces: 2, init: Some(3) });
+        let next = Snapshot::walked(Some(first), 4, 1);
+        assert_eq!(next, Snapshot::Simulate { generated: 15, traces: 3, init: Some(3) });
+        let bfs = Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1), init_generated: Some(2) };
+        assert_eq!(Snapshot::walked(Some(bfs), 4, 1), Snapshot::Simulate { generated: 4, traces: 1, init: None });
     }
 
     #[test]
@@ -374,7 +398,8 @@ mod tests {
         for s in [
             Snapshot::Bfs { depth: 3, generated: 10, distinct: 7, queue: 2, init: Some(1), init_generated: None },
             Snapshot::Dfid { depth: 4, generated: 9, distinct: 6, init: 2 },
-            Snapshot::Simulate { generated: 5, traces: 1 },
+            Snapshot::Simulate { generated: 5, traces: 1, init: Some(2) },
+            Snapshot::Simulate { generated: 5, traces: 1, init: None },
         ] {
             assert_eq!(Event::parse(&format!("{PREFIX}{}\n", s.to_json())), Some(Some(Event::Count(s))));
         }

@@ -13,6 +13,7 @@ use crate::{
 use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     process::ExitCode,
+    sync::Arc,
     time::Instant,
 };
 use warpspec_abi::check_order::Fate;
@@ -330,11 +331,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         return gpu_report::run(r, &plan, output);
     }
     if r.features.build_only {
-        return match crate::cache::Store::for_check(
-            &r,
-            crate::cache::SourceDigest::ReadNow,
-            &pinned,
-        ) {
+        return match crate::cache::Store::for_check(&r, &pinned) {
             Ok(store) => build::run(r, &plan, store.as_ref(), output),
             Err(e) => output.stop(Stop::Fault(e.to_string())),
         };
@@ -399,23 +396,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         warm::WarmRun::Done(code) => return code,
         warm::WarmRun::Fallthrough(output) => *output,
     };
-    // snapshot the pre-startup source digest at most once and share it between the cache and
-    // tier 0's probe; paths that neither probe nor key cached code skip parsing sources up front
-    let cache_wants_digest = crate::cache::Store::wants_digest(&r);
-    let probed = !matches!(r.mode, Mode::Walk(_)) && plan.probed(&r);
-    let probe_wants_digest = tier0::Race::wants_probe(&r, probed);
-    let initial_digest = (cache_wants_digest || probe_wants_digest)
-        .then(|| {
-            crate::cache::key::Sources::read_rereadable(&r.spec, &r.cfg, &r.options)
-                .ok()
-                .map(|sources| sources.digest())
-        })
-        .flatten();
-    let cache = match crate::cache::Store::for_check(
-        &r,
-        crate::cache::SourceDigest::Known(cache_wants_digest.then_some(initial_digest).flatten()),
-        &pinned,
-    ) {
+    let cache = match crate::cache::Store::for_check(&r, &pinned) {
         Ok(cache) => cache,
         Err(e) => return output.stop(Stop::Fault(format!("{e}"))),
     };
@@ -430,7 +411,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         );
     }
     // tier 0's probe, if any, starts before the check's own run loads the spec
-    let mut race = tier0::Race::begin(&r, probed, initial_digest, &effects);
+    let race = tier0::Race::begin(&r, plan.probed(&r), &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
@@ -458,6 +439,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
             StartupOutcome::Ready(ready) => {
                 output.reached(report::Stage::Search);
+                let mut race = race.beside(ready.source_deps());
                 startup_prints = ready.startup_prints().into_values();
                 if let Some(why) = plan.refuses(&ready) {
                     race.give_up();
@@ -1129,7 +1111,7 @@ fn execute(
     let cache_key = match cpu_key {
         CacheKey::Computed(key) => key,
         CacheKey::Uncomputed if wants_cache_key => {
-            cache.and_then(|store| store.input_key(&input, compilation))
+            cache.and_then(|store| store.input_key(ready.source_deps(), &input, compilation))
         }
         CacheKey::Uncomputed => None,
     };
@@ -1489,7 +1471,7 @@ fn execute(
         };
         Some((
             code_key.clone(),
-            ready.source_deps().clone(),
+            Arc::clone(ready.source_deps()),
             crate::cache::WarmStartupMeta {
                 code_key: code_key.to_string(),
                 name: input.identity.name.clone(),

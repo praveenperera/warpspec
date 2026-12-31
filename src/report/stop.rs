@@ -1,4 +1,5 @@
 //! Stops start with an empty report, never a partially published answer
+use super::render::Unread;
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
 use crate::runner::rustc::NoCargo;
@@ -278,9 +279,14 @@ fn shown<'a>(
             (StopTag::Kind(StopKind::Spec), StopCause::GeneratedModule)
         }
         Stop::NumberTooBig { site, numeral } => {
-            return output
-                .renderer()
-                .number_too_big(*site, numeral, &message, startup);
+            let what = Unread::Numeral {
+                site: *site,
+                numeral,
+            };
+            return output.renderer().unread(what, &message, startup);
+        }
+        Stop::OversizedCfgSet(_) => {
+            return output.renderer().unread(Unread::CfgSet, &message, startup);
         }
         Stop::ConstantCheck { .. } => config(ConfigFault::ConstantCheck),
         Stop::MissingNext => config(ConfigFault::MissingNext),

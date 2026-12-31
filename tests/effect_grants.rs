@@ -122,7 +122,10 @@ Next == x' = x"#,
     }
     assert!(matches!(
         run(&gate, &dir, "Init == x ="),
-        Err(ProbeFailure::Stopped(Stop::Spec(_)))
+        Err(ProbeFailure::Stopped {
+            stop: Stop::Spec(_),
+            sources: None
+        })
     ));
     assert_eq!(gate.startup(), StartupPhase::Pending);
 }

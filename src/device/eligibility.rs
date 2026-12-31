@@ -551,7 +551,7 @@ fn check_warm_cpu_image<'a>(
     let Ok(input) = snap.compiler_input(request) else {
         return false;
     };
-    let key = store.input_key(&input, Engine::Jit.compilation(opts));
+    let key = store.input_key(ready.source_deps(), &input, Engine::Jit.compilation(opts));
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
@@ -869,7 +869,7 @@ mod tests {
 
     #[test]
     fn automatic_cpu_lookup_reuses_checked_and_generated_images() {
-        use crate::cache::{SourceDigest, test_support::store_for_check};
+        use crate::cache::test_support::store_for_check;
         use crate::dispatch::{CheckEffects, Engines, preflight, test_support::count_compiles};
         use crate::request::{Cli, Cmd};
         use clap::Parser;
@@ -897,9 +897,7 @@ mod tests {
             };
             let req = args.try_into_request().unwrap();
             let plan = preflight(&req).ok().unwrap();
-            let store = store_for_check(&req, SourceDigest::ReadNow)
-                .unwrap()
-                .unwrap();
+            let store = store_for_check(&req).unwrap().unwrap();
             let effects = CheckEffects::new().unwrap();
             let mut output = report::Output::new(&req);
             startup(
@@ -1043,6 +1041,9 @@ mod tests {
             DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Site {
                 at: 0,
                 site: SiteRef::Fork,
+            })),
+            DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::Trapped {
+                at: 0,
             })),
             DeviceStop::Claim(ClaimError::Evidence),
             DeviceStop::Request(Mismatch::Model),

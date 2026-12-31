@@ -35,7 +35,7 @@ TLC's `-dfid` can omit the last state of an invariant counterexample even when t
 
 ## Set values in the cfg
 
-TLC reads each set a cfg writes into a list that holds at most `-maxSetSize` entries, or 10 where that limit is smaller. Every entry counts, including repeats, entries of nested sets and the arguments and values of a table such as `D(1) = {...}`. A longer list stops the check at startup with exit 255 and `Attempted to construct a set with too many elements`, even where nothing reads the value. TLC also sorts the value of a declared constant at startup, so `S = {1, "a"}`, whose members it cannot compare, exits 255. `S = {1, a}` with a model value `a` is accepted.
+TLC reads each set a cfg writes into a list that holds at most `-maxSetSize` entries, or 10 where that limit is smaller. Every entry counts, including repeats, entries of nested sets and the arguments and values of a table such as `D(1) = {...}`. A longer list stops the check at startup with exit 255 and `Attempted to construct a set with too many elements`, even where nothing reads the value. TLC raises it as it reads the cfg, so it comes before any later error in the cfg, a missing `INIT` and every error in the spec, including a syntax error or a missing file. An error earlier in the cfg comes first. TLC also sorts the value of a declared constant at startup, so `S = {1, "a"}`, whose members it cannot compare, exits 255. `S = {1, a}` with a model value `a` is accepted.
 
 How long repeats last depends on what the cfg sets:
 

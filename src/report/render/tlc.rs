@@ -1,7 +1,7 @@
 //! TLC's messages, framed under `-tool` and plain otherwise
 //!
 //! This module alone knows TLC's message numbers, classes and frames
-use super::{Finished, NUMBER_TOO_BIG, Render, deepest, false_check, print, totals};
+use super::{Finished, Render, UNREAD, Unread, deepest, false_check, print, totals};
 use crate::progress::{Deepening, grouped};
 use crate::report::answer::{ResolutionRaised, Rows, Unresolved};
 use crate::report::stop::{ConfigFault, StopCause, StopNotice};
@@ -730,29 +730,30 @@ impl Render for Tlc<'_> {
         }
     }
 
-    fn number_too_big(
-        &self,
-        site: NumeralSite,
-        _numeral: &str,
-        message: &str,
-        _startup: &[Vec<String>],
-    ) -> ExitCode {
+    fn unread(&self, what: Unread<'_>, message: &str, _startup: &[Vec<String>]) -> ExitCode {
         self.preamble();
         if let Err(e) = self.0.take_user_files() {
             return self.write_fault(e);
         }
-        let id = match site {
-            NumeralSite::Cfg => {
+        let id = match what {
+            Unread::Numeral {
+                site: NumeralSite::Cfg,
+                ..
+            }
+            | Unread::CfgSet => {
                 self.opening(None);
                 1000
             }
-            NumeralSite::Spec => {
+            Unread::Numeral {
+                site: NumeralSite::Spec,
+                ..
+            } => {
                 self.start(&[], None);
                 2265
             }
         };
         self.stream().emit(id, 1, message);
-        self.finish(NUMBER_TOO_BIG)
+        self.finish(UNREAD)
     }
 }
 

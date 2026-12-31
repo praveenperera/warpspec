@@ -295,6 +295,53 @@ fn check_shows_the_progress_of_random_walks() {
     }
 }
 
+/// A runner's first report comes some time into its walks, so its counts of finished walks
+/// must still carry the initial states that TLC reports before any walk
+#[test]
+fn a_simulations_initial_states_come_before_its_first_progress() {
+    for (backend, traces) in [("rustc", "50000"), ("jit", "5000")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-tool", "-workers", "1", "-simulate"])
+            .arg(format!("num={traces}"))
+            .args(["-depth", "50", "tests/specs/tlc/Plane"])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_TIER0", "off")
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        let frames = frames(&text);
+        let codes: Vec<u16> = frames.iter().map(|(code, _)| *code).collect();
+        let walked = codes
+            .iter()
+            .position(|code| *code == 2209)
+            .unwrap_or_else(|| panic!("{backend}: no progress in {codes:?}"));
+        assert_eq!(codes[walked - 2..walked], [2269, 2190], "{backend}");
+        assert_eq!(frames[walked - 2].1, "Computed 1 initial states...");
+        assert!(
+            frames[walked - 1]
+                .1
+                .starts_with("Finished computing initial states: 1 distinct state generated at "),
+            "{backend}: {:?}",
+            frames[walked - 1]
+        );
+        for code in [2269, 2190] {
+            assert_eq!(
+                codes.iter().filter(|shown| **shown == code).count(),
+                1,
+                "{backend}: {code}"
+            );
+        }
+        let first = &frames[walked].1;
+        if backend == "rustc" {
+            assert!(!first.starts_with("Progress(0) at "), "{first}");
+        }
+    }
+}
+
 /// The rustc runner is a child, whose progress lines reach the reports and not its log
 #[test]
 fn the_rustc_runner_reports_through_its_stderr() {

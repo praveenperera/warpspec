@@ -62,6 +62,9 @@ pub mod sim;
 #[cfg(target_os = "macos")]
 pub mod trace;
 
+#[cfg(all(test, target_os = "macos"))]
+mod test_support;
+
 /// The compact set's geometry, shared with the CPU and CUDA drivers; the host decodes a
 /// flushed bucket with it, and msl/compact.metal hashes and packs as it does
 #[cfg(target_os = "macos")]
@@ -377,6 +380,10 @@ mod tests {
                 "bfs.metal missing {name} = {v}"
             );
         }
+        assert!(PRELUDE.contains(&format!(
+            "constant uint WS_INV_TRAPPED = {};",
+            warpspec_abi::INV_OVERFLOW
+        )));
         for (name, v) in [
             ("SIM_ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
             ("SIM_ERR_ENCODING", warpspec_abi::ERR_ENCODING),
@@ -453,7 +460,7 @@ constant uint PRUNED_TRUNCATED = 0u;
 constant uint PRUNED_PROPERTY = 0u;
 constant uint LIVE_SW = 1u;
 constant uint LIVE_EW = 1u;
-inline ulong fingerprint(thread const State& s) { return s[0]; }
+inline bool fingerprint(thread const State& s, thread ulong& key) { key = s[0]; return true; }
 inline uint invariants_hold(thread const State&) { return 0u; }
 template <typename S> inline uint successors(thread const State&, thread S&) { return 0u; }
 inline uint live_state(thread const State&, bool, thread array<ulong, LIVE_SW>&) { return 0u; }

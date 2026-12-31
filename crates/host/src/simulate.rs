@@ -949,7 +949,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     let traced = !args.trace.no_trace;
     let start = Instant::now();
     // the live counts start from Init's states, as the summary's do
-    crate::progress::simulated(P::meta().init_generated, 0);
+    crate::progress::walks_start(P::meta().init_generated);
     let summary = |t: &Tally, failing: Option<u64>| {
         let secs = start.elapsed().as_secs_f64();
         // Init's states count as generated once, as the search counts them

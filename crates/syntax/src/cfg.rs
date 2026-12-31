@@ -271,6 +271,9 @@ pub enum ErrorKind {
     Expected,
     /// Text that starts no token, such as an unterminated string
     Lexical,
+    /// A set with more entries than [`Limits::set`] admits, which TLC fails on as an exception
+    /// rather than a config error
+    OversizedSet,
     /// Anything else, such as a number outside TLC's 32-bit integers
     General,
 }
@@ -278,7 +281,8 @@ pub enum ErrorKind {
 impl ErrorKind {
     /// TLC's message code for the kind: `EC.CFG_ERROR_READING_FILE` (5001),
     /// `CFG_MISSING_ID` (5003), `CFG_TWICE_KEYWORD` (5004), `CFG_EXPECTED_SYMBOL` (5006),
-    /// `CFG_LEXICAL_ERROR` (5007) and otherwise `CFG_GENERAL` (5002)
+    /// `CFG_LEXICAL_ERROR` (5007), `EC.GENERAL` (1000) for an oversized set and otherwise
+    /// `CFG_GENERAL` (5002)
     pub fn tlc_code(self) -> u16 {
         match self {
             ErrorKind::Unreadable => 5001,
@@ -287,6 +291,7 @@ impl ErrorKind {
             ErrorKind::Twice => 5004,
             ErrorKind::Expected => 5006,
             ErrorKind::Lexical => 5007,
+            ErrorKind::OversizedSet => 1000,
         }
     }
 }
@@ -328,13 +333,31 @@ pub fn parse_with_range(
     src: &str,
     integers: std::ops::RangeInclusive<i64>,
 ) -> Result<Config, Error> {
+    let limits = Limits {
+        integers,
+        set: &|_| Ok(()),
+    };
+    parse_within(file, src, limits)
+}
+
+/// The bounds TLC enforces on the values of a config as it reads them
+#[derive(Clone)]
+pub struct Limits<'a> {
+    pub integers: std::ops::RangeInclusive<i64>,
+    /// Whether a set may hold this many entries, repeats included, or what TLC says of it. Asked
+    /// as each entry is read, so an error earlier in the text stands and one later is not reached
+    pub set: &'a dyn Fn(u64) -> Result<(), String>,
+}
+
+/// Parses the config text `src` within `limits`
+pub fn parse_within(file: &str, src: &str, limits: Limits<'_>) -> Result<Config, Error> {
     let at = |e: Fault| Error {
         kind: e.kind,
         diagnostic: Diagnostic::new(Phase::Config, file.to_owned(), Some(e.range), e.message),
     };
     let (tokens, lexical) = lex(src);
     let parsed = Parser {
-        integers,
+        limits,
         tokens,
         pos: 0,
         config: Config::default(),
@@ -672,14 +695,14 @@ fn section(keyword: &str) -> Option<Section> {
     })
 }
 
-struct Parser {
-    integers: std::ops::RangeInclusive<i64>,
+struct Parser<'a> {
+    limits: Limits<'a>,
     tokens: Vec<Token>,
     pos: usize,
     config: Config,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -938,7 +961,7 @@ impl Parser {
         match self.peek().tok.clone() {
             Tok::Num(digits) => {
                 self.bump();
-                int(&self.integers, &digits, false, range)
+                int(&self.limits.integers, &digits, false, range)
             }
             Tok::Sym("-") => {
                 self.bump();
@@ -951,7 +974,7 @@ impl Parser {
                             end_col: end.end_col,
                             ..range
                         };
-                        int(&self.integers, &digits, true, span)
+                        int(&self.limits.integers, &digits, true, span)
                     }
                     _ => self.unexpected("a number after `-`"),
                 }
@@ -968,19 +991,30 @@ impl Parser {
                     _ => Value::Model(s),
                 })
             }
-            Tok::Sym("{") => self.values("}").map(Value::Set),
-            Tok::Sym("<<") => self.values(">>").map(Value::Tuple),
+            Tok::Sym("{") => {
+                let admits = self.limits.set;
+                self.values("}", admits).map(Value::Set)
+            }
+            Tok::Sym("<<") => self.values(">>", &|_| Ok(())).map(Value::Tuple),
             _ => self.unexpected("a value"),
         }
     }
 
-    /// The values of a set or tuple after its opening symbol, up to and with `close`
-    fn values(&mut self, close: &str) -> Result<Vec<Value>, Fault> {
+    /// The values of a set or tuple after its opening symbol, up to and with `close`, as long
+    /// as it `admits` their number
+    fn values(
+        &mut self,
+        close: &str,
+        admits: &dyn Fn(u64) -> Result<(), String>,
+    ) -> Result<Vec<Value>, Fault> {
         self.bump();
         let mut items = Vec::new();
         if !self.is(close) {
             loop {
+                let range = self.peek().range;
                 items.push(self.value()?);
+                admits(items.len() as u64)
+                    .map_err(|why| fault(range, why, ErrorKind::OversizedSet))?;
                 if self.is(",") {
                     self.bump();
                 } else if self.is(close) {

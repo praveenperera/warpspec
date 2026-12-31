@@ -5,6 +5,10 @@ using namespace metal;
 
 typedef array<ulong, WS_W> State;
 
+/// The invariant code of a state whose fingerprint or invariants trapped. It names no
+/// invariant, so the host refuses it wherever it reads one
+constant uint WS_INV_TRAPPED = 536870912;
+
 // two's-complement wrapping arithmetic: signed overflow is undefined in MSL, as in C++, so
 // signed operations go through ulong
 inline long ws_wadd(long a, long b) { return as_type<long>(as_type<ulong>(a) + as_type<ulong>(b)); }

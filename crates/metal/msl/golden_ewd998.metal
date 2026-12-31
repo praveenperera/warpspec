@@ -164,11 +164,12 @@ uint invariants_hold(thread const State& st) {
 }
 
 /// splitmix64's finalizer, a bijection, so the fingerprint is exact
-ulong fingerprint(thread const State& st) {
+bool fingerprint(thread const State& st, thread ulong& key) {
     ulong x = 0x9e3779b97f4a7c15ul ^ st[0];
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ul;
     x ^= x >> 27;
     x *= 0x94d049bb133111ebul;
-    return x ^ (x >> 31);
+    key = x ^ (x >> 31);
+    return true;
 }

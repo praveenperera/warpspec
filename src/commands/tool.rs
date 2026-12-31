@@ -418,7 +418,8 @@ impl Render for Progress {
                 ..
             } => init.zip(init_generated),
             Snapshot::Dfid { init, .. } => Some((init, init)),
-            Snapshot::Simulate { .. } => tick.init,
+            // a walk can start from every initial state it generated
+            Snapshot::Simulate { init, .. } => init.map(|n| (n, n)),
         };
         // continued initial violations come from the finished transcript, before these totals
         if !p.defer_init
@@ -467,7 +468,9 @@ impl Render for Progress {
                 distinct,
                 ..
             } => s.dfid_progress(generated, distinct),
-            Snapshot::Simulate { generated, traces } => s.walking(traces, generated),
+            Snapshot::Simulate {
+                generated, traces, ..
+            } => s.walking(traces, generated),
         }
         let _ = io::stdout().flush();
     }

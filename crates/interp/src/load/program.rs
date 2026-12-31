@@ -125,7 +125,7 @@ pub struct SourceDeps {
 /// of the program's strings in that interner, the cfg constants' values and its caches
 pub struct Program {
     pub(crate) modules: Vec<PathBuf>,
-    pub(crate) source_deps: SourceDeps,
+    pub(crate) source_deps: Arc<SourceDeps>,
     pub(super) frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
     /// The atom of each string the program states, by [`Name`], in this program's interner
@@ -161,7 +161,7 @@ impl Program {
         let caches = frozen.cache_plan.iter().map(OpCache::of).collect();
         Ok(Program {
             modules: Vec::new(),
-            source_deps: SourceDeps::default(),
+            source_deps: Arc::default(),
             frozen,
             interner,
             atoms,

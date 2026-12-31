@@ -43,8 +43,8 @@ fn main() {
     if let Some(nonce) = args.get(2) {
         let n: u64 = nonce.parse().expect("a number");
         msl = msl.replace(
-            "ulong ws_ret = m_fingerprint(s, ws_trap);",
-            &format!("ulong ws_ret = m_fingerprint(s, ws_trap) ^ {n}ul;"),
+            "key = m_fingerprint(s, ws_trap);",
+            &format!("key = m_fingerprint(s, ws_trap) ^ {n}ul;"),
         );
     }
 

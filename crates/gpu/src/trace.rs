@@ -207,6 +207,9 @@ pub enum OrderedRecordError {
     /// The record at `at` is a value past the state encoding whose site is neither a table
     /// site nor `NO_SITE`, the only ones the lowering gives an encoding limit
     Limit { at: usize, site: SiteRef },
+    /// The record at `at` is a kept successor whose fingerprint or invariants trapped, so its
+    /// key may be no key of its own
+    Trapped { at: usize },
 }
 
 impl OrderedRecordError {
@@ -226,6 +229,7 @@ impl OrderedRecordError {
             | Self::Copy { .. }
             | Self::Fault { .. }
             | Self::Limit { .. }
+            | Self::Trapped { .. }
             | Self::Site {
                 site:
                     SiteRef::Table(_)
@@ -273,6 +277,10 @@ impl fmt::Display for OrderedRecordError {
             Self::Limit { at, site } => write!(
                 f,
                 "ordered record {at} is past the encoding at {site:?}, which no encoding limit names"
+            ),
+            Self::Trapped { at } => write!(
+                f,
+                "ordered record {at} is a successor whose fingerprint or invariants trapped"
             ),
         }
     }
@@ -380,6 +388,9 @@ impl OrderedRecords {
                 .ok_or(OrderedRecordError::Outcome { at })?;
             let result = match outcome {
                 Outcome::Intermediate => Candidate::Intermediate,
+                Outcome::Kept if trapped(self.inv[at]) => {
+                    return Err(OrderedRecordError::Trapped { at });
+                }
                 Outcome::Kept => Candidate::Kept {
                     state,
                     key: self.key[at].into(),
@@ -405,6 +416,13 @@ impl OrderedRecords {
         }
         Ok(out)
     }
+}
+
+/// Whether a kept state's invariant `code` names no invariant, as a device reports a state whose
+/// fingerprint or invariants trapped. Its key must not be looked up: it may be another state's,
+/// and a walk that takes the state for a repeat reads no code
+fn trapped(code: u32) -> bool {
+    code == warpspec_abi::INV_OVERFLOW
 }
 
 /// A failed build's candidate: an encoding limit or compiled trap stops without a TLC answer,
@@ -724,6 +742,9 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             return Err(D::stopped_error(
                 "trace emit length differs from count".into(),
             ));
+        }
+        if let Some(at) = e.kids.codes.iter().position(|&code| trapped(code)) {
+            return Err(OrderedRecordError::Trapped { at }.into());
         }
         Ok(counted.expansion(&o, self.check_deadlock, cw, e))
     }
@@ -1150,6 +1171,17 @@ mod tests {
             with(|r| r.site[5] = warpspec_abi::INCOMPLETE_SITE),
             OrderedRecordError::Unassigned { at: 5 }
         );
+        assert_eq!(
+            with(|r| r.inv[1] = warpspec_abi::INV_OVERFLOW),
+            OrderedRecordError::Trapped { at: 1 }
+        );
+        // the overflow of a named invariant is that invariant's, whose state has a key
+        let mut named = records();
+        named.inv[..2].fill(warpspec_abi::INV_OVERFLOW | 1);
+        assert!(matches!(
+            decode(&named).unwrap()[0].result,
+            Candidate::Kept { code, .. } if code == warpspec_abi::INV_OVERFLOW | 1
+        ));
     }
 
     #[test]

@@ -221,12 +221,8 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
             panic!("expected check command")
         };
         let req = args.try_into_request().unwrap();
-        let initial_digest =
-            crate::cache::key::Sources::read_rereadable(&req.spec, &req.cfg, &req.options)
-                .ok()
-                .map(|sources| sources.digest());
         let effects = CheckEffects::new().unwrap();
-        let mut race = tier0::Race::begin(&req, true, initial_digest, &effects);
+        let race = tier0::Race::begin(&req, true, &effects);
         let mut output = report::Output::new(&req);
         let mut startup_prints = Vec::new();
         let run = interp::startup(
@@ -242,6 +238,7 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
                     panic!("expected search")
                 };
                 startup_prints = ready.startup_prints().into_values();
+                let mut race = race.beside(ready.source_deps());
                 let engines = Engines {
                     cache: None,
                     effects: None,
@@ -354,11 +351,9 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
         };
         let req = args.try_into_request().unwrap();
         let plan = preflight(&req).ok().expect("valid preflight plan");
-        let store =
-            crate::cache::test_support::store_for_check(&req, crate::cache::SourceDigest::ReadNow)
-                .unwrap();
+        let store = crate::cache::test_support::store_for_check(&req).unwrap();
         let effects = CheckEffects::new().unwrap();
-        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut race = tier0::Race::without_probe(&effects);
         let mut output = report::Output::new(&req);
         let (calls, result) = interp::startup(
             &req.spec,
@@ -470,11 +465,9 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
         };
         let req = args.try_into_request().unwrap();
         let plan = preflight(&req).ok().expect("valid preflight plan");
-        let store =
-            crate::cache::test_support::store_for_check(&req, crate::cache::SourceDigest::ReadNow)
-                .unwrap();
+        let store = crate::cache::test_support::store_for_check(&req).unwrap();
         let effects = CheckEffects::new().unwrap();
-        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut race = tier0::Race::without_probe(&effects);
         let mut output = report::Output::new(&req);
         let (calls, result) = interp::startup(
             &req.spec,
@@ -690,11 +683,9 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
             req.compile = opts;
         }
         let plan = preflight(&req).ok().expect("valid preflight plan");
-        let store =
-            crate::cache::test_support::store_for_check(&req, crate::cache::SourceDigest::ReadNow)
-                .unwrap();
+        let store = crate::cache::test_support::store_for_check(&req).unwrap();
         let effects = CheckEffects::new().unwrap();
-        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut race = tier0::Race::without_probe(&effects);
         let mut output = report::Output::new(&req);
         interp::startup(
             &req.spec,
@@ -806,7 +797,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
 
     let run_decline = |reason: Retry| {
         let effects = CheckEffects::new().unwrap();
-        let mut race = tier0::Race::begin(&req, false, None, &effects);
+        let mut race = tier0::Race::without_probe(&effects);
         let mut output = report::Output::new(&req);
         interp::startup(
             &spec,

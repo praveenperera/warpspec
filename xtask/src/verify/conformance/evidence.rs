@@ -136,6 +136,8 @@ impl Evidence {
         self.temporal_violation = full.temporal_violation;
     }
 
+    /// Checking stops at the first postcondition that does not hold, so a report naming
+    /// any after it is refused
     pub(crate) fn warpspec(report: &Value, stats: &Value) -> Result<Self, String> {
         let mut evidence = Self {
             temporal_violation: !report["lasso_trace"].is_null(),
@@ -167,6 +169,7 @@ impl Evidence {
             }
         }
         if !post.is_null() {
+            let mut stopped = false;
             for item in post["checked"]
                 .as_array()
                 .ok_or("missing postcondition results")?
@@ -176,6 +179,12 @@ impl Evidence {
                     .filter(|s| !s.is_empty())
                     .ok_or("missing postcondition name")?
                     .to_owned();
+                if stopped {
+                    return Err(format!(
+                        "postcondition {name} checked after one that did not hold"
+                    ));
+                }
+                stopped = item["outcome"] != "true";
                 match item["outcome"].as_str() {
                     Some("true") if item["kind"] == "possible" => {}
                     Some("false") if item["kind"] == "possible" => {
@@ -183,7 +192,7 @@ impl Evidence {
                     }
                     Some("true") => evidence.passed_posts.push(name),
                     Some("refused" | "unknown") => {
-                        evidence.unverified_post.get_or_insert(name);
+                        evidence.unverified_post = Some(name);
                     }
                     Some("false") => {
                         evidence.postcondition_failure = Some((name, PostFailure::False))

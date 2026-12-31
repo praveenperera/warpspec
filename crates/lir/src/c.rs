@@ -25,8 +25,8 @@
 //! reaches the sink, and the exported functions return codes no host takes for an answer:
 //! `successors` reports an encoding overflow, the trace walks a saturated count,
 //! `invariants_hold` a code that names no check, the liveness atoms [`LIVE_TRAPPED`].
-//! `fingerprint` has no code to return, so it gives a key of its own and `invariants_hold`,
-//! which the kernels call on every state with a new key, reports its trap
+//! `fingerprint` has no key to spare for a code, so it returns whether it has one and writes it
+//! through a reference, and every kernel stops on a state without a key before looking one up
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -436,12 +436,6 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
         warpspec_abi::TracedBuild::Intermediate.as_wire()
     )
     .unwrap();
-    let trapping = std::mem::take(&mut e.trapping);
-    // MSL reports a trap in the key along with the invariants, which run on each new key
-    let key_traps = d == Cxx::Msl && reaches(&by_name, FINGERPRINT_FN, &trapping);
-    if d == Cxx::Msl {
-        out.push_str(TRAP_KEY);
-    }
     let live_trapped = format!("return {LIVE_TRAPPED:#x}u;");
     for &entry in entries {
         let name = entry.name();
@@ -451,17 +445,10 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
                 out,
                 "{f} {ret} {name}({params}) {{ return m_{name}({args}); }}"
             ),
-            Cxx::Msl => {
-                let key = if entry == EntryPoint::Invariants && key_traps {
-                    format!("    m_{FINGERPRINT_FN}(s, {TRAP});\n")
-                } else {
-                    String::new()
-                };
-                writeln!(
-                    out,
-                    "{f} {ret} {name}({params}) {{\n    uint {TRAP} = 0u;\n    {ret} ws_ret = m_{name}({args}, {TRAP});\n{key}    if ({TRAP} != 0u) {{ {trapped} }}\n    return ws_ret;\n}}"
-                )
-            }
+            Cxx::Msl => writeln!(
+                out,
+                "{f} {ret} {name}({params}) {{\n    uint {TRAP} = 0u;\n    {ret} ws_ret = m_{name}({args}, {TRAP});\n    if ({TRAP} != 0u) {{ {trapped} }}\n    return ws_ret;\n}}"
+            ),
         };
         match entry {
             EntryPoint::Successors | EntryPoint::Trace | EntryPoint::Ordered => {
@@ -475,19 +462,23 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
                 let params = format!("{t}const State& s, {t}S& sink");
                 wrap(&mut out, u32_, &params, "s, sink", &trapped).unwrap();
             }
-            EntryPoint::Invariants | EntryPoint::Fingerprint => {
-                let ret = if entry == EntryPoint::Fingerprint {
-                    d.int(FINGERPRINT)?
-                } else {
-                    u32_
-                };
-                let trapped = if entry == EntryPoint::Fingerprint {
-                    "return ws_trap_key(s);".into()
-                } else {
-                    // names no invariant, which every host refuses
-                    format!("return {}u;", warpspec_abi::INV_OVERFLOW)
-                };
-                wrap(&mut out, ret, &format!("{t}const State& s"), "s", &trapped).unwrap();
+            EntryPoint::Invariants => {
+                // names no invariant, which every host refuses
+                let trapped = format!("return {}u;", warpspec_abi::INV_OVERFLOW);
+                wrap(&mut out, u32_, &format!("{t}const State& s"), "s", &trapped).unwrap();
+            }
+            EntryPoint::Fingerprint => {
+                let key = d.int(FINGERPRINT)?;
+                match d {
+                    Cxx::Cuda => wrap(&mut out, key, &format!("{t}const State& s"), "s", ""),
+                    // false once the key trapped: every key is a state's, so none can stand for
+                    // a trap, and a caller has to stop before it looks one up
+                    Cxx::Msl => writeln!(
+                        out,
+                        "{f} bool {name}({t}const State& s, {t}{key}& key) {{\n    uint {TRAP} = 0u;\n    key = m_{name}(s, {TRAP});\n    return {TRAP} == 0u;\n}}"
+                    ),
+                }
+                .unwrap();
             }
             EntryPoint::LiveState | EntryPoint::LiveStep => {
                 let Liveness::Lowered(l) = &m.live else {
@@ -512,9 +503,6 @@ fn emit_text(m: &Module, d: Cxx, entries: &BTreeSet<EntryPoint>) -> R<(String, b
     }
     Ok((out, checks_pruned))
 }
-
-/// The key's function, as the kernels name it
-const FINGERPRINT_FN: &str = EntryPoint::Fingerprint.name();
 
 /// MSL's equality of 64- and 128-bit integers, and of arrays of them, by 32-bit halves
 ///
@@ -549,39 +537,6 @@ fn word_equality() -> String {
         .unwrap();
     }
     out
-}
-
-/// A key for a state whose fingerprint trapped, mixed from its words so that it is new to the
-/// visited set and the kernel goes on to call `invariants_hold`
-const TRAP_KEY: &str = "\
-inline ulong ws_trap_key(thread const State& s) {
-    ulong h = 0x9e3779b97f4a7c15ul;
-    for (uint i = 0u; i < WS_W; i++) {
-        h = (h ^ s[i]) * 0xff51afd7ed558ccdul;
-        h ^= h >> 32;
-    }
-    return h;
-}
-";
-
-/// Whether a call of `root` can reach one of `targets`
-fn reaches(by_name: &HashMap<&str, &Func>, root: &str, targets: &HashSet<String>) -> bool {
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(name) = stack.pop() {
-        if targets.contains(name) {
-            return true;
-        }
-        let Some(f) = by_name.get(name).filter(|_| seen.insert(name)) else {
-            continue;
-        };
-        visit_reachable(&f.body, &mut |e| {
-            if let ExprKind::Call { func, .. } = &e.kind {
-                stack.push(func);
-            }
-        });
-    }
-    false
 }
 
 /// Checks that the functions the kernels call have the signatures the wrappers assume

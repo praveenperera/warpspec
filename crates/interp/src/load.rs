@@ -54,7 +54,7 @@ pub(crate) mod view;
 
 pub(crate) use effects::diagnostic_has_effects;
 use modules::Scoping;
-pub(crate) use modules::load;
+pub(crate) use modules::{load, load_under};
 pub use options::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
@@ -132,44 +132,8 @@ struct WrittenOp {
 /// The TLC errors raised by the values a cfg writes
 #[derive(Debug, Default)]
 struct CfgFaults {
-    /// `ModelConfig` refusing a set with more entries than `-maxSetSize`, as it reads the cfg
-    oversized: Option<String>,
     /// SpecProcessor failing to sort a declared constant's value, by its installed constant
     constants: HashMap<ConstId, String>,
-}
-
-impl CfgFaults {
-    /// The error TLC's parser raises for the first oversized set of `cfg`. It counts every
-    /// written entry, repeats included, whether or not the spec declares the name
-    fn oversized(cfg: &cfg::Config, budget: Budget<'_>) -> Option<String> {
-        fn check(v: &cfg::Value, budget: Budget<'_>) -> R<()> {
-            match v {
-                cfg::Value::Int(_)
-                | cfg::Value::Str(_)
-                | cfg::Value::Bool(_)
-                | cfg::Value::Model(_) => Ok(()),
-                cfg::Value::Tuple(xs) => xs.iter().try_for_each(|x| check(x, budget)),
-                cfg::Value::Set(xs) => {
-                    xs.iter().try_for_each(|x| check(x, budget))?;
-                    budget.check_set_size(xs.len() as u64)
-                }
-            }
-        }
-        cfg.constants
-            .iter()
-            .find_map(|constant| {
-                match constant {
-                    cfg::Constant::Value { value, .. } => check(value, budget),
-                    cfg::Constant::Point { args, value, .. } => args
-                        .iter()
-                        .chain([value])
-                        .try_for_each(|v| check(v, budget)),
-                    cfg::Constant::Replace { .. } => Ok(()),
-                }
-                .err()
-            })
-            .map(|fault| fault.message().to_string())
-    }
 }
 
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
@@ -270,7 +234,7 @@ impl<'a> Loader<'a> {
             ..
         } = scoping;
         let cfg_overrides = bindings.let_overrides();
-        // [`CfgFaults::oversized`] owns the bound on what the cfg writes
+        // reading the cfg already bounded the sets it writes
         let mut cfg_budget = Budget::outside_eval(integers);
         cfg_budget.max_set_size = u64::MAX;
         let mut l = Loader {
