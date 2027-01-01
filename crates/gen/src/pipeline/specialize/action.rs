@@ -36,7 +36,7 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
-use super::sets::Stream;
+use super::sets::{Stream, Tests};
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
@@ -60,6 +60,17 @@ fn choose(mut alts: Vec<Action>) -> Action {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),
         _ => Action::Choose(alts),
+    }
+}
+
+/// Whether every run of `a` ends in an error, so nothing after it runs
+fn raises(a: &Action) -> bool {
+    match a {
+        Action::Raise(_) => true,
+        Action::Do(_, next) => raises(next),
+        Action::If { then, els, .. } => raises(then) && raises(els),
+        Action::Choose(alts) => alts.last().is_some_and(raises),
+        Action::Disabled | Action::Found | Action::Generate(_) | Action::ForEach { .. } => false,
     }
 }
 
@@ -935,7 +946,7 @@ impl<'a> Spec<'a> {
     fn assign_in(
         &mut self,
         v: VarId,
-        s: Stream,
+        s: Stream<'a>,
         binding: &Binding<'a>,
         k: Rc<Cont<'a>>,
         st: St<'a>,
@@ -988,6 +999,110 @@ impl<'a> Spec<'a> {
                         bounds: vec![bound],
                     }),
                     body: Box::new(body),
+                })
+            }
+            Stream::Tested(base, test) => {
+                let tests = Tests {
+                    test: &test,
+                    then: None,
+                };
+                self.assign_kept(v, *base, &tests, binding, k, st)
+            }
+        }
+    }
+
+    /// `x' \in S` for the members of a lazy S that pass `tests`. Each member's path runs them
+    /// in turn, so the paths before it have run by then, and none follows one that fails
+    fn assign_kept(
+        &mut self,
+        v: VarId,
+        s: Stream<'a>,
+        tests: &Tests<'_, 'a>,
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        match s {
+            Stream::Tested(base, test) => {
+                let tests = Tests {
+                    test: &test,
+                    then: Some(tests),
+                };
+                self.assign_kept(v, *base, &tests, binding, k, st)
+            }
+            Stream::Concat(parts) => {
+                let mut alts = Vec::new();
+                for part in *parts {
+                    let a = self.region(|s| {
+                        s.assign_kept(v, part, tests, binding, k.clone(), st.clone())
+                    })?;
+                    let last = raises(&a);
+                    alts.push(a);
+                    if last {
+                        break;
+                    }
+                }
+                Ok(choose(alts))
+            }
+            Stream::Static(ms) => {
+                let mut alts = Vec::new();
+                for m in ms {
+                    let a = self.region(|s| {
+                        let x = CoreVal::Static(m);
+                        s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
+                    })?;
+                    if matches!(a, Action::Disabled) {
+                        continue;
+                    }
+                    let last = raises(&a);
+                    alts.push(a);
+                    if last {
+                        break;
+                    }
+                    if alts.len() > MAX_UNROLL {
+                        return too_large("an assignment's members", Some(alts.len()), None);
+                    }
+                }
+                Ok(choose(alts))
+            }
+            Stream::Dynamic(set) => {
+                let (bound, x) = self.bound(Domain::Set(set));
+                let body = self.looped(|s| {
+                    s.region(|s| s.assign_passing(v, x, Some(tests), binding, k, st))
+                })?;
+                Ok(Action::ForEach {
+                    plan: LoopPlan::Enumerate(IterPlan {
+                        bounds: vec![bound],
+                    }),
+                    body: Box::new(body),
+                })
+            }
+        }
+    }
+
+    /// Gives `v` the value `x` where `x` passes `tests`
+    fn assign_passing(
+        &mut self,
+        v: VarId,
+        x: CoreVal,
+        tests: Option<&Tests<'_, 'a>>,
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        let Some(Tests { test, then }) = tests else {
+            return self.assign(v, x, binding, k, st);
+        };
+        let kept = self.keeps(x.clone(), test, &st)?;
+        match static_bool(&kept) {
+            Some(true) => self.assign_passing(v, x, *then, binding, k, st),
+            Some(false) => Ok(Action::Disabled),
+            None => {
+                let passes = self.branch(|s| s.assign_passing(v, x, *then, binding, k, st))?;
+                Ok(Action::If {
+                    cond: kept,
+                    then: Box::new(passes),
+                    els: Box::new(Action::Disabled),
                 })
             }
         }
@@ -1048,7 +1163,7 @@ impl<'a> Spec<'a> {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
-            let sets = self.bind_sets(binds, env, &st, id)?;
+            let sets = self.listed_sets(binds, env, &st, id)?;
             sets.into_iter().map(Domain::Set).collect()
         };
         let statics = if st.mode.action() {
@@ -1115,7 +1230,7 @@ impl<'a> Spec<'a> {
             self.bind_domains(binds, env, &st, id)?
         } else {
             // Init runs over listed members alone
-            (self.bind_sets(binds, env, &st, id)?.into_iter())
+            (self.listed_sets(binds, env, &st, id)?.into_iter())
                 .map(Domain::Set)
                 .collect()
         };

@@ -1,5 +1,7 @@
 //! The members of a set expression in the order TLC lists them, repeats kept where it keeps them
 
+use std::fmt;
+
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_value::canon::CanonValue;
@@ -19,23 +21,91 @@ use crate::pipeline::types::DeclineReason;
 pub(super) const UNSIZED_ROOM: u32 = 64;
 
 /// The members `x' \in S` assigns, in TLC's order
-pub(in crate::pipeline::specialize) enum Stream {
+pub(in crate::pipeline::specialize) enum Stream<'a> {
     /// Known at compile time, repeats included
     Static(Vec<CanonValue>),
     /// A set known only at run time, whose members a loop visits in TLC's order
     Dynamic(CoreVal),
     /// A lazy union enumerates its two streams without deduplicating their overlap
-    Concat(Box<[Stream; 2]>),
+    Concat(Box<[Stream<'a>; 2]>),
+    /// The members of a lazy set that pass its test. TLC tests each member as it reaches it,
+    /// once the members before it are states, so the test runs in the member's own path
+    Tested(Box<Stream<'a>>, MemberTest<'a>),
+}
+
+/// The test a lazy `\cap`, `\` or filter at `at` puts to each member it enumerates
+pub(in crate::pipeline::specialize) struct MemberTest<'a> {
+    keep: Keep<'a>,
+    at: ExprId,
+    /// Whether the test may print, write a register or do IO
+    effects: bool,
+}
+
+/// Why the members `x' \in S` assigns are not known for a lazy S
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LazyDecline {
+    /// A test with effects, which TLC runs again for each enumeration
+    Effects,
+    /// Only the run knows what some test gives, where TLC lists the whole set first
+    RuntimeTest,
+    /// The syntax does not tell whether TLC holds the set unbuilt, which repeats members
+    MayRepeat,
+    /// The same for a `\cap`, `\` or filter of a set that repeats members
+    MayRepeatNarrowed,
+}
+
+impl fmt::Display for LazyDecline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Effects => "a filter with effects TLC runs as it enumerates a lazy set",
+            Self::RuntimeTest => "listing a lazy set whose member test only the run decides",
+            Self::MayRepeat => {
+                "an assignment from a set TLC may hold unbuilt, which it enumerates with repeats"
+            }
+            Self::MayRepeatNarrowed => {
+                "an assignment from a set TLC may or may not keep lazily over a set that repeats \
+                 members, which decides whether it enumerates the repeats"
+            }
+        })
+    }
+}
+
+impl LazyDecline {
+    fn at(self, id: ExprId) -> Halt {
+        let why = self.to_string();
+        Halt::from(match self {
+            Self::Effects | Self::RuntimeTest => DeclineReason::UnsupportedFeature { why },
+            Self::MayRepeat | Self::MayRepeatNarrowed => DeclineReason::IdentitySensitive {
+                op: None,
+                expr: Some(id),
+                why: why.into(),
+            },
+        })
+    }
 }
 
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
-pub(super) enum Keep<'a> {
+enum Keep<'a> {
     /// The members of this set
-    In(SetVal<'a>),
+    In(Operand<'a>),
     /// The members outside this set
-    Out(SetVal<'a>),
+    Out(Operand<'a>),
     /// The members this bound's predicate holds for
     Pred(&'a Bind, &'a Expr, Env<'a>),
+}
+
+/// The set a `\cap` or `\` tests each member against
+struct Operand<'a> {
+    set: SetVal<'a>,
+    /// Whether the syntax tells the order TLC compares a member's own parts in, which decides
+    /// the error of a test that fails
+    ordered: bool,
+}
+
+/// The tests a member has to pass, those of the innermost set first
+pub(in crate::pipeline::specialize) struct Tests<'t, 'a> {
+    pub test: &'t MemberTest<'a>,
+    pub then: Option<&'t Tests<'t, 'a>>,
 }
 
 impl<'a> Spec<'a> {
@@ -45,7 +115,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         st: &St<'a>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         self.charge(1)?;
         if st.mode == super::super::Mode::Witness
             && let Some(v) = self.target(e, env, st)?
@@ -120,17 +190,24 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
             && let [a, b] = args.as_slice()
         {
-            if !self.narrows_lazily(st, e, a, class, env)? {
-                return self.whole_stream(e, env, st);
-            }
-            let base = self.stream(a, env, st)?;
-            let s = self.set_val(b, env, st)?;
             let keep = if *op == BuiltinId::SetMinus {
-                Keep::Out(s)
+                Keep::Out
             } else {
-                Keep::In(s)
+                Keep::In
             };
-            return self.kept_stream(base, &keep, st, id);
+            let lazily = self.narrows_lazily(st, e, a, class, env)?;
+            return self.narrowed_stream(e, (class, lazily), env, st, |s| {
+                let base = s.stream(a, env, st)?;
+                let form = s.inspected(b, env, st);
+                let ordered = !form.tests_subsets() || s.computed(st, a, env);
+                let set = s.form_val(form, st)?;
+                let test = MemberTest {
+                    keep: keep(Operand { set, ordered }),
+                    at: e.id(),
+                    effects: s.facts.effects.at(b.id()).any(),
+                };
+                Ok((base, test))
+            });
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
             if st.mode == super::super::Mode::Init
@@ -139,19 +216,79 @@ impl<'a> Spec<'a> {
             {
                 return Ok(Stream::Static(rows));
             }
-            if !self.narrows_lazily(st, e, &b.set, class, env)? {
-                return self.whole_stream(e, env, st);
-            }
-            let base = self.stream(&b.set, env, st)?;
-            if !matches!(&base, Stream::Static(xs) if xs.is_empty())
-                && self.facts.effects.at(p.id()).any()
-            {
-                return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
-            }
-            self.binds_tuples(st, std::slice::from_ref(b), env)?;
-            return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
+            let lazily = self.narrows_lazily(st, e, &b.set, class, env)?;
+            return self.narrowed_stream(e, (class, lazily), env, st, |s| {
+                let base = s.stream(&b.set, env, st)?;
+                s.binds_tuples(st, std::slice::from_ref(b), env)?;
+                let test = MemberTest {
+                    keep: Keep::Pred(b, p, env.clone()),
+                    at: e.id(),
+                    effects: s.facts.effects.at(p.id()).any(),
+                };
+                Ok((base, test))
+            });
+        }
+        if let ExprKind::If(c, yes, no) = &e.kind
+            && !self.enumerates_distinct(st, e, env)
+        {
+            let c = self.truth(c, env, st, "an IF condition")?;
+            return match static_bool(&c) {
+                Some(taken) => self.stream(if taken { yes } else { no }, env, st),
+                None => Err(LazyDecline::MayRepeat.at(e.id())),
+            };
         }
         self.whole_stream(e, env, st)
+    }
+
+    /// The stream of `e`, a `\cap`, `\` or filter of the class `class` that `parts` splits
+    /// into the set it enumerates and its test. Where it narrows `lazily`, or TLC keeps it
+    /// unbuilt and some member's test does not give a value, each member is tested in turn
+    fn narrowed_stream(
+        &mut self,
+        e: &'a Expr,
+        (class, lazily): (SetClass, bool),
+        env: &Env<'a>,
+        st: &St<'a>,
+        parts: impl FnOnce(&mut Self) -> R<(Stream<'a>, MemberTest<'a>)>,
+    ) -> R<Stream<'a>> {
+        if lazily {
+            let (base, test) = parts(self)?;
+            return self.kept_stream(base, test, st);
+        }
+        if class.reduces() != Some(false) {
+            return self.whole_stream(e, env, st);
+        }
+        match self.attempt(|s| s.whole_stream(e, env, st)) {
+            Err(Halt::Decline(whole)) => match self.attempt(|s| parts(s).and_then(tested)) {
+                Ok(stream) => Ok(stream),
+                Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
+            },
+            stream => stream,
+        }
+    }
+
+    /// Runs `f` and keeps nothing of it where it declines, so another way can be tried
+    pub(super) fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let mark = self.mark();
+        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
+        let work = (self.budget, self.unrolled);
+        self.open();
+        let r = f(self);
+        match &r {
+            Ok(_) | Err(Halt::Fails(_)) => {
+                self.keep(mark);
+                self.merge_scope();
+            }
+            Err(Halt::Decline(_) | Halt::Halted(_)) => {
+                self.forget(mark);
+                self.names.truncate(names);
+                self.levels.truncate(levels);
+                self.entries = entries;
+                (self.budget, self.unrolled) = work;
+            }
+        }
+        r
     }
 
     /// A conditional can select different kinds of set on each iteration. Distinct
@@ -192,7 +329,7 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St<'a>,
         id: Option<ExprId>,
-    ) -> R<Option<Stream>> {
+    ) -> R<Option<Stream<'a>>> {
         if !self.form(st, inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any()
         {
             return Ok(None);
@@ -252,7 +389,7 @@ impl<'a> Spec<'a> {
         class: SetClass,
         env: &Env<'a>,
         st: &St<'a>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         let id = Some(e.id());
         let identity = |why: &str| {
             Err(Halt::from(DeclineReason::IdentitySensitive {
@@ -324,96 +461,109 @@ impl<'a> Spec<'a> {
         }
         match class.reduces() {
             Some(false) => Ok(true),
-            Some(true) | None => Err(Halt::from(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: Some(e.id()),
-                why: "an assignment from a set TLC may or may not keep lazily over a set that \
-                      repeats members, which decides whether it enumerates the repeats"
-                    .into(),
-            })),
+            Some(true) | None => Err(LazyDecline::MayRepeatNarrowed.at(e.id())),
         }
     }
 
-    /// The members of `base` that `keep` admits, in `base`'s order, repeats included. Each
-    /// test runs as TLC runs it while it enumerates the lazy set, so only a test this pass
-    /// decides with no statement left to run is admitted
+    /// The members of `base` that pass `test`, in `base`'s order, repeats included. They are
+    /// listed here only where every test has its answer now, with nothing left to run
     fn kept_stream(
         &mut self,
-        base: Stream,
-        keep: &Keep<'a>,
+        base: Stream<'a>,
+        test: MemberTest<'a>,
         st: &St<'a>,
-        id: Option<ExprId>,
-    ) -> R<Stream> {
-        let Stream::Static(ms) = base else {
-            return unsupported("a lazy set narrowed as it enumerates members known at run time");
-        };
-        let mut out = Vec::with_capacity(ms.len());
-        for m in ms {
-            self.open();
-            let r = self.keeps(&m, keep, st, id);
-            let stmts = self.close();
-            match r {
-                Ok(v) => match static_bool(&v) {
-                    Some(kept) if stmts.is_empty() => {
-                        if kept {
-                            out.push(m);
-                        }
+    ) -> R<Stream<'a>> {
+        if let Stream::Static(ms) = &base {
+            let kept = self.try_fold(|s| {
+                let mut kept = Vec::with_capacity(ms.len());
+                for m in ms {
+                    match static_bool(&s.keeps(CoreVal::Static(m.clone()), &test, st)?) {
+                        Some(true) => kept.push(m.clone()),
+                        Some(false) => {}
+                        None => return Ok(None),
                     }
-                    Some(_) | None => {
-                        return unsupported(
-                            "a lazy set whose member test runs as it enumerates, known only at \
-                             run time",
-                        );
-                    }
-                },
-                Err(Halt::Fails(_)) => {
-                    return unsupported("a lazy set whose member test fails as it enumerates");
                 }
-                Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
+                Ok(s.b.top_stmts().is_empty().then_some(kept))
+            });
+            match kept {
+                Ok(Some(kept)) => return Ok(Stream::Static(kept)),
+                Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => {}
+                Err(h @ Halt::Halted(_)) => return Err(h),
             }
         }
-        Ok(Stream::Static(out))
+        tested((base, test))
     }
 
-    fn keeps(
+    /// Whether `test` keeps the member `x`, its error raised as TLC raises it while it
+    /// enumerates the set rather than as it reports a membership test
+    pub(in crate::pipeline::specialize) fn keeps(
         &mut self,
-        m: &CanonValue,
-        keep: &Keep<'a>,
+        x: CoreVal,
+        test: &MemberTest<'a>,
         st: &St,
-        id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let x = CoreVal::Static(m.clone());
-        match keep {
-            Keep::In(s) => self.member(x, s, FuncKind::Unknown, st, id),
-            Keep::Out(s) => {
-                let v = self.member(x, s, FuncKind::Unknown, st, id)?;
+        let id = Some(test.at);
+        let mut inside = |operand: &Operand<'a>| {
+            self.order_free(operand.ordered, id, |s| {
+                s.member(x.clone(), &operand.set, FuncKind::Unknown, st, id)
+            })
+        };
+        match &test.keep {
+            Keep::In(operand) => inside(operand),
+            Keep::Out(operand) => {
+                let v = inside(operand)?;
                 Ok(self.not(v))
             }
             Keep::Pred(b, p, env) => {
-                let benv =
-                    self.bind_context(std::slice::from_ref(*b), std::slice::from_ref(m), env, id)?;
-                self.raising(self.raising.caught(), |s| {
-                    s.truth(p, &benv, st, "a set filter's predicate")
-                })
+                let benv = self.bind_members(std::slice::from_ref(*b), vec![x], env, id)?;
+                self.truth(p, &benv, st, "a set filter's predicate")
             }
+        }
+    }
+
+    /// Runs the tests TLC runs to list `stream` whole, up to the first that fails. Declines
+    /// where the run alone knows what a test gives
+    pub(super) fn exhaust(
+        &mut self,
+        stream: &Stream<'a>,
+        tests: Option<&Tests<'_, 'a>>,
+        st: &St<'a>,
+        at: ExprId,
+    ) -> R<()> {
+        match stream {
+            Stream::Tested(base, test) => {
+                self.exhaust(base, Some(&Tests { test, then: tests }), st, at)
+            }
+            Stream::Concat(parts) => parts
+                .iter()
+                .try_for_each(|s| self.exhaust(s, tests, st, at)),
+            Stream::Static(ms) => {
+                for m in ms {
+                    let mut left = tests;
+                    while let Some(Tests { test, then }) = left {
+                        let kept = self.keeps(CoreVal::Static(m.clone()), test, st)?;
+                        left = match static_bool(&kept) {
+                            Some(true) => *then,
+                            Some(false) => None,
+                            None => return Err(LazyDecline::RuntimeTest.at(at)),
+                        };
+                    }
+                }
+                Ok(())
+            }
+            Stream::Dynamic(_) => Err(LazyDecline::RuntimeTest.at(at)),
         }
     }
 
     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
-    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream<'a>> {
         let id = Some(e.id());
         // a set taken out of another value, such as a field or a chosen member, is walked as
         // its operation left it, a lazy union's repeats included
         if self.form(st, e, env) != SetClass::Lazy(LazyForm::Infinite)
             && !self.enumerates_distinct(st, e, env)
         {
-            return Err(Halt::from(DeclineReason::IdentitySensitive {
-                op: None,
-                expr: id,
-                why: "an assignment from a set TLC may hold unbuilt, which it enumerates with \
-                      repeats"
-                    .into(),
-            }));
+            return Err(LazyDecline::MayRepeat.at(e.id()));
         }
         let v = self.value_by(e, env, st, Demand::Assignment)?;
         match self.enumerable(v, id)? {
@@ -473,4 +623,12 @@ impl<'a> Spec<'a> {
         }
         Ok(None)
     }
+}
+
+/// The members of `base` that pass `test`, tested as each is reached
+fn tested<'a>((base, test): (Stream<'a>, MemberTest<'a>)) -> R<Stream<'a>> {
+    if test.effects {
+        return Err(LazyDecline::Effects.at(test.at));
+    }
+    Ok(Stream::Tested(Box::new(base), test))
 }

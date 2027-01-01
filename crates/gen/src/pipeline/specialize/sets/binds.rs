@@ -1,7 +1,7 @@
 //! The domains a binder ranges over and the locals each of its members opens
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
@@ -52,6 +52,42 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
+        self.bound_sets(binds, env, st, id, |s, set| s.value(set, env, st))
+    }
+
+    /// [`Self::bind_sets`] for a quantifier of Init. TLC lists every domain before it binds a
+    /// member, so a lazy set's test that fails ends the walk before any state
+    pub(in crate::pipeline::specialize) fn listed_sets(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        self.bound_sets(binds, env, st, id, |s, set| {
+            let whole = match s.attempt(|s| s.value(set, env, st)) {
+                Err(Halt::Decline(whole)) => whole,
+                r => return r,
+            };
+            let listed = s.attempt(|s| {
+                let stream = s.stream(set, env, st)?;
+                s.exhaust(&stream, None, st, set.id())
+            });
+            match listed {
+                Ok(()) | Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
+            }
+        })
+    }
+
+    fn bound_sets(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+        mut value: impl FnMut(&mut Self, &'a Expr) -> R<CoreVal>,
+    ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
         for b in binds {
@@ -60,7 +96,7 @@ impl<'a> Spec<'a> {
                 Some(_) | None => {
                     let v = match self.kept_domains.get(&b.set.id()) {
                         Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
+                        None => value(self, &b.set)?,
                     };
                     self.enumerable(v, id)?
                 }
