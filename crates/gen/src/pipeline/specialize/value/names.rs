@@ -85,6 +85,37 @@ impl<'a> Entered<'a> {
     }
 }
 
+/// The state an `ENABLED` met in each [`Mode`] searches for a successor of
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnabledState {
+    /// The one stored state the unprimed variables are read from
+    Stored,
+    /// The state an action starts from. Its successors are searched from no assigned variable,
+    /// which an intermediate state of the action would assign, and its effects not repeated
+    ActionSource,
+    /// The least image of a stored state under SYMMETRY, which is not the state itself
+    LeastImage,
+    /// A state still being assigned, a successor the search has not stored, or the second
+    /// state of a step
+    NotStored,
+}
+
+impl EnabledState {
+    fn of(mode: Mode, symmetry: bool) -> Self {
+        match mode {
+            Mode::View if symmetry => Self::LeastImage,
+            Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
+            Mode::Next | Mode::Witness => Self::ActionSource,
+            Mode::Init
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::WitnessPrime
+            | Mode::Post => Self::NotStored,
+        }
+    }
+}
+
 impl<'a> Spec<'a> {
     /// The value of a form whose arms or body take the demand. An unfolded recursion nests
     /// these, so none of them holds room for what [`Self::form_value`] computes
@@ -116,25 +147,18 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        match st.mode {
-            Mode::View if self.input.plan.symmetry.is_some() => {
-                unsupported("an ENABLED in a VIEW under SYMMETRY")
+        let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
+            EnabledState::Stored => return self.enabled(a, None, env),
+            EnabledState::ActionSource => {
+                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() {
+                    return self.enabled(a, None, env);
+                }
+                "an ENABLED outside a predicate over a stored state"
             }
-            Mode::Next | Mode::Witness
-                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() =>
-            {
-                self.enabled(a, None, env)
-            }
-            Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env),
-            Mode::Init
-            | Mode::Next
-            | Mode::Witness
-            | Mode::Candidate
-            | Mode::Step
-            | Mode::Primed
-            | Mode::WitnessPrime
-            | Mode::Post => unsupported("an ENABLED outside a predicate over a stored state"),
-        }
+            EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
+            EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
+        };
+        unsupported(why)
     }
 
     /// A dominating value with the same evaluation context and primed reads

@@ -394,10 +394,7 @@ pub(crate) fn application<'p>(
             Entry::Init => gap("an unsupported action entry"),
         },
         ExprKind::Compose(..) if entry == Entry::PartialNext => Ok(Application::Walk),
-        ExprKind::Enabled(_)
-        | ExprKind::Compose(..)
-        | ExprKind::Temporal(..)
-        | ExprKind::Fresh(_) => {
+        ExprKind::Compose(..) | ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
             if entry.evaluates_value() {
                 Ok(Application::Value)
             } else {
@@ -413,6 +410,7 @@ pub(crate) fn application<'p>(
         | ExprKind::Prime(_)
         | ExprKind::Lambda(_)
         | ExprKind::OpRef(_)
+        | ExprKind::Enabled(_)
         | ExprKind::Not(_)
         | ExprKind::Equiv(..)
         | ExprKind::Neq(..)

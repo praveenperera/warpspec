@@ -523,9 +523,7 @@ impl<'a> Spec<'a> {
                 self.b.composed_since(first);
                 Ok(action)
             }
-            ExprKind::Temporal(..) | ExprKind::Enabled(_) => {
-                unsupported("a temporal or ENABLED form in an action")
-            }
+            ExprKind::Temporal(..) => unsupported("a temporal form in an action"),
             ExprKind::Lit(_)
             | ExprKind::Const(_)
             | ExprKind::EvalError(_)
@@ -537,6 +535,7 @@ impl<'a> Spec<'a> {
             | ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
             | ExprKind::Builtin(..)
+            | ExprKind::Enabled(_)
             | ExprKind::Not(_)
             | ExprKind::Equiv(..)
             | ExprKind::Neq(..)

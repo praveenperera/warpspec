@@ -217,3 +217,29 @@ fn a_function_only_an_unused_definition_shares_compiles() {
         check(Case::new("Unshared", LAMBDA, cfg), 1, 3, 2, 2);
     });
 }
+
+#[test]
+fn an_enabled_conjunct_guards_its_action() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Guards",
+            r"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+B == x < 3 /\ x' = x + 1 /\ y' = y
+Up(n) == x < n /\ x' = x + 1
+A == /\ y < 3 /\ x < 3 /\ x' = x + 1
+     /\ ENABLED B
+     /\ y' = IF ENABLED Up(2) THEN y ELSE y + 1
+C == \E n \in {1, 3} : ENABLED Up(n) /\ ~ENABLED Up(n - 1) /\ y < 2 /\ y' = y + 1 /\ x' = x
+D == (ENABLED (x = 3 /\ x' = 0) \/ ENABLED Up(1)) /\ x' = 0 /\ y' = y
+Next == A \/ C \/ D
+Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(A)
+Live == []<>(x = 3) \/ <>[](y = 3)
+Inv == x <= 3",
+            "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+        );
+        // `A` assigns `x` before it asks whether `B` may assign it
+        check(case, 1, 21, 13, 7);
+    });
+}
