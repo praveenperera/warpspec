@@ -16,7 +16,7 @@ pub(crate) fn code_build() -> &'static str {
 /// every path that must stay absent for the same modules to load, and the options
 pub(crate) struct Sources(Sha256);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Key(String);
 
 impl std::fmt::Display for Key {
