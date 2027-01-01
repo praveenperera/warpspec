@@ -5069,6 +5069,153 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
     }
 }
 
+/// The root repeats operators of the module it instantiates, which SANY accepts with a
+/// warning. TLC passes the identical ones (exit 0, 5 states generated, 4 distinct, depth 4).
+/// A body or cfg binding that sets the two apart is still refused
+#[test]
+fn a_repeated_operator_that_reads_only_its_parameters_is_one_operator() {
+    let counter = [(
+        "Counter",
+        "EXTENDS Naturals, Sequences
+CONSTANT Most
+VARIABLE x
+Step(n) == n + 1
+Last(s) == s[Len(s)]
+Init == x = Last(<<5, 0>>)
+Next == x' = IF x < Most THEN Step(x) ELSE x
+Inv == x \\in 0..Most",
+    )];
+    let run = |name: &str, defs: &str, cfg: &str| {
+        let others = counter.map(|(m, t)| (m, format!("---- MODULE {m} ----\n{t}\n====\n")));
+        run_texts(
+            &format!("repeated_{name}"),
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals, Sequences\nCONSTANT Most\nVARIABLE x\n\
+                 {defs}\nINSTANCE Counter\n====\n"
+            ),
+            &others.each_ref().map(|(m, t)| (*m, t.as_str())),
+            &format!("CONSTANT Most = 3 INIT Init NEXT Next INVARIANT Inv {cfg}"),
+            &Options::default(),
+        )
+    };
+    let both = "Step(n) == n + 1\nLast(s) == s[Len(s)]";
+    assert_eq!(counts(run("same", both, "")), (4, 5));
+    // a cfg replacement reaches the root's declaration alone
+    let replaced = run(
+        "replaced",
+        "Step(n) == n + 1\nTwo(n) == n + 2",
+        "CONSTANT Step <- Two",
+    );
+    assert_eq!(unsupported(replaced), "cannot bind Step in module Counter");
+    let apart = run("apart", "Step(n) == n + 2", "");
+    assert_eq!(
+        unsupported(apart),
+        "distinct declarations of Step in the loaded modules"
+    );
+}
+
+#[test]
+fn a_repeated_tuple_of_the_shared_variables_is_one_definition() {
+    let counter = r"---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+Move == x < 3 /\ x' = x + 1 /\ UNCHANGED y
+Next == Move \/ (x = 3 /\ y < 2 /\ y' = y + 1 /\ x' = x)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+====
+";
+    let run = |name: &str, defs: &str, with: &str| {
+        run_texts(
+            &format!("repeated_vars_{name}"),
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\n{defs}\n\
+                 INSTANCE Counter {with}\nDone == <>(x = 3 /\\ y = 2)\n\
+                 Mine == [][x' + y' > x + y]_vars\n====\n"
+            ),
+            &[("Counter", counter)],
+            "SPECIFICATION Spec PROPERTY Done Mine CHECK_DEADLOCK FALSE",
+            &Options::default(),
+        )
+    };
+    assert_eq!(counts(run("same", "vars == <<x, y>>", "")), (6, 6));
+    let refused = "distinct declarations of vars in the loaded modules";
+    let swapped = run("swapped", "vars == <<x, y>>", "WITH x <- y, y <- x");
+    assert_eq!(unsupported(swapped), refused);
+    assert_eq!(unsupported(run("apart", "vars == <<y, x>>", "")), refused);
+}
+
+/// TLC walks `SUBSET S` member by member however large `S` is, and drops the error of a
+/// startup definition that passes -maxSetSize
+#[test]
+fn a_subset_of_more_than_63_members_is_walked_as_tlc_walks_it() {
+    let run = |name: &str, inv: &str| {
+        run_texts(
+            &format!("wide_subset_{name}"),
+            &format!(
+                "---- MODULE M ----\nEXTENDS FiniteSets, Naturals, Bags\nVARIABLE v\n\
+                 B == (1..8) \\X (1..20)\nBig == SubBag(SetToBag(B))\nInit == v = 0\n\
+                 Next == v' = (v + 1) % 3\nInv == {inv}\n====\n"
+            ),
+            &[],
+            "INIT Init NEXT Next INVARIANT Inv",
+            &Options {
+                max_set_size: 2000,
+                ..Options::default()
+            },
+        )
+    };
+    let pair = r"Cardinality(S) = 2 /\ <<8, 7>> \in S /\ <<8, 8>> \in S";
+    for (name, inv) in [
+        ("unused", "v < 5".to_string()),
+        ("exists", format!(r"\E S \in SUBSET B : {pair}")),
+        (
+            "choose",
+            r"(CHOOSE S \in SUBSET B : Cardinality(S) = 2 /\ <<2, 3>> \in S) = {<<1, 1>>, <<2, 3>>}"
+                .to_string(),
+        ),
+    ] {
+        assert_eq!(counts(run(name, &inv)), (3, 4), "{name}");
+    }
+    let listed = run("listed", r"B \in {S : S \in SUBSET B}").expect("checks");
+    assert!(
+        matches!(&listed.verdict, Verdict::InvariantError { at: InvariantErrorAt::Initial(_), message, .. }
+            if message.contains("too many elements (>2000)")),
+        "{:?}",
+        listed.verdict
+    );
+}
+
+/// TLC compares variables by name as it levels a definition, so `n` bound in `Parts` makes each
+/// union state-level: every test of it builds its parts again
+#[test]
+fn a_union_of_function_sets_is_tested_part_by_part() {
+    let parts = r"---- MODULE Parts ----
+EXTENDS Naturals
+Sized(S) == UNION {IF n = 0 THEN {<<>>} ELSE [1..n -> S] : n \in 0..3}
+Equal(S) == UNION {[{n} -> S] : n \in 1..3}
+====
+";
+    let run = run_texts(
+        "union_parts",
+        r"---- MODULE M ----
+EXTENDS Parts
+VARIABLES n, f
+Init == n = 0 /\ f \in Sized(1..2) \cup Equal(1..2)
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == /\ f \in Sized(1..2) <=> DOMAIN f \in {1..k : k \in 0..3}
+       /\ f \in Equal(1..2) <=> DOMAIN f \in {{1}, {2}, {3}}
+       /\ f \notin Sized(3..4) \/ f = <<>>
+====
+",
+        &[("Parts", parts)],
+        "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
+        &Options::default(),
+    );
+    assert_eq!(counts(run), (57, 59));
+}
+
 /// Action splitting levels a 30-deep doubling LET chain passed as an action argument in
 /// linear time, and keeps distinct levels for a parameterized operator's LET definition
 #[test]

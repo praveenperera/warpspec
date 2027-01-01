@@ -293,6 +293,9 @@ impl<'a> Loader<'a> {
                                 !first.named_copies.contains(&d.name)
                                     && !first.copied_by.contains_key(&d.name)
                             }) => {}
+                    Some(&id)
+                        if *l.defs[id.index()] == **d
+                            && means_the_same(d, modules, |n| bindings.affects(n)) => {}
                     // a LOCAL definition may share its name with another module's, and each
                     // module reads its own, which one namespace cannot tell apart
                     Some(_) => {
@@ -679,6 +682,27 @@ fn collect_ast_names<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
     for c in lower::children(a) {
         collect_ast_names(c, out);
     }
+}
+
+/// Whether every declaration of `d`'s text means the same operator wherever it stands: its
+/// body reads nothing but its parameters, the standard operators, and variables, which every
+/// loaded module shares by name. A definition with neither a parameter nor a variable does not
+/// qualify, since TLC computes one value for each declaration at startup. Neither does a body
+/// that reads another name a module or the cfg can bind
+fn means_the_same(d: &Def, modules: &[Module], rebound: impl Fn(&str) -> bool) -> bool {
+    let defined = |n: &str| {
+        modules
+            .iter()
+            .any(|m| m.defs.iter().any(|x| x.name == n) || m.constants.iter().any(|x| x == n))
+    };
+    let variable = |n: &str| modules.iter().any(|m| m.variables.iter().any(|x| x == n));
+    let free = lower::free_names_of(d);
+    let varies = !d.params.is_empty() || free.iter().any(|n| variable(n));
+    varies
+        && !rebound(&d.name)
+        && free
+            .iter()
+            .all(|n| !rebound(n) && !defined(n) && (variable(n) || is_standard_op(n)))
 }
 
 /// Why a use of `name` is refused where two loaded modules define it apart

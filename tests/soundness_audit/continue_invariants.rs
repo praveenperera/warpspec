@@ -97,7 +97,10 @@ fn failures(v: &Value) -> Failures {
                 f["name"].as_str().expect("a name").to_string(),
                 n("states"),
                 n("depth"),
-                xs(&f["trace"]),
+                match &f["trace"] {
+                    Value::Null => Vec::new(),
+                    trace => xs(trace),
+                },
             )
         })
         .collect()
@@ -179,8 +182,8 @@ fn continue_reports_what_tlc_continue_reports() {
 /// An evaluation error in an initial state's invariant — whether the CONSTRAINT prunes or
 /// keeps that initial state — stops TLC `-continue` inside Init with exit 75, without
 /// checking later invariants or initial states or expanding Next, without printing an
-/// Init-completion line, and with the distinct initial states still left on the queue
-/// (verified against TLC 2026.11.28 `-workers 1 -continue`)
+/// Init-completion line, and with the distinct initial states still left on the queue. TLC
+/// names the state that violates First but none for the division by zero (verified against TLC 2026.11.28 `-workers 1 -continue`)
 #[test]
 fn an_initial_invariant_error_stops_init_under_continue() {
     struct Case {
@@ -274,9 +277,9 @@ Last == x # 1
         let (spec, conf) = write_spec(dir.path(), name, &tla, &cfg);
         let has_first = invs.contains("First");
         let want_failures = if has_first {
-            vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[1])]
+            vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[])]
         } else {
-            vec![f("Bad", 1, 1, &[1])]
+            vec![f("Bad", 1, 1, &[])]
         };
 
         for b in BACKENDS.into_iter().chain(["interp"]) {
@@ -430,16 +433,21 @@ Inv == {inv}
             })
             .collect()
     };
-    let inv = |kind: &str| (kind.to_string(), Some("Inv".to_string()), 1, 1, vec![1]);
+    let inv = |kind: &str, trace| (kind.to_string(), Some("Inv".to_string()), 1, 1, trace);
     let init = ("init_evaluation".to_string(), None, 0, 0, Vec::new());
     let cases = [
         (
             "UnreachedInit",
             "IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE",
             75,
-            vec![inv("evaluation")],
+            vec![inv("evaluation", vec![])],
         ),
-        ("ReachedInit", "x # 1", 75, vec![inv("invariant"), init]),
+        (
+            "ReachedInit",
+            "x # 1",
+            75,
+            vec![inv("invariant", vec![1]), init],
+        ),
     ];
     for (name, body, exit, want) in cases {
         let (spec, conf) = write_spec(dir.path(), name, &spec(name, body), cfg);
@@ -614,7 +622,7 @@ Last == PrintT(<<\"last\", x>>) /\\ x # 1
             cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Bad\nINVARIANT Last\nCHECK_DEADLOCK FALSE\n",
             exit: 75,
             counts: (2, 2, 1),
-            want: vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[1])],
+            want: vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[])],
             prints: &[
                 "<<\"first\", 0>>",
                 "<<\"bad\", 0>>",

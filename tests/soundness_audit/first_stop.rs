@@ -1440,8 +1440,9 @@ fn step_integer_overflow_keeps_the_module_exit_counts_and_trace() {
 }
 
 /// TLC (2026.11.28) stops during Init with two states on the queue after an invariant raises,
-/// and prints 2 / 2 / 2 at depth 1. It prints no totals where a property fails on an initial
-/// state. Init never finished either way, so no report counts the initial states
+/// and prints 2 / 2 / 2 at depth 1, without naming the state. It prints no totals where a
+/// property fails on an initial state. Init never finished either way, so no report counts the
+/// initial states
 #[test]
 fn interrupted_init_counts_only_the_states_reached() {
     let dir = tempfile::tempdir().unwrap();
@@ -1487,7 +1488,7 @@ Prop == x = 0
                 );
                 assert_eq!(v["violations"].as_array().unwrap().len(), 2, "{v}");
                 assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0);
-                assert_eq!(v["violations"][1]["trace"][0]["vars"]["x"], 1);
+                assert!(v["violations"][1]["trace"].is_null(), "{backend}: {v}");
             } else {
                 for totals in ["stopped_bfs", "compiled_bfs"] {
                     assert!(v[totals].is_null(), "{backend} {totals}: {v}");

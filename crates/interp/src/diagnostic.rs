@@ -3,7 +3,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId, VarId};
-use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::val::{AsRaised, ValueSources};
 
 use crate::{
     CheckError,
@@ -256,6 +256,7 @@ fn may_hold_sources(t: St<'_>) -> Vec<bool> {
 pub(crate) struct CallStack {
     pass: Cell<Option<DiagnosticPass>>,
     sources: Cell<ValueSources>,
+    as_raised: AsRaised,
     /// What the cfg's VIEW reads, computed at its first evaluation
     view: OnceCell<SourcedReads>,
     /// What each part of the VIEW that no operator, bound or LET around it gives a value reads,
@@ -415,12 +416,16 @@ impl Machine<'_> {
         result
     }
 
-    pub(crate) fn initial_invariant<T>(&self, run: impl FnOnce() -> T) -> T {
-        if self.in_diagnostic() {
-            run()
-        } else {
-            self.with_sources(ValueSources::InitialInvariant, run)
-        }
+    /// The exceptions value sources replaced, as TLC's ordinary pass meets them
+    pub(crate) fn as_raised(&self) -> &AsRaised {
+        &self.calls.as_raised
+    }
+
+    /// The error `TLCEval` raises in place of the exception `fault`, which it catches whatever
+    /// source its value has
+    pub(crate) fn caught_eval(&self, fault: Fault) -> Fault {
+        self.calls.as_raised.clear();
+        self.leaves_method(fault.wrapped())
     }
 
     /// FastTool sees the original exception when it fingerprints initial states or
@@ -610,9 +615,7 @@ impl Machine<'_> {
     /// holds, whose own source an error can leave through
     pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
         match self.value_sources() {
-            ValueSources::Tracked | ValueSources::InitialInvariant => {
-                ValueSource::Built(BuildSite(e.id()))
-            }
+            ValueSources::Tracked => ValueSource::Built(BuildSite(e.id())),
             ValueSources::Inherited => ValueSource::Unknown,
             ValueSources::None => ValueSource::Unsourced,
         }
@@ -871,7 +874,7 @@ impl Machine<'_> {
                 Fault::Sourced(_),
             ) => match self.value_sources() {
                 // the value itself knew it holds a source
-                ValueSources::Tracked | ValueSources::InitialInvariant => Receiver::Sourced(None),
+                ValueSources::Tracked => Receiver::Sourced(None),
                 // a value raises as if it held one here, built by the VIEW or read from the state
                 ValueSources::Inherited => Receiver::Unknown,
                 ValueSources::None => Receiver::Unsourced,

@@ -201,11 +201,15 @@ impl<'p> Machine<'p> {
                 tlc::assert(&holds, &message)
             }
             BuiltinId::ToString => {
-                let text = ev(0)?.to_tla_string(self.budget())?;
+                let text = ev(0)?
+                    .to_tla_string(self.budget())
+                    .map_err(|f| self.leaves_method(f))?;
                 Ok(Value::Str(self.prog.interner.atom(&text)))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
-            BuiltinId::TlcEval => self.tlc_eval(&args[0], env, cx).map_err(Fault::wrapped),
+            BuiltinId::TlcEval => self
+                .tlc_eval(&args[0], env, cx)
+                .map_err(|fault| self.caught_eval(fault)),
             BuiltinId::TlcGet => self.tlc_get(self.tlc_get_key(args, env, cx)?, cx),
             BuiltinId::TlcSet => {
                 let (key, v) = both()?;
@@ -317,5 +321,50 @@ mod tests {
         assert!(
             matches!(union(4), Err(Fault::Eval(msg)) if msg == "Attempted to construct a set with too many elements (>5).")
         );
+    }
+
+    #[test]
+    fn a_union_of_function_sets_tests_a_member_without_listing_them() {
+        use crate::eval::St;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = (dir.path().join("M.tla"), dir.path().join("M.cfg"));
+        let text = r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLES n, f
+Init == n = 0 /\ f = <<>>
+Next == UNCHANGED <<n, f>>
+Seqs(S) == UNION {IF k = 0 THEN {<<>>} ELSE [1..k -> S] : k \in 0..(6 + n)}
+Inv == f \in Seqs(0..3)
+====";
+        std::fs::write(&spec, text).unwrap();
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+        let prog = load(&spec, &cfg, &Options::default(), LoadMode::Finalized).unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        for (items, inside) in [
+            (vec![3; 6], true),
+            (vec![0], true),
+            (vec![], true),
+            (vec![3, 4], false),
+            (vec![3; 7], false),
+        ] {
+            let f = Value::tuple(Items::small(items.into_iter().map(Value::Int).collect()));
+            let state = [Value::Int(0), f.clone()];
+            let before = m.limits.ticks.get();
+            let value = m.eval(
+                &prog.plan.invariants[0].1,
+                &None,
+                &Ctx::succ(None, St::Full(&state)),
+            );
+            assert_eq!(value, Ok(Value::Bool(inside)), "{f}");
+            let steps = m.limits.ticks.get() - before;
+            assert!(steps < 500, "{steps} steps for {f} in 5461 functions");
+        }
     }
 }

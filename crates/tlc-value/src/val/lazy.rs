@@ -284,9 +284,7 @@ impl LazySet {
     /// Apply TLC's hasSource check at the operation that caught the fault
     pub fn caught(&self, fault: Fault, budget: Budget<'_>) -> Fault {
         match self.source() {
-            SetSource::Expression => budget
-                .sources
-                .caught(fault, |fault| fault.wrapped().sourced()),
+            SetSource::Expression => budget.caught(fault, |fault| fault.wrapped().sourced()),
             SetSource::None => fault,
         }
     }

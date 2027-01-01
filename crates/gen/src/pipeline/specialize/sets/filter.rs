@@ -1,5 +1,6 @@
 //! `{x \in S : P}` and the operators that keep some members of a set
 
+use warpspec_lir::budget::NODE_LIMIT;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, OpError, ops};
 
@@ -13,6 +14,9 @@ use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
     Sort, Stmt,
 };
+
+/// The most work the members of one initial filter may take between them
+const MEMBER_WORK: u64 = 4 * NODE_LIMIT.get();
 
 impl<'a> Spec<'a> {
     /// Filters a reducible set `base` by membership in a lazy or unknown set `target`, keeping
@@ -276,6 +280,49 @@ impl<'a> Spec<'a> {
         Ok(kept)
     }
 
+    /// Evaluate a predicate beyond [`Self::filter_initial`]'s operations at each known member.
+    /// No code of a member's walk is kept, so the walks share [`MEMBER_WORK`] instead of the
+    /// model's own allowance
+    fn filter_each(
+        &mut self,
+        members: &[CanonValue],
+        (bind, width): (&'a Bind, TupleWidth),
+        pred: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Vec<CanonValue>> {
+        let id = Some(pred.id());
+        let saved = (self.budget, self.unrolled);
+        let mut left = MEMBER_WORK;
+        let mut kept = Vec::new();
+        for member in members {
+            let keep = self.probe(|s| {
+                let test = s.block(|s| {
+                    let member = vec![CoreVal::Static(member.clone())];
+                    let inner = s.bind_loop(std::slice::from_ref(bind), member, width, env, id)?;
+                    s.truth(pred, &inner, st, "a set filter's predicate")
+                })?;
+                match &test.end {
+                    End::Yield(v) if test.stmts.is_empty() => Ok(static_bool(v)),
+                    End::Yield(_) | End::Raise(_) | End::If { .. } => Ok(None),
+                }
+                .map(Trial::Folded)
+            });
+            let spent = self.budget.since(saved.0);
+            (self.budget, self.unrolled) = saved;
+            let Some(rest) = left.checked_sub(spent) else {
+                return unsupported("a large initial filter with too much work");
+            };
+            left = rest;
+            match keep? {
+                Some(true) => kept.push(member.clone()),
+                Some(false) => {}
+                None => return unsupported("a large initial filter with runtime work"),
+            }
+        }
+        Ok(kept)
+    }
+
     /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
     /// time: every member's predicate evaluated in order
     pub(in crate::pipeline::specialize) fn filter(
@@ -323,12 +370,17 @@ impl<'a> Spec<'a> {
         let members = self.set_members(&set, id)?;
         if members.len() > MAX_UNROLL && st.mode == super::super::Mode::Init {
             // the probe discards its fault sites, so no failure can refer back to one
-            let kept = match self.probe(|s| {
+            let scalar = self.probe(|s| {
                 let sort = sorts::join_all(members.iter().map(sorts::of_value));
                 let members = members.iter().cloned().map(Ok);
                 s.filter_initial(sort, members, (b, width), p, env, st)
                     .map(Trial::Folded)
-            }) {
+            });
+            let kept = match scalar {
+                Err(Halt::Decline(_)) => self.filter_each(members, (b, width), p, env, st),
+                result => result,
+            };
+            let kept = match kept {
                 Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
                 result => result?,
             };

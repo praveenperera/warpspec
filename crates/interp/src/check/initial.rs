@@ -32,7 +32,8 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, InitStep, InitTotals, InitialContext, InvariantErrorAt, Raised, Verdict,
+    CheckError, InitDiagnostic, InitStep, InitTotals, InitialContext, InvariantErrorAt, Raised,
+    Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -267,6 +268,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 if !batch {
                     this.stats.credit(1)?;
                 }
+                this.m.as_raised().clear();
                 let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
                     Err(f) => match Raised::of(&f) {
@@ -279,16 +281,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // this pass does, and the same second pass places its error
                 if let Some((site, fault, raised, stored)) = checked.failure() {
                     let mut converted = false;
-                    let context = if raised.at_state() {
-                        let (text, vars, tla) =
-                            show_state(prog, this.m.budget(), t.iter().map(Some))?;
-                        for v in t.iter() {
-                            converted |= v.convert_shown(this.m.budget())?;
-                        }
-                        InitialContext::AtState(ShownState { text, vars, tla })
-                    } else {
-                        InitialContext::Predicate
-                    };
+                    let context =
+                        if batch || raised.at_state() && !this.m.as_raised().was_eval(fault) {
+                            let (text, vars, tla) =
+                                show_state(prog, this.m.budget(), t.iter().map(Some))?;
+                            for v in t.iter() {
+                                converted |= v.convert_shown(this.m.budget())?;
+                            }
+                            InitialContext::AtState(ShownState { text, vars, tla })
+                        } else {
+                            InitialContext::Predicate
+                        };
                     let fault = fault.clone();
                     let claimed = match checked {
                         Initial::Checked(f) => f,
@@ -592,10 +595,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             for (k, inv) in self.props.invariants.ordered() {
                 let _level = self.m.at_level(1);
                 let name = &inv.name;
-                match self.m.initial_invariant(|| {
-                    self.m
-                        .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
-                }) {
+                match self
+                    .m
+                    .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
+                {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
@@ -638,11 +641,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-        } else if !invariants_hold
-            && let Some((k, breach)) = self
-                .m
-                .initial_invariant(|| self.invariants(St::Full(&t), 1))?
-        {
+        } else if !invariants_hold && let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
         Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(
@@ -763,6 +762,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | Verdict::SpecError { .. }
             | Verdict::Continued(_) => return Err(mismatch()),
         };
+        let names_state = !matches!(
+            &*self.m.output.init_diagnostic.borrow(),
+            Some(InitDiagnostic::Evaluation { context, .. })
+                if matches!(**context, InitialContext::Predicate)
+        );
         let mut snap = self.stats.clone();
         snap.depth = self.depth();
         cont.record(
@@ -770,7 +774,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             depth,
             (0, self.stats.generated, 0),
             Some(snap),
-            result.1,
+            result.1.filter(|_| names_state),
             self.take_display(),
         );
         Ok((Verdict::Continued(cont.finish()), None))

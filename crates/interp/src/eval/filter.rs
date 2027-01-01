@@ -337,7 +337,7 @@ impl<'p> FilterSite<'_, 'p> {
             let mut out = budget.vec(n)?;
             for i in 0..n {
                 budget.tick()?;
-                out.push(value::subset_at(&good_items, i as u64));
+                out.push(value::subset_at(&good_items, i as u128));
             }
             return Ok(Some(Value::unreduced_walk(
                 budget.items(out)?,

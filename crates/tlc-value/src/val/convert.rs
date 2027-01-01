@@ -203,17 +203,17 @@ pub(super) fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     Ok(())
 }
 
-/// The `i`th subset of `base`, a listed set of fewer than 63 members, in TLC's order on sets: by size, then by members in order, so `SUBSET S` is walked without
-/// listing it
-pub fn subset_at(base: &[Value], mut i: u64) -> Value {
-    let n = base.len() as u64;
-    // binomials C(m, j) for m <= n, which fit as their sum, 2^n, does
-    let choose = |m: u64, j: u64| -> u64 {
+/// The `i`th subset of `base`, a listed set, in TLC's order on sets: by size, then by members in
+/// order, so `SUBSET S` is walked without listing it
+pub fn subset_at(base: &[Value], mut i: u128) -> Value {
+    let n = base.len() as u128;
+    // binomials C(m, j) for m <= n. One past 128 bits stays above any rank a walk reaches
+    let choose = |m: u128, j: u128| -> u128 {
         if j > m {
             return 0;
         }
         let j = j.min(m - j);
-        (0..j).fold(1u64, |c, t| c * (m - t) / (t + 1))
+        (0..j).fold(1u128, |c, t| c.saturating_mul(m - t) / (t + 1))
     };
     let mut k = 0;
     while i >= choose(n, k) {
@@ -235,7 +235,6 @@ pub fn subset_at(base: &[Value], mut i: u64) -> Value {
         out.push(base[c as usize].clone());
         c += 1;
     }
-    // fewer than 63 members
     Value::set_sorted(Items::small(out))
 }
 
@@ -572,7 +571,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
             let mut out = budget.vec(n as usize)?;
             for i in 0..n {
                 budget.tick()?;
-                out.push(subset_at(&base, i));
+                out.push(subset_at(&base, u128::from(i)));
             }
             Ok(Value::Set(budget.items(out)?))
         }

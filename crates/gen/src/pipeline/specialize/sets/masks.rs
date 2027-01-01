@@ -394,7 +394,7 @@ impl<'a> Spec<'a> {
         }
         match &**elem {
             Sort::Bool => true,
-            Sort::Str => self.input.names.len() <= 64 || self.layout.has_bitset(elem),
+            Sort::Str => self.input.names.len() <= 64 || self.layout.stores_only_bitsets(elem),
             Sort::Model => {
                 let models_fit = self.models.as_ref().is_some_and(|m| match m.node() {
                     Node::Set(xs) => xs.len() <= 64,
@@ -406,12 +406,11 @@ impl<'a> Spec<'a> {
                     | Node::Rec(_)
                     | Node::Fun(_) => false,
                 });
-                models_fit || self.layout.has_bitset(elem)
+                models_fit || self.layout.stores_only_bitsets(elem)
             }
             Sort::Int => {
                 self.layout.view.is_none()
-                    && !self.layout.lists_integers()
-                    && self.layout.has_bitset(elem)
+                    && self.layout.stores_only_bitsets(elem)
                     && self.int_sets_bounded()
             }
             Sort::Bottom
@@ -422,7 +421,7 @@ impl<'a> Spec<'a> {
             | Sort::Variants(_)
             | Sort::Function { .. }
             | Sort::Symbol
-            | Sort::Dynamic => self.layout.has_bitset(elem),
+            | Sort::Dynamic => self.layout.stores_only_bitsets(elem),
         }
     }
 

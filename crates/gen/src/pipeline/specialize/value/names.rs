@@ -120,7 +120,9 @@ impl<'a> Spec<'a> {
             Mode::View if self.input.plan.symmetry.is_some() => {
                 unsupported("an ENABLED in a VIEW under SYMMETRY")
             }
-            Mode::Next if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() => {
+            Mode::Next | Mode::Witness
+                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() =>
+            {
                 self.enabled(a, None, env)
             }
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env),

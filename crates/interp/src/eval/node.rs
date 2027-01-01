@@ -102,6 +102,32 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// The operand of `UNION`, whose member sets a walk of the union reads in turn
+    pub(crate) fn union_operand(&self, sets: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        match &sets.kind {
+            // a diagnostic pass reports the operand's own frame
+            ExprKind::SetMap(body, binds) if !self.in_diagnostic() && !self.lazy.keep.get() => {
+                let _depth = self.enter()?;
+                Value::union_operand(self.images(body, binds, env, cx)?, self.budget())
+            }
+            _ => self.eval(sets, env, cx),
+        }
+    }
+
+    /// The entries of `{body : binds}` in TLC's order, repeats included
+    fn images(&self, body: &'p Expr, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
+        let budget = self.budget();
+        let mut out = Vec::new();
+        self.each_expr_binding(binds, env, cx, &mut |env| {
+            budget.tick()?;
+            budget.push(&mut out, self.eval(body, env, cx)?)?;
+            // TLC's SetOfAll pushes every image into `new ValueVec()` before dedup
+            budget.check_set_size(out.len() as u64)?;
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
     /// A single name can reuse its binding frame whenever the previous member's evaluation
     /// released it. A captured frame keeps its original binding for the closure that owns it.
     fn each_expr_binding(
@@ -342,16 +368,7 @@ impl<'p> Machine<'p> {
                 site.eval(self, set, None)
             }
             ExprKind::SetMap(body, binds) => {
-                let budget = self.budget();
-                let mut out = Vec::new();
-                self.each_expr_binding(binds, env, cx, &mut |env| {
-                    budget.tick()?;
-                    budget.push(&mut out, self.eval(body, env, cx)?)?;
-                    // TLC's SetOfAll pushes every image into `new ValueVec()` before dedup
-                    budget.check_set_size(out.len() as u64)?;
-                    Ok(true)
-                })?;
-                Value::enumeration(out, budget)
+                Value::enumeration(self.images(body, binds, env, cx)?, self.budget())
             }
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.function_domains(binds, env, cx)?;
