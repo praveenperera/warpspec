@@ -148,7 +148,7 @@ fn run_spec_with_storage(
     storage: warpspec_host::Storage,
 ) -> SpecOutcome {
     use warpspec_cranelift::{LiveImage, ModelImage, wscode::Artifact};
-    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
     use warpspec_interp::{
         CompiledRegisters, CompiledSeenStates, RunConfig, StartupOutcome, startup,
     };
@@ -169,7 +169,9 @@ fn run_spec_with_storage(
             };
             let snap = ready.snapshot().unwrap().clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
                 .unwrap();
             let mut package = pipeline::compile(&input, compile_opts).unwrap();
             let bound = ready.bind_input(&input).unwrap();
@@ -509,7 +511,7 @@ Inv == x # {{1}}
 fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
     use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
     use warpspec_abi::wire::claim::{Search, SearchExit, WalkEnd, WalkRequest};
-    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
     use warpspec_interp::{RunConfig, StartupOutcome, Verdict, startup};
 
     let guard: String = (1..=1500)
@@ -567,7 +569,9 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
             };
             let snap = ready.snapshot().unwrap().clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             let bound = ready.bind_input(&input).unwrap();
@@ -745,7 +749,9 @@ fn lazy_traced_compile_error_never_panics_or_passes_silently() {
 
 #[test]
 fn lazy_trace_compile_error_surfaces_from_search_with() {
-    use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+    use warpspec_gen::pipeline::{
+        self, CompileOptions, CompileRequest, CompileTarget, EffectGrant,
+    };
     use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     assert!(stack_budget_for(Some(16 << 20)) > interp::STACK_BUDGET);
@@ -771,7 +777,9 @@ fn lazy_trace_compile_error_surfaces_from_search_with() {
             };
             let snap = ready.snapshot().unwrap().clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
                 .unwrap();
             let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
             let bound = ready.bind_input(&input).unwrap();

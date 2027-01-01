@@ -415,7 +415,7 @@ mod tests {
     }
 
     fn pruned_model() -> (Model, GpuModule<VerdictReady>) {
-        use warpspec_gen::pipeline::{CompileRequest, CompileTarget, compile};
+        use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant, compile};
         use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
         let dir = tempfile::tempdir().unwrap();
@@ -438,7 +438,7 @@ mod tests {
             "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
         )
         .unwrap();
-        let request = CompileRequest::verdict(CompileTarget::Cpu);
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
         let ir = startup(
             &spec,
             &cfg,

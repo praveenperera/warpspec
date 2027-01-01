@@ -50,9 +50,9 @@ pub mod types;
 pub use survey::{GpuRefusal, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
-    CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, FaultSite, FaultSiteId,
-    LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause, Sort, StateSchema,
-    SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
+    CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant, FaultSite,
+    FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause, Sort,
+    StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
 };
 
 use std::rc::Rc;

@@ -1034,23 +1034,37 @@ Changes == [][x' # x]_x",
     each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
 }
 
-/// A print the search makes is the interpreter's to order, whatever kind of step makes it
 #[test]
-fn a_print_in_a_step_declines() {
-    for (name, next) in [
-        ("PrintToggle", r"PrintT(x) /\ x' = 1 - x"),
-        (
-            "Contexts",
-            r"(\A a \in {1,2}, b \in {1,2} : PrintT(10 * a + b)) /\ x' = 1 - x",
-        ),
-    ] {
-        case(
-            name,
-            &format!("EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}"),
-            "",
-        )
-        .declines(End::Pass, (2, 3, 2), Decline::Effect);
-    }
+fn prints_are_made_in_order() {
+    let m = case(
+        "PrintToggle",
+        r"EXTENDS TLC
+VARIABLE x
+Init == x = FALSE
+Next == /\ PrintT(x) /\ x' = ~x",
+        "",
+    )
+    .compiles(End::Pass, (2, 3, 2));
+    assert_eq!(m.prints(), [["FALSE"], ["TRUE"]]);
+    let meta = &m.lir().meta;
+    assert!(meta.runtime && meta.prints && !meta.one_worker);
+}
+
+/// TLC walks the first context of a universal action and then the others from the last, the
+/// first bound varying fastest
+#[test]
+fn a_universal_action_prints_in_tlcs_order() {
+    let contexts = case(
+        "Contexts",
+        r"EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == /\ x < 1 /\ \A a \in {1,2}, b \in {1,2} : PrintT(10 * a + b)
+        /\ x' = x + 1",
+        "CHECK_DEADLOCK FALSE",
+    )
+    .compiles(End::Pass, (2, 2, 2));
+    assert_eq!(contexts.prints().concat(), ["11", "22", "12", "21"]);
 }
 
 /// TLC generates a successor for each witness of a quantifier that assigns nothing

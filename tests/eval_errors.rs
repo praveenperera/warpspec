@@ -12,7 +12,7 @@ mod pipeline;
 use std::process::{Command, Output};
 
 use serde_json::Value;
-use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
 use harness::{json, repo, run, stdout};
 
@@ -539,7 +539,7 @@ Next ==
         std::fs::write(&cfg_path, cfg).expect("write cfg");
 
         let fixture = pipeline::Fixture::load(name, spec_src, cfg).unwrap();
-        let request = CompileRequest::verdict(CompileTarget::Cpu);
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
         let package = fixture
             .compile(request, Default::default())
             .unwrap_or_else(|e| panic!("{name}: {e}"));

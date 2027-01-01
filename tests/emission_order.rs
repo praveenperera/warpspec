@@ -17,7 +17,7 @@ use std::ops::ControlFlow;
 use harness::repo;
 use pipeline::Fixture;
 use warpspec_cranelift::{CompiledModel, Hosts, StateBuf, TracedModel};
-use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget};
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
 use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{Int, Pass, Ty};
@@ -139,7 +139,7 @@ impl Sink for Interpreted {
 }
 
 fn module(name: &str, tla: &str, cfg: &str) -> VerifiedModule {
-    let request = CompileRequest::verdict(CompileTarget::Cpu);
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let package = Fixture::load(name, tla, cfg)
         .unwrap_or_else(|e| panic!("{name}: {e}"))
         .compile(request, CompileOptions::default())

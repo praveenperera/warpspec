@@ -50,7 +50,7 @@ enum Want<'a> {
 const NO_EFFECTS: Want<'_> = Want::Refused {
     kind: "generation",
     reason: "unsupported",
-    message: "compiled code performs no print, register or random effect",
+    message: "the compilation is granted no effects",
 };
 
 impl Want<'_> {

@@ -22,8 +22,8 @@
 //! - What the liveness pass reads are Booleans of their own ([`LiveProgram`]): a block over one
 //!   state or over a step, whose checks stop the pass at that atom.
 //!
-//! No statement has an effect outside the region: a path of the spec that prints, draws or
-//! touches a TLC register is declined or traps before Core is written.
+//! Every effect carries its phase and, where the runtime counts it, its number in walk order
+//! ([`EffectSite`]), so lowering reads the numbering and never recounts it.
 //!
 //! Common subexpression elimination is exact: a pure node is reused only when an equal node,
 //! compared structurally over `(CoreExpr, Sort)`, was bound in the current scope or one
@@ -32,8 +32,8 @@
 //! checks; the verifier proves the dominance. A binding made inside an arm, branch or loop is
 //! forgotten when it closes. So that the arms of a check share what they read, a block may
 //! lift its cheap total nodes ([`CoreBuilder::lift_block`]): each is bound in the outermost
-//! scope of the block that has its operands, and nothing that may stop or loop over a set
-//! moves.
+//! scope of the block that has its operands, and nothing that may stop, loop over a set or have
+//! an effect moves.
 //!
 //! [`verify_core`] is the only way to a [`VerifiedCore`], which is all lowering accepts
 
@@ -53,7 +53,7 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use warpspec_sema::hir::{ExprId, VarId};
-use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, TemporalTest};
+use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -66,19 +66,60 @@ pub use term::{
 };
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 
+/// Where an effect runs, which decides how the runtime numbers it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectPhase {
+    /// Init's own evaluation, which a run does again by its place in Init's order
+    Init,
+    /// A CONSTRAINT on an initial state, numbered as `warpspec_abi::InitEffect::Check`
+    InitCheck,
+    /// An action of Next or a constraint on its successor, done once per state expanded
+    Successor,
+    /// An invariant or the VIEW on one state, done every time it is evaluated
+    State,
+}
+
+/// An effect's phase and, for a [`EffectPhase::Successor`] effect outside a run-time loop,
+/// its number: effects are numbered from 1 in walk order across Next's slots
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EffectSite {
+    pub phase: EffectPhase,
+    pub number: Option<u64>,
+}
+
+/// An ordered effect with no result, over Core operands or their frozen values
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Effect<V = CoreVal> {
+    /// `Print(value, label)`: the label's text, then the value's
+    Print { label: V, value: V },
+    /// `PrintT(value)`
+    PrintT { value: V },
+    /// `TLCSet(key, value)`
+    WriteRegister { key: StartupRegister, value: V },
+}
+
+/// What a [`Stmt::Let`] binds
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Def {
+    /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
+    /// `Head`, `Tail`) follows the check that guards it or is total on its operands
+    Expr(CoreExpr),
+    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other
+    ReadRegister {
+        key: StartupRegister,
+        site: EffectSite,
+    },
+}
+
 /// One ordered statement of a region
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Stmt {
-    /// Binds `dst`, defined here and nowhere else, to a pure node over operands already
-    /// defined; a partial one (`\div`, `%`, application, `Head`, `Tail`) follows the check that
-    /// guards it or is total on its operands
-    Let {
-        dst: TempId,
-        sort: Sort,
-        def: CoreExpr,
-    },
+    /// Binds `dst`, defined here and nowhere else
+    Let { dst: TempId, sort: Sort, def: Def },
     /// Raises `site` unless `cond` holds: a partial operation's ordered failure edge
     Check { cond: CoreVal, site: FaultSiteId },
+    /// An ordered effect
+    Effect { effect: Effect, site: EffectSite },
     /// A conditional value: each arm that yields assigns `join`, the only binding of either
     /// arm visible after the `If`
     If {
@@ -137,7 +178,7 @@ impl Stmt {
             Self::Let { dst, .. } | Self::Witness { dst, .. } => Some(*dst),
             Self::If { join, .. } => Some(*join),
             Self::Fold { acc, .. } => Some(*acc),
-            Self::Check { .. } => None,
+            Self::Check { .. } | Self::Effect { .. } => None,
         }
     }
 
@@ -318,11 +359,16 @@ pub enum Judge {
     },
 }
 
+/// An Init effect whose operands all have their frozen values
+pub type InitAction = Effect<CanonValue>;
+
 /// One occurrence in the static Init walk. A constraint runs on the candidate
 /// that owns it, even when the search has seen the same values before
 pub(crate) enum InitEvent {
+    Effect(InitAction),
     Generated {
         values: Vec<CanonValue>,
+        checks: Vec<InitAction>,
         decision: InitDecision,
     },
     Raise(FaultSiteId),
@@ -359,30 +405,65 @@ fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
     Ok(b)
 }
 
-fn init_stmts(stmts: &[Stmt], p: &mut Temps) -> Step {
+fn init_stmts(
+    stmts: &[Stmt],
+    p: &mut Temps,
+    mut emit: impl FnMut(InitAction) -> Result<(), DeclineReason>,
+) -> Step {
     for s in stmts {
         match s {
             Stmt::Let {
                 dst,
-                def: CoreExpr::Val(v),
+                def: Def::Expr(CoreExpr::Val(v)),
                 ..
             } => {
                 p.insert(*dst, value(p, v)?);
             }
-            Stmt::Let { .. } | Stmt::If { .. } | Stmt::Fold { .. } | Stmt::Witness { .. } => {
+            Stmt::Let {
+                def: Def::Expr(_), ..
+            }
+            | Stmt::If { .. }
+            | Stmt::Fold { .. }
+            | Stmt::Witness { .. } => {
                 return Err(dynamic_init());
+            }
+            Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            } => {
+                return Err(DeclineReason::UnsupportedEffect {
+                    op: None,
+                    why: "an Init that reads a register as it runs".into(),
+                });
             }
             Stmt::Check { cond, site } => {
                 if !truth(p, cond)? {
                     return Ok(ControlFlow::Break(*site));
                 }
             }
+            Stmt::Effect { effect, .. } => emit(match effect {
+                Effect::WriteRegister { key, value: v } => InitAction::WriteRegister {
+                    key: key.clone(),
+                    value: value(p, v)?,
+                },
+                Effect::Print { label, value: v } => InitAction::Print {
+                    label: value(p, label)?,
+                    value: value(p, v)?,
+                },
+                Effect::PrintT { value: v } => InitAction::PrintT {
+                    value: value(p, v)?,
+                },
+            })?,
         }
     }
     Ok(ControlFlow::Continue(()))
 }
 
-fn init_judge(mut judge: &Judge, p: &mut Temps) -> Result<InitDecision, DeclineReason> {
+fn init_judge(
+    mut judge: &Judge,
+    p: &mut Temps,
+    checks: &mut Vec<InitAction>,
+) -> Result<InitDecision, DeclineReason> {
     let mut current = None;
     let raised = |index: Option<usize>, site| InitDecision::Raise {
         index: index.expect("verified initial constraint has a predicate index"),
@@ -398,7 +479,10 @@ fn init_judge(mut judge: &Judge, p: &mut Temps) -> Result<InitDecision, DeclineR
             Judge::Prune => return Ok(InitDecision::Prune),
             Judge::Raise(site) => return Ok(raised(current, *site)),
             Judge::Do(stmts, rest) => {
-                if let ControlFlow::Break(site) = init_stmts(stmts, p)? {
+                if let ControlFlow::Break(site) = init_stmts(stmts, p, |e| {
+                    checks.push(e);
+                    Ok(())
+                })? {
                     return Ok(raised(current, site));
                 }
                 rest
@@ -451,10 +535,12 @@ fn walk_init(
         Action::Raise(site) | Action::Generate(Generated::Incomplete { site, .. }) => {
             InitEvent::Raise(*site)
         }
-        Action::Do(stmts, rest) => match init_stmts(stmts, &mut p)? {
-            ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
-            ControlFlow::Break(site) => InitEvent::Raise(site),
-        },
+        Action::Do(stmts, rest) => {
+            match init_stmts(stmts, &mut p, |e| emit(InitEvent::Effect(e)))? {
+                ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
+                ControlFlow::Break(site) => InitEvent::Raise(site),
+            }
+        }
         Action::Choose(xs) => {
             for x in xs {
                 if walk_init(x, p.clone(), control, emit)?.is_break() {
@@ -493,8 +579,13 @@ fn walk_init(
                 .iter()
                 .map(|v| value(&p, v))
                 .collect::<Result<_, _>>()?;
-            let decision = init_judge(judge, &mut p)?;
-            InitEvent::Generated { values, decision }
+            let mut checks = Vec::new();
+            let decision = init_judge(judge, &mut p, &mut checks)?;
+            InitEvent::Generated {
+                values,
+                checks,
+                decision,
+            }
         }
     };
     let stop = matches!(
@@ -539,6 +630,7 @@ pub(super) fn init_only_fails(
     let mut first = None;
     init_events(init, control, |event| {
         match event {
+            InitEvent::Effect(_) => {}
             InitEvent::Generated { .. } => first = first.or(Some(false)),
             InitEvent::Raise(_) => first = first.or(Some(true)),
         }
@@ -812,7 +904,11 @@ struct Scope {
 impl Scope {
     /// Drops the nodes lifted here that bind temporary `first` or a later one
     fn forget(&mut self, first: usize) {
-        while let Some(Stmt::Let { dst, def: expr, .. }) = self.stmts.last()
+        while let Some(Stmt::Let {
+            dst,
+            def: Def::Expr(expr),
+            ..
+        }) = self.stmts.last()
             && dst.0 as usize >= first
         {
             if let Some(entries) = self.cse.entries.get_mut(&digest(expr)) {
@@ -859,6 +955,7 @@ pub struct Mark {
     temps: usize,
     sites: usize,
     scopes: usize,
+    effects: u64,
     lift: Option<Lift>,
 }
 
@@ -870,11 +967,13 @@ impl Mark {
 }
 
 /// Writes ordered statements into nested scopes, with exact structural CSE over the scopes
-/// that dominate the current point
+/// that dominate the current point, and numbers effects in walk order
 pub struct CoreBuilder {
     temps: Vec<Sort>,
     sites: Vec<FaultSite>,
     scopes: Vec<Scope>,
+    /// The number of the last successor effect written
+    effects: u64,
     /// How each temporary was bound, by id
     bound: Vec<Binding>,
     /// Where cheap nodes are lifted to, none to bind each where it is met
@@ -894,6 +993,7 @@ impl CoreBuilder {
             temps: Vec::new(),
             sites: Vec::new(),
             scopes: vec![Scope::default()],
+            effects: 0,
             bound: Vec::new(),
             lift: None,
         }
@@ -1004,11 +1104,12 @@ impl CoreBuilder {
             temps: self.temps.len(),
             sites: self.sites.len(),
             scopes: self.scopes.len(),
+            effects: self.effects,
             lift: self.lift,
         }
     }
 
-    /// Takes back every temporary and site written since `mark`, whose nested
+    /// Takes back every temporary, site and effect number written since `mark`, whose nested
     /// scopes the caller has closed and dropped
     pub fn rewind(&mut self, mark: Mark) {
         self.scopes.truncate(mark.scopes);
@@ -1018,7 +1119,18 @@ impl CoreBuilder {
         self.temps.truncate(mark.temps);
         self.bound.truncate(mark.temps);
         self.sites.truncate(mark.sites);
+        self.effects = mark.effects;
         self.lift = mark.lift;
+    }
+
+    /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
+    /// effect outside a run-time loop (`looped` false)
+    pub fn effect_site(&mut self, phase: EffectPhase, looped: bool) -> EffectSite {
+        let number = (phase == EffectPhase::Successor && !looped).then(|| {
+            self.effects += 1;
+            self.effects
+        });
+        EffectSite { phase, number }
     }
 
     fn top(&mut self) -> &mut Scope {
@@ -1054,7 +1166,7 @@ impl CoreBuilder {
             self.push(Stmt::Let {
                 dst,
                 sort: sort.clone(),
-                def: expr,
+                def: Def::Expr(expr),
             });
             return CoreVal::Dynamic(dst, sort);
         }
@@ -1103,7 +1215,7 @@ impl CoreBuilder {
         let stmt = Stmt::Let {
             dst,
             sort: sort.clone(),
-            def: expr.clone(),
+            def: Def::Expr(expr.clone()),
         };
         self.settle(&stmt, home);
         let scope = &mut self.scopes[home];
@@ -1112,9 +1224,25 @@ impl CoreBuilder {
         CoreVal::Dynamic(dst, sort)
     }
 
+    /// Binds a read of integer register `key`, never shared with another read
+    pub fn read_register(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+        let dst = self.fresh_temp(Sort::Int);
+        self.push(Stmt::Let {
+            dst,
+            sort: Sort::Int,
+            def: Def::ReadRegister { key, site },
+        });
+        CoreVal::Dynamic(dst, Sort::Int)
+    }
+
     /// Appends an ordered check that raises `site` where `cond` is false
     pub fn check(&mut self, cond: CoreVal, site: FaultSiteId) {
         self.push(Stmt::Check { cond, site });
+    }
+
+    /// Appends an ordered effect
+    pub fn effect(&mut self, effect: Effect, site: EffectSite) {
+        self.push(Stmt::Effect { effect, site });
     }
 
     /// Opens a nested scope: what it binds is visible inside it only
@@ -1272,6 +1400,52 @@ pub(super) fn action_raises(a: &Action) -> bool {
     raises.0
 }
 
+fn calls_runtime(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Effect { .. }
+            | Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            }
+    )
+}
+
+/// Whether running `stmts` calls the checker's runtime
+pub(super) fn stmts_need_runtime(stmts: &[Stmt]) -> bool {
+    let mut found = false;
+    each_stmt(stmts, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Whether evaluating a state check needs the checker's runtime
+pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
+    block_needs_runtime(&inv.body)
+}
+
+/// Whether walking an action observes or modifies the runtime
+pub(super) fn action_needs_runtime(a: &Action) -> bool {
+    let mut found = false;
+    each_action_stmt(a, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Whether evaluating a block would observe or modify the runtime
+pub(super) fn block_needs_runtime(block: &Block) -> bool {
+    let mut found = false;
+    each_block_stmt(block, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Whether the run must replay an Init effect or call the runtime during search
+pub fn needs_runtime(p: &CoreProgram) -> bool {
+    let mut found = false;
+    let mut any = |s: &Stmt| found |= calls_runtime(s);
+    each_search_stmt(p, &mut any);
+    each_action_stmt(&p.init, &mut any);
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1353,7 +1527,7 @@ mod tests {
         let inner = Stmt::Let {
             dst: TempId(2),
             sort: Sort::Int,
-            def: CoreExpr::Val(bound),
+            def: Def::Expr(CoreExpr::Val(bound)),
         };
         let expr = CoreExpr::Set(Box::new(SetExpr {
             capacity: 1,
@@ -1378,7 +1552,7 @@ mod tests {
         let outer = Stmt::Let {
             dst: TempId(3),
             sort: set,
-            def: expr,
+            def: Def::Expr(expr),
         };
         let mut ids = vec![];
         each_stmt(&[outer], &mut |s| ids.push(s.binds().unwrap()));
@@ -1426,5 +1600,31 @@ mod tests {
         assert_eq!(stmts.len(), 1, "only the new node binds in the scope");
         let again = b.bind(CoreExpr::Binary(CoreBinOp::Mul, x(), x()), Sort::Int, false);
         assert_ne!(again, local, "a scope's binding does not dominate after it");
+    }
+
+    /// Register reads are never shared, as each is an effect of its own
+    #[test]
+    fn register_reads_bind_afresh() {
+        let mut b = CoreBuilder::new();
+        let site = EffectSite {
+            phase: EffectPhase::State,
+            number: None,
+        };
+        let r = StartupRegister::Index(0);
+        assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
+    }
+
+    /// Successor effects outside loops are numbered from 1 in the order they are written
+    #[test]
+    fn successor_effects_number_in_walk_order() {
+        let mut b = CoreBuilder::new();
+        let first = b.effect_site(EffectPhase::Successor, false);
+        let looped = b.effect_site(EffectPhase::Successor, true);
+        let init = b.effect_site(EffectPhase::Init, false);
+        let second = b.effect_site(EffectPhase::Successor, false);
+        assert_eq!(
+            (first.number, looped.number, init.number, second.number),
+            (Some(1), None, None, Some(2))
+        );
     }
 }

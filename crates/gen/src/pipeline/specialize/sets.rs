@@ -45,7 +45,10 @@ use crate::pipeline::analysis::{
     enumerates_distinct, func_kind, func_kind_at, inspect_set, member_func_kind, set_form,
     unwrap_set,
 };
-use crate::pipeline::core_ir::{Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort};
+use crate::pipeline::core_ir::{
+    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+};
+use crate::pipeline::types::DeclineReason;
 
 pub(super) use binds::TupleWidth;
 pub(super) use stream::Stream;
@@ -352,7 +355,7 @@ impl<'a> Spec<'a> {
     pub(super) fn order_free<T>(
         &mut self,
         known: bool,
-        _id: Option<ExprId>,
+        id: Option<ExprId>,
         f: impl FnOnce(&mut Self) -> R<T>,
     ) -> R<T> {
         if known {
@@ -362,6 +365,14 @@ impl<'a> Spec<'a> {
         let r = self.raising(Raising::Unordered, f);
         let stmts = self.close();
         let v = r?;
+        if stmts_need_runtime(&stmts) {
+            return Err(Halt::from(DeclineReason::IdentitySensitive {
+                op: None,
+                expr: id,
+                why: "a runtime call in a walk of a set whose order the syntax does not tell"
+                    .into(),
+            }));
+        }
         stmts.into_iter().for_each(|s| self.b.push(s));
         Ok(v)
     }

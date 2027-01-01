@@ -5,8 +5,7 @@
 //! [`VerifiedModule`]: every expression carries the type its operands give it, every call
 //! names a function of its arguments' types and passes, every sink call goes to a sink of the
 //! protocol its function takes, and a model's trace walks ([`crate::traced`]) are written into
-//! it from its slot functions, so every backend runs the same walk. It refuses a module that
-//! prints, draws or touches a TLC register ([`CompiledEffect`]): those are the interpreter's
+//! it from its slot functions, so every backend runs the same walk
 //!
 //! A module's purpose is part of its type. A [`VerifiedModule`] (`Verified<VerdictReady>`)
 //! keeps every check TLC makes, including those on the states a CONSTRAINT prunes, so a
@@ -14,8 +13,8 @@
 //! those checks out, for a run that only counts or assembles, and no verdict runner accepts
 //! it. A verdict-ready module serves as a probe too ([`From`])
 //!
-//! [`GpuModule`] narrows a verified module to what the GPU emitters translate: no call of
-//! the interned-value arena or a trace decoder's visitor in any function a
+//! [`GpuModule`] narrows a verified module to what the GPU emitters translate: no call of the
+//! checker's runtime, the interned-value arena or a trace decoder's visitor in any function a
 //! kernel reaches, which [`GpuModule::try_from`] refuses with the blocker the generator would
 //! give
 //!
@@ -54,51 +53,6 @@ pub enum VerifyError {
     Malformed { item: String, reason: String },
     /// Metadata that does not describe the module's functions
     Metadata(MetaFault),
-    /// A module that prints, draws or touches a TLC register, which only the interpreter does
-    Effect(CompiledEffect),
-}
-
-/// Where a module performs an effect of TLC's
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompiledEffect {
-    /// `function` makes the runtime call
-    Call { function: String, call: HostFn },
-    /// The module's metadata says it makes one
-    Declared,
-}
-
-impl CompiledEffect {
-    /// The first effect of `m`. A trace decoder's visitor calls are none
-    fn of(m: &Module) -> Option<Self> {
-        let call = m.all_funcs().chain(pruned_trace_funcs(m)).find_map(|f| {
-            let mut found = None;
-            Walk::All.expressions(&f.body, |e| {
-                if let ExprKind::Host(call, _) = &e.kind
-                    && !call.is_visit()
-                {
-                    found.get_or_insert(*call);
-                }
-            });
-            found.map(|call| Self::Call {
-                function: f.name.clone(),
-                call,
-            })
-        });
-        let meta = &m.meta;
-        call.or_else(|| (meta.runtime || meta.one_worker || meta.prints).then_some(Self::Declared))
-    }
-}
-
-impl fmt::Display for CompiledEffect {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Call { function, call } => {
-                write!(f, "{function} calls rt::{}, and", call.name())?;
-            }
-            Self::Declared => f.write_str("the metadata declares an effect, and")?,
-        }
-        f.write_str(" compiled code performs no print, register or random effect")
-    }
 }
 
 impl fmt::Display for VerifyError {
@@ -112,7 +66,6 @@ impl fmt::Display for VerifyError {
             ),
             VerifyError::Malformed { item, reason } => write!(f, "{item}: {reason}"),
             VerifyError::Metadata(fault) => write!(f, "{MODULE}: {fault}"),
-            VerifyError::Effect(effect) => write!(f, "{effect}"),
         }
     }
 }
@@ -138,9 +91,7 @@ impl From<VerifyError> for Blocker {
                 "the lowered model leaves out an INVARIANT or PROPERTY that TLC checks",
                 "check it on the CPU, where the interpreter makes every check",
             ),
-            e @ (VerifyError::Malformed { .. }
-            | VerifyError::Metadata(_)
-            | VerifyError::Effect(_)) => Blocker::new(
+            e @ (VerifyError::Malformed { .. } | VerifyError::Metadata(_)) => Blocker::new(
                 Kind::UnsupportedConstruct,
                 format!("the lowered model does not verify: {e}"),
                 "none in the spec: report it with the spec",
@@ -153,6 +104,10 @@ type R<T> = Result<T, String>;
 
 /// The item a [`VerifyError::Malformed`] names for a fault of the module as a whole
 pub const MODULE: &str = "the module";
+
+/// The entry that replays what the ASSUMEs and Init printed and set, which only the host calls,
+/// once before the search
+const RT_START: &str = "rt_start";
 
 pub(crate) fn malformed(item: &str) -> impl Fn(String) -> VerifyError + '_ {
     move |reason| VerifyError::Malformed {
@@ -323,9 +278,6 @@ pub fn verify_probe(m: Module) -> Result<ProbeModule, VerifyError> {
 fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     let err = malformed(MODULE);
     Facts::admit::<P>(&m.meta)?;
-    if let Some(effect) = CompiledEffect::of(&m) {
-        return Err(VerifyError::Effect(effect));
-    }
     if let Some(f) = m.all_funcs().find(|f| traced::is_generated(&f.name)) {
         return Err(malformed(&f.name)(
             "the name of a trace walk the verifier writes".into(),
@@ -378,7 +330,7 @@ pub const CPU_ONLY_FNS: &[&str] = &[
 ];
 
 /// A verified module whose kernels the GPU emitters translate: no reachable kernel statement
-/// calls the interned-value arena or a trace decoder's visitor
+/// calls the checker's runtime, the interned-value arena or a trace decoder's visitor
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuModule<P: Purpose>(Verified<P>);
 
@@ -420,6 +372,9 @@ impl<P: Purpose> TryFrom<Verified<P>> for GpuModule<P> {
         }
         if m.intern.is_some() {
             return Err(interned("the model's values are interned handles"));
+        }
+        if m.meta.runtime {
+            return Err(runtime("the model runs TLCGet, TLCSet, Print or PrintT"));
         }
         let by_name: HashMap<&str, &Func> = m.all_funcs().map(|f| (f.name.as_str(), f)).collect();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -582,6 +537,38 @@ fn want(what: &str, got: &Ty, expected: &Ty) -> R<()> {
 }
 
 impl Checker<'_> {
+    /// Whether the module's metadata declares what runtime call `f` does, as the host reads
+    /// only the metadata to schedule the search: a register write in the search or a draw
+    /// serializes the workers (`one_worker`), and a print in the search is declared by
+    /// `prints`; a read leaves the registers alone, so it needs only `runtime`. Init's writes
+    /// and prints, which `rt_start` replays before the workers start and only the host calls,
+    /// need neither
+    fn runtime_covers(&self, f: HostFn) -> bool {
+        let meta = &self.m.meta;
+        let start = self.f.name == RT_START;
+        meta.runtime
+            && match f {
+                HostFn::Level | HostFn::ExpandBegin | HostFn::RegHas | HostFn::RegGet => true,
+                // Init's writes finish before the workers start
+                HostFn::RegSet => meta.one_worker || start,
+                HostFn::Draw => meta.one_worker,
+                // the host reads Init's prints from what `rt_start` records
+                HostFn::PrBegin
+                | HostFn::PrText
+                | HostFn::PrInt
+                | HostFn::PrNext
+                | HostFn::PrEnd => meta.prints || start,
+                HostFn::VisitInt
+                | HostFn::VisitBool
+                | HostFn::VisitString
+                | HostFn::VisitModelValue
+                | HostFn::VisitOpen
+                | HostFn::VisitField
+                | HostFn::VisitClose
+                | HostFn::VisitHandle => true,
+            }
+    }
+
     fn func(&mut self) -> R<()> {
         let f = self.f;
         if f.labels as usize > u32::MAX as usize {
@@ -896,6 +883,12 @@ impl Checker<'_> {
                 want("a field", ty, t)
             }
             ExprKind::Call { func, args, sink } => {
+                // `rt_start` is exempt from `one_worker` and `prints` as Init's replay, which
+                // the host makes once before the search; a call from model code would hide its
+                // writes and prints from the metadata the host schedules by
+                if self.model && func == RT_START {
+                    return Err(format!("a call of {RT_START}, which only the host makes"));
+                }
                 let g = *self
                     .funcs
                     .get(func.as_str())
@@ -988,6 +981,10 @@ impl Checker<'_> {
                 if *f == HostFn::VisitHandle && self.model && self.m.intern.is_none() {
                     return Err("handle visitor without an arena".into());
                 }
+                // the host schedules from metadata, and the trace uses it to visit every slot
+                if self.model && !f.is_visit() && !self.runtime_covers(*f) {
+                    return Err(format!("runtime metadata does not cover rt::{}", f.name()));
+                }
                 let (params, ret) = f.sig();
                 self.args(&format!("rt::{}", f.name()), xs, &params)?;
                 want(&format!("rt::{}", f.name()), ty, &ret)
@@ -1056,58 +1053,97 @@ impl Checker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompiledEffect, MODULE, VerifyError, verify, verify_probe};
+    use super::{MODULE, VerifyError, check_module, verify, verify_probe};
     use crate::build::{ModuleBuilder, StagedVal as V};
-    use crate::ir::{HostFn, Int, Module, Ty};
+    use crate::ir::{HostFn, Int, Ty};
 
-    /// Neither purpose admits an effect, in whichever function makes it
     #[test]
-    fn a_module_that_performs_an_effect_is_refused() {
-        let module = |call: Option<HostFn>| {
+    fn runtime_metadata_declares_each_call_it_schedules_by() {
+        // `successors` makes the module a model whose runtime calls the host schedules
+        let module = |at: &str, f: HostFn, args: Vec<V>, one_worker: bool, prints: bool| {
             let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
-            b.func("step", Ty::Unit, false, |func| {
-                let mut body = func.body();
-                if let Some(call) = call {
-                    let (operands, _) = call.sig();
-                    let args = operands.iter().map(|ty| match ty {
-                        Ty::Bool => V::bool(true),
-                        Ty::Int(Int::I64) => V::i64(1),
-                        Ty::Int(Int::U32) => V::u32(1),
-                        Ty::Int(Int::U64) => V::u64(1),
-                        other => panic!("a scalar argument, not {other:?}"),
-                    });
-                    body.host_stmt(call, args.collect())?;
-                }
-                body.ret_unit()
-            })
-            .unwrap();
-            b.finish().unwrap()
+            for name in ["successors", "rt_start"] {
+                b.func(name, Ty::Int(Int::U32), false, |func| {
+                    let mut body = func.body();
+                    if name == at {
+                        body.host_stmt(f, args.clone())?;
+                    }
+                    body.ret(V::u32(0))
+                })
+                .unwrap();
+            }
+            let mut m = b.finish().unwrap();
+            (m.meta.runtime, m.meta.one_worker, m.meta.prints) = (true, one_worker, prints);
+            m
         };
-        let refusals = |m: &Module| {
-            [
-                verify(m.clone()).err(),
-                verify_probe(m.clone()).map(|_| ()).err(),
-            ]
+        let covered = |at, f, args: Vec<V>, one_worker, prints| {
+            check_module(&module(at, f, args, one_worker, prints), None).is_ok()
         };
-        for call in HostFn::ALL {
-            let refusal = Some(VerifyError::Effect(CompiledEffect::Call {
-                function: "step".into(),
-                call,
-            }));
-            assert_eq!(refusals(&module(Some(call))), [refusal.clone(), refusal]);
-        }
-        let declared = Some(VerifyError::Effect(CompiledEffect::Declared));
-        for declare in [
-            (|m| m.meta.runtime = true) as fn(&mut Module),
-            |m| m.meta.one_worker = true,
-            |m| m.meta.prints = true,
+        let set = || vec![V::bool(true), V::u64(1), V::i64(1), V::i64(2)];
+        let read = || vec![V::u64(1), V::i64(1)];
+        let draw = || vec![V::u64(1), V::u32(3)];
+        let begin = || vec![V::bool(true), V::u64(1)];
+        let text = || vec![V::u64(0), V::bool(true), V::u64(0), V::u32(0)];
+        let end = || vec![V::u64(0), V::bool(true)];
+        // a search that only reads leaves the registers as Init left them
+        assert!(covered("successors", HostFn::RegGet, read(), false, false));
+        assert!(covered("successors", HostFn::RegHas, read(), false, false));
+        // Init's writes finish before the workers start; a search write serializes them
+        assert!(covered("rt_start", HostFn::RegSet, set(), false, false));
+        assert!(!covered("successors", HostFn::RegSet, set(), false, false));
+        assert!(covered("successors", HostFn::RegSet, set(), true, false));
+        assert!(!covered("successors", HostFn::Draw, draw(), false, false));
+        assert!(covered("successors", HostFn::Draw, draw(), true, false));
+        // every piece of a search print needs `prints`; Init's, which `rt_start` replays
+        // before the workers start, needs neither flag
+        for (f, args) in [
+            (HostFn::PrBegin, begin()),
+            (HostFn::PrText, text()),
+            (HostFn::PrNext, end()),
+            (HostFn::PrEnd, end()),
+            (HostFn::PrInt, vec![V::u64(0), V::bool(true), V::i64(3)]),
         ] {
-            let mut m = module(None);
-            declare(&mut m);
-            assert_eq!(refusals(&m), [declared.clone(), declared.clone()]);
+            assert!(
+                !covered("successors", f, args.clone(), true, false),
+                "{f:?}"
+            );
+            assert!(covered("successors", f, args.clone(), false, true), "{f:?}");
+            assert!(covered("rt_start", f, args.clone(), false, false), "{f:?}");
         }
-        for pure in [None, Some(HostFn::VisitInt)] {
-            assert_eq!(refusals(&module(pure)), [None, None]);
+        let mut pure = module("successors", HostFn::RegGet, read(), false, false);
+        pure.meta.runtime = false;
+        assert!(check_module(&pure, None).is_err());
+    }
+
+    #[test]
+    fn only_the_host_calls_rt_start() {
+        // `rt_start` writes and prints without `one_worker` or `prints`, so a call from the
+        // search or a helper it runs would hide those effects from the host's schedule
+        let module = |caller: &str, callee: &str| {
+            let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
+            for name in ["rt_start", "replay", "helper", "successors"] {
+                b.func(name, Ty::Int(Int::U32), false, |func| {
+                    let mut body = func.body();
+                    if name == caller {
+                        body.call_stmt(callee, vec![])?;
+                    }
+                    body.ret(V::u32(0))
+                })
+                .unwrap();
+            }
+            let mut m = b.finish().unwrap();
+            m.meta.runtime = true;
+            check_module(&m, None)
+        };
+        for caller in ["successors", "helper"] {
+            assert_eq!(module(caller, "replay"), Ok(()), "{caller}");
+            assert!(
+                matches!(
+                    module(caller, "rt_start"),
+                    Err(VerifyError::Malformed { item, .. }) if item == caller
+                ),
+                "{caller}"
+            );
         }
     }
 

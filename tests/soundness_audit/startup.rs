@@ -1076,7 +1076,7 @@ Inv == x < 5",
             &[0, 1, 2, 3, 4, 5][..],
             (6, 6, 6),
             None,
-            "unsupported effect: compiled code performs no print, register or random effect",
+            "unsupported effect: the compilation is granted no effects",
         ),
         (
             r#"P(l) == l = TRUE /\ ((x' = x) \cdot (l /\ x' = 1))

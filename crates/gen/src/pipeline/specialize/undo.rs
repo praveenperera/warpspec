@@ -1,16 +1,18 @@
 //! Walks that may be given up, and what undoing one restores
 
 use warpspec_sema::hir::ExprId;
+use warpspec_sema::startup::StartupRegister;
 
 use super::super::analysis::ShapeId;
 use super::super::core_ir::{Mark, TempId};
 use super::outcome::Halt;
-use super::{InitExpansion, R, Spec, env};
+use super::{InitExpansion, R, RegisterValue, Spec, env};
 
 /// Nested walks append to the same log so an outer rollback includes their changes.
 #[derive(Default)]
 pub(super) struct Changes {
     pub(super) arguments: Vec<env::ArgumentChange>,
+    pub(super) registers: Vec<(StartupRegister, Option<RegisterValue>)>,
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
     pub(super) branches: Vec<ExprId>,
@@ -20,10 +22,12 @@ pub(super) struct Changes {
 pub(super) struct SpecMark {
     core: Mark,
     outer: Option<usize>,
+    registers: usize,
     held: usize,
     narrowed: usize,
     branches: usize,
     joined: u32,
+    init_reads: bool,
     init_expansion: InitExpansion,
     primed: Option<env::ReadMark>,
 }
@@ -108,10 +112,12 @@ impl<'a> Spec<'a> {
         SpecMark {
             core: self.b.mark(),
             outer,
+            registers: log.registers.len(),
             held: log.held.len(),
             narrowed: log.narrowed.len(),
             branches: log.branches.len(),
             joined: self.joined,
+            init_reads: self.init_reads,
             init_expansion: self.init_expansion,
             primed: self.primed_reads.last().map(env::PrimedReads::mark),
         }
@@ -130,6 +136,14 @@ impl<'a> Spec<'a> {
         self.joined = mark.joined;
         self.init_expansion = mark.init_expansion;
         let log = self.changes.as_mut().expect("active mark");
+        for (key, previous) in log.registers.drain(mark.registers..).rev() {
+            let regs = self.regs.as_mut().expect("Init register write");
+            if let Some(value) = previous {
+                regs.insert(key, value);
+            } else {
+                regs.remove(&key);
+            }
+        }
         for (t, previous) in log.held.drain(mark.held..).rev() {
             if let Some(shape) = previous {
                 self.held.insert(t, shape);
@@ -148,6 +162,7 @@ impl<'a> Spec<'a> {
 
     /// Undo the discarded walk, including reads through aliases in enclosing scopes
     pub(super) fn forget(&mut self, mark: SpecMark) {
+        self.init_reads = mark.init_reads;
         if let Some(reads) = mark.primed {
             self.primed_reads
                 .last_mut()
@@ -159,5 +174,93 @@ impl<'a> Spec<'a> {
             change.undo();
         }
         self.discard_code(mark);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pipeline::analysis;
+    use crate::pipeline::control::{self, Polling};
+    use crate::pipeline::core_ir::Action;
+    use crate::pipeline::specialize::{Halt, InitExpansion, Mode, Spec, St};
+    use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant, schema};
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_sema::startup::StartupRegister;
+    use warpspec_value::canon::Node;
+
+    #[test]
+    fn a_discarded_outer_trial_undoes_inner_register_reads_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("NestedWrites.tla");
+        let cfg = path.with_extension("cfg");
+        std::fs::write(
+            &path,
+            r"---- MODULE NestedWrites ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == TLCSet(1, 1) /\ TLCSet(2, TLCGet(1)) /\ x = TLCGet(2)
+Next == UNCHANGED x
+Inv == x = 1
+====",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .unwrap();
+        let snapshot = startup(
+            &path,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("expected a search"),
+            },
+        )
+        .unwrap();
+        for grant in [EffectGrant::Runtime, EffectGrant::Denied] {
+            let input = snapshot
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(grant)))
+                .unwrap();
+            let layout =
+                schema::infer_schema(analysis::analyze(&input, CompileOptions::default()).unwrap())
+                    .unwrap();
+            let polls = control::PollState::default();
+            let control = Polling::new(&control::Unbounded, &polls);
+            let facts = layout.program();
+            let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
+            s.regs = Some(input.startup.registers.iter().cloned().collect());
+            let before = s.regs.clone();
+            let st = St {
+                mode: Mode::Init,
+                primed: vec![None],
+            };
+            if grant == EffectGrant::Denied {
+                assert!(matches!(
+                    s.action_root(facts.search.init, &None, st),
+                    Err(Halt::Decline(_))
+                ));
+            } else {
+                let result = s
+                    .init_trial(|s| {
+                        let kept = s.init_trial(|s| {
+                            s.action_root(facts.search.init, &None, st).map(Some)
+                        })?;
+                        assert!(kept.is_some() && s.init_reads);
+                        let regs = s.regs.as_ref().unwrap();
+                        for index in [1, 2] {
+                            let value = regs[&StartupRegister::Index(index)].as_ref().unwrap();
+                            assert!(matches!(value.node(), Node::Int(1)));
+                        }
+                        Ok(None::<Action>)
+                    })
+                    .unwrap();
+                assert!(result.is_none());
+            }
+            assert_eq!(s.regs, before);
+            assert!(!s.init_reads);
+        }
     }
 }

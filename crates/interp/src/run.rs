@@ -1448,7 +1448,7 @@ mod tests {
 
     #[test]
     fn possible_needs_the_search_register_even_without_a_postcondition() {
-        use crate::{CompileRequest, CompileTarget, Options, PostconditionHeld};
+        use crate::{CompileRequest, CompileTarget, EffectGrant, Options, PostconditionHeld};
         use claim::{BfsExit, ExitClaim, SearchExit};
         use warpspec_abi::search_counts::WorkerStop;
         let dir = std::env::temp_dir().join(format!("claim-possible-{}", std::process::id()));
@@ -1490,7 +1490,9 @@ mod tests {
                     assert!(ready.prove_unused::<Registers>().is_none());
                     let snapshot = ready.snapshot().unwrap().clone();
                     let input = snapshot
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Runtime,
+                        )))
                         .unwrap();
                     let bound = ready.bind_input(&input).unwrap();
                     let claim = ExitClaim::new(
@@ -1543,7 +1545,7 @@ mod tests {
 
     #[test]
     fn continued_replay_requires_every_violation_in_order() {
-        use crate::{CompileRequest, CompileTarget, Options};
+        use crate::{CompileRequest, CompileTarget, EffectGrant, Options};
         use claim::{
             Admission, Candidate, Check, ContinueExit, Event, ExitClaim, Expansion, ExpansionExit,
             ExpansionFault, FatalEvent, FinishedCounts, History, InitialCheck, Predicate,
@@ -1573,7 +1575,9 @@ mod tests {
                         };
                         let snapshot = ready.snapshot().unwrap().clone();
                         let input = snapshot
-                            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                                EffectGrant::Denied,
+                            )))
                             .unwrap();
                         let bound = ready.bind_input(&input).unwrap();
                         let history = History {
@@ -1665,7 +1669,7 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
         )
         .unwrap();
         std::fs::write(&cfg, "INIT Init NEXT Next INVARIANT Inv ALIAS Show").unwrap();
-        use crate::{CompileRequest, CompileTarget};
+        use crate::{CompileRequest, CompileTarget, EffectGrant};
         use claim::{
             Admission, BfsExit, Candidate, Check, Emission, ExitClaim, Expansion, ExpansionExit,
             ExpansionFault, History, Occurrence, Predicate, SearchExit, SuccessorCheck, Visit,
@@ -1709,7 +1713,9 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                     };
                     let snapshot = ready.snapshot().unwrap().clone();
                     let input = snapshot
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
                         .unwrap();
                     let bound = ready.bind_input(&input).unwrap();
                     assert!(ready.prove_unused::<SeenStates>().is_none());
@@ -1794,7 +1800,9 @@ Show == [n |-> x, picked |-> PickSuccessor(TRUE)]
                     let tree = &input.startup.tree;
                     // a second projection's values live in a store of their own
                     let other = snapshot
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
                         .unwrap();
                     let registers = CompiledRegisters::Supplied(match change {
                         "register" => vec![(StartupRegister::Index(1), tree.int(1))],

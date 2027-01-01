@@ -354,13 +354,22 @@ fn atom_text(v: &CanonValue) -> String {
 }
 
 /// The decoders of the model's pruned states: `init` gives the values of each pruned initial
-/// state in `meta.init_pruned`'s order
+/// state in `PrunedCodes::init`'s order. A model calling the checker's runtime has none, as
+/// rebuilding its pruned successor would do its effects again
 pub fn pruned_trace(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     words: u64,
+    runtime: bool,
     init: &[&[CanonValue]],
 ) -> LR<Result<PrunedTrace, String>> {
+    if runtime {
+        return Ok(Err(
+            "a pruned successor of a model that calls the checker's runtime, which rebuilding \
+             it would call again"
+                .into(),
+        ));
+    }
     let mut strings = Strings::default();
     for k in [Kind::Str, Kind::Model] {
         for v in l.u.values(k) {

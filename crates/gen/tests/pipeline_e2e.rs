@@ -764,7 +764,7 @@ fn ordered_folds_decline_ambiguous_bag_order_and_intermediate_overflow() {
 #[test]
 fn cut_before_and_after_optimization() {
     use warpspec_gen::pipeline::{
-        CompileRequest, CompileTarget, CompiledArtifact,
+        CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
         core_ir::verify_core,
         lower::lower_raw,
         passes::{analyze, lower, specialize},
@@ -831,7 +831,9 @@ fn cut_before_and_after_optimization() {
         )
         .unwrap();
         let input = snapshot
-            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                EffectGrant::Denied,
+            )))
             .unwrap();
         let schema = infer_schema(analyze(&input, Default::default()).unwrap()).unwrap();
         let core = verify_core(specialize(schema).unwrap()).unwrap();

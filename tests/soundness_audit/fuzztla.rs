@@ -122,7 +122,7 @@ fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
         Decline::Registers => (
             "generation",
             "unsupported",
-            "unsupported effect: compiled code performs no print, register or random effect",
+            "unsupported effect: the compilation is granted no effects",
         ),
         Decline::PrintedText => (
             "runner",

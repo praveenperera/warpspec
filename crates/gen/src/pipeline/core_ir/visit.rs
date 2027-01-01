@@ -2,8 +2,8 @@
 //! A visitor can take over a region when its result depends on control flow.
 
 use super::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, End, FoldPlan, FoldSource,
-    Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Effect, End, FoldPlan,
+    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
 };
 use warpspec_value::canon::CanonValue;
 
@@ -120,7 +120,7 @@ pub(crate) trait Visit<'a> {
             Stmt::Let {
                 dst,
                 sort,
-                def: expr,
+                def: Def::Expr(expr),
             } => {
                 self.seen(Seen::Let(*dst, sort, expr));
                 if let CoreExpr::Set(set) = expr {
@@ -137,10 +137,21 @@ pub(crate) trait Visit<'a> {
                 }
                 self.expr(expr);
             }
+            Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            } => {}
             Stmt::Check { cond, .. } => {
                 self.read(cond);
                 self.fault();
             }
+            Stmt::Effect { effect, .. } => match effect {
+                Effect::Print { value, label } => {
+                    self.read(value);
+                    self.read(label);
+                }
+                Effect::PrintT { value } | Effect::WriteRegister { value, .. } => self.read(value),
+            },
             Stmt::If {
                 cond,
                 sort,

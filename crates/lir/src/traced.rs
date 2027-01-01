@@ -146,6 +146,10 @@ pub struct SlotShape {
     pub view: bool,
     /// Whether the walk checks pruned successors (`pruned`)
     pub pruned: bool,
+    /// The slots of a model that calls the checker's runtime, which builds every slot in order
+    /// rather than those `enabled` lists, so a slot's guard reads the registers the slots
+    /// before it wrote
+    pub every: Option<u32>,
 }
 
 fn u64_array(n: u64) -> Ty {
@@ -281,6 +285,13 @@ impl SlotShape {
                 )));
             }
         }
+        let every = if m.meta.runtime {
+            let n = int_const(m, "SLOTS")
+                .ok_or_else(|| module("a runtime model without SLOTS".into()))?;
+            Some(u32::try_from(n).map_err(|_| malformed("SLOTS")("SLOTS out of range".into()))?)
+        } else {
+            None
+        };
         Ok(SlotShape {
             words,
             mask_words,
@@ -289,6 +300,7 @@ impl SlotShape {
             has_fault: m.func("fault").is_some(),
             view: m.meta.view,
             pruned,
+            every,
         })
     }
 }
@@ -807,69 +819,85 @@ fn walk(shape: &SlotShape, walk: TraceWalk) -> Func {
         local: l.n,
         init: u32_(0),
     }];
-    let mask = w.call(
-        "enabled",
-        vec![Arg::Place(place(l.s))],
-        w.locals[l.m.0 as usize].ty.clone(),
-    );
-    // k = (w as u32) * 64 + b.trailing_zeros(); b &= b - 1
-    let k = bin(
-        BinOp::Add,
-        bin(
-            BinOp::Mul,
-            e(ExprKind::Cast(Box::new(w.get(l.w))), u32t.clone()),
-            u32_(64),
-        ),
-        e(
-            ExprKind::Intrinsic(Intrinsic::TrailingZeros, vec![w.get(l.b)]),
-            u32t,
-        ),
-    );
-    let mut bits = vec![
-        Stmt::Let {
-            local: l.k,
-            init: k,
-        },
-        w.assign(
-            l.b,
-            bin(
-                BinOp::BitAnd,
-                w.get(l.b),
-                bin(BinOp::Sub, w.get(l.b), u64_(1)),
-            ),
-        ),
-    ];
-    bits.extend(slot);
-    let word = e(
-        ExprKind::Index(Box::new(w.get(l.m)), Box::new(w.get(l.w))),
-        u64t,
-    );
-    stmts.extend([
-        Stmt::Let {
-            local: l.m,
-            init: mask,
-        },
-        Stmt::Let {
-            local: l.w,
-            init: u64_(0),
-        },
-        Stmt::While {
-            cond: bin(BinOp::Lt, w.get(l.w), u64_(shape.mask_words)),
-            body: Block {
-                stmts: vec![
-                    Stmt::Let {
-                        local: l.b,
-                        init: word,
+    match shape.every {
+        Some(slots) => {
+            let mut body = slot;
+            body.push(w.assign(l.k, bin(BinOp::Add, w.get(l.k), u32_(1))));
+            stmts.push(Stmt::Let {
+                local: l.k,
+                init: u32_(0),
+            });
+            stmts.push(Stmt::While {
+                cond: bin(BinOp::Lt, w.get(l.k), u32_(slots)),
+                body: Block { stmts: body },
+            });
+        }
+        None => {
+            let mask = w.call(
+                "enabled",
+                vec![Arg::Place(place(l.s))],
+                w.locals[l.m.0 as usize].ty.clone(),
+            );
+            // k = (w as u32) * 64 + b.trailing_zeros(); b &= b - 1
+            let k = bin(
+                BinOp::Add,
+                bin(
+                    BinOp::Mul,
+                    e(ExprKind::Cast(Box::new(w.get(l.w))), u32t.clone()),
+                    u32_(64),
+                ),
+                e(
+                    ExprKind::Intrinsic(Intrinsic::TrailingZeros, vec![w.get(l.b)]),
+                    u32t,
+                ),
+            );
+            let mut bits = vec![
+                Stmt::Let {
+                    local: l.k,
+                    init: k,
+                },
+                w.assign(
+                    l.b,
+                    bin(
+                        BinOp::BitAnd,
+                        w.get(l.b),
+                        bin(BinOp::Sub, w.get(l.b), u64_(1)),
+                    ),
+                ),
+            ];
+            bits.extend(slot);
+            let word = e(
+                ExprKind::Index(Box::new(w.get(l.m)), Box::new(w.get(l.w))),
+                u64t,
+            );
+            stmts.extend([
+                Stmt::Let {
+                    local: l.m,
+                    init: mask,
+                },
+                Stmt::Let {
+                    local: l.w,
+                    init: u64_(0),
+                },
+                Stmt::While {
+                    cond: bin(BinOp::Lt, w.get(l.w), u64_(shape.mask_words)),
+                    body: Block {
+                        stmts: vec![
+                            Stmt::Let {
+                                local: l.b,
+                                init: word,
+                            },
+                            Stmt::While {
+                                cond: bin(BinOp::Ne, w.get(l.b), u64_(0)),
+                                body: Block { stmts: bits },
+                            },
+                            w.assign(l.w, bin(BinOp::Add, w.get(l.w), u64_(1))),
+                        ],
                     },
-                    Stmt::While {
-                        cond: bin(BinOp::Ne, w.get(l.b), u64_(0)),
-                        body: Block { stmts: bits },
-                    },
-                    w.assign(l.w, bin(BinOp::Add, w.get(l.w), u64_(1))),
-                ],
-            },
-        },
-    ]);
+                },
+            ]);
+        }
+    }
     stmts.push(Stmt::Return(Some(w.get(l.n))));
     Func {
         name: walk.name().into(),

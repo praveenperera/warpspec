@@ -191,7 +191,7 @@ impl ProbeArtifact {
     }
 
     /// The probe `encode` wrote stamped with `key`; an error for a verdict model's file, an image
-    /// of a model that performs an effect, or one of another format, CPU target or key, or one cut
+    /// that calls the checker's runtime, or one of another format, CPU target or key, or one cut
     /// short or corrupted
     ///
     /// # Safety
@@ -200,6 +200,10 @@ impl ProbeArtifact {
     pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
         let mut r = unframe(bytes, key, ImagePurpose::Probe)?;
         let parts = parts(&mut r)?;
+        // a probe performs no effect, as compiling it required of its module
+        if parts.meta.runtime {
+            return Err("a probe image that calls the checker's runtime".into());
+        }
         if parts.traced.is_some() {
             return Err("a probe image that carries trace walks".into());
         }
@@ -246,9 +250,6 @@ fn body(parts: &ImageParts) -> Result<Vec<u8>, String> {
 fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
     let mut meta = serde_json::from_slice::<warpspec_lir::ir::Meta>(r.bytes()?)
         .map_err(|e| format!("the .wscode file's metadata: {e}"))?;
-    if meta.runtime {
-        return Err("an image of a model that performs an effect".into());
-    }
     let n = r.u32()? as usize;
     let init = r.take(n.checked_mul(8).ok_or("too many initial words")?)?;
     meta.init = init
@@ -272,7 +273,7 @@ fn parts(r: &mut Reader<'_>) -> Result<ImageParts, String> {
     let one_by_one = flag(r)?;
     let image = Image::decode(r)?;
     let traced = if flag(r)? {
-        let traced = crate::TracedImage::decode(r, false, module_digest.clone())?;
+        let traced = crate::TracedImage::decode(r, meta.runtime, module_digest.clone())?;
         if traced.words() != meta.words {
             return Err("a traced image of another state width".into());
         }
@@ -456,16 +457,12 @@ mod tests {
                 Err("a verdict image without the checks on pruned states".into())
             );
             assert!(ProbeArtifact::decode(&forged(ImagePurpose::Probe, &unpruned), b"key").is_ok());
-            // neither performs an effect
-            let refused = "an image of a model that performs an effect";
+            // a probe performs no effect; a verdict model may
             assert_eq!(
                 ProbeArtifact::decode(&forged(ImagePurpose::Probe, &effects), b"key"),
-                Err(refused.into())
+                Err("a probe image that calls the checker's runtime".into())
             );
-            assert_eq!(
-                Artifact::decode(&forged(ImagePurpose::Verdict, &effects), b"key"),
-                Err(refused.into())
-            );
+            assert!(Artifact::decode(&forged(ImagePurpose::Verdict, &effects), b"key").is_ok());
             // a probe may leave out a PROPERTY or INVARIANT; a verdict keeps every check
             assert_eq!(
                 Artifact::decode(&forged(ImagePurpose::Verdict, &dropped), b"key"),
@@ -587,7 +584,7 @@ mod tests {
     #[test]
     fn model_image_with_traced_validates_module_width_and_runtime() {
         use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
-        use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
+        use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
 
         let compile_spec = |body: &str| {
             let dir = tempfile::tempdir().unwrap();
@@ -605,7 +602,9 @@ mod tests {
                     };
                     let snap = ready.snapshot().unwrap().clone();
                     let input = snap
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
                         .unwrap();
                     let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                     Ok(package.lir().expect("verdict LIR").clone())

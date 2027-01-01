@@ -4,7 +4,9 @@
 use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::{ProbeModule, VerifiedModule};
-use warpspec_sema::startup::{CompileRequest, ModelPurpose, PackedModel, StartupIdentity};
+use warpspec_sema::startup::{
+    CompileRequest, EffectGrant, ModelPurpose, PackedModel, StartupIdentity,
+};
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
 
@@ -56,7 +58,9 @@ warpspec_intern::arena_reader!(arena_val, Val, '_, str::to_owned);
 
 impl CompiledPackage {
     /// The package of `artifact`, compiled for `request`, whose states pack by `plan`; an
-    /// internal error for a module of another purpose than the request's
+    /// internal error for a module of another purpose than the request's, or one that calls
+    /// the checker's runtime under a request that grants no effects, which the passes before
+    /// lowering decline
     pub(crate) fn new(
         startup: StartupIdentity,
         artifact: CompiledArtifact,
@@ -76,6 +80,11 @@ impl CompiledPackage {
                 "a {purpose:?} module under a request for {:?}",
                 request.purpose()
             )));
+        }
+        if module.meta.runtime && request.target().effects() == EffectGrant::Denied {
+            return Err(LowerError::Internal(
+                "the module calls the checker's runtime, and its request grants no effects".into(),
+            ));
         }
         let layout_id = LayoutId::for_model(&decoder, module.intern.as_ref());
         if (decoder.uses_intern() && module.intern.is_none())
@@ -290,13 +299,15 @@ pub fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
 mod tests {
     use warpspec_lir::verify;
 
-    use super::{CompileRequest, CompiledArtifact, CompiledPackage, LayoutPlan, LowerError};
+    use super::{
+        CompileRequest, CompiledArtifact, CompiledPackage, EffectGrant, LayoutPlan, LowerError,
+    };
     use crate::fixtures::width;
     use crate::pipeline::schema::StateSchema;
     use crate::pipeline::{CompileTarget, ProbePlatform};
 
     #[test]
-    fn a_package_holds_a_module_of_its_requests_purpose() {
+    fn a_package_holds_effects_only_where_its_request_grants_them() {
         let plan = LayoutPlan {
             schema: StateSchema::of(Vec::new()),
             view: None,
@@ -310,6 +321,10 @@ mod tests {
         let mut m = width(1).into_module();
         m.meta.layout = Some(super::LayoutId::of(&decoder));
         let pure = verify(warpspec_lir::opt::optimize_lowered(&m)).unwrap();
+        assert!(!pure.meta.runtime);
+        let mut m = pure.clone().into_module();
+        m.meta.runtime = true;
+        let effects = verify(m).expect("verify");
         let package = |m: &warpspec_lir::VerifiedModule, target| {
             CompiledPackage::new(
                 super::StartupIdentity {
@@ -328,9 +343,28 @@ mod tests {
                 0,
             )
         };
-        for target in [CompileTarget::Cpu, CompileTarget::Gpu] {
+        for target in [
+            CompileTarget::Cpu(EffectGrant::Denied),
+            CompileTarget::Gpu,
+            CompileTarget::Cpu(EffectGrant::Runtime),
+        ] {
             assert!(package(&pure, target).is_ok(), "{target:?}");
         }
+        for target in [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu] {
+            match package(&effects, target) {
+                Err(LowerError::Internal(why)) => assert_eq!(
+                    why,
+                    "the module calls the checker's runtime, and its request grants no effects"
+                ),
+                other => panic!("{target:?}: expected an internal error, got {other:?}"),
+            }
+        }
+        let granted =
+            package(&effects, CompileTarget::Cpu(EffectGrant::Runtime)).expect("a runtime grant");
+        assert_eq!(
+            granted.request().target(),
+            CompileTarget::Cpu(EffectGrant::Runtime)
+        );
         // a module is packaged only for a request of its own purpose
         let mismatched = [
             CompiledPackage::new(
@@ -357,7 +391,7 @@ mod tests {
                 CompiledArtifact::Probe(pure.clone().into()),
                 super::CompiledFor {
                     made_strings: warpspec_value::canon::MadeStrings::None,
-                    request: CompileRequest::verdict(CompileTarget::Cpu),
+                    request: CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
                     successor_sink: super::SuccessorSink::Buffered,
                 },
                 plan.clone(),

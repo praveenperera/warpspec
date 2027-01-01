@@ -35,8 +35,8 @@ pub use rust_emit::{
 #[cfg(feature = "runner")]
 pub use rust_emit::{RunnerSource, emit_runner};
 pub use verify::{
-    CompiledEffect, GpuModule, Probe, ProbeModule, Purpose, VerdictReady, Verified, VerifiedModule,
-    VerifyError, verify, verify_probe,
+    GpuModule, Probe, ProbeModule, Purpose, VerdictReady, Verified, VerifiedModule, VerifyError,
+    verify, verify_probe,
 };
 
 pub use gpu::{DialectMismatch, Lowered, RunnableGpu};
