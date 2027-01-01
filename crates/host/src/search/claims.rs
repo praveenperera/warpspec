@@ -100,16 +100,22 @@ impl SpanClaims {
         (((key.lo >> 32) * u64::from(self.slots)) >> 32) as u32
     }
 
+    /// Where the words of `slot` begin, which hold its key first
+    #[inline(always)]
+    fn at(&self, slot: u32) -> usize {
+        slot as usize * if self.wide { WIDE } else { NARROW }
+    }
+
     /// Fetches the line a claim of `key` starts at, which another worker may hold
     #[inline(always)]
     pub(crate) fn expect(&self, key: Fp128) {
-        fetch(&self.words[self.start(key) as usize * if self.wide { WIDE } else { NARROW }]);
+        fetch(&self.words[self.at(self.start(key))]);
     }
 
     /// Fetches a claimed slot
     #[inline(always)]
     pub(crate) fn expect_slot(&self, slot: Slot) {
-        fetch(&self.words[slot.0 as usize * if self.wide { WIDE } else { NARROW }]);
+        fetch(&self.words[self.at(slot.0)]);
     }
 
     #[inline(always)]
@@ -134,7 +140,7 @@ impl SpanClaims {
     /// Whether `slot` holds `key`, which an empty one takes
     #[inline(always)]
     fn holds(&self, slot: u32, key: Fp128) -> bool {
-        let at = slot as usize * if self.wide { WIDE } else { NARROW };
+        let at = self.at(slot);
         let low = &self.words[at];
         let mut held = low.load(Ordering::Relaxed);
         if held == 0 {
@@ -162,7 +168,7 @@ impl SpanClaims {
 
     #[inline(always)]
     fn first(&self, slot: u32) -> &AtomicU64 {
-        &self.words[if self.wide { slot as usize * WIDE + 2 } else { slot as usize * NARROW + 1 }]
+        &self.words[self.at(slot) + if self.wide { 2 } else { 1 }]
     }
 
     /// The lowest place that claimed the key in `slot`, None once the slot is cleared. No claim
@@ -187,7 +193,7 @@ impl SpanClaims {
     #[inline(always)]
     pub(crate) fn clear(&self, slot: Slot) {
         self.first(slot.0).store(0, Ordering::Relaxed);
-        let at = slot.0 as usize * if self.wide { WIDE } else { NARROW };
+        let at = self.at(slot.0);
         if self.wide {
             self.words[at + 1].store(0, Ordering::Relaxed);
         }

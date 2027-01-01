@@ -27,7 +27,7 @@ use crate::live::StepRow;
 use crate::memory::BudgetedVec;
 use crate::par::{
     self, ActionId, Encoded, InvResult, Judging, ParPool, ParentResult, SendFault, SuccEntry,
-    Successors,
+    Successors, WalkEnd,
 };
 use crate::startup::{ActionPart, Invariant, Ordinal};
 use crate::value::{self, Atom, Budget, Interner, Value};
@@ -244,16 +244,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The workers' expansion of the window, or None where they hand back a parent the commit
     /// would reach
     fn run_window(&self, w: Window<'_>, parents: Encoded) -> R<Option<Results>> {
-        let results = w.pool.expand_window(parents, w.depth, w.judging)?;
-        for r in results.iter().flatten() {
-            if r.hand_back {
-                return Ok(None);
-            }
-            if r.stops(self.prog, self.checks) {
-                break;
-            }
-        }
-        Ok(Some(results))
+        w.pool.expand_window(parents, w.depth, w.judging)
     }
 
     fn wire<'a>(&self, w: Window<'a>, buf: &'a [u8], parent: &'a List<Value>) -> Wire<'a, 'p>
@@ -365,12 +356,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     SuccEntry::ConstraintBroken { .. } => break 'probe,
                 }
-            }
-            if pr.next_error.is_some()
-                || pr.fault.is_some()
-                || (pr.count == 0 && self.prog.check_deadlock)
-            {
-                break;
             }
         }
         if fresh {
@@ -566,18 +551,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
         }
 
-        if let Some(sf) = pr.fault {
-            return self.stop_on(sf).map(Some);
-        }
-        self.stats.credit(pr.count)?;
+        let (count, error) = match pr.end {
+            WalkEnd::Whole { count } => (count, None),
+            WalkEnd::Broken { count, error } => (count, Some(error)),
+            WalkEnd::Refused(fault) => return self.stop_on(fault).map(Some),
+        };
+        self.stats.credit(count)?;
         self.stats.queue((waiting + next_level.len()) as u64);
-        if let Some(b) = pr.next_error {
+        if let Some(b) = error {
             let successor = match b.partial {
                 Some((vars, action)) => Some((wire.partial(&vars)?, wire.label(action)?)),
                 None => None,
             };
             let action = b.action.map(|a| wire.label(a)).transpose()?;
-            let then_deadlocked = self.raised_first(pr.count, b.cause);
+            let then_deadlocked = self.raised_first(count, b.cause);
             return Ok(Some(EarlyStop::Failure(
                 Box::new(Failure::Next(Broken {
                     from: i,
@@ -591,7 +578,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 i,
             )));
         }
-        if pr.count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
+        if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
             return Ok(Some(EarlyStop::Failure(Box::new(Failure::Deadlock(i)), i)));
         }
         let met = self.liveness_step(i, true)?;

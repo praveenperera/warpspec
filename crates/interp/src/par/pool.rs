@@ -1,13 +1,15 @@
 //! The pool of worker threads, the jobs the coordinator gives it and what it starts them from
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
 
+use super::board::Board;
+use super::crew::Crew;
 use super::results::{
-    Encoded, InitMember, InvResult, ParentResult, SPARE_BYTES, Spare, Successors,
+    Encoded, HandBack, InitMember, InvResult, ParentOutcome, ParentResult, SPARE_BYTES, Spare,
+    Successors,
 };
 use super::wire::{decode_state, encodable, encode_state};
 use super::worker::worker_main;
@@ -106,133 +108,53 @@ pub(super) struct WorkerInit {
     pub(super) denials: crate::capability::Denials,
 }
 
+/// One window's work, which the coordinator takes back once every worker is done with it
+#[derive(Clone)]
 pub(super) enum Job {
-    Expand(ExpandJob),
-    CheckInvs(InvJob),
-    Init(InitJob),
+    Expand(Arc<ExpandJob>),
+    CheckInvs(Arc<InvJob>),
+    Init(Arc<InitJob>),
 }
 
-/// Members of Init's first choice ([`crate::action::Fork`]), each walked by one worker
+/// Members of Init's first choice ([`crate::action::Fork`]), each walked by one worker. The
+/// job ends at the first a worker gave up on, as the coordinator walks it and every later one
+/// itself, which includes one with a state an invariant may fail on, as the worker stops at
+/// that state; or at the first a worker deferred. So the members the coordinator takes are
+/// always the window's first ones
 pub(super) struct InitJob {
     /// The members the coordinator listed, so no worker evaluates the choice's set
     pub(super) members: Encoded,
     /// Whether a worker evaluates the invariants on each state it finds, which it may only
     /// where they read no `TLCGet("level")`, no VIEW is fingerprinted and no SYMMETRY applies
     pub(super) check_invs: bool,
-    pub(super) cursor: AtomicUsize,
-    /// The last member worth walking: the first a worker gave up on, as the coordinator walks
-    /// it and every later one itself, which includes one with a state an invariant may fail
-    /// on, as the worker stops at that state; or the first a worker deferred. Workers claim members in order and stop past it, so the
-    /// members the coordinator takes are always the window's first ones
-    pub(super) last: AtomicUsize,
     /// The bytes of encoded states the workers hold, charged as each state is encoded, so
     /// the window holds at most [`INIT_WINDOW_BYTES`] past its first member
     pub(super) bytes: AtomicUsize,
-    pub(super) results: Vec<Mutex<Option<InitMember>>>,
+    pub(super) board: Board<(), InitMember>,
 }
 
 /// The most bytes of encoded states a window's members after its first hold before the
 /// workers defer the rest, so a window holds little more than the coordinator takes from it
 pub(super) const INIT_WINDOW_BYTES: usize = 64 << 20;
 
-/// A parent of an [`ExpandJob`]
-pub(super) enum Parent {
-    /// No worker expanded it, and the one that does writes here
-    Waiting(Successors),
-    Expanded(ParentResult),
-}
-
+/// Parents to expand, each with the room the last window left for its successors. The job ends
+/// at the first parent no search looks past
 pub(super) struct ExpandJob {
     pub(super) parents: Encoded,
     pub(super) depth: u64,
     pub(super) judging: Judging,
-    pub(super) cursor: AtomicUsize,
-    pub(super) earliest_stop: AtomicUsize,
-    pub(super) results: Vec<Mutex<Parent>>,
+    pub(super) board: Board<Successors, ParentOutcome>,
 }
 
-impl ExpandJob {
-    /// The room the last window left for the successors of parent `idx`
-    pub(super) fn take_room(&self, idx: usize) -> Successors {
-        match &mut *self.results[idx].lock().expect("result slot") {
-            Parent::Waiting(out) => std::mem::take(out),
-            Parent::Expanded(_) => unreachable!("one worker expands a parent"),
-        }
-    }
-
-    pub(super) fn finish(&self, idx: usize, result: ParentResult) {
-        *self.results[idx].lock().expect("result slot") = Parent::Expanded(result);
-    }
-
-    /// Records a result no worker looks past
-    pub(super) fn stop_at(&self, idx: usize, result: ParentResult) {
-        self.earliest_stop.fetch_min(idx, Ordering::Relaxed);
-        self.finish(idx, result);
-    }
-}
-
+/// States to check the invariants on. The job ends at the first that does not pass
 pub(super) struct InvJob {
     pub(super) states: Encoded,
     pub(super) depth: u64,
-    pub(super) cursor: AtomicUsize,
-    pub(super) earliest_fail: AtomicUsize,
-    pub(super) results: Vec<Mutex<Option<InvResult>>>,
-}
-
-impl InvJob {
-    pub(super) fn finish(&self, idx: usize, result: InvResult) {
-        *self.results[idx].lock().expect("inv result slot") = Some(result);
-    }
-
-    /// Records a result no worker looks past
-    pub(super) fn fail_at(&self, idx: usize, result: InvResult) {
-        self.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-        self.finish(idx, result);
-    }
-}
-
-pub(super) struct PoolState {
-    pub(super) epoch: u64,
-    pub(super) shutdown: bool,
-    pub(super) worker_panicked: bool,
-    pub(super) job: Option<Arc<Job>>,
-    pub(super) remaining: usize,
-    pub(super) participants: usize,
-    pub(super) init_failed: bool,
-    pub(super) init_remaining: usize,
-}
-
-pub(super) struct Shared {
-    pub(super) mu: Mutex<PoolState>,
-    pub(super) cv_workers: Condvar,
-    pub(super) cv_done: Condvar,
-}
-
-/// Ensures any unexpected panic on a worker thread wakes the coordinator cleanly instead of
-/// deadlocking on `cv_done`.
-pub(super) struct PanicGuard<'a> {
-    pub(super) shared: &'a Shared,
-    pub(super) armed: bool,
-}
-
-impl Drop for PanicGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.worker_panicked = true;
-            st.shutdown = true;
-            st.remaining = 0;
-            st.init_failed = true;
-            st.init_remaining = 0;
-            self.shared.cv_workers.notify_all();
-            self.shared.cv_done.notify_all();
-        }
-    }
+    pub(super) board: Board<(), InvResult>,
 }
 
 pub(crate) struct ParPool {
-    shared: Arc<Shared>,
-    handles: Vec<JoinHandle<()>>,
+    crew: Crew<Job>,
     pub(crate) base_atoms: Vec<Atom>,
     pub(crate) base_ranked: usize,
     spare: RefCell<Spare>,
@@ -280,84 +202,23 @@ impl ParPool {
             deadline,
             denials: m.authority.worker_denials(),
         });
-        let shared = Arc::new(Shared {
-            mu: Mutex::new(PoolState {
-                epoch: 0,
-                shutdown: false,
-                worker_panicked: false,
-                job: None,
-                remaining: 0,
-                participants: 0,
-                init_failed: false,
-                init_remaining: workers,
-            }),
-            cv_workers: Condvar::new(),
-            cv_done: Condvar::new(),
-        });
-
-        let mut handles = Vec::with_capacity(workers);
         // a worker numbers any node it builds as the search that started it does
         let space = IdSpace::current();
-        for w in 0..workers {
-            let shared_w = Arc::clone(&shared);
-            let init_w = Arc::clone(&init);
-            let builder = std::thread::Builder::new()
-                .name(format!("warpspec-interp-w{w}"))
-                .stack_size(WORKER_STACK);
-            match builder.spawn(move || space.enter(|| worker_main(shared_w, init_w))) {
-                Ok(h) => handles.push(h),
-                Err(_) => {
-                    let mut st = shared.mu.lock().expect("pool mutex");
-                    st.shutdown = true;
-                    st.init_failed = true;
-                    shared.cv_workers.notify_all();
-                    drop(st);
-                    for h in handles {
-                        let _ = h.join();
-                    }
-                    return None;
-                }
-            }
-        }
-
-        let handles = finish_init(&shared, handles)?;
+        let crew = Crew::start(workers, |worker, seat| {
+            let init = Arc::clone(&init);
+            std::thread::Builder::new()
+                .name(format!("warpspec-interp-w{worker}"))
+                .stack_size(WORKER_STACK)
+                .spawn(move || space.enter(|| worker_main(seat, &init)))
+        })?;
 
         Some(Self {
-            shared,
-            handles,
+            crew,
             base_atoms,
             base_ranked,
             spare: RefCell::default(),
             dispatch: m.search.dispatch.clone(),
         })
-    }
-
-    fn dispatch(&self, job: Arc<Job>) -> R<()> {
-        let mut st = self.shared.mu.lock().expect("pool mutex");
-        if st.worker_panicked {
-            return Err(Fault::unsupported(
-                "a parallel interpreter worker panicked, which is a bug in it",
-            ));
-        }
-        st.job = Some(job);
-        st.remaining = self.handles.len();
-        st.participants = 0;
-        st.epoch += 1;
-        self.shared.cv_workers.notify_all();
-        while st.remaining > 0 && !st.shutdown {
-            st = self.shared.cv_done.wait(st).expect("pool mutex");
-        }
-        st.job = None;
-        self.dispatch.update(|mut tally| {
-            tally.record(st.participants);
-            tally
-        });
-        if st.worker_panicked {
-            return Err(Fault::unsupported(
-                "a parallel interpreter worker panicked, which is a bug in it",
-            ));
-        }
-        Ok(())
     }
 
     /// Room for a window's states
@@ -394,58 +255,57 @@ impl ParPool {
         out
     }
 
-    /// Runs `job` on every worker, which leave it once they finish
-    fn finish(&self, job: Job) -> R<Job> {
+    /// Runs `job`, which `on` gives the workers, and takes it back once each is done with it
+    fn run<J>(&self, job: J, on: fn(Arc<J>) -> Job) -> R<J> {
         let job = Arc::new(job);
-        self.dispatch(Arc::clone(&job))?;
+        let took = self.crew.run(on(Arc::clone(&job)))?;
+        self.dispatch.update(|mut tally| {
+            tally.record(took);
+            tally
+        });
         Arc::into_inner(job).ok_or_else(|| Fault::Internal("a worker kept its job".into()))
     }
 
+    /// What the workers made of each parent, in order, up to the first the search stops at, or
+    /// None where they hand back a parent the search would reach. No result is missing: a
+    /// parent before the stop with none is an internal fault
     pub(crate) fn expand_window(
         &self,
         parents: Encoded,
         depth: u64,
         judging: Judging,
-    ) -> R<Vec<Option<ParentResult>>> {
-        let waiting = || Mutex::new(Parent::Waiting(self.successors()));
-        let results = parents.ranges.iter().map(|_| waiting()).collect();
-        let Job::Expand(job) = self.finish(Job::Expand(ExpandJob {
+    ) -> R<Option<Vec<Option<ParentResult>>>> {
+        let board = Board::new(parents.ranges.iter().map(|_| self.successors()));
+        let job = ExpandJob {
             parents,
             depth,
             judging,
-            cursor: AtomicUsize::new(0),
-            earliest_stop: AtomicUsize::new(usize::MAX),
-            results,
-        }))?
-        else {
-            unreachable!();
+            board,
         };
+        let job = self.run(job, Job::Expand)?;
         self.reuse_states(job.parents);
-        let result = |slot: Mutex<Parent>| match slot.into_inner().expect("result mutex") {
-            Parent::Expanded(result) => Some(result),
-            Parent::Waiting(out) => {
-                self.reuse(out);
-                None
-            }
-        };
-        Ok(job.results.into_iter().map(result).collect())
+        let (done, unused) = job.board.into_results().whole()?;
+        for out in unused {
+            self.reuse(out);
+        }
+        let expanded: Result<_, HandBack> =
+            done.into_iter().map(|parent| parent.map(Some)).collect();
+        Ok(expanded.ok())
     }
 
+    /// What the invariants gave on each state, in order, up to the first that does not pass.
+    /// None of these is missing, as in [`Self::expand_window`]
     pub(crate) fn check_invs(&self, states: Encoded, depth: u64) -> R<Vec<Option<InvResult>>> {
-        let results = states.ranges.iter().map(|_| Mutex::new(None)).collect();
-        let Job::CheckInvs(job) = self.finish(Job::CheckInvs(InvJob {
+        let board = Board::new(states.ranges.iter().map(|_| ()));
+        let job = InvJob {
             states,
             depth,
-            cursor: AtomicUsize::new(0),
-            earliest_fail: AtomicUsize::new(usize::MAX),
-            results,
-        }))?
-        else {
-            unreachable!();
+            board,
         };
+        let job = self.run(job, Job::CheckInvs)?;
         self.reuse_states(job.states);
-        let result = |slot: Mutex<_>| slot.into_inner().expect("result mutex");
-        Ok(job.results.into_iter().map(result).collect())
+        let (done, _) = job.board.into_results().whole()?;
+        Ok(done.into_iter().map(Some).collect())
     }
 }
 
@@ -486,32 +346,34 @@ impl ParPool {
                 break;
             }
         }
-        let results = encoded.ranges.iter().map(|_| Mutex::new(None)).collect();
-        let Job::Init(job) = self.finish(Job::Init(InitJob {
+        let board = Board::new(encoded.ranges.iter().map(|_| ()));
+        let job = InitJob {
             members: encoded,
             check_invs,
-            cursor: AtomicUsize::new(0),
-            last: AtomicUsize::new(usize::MAX),
             bytes: AtomicUsize::new(0),
-            results,
-        }))?
-        else {
-            unreachable!();
+            board,
         };
+        let job = self.run(job, Job::Init)?;
         self.reuse_states(job.members);
+        let results = job.board.into_results();
+        // no worker's walk of Init reached a member that is missing, so this thread walks it
+        let mut then = match results.missing {
+            Some(_) => WindowEnd::HandBack,
+            None => WindowEnd::Continue,
+        };
         let mut done = Vec::new();
-        for slot in job.results {
-            let (buf, states) = match slot.into_inner().expect("init result slot") {
-                Some(InitMember::States { buf, states }) => (buf, states),
-                Some(InitMember::GiveUp) => {
-                    return Ok(Window {
-                        done,
-                        then: WindowEnd::HandBack,
-                    });
+        for member in results.done {
+            let (buf, states) = match member {
+                InitMember::States { buf, states } => (buf, states),
+                InitMember::GiveUp => {
+                    then = WindowEnd::HandBack;
+                    break;
                 }
-                // deferred or claimed by no worker, so it and every later member wait for the
-                // next window
-                Some(InitMember::Deferred) | None => break,
+                // it and every later member wait for the next window
+                InitMember::Deferred => {
+                    then = WindowEnd::Continue;
+                    break;
+                }
             };
             let mut decoded = Vec::with_capacity(states.len());
             for (range, invariants_hold) in states {
@@ -530,54 +392,7 @@ impl ParPool {
             }
             done.push(decoded);
         }
-        Ok(Window {
-            done,
-            then: WindowEnd::Continue,
-        })
-    }
-}
-
-impl Drop for ParPool {
-    fn drop(&mut self) {
-        {
-            let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.shutdown = true;
-            self.shared.cv_workers.notify_all();
-        }
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
-    }
-}
-
-fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<JoinHandle<()>>> {
-    let mut st = shared.mu.lock().expect("pool mutex");
-    while st.init_remaining > 0 {
-        st = shared.cv_done.wait(st).expect("pool mutex");
-    }
-    let failed = st.init_failed;
-    if failed {
-        st.shutdown = true;
-        shared.cv_workers.notify_all();
-    }
-    drop(st);
-    if failed {
-        for h in handles {
-            let _ = h.join();
-        }
-        return None;
-    }
-    Some(handles)
-}
-
-pub(super) fn mark_init(shared: &Shared, failed: bool) {
-    let mut st = shared.mu.lock().expect("pool mutex");
-    if failed {
-        st.init_failed = true;
-    }
-    st.init_remaining = st.init_remaining.saturating_sub(1);
-    if st.init_remaining == 0 {
-        shared.cv_done.notify_one();
+        Ok(Window { done, then })
     }
 }
 
@@ -594,8 +409,6 @@ mod tests {
     use super::*;
     use crate::check::Breach;
     use crate::value::Cutoff;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     #[test]
     fn workers_keep_the_coordinators_invariant_indices() {
@@ -662,7 +475,6 @@ Zero == x = 0
             None,
         )
         .unwrap();
-        assert_eq!(pool.handles.len(), 4);
         let mut states = pool.encoded();
         for i in [0, 1] {
             states.ranges.push(encode_state(
@@ -729,7 +541,6 @@ Next == UNCHANGED x
             None,
         )
         .unwrap();
-        assert_eq!(pool.handles.len(), 4);
         // send the choice directly to Claims::next so the serial prefix cannot finish it
         let members = [0, 1, 2].map(Value::Int);
         let window = pool.init_window(&m, &prog, &members, false).unwrap();
@@ -796,65 +607,8 @@ Next == UNCHANGED x
                 &Limits::default(),
                 None,
             );
-            assert_eq!(pool.map(|p| p.handles.len()), Some(2), "{sy} {extra}");
+            assert!(pool.is_some(), "{sy} {extra}");
         }
         std::fs::remove_dir_all(&dir).expect("remove the spec directory");
-    }
-
-    #[test]
-    fn finish_init_joins_peers_when_a_worker_panics() {
-        let shared = Arc::new(Shared {
-            mu: Mutex::new(PoolState {
-                epoch: 0,
-                shutdown: false,
-                worker_panicked: false,
-                job: None,
-                remaining: 0,
-                participants: 0,
-                init_failed: false,
-                init_remaining: 2,
-            }),
-            cv_workers: Condvar::new(),
-            cv_done: Condvar::new(),
-        });
-
-        let peer_done = Arc::new(AtomicBool::new(false));
-        let peer_started = Arc::new(std::sync::Barrier::new(2));
-
-        let shared_panic = Arc::clone(&shared);
-        let barrier_panic = Arc::clone(&peer_started);
-        let h_panic = std::thread::spawn(move || {
-            let _guard = PanicGuard {
-                shared: &shared_panic,
-                armed: true,
-            };
-            barrier_panic.wait();
-            panic!("simulated worker init panic");
-        });
-
-        let shared_peer = Arc::clone(&shared);
-        let barrier_peer = Arc::clone(&peer_started);
-        let done = Arc::clone(&peer_done);
-        let h_peer = std::thread::spawn(move || {
-            barrier_peer.wait();
-            // Wait until the panicking worker's PanicGuard has woken finish_init.
-            {
-                let mut st = shared_peer.mu.lock().expect("pool mutex");
-                while !st.init_failed {
-                    st = shared_peer.cv_workers.wait(st).expect("pool mutex");
-                }
-            }
-            // a pool that returned before joining would miss this
-            std::thread::sleep(Duration::from_millis(30));
-            done.store(true, Ordering::SeqCst);
-            mark_init(&shared_peer, false);
-        });
-
-        let out = finish_init(&shared, vec![h_panic, h_peer]);
-        assert!(out.is_none(), "init must fail when a worker panics");
-        assert!(
-            peer_done.load(Ordering::SeqCst),
-            "the pool returned before its peer worker finished"
-        );
     }
 }

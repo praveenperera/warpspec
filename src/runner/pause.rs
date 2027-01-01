@@ -4,8 +4,82 @@
 //! second Ctrl-C stops it at once. On Linux the runner also pauses if this process dies. On
 //! Windows the console sends Ctrl-C to both processes, so this one only ignores it
 
-/// Restores the previous signal handling when the runner has exited
-pub struct Guard(());
+use std::io;
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// A runner that pauses on the signals this process gets. Dropping it kills and reaps one that
+/// has not exited, and then puts back the signal handling this process had
+pub struct PausableChild {
+    child: Child,
+    /// Given back once the runner is reaped
+    _signals: Held,
+}
+
+impl PausableChild {
+    /// Starts `cmd`. A signal that comes before the runner has its pid reaches it once it does
+    pub fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        let signals = Held::take();
+        imp::own_group(cmd);
+        let child = cmd.spawn()?;
+        signals.forward_to(&child);
+        Ok(Self {
+            child,
+            _signals: signals,
+        })
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+}
+
+impl Drop for PausableChild {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Ctrl-C and SIGTERM held for one runner, until this drops. Signal handling belongs to the
+/// whole process, so a second runner waits for the first to give it up
+struct Held {
+    replaced: imp::Handlers,
+    _only: MutexGuard<'static, ()>,
+}
+
+static ONLY: Mutex<()> = Mutex::new(());
+
+impl Held {
+    fn take() -> Self {
+        let only = ONLY.lock().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            replaced: imp::install(),
+            _only: only,
+        }
+    }
+
+    /// Passes the signals this process gets on to `child`
+    fn forward_to(&self, child: &Child) {
+        imp::forward_to(child.id());
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        imp::restore(&self.replaced);
+    }
+}
 
 /// What the first Ctrl-C prints while the runner pauses, and what a second prints as the
 /// runner stops at once
@@ -31,15 +105,17 @@ fn notice() -> &'static str {
 mod imp {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
     /// A signal that came before the runner's pid was known, to pass on once it is
     static PENDING: AtomicI32 = AtomicI32::new(0);
-    /// The SIGINT and SIGTERM handlers `install` replaced, which `restore` puts back
-    static SAVED: Mutex<Option<[libc::sigaction; 2]>> = Mutex::new(None);
-    const HELD: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
+
+    /// What [`install`] replaced, which [`restore`] puts back
+    pub struct Handlers {
+        pub int: libc::sigaction,
+        pub term: libc::sigaction,
+    }
 
     extern "C" fn on_int(sig: libc::c_int) {
         let msg = super::notice().as_bytes();
@@ -71,18 +147,17 @@ mod imp {
         }
     }
 
-    pub fn install() {
+    pub fn install() -> Handlers {
         super::SEEN.store(false, Ordering::SeqCst);
         CHILD.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
-        let saved = [
-            set_handler(libc::SIGINT, on_int),
-            set_handler(libc::SIGTERM, pass_on),
-        ];
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
+        Handlers {
+            int: set_handler(libc::SIGINT, on_int),
+            term: set_handler(libc::SIGTERM, pass_on),
+        }
     }
 
-    pub fn child(pid: u32) {
+    pub fn forward_to(pid: u32) {
         let pid = i32::try_from(pid).unwrap_or(0);
         CHILD.store(pid, Ordering::SeqCst);
         let sig = PENDING.swap(0, Ordering::SeqCst);
@@ -92,6 +167,7 @@ mod imp {
         }
     }
 
+    /// Starts `cmd` in a process group of its own, so that only this process signals it
     pub fn own_group(cmd: &mut Command) {
         // in its own process group the runner hears of a signal only from this process,
         // whether the terminal sent it to the foreground group or a script to this pid alone
@@ -128,15 +204,12 @@ mod imp {
         }
     }
 
-    pub fn restore() {
+    pub fn restore(Handlers { int, term }: &Handlers) {
         CHILD.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
-        let Some(saved) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
-        };
-        for (sig, old) in HELD.iter().zip(&saved) {
+        for (sig, old) in [(libc::SIGINT, int), (libc::SIGTERM, term)] {
             // SAFETY: `old` is a disposition sigaction gave back
-            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
+            unsafe { libc::sigaction(sig, old, std::ptr::null_mut()) };
         }
     }
 }
@@ -157,17 +230,20 @@ mod imp {
         ours.into()
     }
 
-    pub fn install() {
+    pub struct Handlers;
+
+    pub fn install() -> Handlers {
         super::SEEN.store(false, Ordering::SeqCst);
         // SAFETY: the handler reads only its argument and writes to stderr
         unsafe { SetConsoleCtrlHandler(Some(ignore), 1) };
+        Handlers
     }
 
-    pub fn child(_pid: u32) {}
+    pub fn forward_to(_pid: u32) {}
 
     pub fn own_group(_cmd: &mut std::process::Command) {}
 
-    pub fn restore() {
+    pub fn restore(Handlers: &Handlers) {
         // SAFETY: removes the handler `install` added
         unsafe { SetConsoleCtrlHandler(Some(ignore), 0) };
     }
@@ -175,44 +251,24 @@ mod imp {
 
 #[cfg(not(any(unix, windows)))]
 mod imp {
-    pub fn install() {}
+    pub struct Handlers;
 
-    pub fn child(_pid: u32) {}
+    pub fn install() -> Handlers {
+        Handlers
+    }
+
+    pub fn forward_to(_pid: u32) {}
 
     pub fn own_group(_cmd: &mut std::process::Command) {}
 
-    pub fn restore() {}
-}
-
-/// Holds Ctrl-C and SIGTERM for a runner about to start, until the guard drops
-pub fn hold() -> Guard {
-    imp::install();
-    Guard(())
-}
-
-impl Guard {
-    /// Passes the signals this process gets on to the runner `pid`
-    pub fn forward_to(&self, pid: u32) {
-        imp::child(pid);
-    }
-}
-
-/// Starts the runner `cmd` in a process group of its own, so that only this process signals it
-pub fn own_group(cmd: &mut std::process::Command) {
-    imp::own_group(cmd);
-}
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        imp::restore();
-    }
+    pub fn restore(Handlers: &Handlers) {}
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{hold, own_group};
+    use super::{Held, PausableChild, imp::own_group};
     use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -269,29 +325,42 @@ int main(void) {
 }
 "#;
 
-    struct ReapChild(Option<Child>);
-
-    impl ReapChild {
-        fn new(child: Child) -> Self {
-            Self(Some(child))
-        }
-
-        fn as_mut(&mut self) -> &mut Child {
-            self.0.as_mut().expect("child still owned")
-        }
-
-        fn wait(mut self) -> std::process::ExitStatus {
-            self.0.take().expect("child still owned").wait().unwrap()
+    fn handler_of(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: a null new action only reads the current one into `old`
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut old), 0);
+            old.sa_sigaction
         }
     }
 
-    impl Drop for ReapChild {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+    #[test]
+    fn a_dropped_runner_is_reaped_before_the_handlers_go_back() {
+        let only = || [libc::SIGINT, libc::SIGTERM].map(handler_of);
+        // another test may hold the signals, which this one waits for
+        let before = {
+            let held = Held::take();
+            [
+                held.replaced.int.sa_sigaction,
+                held.replaced.term.sa_sigaction,
+            ]
+        };
+        let child = PausableChild::spawn(Command::new("sleep").arg("600")).unwrap();
+        let pid = i32::try_from(child.child.id()).unwrap();
+        assert!(only().iter().zip(&before).all(|(now, old)| now != old));
+        drop(child);
+        // SAFETY: signal 0 only asks whether the process exists
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+
+        assert!(PausableChild::spawn(&mut Command::new("/nonexistent/runner")).is_err());
+        let held = Held::take();
+        assert_eq!(
+            [
+                held.replaced.int.sa_sigaction,
+                held.replaced.term.sa_sigaction
+            ],
+            before
+        );
     }
 
     #[test]
@@ -313,9 +382,9 @@ int main(void) {
             String::from_utf8_lossy(&compile.stderr)
         );
 
-        let guard = hold();
+        let signals = Held::take();
         // raise SIGTERM before spawn so it is saved in PENDING and forwarded by forward_to
-        // SAFETY: hold() installed the parent SIGTERM handler above
+        // SAFETY: Held::take() installed the parent SIGTERM handler above
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
 
         let mut cmd = Command::new(&bin);
@@ -324,10 +393,13 @@ int main(void) {
             .stderr(Stdio::piped());
         own_group(&mut cmd);
 
-        let mut child = ReapChild::new(cmd.spawn().unwrap());
-        let child_pid = child.as_mut().id();
-        let stdout = child.as_mut().stdout.take().unwrap();
-        let stdin = child.as_mut().stdin.take().unwrap();
+        // the steps of PausableChild::spawn, with the child running before it is forwarded to
+        let mut child = PausableChild {
+            child: cmd.spawn().unwrap(),
+            _signals: signals,
+        };
+        let stdout = child.take_stdout().unwrap();
+        let stdin = child.child.stdin.take().unwrap();
 
         // wait until child has exec'd and confirmed SIG_DFL is still active
         let (tx, rx) = mpsc::channel();
@@ -361,10 +433,10 @@ int main(void) {
         }
 
         // forward saved SIGTERM before the child installs any handler, then release stdin
-        guard.forward_to(child_pid);
+        child._signals.forward_to(&child.child);
         drop(stdin);
 
-        let status = child.wait();
+        let status = child.wait().unwrap();
         let _ = reader_thread.join();
         assert!(
             status.success(),

@@ -3,16 +3,17 @@
 
 use super::{
     Store,
-    entry::{EntryFile, StagedEntry},
+    entry::{Encoded, EntryFile},
     frame::{self, Frame},
     key::{self, Key},
-    lease::SharedLayout,
+    lease::{Published, SharedLayout},
     lookup::{WarmLookup, load_warm_jit},
     meta::cached_request,
     model::WarmJit,
     policy, resolve,
 };
 use crate::{install::Pinned, request::Cache};
+use color_eyre::eyre::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -54,10 +55,10 @@ pub(crate) struct LoadedWarmStartup {
 
 impl WarmStartupMeta {
     /// None when the entry is too large to keep
-    fn encode(&self, source_key: &Key, code_key: &Key) -> Option<Vec<u8>> {
+    fn encode<'k>(&self, source_key: &'k Key, code_key: &Key) -> Option<Encoded<'k>> {
         let payload = serde_json::to_vec(self).ok()?;
-        let encoded = Frame::Warm(code_key).encode(source_key, &payload).ok()?;
-        EntryFile::Warm.admits(&encoded).then_some(encoded)
+        let framed = Frame::Warm(code_key).encode(source_key, &payload).ok()?;
+        EntryFile::Warm.encoded(source_key, framed)
     }
 
     /// The entry and the key of its code image, none when `bytes` are damaged or name another
@@ -107,6 +108,7 @@ impl Store {
         ) else {
             return;
         };
+        meta.code_key = code_key.to_string();
         meta.modules = deps
             .files
             .iter()
@@ -116,30 +118,22 @@ impl Store {
         let Some(encoded) = meta.encode(&source_key, code_key) else {
             return;
         };
-        if publish(&self.root, &source_key, &encoded) {
-            self.limits.trim(&self.root);
+        let Ok(layout) = SharedLayout::hold(&self.root) else {
+            return;
+        };
+        let holds_it = EntryFile::Warm
+            .read(&self.root, &source_key)
+            .is_ok_and(|existing| existing == encoded.bytes());
+        if holds_it {
+            EntryFile::Warm.touch(&layout, &source_key);
+        } else if publish(&layout, &encoded).is_ok() {
+            self.limits.trim(layout.release());
         }
     }
 }
 
-/// Publishes `encoded` unless the cache holds exactly it already. Whether this wrote it
-fn publish(root: &Path, source_key: &Key, encoded: &[u8]) -> bool {
-    let Ok(layout) = SharedLayout::hold(root) else {
-        return false;
-    };
-    if EntryFile::Warm
-        .read(root, source_key)
-        .is_ok_and(|existing| existing == encoded)
-    {
-        EntryFile::Warm.touch(&layout, source_key);
-        return false;
-    }
-    let Ok(staged) = EntryFile::Warm.stage(&layout, source_key, encoded) else {
-        return false;
-    };
-    layout
-        .publish_permit()
-        .is_ok_and(|permit| permit.publish(StagedEntry::Warm(staged)).is_ok())
+fn publish(layout: &SharedLayout, encoded: &Encoded<'_>) -> Result<Published> {
+    Ok(layout.publish_permit()?.stage(encoded)?.publish()?)
 }
 
 /// Probes `v1/warm/` for a verified pure-startup entry matching `spec`, `cfg`, `options`, and
@@ -155,7 +149,7 @@ pub(crate) fn load_warm_startup(
     require_traced_for_walk: bool,
 ) -> Option<LoadedWarmStartup> {
     let (dir, limits) = policy::configured(cache)?;
-    if flags.max_code_bytes.is_some() || !limits.keeps_images() {
+    if !limits.serves_images(flags) {
         return None;
     }
     let root = resolve(dir).ok()?;

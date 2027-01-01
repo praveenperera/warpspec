@@ -291,14 +291,42 @@ impl Stage {
         self.frontier = Some((out.finish()?, states));
         Ok(())
     }
+
+    /// Everything a checkpoint holds, once each part was written
+    fn finish(self) -> Result<Staged> {
+        let missing = |part| eyre!("checker error: a checkpoint without its {part}");
+        let (visited, visited_buckets) = self.visited.ok_or_else(|| missing("visited set"))?;
+        let (frontier, states) = self.frontier.ok_or_else(|| missing("frontier"))?;
+        let lineage = self.lineage.ok_or_else(|| missing("lineage log"))?;
+        Ok(Staged { visited, visited_buckets, lineage, frontier, states })
+    }
+}
+
+/// The data files of a checkpoint about to be committed
+struct Staged {
+    visited: Entry,
+    visited_buckets: Option<u64>,
+    lineage: Entry,
+    frontier: Entry,
+    states: u64,
+}
+
+/// The checkpoint a directory's manifest names
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Committed {
+    seq: u64,
+    depth: u64,
+}
+
+/// The name of the data directory of save `seq`
+fn data_name(seq: u64) -> String {
+    format!("ckpt-{seq}")
 }
 
 /// A committed checkpoint, read back for `--recover`
 pub(crate) struct Loaded {
     /// The directory `--recover` named
     from: PathBuf,
-    /// The committed data directory's name in `from`
-    name: String,
     data: PathBuf,
     seq: u64,
     pub(crate) tot: Totals,
@@ -401,14 +429,6 @@ impl Loaded {
     }
 }
 
-/// What a level boundary does
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
-    Go,
-    Save,
-    Pause,
-}
-
 /// Outcome of a checkpoint level boundary
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Boundary {
@@ -427,9 +447,9 @@ pub(crate) struct Session {
     interval: Duration,
     last: Instant,
     started: Instant,
-    seq: u64,
-    /// The depth of the checkpoint `dir` holds when this run saved it or resumed from it
-    saved_depth: Option<u64>,
+    /// What `dir` holds, saved by this run or resumed from. The next save takes the next number,
+    /// so it never touches the data of this one
+    committed: Option<Committed>,
     pause_at: Option<u64>,
     saves: u64,
     save_s: f64,
@@ -442,8 +462,6 @@ pub(crate) struct Session {
     /// `--recover`'s directory and depth, for the report
     resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
-    /// The data directory `dir/manifest.json` names, which no save may touch
-    committed: Option<String>,
     /// `dir/lock`, and `--recover`'s when it is another directory, held for the whole run
     _locks: Vec<File>,
     /// Restores the caller's SIGINT and SIGTERM handlers when the session ends
@@ -606,12 +624,6 @@ fn rename(from: &Path, to: &Path, dir: &Path) -> Result<()> {
     }
 }
 
-/// Whether `name` is one the checkpoint's saves write: `ckpt-<seq>` or `ckpt-<seq>.tmp`
-fn ours(name: &str) -> bool {
-    let seq = name.strip_prefix("ckpt-").map(|s| s.strip_suffix(".tmp").unwrap_or(s));
-    seq.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// Takes `dir/lock` for this run, creating `dir` and any missing parents durably
 fn lock(dir: &Path, flag: &str) -> Result<File> {
     let made = |e: std::io::Error| eyre!("{flag} {}: {e}", dir.display());
@@ -746,7 +758,7 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
             widest: t.widest_level,
         };
         let data = body.data.as_str();
-        if !ours(data) || data.ends_with(".tmp") {
+        if data != data_name(body.seq) {
             return None;
         }
         let [visited_v] = body.visited.as_slice() else {
@@ -759,7 +771,6 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         let f = &body.frontier;
         Some(Loaded {
             from: dir.to_path_buf(),
-            name: data.to_string(),
             data: dir.join(data),
             seq: body.seq,
             tot,
@@ -892,7 +903,8 @@ impl Session {
 
             // a new checkpoint goes in a directory of its own, so no save removes another's file;
             // a first save that never committed leaves only names the next first save replaces
-            let first = [LOCK, "ckpt-0", "ckpt-0.tmp", "manifest.json.tmp"];
+            let (data, manifest) = (data_name(0), format!("{MANIFEST}.tmp"));
+            let first = [LOCK, &data, &format!("{data}.tmp"), &manifest];
             let other = fs::read_dir(&dir)?.flatten().map(|e| e.file_name()).find(|n| !first.iter().any(|f| n == f));
             if let Some(n) = other {
                 bail!("--checkpoint {}: the directory holds {} already; checkpoints go in a new or empty directory", dir.display(), n.to_string_lossy());
@@ -904,18 +916,14 @@ impl Session {
             Err(_) => None,
         };
         let now = Instant::now();
-        let (seq, saved_depth, committed) = match (&resume, same) {
-            (Some(l), true) => (l.seq.checked_add(1).ok_or_else(|| eyre!("checkpoint sequence overflow"))?, Some(l.tot.depth), Some(l.name.clone())),
-            _ => (0, None, None),
-        };
+        let committed = resume.as_ref().filter(|_| same).map(|l| Committed { seq: l.seq, depth: l.tot.depth });
         Ok(Some(Self {
             dir,
             report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
             started: now,
-            seq,
-            saved_depth,
+            committed,
             pause_at,
             saves: 0,
             save_s: 0.0,
@@ -925,7 +933,6 @@ impl Session {
             resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
-            committed,
             _locks: locks,
             _signals: signals,
         }))
@@ -936,36 +943,30 @@ impl Session {
         self.resume.take()
     }
 
-    /// What the level boundary at `depth` does: pause when a signal or the testing hook asks,
-    /// else save once the interval has passed since the last save
-    fn step(&self, depth: u64) -> Step {
-        if PAUSE.load(Ordering::SeqCst) || self.pause_at.is_some_and(|d| depth >= d) {
-            Step::Pause
-        } else if self.last.elapsed() >= self.interval && self.saved_depth != Some(depth) {
-            Step::Save
-        } else {
-            Step::Go
-        }
+    /// Whether a signal or the testing hook asks the run to pause at `depth`
+    fn is_asked_to_pause(&self, depth: u64) -> bool {
+        PAUSE.load(Ordering::SeqCst) || self.pause_at.is_some_and(|d| depth >= d)
     }
 
-    /// At the boundary before the level at `depth` (`tot.depth`) expands: saves when the step
-    /// says to, writing the visited set and the frontier through `write`
+    /// At the boundary before the level at `tot.depth` expands: saves when the run is asked to
+    /// pause or the interval has passed since the last save, unless `dir` holds this boundary
+    /// already, writing the visited set and the frontier through `write`
     pub(crate) fn boundary(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Boundary> {
         let mut write = Some(write);
         self.boundary_dyn(tot, &mut |stage| write.take().expect("checkpoint write runs once")(stage))
     }
 
     fn boundary_dyn(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Boundary> {
-        let step = self.step(tot.depth);
-        if step == Step::Go || self.saved_depth == Some(tot.depth) {
-            return Ok(if step == Step::Pause { Boundary::Pause } else { Boundary::Continue });
+        if self.committed.is_none_or(|c| c.depth != tot.depth) {
+            if !self.is_asked_to_pause(tot.depth) && self.last.elapsed() < self.interval {
+                return Ok(Boundary::Continue);
+            }
+            if let Some(why) = self.save(tot, write)? {
+                return Ok(Boundary::Unanswered(why));
+            }
         }
-
-        if let Some(why) = self.save(tot, write)? {
-            return Ok(Boundary::Unanswered(why));
-        }
-        // a signal that came during the save pauses here, on the checkpoint just written
-        Ok(if step == Step::Pause || PAUSE.load(Ordering::SeqCst) { Boundary::Pause } else { Boundary::Continue })
+        // a signal that came during the save pauses here too, on the checkpoint just written
+        Ok(if self.is_asked_to_pause(tot.depth) { Boundary::Pause } else { Boundary::Continue })
     }
 
     fn save(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
@@ -973,10 +974,11 @@ impl Session {
             return Ok(Some(why));
         }
         let t = Instant::now();
-        let name = format!("ckpt-{}", self.seq);
-        if self.committed.as_deref() == Some(name.as_str()) {
-            bail!("checker error: checkpoint {name} would replace the committed one");
-        }
+        let seq = match self.committed {
+            Some(last) => last.seq.checked_add(1).ok_or_else(|| eyre!("checkpoint sequence overflow"))?,
+            None => 0,
+        };
+        let name = data_name(seq);
 
         // what an interrupted save left under this save's names was never committed
         let (tmp, data) = (self.dir.join(format!("{name}.tmp")), self.dir.join(&name));
@@ -989,9 +991,7 @@ impl Session {
         fs::create_dir(&tmp).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
         let mut st = Stage { dir: tmp.clone(), visited: None, lineage: None, frontier: None, words: self.words };
         write(&mut st)?;
-        let (visited, visited_buckets) = st.visited.take().ok_or_else(|| eyre!("checker error: a checkpoint without its visited set"))?;
-        let lineage = st.lineage.take().ok_or_else(|| eyre!("checker error: a checkpoint without its lineage log"))?;
-        let (frontier, states) = st.frontier.take().ok_or_else(|| eyre!("checker error: a checkpoint without its frontier"))?;
+        let Staged { visited, visited_buckets, lineage, frontier, states } = st.finish()?;
         // the saved states name values by handle, so the arena goes with them; at a level
         // boundary no thread interns
         let arena = match self.intern {
@@ -1020,8 +1020,8 @@ impl Session {
             vis["buckets"] = json!(nb);
         }
         let mut manifest = serde_json::to_value(CheckpointManifest {
-            format: FORMAT.into(), version: VERSION, seq: self.seq,
-            data: name.clone().try_into().expect("checkpoint directory"), mode: None,
+            format: FORMAT.into(), version: VERSION, seq,
+            data: name.try_into().expect("checkpoint directory"), mode: None,
             identity: self.identity.clone(),
             totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
             visited: vec![vis],
@@ -1039,13 +1039,11 @@ impl Session {
         rename(&next, &self.dir.join(MANIFEST), &self.dir)?;
         // the new manifest is on disk, so the data the last one named is stale; nothing else
         // here is removed, as a save knows only the names it wrote
-        if let Some(old) = self.committed.replace(name) {
-            let _ = fs::remove_dir_all(self.dir.join(old));
+        if let Some(old) = self.committed.replace(Committed { seq, depth: tot.depth }) {
+            let _ = fs::remove_dir_all(self.dir.join(data_name(old.seq)));
         }
 
-        self.seq = self.seq.checked_add(1).ok_or_else(|| eyre!("checkpoint sequence overflow"))?;
         self.saves += 1;
-        self.saved_depth = Some(tot.depth);
         self.last = Instant::now();
         self.save_s += t.elapsed().as_secs_f64();
         Ok(None)
@@ -1053,14 +1051,14 @@ impl Session {
 
     /// Sequence of the last committed save
     pub(crate) fn sequence(&self) -> Result<u64> {
-        self.seq.checked_sub(1).ok_or_else(|| eyre!("pause without a checkpoint"))
+        self.committed.map(|c| c.seq).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
     /// The checkpointing report of a search that ended with its visited set in `index`
     pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
-            depth: self.saved_depth, mode: Some(mode(index).into()),
+            depth: self.committed.map(|c| c.depth), mode: Some(mode(index).into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
