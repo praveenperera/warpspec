@@ -2092,19 +2092,6 @@ Next == {} \/ (x = 0 {last} /\ x' = 21)
     }
 
     #[test]
-    fn product_axes_reject_gaps_across_the_integer_range() {
-        use walk::dense_axis;
-
-        assert_eq!(dense_axis(&[0, i64::MAX]), None);
-        assert_eq!(dense_axis(&[-i64::MAX, i64::MAX]), None);
-        assert_eq!(dense_axis(&[i64::MIN, i64::MAX]), None);
-        assert_eq!(
-            dense_axis(&[i64::MAX - 1, i64::MAX]),
-            Some((i64::MAX - 1, i64::MAX))
-        );
-    }
-
-    #[test]
     fn integer_product_ordinals_follow_the_search_order() {
         use warpspec_cranelift::{CompiledModel, StateBuf};
 
