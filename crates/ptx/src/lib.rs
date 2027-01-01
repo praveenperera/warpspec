@@ -17,6 +17,8 @@
 //! release build panics on traps; a 128-bit integer is a pair of 64-bit registers ([`wide`]).
 //! What the translation does not cover fails with a [`Blocker`] before anything runs
 
+#![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
+
 mod isa;
 mod kernels;
 pub mod live;

@@ -4,9 +4,10 @@
 //! Both backends share one plain BFS level loop ([`bfs`]), one compact/spill orchestration
 //! ([`compact`], [`spill`]), one liveness graph-recording and SCC/lasso engine ([`live`]),
 //! one random-walk simulation driver ([`sim`]), one two-pass counterexample tracer
-//! ([`trace`]), and the rule for when a plain search keeps a dense bitmap ([`dense`]). Backend-specific kernel compilation, memory layout, and driver APIs stay
-//! thin adapters behind the traits here, with generic monomorphization on the hot path so
-//! dispatch adds no extra copies or synchronization barriers.
+//! ([`trace`]), and the rule for when a plain search keeps a dense bitmap ([`dense`]).
+//! Backend-specific kernel compilation, memory layout, and driver APIs stay thin adapters
+//! behind the traits here, with generic monomorphization on the hot path so dispatch adds no
+//! extra copies or synchronization barriers. The crate's README lists who owns each rule.
 
 pub mod abi;
 pub mod bfs;

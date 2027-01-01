@@ -24,6 +24,13 @@ pub fn pack_key(parent_idx: u32, succ_ord: u32) -> u64 {
 /// Reject partial device reads before choosing a representative for any orbit
 pub(crate) fn read_winners(n: u64, fps: &[u64], keys: &[u64]) -> Result<Vec<u32>, String> {
     if fps.len() as u64 != n || keys.len() as u64 != n || u32::try_from(n).is_err() {
+        #[cfg(kani)]
+        macro_rules! format {
+            ($($args:tt)*) => {{
+                let _ = format_args!($($args)*);
+                String::new()
+            }};
+        }
         return Err(format!(
             "expected {n} symmetry candidates, got {} fingerprints and {} keys",
             fps.len(),
@@ -75,8 +82,87 @@ pub fn select_winners(fps: &[u64], keys: &[u64]) -> Vec<u32> {
     winners.into_iter().map(|w| w.1).collect()
 }
 
+#[cfg(any(test, kani))]
+mod test_support {
+    use super::read_winners;
+
+    /// Compares [`read_winners`] with a serial scan in key order, for classes 0..3 and distinct
+    /// keys, and returns how many it kept
+    pub(super) fn check_winners(fps: &[u64], keys: &[u64]) -> usize {
+        let winners = read_winners(fps.len() as u64, fps, keys).unwrap();
+        let mut seen = [false; 3];
+        let mut previous = None;
+        let mut count = 0;
+        for _ in 0..keys.len() {
+            let i = (0..keys.len())
+                .filter(|&i| previous.is_none_or(|rank| keys[i] > rank))
+                .min_by_key(|&i| keys[i])
+                .unwrap();
+            previous = Some(keys[i]);
+            let class = fps[i] as usize;
+            if !seen[class] {
+                assert!(winners[count] as usize == i);
+                count += 1;
+                seen[class] = true;
+            }
+        }
+        assert!(winners.len() == count);
+        count
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::test_support::check_winners;
+    use super::*;
+
+    #[kani::proof]
+    fn key_order() {
+        let a: (u32, u32) = kani::any();
+        let b: (u32, u32) = kani::any();
+        let x = pack_key(a.0, a.1);
+        let y = pack_key(b.0, b.1);
+        assert!(x.cmp(&y) == a.cmp(&b));
+        kani::cover!(x == y);
+        kani::cover!(x > y && a.1 < b.1);
+        kani::cover!(x < y && a.0 == b.0 && y == u64::MAX);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn first_per_class() {
+        let n = kani::any::<usize>() % 5;
+        let fps: [u64; 4] = kani::any();
+        let keys: [u64; 4] = kani::any();
+        for i in 0..n {
+            kani::assume(fps[i] < 3);
+            for j in 0..i {
+                kani::assume(keys[j] != keys[i]);
+            }
+        }
+        let winners = check_winners(&fps[..n], &keys[..n]);
+        kani::cover!(n == 0);
+        kani::cover!(n == 4 && winners == 1 && keys[3] == 0);
+        kani::cover!(n == 4 && winners == 3 && keys[0] == u64::MAX);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn incomplete_candidates() {
+        let n: u64 = kani::any();
+        let f = kani::any::<usize>() % 5;
+        let k = kani::any::<usize>() % 5;
+        kani::assume(f as u64 != n || k as u64 != n);
+        assert!(read_winners(n, &[0; 4][..f], &[0; 4][..k]).is_err());
+        kani::cover!(n == 4 && f == 4 && k == 3);
+        kani::cover!(n == 4 && k == 4 && f == 3);
+        kani::cover!(n == u64::MAX && k == f);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::check_winners;
     use super::*;
 
     #[test]
@@ -124,5 +210,57 @@ mod tests {
         // Winners must be indices orbits..n (the lower parent_idx entries), in exact order 0..orbits!
         let want: Vec<u32> = (orbits as u32..n as u32).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn key_order_across_word_boundaries() {
+        let values = [0, 1, i32::MAX as u32, 1 << 31, u32::MAX];
+        let pairs = || values.into_iter().flat_map(|a| values.map(|b| (a, b)));
+        for a in pairs() {
+            for b in pairs() {
+                assert_eq!(pack_key(a.0, a.1).cmp(&pack_key(b.0, b.1)), a.cmp(&b));
+            }
+        }
+    }
+
+    #[test]
+    fn every_small_arrival_order_matches_serial_selection() {
+        for n in 0..=4 {
+            for f in 0..=4 {
+                for k in 0..=4 {
+                    assert_eq!(
+                        read_winners(n, &[0; 4][..f], &[0; 4][..k]).is_ok(),
+                        n == f as u64 && f == k
+                    );
+                }
+            }
+            for ranks in 0..4u64.pow(n as u32) {
+                let keys: [u64; 4] = std::array::from_fn(|i| (ranks >> (2 * i)) & 3);
+                let keys = &keys[..n as usize];
+                if (0..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+                    continue;
+                }
+                for labels in 0..3u64.pow(n as u32) {
+                    let fps: [u64; 4] = std::array::from_fn(|i| labels / 3u64.pow(i as u32) % 3);
+                    check_winners(&fps[..keys.len()], keys);
+                }
+            }
+        }
+        assert!(read_winners(u64::from(u32::MAX) + 1, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn parallel_sort_boundary_preserves_rank_and_drops_late_duplicates() {
+        for n in [65_535u32, 65_536, 65_537] {
+            let mut fps: Vec<_> = (0..n)
+                .map(|i| u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .collect();
+            let keys: Vec<_> = (0..n).rev().map(|i| pack_key(i << 15, i)).collect();
+            let mut expected: Vec<_> = (0..n).rev().collect();
+            assert_eq!(read_winners(n.into(), &fps, &keys).unwrap(), expected);
+            fps[0] = fps[n as usize - 1];
+            expected.pop();
+            assert_eq!(read_winners(n.into(), &fps, &keys).unwrap(), expected);
+        }
     }
 }

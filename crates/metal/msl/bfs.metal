@@ -4,9 +4,8 @@
 //   uint invariants_hold(thread const State& s);   // 0, or the code of the first that fails
 //   bool fingerprint(thread const State& s, thread ulong& key);
 //
-// `fingerprint` returns false when evaluating the key trapped. The state then has no key, so a
-// kernel records the error before any lookup: whatever key stood in for it could be another
-// state's, which would drop the state unchecked
+// `fingerprint` returns false when evaluating the key trapped; the kernels read keys only through
+// the prelude's ws_key and ws_key_and_code, which own what a trapped one does
 //
 // and `successors` calls sink.generated(), sink.emit(t) and sink.overflow(), the Sink of the
 // Rust models, and sink.pruned(code) for a successor CONSTRAINT or ACTION_CONSTRAINT pruned
@@ -28,7 +27,6 @@ constant uint MAX_PROBE = 1u << 16;
 
 constant uint ERR_INVARIANT = 1;
 constant uint ERR_FRONTIER_FULL = 2;
-constant uint ERR_ENCODING = 4;
 constant uint ERR_TABLE_FULL = 8;
 constant uint ERR_DEADLOCK = 16;
 
@@ -235,8 +233,7 @@ struct DevSink {
 #endif
         {
             ulong fp;
-            if (!fingerprint(s, fp)) {
-                err |= ERR_ENCODING;
+            if (!ws_key(s, fp, err)) {
                 return;
             }
             r = ws_insert(table, k, fp, stats + ST_ERR);
@@ -523,9 +520,8 @@ kernel void ws_init_eval(
     if (ulong(tid) < n) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         ulong key;
-        bool keyed = fingerprint(s, key);
+        code[tid] = ws_key_and_code(s, key);
         fp[tid] = key;
-        code[tid] = keyed ? invariants_hold(s) : WS_INV_TRAPPED;
     }
 }
 
@@ -574,8 +570,7 @@ struct SymSink {
     void emit(thread const State& s) {
         gen_in += 1;
         ulong fp;
-        if (!fingerprint(s, fp)) {
-            err |= ERR_ENCODING;
+        if (!ws_key(s, fp, err)) {
             return;
         }
         if (ws_contains(table, k, fp)) {
