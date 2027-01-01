@@ -450,12 +450,26 @@ fn pooled(v: Value, intern: &mut dyn FnMut(Value) -> R<Value>) -> R<Value> {
 struct WireReader<'a> {
     data: &'a [u8],
     pos: usize,
+    literals: Literals,
+}
+
+/// How a reader holds a set enumeration its worker sorted
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Literals {
+    /// In its written order beside its sorted listing, as the step built it
+    AsBuilt,
+    /// As the sorted set, the form of a kept state ([`order::kept_form`])
+    Sorted,
 }
 
 impl<'a> WireReader<'a> {
     #[inline]
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            literals: Literals::AsBuilt,
+        }
     }
 
     #[inline]
@@ -705,9 +719,12 @@ impl<'a> WireReader<'a> {
                             }
                             ORIG_ENUM => Origin::Enum,
                             ORIG_LISTED_ENUM => {
-                                let Value::Set(sorted) = self
-                                    .value_with_refs(atoms, interner, budget, succ_vars, intern)?
-                                else {
+                                let set = self
+                                    .value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                                if self.literals == Literals::Sorted {
+                                    return Ok(set);
+                                }
+                                let Value::Set(sorted) = set else {
                                     unreachable!("literal listing must be a set")
                                 };
                                 return Ok(Value::Lazy(LazySet::listed_literal(
@@ -742,6 +759,28 @@ impl<'a> WireReader<'a> {
             }
             other => unreachable!("invalid wire tag {other}"),
         })
+    }
+
+    /// A state of `vars` variables, those unchanged taken from `parent`
+    fn state(
+        &mut self,
+        parent: Option<&[Value]>,
+        vars: usize,
+        atoms: &[Atom],
+        interner: &Interner,
+        budget: Budget<'_>,
+        intern: &mut dyn FnMut(Value) -> R<Value>,
+    ) -> R<List<Value>> {
+        let mut out = Vec::with_capacity(vars);
+        for k in 0..vars {
+            if self.data[self.pos] == TAG_SAME_AS_PARENT {
+                self.pos += 1;
+                out.push(parent.expect("parent slice for TAG_SAME_AS_PARENT")[k].clone());
+            } else {
+                out.push(self.value_with_refs(atoms, interner, budget, None, intern)?);
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 
     fn value(&mut self, atoms: &[Atom], interner: &Interner, budget: Budget<'_>) -> R<Value> {
@@ -911,9 +950,11 @@ pub(crate) fn decode_state(
     budget: Budget<'_>,
 ) -> R<List<Value>> {
     let mut id = |v: Value| Ok(v);
-    decode_state_pooled(wire, parent, vars, atoms, interner, budget, &mut id)
+    WireReader::new(wire).state(parent, vars, atoms, interner, budget, &mut id)
 }
 
+/// The encoded state as the search keeps it ([`order::kept_form`]), each part the one `intern`
+/// holds
 pub(crate) fn decode_state_pooled(
     wire: &[u8],
     parent: Option<&[Value]>,
@@ -924,16 +965,8 @@ pub(crate) fn decode_state_pooled(
     intern: &mut dyn FnMut(Value) -> R<Value>,
 ) -> R<List<Value>> {
     let mut r = WireReader::new(wire);
-    let mut out = Vec::with_capacity(vars);
-    for k in 0..vars {
-        if r.data[r.pos] == TAG_SAME_AS_PARENT {
-            r.pos += 1;
-            out.push(parent.expect("parent slice for TAG_SAME_AS_PARENT")[k].clone());
-        } else {
-            out.push(r.value_with_refs(atoms, interner, budget, None, intern)?);
-        }
-    }
-    Ok(out.into_iter().collect())
+    r.literals = Literals::Sorted;
+    r.state(parent, vars, atoms, interner, budget, intern)
 }
 
 /// Zero-allocation comparison of a wire-encoded derived key against `cand` (`Value`).

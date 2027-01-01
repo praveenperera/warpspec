@@ -26,7 +26,7 @@ use crate::check::recovery::render::Head;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
-use crate::check::store::Admitted;
+use crate::check::store::{Admitted, kept_state};
 use crate::check::verdict::{CheckError, NextCause, Raised, Replay, Verdict};
 use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
 
@@ -713,14 +713,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 g.admit_state(self.m, to, &self.nodes[to as usize].state, false)?;
             }
             // equal values can expose different representations through DOMAIN and ToString
-            let concrete = g.view
-                || (matches!(went, Went::Seen(_))
-                    && !State::Held(t)
-                        .values()
-                        .zip(self.nodes[to as usize].state.iter())
-                        .all(|(a, b)| a.identical(b)));
-            let ahead = StepRow::default();
-            g.edge(self.m, i, to, act.label(), concrete.then(eff_list), ahead)?;
+            let kept = &self.nodes[to as usize].state;
+            let reached = match (&went, g.view) {
+                // the graph of views reads the state its step reached, this one
+                (Went::Kept(_), true) => Some(kept.clone()),
+                (Went::Seen(_), true) => Some(kept_state(&eff_list(), self.m.budget())?),
+                (Went::Seen(_), false) => {
+                    let mut pairs = State::Held(t).values().zip(kept.iter());
+                    let alike = pairs.all(|(a, b)| a.identical(b));
+                    (!alike).then(eff_list)
+                }
+                (Went::Kept(_) | Went::Pruned | Went::VerifiedRepeat(_), _) => None,
+            };
+            g.edge(self.m, i, to, act.label(), reached, StepRow::default())?;
         }
         if self.checks != Checks::Temporal {
             // TLC checks the invariants of a state it has not seen, then the PROPERTY's

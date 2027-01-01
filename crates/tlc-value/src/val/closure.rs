@@ -124,6 +124,12 @@ pub trait LazyEval {
     fn fun_graph(&self, _id: LazyFunId) -> Option<Value> {
         None
     }
+    /// The graph every later use of the function reads, where TLC is known to have built it.
+    /// None while TLC may hold the function unbuilt, or where its parameters still decide an
+    /// operation the graph alone does not
+    fn fun_built(&self, _id: LazyFunId) -> Option<Value> {
+        None
+    }
     /// Evaluate entries without attaching a graph to the function.
     fn fun_graph_copy(&self, id: LazyFunId) -> R<Value> {
         if let Some(graph) = self.fun_graph(id) {

@@ -701,7 +701,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     ) -> R<u32> {
         let gate = &self.m.limits.memory;
         let pool = &mut self.pool;
-        let mut intern = |v: Value| pool.intern_budgeted(v, gate);
+        let mut intern = |v: Value| pool.intern(v, gate);
         let pooled = par::decode_state_pooled(
             &wire.buf[state.clone()],
             Some(wire.parent),

@@ -21,7 +21,7 @@ use warpspec_value::error::R;
 use warpspec_value::error::TlcError;
 
 use crate::function::{DomainOrder, LINEAR_SEARCH_THRESHOLD};
-use crate::order::fingerprinted;
+use crate::order::{fingerprinted, kept_form};
 use warpspec_sema::Interner;
 
 const B: Budget<'static> = Budget::TLC32_TEST;
@@ -1117,4 +1117,36 @@ fn a_union_too_long_to_list_stops_at_the_set_size_limit_until_it_is_sized() {
     assert_eq!(tlc_size(&union, ten), Ok(4));
     assert_eq!(walk(&union, ten).unwrap().len(), 4);
     assert_eq!(flattened(&union), Ok(7));
+}
+
+#[test]
+fn a_kept_literal_is_its_sorted_set_and_shares_its_parts() {
+    let sorted = B.items(vec![Value::Int(1), Value::Int(2)]).unwrap();
+    let literal = |written: Vec<i64>| {
+        let written = B
+            .items(written.into_iter().map(Value::Int).collect())
+            .unwrap();
+        Value::Lazy(LazySet::listed_literal(written, sorted.clone()))
+    };
+    let mut shared = Vec::new();
+    let mut keep = |v: &Value| {
+        kept_form(v, B, &mut |part| {
+            shared.push(part.clone());
+            Ok(part)
+        })
+        .unwrap()
+    };
+    let kept = keep(&literal(vec![2, 1])).unwrap();
+    assert!(matches!(&kept, Value::Set(xs) if Items::ptr_eq(xs, &sorted)));
+    assert!(kept.identical(&keep(&literal(vec![1, 2, 1])).unwrap()));
+    let pair = Value::seq(vec![literal(vec![2, 1]), Value::Int(3)], B).unwrap();
+    let Some(Value::Seq(xs, _)) = keep(&pair) else {
+        panic!("a tuple holding a literal changes");
+    };
+    assert!(matches!(&xs[0], Value::Set(_)));
+    assert_eq!(xs[1], Value::Int(3));
+    // a set TLC still holds lazily, and a value built sorted, stay as they are
+    assert!(keep(&twice_the_subsets()).is_none());
+    assert!(keep(&Value::Set(sorted.clone())).is_none());
+    assert_eq!(shared.len(), 4);
 }

@@ -894,6 +894,10 @@ impl<'p> value::LazyEval for Machine<'p> {
         self.lazy.funs.borrow()[id.0 as usize].graph().cloned()
     }
 
+    fn fun_built(&self, id: value::LazyFunId) -> Option<Value> {
+        self.lazy.funs.borrow()[id.0 as usize].built().cloned()
+    }
+
     fn fun_graph_copy(&self, id: value::LazyFunId) -> R<Value> {
         let _guard = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
