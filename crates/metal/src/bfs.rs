@@ -1056,6 +1056,73 @@ bool fingerprint(thread const State& st, thread ulong& key) {
         }
     }
 
+    /// `ws_step` builds its pipeline and pauses exactly when the added counter, compared in
+    /// its two 32-bit halves, reaches `grow_at`
+    ///
+    /// Apple's shader compiler cannot legalize a 64-bit value combined from two adjacent
+    /// atomic loads, which failed the whole `ws_step` pipeline at creation
+    #[test]
+    fn metal_ws_step_builds_and_pauses_across_the_32_bit_boundary() {
+        let gpu = Gpu::new().unwrap();
+        let lib = gpu.compile(&stepper().source()).unwrap();
+        let step = gpu.kernel(&lib, "ws_step").unwrap();
+        let next = gpu.buffer(4, "next").unwrap();
+        let stats = gpu.buffer(STATS_WORDS * 4, "stats").unwrap();
+        let ctl = gpu.buffer(CTL_WORDS * 4, "control").unwrap();
+        let grid = gpu.buffer(12, "grid").unwrap();
+        // added in (lo, hi) words, and the pause threshold it is compared against
+        for (added, grow_at, pauses) in [
+            (0u64, 0u64, true),
+            (0xffff_ffff, 0x1_0000_0000, false),
+            (0x1_0000_0000, 0x1_0000_0000, true),
+            (0x1_0000_0001, 0x1_0000_0000, true),
+            (0x2_0000_0000, 0x1_ffff_ffff, true),
+            (0x1_ffff_ffff, 0x2_0000_0000, false),
+            (u64::MAX, u64::MAX, true),
+        ] {
+            let args = StepArgs {
+                grow_at,
+                front_at: u64::MAX,
+                group: 1,
+                pad: 0,
+            };
+            // SAFETY: each buffer is idle and holds the indicated number of words
+            unsafe {
+                next.slice_mut::<u32>(1)[0] = 1;
+                let st = stats.slice_mut::<u32>(STATS_WORDS);
+                st[4] = added as u32;
+                st[5] = (added >> 32) as u32;
+                let control = ctl.slice_mut::<u32>(CTL_WORDS);
+                control[CTL_STOPPED] = 0;
+                grid.slice_mut::<u32>(3)[0] = 1;
+            }
+            let mut batch = gpu.batch().unwrap();
+            batch.dispatch(
+                &step,
+                &[
+                    Arg::Buf(&next),
+                    Arg::Buf(&stats),
+                    Arg::Buf(&ctl),
+                    Arg::Buf(&grid),
+                    Arg::Bytes(bytes_of(&args)),
+                ],
+                1,
+                NonZeroUsize::MIN,
+            );
+            batch.finish().unwrap();
+            // SAFETY: finish completed all writes to the control and grid buffers
+            unsafe {
+                let control = ctl.slice::<u32>(CTL_WORDS);
+                assert_eq!(
+                    control[CTL_STOPPED] != 0,
+                    pauses,
+                    "added {added:#x}, grow_at {grow_at:#x}"
+                );
+                assert_eq!(grid.slice::<u32>(3)[0], u32::from(!pauses));
+            }
+        }
+    }
+
     fn expand_after(gpu: &Gpu, lib: &crate::runtime::Library, err: u32) -> (Stats, u32, usize) {
         let k = MIN_SLOTS_LOG2;
         let kernel = gpu.kernel(lib, "ws_expand").expect("ws_expand");

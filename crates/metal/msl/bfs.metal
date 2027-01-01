@@ -447,9 +447,14 @@ kernel void ws_step(
         ctl[CTL_SNAP + i] = atomic_load_explicit(stats + i, memory_order_relaxed);
     }
     atomic_store_explicit(next_len, 0u, memory_order_relaxed);
-    ulong added = ulong(atomic_load_explicit(stats + ST_ADDED, memory_order_relaxed))
-        | (ulong(atomic_load_explicit(stats + ST_ADDED + 1, memory_order_relaxed)) << 32);
-    if (added >= a.grow_at || ulong(n) >= a.front_at) {
+    // compared in 32-bit halves: Apple's shader compiler cannot legalize a 64-bit value
+    // combined from two adjacent atomic loads (the pipeline for ws_step fails to build)
+    uint added_lo = atomic_load_explicit(stats + ST_ADDED, memory_order_relaxed);
+    uint added_hi = atomic_load_explicit(stats + ST_ADDED + 1, memory_order_relaxed);
+    uint grow_lo = uint(a.grow_at);
+    uint grow_hi = uint(a.grow_at >> 32);
+    bool grown = added_hi > grow_hi || (added_hi == grow_hi && added_lo >= grow_lo);
+    if (grown || ulong(n) >= a.front_at) {
         ctl[CTL_STOPPED] = STOP_PAUSE;
         grid[0] = 0;
     } else {
