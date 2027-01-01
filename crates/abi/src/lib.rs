@@ -58,6 +58,8 @@ pub mod finalization;
 pub mod hash;
 #[cfg(kani)]
 mod kani_proofs;
+#[cfg(kani)]
+mod kani_stop_isolation;
 pub mod packed;
 pub mod search_counts;
 pub mod stop;
