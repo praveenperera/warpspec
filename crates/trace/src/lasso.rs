@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::layout::Layout;
 use crate::render::{Rendered, action_fields, fmt_vars, op_name, step_json};
+use crate::row::{Event, Replay, RowEnd};
 use crate::search::Expand;
 use crate::value::object;
 
@@ -92,7 +93,7 @@ pub fn render_lasso<X: Expand>(
     if lasso.cycle.len() > 1 {
         steps.push((all[all.len() - 1], &lasso.cycle[0]));
     }
-    let slots = slots_between(x, &steps).map_err(Error::Expand)?;
+    let slots = slots_between(x, &steps)?;
     let slot = |i: usize| slots[i].ok_or(Error::NoStep { to: i + 2 });
 
     let mut text = format!(
@@ -163,8 +164,7 @@ pub fn render_initial(layout: &Layout, property: &str, state: &[u64]) -> Result<
 fn slots_between<X: Expand>(
     x: &mut X,
     steps: &[(&[u64], &[u64])],
-) -> Result<Vec<Option<u32>>, X::Error> {
-    let w = x.words().max(1);
+) -> Result<Vec<Option<u32>>, Error<X::Error>> {
     let mut froms: Vec<&[u64]> = Vec::new();
     for (f, _) in steps {
         if !froms.contains(f) {
@@ -174,19 +174,33 @@ fn slots_between<X: Expand>(
     // the kids of each `from`, with their slots, in Next's order
     let mut found: Vec<Vec<(u32, Vec<u64>)>> = vec![Vec::new(); froms.len()];
     let run = x.max_run().max(1);
+    let mut replay = Replay::new(x);
     let mut start = 0;
     while start < froms.len() {
         let len = run.min(froms.len() - start);
         let words: Vec<u64> = froms[start..start + len].concat();
-        let out = x.expand(&words)?;
-        let done = out.done.clamp(1, len);
-        for k in 0..out.kids.len() {
-            let p = out.parents[k] as usize;
-            if p < done {
-                found[start + p].push((out.slots[k], out.kids.words[k * w..(k + 1) * w].to_vec()));
+        let mut batch = replay.labels(&words).map_err(|e| match e {
+            crate::search::Error::Expand(source) => Error::Expand(source),
+            other => Error::Decode(other.to_string()),
+        })?;
+        while let Some(mut row) = batch.next_row() {
+            for event in row.events() {
+                if let Event::Kept { slot, kid } = event {
+                    found[start].push((slot, kid.state.to_vec()));
+                }
             }
+            let end = row.finish().map_err(|why| Error::Decode(why.into()))?;
+            if matches!(end, RowEnd::Cut(_))
+                && steps.iter().any(|&(from, to)| {
+                    from == froms[start] && !found[start].iter().any(|(_, s)| s == to)
+                })
+            {
+                return Err(Error::Decode(
+                    "a lasso step is beyond the verified prefix".into(),
+                ));
+            }
+            start += 1;
         }
-        start += done;
     }
     Ok(steps
         .iter()
@@ -243,23 +257,11 @@ mod tests {
         }
 
         fn expand(&mut self, states: &[u64]) -> Result<Expansion, String> {
-            let mut e = Expansion {
-                done: states.len(),
-                ..Expansion::default()
-            };
+            let mut e = Expansion::default();
             for (i, &x) in states.iter().enumerate() {
-                let mut kid = |slot: u32, t: u64| {
-                    e.kids.words.push(t);
-                    e.kids.fingerprints.push(t.into());
-                    e.kids.codes.push(0);
-                    e.parents.push(i as u32);
-                    e.slots.push(slot);
-                };
-                if x < 2 {
-                    kid(0, x + 1);
-                } else {
-                    kid(1, 0);
-                }
+                let (slot, t) = if x < 2 { (0, x + 1) } else { (1, 0) };
+                e.push_kept(i as u32, slot, &[t], t.into(), 0);
+                e.finish_parent(i, false, None);
             }
             Ok(e)
         }

@@ -49,6 +49,10 @@ fn estimated_fanout(generated: u64, init_emitted: u64, expanded: usize) -> usize
     }
 }
 
+fn settled_progress(counts: Option<WorkerStop>) -> Progress {
+    counts.filter(|counts| counts.reachable()).map_or(Progress::Unavailable, Progress::WorkerStop)
+}
+
 /// The counts of a breadth-first search as it goes
 struct Cursor {
     level: BfsFrontier,
@@ -167,7 +171,7 @@ impl<St: Copy + Send + Sync> Ahead<St> {
         }
         match row.end {
             OrderedWalk::Walked(n) if n != visited || n == u32::MAX => OrderedWalk::Malformed,
-            end => end,
+            end @ (OrderedWalk::Missing | OrderedWalk::Malformed | OrderedWalk::Walked(_)) => end,
         }
     }
 }
@@ -404,10 +408,9 @@ impl<P: Spec> Search<'_, P> {
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
             if let Some(stop) = row.stop {
-                let stop = match stop {
-                    RowStop::Storage(stop) => return full(stop),
-                    stop => stop,
-                };
+                if let RowStop::Storage(stop) = stop {
+                    return full(stop);
+                }
                 ensure!(stepped.is_none(), "checker error: a row the workers passed failed in order");
                 let step = |recorder: &mut Recorder<P>| liveness_step(recorder, &row.found, index, &state, initial, &row.kept);
                 let progress = |end| {
@@ -431,12 +434,7 @@ impl<P: Spec> Search<'_, P> {
                         } else {
                             Stop::Encoding { site, reason, stage: Some(stage) }
                         };
-                        Ok(SearchExit::Stopped(EngineStop {
-                            reason,
-                            progress: progress(VisitEnd::Settled)
-                                .filter(|counts| counts.reachable())
-                                .map_or(Progress::Unavailable, Progress::WorkerStop),
-                        }))
+                        Ok(SearchExit::Stopped(EngineStop { reason, progress: settled_progress(progress(VisitEnd::Settled)) }))
                     }
                     RowStop::Damaged(why) => Ok(damaged(why)),
                     RowStop::Refusal(why) => Ok(refusal(why, Progress::Unavailable)),
