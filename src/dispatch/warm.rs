@@ -86,10 +86,7 @@ pub(super) fn try_run(
     if walk_plan.is_none() && jit.model.intern.is_some() && !jit.artifact.model.has_traced() {
         return WarmRun::Fallthrough(Box::new(output));
     }
-    if matches!(plan.storage.table, Keys::Compact(_)) && jit.model.meta.view {
-        return WarmRun::Fallthrough(Box::new(output));
-    }
-    if warm.liveness && plan.live_spill_ram.is_some() {
+    if plan.refuses_view(jit.model.meta.view) || plan.spills_graph(warm.liveness) {
         return WarmRun::Fallthrough(Box::new(output));
     }
     let Some(request) = build_request(&warm, &jit.model, walk_plan) else {
@@ -138,9 +135,14 @@ pub(super) fn try_run(
         return fallthrough(output);
     };
     let elapsed = started.elapsed().as_secs_f64();
-    let index = exit.index();
-    let liveness = exit.liveness().cloned();
-    let uses_intern = jit.model.layout.uses_intern();
+    let mut evidence = report::SearchEvidence {
+        handles: jit.model.layout.uses_intern(),
+        ..Default::default()
+    };
+    if walk_plan.is_none() {
+        evidence.index = exit.index();
+        evidence.liveness = exit.liveness().cloned();
+    }
     let (claim, registers, seen_states) = exit.into_parts();
     if !matches!(registers, Registers::Unchanged {}) {
         return fallthrough(output);
@@ -240,33 +242,21 @@ pub(super) fn try_run(
     output.generated_cached(&jit.model);
     output.ran(path, started);
     output.cached(Some(jit.code));
-    if walk_plan.is_none() {
-        output.index = index;
-        output.liveness = liveness;
-    }
-    output.handles = uses_intern;
     WarmRun::Done(output.show(
-        Ok(report::Completion::finished(final_report)),
+        Ok(report::Completion::searched(final_report, evidence)),
         Vec::new(),
         effects,
     ))
 }
 
+/// Whether `r` asks for nothing a warm run cannot give. The command's dumps, coverage and checks
+/// are in its options by now, and a graph dump or coverage is the plan's `graph`
 fn eligible(r: &Request, plan: &Plan, output: &report::Output) -> bool {
     matches!(r.backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
         && matches!(r.mode, Mode::Bfs | Mode::Walk(_))
         && output.tlc.is_none()
         && plan.graph.is_none()
-        && !r.features.build_only
-        && r.dumps.state.is_none()
-        && !r.dumps.coverage
-        && r.dumps.command.is_empty()
-        && r.dumps.traces().next().is_none()
-        && r.options.dump.is_none()
-        && !r.options.coverage
         && r.options.command_checks.is_empty()
-        && !r.options.continue_search
-        && r.options.dfid.is_none()
         && !plan.storage.checkpoint.active()
         && r.compile.max_code_bytes.is_none()
 }

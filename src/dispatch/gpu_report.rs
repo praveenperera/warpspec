@@ -275,7 +275,7 @@ impl Report<'_> {
         let deps = ready.source_deps();
         let places = Places::of(self.spec, deps, &self.libraries);
         let mut found: Vec<Blocker> = self.plan.cpu_only.iter().map(|o| flag(*o)).collect();
-        if self.plan.live_spill_ram.is_some() && ready.has_liveness() {
+        if self.plan.spills_graph(ready.has_liveness()) {
             found.push(eligibility::live_spill());
         }
         let possible = self.possible(deps, &places)?;

@@ -3,7 +3,7 @@
 //! A renderer decides how each item of a transcript is written, never where it comes
 use super::diagnostics::Diagnostics;
 use super::transcript::{OrderedTranscript, StopTranscript};
-use super::{TraceDisplay, answer::Resolved};
+use super::{SearchEvidence, TraceDisplay, answer::Resolved};
 use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_interp::{NumeralSite, PostconditionOutcome, Stats, print_text};
@@ -19,6 +19,8 @@ pub(super) struct Finished<'a> {
     /// Whether the counterexample is shown, which TLC's message stream always does
     pub(super) display: TraceDisplay,
     pub(super) diagnostics: Diagnostics<'a>,
+    /// What the compiled search that answered used
+    pub(super) evidence: &'a SearchEvidence,
 }
 
 pub(super) trait Render {

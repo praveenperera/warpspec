@@ -79,6 +79,8 @@ pub(super) fn write(out: &mut Value, output: &Output, verdict: &Verdict, s: &Sta
             out["compiled_bfs"] = totals;
         }
         // startup's own search is the interpreter's
-        Some(Path::Interpreter | Path::Fallback(_)) | None => out["stopped_bfs"] = totals,
+        Some(Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_)) | None => {
+            out["stopped_bfs"] = totals;
+        }
     }
 }

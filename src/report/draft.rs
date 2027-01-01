@@ -3,20 +3,24 @@
 //! A report starts with no part of an answer. Only [`close_stop`] makes a `"stopped"` one, and it
 //! takes a [`StopTranscript`], so whatever a check had found when it stopped cannot reach it
 use super::render::{Unread, lines};
-use super::stop::{OverflowCause, StopCause, StopExtras};
+use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
-use super::{Answerer, Halt, Output, Started, TraceDisplay, answer::AnswerKind, totals};
+use super::{
+    Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
+};
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
 
-/// What a report says of the check, which alone decides what of the run it may carry
+/// What a report says of the check, with all of the run it may carry. Only an answer comes with
+/// what its search used
 #[derive(Clone, Copy)]
 enum Kind<'a> {
-    Answer(&'a AnswerKind),
-    /// A search saved in a checkpoint before it ended
-    Paused,
+    Answer(&'a AnswerKind, &'a SearchEvidence),
+    /// A search saved in this checkpoint before it ended
+    Paused(&'a CheckpointReport),
     /// A model compiled with no search run
     Built,
     /// A spec or cfg TLC rejects before any search
@@ -28,8 +32,8 @@ enum Kind<'a> {
 impl<'a> Kind<'a> {
     fn as_wire(self) -> &'static str {
         match self {
-            Self::Answer(kind) => kind.as_wire(),
-            Self::Paused => "paused",
+            Self::Answer(kind, _) => kind.as_wire(),
+            Self::Paused(_) => "paused",
             Self::Built => "built",
             Self::Rejected => "error",
             Self::Stopped(_) => "stopped",
@@ -39,15 +43,42 @@ impl<'a> Kind<'a> {
     fn halt(self) -> Option<Halt<'a>> {
         match self {
             Self::Stopped(halt) => Some(halt),
-            Self::Answer(_) | Self::Paused | Self::Built | Self::Rejected => None,
+            Self::Answer(..) | Self::Paused(_) | Self::Built | Self::Rejected => None,
         }
     }
 
-    /// Whether the report names the cache entry its code came from
-    fn names_cache(self) -> bool {
+    /// Writes what only some reports carry: the cache entry their code came from, the checkpoint
+    /// they saved and what their search used
+    fn carry(self, output: &Output, out: &mut Value) {
         match self {
-            Self::Answer(_) | Self::Built => true,
-            Self::Paused | Self::Rejected | Self::Stopped(_) => false,
+            Self::Answer(_, evidence) => {
+                out["cache"] = cache_entry(output);
+                evidence.write(out);
+            }
+            Self::Built => out["cache"] = cache_entry(output),
+            Self::Paused(saved) => out["checkpoint"] = json!(saved),
+            Self::Rejected | Self::Stopped(_) => {}
+        }
+    }
+}
+
+impl SearchEvidence {
+    fn write(&self, out: &mut Value) {
+        let Self {
+            handles,
+            index,
+            liveness,
+            checkpoint,
+        } = self;
+        out["checkpoint"] = json!(checkpoint);
+        if let Some(index) = index {
+            out["runner"] = json!({"index":index});
+        }
+        if let Some(liveness) = liveness {
+            out["runner"]["extra"] = json!({"liveness":liveness});
+        }
+        if *handles {
+            note(out, "Interned values are held as handles");
         }
     }
 }
@@ -56,15 +87,21 @@ impl<'a> Kind<'a> {
 pub(super) fn answered<'a>(
     output: &Output,
     kind: &AnswerKind,
+    evidence: &SearchEvidence,
     code: u8,
     prints: impl IntoIterator<Item = &'a Vec<String>>,
 ) -> Value {
-    envelope(output, Kind::Answer(kind), code, prints)
+    envelope(output, Kind::Answer(kind, evidence), code, prints)
 }
 
-/// A search saved in a checkpoint before it ended
-pub(super) fn paused(output: &Output, code: u8, startup: &[Vec<String>]) -> Value {
-    envelope(output, Kind::Paused, code, startup)
+/// A search saved in the checkpoint `saved` before it ended
+pub(super) fn paused(
+    output: &Output,
+    saved: &CheckpointReport,
+    code: u8,
+    startup: &[Vec<String>],
+) -> Value {
+    envelope(output, Kind::Paused(saved), code, startup)
 }
 
 /// A model compiled into the cache with no search run
@@ -104,7 +141,10 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
         | StopCause::Encoding { .. }
-        | StopCause::RunnerEncoding(_) => Kind::Stopped(Halt::Other(message)),
+        | StopCause::RunnerEncoding(_)
+        | StopCause::Checks(_)
+        | StopCause::Overflow(_)
+        | StopCause::FullTable(_) => Kind::Stopped(Halt::Other(message)),
     };
     let mut out = envelope(output, result, kind.exit_code(), transcript.prints());
     out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":stop.hint});
@@ -115,7 +155,9 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::Other
         | StopCause::NoEngine
         | StopCause::GeneratedModule
-        | StopCause::Config { .. } => {}
+        | StopCause::Config { .. }
+        // the prints of a full table are the envelope's
+        | StopCause::FullTable(_) => {}
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
         StopCause::Encoding { name, limit } => {
@@ -129,20 +171,9 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         }
         StopCause::RunnerEncoding(reason) => {
             out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = match reason {
-                Some(trap) => json!({
-                    "kind": "limit",
-                    "at": trap.as_wire(),
-                    "detail": trap.description(),
-                }),
-                None => Value::Null,
-            };
+            out["error"]["cause"] = trap_cause(*reason);
         }
-    }
-    match &transcript.allowed {
-        // the prints of a full table are the envelope's
-        StopExtras::None | StopExtras::FullTable { .. } => {}
-        StopExtras::Checks(checks) => {
+        StopCause::Checks(checks) => {
             let prints = checks.prints.entries().iter();
             let prints = prints.filter(|entry| entry.phase == PrintPhase::Checks);
             if let Some(post) =
@@ -151,7 +182,7 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
                 out["postcondition"] = post;
             }
         }
-        StopExtras::Overflow(overflow) => {
+        StopCause::Overflow(overflow) => {
             match &overflow.cause {
                 OverflowCause::Fork => {
                     out["error"]["invariant"] = Value::Null;
@@ -163,14 +194,7 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
                     stats,
                 } => {
                     out["error"]["invariant"] = json!(name);
-                    out["error"]["cause"] = match reason {
-                        Some(trap) => json!({
-                            "kind": "limit",
-                            "at": trap.as_wire(),
-                            "detail": trap.description(),
-                        }),
-                        None => Value::Null,
-                    };
+                    out["error"]["cause"] = trap_cause(*reason);
                     out["compiled_bfs"] = totals::at_stop(stats);
                 }
             }
@@ -182,6 +206,14 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         }
     }
     out
+}
+
+/// The typed cause of a value that left the compiled encoding, where the runner gave one
+fn trap_cause(reason: Option<warpspec_abi::TrapReason>) -> Value {
+    reason.map_or(
+        Value::Null,
+        |trap| json!({"kind":"limit","at":trap.as_wire(),"detail":trap.description()}),
+    )
 }
 
 /// Notes a trace the report leaves out for its length
@@ -205,9 +237,8 @@ fn cache_entry(output: &Output) -> Value {
     })
 }
 
-/// Every field a report must have, with how the check ran and no part of an answer. A stopped
-/// report also names no cache entry, checkpoint, visited table or liveness pass, and no probe
-/// as its answerer
+/// Every field a report must have, with how the check ran and no part of an answer but what
+/// `kind` carries. A stopped report also names no probe as its answerer
 fn envelope<'a>(
     output: &Output,
     kind: Kind<'_>,
@@ -229,18 +260,6 @@ fn envelope<'a>(
     if let Some(tier0) = output.tier0(halt) {
         out["tier0"] = tier0;
     }
-    if kind.names_cache() {
-        out["cache"] = cache_entry(output);
-    }
-    if halt.is_none() {
-        out["checkpoint"] = json!(output.checkpoint);
-        if let Some(index) = output.index {
-            out["runner"] = json!({"index":index});
-        }
-        if let Some(liveness) = &output.liveness {
-            out["runner"]["extra"] = json!({"liveness":liveness});
-        }
-    }
     if let Some(mode) = output.usage_mode {
         out["mode"] = json!(mode);
     }
@@ -249,9 +268,9 @@ fn envelope<'a>(
         out["cfg"] = json!(r.cfg);
         out["mode"] = json!(r.mode);
         out["notes"] = json!([format!("Requested backend: {}", r.requested)]);
-        if output.handles {
-            note(&mut out, "Interned values are held as handles");
-        }
+    }
+    kind.carry(output, &mut out);
+    if let Some(r) = &output.request {
         if let Some(decline) = output.decline.as_ref().filter(|d| d.is_fallback()) {
             note(&mut out, decline.note());
         }
@@ -285,6 +304,12 @@ fn envelope<'a>(
                     note(&mut out, fallback.why.as_str());
                     "interp"
                 }
+                // no search ran, which the null backends say, so a note names who answered
+                Path::InitialStates(why) => {
+                    let why = format!("The interpreter checked the initial states alone: {why}");
+                    note(&mut out, why);
+                    return out;
+                }
             };
             out["backend"] = json!("cpu");
             out["cpu_backend"] = json!(cpu);
@@ -308,7 +333,7 @@ fn envelope<'a>(
 mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
-    use crate::report::{Fallback, FallbackKind, Invocation, stop::StopNotice};
+    use crate::report::{Decline, Fallback, FallbackKind, Invocation, stop::StopNotice};
     use std::time::Instant;
     use warpspec_abi::wire::{StopDisposition, StopTag};
 
@@ -335,7 +360,15 @@ mod tests {
             hit: true,
             dir: "/cache/v1/code".into(),
         }));
-        let answered = |output: &Output| super::answered(output, &AnswerKind::Passed, 0, []);
+        let answered = |output: &Output| {
+            super::answered(
+                output,
+                &AnswerKind::Passed,
+                &SearchEvidence::default(),
+                0,
+                [],
+            )
+        };
         assert_eq!(
             answered(&output)["cache"],
             json!({"key":key,"inputs_hit":false,"hit":true,"dir":"/cache/v1/code"})
@@ -346,7 +379,7 @@ mod tests {
             hint: None,
             cause: StopCause::Other,
         };
-        let transcript = StopTranscript::new(&[], StopExtras::None, stop);
+        let transcript = StopTranscript::new(&[], stop);
         let stopped = close_stop(&output, &transcript);
         assert_eq!(stopped["result"], "stopped");
         assert_eq!(stopped["cpu_backend"], "jit");
@@ -359,6 +392,96 @@ mod tests {
         let answered = answered(&output);
         assert_eq!(answered["cpu_backend"], "interp");
         assert!(answered["cache"].is_null(), "{answered}");
+    }
+
+    /// What a compiled search used is written from its own answer, so neither a stop nor an
+    /// interpreter that took the check over can show it
+    #[test]
+    fn only_the_answer_of_the_search_that_used_it_carries_evidence() {
+        use warpspec_abi::wire::{CheckpointReport, VisitedIndex};
+        let note = json!("Interned values are held as handles");
+        let saved = CheckpointReport {
+            dir: "/saved".to_owned().try_into().unwrap(),
+            saves: Some(2),
+            save_s: None,
+            depth: Some(4),
+            mode: None,
+            recovered_from: None,
+            recovered_depth: None,
+            seconds_total: None,
+        };
+        let evidence = SearchEvidence {
+            handles: true,
+            index: Some(VisitedIndex::Bitmap),
+            liveness: None,
+            checkpoint: Some(saved.clone()),
+        };
+        let mut output = Output::default();
+        output.start(Path::Compiled(Engine::Jit));
+
+        let searched = super::answered(&output, &AnswerKind::Passed, &evidence, 0, []);
+        assert_eq!(searched["runner"], json!({"index":{"kind":"bitmap"}}));
+        assert_eq!(searched["checkpoint"]["saves"], 2);
+        assert_eq!(searched["checkpoint"]["depth"], 4);
+        assert_eq!(searched["notes"], json!([note]));
+
+        let paused = super::paused(&output, &saved, 3, &[]);
+        assert_eq!(paused["result"], "paused");
+        assert_eq!(paused["checkpoint"]["dir"], "/saved");
+        assert!(paused["runner"].is_null(), "{paused}");
+
+        let none = SearchEvidence::default();
+        let taken_over = super::answered(&output, &AnswerKind::Passed, &none, 0, []);
+        let stop = StopNotice {
+            tag: StopTag::Reason(StopDisposition::Fault),
+            message: "damaged",
+            hint: None,
+            cause: StopCause::Other,
+        };
+        let stopped = close_stop(&output, &StopTranscript::new(&[], stop));
+        for report in [taken_over, stopped] {
+            assert!(report["runner"].is_null(), "{report}");
+            assert!(report["checkpoint"].is_null(), "{report}");
+            assert_eq!(report["notes"], json!([]), "{report}");
+        }
+    }
+
+    /// The backends name the search that ran. Where the interpreter checked only the initial
+    /// states none did, and the report says so rather than leave who answered unsaid
+    #[test]
+    fn an_initial_check_names_no_search_but_says_who_answered() {
+        let mut output = Output {
+            json: true,
+            request: Some(Invocation {
+                spec: "S.tla".into(),
+                cfg: "S.cfg".into(),
+                mode: "exhaustive",
+                workers: 1,
+                requested: "CPU (jit)".into(),
+                started: Instant::now(),
+            }),
+            ..Default::default()
+        };
+        output.record_fallback(FallbackKind::Declined(Decline::UnboundedSet));
+        output.ran(Path::InitialStates("set too large".into()), Instant::now());
+        let report = super::answered(
+            &output,
+            &AnswerKind::Passed,
+            &SearchEvidence::default(),
+            0,
+            [],
+        );
+        for field in ["backend", "cpu_backend", "threads", "tier0", "model"] {
+            assert!(report[field].is_null(), "{field}: {report}");
+        }
+        assert_eq!(report["compile"]["reason"], "unbounded_set");
+        assert_eq!(
+            report["notes"],
+            json!([
+                "Requested backend: CPU (jit)",
+                "The interpreter checked the initial states alone: set too large"
+            ])
+        );
     }
 
     #[test]
@@ -386,7 +509,13 @@ mod tests {
         output.decline = Some(eligibility::compile_deadline(eligibility::Platform::Metal));
         output.start(Path::Compiled(Engine::Jit));
 
-        let report = super::answered(&output, &AnswerKind::Passed, 0, []);
+        let report = super::answered(
+            &output,
+            &AnswerKind::Passed,
+            &SearchEvidence::default(),
+            0,
+            [],
+        );
         assert_eq!(report["tier0"]["outcome"], "promoted", "{report}");
         assert_eq!(report["tier0"]["compile_deadline"], "retry", "{report}");
         assert_eq!(report["gpu_ineligible"]["backend"], "metal", "{report}");
@@ -409,7 +538,13 @@ mod tests {
             kind: FallbackKind::Limit,
             why: "compilation exceeded the automatic time ceiling".into(),
         }));
-        let fallback = super::answered(&output, &AnswerKind::Passed, 0, []);
+        let fallback = super::answered(
+            &output,
+            &AnswerKind::Passed,
+            &SearchEvidence::default(),
+            0,
+            [],
+        );
         assert_eq!(fallback["tier0"]["outcome"], "fallback", "{fallback}");
         assert_eq!(
             fallback["tier0"]["compile_deadline"], "fallback",
@@ -431,7 +566,13 @@ mod tests {
                 )),
                 Instant::now(),
             );
-            let answer = answered(&output, &AnswerKind::Passed, 0, []);
+            let answer = answered(
+                &output,
+                &AnswerKind::Passed,
+                &SearchEvidence::default(),
+                0,
+                [],
+            );
             assert_eq!(answer["tier0"]["fallback_trap"], trap.as_wire());
             let stop = StopNotice {
                 tag: StopTag::Reason(StopDisposition::Fault),
@@ -439,7 +580,7 @@ mod tests {
                 hint: None,
                 cause: StopCause::Other,
             };
-            let stopped = close_stop(&output, &StopTranscript::new(&[], StopExtras::None, stop));
+            let stopped = close_stop(&output, &StopTranscript::new(&[], stop));
             assert_eq!(stopped["result"], "stopped");
             assert_eq!(
                 stopped["compile"],
@@ -495,7 +636,13 @@ mod tests {
                 kind,
                 why: "why".into(),
             }));
-            let tier0 = &super::answered(&output, &AnswerKind::Passed, 0, [])["tier0"];
+            let tier0 = &super::answered(
+                &output,
+                &AnswerKind::Passed,
+                &SearchEvidence::default(),
+                0,
+                [],
+            )["tier0"];
             assert_eq!(tier0["outcome"], "fallback", "{tier0}");
             assert_eq!(tier0["reason"], "why", "{tier0}");
             assert_eq!(tier0["fallback_kind"], wire, "{tier0}");
@@ -508,7 +655,7 @@ mod tests {
                     hint: None,
                     cause,
                 };
-                let transcript = StopTranscript::new(&[], StopExtras::None, stop);
+                let transcript = StopTranscript::new(&[], stop);
                 let stopped = close_stop(&output, &transcript);
                 assert_eq!(stopped["result"], "stopped");
                 assert!(stopped["tier0"]["fallback_kind"].is_null(), "{stopped}");

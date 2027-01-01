@@ -1,11 +1,14 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
 use super::plan::tlc_flag;
-use super::policy::{Policy, claim_decline, initial_only, interpret, lower_decline};
+use super::policy::{
+    AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
+    take_over,
+};
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CacheKey, ClaimRequest, ClaimStop, Engine, Engines, ExecModel, InvariantOverflow, Path, Plan,
-    Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow, prepare,
-    prepare_cached_jit, run, stats_at, tier0,
+    CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
+    InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
+    prepare, prepare_cached_jit, run, stats_at, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
@@ -18,9 +21,8 @@ use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
-    types::{GenerationLimit, LimitSource},
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
@@ -32,7 +34,7 @@ type Outcome = Result<report::Completion, Stop>;
 
 struct Attempt<'a, 'run> {
     ready: ReadyRun<'run, LiveEffects>,
-    plan: &'a Plan,
+    plan: &'a DispatchPlan<'a>,
     policy: Policy,
     opts: CompileOptions,
     engines: Engines<'a>,
@@ -52,20 +54,19 @@ struct Search<'run, 's> {
 pub(super) fn execute<'a>(
     ready: ReadyRun<'_, LiveEffects>,
     cpu: Cpu,
-    plan: &'a Plan,
+    plan: &'a DispatchPlan<'a>,
     opts: CompileOptions,
     engines: Engines<'a>,
     output: &'a mut report::Output,
 ) -> Outcome {
-    let Some(policy) = Policy::of(cpu) else {
+    let Some(policy) = Policy::of(cpu, plan.interpreter()) else {
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
-        return interpret(ready, plan, None, output);
+        return interpret_only(ready, plan.interpreter(), output);
     };
     // a compiled search hands its whole graph over once it ends, which costs memory for every
     // step, where the interpreter writes each step as it takes it
-    if let Some(flag) = plan.graph
-        && policy.permits_fallback()
-        && plan.needs_compiled().is_none()
+    if let Some(flag) = plan.options.graph
+        && let Some(may) = policy.may_interpret()
     {
         let flag = if output.tlc.is_some() {
             tlc_flag(flag)
@@ -76,7 +77,7 @@ pub(super) fn execute<'a>(
             FallbackKind::Routed(Route::Graph),
             format!("{flag} follows each step of the search"),
         );
-        return interpret(ready, plan, Some(why), output);
+        return interpret(ready, may, Some(why), output);
     }
 
     Attempt {
@@ -95,18 +96,9 @@ impl<'a, 'run> Attempt<'a, 'run> {
         self.policy.engine()
     }
 
-    fn can_fallback(&self) -> bool {
-        self.policy.permits_fallback() && self.plan.needs_compiled().is_none()
-    }
-
     fn decline(self, cause: Fallback) -> Outcome {
-        self.policy.decline(
-            self.ready,
-            self.plan,
-            cause,
-            self.engines.tier0,
-            self.output,
-        )
+        self.policy
+            .decline(self.ready, cause, self.engines.tier0, self.output)
     }
 
     fn select(self) -> Outcome {
@@ -118,7 +110,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             ));
         }
         let tlc = self.output.tlc.is_some()
-            && self.plan.depth.is_none()
+            && self.plan.options.depth.is_none()
             && self.ready.needs_tlc_runtime();
         let snap = match self.ready.snapshot() {
             Ok(s) => s.clone(),
@@ -131,8 +123,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             return self.decline(Fallback::new(FallbackKind::Routed(Route::TlcRuntime),
                 "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".into()));
         }
-        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-        match snap.compiler_input(request) {
+        match snap.compiler_input(CPU_REQUEST) {
             Ok(input) => self.generate(&snap, &input),
             Err(e) => self.decline(Fallback::startup(&e)),
         }
@@ -140,31 +131,15 @@ impl<'a, 'run> Attempt<'a, 'run> {
 
     fn generate(mut self, snap: &Arc<StartupSnapshot>, input: &CompilerInput<'_>) -> Outcome {
         let engine = self.engine();
-        let can_fallback = self.can_fallback();
         let opts = self.opts;
-        let cache = self.engines.cache;
-        let cpu_key = std::mem::replace(&mut self.engines.cpu_key, CacheKey::Uncomputed);
         let compilation = engine.compilation(opts);
-        let wants_cache_key = cache.is_some_and(|store| match engine {
-            Engine::Jit => store.keeps_images(),
-            Engine::Rustc => store.keeps_runners(),
-        });
-        let cache_key = match cpu_key {
+        let cache_key = match std::mem::replace(&mut self.engines.cpu_key, CacheKey::Uncomputed) {
             CacheKey::Computed(key) => key,
-            CacheKey::Uncomputed if wants_cache_key => cache
-                .and_then(|store| store.input_key(self.ready.source_deps(), input, compilation)),
-            CacheKey::Uncomputed => None,
-        };
-
-        let warm = match engine {
-            Engine::Jit => cache_key
-                .as_ref()
-                .map_or(WarmLookup::Miss, |key| key.warm_jit(input, opts)),
-            Engine::Rustc => WarmLookup::Miss,
+            CacheKey::Uncomputed => engine.input_key(self.engines.cache, &self.ready, input, opts),
         };
         let tier0 = &mut *self.engines.tier0;
         let output = &mut *self.output;
-        match warm {
+        match engine.warm(cache_key.as_ref(), input, opts) {
             WarmLookup::Hit(warm) => {
                 tier0.give_up();
                 output.generated_cached(&warm.model);
@@ -183,11 +158,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
         }
         #[cfg(test)]
         let compile_counter = super::test_support::current_counter();
-        let deadline = can_fallback
-            .then_some(self.engines.compile_deadline)
-            .flatten();
         let mut generating = Instant::now();
-        let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
+        let watch = tier0::CompileWatch::new(tier0, output);
         #[cfg(test)]
         super::test_support::record(&compile_counter);
         let mut compiled = compilation.compile_under(input, &watch);
@@ -195,22 +167,13 @@ impl<'a, 'run> Attempt<'a, 'run> {
             return settled;
         }
         if matches!(compiled, Err(ControlledError::Halted(Halt::Deadline))) {
-            match tier0.wait_after_deadline(&Fallback::compile_deadline(), output) {
-                tier0::DeadlineOutcome::Settled(settled) => {
-                    output.compile_deadline(report::CompileDeadline::Fallback);
-                    return *settled;
-                }
-                tier0::DeadlineOutcome::FallbackToInterp => {
-                    output.compile_deadline(report::CompileDeadline::Fallback);
-                    return interpret(
-                        self.ready,
-                        self.plan,
-                        Some(Fallback::compile_deadline()),
-                        output,
-                    );
+            match tier0.wait_after_deadline(output) {
+                tier0::DeadlineOutcome::Settled(settled) => return *settled,
+                tier0::DeadlineOutcome::FallbackToInterp(may) => {
+                    let why = Fallback::compile_deadline();
+                    return interpret(self.ready, may, Some(why), output);
                 }
                 tier0::DeadlineOutcome::RetryCompiled => {
-                    output.compile_deadline(report::CompileDeadline::Retry);
                     generating = Instant::now();
                     #[cfg(test)]
                     super::test_support::record(&compile_counter);
@@ -230,7 +193,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     "compilation halted on a deadline after deadline handling".into(),
                 ));
             }
-            Err(ControlledError::Lower(error)) => return self.lowered_error(lower_decline(error)?),
+            Err(ControlledError::Lower(error)) => return self.declined(&lower_decline(error)?),
         };
         output.generated(&package, generating.elapsed());
         if package.lir().is_none() {
@@ -239,61 +202,25 @@ impl<'a, 'run> Attempt<'a, 'run> {
         self.launch(snap, input, cache_key, Source::Generated(Box::new(package)))
     }
 
-    fn lowered_error(self, reason: DeclineReason) -> Outcome {
-        let can_fallback = self.can_fallback();
-        let kind = FallbackKind::from(&reason);
-        self.output.record_fallback(kind);
-        match reason {
-            DeclineReason::InitialEvaluation => {
-                if !can_fallback {
-                    let why = self
-                        .plan
-                        .needs_compiled()
-                        .map_or_else(|| reason.to_string(), String::from);
-                    return initial_only(self.ready, why);
-                }
-                self.engines.tier0.give_up();
-                interpret(self.ready, self.plan, None, self.output)
+    fn declined(self, reason: &DeclineReason) -> Outcome {
+        let Self {
+            ready,
+            policy,
+            engines: Engines { tier0, .. },
+            output,
+            ..
+        } = self;
+        output.record_fallback(FallbackKind::from(reason));
+        match policy.after_decline(reason, ready.checks_initial_registers()) {
+            AfterDecline::FallBack(may, Some(fallback)) => {
+                take_over(ready, may, fallback, tier0, output)
             }
-            DeclineReason::Encoding { name, limit }
-                if !can_fallback || limit.source() != LimitSource::Default =>
-            {
-                Ok(report::Completion::Encoding { name, limit })
+            AfterDecline::FallBack(may, None) => {
+                tier0.give_up();
+                interpret(ready, may, None, output)
             }
-            DeclineReason::Budget { limit, .. } => match limit {
-                GenerationLimit::Automatic(_) => {
-                    self.decline(Fallback::new(kind, reason.to_string()))
-                }
-                GenerationLimit::Requested(_) => Err(Stop::Limit(reason.to_string())),
-            },
-            DeclineReason::ResourceLimit { stop, .. } if !can_fallback => {
-                Err(Stop::Limit(stop.to_string()))
-            }
-            DeclineReason::UnsupportedEffect { .. } | DeclineReason::UnsupportedFeature { .. }
-                if !can_fallback && self.ready.checks_initial_registers() =>
-            {
-                initial_only(self.ready, reason.to_string())
-            }
-            DeclineReason::UnboundedSet {
-                entries: Some(_), ..
-            } if !can_fallback => initial_only(self.ready, reason.to_string()),
-            DeclineReason::Encoding { .. }
-            | DeclineReason::ResourceLimit { .. }
-            | DeclineReason::UnsupportedEffect { .. }
-            | DeclineReason::UnsupportedFeature { .. }
-            | DeclineReason::UnboundedSet { .. }
-            | DeclineReason::Expansion(_)
-            | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
-            | DeclineReason::IdentitySensitive { .. }
-            | DeclineReason::StartupAdmission { .. }
-            | DeclineReason::UnboundedRecursion { .. }
-            | DeclineReason::InternedHandle { .. }
-            | DeclineReason::LayoutLimit { .. }
-            | DeclineReason::DeviceLiveness(_)
-            | DeclineReason::UncompiledTemporal { .. } => {
-                self.decline(Fallback::new(kind, reason.to_string()))
-            }
+            AfterDecline::CheckInitialOnly { why } => initial_only(ready, why, output),
+            AfterDecline::Stop(stop) => stop,
         }
     }
 
@@ -324,16 +251,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
             .bind_input(input)
             .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
         let request = self.ready.packed_request(&bound, source.model())?;
-        let request = match self.plan.depth {
+        let options = self.plan.options;
+        let request = match options.depth {
             Some(depth) => dfid::request(request, depth, self.ready.max_set_size())
                 .map_err(|e| Stop::Unsupported(e.to_string()))?,
             None => request,
         };
-        let warm_code_key = match engine {
-            Engine::Jit => cache_key.as_ref().map(|k| k.key().clone()),
-            Engine::Rustc => None,
-        };
-        let mut storage = self.plan.storage.clone();
+        let warm_code_key = engine.image(cache_key.as_ref());
+        let mut storage = options.storage.clone();
         if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
             storage.slots = None;
         }
@@ -412,12 +337,13 @@ impl<'a, 'run> Attempt<'a, 'run> {
     }
 
     fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
-        self.output.checkpoint = exit.checkpoint().cloned();
         if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            if !self.plan.storage.checkpoint.active() || self.output.checkpoint.is_none() {
-                return Err(Stop::Fault("missing checkpoint evidence".into()));
-            }
-            return Ok(report::Completion::Paused);
+            return match exit.checkpoint() {
+                Some(saved) if self.plan.options.storage.checkpoint.active() => {
+                    Ok(report::Completion::Paused(saved.clone()))
+                }
+                Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
+            };
         }
         let arena = exit.take_arena();
         let claim = exit.claim();
@@ -428,7 +354,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
             .model
             .install_arena(arena.as_deref())
             .map_err(Stop::Fault)?;
-        self.output.handles = search.model.uses_intern();
         if let Some(overflow) = invariant_overflow(claim, &search.model)? {
             return self.overflow(search, claim, overflow, arena.as_deref());
         }
@@ -447,7 +372,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 return Err(Stop::Fault("invalid fork path slots".into()));
             }
             search.model.install_arena(arena).map_err(Stop::Fault)?;
-            if !self.can_fallback() {
+            if self.policy.may_interpret().is_none() {
                 self.output
                     .record_fallback(FallbackKind::Encoding(Some(TrapStage::Next)));
                 return match &search.model {
@@ -481,7 +406,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         } = overflow;
         let kind = FallbackKind::encoding(reason, Some(TrapStage::Invariant));
         self.output.record_fallback(kind);
-        if self.can_fallback() {
+        if self.policy.may_interpret().is_some() {
             let message = match reason {
                 Some(trap) => format!(
                     "Encoding overflow evaluating invariant {} ({trap})",
@@ -527,11 +452,15 @@ impl<'a, 'run> Attempt<'a, 'run> {
         let ready = &self.ready;
         let input = search.input;
         let exec_model = &search.model;
-        let index = exit.index();
-        let liveness = exit.liveness().cloned();
+        let evidence = report::SearchEvidence {
+            handles: exec_model.uses_intern(),
+            index: exit.index(),
+            liveness: exit.liveness().cloned(),
+            checkpoint: exit.checkpoint().cloned(),
+        };
         let (claim, registers, seen_states) = exit.into_parts();
-        if let Some(why) = before_decode(ready, exec_model, self.can_fallback()) {
-            return self.decline(Fallback::new(FallbackKind::Unsettled, why));
+        if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
+            return self.decline(why);
         }
         let registers = match (registers, ready.prove_unused()) {
             (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
@@ -592,7 +521,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             model: exec_model,
             image: search.warm_code_key.as_ref(),
             searched: Searched::Bfs {
-                plan: self.plan,
+                plan: self.plan.options,
                 traces: search.traces,
             },
         };
@@ -605,14 +534,10 @@ impl<'a, 'run> Attempt<'a, 'run> {
             ));
         }
         let (run, verified) = self.ready.accept_claim(bound)?;
-        let output = self.output;
-        let Engines { cache, effects, .. } = self.engines;
-        output.index = index;
-        output.liveness = liveness;
         let finished = run.finish(verified)?;
-        if let (Some(warm), Some(effects), Some(store)) = (warm, effects, cache) {
-            warm.keep(&finished, effects, store, self.opts);
+        if let (Some(warm), Some(store)) = (warm, self.engines.cache) {
+            warm.keep(&finished, self.engines.effects, store, self.opts);
         }
-        Ok(report::Completion::finished(finished))
+        Ok(report::Completion::searched(finished, evidence))
     }
 }
