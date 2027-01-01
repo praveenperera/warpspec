@@ -197,7 +197,10 @@ Next == UNCHANGED edges",
         else {
             panic!("expected the filter's work to stop the compiler")
         };
-        assert_eq!(why, "a large initial filter with too much work");
+        assert_eq!(
+            why,
+            "a large initial filter with more than 1000000 steps of work"
+        );
     });
 }
 

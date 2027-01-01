@@ -1,11 +1,13 @@
 //! `{x \in S : P}` and the operators that keep some members of a set
 
+use std::fmt;
+
 use warpspec_lir::budget::NODE_LIMIT;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, OpError, ops};
 
 use super::super::env::Env;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, Trial, sorts, static_bool, unsupported};
+use super::super::{Halt, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::structure::ranked_fields;
@@ -14,9 +16,79 @@ use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
     Sort, Stmt,
 };
+use crate::pipeline::types::DeclineReason;
 
 /// The most work the members of one initial filter may take between them
 const MEMBER_WORK: u64 = 4 * NODE_LIMIT.get();
+
+/// What becomes of the test of each member a filter meets at compile time
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberTests {
+    /// Each is code of its own
+    Unrolled,
+    /// Init enumerates more members than code is written for, so each test must have an answer
+    /// at compile time
+    Decided,
+}
+
+impl MemberTests {
+    fn of(members: usize, mode: Mode) -> Self {
+        match mode {
+            Mode::Init if members > MAX_UNROLL => Self::Decided,
+            Mode::Init
+            | Mode::Next
+            | Mode::Witness
+            | Mode::WitnessPrime
+            | Mode::State
+            | Mode::View
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => Self::Unrolled,
+        }
+    }
+}
+
+/// Why a filter over more initial members than code is written for has no value at compile time.
+/// What its predicate declines for reasons of its own keeps that reason
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterDecline {
+    /// The test is not one path of scalar operations on members of one sort, or it met a member
+    /// it may fail on, so each member needs a walk of its own
+    NotScalar,
+    /// The walks of the members took more than `limit` steps between them
+    TooMuchWork { limit: u64 },
+    /// The test of some member reads what only the run knows
+    NeedsRuntime,
+    /// The test of some member fails, and no fault site outlives its walk to report it at
+    Fails,
+}
+
+impl fmt::Display for FilterDecline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotScalar => f.write_str("a large initial filter with non-scalar work"),
+            Self::TooMuchWork { limit } => {
+                write!(
+                    f,
+                    "a large initial filter with more than {limit} steps of work"
+                )
+            }
+            Self::NeedsRuntime => f.write_str("a large initial filter with runtime work"),
+            Self::Fails => f.write_str("a failing large initial filter"),
+        }
+    }
+}
+
+impl From<FilterDecline> for Halt {
+    fn from(why: FilterDecline) -> Self {
+        Halt::from(DeclineReason::UnsupportedFeature {
+            why: why.to_string(),
+        })
+    }
+}
 
 impl<'a> Spec<'a> {
     /// Filters a reducible set `base` by membership in a lazy or unknown set `target`, keeping
@@ -195,7 +267,7 @@ impl<'a> Spec<'a> {
             s.truth(pred, &inner, st, "a set filter's predicate")
         })?;
         let End::Yield(result) = test.end else {
-            return unsupported("a large initial filter that may fail");
+            return Err(FilterDecline::NotScalar.into());
         };
         let mut kept = Vec::new();
         let mut values = std::collections::HashMap::with_capacity(test.stmts.len() + 1);
@@ -203,7 +275,7 @@ impl<'a> Spec<'a> {
             self.control.tick()?;
             let member = self.op(member, id)?;
             if sorts::join(&sort, &sorts::of_value(&member)) != sort {
-                return unsupported("a product filter over heterogeneous members");
+                return Err(FilterDecline::NotScalar.into());
             }
             values.clear();
             values.insert(first, CoreVal::Static(member.clone()));
@@ -213,13 +285,13 @@ impl<'a> Spec<'a> {
                         CoreVal::Static(_) => Ok(v.clone()),
                         CoreVal::Dynamic(t, _) => match values.get(t) {
                             Some(v) => Ok(v.clone()),
-                            None => unsupported("a large initial filter with a free temporary"),
+                            None => Err(FilterDecline::NotScalar.into()),
                         },
                     }
                 };
                 if let Stmt::Check { cond, .. } = stmt {
                     if static_bool(&read(cond)?) != Some(true) {
-                        return unsupported("a failed check in a large initial filter");
+                        return Err(FilterDecline::NotScalar.into());
                     }
                     continue;
                 }
@@ -239,7 +311,7 @@ impl<'a> Spec<'a> {
                     ..
                 } = stmt
                 else {
-                    return unsupported("a large initial filter with non-scalar work");
+                    return Err(FilterDecline::NotScalar.into());
                 };
                 let (a, b) = (read(a)?, read(b)?);
                 use CoreBinOp as Op;
@@ -259,11 +331,11 @@ impl<'a> Spec<'a> {
                     | Op::SubsetEq
                     | Op::Append
                     | Op::Concat => {
-                        return unsupported("a large initial filter with an unsupported operation");
+                        return Err(FilterDecline::NotScalar.into());
                     }
                 };
                 if !matches!(v, CoreVal::Static(_)) {
-                    return unsupported("a large initial filter with runtime work");
+                    return Err(FilterDecline::NotScalar.into());
                 }
                 values.insert(*dst, v);
             }
@@ -274,7 +346,7 @@ impl<'a> Spec<'a> {
             match keep {
                 Some(true) => kept.push(member),
                 Some(false) => {}
-                None => return unsupported("a large initial filter with no Boolean result"),
+                None => return Err(FilterDecline::NotScalar.into()),
             }
         }
         Ok(kept)
@@ -311,13 +383,13 @@ impl<'a> Spec<'a> {
             let spent = self.budget.since(saved.0);
             (self.budget, self.unrolled) = saved;
             let Some(rest) = left.checked_sub(spent) else {
-                return unsupported("a large initial filter with too much work");
+                return Err(FilterDecline::TooMuchWork { limit: MEMBER_WORK }.into());
             };
             left = rest;
             match keep? {
                 Some(true) => kept.push(member.clone()),
                 Some(false) => {}
-                None => return unsupported("a large initial filter with runtime work"),
+                None => return Err(FilterDecline::NeedsRuntime.into()),
             }
         }
         Ok(kept)
@@ -338,14 +410,11 @@ impl<'a> Spec<'a> {
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
-        let listed = self.listed_contexts(st, one, sets, env, id)?;
-        let limit = self.vector_limit();
+        let charge = self.contexts_charge(st, one, sets, env, id)?;
         let class = self.form(st, &b.set, env);
         let width = TupleWidth::of_filter(class);
-        let count = class.reduces() == Some(true) && listed.is_none_or(|n| n > limit);
-        if !count {
-            self.lists(listed, id)?;
-        }
+        // TLC appends each member a filter of a listed set keeps
+        let plan = self.materialization(charge, class.reduces() == Some(true), id)?;
         let CoreVal::Static(set) = set else {
             let first_site = self.b.sites().len();
             let output = self.collect_set(
@@ -356,19 +425,17 @@ impl<'a> Spec<'a> {
                 st,
                 id,
             )?;
-            if count {
-                // A check after the loop is equivalent only when later tests
-                // cannot raise an earlier error or perform an effect.
-                if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
-                    self.lists(listed, id)?;
-                } else {
-                    self.check_materialized(&output, id)?;
-                }
+            // A check after the loop is equivalent only when later tests
+            // cannot raise an earlier error or perform an effect.
+            if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
+                self.require_fit(plan, id)?;
+            } else {
+                self.check_appended(plan, |s| s.set_count(&output, id), id)?;
             }
             return Ok(output);
         };
         let members = self.set_members(&set, id)?;
-        if members.len() > MAX_UNROLL && st.mode == super::super::Mode::Init {
+        if let MemberTests::Decided = MemberTests::of(members.len(), st.mode) {
             // the probe discards its fault sites, so no failure can refer back to one
             let scalar = self.probe(|s| {
                 let sort = sorts::join_all(members.iter().map(sorts::of_value));
@@ -381,12 +448,10 @@ impl<'a> Spec<'a> {
                 result => result,
             };
             let kept = match kept {
-                Err(Halt::Fails(_)) => return unsupported("a failing large initial filter"),
+                Err(Halt::Fails(_)) => return Err(FilterDecline::Fails.into()),
                 result => result?,
             };
-            if count {
-                self.check_listed(kept.len() as u64, id)?;
-            }
+            self.check_appended(plan, |s| s.int(kept.len()), id)?;
             return self.op(self.tree.set(kept), id).map(CoreVal::Static);
         }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
@@ -396,22 +461,17 @@ impl<'a> Spec<'a> {
         for ctx in ctxs {
             let benv = self.bind_walked(std::slice::from_ref(b), &ctx, width, env, id)?;
             let v = self.truth(p, &benv, st, "a set filter's predicate")?;
-            if count {
-                // Check each append before evaluating the next predicate.
-                let one = CoreVal::Static(self.tree.int(1));
-                let zero = CoreVal::Static(self.tree.int(0));
-                let added = self.select(v.clone(), one, zero)?;
-                size = self.arith(CoreBinOp::Add, size, added, id)?;
-                if let Ok(max) = i32::try_from(limit) {
-                    let fits = self.compare(
-                        CoreBinOp::Le,
-                        size.clone(),
-                        CoreVal::Static(self.tree.int(max)),
-                        id,
-                    )?;
-                    self.check_set_size(fits, id)?;
-                }
-            }
+            // Check each append before evaluating the next predicate.
+            let before = &mut size;
+            self.check_appended(
+                plan,
+                |s| {
+                    let added = s.select(v.clone(), s.int(1)?, s.int(0)?)?;
+                    *before = s.arith(CoreBinOp::Add, before.clone(), added, id)?;
+                    Ok(before.clone())
+                },
+                id,
+            )?;
             let x = ctx.into_iter().next().expect("one bound");
             match static_bool(&v) {
                 Some(true) => kept.push(x),
