@@ -175,7 +175,7 @@ fn behavior<P: Spec>(
                                 return Ok((generated, End::Declined(why)));
                             }
                             Err(RowStop::Damaged(why)) => bail!(why),
-                            Err(_) => {
+                            Err(RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Encoding { .. } | RowStop::Unchecked) => {
                                 return Ok((
                                     generated,
                                     End::Declined("missing walk invariant evidence"),

@@ -3,8 +3,8 @@
 //! come
 
 use color_eyre::eyre::Result;
-use warpspec_abi::check_order::{CheckMode, Fate, InitPropCheck, PrunedCheck};
-use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
+use warpspec_abi::check_order::{CheckMode, Fate, InitPropCheck};
+use warpspec_abi::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, decode_inv_code, decode_pruned_code};
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
@@ -14,7 +14,7 @@ use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classi
 
 use super::Discoveries;
 use super::lineage::Lineage;
-use super::visited::{Admitted, IndexStop, Visited};
+use super::visited::{Admitted, IndexStop, Pending, Visited};
 use crate::check_order::{
     ActionFail, AtomRaised, PredicateFault, atom_name, eval_action_props, eval_init_props, scan_invariants,
 };
@@ -75,49 +75,39 @@ impl RowLog {
     }
 }
 
-pub(crate) fn violations<P: Spec>(
-    mode: CheckMode,
-    initial: bool,
-    state: &P::St,
-) -> std::result::Result<Vec<(Check, Predicate)>, RowStop> {
-    let mut codes = Vec::new();
+/// How an invariant failed. An encoding limit is a predicate the claim can carry, while any other
+/// trap stops the row with its own reason and stage
+fn invariant_predicate(decoded: DecodedInvCode) -> Result<Predicate, RowStop> {
+    match decoded.kind {
+        InvFailureKind::Violated => Ok(Predicate::Violated {}),
+        InvFailureKind::EvalError => Ok(Predicate::Unclassified {}),
+        InvFailureKind::Overflow => match decoded.trap {
+            None => Ok(Predicate::EncodingOverflow { reason: None }),
+            Some(trap) => match trap.class() {
+                TrapClass::Encoding => Ok(Predicate::EncodingOverflow { reason: Some(trap) }),
+                TrapClass::Unsupported | TrapClass::Unsettled => Err(RowStop::invariant_trap(trap)),
+            },
+        },
+    }
+}
+
+/// The invariants `state` fails, in the order the mode checks them
+pub(crate) fn violations<P: Spec>(mode: CheckMode, initial: bool, state: &P::St) -> Result<Vec<(Check, Predicate)>, RowStop> {
+    let mut checks: Result<Vec<_>, RowStop> = Ok(Vec::new());
     scan_invariants::<P>(state, mode.invariant_scan(initial), |code, _| {
-        codes.push(code)
-    });
-    codes
-        .into_iter()
-        .map(|code| {
-            let decoded =
-                decode_inv_code(code).ok_or(RowStop::Damaged("invalid invariant code"))?;
-            let predicate = match decoded.kind {
-                InvFailureKind::Violated => Predicate::Violated {},
-                // a value past the compiled encoding is no verdict of TLC's: the run stops on it,
-                // while non-encoding traps report their typed refusal or unsettled stop
-                InvFailureKind::Overflow => match decoded.trap {
-                    None => Predicate::EncodingOverflow { reason: None },
-                    Some(trap) => match trap.class() {
-                        TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
-                        TrapClass::Unsupported | TrapClass::Unsettled => return Err(RowStop::invariant_trap(trap)),
-                    },
-                },
-                // the code of a raised invariant keeps no exception class
-                InvFailureKind::EvalError => Predicate::Unclassified {},
-            };
-            let name = P::meta()
-                .invariant_names
-                .get(decoded.index)
-                .ok_or(RowStop::Damaged("missing invariant"))?;
-            let which = Check {
-                index: u32::try_from(decoded.index)
-                    .map_err(|_| RowStop::Damaged("invalid invariant index"))?,
-                name: (*name)
-                    .to_owned()
-                    .try_into()
-                    .map_err(|_| RowStop::Damaged("empty invariant name"))?,
-            };
+        let Ok(found) = &mut checks else { return };
+        let decoded = decode_inv_code(code).ok_or(RowStop::Damaged("invalid invariant code"));
+        match decoded.and_then(|decoded| {
+            let predicate = invariant_predicate(decoded)?;
+            let name = P::meta().invariant_names.get(decoded.index).ok_or(RowStop::Damaged("missing invariant"))?;
+            let which = named_check(decoded.index, name).ok_or(RowStop::Damaged("empty invariant name"))?;
             Ok((which, predicate))
-        })
-        .collect()
+        }) {
+            Ok(check) => found.push(check),
+            Err(stop) => checks = Err(stop),
+        }
+    });
+    checks
 }
 
 /// A successor's failed invariant, as a claim states it
@@ -217,7 +207,7 @@ pub(crate) fn named_check(index: usize, name: &str) -> Option<Check> {
 }
 
 /// The stop a step makes that fails a PROPERTY's `[][A]_v` conjunct, to a successor of `fate`
-pub(crate) fn failed_step<P: Spec>(
+fn failed_step<P: Spec>(
     fail: ActionFail,
     fate: Fate,
     fault: impl FnOnce() -> Option<Fault>,
@@ -271,42 +261,28 @@ pub(crate) fn raised_atom<P: Spec>(
     Ok((which, claim_fault(raised.fault::<P>().into())?))
 }
 
-/// The stop a pruned successor's failing check `code` makes, as the device boundary settles
-/// it: a violated invariant is TLC's answer, a sequence cut short or an invariant outside the
-/// encoding an encoding limit, and anything else evidence the claim does not carry
 pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
-    let Some(check) = PrunedCheck::from_code(code) else {
-        return RowStop::Damaged("invalid pruned check code");
-    };
-    let code = match check {
-        PrunedCheck::Truncated => {
-            return RowStop::encoding(warpspec_abi::TRUNCATED_SITE, EncodingOrigin::Next, None);
-        }
-        PrunedCheck::Property { index, error } => {
+    match decode_pruned_code(code) {
+        Some(check) => pruned_stop::<P>(mode, check),
+        None => RowStop::Damaged("invalid pruned check code"),
+    }
+}
+
+fn pruned_stop<P: Spec>(mode: CheckMode, check: DecodedPrunedCode) -> RowStop {
+    let decoded = match check {
+        DecodedPrunedCode::Truncated => return RowStop::trap(warpspec_abi::TRUNCATED_SITE, TrapStage::Next, None),
+        DecodedPrunedCode::Property { index, error } => {
             let fail = if error.is_some() { ActionFail::Error(index) } else { ActionFail::Violated(index) };
             return failed_step::<P>(fail, Fate::Pruned, || error.map(Fault::from));
         }
-        PrunedCheck::Invariant { code, .. } => code,
+        DecodedPrunedCode::Invariant(decoded) => decoded,
     };
-    let Some(decoded) = decode_inv_code(code) else {
-        return RowStop::Damaged("invalid pruned check code");
-    };
-    let predicate = match decoded.kind {
-        InvFailureKind::Overflow => match decoded.trap {
-            Some(trap) => match trap.class() {
-                TrapClass::Unsupported | TrapClass::Unsettled => return RowStop::invariant_trap(trap),
-                TrapClass::Encoding if mode == CheckMode::Continue => {
-                    return RowStop::Refusal("missing continued pruned invariant evidence");
-                }
-                TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
-            },
-            None if mode == CheckMode::Continue => {
-                return RowStop::Refusal("missing continued pruned invariant evidence");
-            }
-            None => Predicate::EncodingOverflow { reason: None },
-        },
-        InvFailureKind::Violated => Predicate::Violated {},
-        InvFailureKind::EvalError => Predicate::Unclassified {},
+    let predicate = match invariant_predicate(decoded) {
+        Err(stop) => return stop,
+        Ok(Predicate::EncodingOverflow { .. }) if mode == CheckMode::Continue => {
+            return RowStop::Refusal("missing continued pruned invariant evidence");
+        }
+        Ok(predicate) => predicate,
     };
     let Some(which) = P::meta().invariant_names.get(decoded.index).and_then(|name| named_check(decoded.index, name)) else {
         return RowStop::Damaged("missing invariant");
@@ -322,9 +298,13 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
 /// successor left unassigned, an unknown fault or a site its fault never carries is evidence
 /// the claim does not carry
 pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> RowStop {
-    let Some(kind) = FaultKind::from_code(fault) else {
-        return RowStop::Damaged("unknown build fault");
-    };
+    match FaultKind::from_code(fault) {
+        Some(kind) => build_stop(kind, site, occurrence),
+        None => RowStop::Damaged("unknown build fault"),
+    }
+}
+
+fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
     let constraint = ConstraintKind::of(kind.stage());
     let classified = classify_site(site);
     match (kind.raised(), classified) {
@@ -337,31 +317,25 @@ pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> Row
             };
             RowStop::trap(site, stage, kind.trap_reason())
         }
-        (
-            None,
-            SiteRef::EvalError
-            | SiteRef::Composed
-            | SiteRef::Generated
-            | SiteRef::Fork
-            | SiteRef::Truncated,
-        ) => RowStop::Damaged("invalid encoding limit site"),
+        (None, SiteRef::EvalError | SiteRef::Composed | SiteRef::Generated | SiteRef::Fork | SiteRef::Truncated) => {
+            RowStop::Damaged("invalid encoding limit site")
+        }
         (Some(RaisedKind::Unknown), _) => RowStop::Refusal("missing raised fault evidence"),
-        (
-            Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)),
-            SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed | SiteRef::Generated,
-        ) if constraint.is_some() || classified != SiteRef::Generated => {
+        (Some(raised @ (RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined)), site_ref) => {
+            match site_ref {
+                SiteRef::EvalError | SiteRef::Table(_) | SiteRef::Composed => {}
+                SiteRef::Generated if constraint.is_some() => {}
+                SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated => {
+                    return RowStop::Damaged("invalid raised fault site");
+                }
+                SiteRef::Incomplete => unreachable!("unassigned successor"),
+            }
             let fault = ClaimFault { site, raised };
             RowStop::Fault(match constraint {
                 Some(constraint) => ExpansionFault::Constraint { occurrence, constraint, fault },
                 None => ExpansionFault::Next { occurrence, fault },
             })
         }
-        // an error on a successor already generated counts it, which a fault before
-        // generation does not; NO_SITE, fork and truncated belong to other records
-        (
-            Some(RaisedKind::Assert | RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined),
-            _,
-        ) => RowStop::Damaged("invalid raised fault site"),
     }
 }
 
@@ -427,397 +401,290 @@ pub(super) fn ordered_row<P: Spec>(
     rows: &mut Rows,
     seen: &mut Discoveries<P>,
     table: &mut Visited,
-    mut lineage: Option<&mut Lineage>,
+    lineage: Option<&mut Lineage>,
     index: usize,
     state: &P::St,
-    mut visit: Visit,
+    visit: Visit,
     walk: impl FnOnce(Visitor<'_, P::St>) -> OrderedWalk,
 ) -> Row<P::St> {
-    let meta = P::meta();
-    let mode = rows.mode;
     let before = seen.states.len();
     table.start_row(before);
-    let mut log = RowLog::new();
-    let mut stop = None;
-    let mut built = 0u64;
-    let mut failed_action = None;
-    let mut action_state: Option<(u32, u64)> = None;
-    let mut replay = EmissionCounter::default();
-    let mut kept: Vec<(u32, P::St)> = Vec::new();
-    let mut found: Vec<P::St> = Vec::new();
-    let walked = walk(&mut |b| {
-        if b.copies == 0 {
-            stop = Some(RowStop::Damaged("malformed original build evidence"));
-            return true;
+    let mut expansion = Expansion::<P> {
+        rows, seen, table, lineage, index, state,
+        built: 0,
+        action_size: None,
+        replay: EmissionCounter::default(),
+        tail: None,
+        row: Row { log: RowLog::new(), visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
+    };
+    let walked = walk(&mut |build| match expansion.build(build) {
+        Ok(()) => false,
+        Err(stop) => {
+            expansion.row.stop = Some(stop);
+            true
         }
-        built = built.saturating_add(u64::from(b.copies));
-        if built >= u64::from(u32::MAX) {
-            stop = Some(RowStop::Damaged("missing original build evidence"));
-            return true;
-        }
-        let Some(action) = meta
-            .tlc_action_ids
-            .get(b.slot as usize)
-            .copied()
-            .filter(|a| *a != warpspec_abi::NO_SLOT)
-        else {
-            stop = Some(RowStop::Damaged("missing TLC action evidence"));
-            return true;
-        };
-        if b.outcome == BuildOutcome::Intermediate {
-            if rows.max_set_size.is_none() {
-                log.intermediates += u64::from(b.copies);
+    });
+    expansion.finish(walked, before)
+}
+
+struct Expansion<'a, P: Spec> {
+    rows: &'a mut Rows,
+    seen: &'a mut Discoveries<P>,
+    table: &'a mut Visited,
+    lineage: Option<&'a mut Lineage>,
+    index: usize,
+    state: &'a P::St,
+    built: u64,
+    action_size: Option<(u32, u64)>,
+    replay: EmissionCounter,
+    /// DFID builds the rest of a failed action before checking its first element.
+    tail: Option<(u32, RowStop)>,
+    row: Row<P::St>,
+}
+
+#[derive(Clone, Copy)]
+enum Successor {
+    Kept,
+    Pruned(Result<Option<DecodedPrunedCode>, &'static str>),
+}
+
+impl<P: Spec> Expansion<'_, P> {
+    fn finish(mut self, walked: OrderedWalk, before: usize) -> Row<P::St> {
+        self.row.inserted = (self.seen.states.len() - before) as u64;
+        if let Err(why) = check_ordered_walk(walked, self.built) {
+            self.row.stop = Some(RowStop::Damaged(why));
+        } else if self.row.stop.is_none() {
+            self.row.stop = self.tail.map(|(_, stop)| stop);
+            if self.row.stop.is_none() && self.row.log.emitted == 0 && self.row.log.intermediates == 0 && self.rows.deadlock {
+                self.row.stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
             }
-            return false;
         }
-        if let Some(limit) = rows.max_set_size
+        self.row
+    }
+
+    fn action(&mut self, b: &OrderedBuild<'_, P::St>) -> Result<u32, RowStop> {
+        if b.copies == 0 {
+            return Err(RowStop::Damaged("malformed original build evidence"));
+        }
+        self.built = self.built.saturating_add(u64::from(b.copies));
+        if self.built >= u64::from(u32::MAX) {
+            return Err(RowStop::Damaged("missing original build evidence"));
+        }
+        let action = P::meta().tlc_action_ids.get(b.slot as usize).copied()
+            .filter(|a| *a != warpspec_abi::NO_SLOT)
+            .ok_or(RowStop::Damaged("missing TLC action evidence"))?;
+        if let Some(limit) = self.rows.max_set_size
             && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
         {
-            let count = match &mut action_state {
-                Some((prev, n)) if *prev == action => {
-                    *n = n.saturating_add(u64::from(b.copies));
-                    *n
-                }
-                slot => {
-                    *slot = Some((action, u64::from(b.copies)));
-                    u64::from(b.copies)
-                }
-            };
+            let previous = self.action_size.filter(|(id, _)| *id == action).map_or(0, |(_, n)| n);
+            let count = previous + u64::from(b.copies);
             if count > limit {
-                stop = Some(RowStop::Refusal(
-                    "depth-first action exceeds max-set-size",
-                ));
-                return true;
+                return Err(RowStop::Refusal("depth-first action exceeds max-set-size"));
             }
+            self.action_size = Some((action, count));
         }
-        // DFID builds the entire action vector before checking its first element
-        if let Some(failed) = failed_action {
-            if action != failed {
-                return true;
+        Ok(action)
+    }
+
+    fn build(&mut self, b: OrderedBuild<'_, P::St>) -> Result<(), RowStop> {
+        let action = self.action(&b)?;
+        if b.outcome == BuildOutcome::Intermediate {
+            if self.rows.max_set_size.is_none() {
+                self.row.log.intermediates += u64::from(b.copies);
             }
-            // a slot's walk ends at a build that raised, so its later successors are unknown
+            return Ok(());
+        }
+        if let Some((failed, stop)) = self.tail.take() {
+            if failed != action {
+                return Err(stop);
+            }
             if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
-                stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
-                return true;
+                return Err(RowStop::Refusal("incomplete depth-first action vector"));
             }
-            if let Visit::Iteration { unchecked, .. } = &mut visit {
+            if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
                 *unchecked += u64::from(b.copies);
             }
-            return false;
+            self.tail = Some((failed, stop));
+            return Ok(());
         }
         match b.outcome {
             BuildOutcome::Intermediate => unreachable!("counted above"),
-            BuildOutcome::Kept => {
-                for copy in 0..b.copies {
-                    let Some(number) = replay.number(action) else {
-                        stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
-                        return true;
-                    };
-                    let kept_ord = log.kept;
-                    let pending = match seen.admit_for_check(table, mode, *b.state) {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            stop = Some(RowStop::Storage(error));
-                            return true;
-                        }
-                    };
-                    let admitted = pending.admission();
-                    let new = admitted == Admitted::New;
-                    if new && let Some(lineage) = lineage.as_deref_mut()
-                        && let Err(e) = lineage.push(index as u64, kept_ord)
-                    {
-                        stop = Some(RowStop::Storage(e.into()));
-                        return true;
-                    }
-                    let emission = log.emitted;
-                    let candidate = if rows.listed {
-                        match kept_candidate::<P>(b.state, admitted) {
-                            Ok(candidate) => candidate,
-                            Err(e) => {
-                                stop = Some(RowStop::Storage(e.into()));
-                                return true;
-                            }
-                        }
-                    } else {
-                        stop_candidate::<P>(b.state, admitted)
-                    };
-                    log.push(true, Emission { occurrence: occurrence(action, number, &b, copy), candidate });
-                    if rows.liveness {
-                        let discovery = match admitted {
-                            Admitted::New => Some(seen.states.len() as u64 - 1),
-                            Admitted::Repeat(discovery) => discovery,
-                        };
-                        let Some(id) = discovery.and_then(|id| u32::try_from(id).ok()) else {
-                            stop = Some(RowStop::Refusal("a liveness graph of over 2^32 states"));
-                            return true;
-                        };
-                        kept.push((id, *b.state));
-                        if new { found.push(*b.state); }
-                    }
-                    let checks = if new {
-                        match violations::<P>(mode, false, b.state) {
-                            Ok(checks) => checks,
-                            Err(err) => {
-                                stop = Some(err);
-                                return true;
-                            }
-                        }
-                    } else {
-                        vec![]
-                    };
-                    for (which, predicate) in checks {
-                        let overflow = matches!(predicate, Predicate::EncodingOverflow { .. });
-                        if overflow && mode == CheckMode::Continue {
-                            // a continued search records no stop that ends it
-                            stop = Some(RowStop::Unchecked);
-                            return true;
-                        }
-                        let failure = invariant_check(which, Fate::Kept, predicate);
-                        if mode == CheckMode::Continue && predicate == (Predicate::Violated {}) {
-                            rows.events.push(Event::Successor {
-                                row: index as u64,
-                                emission,
-                                failure,
-                            });
-                        } else {
-                            stop = Some(RowStop::Fault(ExpansionFault::Check(failure)));
-                            if let Visit::Iteration { unchecked, .. } = &mut visit {
-                                *unchecked = u64::from(b.copies - copy - 1);
-                                failed_action = Some(action);
-                                return false;
-                            }
-                            return true;
-                        }
-                    }
-                    // TLC checks a `[][A]_v` PROPERTY on every step, to a new state after
-                    // its invariants
-                    if !rows.properties.action.is_empty()
-                        && let Some(fail) = eval_action_props::<P>(state, b.state, &mut rows.bits)
-                    {
-                        stop = Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
-                            Fault::from_code(P::step_fault(state, b.state))
-                        }));
-                        if let Visit::Iteration { unchecked, .. } = &mut visit {
-                            *unchecked = u64::from(b.copies - copy - 1);
-                            failed_action = Some(action);
-                            return false;
-                        }
-                        return true;
-                    }
-                    if let Err(error) = pending.finish() {
-                        stop = Some(RowStop::Storage(error));
-                        return true;
-                    }
-                }
-                false
-            }
+            BuildOutcome::Failed { fault, site } => Err(self.failed(action, &b, fault, site)),
+            BuildOutcome::Fork => Err(self.fork(action, &b)),
+            BuildOutcome::Kept => self.copies(action, &b, Successor::Kept),
             BuildOutcome::Pruned { code } => {
-                for copy in 0..b.copies {
-                    let Some(number) = replay.number(action) else {
-                        stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
-                        return true;
-                    };
-                    log.push(
-                        false,
-                        Emission {
-                            occurrence: occurrence(action, number, &b, copy),
-                            candidate: Candidate {
-                                state: b.state.as_ref()[..P::words()].to_vec(),
-                                admission: Admission::Pruned,
-                            },
-                        },
-                    );
-                    // every pruned copy is checked, even when the preceding one failed. The
-                    // model checks a PROPERTY last, so one not asked for hides no invariant
-                    let skipped = rows.properties.action.is_empty()
-                        && matches!(PrunedCheck::from_code(code), Some(PrunedCheck::Property { .. }));
-                    if code != 0 && !skipped {
-                        let failure = pruned_failure::<P>(mode, code);
-                        match failure {
-                            RowStop::Fault(ExpansionFault::Check(
-                                failure @ SuccessorCheck::Invariant { predicate: Predicate::Violated {}, .. },
-                            )) if mode == CheckMode::Continue => {
-                                rows.events.push(Event::Successor {
-                                    row: index as u64,
-                                    emission: log.emitted - 1,
-                                    failure,
-                                });
-                                continue;
-                            }
-                            failure => stop = Some(failure),
-                        }
-                        if let Visit::Iteration { unchecked, .. } = &mut visit {
-                            *unchecked = u64::from(b.copies - copy - 1);
-                            failed_action = Some(action);
-                            return false;
-                        }
-                        return true;
-                    }
-                }
-                false
-            }
-            BuildOutcome::Failed { fault, site } => {
-                stop = Some(match replay.next(action, b.slot, b.cursor, 0) {
-                    Some(occurrence) => {
-                        let raised = FaultKind::from_code(fault)
-                            .filter(|kind| !kind.is_pruning())
-                            .and_then(|kind| kind.raised())
-                            .filter(|r| *r != RaisedKind::Unknown);
-                        if meta.view && site == warpspec_abi::GENERATED_SITE
-                            && let Some(raised) = raised
-                        {
-                            let (ending, failure) = ExpansionFault::view(
-                                occurrence,
-                                b.state.as_ref()[..P::words()].to_vec(),
-                                ClaimFault { site, raised },
-                            );
-                            log.push(true, ending);
-                            RowStop::Fault(failure)
-                        } else {
-                            failed_build(fault, site, occurrence)
-                        }
-                    }
-                    None => RowStop::Damaged(ACTIONS_OUT_OF_ORDER),
-                });
-                // DFID checks a constraint once the action's vector is complete, and the
-                // slot's walk ends at the build that raised
-                if rows.max_set_size.is_some()
-                    && matches!(stop, Some(RowStop::Fault(ExpansionFault::Constraint { .. })))
-                {
-                    stop = Some(RowStop::Refusal("incomplete depth-first action vector"));
-                }
-                true
-            }
-            BuildOutcome::Fork => {
-                // a multiplicity past `MULT_MAX` emits copy 0 with `b.state` holding the
-                // successor; when the model has no pruned checks, copy 0 is kept, so a
-                // violating invariant or action property settles in BFS before copy 1 runs
-                if mode == CheckMode::Bfs && !meta.pruned_checks {
-                    let is_new = match table.contains(table.key::<P>(b.state)) {
-                        Ok(seen_before) => !seen_before,
-                        Err(e) => {
-                            stop = Some(RowStop::Storage(e.into()));
-                            return true;
-                        }
-                    };
-                    let inv_fail = if is_new {
-                        match violations::<P>(mode, false, b.state) {
-                            Ok(checks) => match checks.into_iter().next() {
-                                Some((
-                                    which,
-                                    predicate @ (Predicate::Violated {}
-                                    | Predicate::EncodingOverflow { .. }),
-                                )) => Some((which, predicate)),
-                                Some(_) => {
-                                    // `Unclassified` needs `later_successors` for replay, which a
-                                    // wide fork cannot enumerate past copy 0
-                                    stop = Some(RowStop::encoding(
-                                        warpspec_abi::FORK_SITE,
-                                        EncodingOrigin::Next,
-                                        None,
-                                    ));
-                                    return true;
-                                }
-                                None => None,
-                            },
-                            Err(err) => {
-                                stop = Some(err);
-                                return true;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let action_fail = if inv_fail.is_none() && !rows.properties.action.is_empty() {
-                        eval_action_props::<P>(state, b.state, &mut rows.bits)
-                    } else {
-                        None
-                    };
-                    if inv_fail.is_some() || action_fail.is_some() {
-                        let Some(number) = replay.number(action) else {
-                            stop = Some(RowStop::Damaged(ACTIONS_OUT_OF_ORDER));
-                            return true;
-                        };
-                        let kept_ord = log.kept;
-                        let admitted = match seen.admit_for_check(table, mode, *b.state) {
-                            Ok(pending) => pending.into_failed_admission(),
-                            Err(error) => {
-                                stop = Some(RowStop::Storage(error));
-                                return true;
-                            }
-                        };
-                        let new = admitted == Admitted::New;
-                        if new
-                            && let Some(lineage) = lineage.as_deref_mut()
-                            && let Err(e) = lineage.push(index as u64, kept_ord)
-                        {
-                            stop = Some(RowStop::Storage(e.into()));
-                            return true;
-                        }
-                        let candidate = if rows.listed {
-                            match kept_candidate::<P>(b.state, admitted) {
-                                Ok(candidate) => candidate,
-                                Err(e) => {
-                                    stop = Some(RowStop::Storage(e.into()));
-                                    return true;
-                                }
-                            }
-                        } else {
-                            stop_candidate::<P>(b.state, admitted)
-                        };
-                        log.push(
-                            true,
-                            Emission {
-                                occurrence: occurrence(action, number, &b, 0),
-                                candidate,
-                            },
-                        );
-                        if rows.liveness {
-                            let discovery = match admitted {
-                                Admitted::New => Some(seen.states.len() as u64 - 1),
-                                Admitted::Repeat(discovery) => discovery,
-                            };
-                            let Some(id) = discovery.and_then(|id| u32::try_from(id).ok()) else {
-                                stop = Some(RowStop::Refusal(
-                                    "a liveness graph of over 2^32 states",
-                                ));
-                                return true;
-                            };
-                            kept.push((id, *b.state));
-                            if new {
-                                found.push(*b.state);
-                            }
-                        }
-                        stop = Some(if let Some((which, predicate)) = inv_fail {
-                            RowStop::Fault(ExpansionFault::Check(invariant_check(
-                                which,
-                                Fate::Kept,
-                                predicate,
-                            )))
-                        } else {
-                            let fail = action_fail.expect("checked above");
-                            failed_step::<P>(
-                                fail,
-                                if new { Fate::Kept } else { Fate::Seen },
-                                || Fault::from_code(P::step_fault(state, b.state)),
-                            )
-                        });
-                        return true;
-                    }
-                }
-                stop = Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next, None));
-                true
+                let check = match decode_pruned_code(code) {
+                    None if code == 0 => Ok(None),
+                    None => Err("invalid pruned check code"),
+                    Some(DecodedPrunedCode::Property { .. }) if self.rows.properties.action.is_empty() => Ok(None),
+                    Some(check) => Ok(Some(check)),
+                };
+                self.copies(action, &b, Successor::Pruned(check))
             }
         }
-    });
-    if let Err(why) = check_ordered_walk(walked, built) {
-        stop = Some(RowStop::Damaged(why));
     }
-    // pruned successors count as generated, so only a row with no generations deadlocks
-    if stop.is_none() && log.emitted == 0 && log.intermediates == 0 && rows.deadlock {
-        stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
+
+    fn copies(&mut self, action: u32, b: &OrderedBuild<'_, P::St>, successor: Successor) -> Result<(), RowStop> {
+        for copy in 0..b.copies {
+            let number = self.replay.number(action).ok_or(RowStop::Damaged(ACTIONS_OUT_OF_ORDER))?;
+            let emission = self.row.log.emitted;
+            let stop = match successor {
+                Successor::Kept => {
+                    let pending = self.admit(b, action, number, copy)?;
+                    let new = pending.admission() == Admitted::New;
+                    let Some(stop) = self.check_kept(b.state, new, emission)? else {
+                        pending.finish().map_err(RowStop::Storage)?;
+                        continue;
+                    };
+                    stop
+                }
+                Successor::Pruned(check) => {
+                    let candidate = Candidate { state: b.state.as_ref()[..P::words()].to_vec(), admission: Admission::Pruned };
+                    self.row.log.push(false, Emission { occurrence: occurrence(action, number, b, copy), candidate });
+                    let Some(check) = check.map_err(RowStop::Damaged)? else { continue };
+                    let stop = pruned_stop::<P>(self.rows.mode, check);
+                    if self.rows.mode == CheckMode::Continue
+                        && let RowStop::Fault(ExpansionFault::Check(
+                            failure @ SuccessorCheck::Invariant { predicate: Predicate::Violated {}, .. },
+                        )) = stop
+                    {
+                        self.record(emission, failure);
+                        continue;
+                    }
+                    stop
+                }
+            };
+            match &mut self.row.visit {
+                Visit::Dequeue => return Err(stop),
+                Visit::Iteration { unchecked, .. } => {
+                    *unchecked = u64::from(b.copies - copy - 1);
+                    self.tail = Some((action, stop));
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
-    Row { log, visit, inserted: (seen.states.len() - before) as u64, kept, found, stop }
+
+    fn admit(&mut self, b: &OrderedBuild<'_, P::St>, action: u32, number: u64, copy: u32) -> Result<Pending, RowStop> {
+        let pending = self.seen.admit_for_check(self.table, self.rows.mode, *b.state).map_err(RowStop::Storage)?;
+        let admitted = pending.admission();
+        if admitted == Admitted::New && let Some(lineage) = self.lineage.as_deref_mut() {
+            lineage.push(self.index as u64, self.row.log.kept).map_err(|e| RowStop::Storage(e.into()))?;
+        }
+        let candidate = if self.rows.listed {
+            kept_candidate::<P>(b.state, admitted).map_err(|e| RowStop::Storage(e.into()))?
+        } else {
+            stop_candidate::<P>(b.state, admitted)
+        };
+        self.row.log.push(true, Emission { occurrence: occurrence(action, number, b, copy), candidate });
+        if self.rows.liveness {
+            let discovery = match admitted {
+                Admitted::New => Some(self.seen.states.len() as u64 - 1),
+                Admitted::Repeat(discovery) => discovery,
+            };
+            let id = discovery.and_then(|id| u32::try_from(id).ok())
+                .ok_or(RowStop::Refusal("a liveness graph of over 2^32 states"))?;
+            self.row.kept.push((id, *b.state));
+            if admitted == Admitted::New {
+                self.row.found.push(*b.state);
+            }
+        }
+        Ok(pending)
+    }
+
+    fn record(&mut self, emission: u64, failure: SuccessorCheck) {
+        self.rows.events.push(Event::Successor { row: self.index as u64, emission, failure });
+    }
+
+    fn check_kept(&mut self, state: &P::St, new: bool, emission: u64) -> Result<Option<RowStop>, RowStop> {
+        let mode = self.rows.mode;
+        if new {
+            for (which, predicate) in violations::<P>(mode, false, state)? {
+                if mode == CheckMode::Continue && matches!(predicate, Predicate::EncodingOverflow { .. }) {
+                    return Err(RowStop::Unchecked);
+                }
+                let failure = invariant_check(which, Fate::Kept, predicate);
+                if mode == CheckMode::Continue && predicate == (Predicate::Violated {}) {
+                    self.record(emission, failure);
+                } else {
+                    return Ok(Some(RowStop::Fault(ExpansionFault::Check(failure))));
+                }
+            }
+        }
+        Ok(self.action_failure(state, new))
+    }
+
+    fn action_failure(&mut self, state: &P::St, new: bool) -> Option<RowStop> {
+        if self.rows.properties.action.is_empty() {
+            return None;
+        }
+        let fail = eval_action_props::<P>(self.state, state, &mut self.rows.bits)?;
+        Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
+            Fault::from_code(P::step_fault(self.state, state))
+        }))
+    }
+
+    fn failed(&mut self, action: u32, b: &OrderedBuild<'_, P::St>, fault: u32, site: u64) -> RowStop {
+        let Some(at) = self.replay.next(action, b.slot, b.cursor, 0) else {
+            return RowStop::Damaged(ACTIONS_OUT_OF_ORDER);
+        };
+        let Some(kind) = FaultKind::from_code(fault) else {
+            return RowStop::Damaged("unknown build fault");
+        };
+        if P::meta().view && site == warpspec_abi::GENERATED_SITE && !kind.is_pruning()
+            && let Some(raised) = kind.raised().filter(|r| *r != RaisedKind::Unknown)
+        {
+            let (ending, failure) = ExpansionFault::view(
+                at, b.state.as_ref()[..P::words()].to_vec(), ClaimFault { site, raised },
+            );
+            self.row.log.push(true, ending);
+            return RowStop::Fault(failure);
+        }
+        let stop = build_stop(kind, site, at);
+        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. })) {
+            return RowStop::Refusal("incomplete depth-first action vector");
+        }
+        stop
+    }
+
+    /// A fork supplies copy zero. Only a known kept copy with a self-contained failure
+    /// can settle the row before the unrepresentable multiplicity.
+    fn fork(&mut self, action: u32, b: &OrderedBuild<'_, P::St>) -> RowStop {
+        let overflow = || RowStop::trap(warpspec_abi::FORK_SITE, TrapStage::Next, None);
+        if self.rows.mode != CheckMode::Bfs || P::meta().pruned_checks {
+            return overflow();
+        }
+        let new = match self.table.contains(self.table.key::<P>(b.state)) {
+            Ok(seen) => !seen,
+            Err(e) => return RowStop::Storage(e.into()),
+        };
+        let checks = if new {
+            match violations::<P>(self.rows.mode, false, b.state) {
+                Ok(checks) => checks,
+                Err(stop) => return stop,
+            }
+        } else {
+            Vec::new()
+        };
+        let stop = match checks.into_iter().next() {
+            Some((which, predicate @ (Predicate::Violated {} | Predicate::EncodingOverflow { .. }))) => {
+                RowStop::Fault(ExpansionFault::Check(invariant_check(which, Fate::Kept, predicate)))
+            }
+            Some((_, Predicate::Unclassified {} | Predicate::Raised { .. })) => return overflow(),
+            None => match self.action_failure(b.state, new) {
+                Some(stop) => stop,
+                None => return overflow(),
+            },
+        };
+        let Some(number) = self.replay.number(action) else {
+            return RowStop::Damaged(ACTIONS_OUT_OF_ORDER);
+        };
+        match self.admit(b, action, number, 0) {
+            Ok(pending) => { pending.into_failed_admission(); stop }
+            Err(error) => error,
+        }
+    }
 }
 
 /// Validates the [`OrderedWalk`] returned by `ordered_builds` against `built`, the total copies

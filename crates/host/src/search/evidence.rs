@@ -279,7 +279,10 @@ pub(crate) fn refused(e: Report) -> Result<SearchExit> {
                 stop.message,
                 Progress::Unavailable,
             )),
-            _ => Err(stop.into()),
+            StopReason::CheckerStop | StopReason::CheckerBits | StopReason::InitViewError
+            | StopReason::InitEvalError | StopReason::LivenessAtomError | StopReason::LivenessAtomOverflow
+            | StopReason::RecountLimit | StopReason::Capacity(_) | StopReason::Usage
+            | StopReason::Unsettled | StopReason::TraceRecovery | StopReason::RunnerError => Err(stop.into()),
         },
         Err(e) => internal(e),
     }
@@ -509,6 +512,7 @@ mod tests {
     /// - `2`: `OrderedWalk::Missing`
     /// - `3`: saturated `OrderedWalk::Walked(u32::MAX)`
     /// - `4`: valid early stop on `BuildOutcome::Failed` after a later successor
+    /// - 5 through 14: bare overflow followed by the nine packed trap codes
     struct LaterModel<const WALK_MODE: u8>;
 
     impl<const WALK_MODE: u8> Spec for LaterModel<WALK_MODE> {
@@ -675,6 +679,13 @@ mod tests {
                     assert!(stopped);
                     OrderedWalk::Walked(3)
                 }
+                5..=14 => {
+                    let fault = warpspec_abi::FAULT_OVERFLOW | (u32::from(WALK_MODE - 5) << warpspec_abi::FAULT_TRAP_SHIFT);
+                    visit(OrderedBuild {
+                        slot: 0, copies: 1, cursor: &[], outcome: BuildOutcome::Failed { fault, site: 7 }, state: &[1],
+                    });
+                    OrderedWalk::Walked(1)
+                }
                 _ => unreachable!(),
             }
         }
@@ -710,5 +721,87 @@ mod tests {
         let table3 = Visited::new::<LaterModel<3>>(&storage, Numbering::KeysAlone).unwrap();
         let err_sat = later_successors::<LaterModel<3>>(&states3, &table3, &[0], 1, false).unwrap_err();
         assert!(format!("{err_sat:#}").contains("missing"), "{err_sat:#}");
+    }
+
+    fn check_trap<const MODE: u8>(expected: Option<warpspec_abi::TrapReason>) {
+        use crate::generated::{ClaimSearch, Fault, WithModel};
+        use crate::search::row::{EncodingOrigin, Rows, ordered_row};
+        use warpspec_abi::check_order::CheckMode;
+        use warpspec_abi::wire::claim::{Encoding, ExecutionId, ExitClaim, Request, Search, StartupId, TrapStage};
+        use warpspec_abi::TrapClass;
+
+        let model = LaterModel::<MODE>::meta().name;
+        let storage = Storage { graph: true, workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() };
+        let request = Request {
+            startup: StartupId::fresh(), execution: ExecutionId::fresh(), encoding: Encoding::Scalar,
+            model: model.to_owned().try_into().unwrap(), words: std::num::NonZeroU64::MIN,
+            deadlock: true, liveness: false, seen_states: false, search: Search::Bfs,
+        };
+        let mut rows = Rows {
+            mode: CheckMode::Bfs, deadlock: true, properties: &LaterModel::<MODE>::meta().live,
+            liveness: false, max_set_size: None, listed: true, events: vec![], bits: vec![0],
+        };
+        let mut seen = Discoveries::<LaterModel<MODE>>::new(&storage).unwrap();
+        let mut table = Visited::new::<LaterModel<MODE>>(&storage, Numbering::Numbered).unwrap();
+        let row = ordered_row(&mut rows, &mut seen, &mut table, None, 0, &[0], Visit::Dequeue, |visit| {
+            LaterModel::<MODE>::ordered_builds(&[0], &mut |build| {
+                let BuildOutcome::Failed { fault, .. } = build.outcome else { panic!() };
+                let decoded = Fault::from_code(fault).unwrap();
+                assert_eq!(decoded.code(), fault);
+                assert_eq!(decoded.trap_reason(), expected);
+                visit(build)
+            })
+        });
+        assert_eq!((row.inserted, row.log.emitted, row.log.kept), (0, 0, 0));
+        let site = std::num::NonZeroU64::new(7).unwrap();
+        let expected_stop = Stop::from_trap_at(site, expected, Some(TrapStage::Next));
+        let stop = row.stop.expect("lost trap");
+        let limit = expected.is_none_or(warpspec_abi::TrapReason::is_encoding_limit);
+        match &stop {
+            RowStop::Encoding { site: at, stage, reason } => {
+                assert!(limit);
+                assert_eq!((*at, *stage, *reason), (site, TrapStage::Next, expected));
+            }
+            RowStop::Trap(reason) => {
+                assert!(!limit);
+                assert_eq!(*reason, expected_stop);
+            }
+            RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Unchecked | RowStop::Damaged(_) | RowStop::Refusal(_) => panic!("lost trap"),
+        }
+        let evidence = stopped(&mut seen, stop, Progress::Unavailable).unwrap();
+        assert_eq!(evidence, SearchExit::Stopped(EngineStop { reason: expected_stop.clone(), progress: Progress::Unavailable }));
+        let exit = ClaimSearch { model, request: &request, storage: &storage }.run::<LaterModel<MODE>>().unwrap();
+        let bytes = serde_json::to_vec(exit.claim()).unwrap();
+        let claim = ExitClaim::decode(&bytes, &request).unwrap();
+        let SearchExit::Stopped(actual) = claim.outcome() else { panic!("trap produced an answer") };
+        assert_eq!(actual.reason, expected_stop);
+        match expected.map(warpspec_abi::TrapReason::class) {
+            None | Some(TrapClass::Encoding) => {
+                assert_eq!(seen.encoding, Some(EncodingOrigin::Next));
+                assert_eq!(actual.progress, Progress::WorkerStop(warpspec_abi::search_counts::WorkerStop {
+                    initial: 1, generated: 1, distinct: 1, queue: 0, diameter: 1,
+                }));
+            }
+            Some(TrapClass::Unsupported | TrapClass::Unsettled) => {
+                assert_eq!(seen.encoding, None);
+                assert_eq!(actual.progress, Progress::Unavailable);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_and_generated_claims_preserve_the_first_trap() {
+        use warpspec_abi::TrapReason::*;
+        let _runtime = crate::rt::test_support::runtime_alone();
+        check_trap::<5>(None);
+        check_trap::<6>(Some(Unsupported));
+        check_trap::<7>(Some(SetOrder));
+        check_trap::<8>(Some(SetCharge));
+        check_trap::<9>(Some(MixedKinds));
+        check_trap::<10>(Some(OutsideUniverse));
+        check_trap::<11>(Some(Capacity));
+        check_trap::<12>(Some(IntervalRoom));
+        check_trap::<13>(Some(RecursionDepth));
+        check_trap::<14>(Some(UnsupportedBuiltin));
     }
 }
