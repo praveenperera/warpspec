@@ -80,16 +80,19 @@ pub fn label<X: Expand>(
                 }
             }
             let end = row.finish().map_err(Error::Evidence)?;
-            match (target, end) {
-                (
-                    Target::Overflow,
-                    RowEnd::Complete {
-                        overflow: Some(Overflow { slot, site }),
-                        ..
-                    }
-                    | RowEnd::Cut(Cut::Overflow(Overflow { slot, site })),
-                ) => End::Overflow(slot, site),
-                (_, end) => return Err(missing(end, n - 1)),
+            match end {
+                RowEnd::Complete {
+                    overflow: Some(Overflow { slot, site }),
+                    ..
+                }
+                | RowEnd::Cut(Cut::Overflow(Overflow { slot, site }))
+                    if target == Target::Overflow =>
+                {
+                    End::Overflow(slot, site)
+                }
+                RowEnd::Complete { .. } | RowEnd::Cut(Cut::Trapped | Cut::Overflow(_)) => {
+                    return Err(missing(end, n - 1));
+                }
             }
         }
     };

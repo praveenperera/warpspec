@@ -743,7 +743,25 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 0,
             ),
             Verdict::InitError { .. } => return Ok(result),
-            _ => return Err(mismatch()),
+            Verdict::Passed
+            | Verdict::NoNextAction
+            | Verdict::Violated { .. }
+            | Verdict::InvariantError {
+                at: InvariantErrorAt::Successor(_),
+                ..
+            }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => return Err(mismatch()),
         };
         let mut snap = self.stats.clone();
         snap.depth = self.depth();

@@ -146,7 +146,7 @@ impl<'a, P: Spec> Collect<'a, P> {
     }
 
     fn matched(&mut self) {
-        self.state = if self.stop.can_stop_collecting(self.out.kids.len()) {
+        self.state = if self.stop.can_stop_collecting(self.out.kept_len()) {
             Collection::Done
         } else {
             Collection::Matched

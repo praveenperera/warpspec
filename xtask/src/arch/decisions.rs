@@ -9,10 +9,10 @@ use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
-use syn::{Item, Pat, Token, UseTree};
+use syn::{Pat, Token, UseTree};
 
 use super::report::{Found, RuleKind};
-use super::rules::{DECISION_SURFACES, DecisionSurface, EXEMPT_FUNCTIONS};
+use super::rules::{DECISION_SURFACES, DecisionSurface};
 use super::scan::{Tok, flatten, ident_at};
 
 /// The names one file gives decision types and their variants
@@ -225,7 +225,7 @@ fn introduces(text: &str, keywords: &[&str], name: &str) -> bool {
     })
 }
 
-/// Checks that each module, type and exempt function the register names still exists, since a
+/// Checks that each module and type the register names still exists, since a
 /// rule for one that moved would match nothing and pass
 pub(super) fn check_register(root: &Path, found: &mut Found) {
     let mut gone = |path: &str, why: String| {
@@ -259,29 +259,6 @@ pub(super) fn check_register(root: &Path, found: &mut Found) {
             }
         }
     }
-    for exempt in EXEMPT_FUNCTIONS {
-        if !names(exempt.file, &["fn"], exempt.function) {
-            gone(
-                exempt.file,
-                format!(
-                    "no longer defines {}; remove it from EXEMPT_FUNCTIONS in \
-                     xtask/src/arch/rules.rs",
-                    exempt.function
-                ),
-            );
-        }
-    }
-}
-
-/// Whether `item` of the file at `path` is a function the register exempts
-fn is_exempt(path: &Path, item: &TokenStream) -> bool {
-    let mut names = EXEMPT_FUNCTIONS
-        .iter()
-        .filter(|e| path == Path::new(e.file))
-        .map(|e| e.function)
-        .peekable();
-    names.peek().is_some()
-        && matches!(syn::parse2(item.clone()), Ok(Item::Fn(f)) if names.any(|name| f.sig.ident == name))
 }
 
 pub(super) fn check_decisions(
@@ -315,9 +292,6 @@ pub(super) fn check_decisions(
     }
     let mut lines = Vec::new();
     for ts in streams {
-        if is_exempt(path, &ts) {
-            continue;
-        }
         (|input: ParseStream<'_>| spelling.scan(input, &mut lines))
             .parse2(ts)
             .expect("token tree");

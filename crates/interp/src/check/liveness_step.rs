@@ -103,7 +103,20 @@ pub(super) fn unreduced_liveness<'p>(
         Verdict::Passed => None,
         Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
         Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
-        v => Some(format!("{v:?}")),
+        v @ (Verdict::NoNextAction
+        | Verdict::Violated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. }
+        | Verdict::Continued(_)) => Some(format!("{v:?}")),
     };
     if let Some(met) = met {
         return Err(Stop::Unsupported(format!(

@@ -147,7 +147,7 @@ fn check_architecture(root: &Path, found: &mut Found) {
 /// [`SOURCE_DIRS`] and is relative to the checkout or, in a crate's README, to the crate.
 /// Build outputs and downloads are no sources and may be absent
 fn check_readmes(root: &Path, found: &mut Found) {
-    let mut docs = vec![PathBuf::from("README.md")];
+    let mut docs = vec![PathBuf::from("README.md"), PathBuf::from("src/README.md")];
     if let Ok(entries) = fs::read_dir(root.join("crates")) {
         docs.extend(
             entries

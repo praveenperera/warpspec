@@ -9,9 +9,9 @@ use super::citations::navigation;
 use super::deps::{DepKind, WorkspaceDeps};
 use super::report::{ArchReport, Found, Location, RuleKind};
 use super::rules::{
-    BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, EXEMPT_FUNCTIONS, FORBIDDEN_EDGES,
-    HEAP_LATTICES, Legacy, OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES,
-    SINGLE_OWNERS, SLOT_FUNCTIONS, Scope, SingleOwner, TEST_HELPERS, TestHelper,
+    BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
+    OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, SINGLE_OWNERS, SLOT_FUNCTIONS,
+    Scope, SingleOwner, TEST_HELPERS, TestHelper,
 };
 use crate::util;
 
@@ -76,6 +76,7 @@ impl Fixture {
             "README.md",
             "See [the CLI](docs/cli.md) and target/release/warpspec.",
         );
+        f.write("src/README.md", "See `src/dispatch.rs`.");
         f.write("docs/cli.md", "");
         f.write("docs/architecture.md", "See `src/dispatch.rs`.");
         f.write("xtask/src/lib.rs", "pub mod completion; pub mod bench;");
@@ -289,14 +290,15 @@ impl Fixture {
         );
         f.write(
             "src/report/answer.rs",
-            "pub fn settled_message(v: &Verdict) -> u8 { match v { Verdict::Passed => 0, _ => 1 } }\n",
+            "pub fn settled_message(v: &Verdict) {}\n",
         );
         f.write("src/report/draft.rs", "pub fn close_stop() {}\n");
         f.write("src/report/fallback.rs", "pub enum FallbackKind {}\n");
         f.write("src/cache.rs", "mod lease;\n");
         f.write("src/cache/lease.rs", "pub struct ArtifactLease;\n");
         f.write("src/tier0.rs", "pub struct Race;\n");
-        f.write("crates/trace/src/lib.rs", "pub mod row;\n");
+        f.write("crates/trace/src/lib.rs", "pub mod row;\npub mod search;\n");
+        f.write("crates/trace/src/search.rs", "");
         f.write("crates/trace/src/row.rs", "pub enum RowEnd {}\n");
         f.write(
             "crates/host/src/lib.rs",
@@ -1681,32 +1683,6 @@ fn trap_and_row_outcomes_may_not_fall_through() {
 }
 
 #[test]
-fn only_a_named_function_may_take_the_rest() {
-    for exempt in EXEMPT_FUNCTIONS {
-        let f = Fixture::clean();
-        f.append(
-            exempt.file,
-            "fn outcome(v: Verdict) { match v { Verdict::Passed => (), _ => () } }",
-        );
-        let report = f.check(&clean_deps());
-        let [violation] = report.violations() else {
-            panic!("{report}");
-        };
-        assert_eq!(violation.rule, RuleKind::WildcardDecision);
-        assert_eq!(violation.lines, [3]);
-
-        let f = Fixture::clean();
-        f.write(exempt.file, "pub fn renamed() {}\n");
-        let report = f.navigate();
-        let [violation] = report.violations() else {
-            panic!("{report}");
-        };
-        assert_eq!(violation.at, Location::Path(exempt.file.into()));
-        assert!(violation.reason.contains(exempt.function), "{report}");
-    }
-}
-
-#[test]
 fn a_decision_that_moved_fails() {
     for surface in DECISION_SURFACES {
         for decision in surface.decisions {
@@ -1777,6 +1753,7 @@ fn readmes_cite_live_sources_from_the_checkout_or_the_crate() {
     assert!(f.navigate().is_clean(), "{}", f.navigate());
     for (doc, path) in [
         ("README.md", "crates/gen/src/gone.rs"),
+        ("src/README.md", "src/gone.rs"),
         ("crates/gen/README.md", "crates/gen/src/gone.rs"),
         ("crates/gen/README.md", "src/gone"),
         // only a crate's own README may leave the crate out

@@ -93,9 +93,8 @@ impl Overflow {
 }
 
 /// The successors of the first `done` states of a run, as a backend produced them. Only the
-/// producer methods build one. The public columns let a producer's tests inspect its output:
-/// they can run past the first stop, so a search never holds one and reads the [`Batch`] that
-/// [`Self::rows`] makes of it, parent by parent up to that stop.
+/// producer methods build one. Its columns can run past the first stop, so they are private and a
+/// search reads the [`Batch`] that [`Self::rows`] makes of it, parent by parent up to that stop.
 ///
 /// ```compile_fail,E0451
 /// let batch = warpspec_trace::Expansion {
@@ -103,24 +102,29 @@ impl Overflow {
 ///     ..warpspec_trace::Expansion::default()
 /// };
 /// ```
+/// ```compile_fail,E0616
+/// fn bypass(batch: &warpspec_trace::Expansion) {
+///     let _ = batch.kids.fingerprints[0];
+/// }
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Expansion {
     /// How many states of the run, from its first, this expanded: at least one, and fewer
     /// than all only when their successors would not fit in the backend's memory at once
-    pub done: usize,
+    pub(crate) done: usize,
     /// The first expanded state, by index into the run, from which Next generates nothing
-    pub dead: Option<usize>,
+    dead: Option<usize>,
     /// The first expanded state, by index into the run, one of whose successors holds a value
     /// outside the encoding, a sequence a pruned successor cuts short included
     over: Option<(usize, Overflow)>,
     /// The pruned successors that fail an invariant, grouped by parent in the run's order
     /// and in the order Next emits them within a parent
-    pub pruned: Vec<PrunedKid>,
+    pruned: Vec<PrunedKid>,
     /// Every successor the CONSTRAINT keeps, grouped by parent in the run's order and in the
     /// order Next emits them within a parent
-    pub kids: States,
+    kids: States,
     /// Each kid's parent, by index into the run
-    pub parents: Vec<u32>,
+    parents: Vec<u32>,
     /// The slot that built each kid, or `NO_SLOT` from a backend that names slots only along
     /// a path once it is found
     slots: Vec<u32>,
@@ -285,6 +289,11 @@ impl Expansion {
         if let Some(overflow) = overflow {
             self.over.get_or_insert((parent, overflow));
         }
+    }
+
+    /// How many kept successors a producer appended, those past the first stop included
+    pub fn kept_len(&self) -> usize {
+        self.kids.len()
     }
 
     pub(crate) fn overflowed(&self) -> bool {

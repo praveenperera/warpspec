@@ -999,7 +999,9 @@ pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
             "crates/interp/src/check/dfid",
             "crates/interp/src/check/expand",
             "crates/interp/src/check/failure",
+            "crates/interp/src/check/initial",
             "crates/interp/src/check/judge",
+            "crates/interp/src/check/liveness_step",
             "crates/interp/src/check/parallel",
             "crates/interp/src/check/recovery",
             "crates/interp/src/check/report",
@@ -1021,6 +1023,7 @@ pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
             "crates/metal/src",
             "crates/ptx/src",
             "crates/trace/src/row",
+            "crates/trace/src/search",
         ],
         decisions: ROW_DECISIONS,
     },
@@ -1033,16 +1036,3 @@ pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
         decisions: STOP_DECISIONS,
     },
 ];
-
-/// A free function whose match on a decision picks no answer, so it may take the rest
-pub(super) struct ExemptFunction {
-    pub file: &'static str,
-    pub function: &'static str,
-}
-
-/// The message of a check startup already settled. `outcome`, which it defers to, names every
-/// variant
-pub(super) const EXEMPT_FUNCTIONS: &[ExemptFunction] = &[ExemptFunction {
-    file: "src/report/answer.rs",
-    function: "settled_message",
-}];
