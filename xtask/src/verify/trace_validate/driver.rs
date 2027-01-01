@@ -349,37 +349,59 @@ pub(super) fn printed_run(
     }
 }
 
-/// The lines of `-tool` output the model printed: those outside TLC's message frames once SANY
-/// has finished, as SANY's own lines are unframed
+/// One framed message of `-tool` output
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolMessage {
+    pub(crate) code: String,
+    pub(crate) text: String,
+}
+
+/// `-tool` output: TLC's framed messages, and the lines the model printed between them
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolOutput {
+    pub(crate) messages: Vec<ToolMessage>,
+    pub(crate) printed: Vec<String>,
+}
+
 fn model_prints(stdout: &str) -> Result<Vec<String>> {
+    Ok(tool_output(stdout)?.printed)
+}
+
+/// Separates messages from prints. A print is a line outside TLC's message frames once SANY
+/// has finished, as SANY's own lines are unframed
+pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
     const SANY_FINISHED: &str = "2219";
     let code = |line: &str, edge: &str| -> Option<String> {
         let message = line.strip_prefix(edge)?.strip_suffix(" @!@!@")?;
         Some(message.split(':').next()?.to_owned())
     };
-    let mut frame: Option<String> = None;
+    let mut frame: Option<(String, Vec<&str>)> = None;
     let mut parsed = false;
-    let mut prints = Vec::new();
+    let mut output = ToolOutput::default();
     for line in stdout.lines() {
         if let Some(start) = code(line, "@!@!@STARTMSG ") {
             ensure!(frame.is_none(), "TLC message {start} inside another");
-            frame = Some(start);
+            frame = Some((start, Vec::new()));
         } else if let Some(end) = code(line, "@!@!@ENDMSG ") {
-            ensure!(
-                frame.as_ref() == Some(&end),
-                "TLC message {end} ends without its start"
-            );
+            let Some((code, text)) = frame.take().filter(|(code, _)| *code == end) else {
+                bail!("TLC message {end} ends without its start");
+            };
             parsed |= end == SANY_FINISHED;
-            frame = None;
+            output.messages.push(ToolMessage {
+                code,
+                text: text.join("\n"),
+            });
         } else {
             ensure!(!line.contains("@!@!@"), "unreadable TLC message: {line}");
-            if parsed && frame.is_none() {
-                prints.push(line.to_owned());
+            match &mut frame {
+                Some((_, text)) => text.push(line),
+                None if parsed => output.printed.push(line.to_owned()),
+                None => {}
             }
         }
     }
     ensure!(parsed && frame.is_none(), "incomplete TLC messages");
-    Ok(prints)
+    Ok(output)
 }
 
 pub(super) struct Driver<'a> {

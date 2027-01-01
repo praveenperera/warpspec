@@ -2,6 +2,7 @@
 //! report, how they are compared, and the `cargo xtask verify` passes built on that
 
 pub mod conformance;
+pub mod effects;
 pub mod expected;
 pub mod handoff;
 pub mod pcal_parity;
