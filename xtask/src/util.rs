@@ -18,6 +18,16 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Lowercase, zero-padded bytes for oracle keys and pinned digests.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    text
+}
+
 /// Finds the repository root: `explicit` when given, else the nearest ancestor of the
 /// working directory holding `xtask/Cargo.toml` and `host/Cargo.toml`, else the checkout
 /// this binary was built from

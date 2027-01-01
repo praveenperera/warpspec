@@ -35,3 +35,4 @@ toml = "1"
 yaml-rust2 = { version = "0.13", default-features = false }
 url = "2"
 zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "flate2"] }
+strum_macros = "0.27"

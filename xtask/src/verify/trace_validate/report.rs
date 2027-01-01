@@ -203,18 +203,16 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 fn step_action(step: &Value, at: usize) -> Result<Option<&str>, String> {
     let action = text(step, "action");
     // a null call is no omitted one, as a report that names no call leaves the key out
-    let call = match step.get("call") {
-        None => None,
-        Some(Value::String(call)) => Some(call.as_str()),
-        Some(other) => return Err(format!("state {at} names the call {other}, not a string")),
-    };
-    match call {
+    match step.get("call") {
         None => Ok(action),
-        Some(call) if action == call.split_once('(').map(|(op, _)| op) => Ok(Some(call)),
-        Some(call) => Err(format!(
+        Some(Value::String(call)) if action == call.split_once('(').map(|(op, _)| op) => {
+            Ok(Some(call))
+        }
+        Some(Value::String(call)) => Err(format!(
             "state {at} names the call {call} but the action {}",
             action.unwrap_or("none")
         )),
+        Some(other) => Err(format!("state {at} names the call {other}, not a string")),
     }
 }
 
@@ -235,12 +233,12 @@ fn parse_state(step: &Value, at: usize) -> Result<State, String> {
     State::new(vars).ok_or_else(|| format!("state {at} has no variables"))
 }
 
-/// Parses `steps`, numbered from `first`, checking each `state` number and that only state 1
+/// Parses steps, numbered from one, checking each `state` number and that only state 1
 /// comes from the initial predicate
-fn parse_steps(steps: &[Value], first: usize) -> Result<Vec<Step>, String> {
-    let mut out = Vec::with_capacity(steps.len());
-    for (k, step) in steps.iter().enumerate() {
-        let at = first + k;
+fn parse_steps<'a>(steps: impl Iterator<Item = &'a Value>) -> Result<Vec<Step>, String> {
+    let mut out = Vec::with_capacity(steps.size_hint().0);
+    for (k, step) in steps.enumerate() {
+        let at = k + 1;
         if let Some(n) = field(step, "state")
             && n.as_u64() != Some(at as u64)
         {
@@ -263,13 +261,9 @@ fn parse_steps(steps: &[Value], first: usize) -> Result<Vec<Step>, String> {
         });
     }
     if let Some(head) = out.first() {
-        let names: Vec<&String> = head.state.vars().keys().collect();
         for (k, step) in out.iter().enumerate() {
-            if step.state.vars().keys().collect::<Vec<_>>() != names {
-                return Err(format!(
-                    "state {} has other variables than state 1",
-                    first + k
-                ));
+            if step.state.vars().keys().ne(head.state.vars().keys()) {
+                return Err(format!("state {} has other variables than state 1", k + 1));
             }
         }
     }
@@ -294,7 +288,7 @@ fn safety_trace(
     Ok(Some(SafetyTrace {
         witness,
         search,
-        steps: parse_steps(steps, 1)?,
+        steps: parse_steps(steps.iter())?,
     }))
 }
 
@@ -382,7 +376,7 @@ pub fn parse_prefix(report: &Value) -> Result<PropertyPrefix, String> {
     Ok(PropertyPrefix {
         kind,
         property: property.to_string(),
-        steps: parse_steps(steps, 1)?,
+        steps: parse_steps(steps.iter())?,
     })
 }
 
@@ -402,8 +396,7 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
     if cycle.is_empty() {
         return Err("the lasso's cycle is empty".into());
     }
-    let all: Vec<Value> = stem.iter().chain(cycle).cloned().collect();
-    let mut steps = parse_steps(&all, 1)?;
+    let mut steps = parse_steps(stem.iter().chain(cycle))?;
     let cycle_steps = steps.split_off(stem.len());
     let back = field(lasso, "back_to").ok_or_else(|| "the lasso has no `back_to`".to_string())?;
     let target = field(back, "state").and_then(Value::as_u64);
@@ -483,20 +476,14 @@ fn top_failure(report: &Value) -> Option<(&str, Option<&str>)> {
             }
         }
         "deadlock" => Some(("deadlock", None)),
-        "error" => {
+        result @ ("error" | "stopped") => {
             let error = field(report, "error")?;
-            match text(error, "kind")? {
-                kind @ "evaluation" => Some((kind, text(error, "invariant"))),
-                _ => None,
-            }
-        }
-        // warpspec's encoding limit, which a `--continue` list names as its own failure
-        "stopped" => {
-            let error = field(report, "error")?;
-            match text(error, "kind")? {
-                kind @ "encoding_overflow" => Some((kind, text(error, "invariant"))),
-                _ => None,
-            }
+            let kind = text(error, "kind")?;
+            matches!(
+                (result, kind),
+                ("error", "evaluation") | ("stopped", "encoding_overflow")
+            )
+            .then(|| (kind, text(error, "invariant")))
         }
         _ => None,
     }

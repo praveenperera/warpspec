@@ -2548,73 +2548,55 @@ impl CliBench {
             .threads
             .last()
             .ok_or_else(|| eyre!("no thread counts"))?;
-        let mut cold = Vec::new();
-        let mut caches = Pair {
-            baseline: PathBuf::new(),
-            candidate: PathBuf::new(),
+        let caches_for = |round| Pair {
+            baseline: dir.join(format!("baseline-{round}")),
+            candidate: dir.join(format!("candidate-{round}")),
         };
+        let mut observe = |threads| -> Result<()> {
+            run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+            Ok(())
+        };
+        // Each cold round gets its own directory. Warm runs reuse the final pair.
+        let mut cold = Vec::new();
         for round in 0..self.cold_rounds.get() {
-            caches = Pair {
-                baseline: dir.join(format!("baseline-{round}")),
-                candidate: dir.join(format!("candidate-{round}")),
-            };
-            match self.round(case, round, most, &caches, CacheState::Cold, samples)? {
+            match self.round(
+                case,
+                round,
+                most,
+                &caches_for(round),
+                CacheState::Cold,
+                samples,
+            )? {
                 ControlFlow::Break(outcome) => {
-                    run_load.observe(pre_gate.allowing_threads(most).sample()?);
+                    observe(most)?;
                     return Ok(outcome);
                 }
-                ControlFlow::Continue(runs) => {
-                    for run in [&runs.baseline, &runs.candidate] {
-                        ensure!(
-                            run.cache_hit != Some(true),
-                            "a cold run found its model in the cache"
-                        );
-                    }
-
-                    cold.push(runs);
-                }
+                ControlFlow::Continue(pair) => cold.push(pair),
             }
         }
-        run_load.observe(pre_gate.allowing_threads(most).sample()?);
+        observe(most)?;
 
+        let caches = caches_for(self.cold_rounds.get() - 1);
         let mut warm = Vec::new();
         for &threads in &self.threads {
             // v0.4.0 caches generation inputs by worker count even on a native code hit
-            if case.backend != Backend::Interp
-                && threads != most
-                && let ControlFlow::Break(outcome) =
-                    self.round(case, 0, threads, &caches, CacheState::Priming, samples)?
-            {
-                run_load.observe(pre_gate.allowing_threads(threads).sample()?);
-                return Ok(outcome);
-            }
+            let prime = case.backend != Backend::Interp && threads != most;
+            let rounds = prime
+                .then_some((0, CacheState::Priming))
+                .into_iter()
+                .chain((0..self.rounds.get()).map(|i| (i, CacheState::Warm)));
             let mut runs = Vec::new();
-            for round in 0..self.rounds.get() {
-                match self.round(case, round, threads, &caches, CacheState::Warm, samples)? {
+            for (round, cache) in rounds {
+                match self.round(case, round, threads, &caches, cache, samples)? {
                     ControlFlow::Break(outcome) => {
-                        run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+                        observe(threads)?;
                         return Ok(outcome);
                     }
-                    ControlFlow::Continue(pair) => {
-                        for (side, run) in [
-                            (Side::Baseline, &pair.baseline),
-                            (Side::Candidate, &pair.candidate),
-                        ] {
-                            if run.warm_cache_missed(side) {
-                                run_load.observe(pre_gate.allowing_threads(threads).sample()?);
-                                return Ok(Comparison::WarmCacheMiss {
-                                    round: round + 1,
-                                    threads,
-                                    side,
-                                });
-                            }
-                        }
-                        runs.push(pair);
-                    }
+                    ControlFlow::Continue(pair) if cache == CacheState::Warm => runs.push(pair),
+                    ControlFlow::Continue(_) => {}
                 }
             }
-
-            run_load.observe(pre_gate.allowing_threads(threads).sample()?);
+            observe(threads)?;
             warm.push(RunGroup::from_runs(threads, &runs)?);
         }
 
@@ -2664,11 +2646,33 @@ impl CliBench {
                 },
             });
         }
-        settle_runs(
+        let settled = settle_runs(
             &case.expect,
             case.backend,
             observed.map(|result| result.map(|timed| timed.run)),
-        )
+        )?;
+        if let ControlFlow::Continue(pair) = &settled {
+            for (side, run) in [
+                (Side::Baseline, &pair.baseline),
+                (Side::Candidate, &pair.candidate),
+            ] {
+                match cache {
+                    CacheState::Cold => ensure!(
+                        run.cache_hit != Some(true),
+                        "a cold run found its model in the cache"
+                    ),
+                    CacheState::Warm if run.warm_cache_missed(side) => {
+                        return Ok(ControlFlow::Break(Comparison::WarmCacheMiss {
+                            round: round + 1,
+                            threads,
+                            side,
+                        }));
+                    }
+                    CacheState::Priming | CacheState::Warm => {}
+                }
+            }
+        }
+        Ok(settled)
     }
 
     fn check(

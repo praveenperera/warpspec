@@ -51,9 +51,10 @@
 //!
 //! Timed runs (`tlc run`, `tlc bench`) never use this store
 
+use crate::util::hex;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs;
 use std::io::{self, Cursor, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt;
@@ -187,20 +188,19 @@ impl CacheSettings {
             Some(v) if v == "1" => Reads::Refresh,
             Some(other) => bail!("{NO_CACHE_VAR} must be 0 or 1, not {other:?}"),
         };
-        let dir = match set(DIR_VAR) {
-            Some(dir) => std::path::absolute(PathBuf::from(dir))
-                .wrap_err_with(|| format!("resolving {DIR_VAR}"))?,
-            None => {
-                let base = match set("XDG_CACHE_HOME").map(PathBuf::from) {
-                    Some(xdg) if xdg.is_absolute() => xdg,
-                    _ => match set("HOME") {
-                        Some(home) => PathBuf::from(home).join(".cache"),
-                        None if reads == Reads::Refresh => return Ok(Self::LiveOnly),
-                        None => bail!("HOME is not set; set {DIR_VAR}"),
-                    },
-                };
-                base.join("warpspec/tlc-oracle")
-            }
+        let dir = if let Some(explicit) = set(DIR_VAR) {
+            std::path::absolute(PathBuf::from(explicit))
+                .wrap_err_with(|| format!("resolving {DIR_VAR}"))?
+        } else if let Some(base) = set("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        {
+            base.join("warpspec/tlc-oracle")
+        } else if reads == Reads::Refresh {
+            return Ok(Self::LiveOnly);
+        } else {
+            bail!("HOME is not set; set {DIR_VAR}");
         };
         Ok(Self::Store { dir, reads })
     }
@@ -1334,13 +1334,6 @@ fn check_plain_name(what: &str, name: &str) -> Result<()> {
         bail!("{what} {name:?} is not a plain file name");
     }
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 impl fmt::Display for CacheKey {
