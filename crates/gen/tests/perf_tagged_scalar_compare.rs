@@ -55,6 +55,22 @@ Next == /\ n < 2 /\ n' = n + 1
         /\ x' = IF n = 0 THEN {n + 1} ELSE [rank |-> n]
 Inv == n # 1 \/ x = {"bad"}"#;
 
+const MIXED: &str = r#"EXTENDS Naturals
+CONSTANT Nil
+VARIABLES n, box
+Init == n = 0 /\ box = [slot |-> [i \in 0..1 |-> Nil], seen |-> {}]
+Next == /\ n < 2 /\ n' = n + 1
+        /\ box' = [slot |-> [box.slot EXCEPT ![n] = n], seen |-> box.seen \cup {n}]
+Inv == /\ (n = 0) = (box = [box EXCEPT !.slot[0] = Nil, !.seen = {}])
+       /\ box = [box EXCEPT !.slot[1] = IF n = 2 THEN 1 ELSE Nil]
+Moves == [][box' # box]_<<n, box>>"#;
+
+const MIXED_CLASH: &str = r#"EXTENDS Naturals
+VARIABLES n, box
+Init == n = 0 /\ box = [slot |-> "start"]
+Next == n < 2 /\ n' = n + 1 /\ box' = [slot |-> IF n = 0 THEN "start" ELSE n]
+Inv == box = [box EXCEPT !.slot = IF n = 0 THEN "start" ELSE IF n = 1 THEN "start" ELSE "end"]"#;
+
 struct ArenaWalk {
     arena: Option<std::sync::Arc<Arena>>,
     calls: Vec<ArenaFn>,
@@ -269,5 +285,45 @@ SYMMETRY Sym
             ),
         );
         case.compiles(End::Pass, (3, 4, 3));
+    });
+}
+
+/// Model values and integers share a slot, which TLC compares without an error, so no record
+/// of them enters the arena to be compared
+#[test]
+fn records_of_comparable_mixed_values_compare_in_registers() {
+    on_checker_stack(|| {
+        let cfg = format!("CONSTANT Nil = Nil\n{CFG}PROPERTY Moves\n");
+        let case = Case::new("MixedRecord", MIXED, &cfg);
+        let model = case.compiles(End::Pass, (3, 3, 3));
+        for verified in model.modules() {
+            let m = verified.module();
+            let interp = Interp::new(m).expect("LIR interpreter");
+            let mut sink = ArenaWalk::new(m);
+            let mut state = initial(m);
+            for _ in 0..3 {
+                sink.calls.clear();
+                assert_eq!(
+                    interp
+                        .call("invariants_hold", &mut [state.clone()], Some(&mut sink))
+                        .expect("invariants")
+                        .bits(),
+                    Some(0),
+                );
+                assert!(sink.calls.is_empty(), "arena calls: {:?}", sink.calls);
+                step(&interp, state, &mut sink);
+                state = sink.emitted.pop().unwrap_or_else(|| initial(m));
+            }
+        }
+    });
+}
+
+/// A string and an integer in the same slot are an error to compare, so the record keeps
+/// TLC's checked comparison
+#[test]
+fn records_of_clashing_values_keep_the_checked_fault() {
+    on_checker_stack(|| {
+        let case = Case::new("MixedClash", MIXED_CLASH, CFG);
+        case.compiles(parity::invariant_error("Inv"), (3, 3, 3));
     });
 }

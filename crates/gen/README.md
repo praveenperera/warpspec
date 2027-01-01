@@ -73,6 +73,7 @@ layout or program.
 | Remembering what such a mask gave | [src/pipeline/specialize/folds.rs](src/pipeline/specialize/folds.rs) |
 | Membership without building the set | [src/pipeline/specialize/sets/members.rs](src/pipeline/specialize/sets/members.rs) |
 | The order TLC lists a set in, with repeats | [src/pipeline/specialize/sets/stream.rs](src/pipeline/specialize/sets/stream.rs) |
+| What stored forms prove of a value, such as that TLC can compare it | [src/pipeline/specialize/stored.rs](src/pipeline/specialize/stored.rs) |
 | TLC's set size limit for each growing vector | [src/pipeline/specialize/entries.rs](src/pipeline/specialize/entries.rs) |
 | The operators of the standard modules | [src/pipeline/specialize/builtin.rs](src/pipeline/specialize/builtin.rs) |
 

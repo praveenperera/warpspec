@@ -321,7 +321,10 @@ impl<'a> Spec<'a> {
             // listing the possibilities proves equality can hold, but does not
             // make a tuple's other elements fit the literal's register sort
             Compared::Sometimes => {
-                if self.has_arena() && !comparable(&sorts::of(&a), &sorts::of(&b), self.types) {
+                if self.has_arena()
+                    && !comparable(&sorts::of(&a), &sorts::of(&b), self.types)
+                    && !self.same_register(&a, &b)
+                {
                     return self.on_arena(ArenaOp::Eq, [a, b], id);
                 }
             }
@@ -339,16 +342,18 @@ impl<'a> Spec<'a> {
                     );
                 }
                 if !comparable(&sa, &sb, self.types) {
-                    if self.has_arena() {
+                    if !self.has_arena() {
+                        return mixed(
+                            id,
+                            format!(
+                                "an equality of a {sa:?} with a {sb:?}, which TLC may answer by \
+                             receiver"
+                            ),
+                        );
+                    }
+                    if !self.same_register(&a, &b) {
                         return self.on_arena(ArenaOp::Eq, [a, b], id);
                     }
-                    return mixed(
-                        id,
-                        format!(
-                            "an equality of a {sa:?} with a {sb:?}, which TLC may answer by \
-                             receiver"
-                        ),
-                    );
                 }
             }
         }
