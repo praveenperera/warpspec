@@ -91,11 +91,9 @@ pub struct LiveMeta {
     pub solutions: Vec<Solution>,
     /// Under a VIEW, the state atoms the tableaux read, which TLC tests on each successor as
     /// Next generates it (`live_tableau`); empty otherwise
-    #[serde(default)]
     pub tableau_atoms: Vec<u32>,
     /// Per-check safety-temporal accepting sink node index (`u32::MAX` for none), parallel to
-    /// [`Self::checks`]; empty when no check has a safety sink or on older generated models
-    #[serde(default)]
+    /// [`Self::checks`]; empty when no check has a safety sink
     pub safety_sinks: Vec<u32>,
 }
 
@@ -225,8 +223,6 @@ impl LiveMeta {
 
     /// Whether every index in the tables is in range: a name per atom, fairness and property
     /// atoms of their kind, and literals, successors and acceptance sets within their check.
-    /// The model ABI passes the atom names without a length, so a host reads exactly
-    /// `state_atoms + step_atoms` of them
     pub fn check(&self) -> Result<(), String> {
         let (sa, ea) = (self.state_atoms, self.step_atoms);
         let names = self.atom_names.len();

@@ -779,6 +779,17 @@ mod tests {
         assert!(bad(|l| l.solutions[0].init_nodes = 2).contains("2 initial nodes of 1"));
         assert!(bad(|l| l.solutions[0].nodes[0][0] = 2 << 1).contains("state atom 2 of 2"));
         assert!(bad(|l| l.tableau_atoms[0] = 2).contains("state atom 2 of 2"));
+
+        // an absent table is no empty one
+        let json = serde_json::to_value(&good).expect("serialize");
+        for field in json.as_object().expect("an object").keys() {
+            let mut without = json.clone();
+            without.as_object_mut().expect("an object").remove(field);
+            let why = serde_json::from_value::<LiveMeta>(without)
+                .expect_err(field)
+                .to_string();
+            assert_eq!(why, format!("missing field `{field}`"));
+        }
     }
 
     #[test]
