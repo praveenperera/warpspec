@@ -1,0 +1,75 @@
+# Continuous CPU monitoring
+
+Run from a WarpSpec checkout on Linux with GNU time and the Examples revision in
+`results/examples-revision.txt`. Use `cargo fetch-corpus` to populate a fresh checkout
+or point `--examples-dir` at an existing Examples checkout.
+
+```sh
+cargo xtask continuous-check --bin target/release/warpspec \
+  --baseline-bin /path/to/previous/warpspec --rotation-seed 42 \
+  --slice-size 24 --budget-secs 1200 --timeout-secs 20 \
+  --report continuous.json --summary continuous.md --cache-dir /tmp/continuous-cache
+```
+
+The workflow compares each commit to its first parent and uses the workflow run number
+as the rotation index. Consecutive indices advance by one window in a fixed SHA-256
+ordering, wrapping at the end. With the default size, eight runs cover the 187 rotating
+Examples rows. A date or commit string selects a reproducible starting window by hash.
+Independent hashed seeds can overlap. A slice size of zero runs only the fixed panel.
+All four anchors and the scaling cases are selected every time.
+
+The anchors exercise multiple invariants, liveness, symmetry and a safety violation.
+The scaling cases vary the invariant count on an 8,192-state cycle, the length of a
+one-state-wide BFS, total integer packing width, Boolean function domain size and
+the arity of a tuple key in a function application. A cycle of length N has N distinct
+states, N + 1 generated states and depth N, including the initial state.
+
+## Local holdouts
+
+Pass `--holdouts-dir /path/to/models` to include a local `manifest.toml`. Keep each
+module and its dependencies together. Paths are relative to the holdout directory.
+
+```toml
+[[cases]]
+spec = "queue/Queue.tla"
+cfg = "queue/Small.cfg"
+oracle.success = { generated = 3, distinct = 2, depth = 2 }
+```
+
+Use `oracle = "safety"` or `oracle = "liveness"` for expected violations. The external
+pool receives a quarter of the rotating slots rounded up, with unused slots assigned
+to the other pool. The monitor never downloads holdouts.
+
+## Evidence and alerts
+
+Each probe uses one CPU worker. Build-only uses a fresh cache. Automatic execution,
+forced JIT when either build admits the model, and the fixed panel's forced interpreter
+run with caching disabled. A startup verdict can have no engine. Each phase records
+elapsed milliseconds and peak resident KiB from GNU time. Search time comes from the
+checker. Use native executables to keep launcher overhead out of these measurements.
+
+Use `--baseline continuous.json` to reuse a previous report's candidate samples instead
+of running a second binary. The required fields are in `baseline.schema.json`. Match
+the selection and input hashes. With neither baseline option, only oracle, engine,
+fault and scaling checks apply. The Examples oracle marks variable successes for
+verdict-only comparison. A TLC timeout supplies no expected result. Compare those
+rows to a completed baseline before drawing conclusions about correctness.
+
+A wall-time alert requires both a doubling and 50 ms extra. Peak RSS must increase
+by at least 50% and 8 MiB. Adjacent forced interpreter points report the logarithmic
+wall-time exponent and RSS ratio. Invariant and depth curves flag exponents above
+1.5 with at least 50 ms extra, or growth of at least 8 MiB with at least 256 bytes
+per additional state on the depth curve. These are screening thresholds. Repeat
+uncached to confirm timing or retention on an idle machine.
+
+The monitor prints failures as they occur. Add `--github-annotations` for inline
+workflow errors. Each alert names the subsystem to investigate and a reproduction
+command. Independent checks continue. A timeout, fault, mismatch or incomplete
+budget returns a failing status after writing both reports.
+
+Planned rows exclude the named out-of-slice rows in `skipped`. A partly run row can
+be both attempted and budget-deferred. Completed rows can contain mismatches.
+Executed and reused count mode comparisons. A cache hit rechecks recorded samples
+against the current rules. The key includes both binary digests (or the baseline
+file digest), mode and a conservative closure digest over the case ID, oracle, config
+and all sibling TLA+ modules. Use a separate cache per measurement host.

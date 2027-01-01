@@ -1,0 +1,121 @@
+name: Continuous master
+
+on:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      rotation_seed:
+        description: Rotation index, commit SHA or date (defaults to run number)
+        type: string
+      slice_size:
+        description: Number of rotating models
+        type: number
+        default: 24
+      budget_secs:
+        description: Probe budget in seconds
+        type: number
+        default: 1200
+
+permissions:
+  contents: read
+
+concurrency:
+  group: continuous-master-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  WARPSPEC_NO_GPU: "1"
+  CUDA_VISIBLE_DEVICES: ""
+
+jobs:
+  monitor:
+    strategy:
+      fail-fast: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: continuous-master
+      - name: Identify the first parent and pinned examples
+        id: inputs
+        run: |
+          echo "parent=$(git rev-parse HEAD^)" >> "$GITHUB_OUTPUT"
+          echo "examples=$(cat results/examples-revision.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: tlaplus/Examples
+          ref: ${{ steps.inputs.outputs.examples }}
+          path: corpus/examples
+          submodules: true
+          persist-credentials: false
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        id: restore
+        with:
+          path: .continuous
+          key: continuous-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            continuous-${{ github.sha }}-
+            continuous-${{ steps.inputs.outputs.parent }}-
+      - name: Prepare CPU binaries
+        env:
+          PARENT: ${{ steps.inputs.outputs.parent }}
+        run: |
+          mkdir -p .continuous
+          if [[ ! -x .continuous/$PARENT ]]; then
+            mkdir "$RUNNER_TEMP/parent"
+            git archive "$PARENT" | tar -x -C "$RUNNER_TEMP/parent"
+            (cd "$RUNNER_TEMP/parent" && cargo build --locked --release --bin warpspec)
+            cp "$RUNNER_TEMP/parent/target/release/warpspec" ".continuous/$PARENT"
+          fi
+          if [[ ! -x .continuous/$GITHUB_SHA ]]; then
+            cargo build --locked --release --bin warpspec
+            cp target/release/warpspec ".continuous/$GITHUB_SHA"
+          fi
+          find .continuous -maxdepth 1 -type f ! -name "$PARENT" ! -name "$GITHUB_SHA" -delete
+          mkdir -p ".continuous/probes/$GITHUB_SHA"
+          find .continuous/probes -mindepth 1 -maxdepth 1 ! -name "$GITHUB_SHA" -exec rm -rf -- {} +
+          cargo test --locked --manifest-path xtask/Cargo.toml --bin xtask continuous::
+      - name: Compare admission, execution and scaling
+        env:
+          PARENT: ${{ steps.inputs.outputs.parent }}
+          SEED: ${{ inputs.rotation_seed || github.run_number }}
+          SIZE: ${{ github.event.inputs.slice_size || '24' }}
+          BUDGET: ${{ github.event.inputs.budget_secs || '1200' }}
+        run: |
+          cargo xtask continuous-check --bin ".continuous/$GITHUB_SHA" \
+            --baseline-bin ".continuous/$PARENT" --cache-dir ".continuous/probes/$GITHUB_SHA" \
+            --rotation-seed "$SEED" --slice-size "$SIZE" --budget-secs "$BUDGET" \
+            --github-annotations
+      - name: Publish trend summary
+        if: always()
+        run: cat continuous.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: continuous-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            continuous.json
+            continuous.md
+          if-no-files-found: error
+      - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        if: always() && hashFiles('continuous.json') != ''
+        with:
+          path: .continuous
+          key: ${{ steps.restore.outputs.cache-primary-key }}

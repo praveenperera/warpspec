@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Continuous check reference measurements",
+  "type": "object",
+  "required": ["schema_version", "rows"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "closure_sha256", "probes"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1},
+          "closure_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "probes": {
+            "type": "object",
+            "propertyNames": {"enum": ["build", "auto", "jit", "interp"]},
+            "additionalProperties": {
+              "type": "object",
+              "required": ["candidate"],
+              "properties": {"candidate": {"$ref": "#/$defs/sample"}}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "counts": {
+      "type": "object",
+      "required": ["generated", "distinct", "depth"],
+      "properties": {
+        "generated": {"type": "integer", "minimum": 0},
+        "distinct": {"type": "integer", "minimum": 0},
+        "depth": {"type": "integer", "minimum": 0}
+      }
+    },
+    "sample": {
+      "type": "object",
+      "required": ["outcome", "wall_ms", "peak_kib"],
+      "properties": {
+        "wall_ms": {"type": "number", "minimum": 0},
+        "peak_kib": {"type": ["integer", "null"], "minimum": 0}
+      },
+      "oneOf": [
+        {
+          "required": ["state_words", "slots"],
+          "properties": {
+            "outcome": {"const": "built"},
+            "state_words": {"type": "integer", "minimum": 0},
+            "slots": {"type": "integer", "minimum": 0}
+          }
+        },
+        {
+          "required": ["reason"],
+          "properties": {"outcome": {"const": "declined"}, "reason": {"type": "string"}}
+        },
+        {
+          "required": ["verdict", "exit_code", "counts", "engine", "search_ms"],
+          "properties": {
+            "outcome": {"const": "answer"},
+            "verdict": {"enum": ["ok", "violation", "deadlock", "error"]},
+            "exit_code": {"type": "integer"},
+            "counts": {"oneOf": [{"$ref": "#/$defs/counts"}, {"type": "null"}]},
+            "engine": {"enum": ["jit", "interp", "rustc", null]},
+            "search_ms": {"type": "number", "minimum": 0}
+          }
+        },
+        {
+          "required": ["detail"],
+          "properties": {"outcome": {"const": "fault"}, "detail": {"type": "string"}}
+        },
+        {"properties": {"outcome": {"const": "timeout"}}}
+      ]
+    }
+  }
+}

@@ -1,0 +1,18 @@
+anchors = [
+  "specifications/CigaretteSmokers/CigaretteSmokers.cfg",
+  "specifications/DiningPhilosophers/DiningPhilosophers.cfg",
+  "specifications/GermanProtocol/MCGermanControl.cfg",
+  "specifications/DieHard/DieHard.cfg",
+]
+
+[rotation]
+models = "results/examples-models.tsv"
+oracle = "results/examples-oracle.tsv"
+holdouts = "manifest.toml"
+
+[scaling]
+invariants = [1, 4, 8, 16]
+depth = [4096, 16384, 65536]
+words = [63, 64, 65]
+packing = [63, 64, 65]
+keys = [2, 3]
