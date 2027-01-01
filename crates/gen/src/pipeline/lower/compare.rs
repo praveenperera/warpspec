@@ -128,20 +128,20 @@ impl Compared {
         Ok(())
     }
 
-    /// The result of the function `name` gives for `rep` on `x` and `y`, or none where the
-    /// module being built has none
+    /// The place of `rep` among the forms with functions, which names them
+    fn form(&self, rep: &Rep) -> Option<usize> {
+        self.forms.iter().position(|r| r == rep)
+    }
+
+    /// The result of the function `name` on `x` and `y`, or none where the module being built
+    /// has none
     fn call(
-        &self,
         b: &mut BlockBuilder<'_, '_>,
-        name: fn(usize) -> String,
-        rep: &Rep,
+        name: &str,
         (x, y): (&StagedVal, &StagedVal),
     ) -> BuildResult<Option<StagedVal>> {
-        let Some(i) = self.forms.iter().position(|r| r == rep) else {
-            return Ok(None);
-        };
         let args = vec![StagedArg::value(x.clone()), StagedArg::value(y.clone())];
-        match b.call(&name(i), args) {
+        match b.call(name, args) {
             Ok(found) => Ok(Some(found)),
             // the pruned states' decoder shares no function with the search
             Err(BuildError::UnknownFunc(_)) => Ok(None),
@@ -248,21 +248,56 @@ pub fn eq(
     y: &StagedVal,
     u: &Universes,
 ) -> BuildResult<StagedVal> {
-    // Flat values use one LIR comparison. The operands share a register form, so
-    // atom ranks and set bits refer to the same universe on both sides.
-    let small_flat = match rep {
-        Rep::Tuple(rs) => rs.len() <= 4 && rs.iter().all(one_value),
-        Rep::Record(fs) => fs.len() <= 4 && fs.iter().all(|(_, r)| one_value(r)),
-        _ => false,
+    let shared = match CompareCost::of(rep, &u.compared) {
+        CompareCost::OneValue | CompareCost::SmallFlat => return x.clone().eq(y.clone()),
+        CompareCost::SharedCall(form) => Some(same(form)),
+        CompareCost::ByParts => None,
     };
-    if one_value(rep) || small_flat {
-        return x.clone().eq(y.clone());
-    }
     let x = b.share("left", x.clone())?;
     let y = b.share("right", y.clone())?;
-    match u.compared.call(b, same, rep, (&x, &y))? {
-        Some(equal) => Ok(equal),
-        None => eq_parts(b, rep, &x, &y, u),
+    if let Some(name) = shared
+        && let Some(equal) = Compared::call(b, &name, (&x, &y))?
+    {
+        return Ok(equal);
+    }
+    eq_parts(b, rep, &x, &y, u)
+}
+
+/// What an equality test of two values of one form costs, cheapest first, which decides the
+/// code it becomes
+enum CompareCost {
+    /// One machine word at most, compared as it is
+    OneValue,
+    /// At most four such words, compared in one operation: both sides share a form, so atom
+    /// ranks and set bits refer to the same universe
+    SmallFlat,
+    /// A call of the function of this form in [`Compared`]
+    SharedCall(usize),
+    /// Code for each part, written in place
+    ByParts,
+}
+
+impl CompareCost {
+    fn of(rep: &Rep, compared: &Compared) -> Self {
+        let flat = match rep {
+            _ if one_value(rep) => return Self::OneValue,
+            Rep::Tuple(rs) => rs.len() <= 4 && rs.iter().all(one_value),
+            Rep::Record(fs) => fs.len() <= 4 && fs.iter().all(|(_, r)| one_value(r)),
+            _ => false,
+        };
+        match compared.form(rep) {
+            _ if flat => Self::SmallFlat,
+            Some(form) => Self::SharedCall(form),
+            None => Self::ByParts,
+        }
+    }
+
+    /// The most entries of this cost compared one by one rather than in a loop
+    fn unrolled(&self) -> u64 {
+        match self {
+            Self::OneValue => 8,
+            Self::SmallFlat | Self::SharedCall(_) | Self::ByParts => 1,
+        }
     }
 }
 
@@ -292,71 +327,18 @@ fn eq_parts(
             };
             x.zip(y, |x, y| x.bit_xor(y))?.none()
         }
-        Rep::Tuple(rs) => {
-            let mut all = StagedVal::bool(true);
-            for (i, r) in rs.iter().enumerate() {
-                let i = index(i)?;
-                let part = eq(b, r, &x.clone().field(i)?, &y.clone().field(i)?, u)?;
-                all = all.and(part)?;
-                all = b.share("equal", all)?;
-            }
-            Ok(all)
-        }
-        Rep::Record(fs) => {
-            let mut all = StagedVal::bool(true);
-            for (i, (_, r)) in fs.iter().enumerate() {
-                let i = index(i)?;
-                let part = eq(b, r, &x.clone().field(i)?, &y.clone().field(i)?, u)?;
-                all = all.and(part)?;
-                all = b.share("equal", all)?;
-            }
-            Ok(all)
-        }
-        Rep::Members(e, cap) => {
-            let n = x.clone().field(0)?;
-            let same = b.let_val("same", n.clone().eq(y.clone().field(0)?)?)?;
-            // a length never passes the capacity, and the walk never reads past it
-            let cap = StagedVal::u64(u64::from(*cap));
-            let end = StagedVal::select(n.clone().le(cap.clone())?, n, cap)?;
-            b.if_then(same.get(), |b| {
-                every_entry(
-                    b,
-                    e,
-                    x.clone().field(1)?,
-                    y.clone().field(1)?,
-                    end,
-                    &same,
-                    u,
-                )
-            })?;
-            Ok(same.get())
-        }
-        Rep::Seq(e, spec) => {
-            if let Some(id) = spec.pack {
-                return u.seq_pack(id).eq(x, y);
-            }
-            let n = x.clone().field(0)?;
-            let same = b.let_val("same", n.clone().eq(y.clone().field(0)?)?)?;
-            let cap = StagedVal::u64(u64::from(spec.cap));
-            let end = StagedVal::select(n.clone().le(cap.clone())?, n, cap)?;
-            b.if_then(same.get(), |b| {
-                every_entry(
-                    b,
-                    e,
-                    x.clone().field(1)?,
-                    y.clone().field(1)?,
-                    end,
-                    &same,
-                    u,
-                )
-            })?;
-            Ok(same.get())
-        }
+        Rep::Tuple(rs) => eq_fields(b, rs.iter(), x, y, u),
+        Rep::Record(fs) => eq_fields(b, fs.iter().map(|(_, r)| r), x, y, u),
+        Rep::Members(e, cap) => eq_listed(b, e, *cap, x, y, u),
+        Rep::Seq(e, spec) => match spec.pack {
+            Some(id) => u.seq_pack(id).eq(x, y),
+            None => eq_listed(b, e, spec.cap, x, y, u),
+        },
         Rep::Fun(k, r) => {
             // absent entries hold the zero, so the entries compare whole
             let mut all = x.clone().field(0)?.eq(y.clone().field(0)?)?;
             let keys = u.keys(*k).len() as u64;
-            if keys > if one_value(r) { 8 } else { 1 } {
+            if keys > CompareCost::of(r, &u.compared).unrolled() {
                 let same = b.let_val("same", all)?;
                 b.if_then(same.get(), |b| {
                     every_entry(
@@ -380,6 +362,61 @@ fn eq_parts(
             Ok(all)
         }
     }
+}
+
+/// Whether every field of two products is equal, `fields` the forms of theirs
+fn eq_fields<'r>(
+    b: &mut BlockBuilder<'_, '_>,
+    fields: impl Iterator<Item = &'r Rep>,
+    x: &StagedVal,
+    y: &StagedVal,
+    u: &Universes,
+) -> BuildResult<StagedVal> {
+    let mut all = StagedVal::bool(true);
+    for (i, r) in fields.enumerate() {
+        let i = index(i)?;
+        let part = eq(b, r, &x.clone().field(i)?, &y.clone().field(i)?, u)?;
+        all = all.and(part)?;
+        all = b.share("equal", all)?;
+    }
+    Ok(all)
+}
+
+/// Whether two arrays of up to `cap` entries with their lengths are equal
+fn eq_listed(
+    b: &mut BlockBuilder<'_, '_>,
+    rep: &Rep,
+    cap: u32,
+    x: &StagedVal,
+    y: &StagedVal,
+    u: &Universes,
+) -> BuildResult<StagedVal> {
+    let n = x.clone().field(0)?;
+    let same = b.let_val("same", n.clone().eq(y.clone().field(0)?)?)?;
+    let end = walked(n, cap)?;
+    b.if_then(same.get(), |b| {
+        let (x, y) = (x.clone().field(1)?, y.clone().field(1)?);
+        every_entry(b, rep, x, y, end, &same, u)
+    })?;
+    Ok(same.get())
+}
+
+/// How many entries a walk reads of `len`. A length never passes the capacity, and the walk
+/// never reads past it
+fn walked(len: StagedVal, cap: u32) -> BuildResult<StagedVal> {
+    let cap = u64v(u64::from(cap));
+    StagedVal::select(len.clone().le(cap.clone())?, len, cap)
+}
+
+/// One entry from each side of a comparison
+type Pair = (StagedVal, StagedVal);
+
+/// The entries at one place of the arrays two register values hold after their lengths
+fn entries(
+    x: StagedVal,
+    y: StagedVal,
+) -> impl FnOnce(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<Pair> {
+    |_, j| Ok((x.field(1)?.index(j.clone())?, y.field(1)?.index(j)?))
 }
 
 /// Clears `same` where the arrays `x` and `y` of values of form `rep` differ below `end`
@@ -421,10 +458,12 @@ impl Lowering<'_> {
         y: StagedVal,
     ) -> LR<StagedVal> {
         let (x, y) = (b.share("left", x)?, b.share("right", y)?);
-        match self.u.compared.call(b, before, rep, (&x, &y))? {
-            Some(less) => Ok(less),
-            None => self.less_parts(b, rep, x, y),
+        if let Some(form) = self.u.compared.form(rep)
+            && let Some(less) = Compared::call(b, &before(form), (&x, &y))?
+        {
+            return Ok(less);
         }
+        self.less_parts(b, rep, x, y)
     }
 
     /// [`Self::less`] of two values bound once, part by part
@@ -450,70 +489,22 @@ impl Lowering<'_> {
             },
             Rep::Members(e, cap) => {
                 let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let less = b.let_val("less", m.clone().lt(n.clone())?)?;
-                // a length never passes the capacity, and the walk never reads past it
-                let cap = u64v(u64::from(*cap));
-                let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
-                carry(|held| {
-                    b.if_then(m.clone().eq(n)?, |b| {
-                        b.for_range_val("j", u64v(0), end, |b, j| {
-                            let a = x.field(1)?.index(j.clone())?;
-                            let c = y.field(1)?.index(j)?;
-                            let differ = eq(b, e, &a, &c, u)?.logical_not()?;
-                            b.if_then(differ, |b| {
-                                let cmp = held.hold(self.less(b, e, a, c))?;
-                                b.assign_local(&less, cmp)?;
-                                b.break_loop()
-                            })
-                        })
-                    })
-                })?;
-                Ok(less.get())
+                self.less_listed(b, e, *cap, (m, n), entries(x, y))
             }
-            Rep::Seq(e, spec) => {
-                if let Some(id) = spec.pack {
+            Rep::Seq(e, spec) => match spec.pack {
+                Some(id) => {
                     let pack = u.seq_pack(id);
                     let m = b.share("len_l", pack.len(&x)?)?;
                     let n = b.share("len_r", pack.len(&y)?)?;
-                    let less = b.let_val("less", m.clone().lt(n.clone())?)?;
-                    let cap = u64v(u64::from(spec.cap));
-                    let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
-                    carry(|held| {
-                        b.if_then(m.clone().eq(n)?, |b| {
-                            b.for_range_val("j", u64v(0), end, |b, j| {
-                                let a = pack.get(b, &x, j.clone())?;
-                                let c = pack.get(b, &y, j)?;
-                                let differ = eq(b, e, &a, &c, u)?.logical_not()?;
-                                b.if_then(differ, |b| {
-                                    let cmp = held.hold(self.less(b, e, a, c))?;
-                                    b.assign_local(&less, cmp)?;
-                                    b.break_loop()
-                                })
-                            })
-                        })
-                    })?;
-                    return Ok(less.get());
-                }
-                let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
-                let less = b.let_val("less", m.clone().lt(n.clone())?)?;
-                let cap = u64v(u64::from(spec.cap));
-                let end = StagedVal::select(m.clone().le(cap.clone())?, m.clone(), cap)?;
-                carry(|held| {
-                    b.if_then(m.clone().eq(n)?, |b| {
-                        b.for_range_val("j", u64v(0), end, |b, j| {
-                            let a = x.field(1)?.index(j.clone())?;
-                            let c = y.field(1)?.index(j)?;
-                            let differ = eq(b, e, &a, &c, u)?.logical_not()?;
-                            b.if_then(differ, |b| {
-                                let cmp = held.hold(self.less(b, e, a, c))?;
-                                b.assign_local(&less, cmp)?;
-                                b.break_loop()
-                            })
-                        })
+                    self.less_listed(b, e, spec.cap, (m, n), |b, j| {
+                        Ok((pack.get(b, &x, j.clone())?, pack.get(b, &y, j)?))
                     })
-                })?;
-                Ok(less.get())
-            }
+                }
+                None => {
+                    let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
+                    self.less_listed(b, e, spec.cap, (m, n), entries(x, y))
+                }
+            },
             Rep::Variants(rows) => {
                 let (a, c) = (x.clone().field(0)?, y.clone().field(0)?);
                 let less = b.let_val("less", a.clone().lt(c.clone())?)?;
@@ -571,25 +562,52 @@ impl Lowering<'_> {
                 // a domain is a set, compared as one before any value is
                 let (m, n) = (x.clone().field(0)?, y.clone().field(0)?);
                 let domains = bitmask_less(m.clone(), n.clone(), u)?;
-                let less = b.let_val("less", domains)?;
                 let keys = u64v(u.keys(*k).len() as u64);
-                carry(|held| {
-                    b.if_then(m.eq(n)?, |b| {
-                        // an absent key holds the zero in both, so only live values differ
-                        b.for_range_val("key", u64v(0), keys, |b, i| {
-                            let a = x.field(1)?.index(i.clone())?;
-                            let c = y.field(1)?.index(i)?;
-                            let differ = eq(b, r, &a, &c, u)?.logical_not()?;
-                            b.if_then(differ, |b| {
-                                let cmp = held.hold(self.less(b, r, a, c))?;
-                                b.assign_local(&less, cmp)?;
-                                b.break_loop()
-                            })
-                        })
-                    })
-                })?;
-                Ok(less.get())
+                // an absent key holds the zero in both, so only live values differ
+                self.less_entries(b, r, (domains, m.eq(n)?), keys, entries(x, y))
             }
         }
+    }
+
+    /// The order of two lists of lengths `m` and `n`, at most `cap`: the shorter first, then by
+    /// the first pair of entries that differ
+    fn less_listed(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        cap: u32,
+        (m, n): (StagedVal, StagedVal),
+        pair: impl FnOnce(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<Pair>,
+    ) -> LR<StagedVal> {
+        let end = walked(m.clone(), cap)?;
+        let shape = (m.clone().lt(n.clone())?, m.eq(n)?);
+        self.less_entries(b, rep, shape, end, pair)
+    }
+
+    /// The order of two collections whose lengths or domains give `(less, same)`: where those
+    /// are the same, the order of the first pair of entries below `end` that differ
+    fn less_entries(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        rep: &Rep,
+        (less, same): (StagedVal, StagedVal),
+        end: StagedVal,
+        pair: impl FnOnce(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<Pair>,
+    ) -> LR<StagedVal> {
+        let less = b.let_val("less", less)?;
+        carry(|held| {
+            b.if_then(same, |b| {
+                b.for_range_val("j", u64v(0), end, |b, j| {
+                    let (a, c) = pair(b, j)?;
+                    let differ = eq(b, rep, &a, &c, self.u)?.logical_not()?;
+                    b.if_then(differ, |b| {
+                        let cmp = held.hold(self.less(b, rep, a, c))?;
+                        b.assign_local(&less, cmp)?;
+                        b.break_loop()
+                    })
+                })
+            })
+        })?;
+        Ok(less.get())
     }
 }
