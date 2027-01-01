@@ -1,5 +1,8 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
-use super::{CacheKey, CpuOnly, Engine, Path, Plan, deadline_from_gpu, execute, tier0};
+use super::{
+    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
+    deadline_from_gpu, execute, interpret, tier0,
+};
 use crate::{
     device::{
         Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
@@ -9,14 +12,14 @@ use crate::{
     request::{Backend as Selection, Cpu, CudaBackend},
 };
 use serde::Serialize;
-use std::{convert::Infallible, time::Instant};
+use std::{ops::ControlFlow, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
-    EffectGrant,
     control::{ControlledError, Halt},
+    lower::LowerError,
 };
 use warpspec_interp::{
     BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, CompilerInput, LiveEffects,
@@ -177,62 +180,64 @@ fn refuse(backend: Platform, why: Blocker, stage: Stage, output: &mut report::Ou
     stop
 }
 
-enum Attempt<T> {
-    Claim(T),
-    /// Tier 0's probe answered or disputed the check while compiling
-    Answered(Box<tier0::Settled>),
-    /// Automatic compilation exceeded its time ceiling while tier 0 is still running
-    Deadline,
+/// How a check came to run on the GPU, which says whether the CPU may take it over
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// The automatic backend tries the GPU first, with the CPU to fall back on
+    Preferred,
+    /// `--gpu` asks for it or no answer
+    Required,
+}
+
+/// Why the GPU gave no claim
+enum Refusal {
     /// An option, the device or the search refused the check
     Declined(Blocker),
     /// The model has no GPU search, found before a device ran any of its code
     Uncompiled(Blocker),
-    // broken evidence or an internal device/claim defect stops in both forced and automatic modes
+    /// Broken evidence or an internal device or claim defect, which the CPU never covers for
     Damaged(String),
 }
 
-fn settle_attempt<S, T>(
-    attempt: Attempt<T>,
-    state: S,
-    backend: Platform,
-    forced: bool,
-    output: &mut report::Output,
-    on_claim: impl FnOnce(S, T, &mut report::Output) -> Result<report::Completion, Stop>,
-    on_fallback: impl FnOnce(S, &mut report::Output) -> Result<report::Completion, Stop>,
-) -> Result<report::Completion, Stop> {
-    let (why, stage) = match attempt {
-        Attempt::Claim(claim) => return on_claim(state, claim, output),
-        Attempt::Answered(settled) => return *settled,
-        Attempt::Deadline => {
-            return Err(Stop::Fault(if forced {
-                "forced GPU compilation stopped on a deadline".into()
-            } else {
-                "GPU compilation stopped on a deadline outside dispatch".into()
-            }));
+impl Refusal {
+    /// What the refusal makes of the check: the stop it ends with, or the CPU's turn, which
+    /// `output` then names the GPU's reason beside
+    fn settle(
+        self,
+        choice: Choice,
+        backend: Platform,
+        output: &mut report::Output,
+    ) -> ControlFlow<Result<report::Completion, Stop>> {
+        let (why, stage) = match self {
+            Self::Damaged(message) => {
+                return ControlFlow::Break(Ok(report::Completion::RunnerFault(message)));
+            }
+            Self::Declined(why) => (why, Stage::Run),
+            Self::Uncompiled(why) => (why, Stage::Compile),
+        };
+        match choice {
+            Choice::Required => {
+                ControlFlow::Break(Err(refuse(backend, or_cpu(why), stage, output)))
+            }
+            Choice::Preferred => {
+                output.decline = Some(Decline {
+                    backend,
+                    outcome: Outcome::CpuFallback,
+                    blockers: [or_cpu(why)],
+                    stage,
+                });
+                ControlFlow::Continue(())
+            }
         }
-        Attempt::Damaged(message) => return Ok(report::Completion::RunnerFault(message)),
-        Attempt::Declined(why) => (why, Stage::Run),
-        Attempt::Uncompiled(why) => (why, Stage::Compile),
-    };
-    if forced {
-        return Err(refuse(backend, or_cpu(why), stage, output));
     }
-    output.decline = Some(Decline {
-        backend,
-        outcome: Outcome::CpuFallback,
-        blockers: [or_cpu(why)],
-        stage,
-    });
-    on_fallback(state, output)
 }
 
 /// Where a check runs first
 enum Route {
     Cpu(Cpu),
-    /// The GPU, which `forced` keeps from falling back to the CPU
     Device {
         cuda: Option<CudaBackend>,
-        forced: bool,
+        choice: Choice,
     },
 }
 
@@ -250,9 +255,12 @@ impl Route {
                 cuda,
             } => Self::Device {
                 cuda,
-                forced: false,
+                choice: Choice::Preferred,
             },
-            Selection::Gpu { cuda } => Self::Device { cuda, forced: true },
+            Selection::Gpu { cuda } => Self::Device {
+                cuda,
+                choice: Choice::Required,
+            },
         }
     }
 }
@@ -286,67 +294,57 @@ pub(super) fn dispatch_walks<'a>(
         &mut report::Output,
     ) -> Result<report::Completion, Stop>,
 ) -> Result<report::Completion, Stop> {
-    let (cuda, forced) = match Route::of(selection) {
+    let (cuda, choice) = match Route::of(selection) {
         Route::Cpu(cpu) => return on_cpu(ready, cpu, output),
-        Route::Device { cuda, forced } => (cuda, forced),
+        Route::Device { cuda, choice } => (cuda, choice),
     };
     let backend = platform(cuda);
-    // settles a run with no claim, which leaves the walks to the CPU or stops
-    let unanswered = |attempt: Attempt<Infallible>, ready, output: &mut report::Output| {
-        settle_attempt(
-            attempt,
-            ready,
-            backend,
-            forced,
-            output,
-            |_, never, _| match never {},
-            |ready, output| on_cpu(ready, Cpu::Auto, output),
-        )
+    let unanswered = |refusal: Refusal, ready, output: &mut report::Output| match refusal
+        .settle(choice, backend, output)
+    {
+        ControlFlow::Break(stop) => stop,
+        ControlFlow::Continue(()) => on_cpu(ready, Cpu::Auto, output),
     };
     if let Some(why) = cpu_option.map(cpu_only).or_else(|| behavior_files(&ready)) {
-        return unanswered(Attempt::Declined(why), ready, output);
+        return unanswered(Refusal::Declined(why), ready, output);
     }
     if let Some(why) = walk_runtime(&ready) {
-        return unanswered(Attempt::Uncompiled(why), ready, output);
+        return unanswered(Refusal::Uncompiled(why), ready, output);
     }
     let target = target(cuda);
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
             let why = unsupported(e);
-            return unanswered(Attempt::Uncompiled(why), ready, output);
+            return unanswered(Refusal::Uncompiled(why), ready, output);
         }
     };
     let input = match snapshot.compiler_input(CompileRequest::verdict(CompileTarget::Gpu)) {
         Ok(i) => i,
-        Err(e) => return unanswered(Attempt::Uncompiled(unsupported(e)), ready, output),
+        Err(e) => return unanswered(Refusal::Uncompiled(unsupported(e)), ready, output),
     };
     if let Some(why) = walk_view(&input).or_else(|| walk_liveness(&input)) {
-        return unanswered(Attempt::Uncompiled(why), ready, output);
+        return unanswered(Refusal::Uncompiled(why), ready, output);
     }
-    let package = match compiled(&input, opts, output) {
-        Ok(package) => package,
-        Err(attempt) => return unanswered(attempt, ready, output),
+    let walked = compiled(&input, opts, output).and_then(|package| {
+        let walked = walks(&ready, target, &input, &package, cache, output)?;
+        Ok((package, walked))
+    });
+    let (package, walked) = match walked {
+        Ok(walked) => walked,
+        Err(refusal) => return unanswered(refusal, ready, output),
     };
-    match walks(&ready, target, &input, &package, cache, output) {
-        Attempt::Claim(w) => {
-            if let Some(why) = super::before_decode(&ready, &package, !forced) {
-                output.start(Path::Fallback(super::Fallback::new(
-                    super::FallbackKind::Unsettled,
-                    why,
-                )));
-                return ready.walk().map(report::Completion::finished);
-            }
-            ready
-                .accept_walk(&w.bound, &package, w.init_generated, w.claim)
-                .map(report::Completion::finished)
-        }
-        Attempt::Answered(settled) => *settled,
-        Attempt::Deadline => unanswered(Attempt::Deadline, ready, output),
-        Attempt::Declined(why) => unanswered(Attempt::Declined(why), ready, output),
-        Attempt::Uncompiled(why) => unanswered(Attempt::Uncompiled(why), ready, output),
-        Attempt::Damaged(message) => unanswered(Attempt::Damaged(message), ready, output),
+    let may = match choice {
+        Choice::Preferred => Some(MayInterpret::walks()),
+        Choice::Required => None,
+    };
+    if let Some((_, why)) = super::before_decode(&ready, &package, may) {
+        output.start(Path::Fallback(why));
+        return ready.walk().map(report::Completion::finished);
     }
+    ready
+        .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim)
+        .map(report::Completion::finished)
 }
 
 pub(super) fn behavior_files(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker> {
@@ -379,23 +377,18 @@ fn walks<'run, 's>(
     package: &CompiledPackage,
     cache: Option<&crate::cache::Store>,
     output: &mut report::Output,
-) -> Attempt<Walked<'run, 's>> {
-    let Some(model) = package.lir() else {
-        return Attempt::Damaged(Mismatch::Package.to_string());
-    };
+) -> Result<Walked<'run, 's>, Refusal> {
+    let model = package
+        .lir()
+        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
     let init_generated = model.meta.init_generated;
-    let Some(bound) = ready.bind_input(input) else {
-        return Attempt::Damaged("compiler input belongs to another run".into());
-    };
-    let request = match ready.walk_request(&bound, package) {
-        Ok(request) => request,
-        Err(e) => return Attempt::Damaged(e.message().into_owned()),
-    };
+    let bound = bind(ready, input)?;
+    let request = ready.walk_request(&bound, package).map_err(damaged)?;
     // walk admission reads no device, so its refusal names the walk rather than a missing GPU
     if !model.meta.walkable_init() {
-        return Attempt::Uncompiled(unsupported(WalkDecline::Initial));
+        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
     }
-    match on_device(
+    let claim = on_device(
         target,
         package,
         request,
@@ -403,19 +396,31 @@ fn walks<'run, 's>(
         cache,
         |_| {},
         output,
-    ) {
-        Ok(claim) => Attempt::Claim(Walked {
-            bound,
-            init_generated,
-            claim,
-        }),
-        Err(attempt) => attempt,
-    }
+    )?;
+    Ok(Walked {
+        bound,
+        init_generated,
+        claim,
+    })
+}
+
+fn bind<'run, 's>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &'s CompilerInput<'s>,
+) -> Result<BoundInput<'run, 's>, Refusal> {
+    ready
+        .bind_input(input)
+        .ok_or_else(|| Refusal::Damaged("compiler input belongs to another run".into()))
+}
+
+/// A request or claim this run could not bind
+fn damaged(stop: Stop) -> Refusal {
+    Refusal::Damaged(stop.message().into_owned())
 }
 
 /// Runs `request` on the device and gives the claim of an answer, naming the device in the
 /// report; `starts` runs once the device is found, right before its search
-fn on_device<T>(
+fn on_device(
     target: Backend,
     package: &CompiledPackage,
     request: Request,
@@ -423,8 +428,8 @@ fn on_device<T>(
     cache: Option<&crate::cache::Store>,
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
-) -> Result<ExitClaim, Attempt<T>> {
-    probe_device(target.into()).map_err(Attempt::Declined)?;
+) -> Result<ExitClaim, Refusal> {
+    probe_device(target.into()).map_err(Refusal::Declined)?;
     starts(output);
     let started = Instant::now();
     let session = match target {
@@ -437,7 +442,7 @@ fn on_device<T>(
         return Err(classify_claim_stop(&stop.reason));
     }
     let Some(name) = exit.device.clone() else {
-        return Err(Attempt::Damaged(
+        return Err(Refusal::Damaged(
             "GPU search returned a claim without a device name".into(),
         ));
     };
@@ -486,49 +491,45 @@ pub(crate) fn compile_deadline(backend: Platform) -> Decline {
     }
 }
 
-fn compiled<T>(
+fn uncompiled(error: LowerError) -> Refusal {
+    match super::lower_decline(error) {
+        Ok(reason) => Refusal::Uncompiled(compile_error(reason)),
+        Err(stop) => damaged(stop),
+    }
+}
+
+fn compiled(
     input: &CompilerInput<'_>,
     opts: CompileOptions,
     output: &mut report::Output,
-) -> Result<CompiledPackage, Attempt<T>> {
+) -> Result<CompiledPackage, Refusal> {
     let generating = Instant::now();
-    let package =
-        pipeline::compile(input, opts).map_err(|error| match super::lower_decline(error) {
-            Ok(reason) => Attempt::Uncompiled(compile_error(reason)),
-            Err(stop) => Attempt::Damaged(stop.message().into_owned()),
-        })?;
+    let package = pipeline::compile(input, opts).map_err(uncompiled)?;
     output.generated(&package, generating.elapsed());
     Ok(package)
 }
 
-fn compiled_under<T>(
+/// [`compiled`] beside tier 0's probe, which may settle the check first or outlast the time
+/// compilation has
+fn compiled_beside(
     input: &CompilerInput<'_>,
     opts: CompileOptions,
     tier0: &mut tier0::Race,
-    deadline: Option<Instant>,
     output: &mut report::Output,
-) -> Result<CompiledPackage, Attempt<T>> {
+) -> Result<CompiledPackage, Unclaimed> {
     let generating = Instant::now();
-    let watch = tier0::CompileWatch::new(tier0, output, Path::Interpreter, deadline);
+    let watch = tier0::CompileWatch::new(tier0, output);
     let compiled = pipeline::compile_under(input, opts, &watch);
     if let Some(settled) = watch.into_settled() {
-        return Err(Attempt::Answered(Box::new(settled)));
+        return Err(Unclaimed::Settled(Box::new(settled)));
     }
-    let package = match compiled {
-        Ok(package) => package,
-        Err(ControlledError::Halted(Halt::Answered)) => {
-            return Err(Attempt::Damaged(
-                "compilation halted as answered without a tier-0 answer".into(),
-            ));
-        }
-        Err(ControlledError::Halted(Halt::Deadline)) => return Err(Attempt::Deadline),
-        Err(ControlledError::Lower(error)) => {
-            return Err(match super::lower_decline(error) {
-                Ok(reason) => Attempt::Uncompiled(compile_error(reason)),
-                Err(stop) => Attempt::Damaged(stop.message().into_owned()),
-            });
-        }
-    };
+    let package = compiled.map_err(|error| match error {
+        ControlledError::Halted(Halt::Answered) => Unclaimed::Refused(Refusal::Damaged(
+            "compilation halted as answered without a tier-0 answer".into(),
+        )),
+        ControlledError::Halted(Halt::Deadline) => Unclaimed::Deadline,
+        ControlledError::Lower(error) => Unclaimed::Refused(uncompiled(error)),
+    })?;
     output.generated(&package, generating.elapsed());
     Ok(package)
 }
@@ -544,100 +545,71 @@ fn check_warm_cpu_image<'a>(
     let Some(store) = engines.cache else {
         return false;
     };
-    if !store.keeps_images() || !store.has_code_dir() {
+    if !store.has_code_dir() {
         return false;
     }
     let Ok(snap) = ready.snapshot() else {
         return false;
     };
-    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
-    let Ok(input) = snap.compiler_input(request) else {
+    let Ok(input) = snap.compiler_input(CPU_REQUEST) else {
         return false;
     };
-    let key = store.input_key(ready.source_deps(), &input, Engine::Jit.compilation(opts));
+    let key = Engine::Jit.input_key(engines.cache, ready, &input, opts);
     let warm = key.as_ref().is_some_and(|k| k.has_cached_image(opts));
     engines.cpu_key = CacheKey::Computed(key);
     warm
 }
 
+/// Why a breadth-first check has no claim from the GPU
+enum Unclaimed {
+    Refused(Refusal),
+    /// Tier 0's probe decided the check first
+    Settled(Box<tier0::Settled>),
+    /// Compilation ran out of time beside tier 0's probe, which only a preferred GPU races
+    Deadline,
+    /// The search ended, but the interpreter must search again before its claim is bound
+    Rerun(MayInterpret, Fallback),
+}
+
+impl From<Refusal> for Unclaimed {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
 pub(super) fn dispatch(
     ready: ReadyRun<'_, LiveEffects>,
     selection: Selection,
-    plan: &Plan,
+    plan: &DispatchPlan<'_>,
     opts: CompileOptions,
     mut engines: super::Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let (cuda, forced) = match Route::of(selection) {
+    let (cuda, choice) = match Route::of(selection) {
         Route::Cpu(cpu) => return execute(ready, cpu, plan, opts, engines, output),
-        Route::Device { cuda, forced } => (cuda, forced),
+        Route::Device { cuda, choice } => (cuda, choice),
     };
     let backend = platform(cuda);
-    let outcome = if let Some(flag) = plan.cpu_only.first().copied() {
-        Attempt::Declined(cpu_only(flag))
-    } else if plan.live_spill_ram.is_some() && ready.has_liveness() {
-        Attempt::Declined(live_spill())
-    } else if !forced && ready.prove_unused::<warpspec_interp::Registers>().is_none() {
-        Attempt::Uncompiled(finalizer_registers())
-    } else if !forced
-        && ready
-            .prove_unused::<warpspec_interp::SeenStates>()
-            .is_none()
-    {
-        Attempt::Uncompiled(finalizer_seen_states())
-    } else if !forced && let Some(why) = no_gpu_env() {
-        Attempt::Declined(why)
-    } else {
-        // a validated warm CPU .wscode image gives up the tier-0 probe before GPU or CPU
-        // compilation starts so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS
-        if !forced && engines.tier0.is_running() && check_warm_cpu_image(&ready, opts, &mut engines)
-        {
-            engines.tier0.give_up();
+    match claim(
+        &ready,
+        target(cuda),
+        choice,
+        opts,
+        plan,
+        &mut engines,
+        output,
+    ) {
+        Ok(claim) => {
+            let (run, verified) = ready.accept_claim(claim)?;
+            Ok(report::Completion::finished(run.finish(verified)?))
         }
-        if !forced && let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
-            Attempt::Answered(Box::new(settled))
-        } else if !forced && let Err(why) = probe_device(backend) {
-            Attempt::Declined(why)
-        } else {
-            attempt(
-                &ready,
-                target(cuda),
-                forced,
-                opts,
-                plan,
-                &mut engines,
-                output,
-            )
-        }
-    };
-    match outcome {
-        Attempt::Deadline => {
-            if forced {
-                return Err(Stop::Fault(
-                    "forced GPU compilation stopped on a deadline".into(),
-                ));
-            }
-            deadline_from_gpu(ready, backend, plan, opts, engines, output)
-        }
-        other => settle_attempt(
-            other,
-            ready,
-            backend,
-            forced,
-            output,
-            |ready, claim, output| {
-                let claim = match claim {
-                    Ok(claim) => claim,
-                    Err(why) => {
-                        let why = super::Fallback::new(super::FallbackKind::Unsettled, why);
-                        return super::interpret(ready, plan, Some(why), output);
-                    }
-                };
-                let (run, verified) = ready.accept_claim(claim)?;
-                Ok(report::Completion::finished(run.finish(verified)?))
-            },
-            |ready, output| execute(ready, Cpu::Auto, plan, opts, engines, output),
-        ),
+        Err(Unclaimed::Settled(settled)) => *settled,
+        Err(Unclaimed::Deadline) => deadline_from_gpu(ready, backend, plan, opts, engines, output),
+        Err(Unclaimed::Rerun(may, why)) => interpret(ready, may, Some(why), output),
+        Err(Unclaimed::Refused(refusal)) => match refusal.settle(choice, backend, output) {
+            ControlFlow::Break(stop) => stop,
+            ControlFlow::Continue(()) => execute(ready, Cpu::Auto, plan, opts, engines, output),
+        },
     }
 }
 
@@ -738,105 +710,115 @@ pub(super) fn constraint_names(
     })
 }
 
-// pre-execution, capacity, and known GPU evidence-format declines may retry on CPU (GPU
-// models have no effects); driver faults, metadata corruption, and contradictory evidence
-// stop in both forced and automatic modes
-fn attempt<'a>(
+/// The claim of `ready`'s search on `target`.
+///
+/// Pre-execution, capacity and known evidence-format refusals may retry on the CPU, since a GPU
+/// model has no effects. Driver faults, metadata corruption and contradictory evidence are
+/// [`Refusal::Damaged`]
+fn claim<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
     target: Backend,
-    forced: bool,
+    choice: Choice,
     opts: CompileOptions,
-    plan: &Plan,
+    plan: &DispatchPlan<'_>,
     engines: &mut super::Engines<'_>,
     output: &mut report::Output,
-) -> Attempt<Result<BoundClaim<'a>, String>> {
-    let snapshot = match ready.snapshot() {
-        Ok(s) => s.clone(),
-        Err(e) => return Attempt::Uncompiled(unsupported(e)),
+) -> Result<BoundClaim<'a>, Unclaimed> {
+    // the cheap blockers come before any probing of hardware or compilation
+    if let Some(option) = plan.options.cpu_only.first().copied() {
+        return Err(Refusal::Declined(cpu_only(option)).into());
+    }
+    if plan.options.spills_graph(ready.has_liveness()) {
+        return Err(Refusal::Declined(live_spill()).into());
+    }
+    let registers = ready
+        .prove_unused()
+        .ok_or_else(|| Refusal::Uncompiled(finalizer_registers()))?;
+    let seen = ready
+        .prove_unused()
+        .ok_or_else(|| Refusal::Uncompiled(finalizer_seen_states()))?;
+    match choice {
+        Choice::Required => {}
+        Choice::Preferred => {
+            if let Some(why) = no_gpu_env() {
+                return Err(Refusal::Declined(why).into());
+            }
+            // a validated warm CPU .wscode image gives up the tier-0 probe before GPU or CPU
+            // compilation starts so it never races tier 0 or hits WARPSPEC_COMPILE_MAX_MS
+            if engines.tier0.is_running() && check_warm_cpu_image(ready, opts, engines) {
+                engines.tier0.give_up();
+            }
+            if let Some(settled) = engines.tier0.look(output) {
+                return Err(Unclaimed::Settled(Box::new(settled)));
+            }
+            probe_device(target.into()).map_err(Refusal::Declined)?;
+        }
+    }
+    let snapshot = ready
+        .snapshot()
+        .map_err(|e| Refusal::Uncompiled(unsupported(e)))?
+        .clone();
+    let input = snapshot
+        .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
+        .map_err(|e| Refusal::Uncompiled(unsupported(e)))?;
+    let constraints = constraint_names(input.constraint_names()).map_err(Refusal::Uncompiled)?;
+    let package = match choice {
+        Choice::Preferred => compiled_beside(&input, opts, engines.tier0, output)?,
+        Choice::Required => compiled(&input, opts, output)?,
     };
-    let input = match snapshot.compiler_input(CompileRequest::verdict(CompileTarget::Gpu)) {
-        Ok(i) => i,
-        Err(e) => return Attempt::Uncompiled(unsupported(e)),
-    };
-    // check cheap obligation/feature blockers before probing hardware or compiling GPU code
-    let Some(registers) = ready.prove_unused() else {
-        return Attempt::Uncompiled(finalizer_registers());
-    };
-    let Some(seen) = ready.prove_unused() else {
-        return Attempt::Uncompiled(finalizer_seen_states());
-    };
-    let constraints = match constraint_names(input.constraint_names()) {
-        Ok(c) => c,
-        Err(b) => return Attempt::Uncompiled(b),
-    };
-    let deadline = (!forced && plan.needs_compiled().is_none())
-        .then_some(engines.compile_deadline)
-        .flatten();
-    let package = match compiled_under(&input, opts, engines.tier0, deadline, output) {
-        Ok(package) => package,
-        Err(attempt) => return attempt,
-    };
-    let Some(lir) = package.lir() else {
-        return Attempt::Damaged(Mismatch::Package.to_string());
-    };
+    let lir = package
+        .lir()
+        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
     // initial VIEW evaluation errors have no fault record the GPU can report
     if lir.meta.view_init_error() {
-        return Attempt::Uncompiled(unsupported(DeviceStop::InitView));
+        return Err(Refusal::Uncompiled(unsupported(DeviceStop::InitView)).into());
     }
-    let Some(bound) = ready.bind_input(&input) else {
-        return Attempt::Damaged("compiler input belongs to another run".into());
-    };
-
-    let request = match ready.packed_request(&bound, &package) {
-        Ok(req) => req,
-        Err(e) => return Attempt::Damaged(e.message().into_owned()),
-    };
-    if let Some(settled) = engines.tier0.look(Path::Interpreter, output) {
-        return Attempt::Answered(Box::new(settled));
+    let bound = bind(ready, &input)?;
+    let request = ready.packed_request(&bound, &package).map_err(damaged)?;
+    if let Some(settled) = engines.tier0.look(output) {
+        return Err(Unclaimed::Settled(Box::new(settled)));
     }
     // GPU kernel build and search take the check from here, so tier 0's probe stops beside it
     let starts = |output: &mut report::Output| engines.tier0.promote(output);
-    let cache = engines.cache;
-    let claim = match on_device(
+    let claim = on_device(
         target,
         &package,
         request,
         constraints,
-        cache,
+        engines.cache,
         starts,
         output,
-    ) {
-        Ok(claim) => claim,
-        Err(attempt) => return attempt,
+    )?;
+    let may = match choice {
+        Choice::Preferred => plan.interpreter().ok(),
+        Choice::Required => None,
     };
-    if let Some(why) =
-        super::before_decode(ready, &package, !forced && plan.needs_compiled().is_none())
-    {
-        return Attempt::Claim(Err(why));
+    if let Some((may, why)) = super::before_decode(ready, &package, may) {
+        return Err(Unclaimed::Rerun(may, why));
     }
-    match ready.bind_packed_claim(
-        &bound,
-        &package,
-        claim,
-        CompiledRegisters::Unused(registers),
-        CompiledSeenStates::Unused(seen),
-    ) {
-        Ok(claim) => Attempt::Claim(Ok(claim)),
-        Err(stop) => Attempt::Damaged(stop.message().into_owned()),
-    }
+    let claim = ready
+        .bind_packed_claim(
+            &bound,
+            &package,
+            claim,
+            CompiledRegisters::Unused(registers),
+            CompiledSeenStates::Unused(seen),
+        )
+        .map_err(damaged)?;
+    Ok(claim)
 }
 
-fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
+fn classify_claim_stop(reason: &ClaimStop) -> Refusal {
     match reason {
-        ClaimStop::Capacity { limit } => Attempt::Declined(cpu_blocker(
+        ClaimStop::Capacity { limit } => Refusal::Declined(cpu_blocker(
             Kind::Capacity,
             format!("GPU search reached its {} capacity limit", limit.as_wire()),
         )),
-        ClaimStop::Fork { .. } => Attempt::Declined(cpu_blocker(
+        ClaimStop::Fork { .. } => Refusal::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
             "GPU successor multiplicity overflow",
         )),
-        ClaimStop::Encoding { site, reason, .. } => Attempt::Declined(cpu_blocker(
+        ClaimStop::Encoding { site, reason, .. } => Refusal::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
             match reason {
                 Some(trap) => format!("GPU encoding overflow ({trap}) at site {site}"),
@@ -844,18 +826,18 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
             },
         )),
         ClaimStop::Refusal { reason, .. } | ClaimStop::Unsettled { reason, .. } => {
-            Attempt::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
+            Refusal::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
         }
         ClaimStop::Internal { message } => {
-            Attempt::Damaged(format!("GPU search failed: {}", message.as_str()))
+            Refusal::Damaged(format!("GPU search failed: {}", message.as_str()))
         }
     }
 }
 
-fn classify_device_stop<T>(error: DeviceStop) -> Attempt<T> {
+fn classify_device_stop(error: DeviceStop) -> Refusal {
     match error.decline_blocker() {
-        Some(b) => Attempt::Declined(b),
-        None => Attempt::Damaged(error.to_string()),
+        Some(b) => Refusal::Declined(b),
+        None => Refusal::Damaged(error.to_string()),
     }
 }
 
@@ -863,6 +845,7 @@ fn classify_device_stop<T>(error: DeviceStop) -> Attempt<T> {
 mod tests {
     use super::*;
     use crate::device::{Evidence, Metadata, Mismatch, WalkMismatch};
+    use crate::dispatch::Plan;
     use std::num::NonZeroU64;
     use warpspec_abi::SiteRef;
     use warpspec_abi::stop::CapacityKind;
@@ -917,9 +900,8 @@ mod tests {
                     };
                     let mut engines = Engines {
                         cache: Some(&store),
-                        effects: None,
+                        effects: &effects,
                         tier0: &mut tier0::Race::without_probe(&effects),
-                        compile_deadline: None,
                         cpu_key: CacheKey::Uncomputed,
                     };
                     // exercise the lookup before device selection without probing hardware
@@ -932,9 +914,10 @@ mod tests {
                     };
                     let key = key.key().to_string();
                     let (calls, result) = count_compiles(|| {
+                        let plan = plan.load(&ready).expect("options every engine has");
                         execute(ready, Cpu::Auto, &plan, req.compile, engines, &mut output)
                     });
-                    let report::Completion::Answer(report::Answer::Finished(answer)) = result?
+                    let report::Completion::Answer(report::Answer::Finished(answer), _) = result?
                     else {
                         panic!("expected answer")
                     };
@@ -1056,11 +1039,11 @@ mod tests {
             WalkMismatch::State(0).into(),
         ] {
             assert!(
-                matches!(classify_device_stop::<()>(err), Attempt::Damaged(_)),
+                matches!(classify_device_stop(err), Refusal::Damaged(_)),
                 "expected Damaged stop"
             );
         }
-        let Attempt::Damaged(msg) = classify_claim_stop::<()>(&ClaimStop::Internal {
+        let Refusal::Damaged(msg) = classify_claim_stop(&ClaimStop::Internal {
             message: "kernel fault".to_owned().try_into().unwrap(),
         }) else {
             panic!("expected Damaged stop");
@@ -1070,17 +1053,16 @@ mod tests {
 
     #[test]
     fn damaged_walks_stop_even_automatic_selection() {
-        for forced in [true, false] {
-            let result = settle_attempt(
-                classify_device_stop::<()>(WalkMismatch::Replay.into()),
-                (),
+        for choice in [Choice::Required, Choice::Preferred] {
+            let settled = classify_device_stop(WalkMismatch::Replay.into()).settle(
+                choice,
                 Platform::Cuda,
-                forced,
                 &mut report::Output::default(),
-                |(), (), _| panic!("a damaged walk settled"),
-                |(), _| panic!("a damaged walk fell back to the CPU"),
             );
-            assert!(matches!(result, Ok(report::Completion::RunnerFault(_))));
+            assert!(matches!(
+                settled,
+                ControlFlow::Break(Ok(report::Completion::RunnerFault(_)))
+            ));
         }
     }
 
@@ -1094,7 +1076,7 @@ mod tests {
             WalkDecline::Retries,
             WalkDecline::Fault,
         ] {
-            let Attempt::Declined(b) = classify_device_stop::<()>(DeviceStop::Walk(why)) else {
+            let Refusal::Declined(b) = classify_device_stop(DeviceStop::Walk(why)) else {
                 panic!("expected Declined for {why:?}");
             };
             assert_eq!(b.kind, Kind::UnsupportedConstruct);
@@ -1116,8 +1098,7 @@ mod tests {
                 site: SiteRef::Generated,
             }),
         ] {
-            let Attempt::Declined(b) = classify_device_stop::<()>(DeviceStop::Evidence(evidence))
-            else {
+            let Refusal::Declined(b) = classify_device_stop(DeviceStop::Evidence(evidence)) else {
                 panic!("expected Declined for unsupported GPU evidence");
             };
             assert_eq!(b.kind, Kind::UnsupportedConstruct);
@@ -1155,7 +1136,7 @@ mod tests {
             ),
         ];
         for (err, expected_kind, expected_stop_kind) in cases {
-            let Attempt::Declined(b) = classify_device_stop::<()>(err) else {
+            let Refusal::Declined(b) = classify_device_stop(err) else {
                 panic!("expected Declined");
             };
             assert_eq!(b.kind, expected_kind);
@@ -1167,7 +1148,7 @@ mod tests {
             };
             assert_eq!(decline.stop_tag().kind(), expected_stop_kind);
         }
-        let Attempt::Declined(cap) = classify_claim_stop::<()>(&ClaimStop::Capacity {
+        let Refusal::Declined(cap) = classify_claim_stop(&ClaimStop::Capacity {
             limit: CapacityKind::TableFull,
         }) else {
             panic!("expected Declined for Capacity");
@@ -1177,7 +1158,7 @@ mod tests {
             cap.reason,
             "GPU search reached its table_full capacity limit"
         );
-        let Attempt::Declined(enc) = classify_claim_stop::<()>(&ClaimStop::Encoding {
+        let Refusal::Declined(enc) = classify_claim_stop(&ClaimStop::Encoding {
             stage: None,
             site: NonZeroU64::new(7).unwrap(),
             reason: None,
@@ -1186,7 +1167,7 @@ mod tests {
         };
         assert_eq!(enc.kind, Kind::UnsupportedConstruct);
         assert_eq!(enc.reason, "GPU encoding overflow at site 7");
-        let Attempt::Declined(enc_trap) = classify_claim_stop::<()>(&ClaimStop::Encoding {
+        let Refusal::Declined(enc_trap) = classify_claim_stop(&ClaimStop::Encoding {
             stage: None,
             site: NonZeroU64::new(9).unwrap(),
             reason: Some(warpspec_abi::TrapReason::Capacity),
@@ -1212,21 +1193,17 @@ mod tests {
 
     #[test]
     fn damage_stops_both_modes_without_a_decline_or_answer() {
-        for forced in [false, true] {
+        for choice in [Choice::Required, Choice::Preferred] {
             let mut output = report::Output::default();
-            let result = settle_attempt(
-                classify_device_stop::<()>(DeviceStop::Evidence(Evidence::OrderedRecord(
-                    OrderedRecordError::Length,
-                ))),
-                (),
-                Platform::Cuda,
-                forced,
-                &mut output,
-                |_, _, _| unreachable!(),
-                |_, _| unreachable!(),
-            );
+            let settled = classify_device_stop(DeviceStop::Evidence(Evidence::OrderedRecord(
+                OrderedRecordError::Length,
+            )))
+            .settle(choice, Platform::Cuda, &mut output);
             assert!(output.decline.is_none());
-            assert!(matches!(result, Ok(report::Completion::RunnerFault(_))));
+            assert!(matches!(
+                settled,
+                ControlFlow::Break(Ok(report::Completion::RunnerFault(_)))
+            ));
         }
     }
 
@@ -1237,7 +1214,7 @@ mod tests {
 
         let spec = Path::new("specs/regress/SpillAllPruned.tla");
         for backend in [Platform::Cuda, Platform::Metal] {
-            for forced in [false, true] {
+            for choice in [Choice::Required, Choice::Preferred] {
                 let mut output = report::Output::default();
                 let effects = crate::dispatch::CheckEffects::new().unwrap();
                 let result = startup(
@@ -1252,46 +1229,41 @@ mod tests {
                         let StartupOutcome::Ready(ready) = run else {
                             panic!("expected a search")
                         };
+                        let options = Plan::default();
+                        let plan = options.load(&ready).expect("options every engine has");
                         let mut race = crate::dispatch::tier0::Race::without_probe(&effects);
                         let engines = crate::dispatch::Engines {
                             cache: None,
-                            effects: None,
+                            effects: &effects,
                             tier0: &mut race,
-                            compile_deadline: None,
                             cpu_key: crate::dispatch::CacheKey::Uncomputed,
                         };
-                        settle_attempt(
-                            classify_device_stop::<()>(DeviceStop::Evidence(
-                                Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
-                            )),
-                            ready,
-                            backend,
-                            forced,
-                            &mut output,
-                            |_, _, _| unreachable!(),
-                            |ready, output| {
-                                execute(
-                                    ready,
-                                    Cpu::Auto,
-                                    &Plan::default(),
-                                    CompileOptions::default(),
-                                    engines,
-                                    output,
-                                )
-                            },
-                        )
+                        let refusal = classify_device_stop(DeviceStop::Evidence(
+                            Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
+                        ));
+                        match refusal.settle(choice, backend, &mut output) {
+                            ControlFlow::Break(stop) => stop,
+                            ControlFlow::Continue(()) => execute(
+                                ready,
+                                Cpu::Auto,
+                                &plan,
+                                CompileOptions::default(),
+                                engines,
+                                &mut output,
+                            ),
+                        }
                     },
                 );
                 let decline = output.decline.as_ref().unwrap();
                 assert_eq!(decline.backend, backend);
                 assert_eq!(decline.stop_tag().kind(), StopKind::Runner);
-                if forced {
+                if choice == Choice::Required {
                     assert!(decline.is_refused());
                     assert!(matches!(result, Err(Stop::Unsupported(_))));
                     assert_eq!(decline.stop_tag().kind().exit_code(), 1);
                 } else {
                     assert!(decline.is_fallback());
-                    let Ok(report::Completion::Answer(report::Answer::Finished(done))) = result
+                    let Ok(report::Completion::Answer(report::Answer::Finished(done), _)) = result
                     else {
                         panic!("expected CPU answer")
                     };

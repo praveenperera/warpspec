@@ -5,7 +5,7 @@
 //! order and none computes its own, so no two can disagree. A check that stops with no answer
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
 use super::answer::{Answer, Counterexample, Resolved, Rows, Unresolved, covers_trace};
-use super::stop::{StopExtras, StopNotice};
+use super::stop::{StopCause, StopNotice};
 use crate::progress::Deepening;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
@@ -379,36 +379,34 @@ impl LiveTranscript {
     }
 }
 
-/// Everything a check that stopped with no answer may show: what startup printed, why it
-/// stopped, and the evidence that reason allows. It has nowhere to put a verdict, totals or an
+/// Everything a check that stopped with no answer may show: what startup printed, and why it
+/// stopped with the evidence that reason holds. It has nowhere to put a verdict, totals or an
 /// answer's trace
 pub(crate) struct StopTranscript<'a> {
     startup: &'a [Vec<String>],
-    pub(super) allowed: StopExtras<'a>,
     pub(crate) stop: StopNotice<'a>,
 }
 
 impl<'a> StopTranscript<'a> {
-    pub(super) fn new(
-        startup: &'a [Vec<String>],
-        allowed: StopExtras<'a>,
-        stop: StopNotice<'a>,
-    ) -> Self {
-        Self {
-            startup,
-            allowed,
-            stop,
-        }
+    pub(super) fn new(startup: &'a [Vec<String>], stop: StopNotice<'a>) -> Self {
+        Self { startup, stop }
     }
 
     /// What the spec printed up to the stop
     pub(crate) fn prints(&self) -> impl Iterator<Item = &'a Vec<String>> + use<'a> {
-        let (startup, search) = match &self.allowed {
+        let (startup, search) = match &self.stop.cause {
             // startup's come first among these
-            StopExtras::FullTable { printed } => (&[][..], printed.entries()),
-            StopExtras::None | StopExtras::Checks(_) | StopExtras::Overflow { .. } => {
-                (self.startup, &[][..])
-            }
+            StopCause::FullTable(printed) => (&[][..], printed.entries()),
+            StopCause::Other
+            | StopCause::NoEngine
+            | StopCause::GeneratedModule
+            | StopCause::InvariantLevel(_)
+            | StopCause::Tautology { .. }
+            | StopCause::Config { .. }
+            | StopCause::Encoding { .. }
+            | StopCause::RunnerEncoding(_)
+            | StopCause::Checks(_)
+            | StopCause::Overflow(_) => (self.startup, &[][..]),
         };
         startup
             .iter()
