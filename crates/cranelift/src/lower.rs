@@ -398,9 +398,11 @@ impl<'a> Tr<'a, '_> {
                 Entry::Export { .. } => p.pass != Pass::Value,
             };
             let loc = if by_pointer {
-                // plain loads keep the egraph from hoisting every switch arm's work
-                // on the state out of the successor loop
-                Loc::Mem(Mem::pointer(v))
+                let mut mem = Mem::pointer(v);
+                if matches!(abi, Entry::Export { .. }) && p.pass == Pass::Ref {
+                    mem.flags = mem.flags.with_readonly(true).with_can_move(true);
+                }
+                Loc::Mem(mem)
             } else {
                 let loc = self.new_local(p.local, ty)?;
                 self.write(&loc, ty, Val::S(v))?;
@@ -483,7 +485,7 @@ impl<'a> Tr<'a, '_> {
 
     /// Whether `p` lies behind a shared reference
     fn is_shared(&self, p: &Place) -> R<bool> {
-        let l = place_root(p);
+        let l = p.root();
         self.frame()
             .shared
             .get(l.0 as usize)
@@ -495,7 +497,7 @@ impl<'a> Tr<'a, '_> {
     /// reference: the caller's state is `&` and must come back unchanged
     fn writable(&self, p: &Place) -> R<()> {
         if self.is_shared(p)? {
-            let name = self.local_name(place_root(p));
+            let name = self.local_name(p.root());
             return Err(format!("a write through the shared reference {name}"));
         }
         Ok(())
@@ -1024,38 +1026,25 @@ impl<'a> Tr<'a, '_> {
             }
             blocks.push(blk);
         }
-        let default = match default {
-            Some(d) => d,
-            None => {
-                let d = self.b.create_block();
-                blocks.push(d);
-                d
-            }
-        };
+        let fallback = default.unwrap_or_else(|| self.b.create_block());
         if it.bits() == 128 {
-            self.wide_dispatch(it, v, &entries, default);
+            self.wide_dispatch(it, v, &entries, fallback);
         } else {
             let mut sw = Switch::new();
             for (key, blk) in entries {
                 sw.set_entry(key, blk);
             }
-            sw.emit(&mut self.b, v, default);
+            sw.emit(&mut self.b, v, fallback);
         }
         self.terminate();
-        for (arm, &blk) in arms
-            .iter()
-            .map(Some)
-            .chain(std::iter::once(None))
-            .zip(&blocks)
-        {
+        for (arm, blk) in arms.iter().zip(blocks) {
             self.open(blk);
-            match arm {
-                Some(arm) => {
-                    self.block(&arm.body)?;
-                    self.goto(merge);
-                }
-                None => self.trap(),
-            }
+            self.block(&arm.body)?;
+            self.goto(merge);
+        }
+        if default.is_none() {
+            self.open(fallback);
+            self.trap();
         }
         self.open_if_reached(merge);
         Ok(())
@@ -1198,6 +1187,8 @@ impl<'a> Tr<'a, '_> {
         };
         Mem {
             dynoff: Some(dynoff),
+            // A computed address is valid only after its bounds check.
+            flags: m.flags.with_can_move(false),
             ..m
         }
     }
@@ -1544,11 +1535,7 @@ impl<'a> Tr<'a, '_> {
             let mut acc = me.bool_const(false);
             for k in (0..a.len()).rev() {
                 let signed = ints[k].is_some_and(Int::signed);
-                let c = if signed {
-                    IntCC::SignedLessThan
-                } else {
-                    IntCC::UnsignedLessThan
-                };
+                let c = cc(BinOp::Lt, signed);
                 let less = me.b.ins().icmp(c, a[k], b[k]);
                 let same = me.b.ins().icmp(IntCC::Equal, a[k], b[k]);
                 acc = me.b.ins().select(same, acc, less);
@@ -1689,13 +1676,12 @@ impl<'a> Tr<'a, '_> {
             Intrinsic::RemEuclid => self.divide(i, true, true, x, y2()?)?,
             Intrinsic::Min | Intrinsic::Max => {
                 let y = y2()?;
-                let c = match (k == Intrinsic::Min, i.signed()) {
-                    (true, true) => IntCC::SignedLessThan,
-                    (true, false) => IntCC::UnsignedLessThan,
-                    (false, true) => IntCC::SignedGreaterThan,
-                    (false, false) => IntCC::UnsignedGreaterThan,
+                let op = if k == Intrinsic::Min {
+                    BinOp::Lt
+                } else {
+                    BinOp::Gt
                 };
-                let pick_x = self.b.ins().icmp(c, x, y);
+                let pick_x = self.b.ins().icmp(cc(op, i.signed()), x, y);
                 self.b.ins().select(pick_x, x, y)
             }
             Intrinsic::Abs => {
@@ -2196,14 +2182,6 @@ impl<'a> Tr<'a, '_> {
     }
 }
 
-/// The local a place projects from
-fn place_root(p: &Place) -> Local {
-    match p {
-        Place::Local(l) => *l,
-        Place::Index(p, _) | Place::Field(p, _) => place_root(p),
-    }
-}
-
 /// Per local of `f`, whether it is a parameter passed by shared reference
 fn shared_params(f: &Func) -> Vec<bool> {
     let mut v = vec![false; f.locals.len()];
@@ -2217,18 +2195,16 @@ fn shared_params(f: &Func) -> Vec<bool> {
 }
 
 fn cc(op: BinOp, signed: bool) -> IntCC {
-    match (op, signed) {
-        (BinOp::Eq, _) => IntCC::Equal,
-        (BinOp::Ne, _) => IntCC::NotEqual,
-        (BinOp::Lt, true) => IntCC::SignedLessThan,
-        (BinOp::Lt, false) => IntCC::UnsignedLessThan,
-        (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
-        (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
-        (BinOp::Gt, true) => IntCC::SignedGreaterThan,
-        (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
-        (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
-        _ => IntCC::UnsignedGreaterThanOrEqual,
-    }
+    let cc = match op {
+        BinOp::Eq => IntCC::Equal,
+        BinOp::Ne => IntCC::NotEqual,
+        BinOp::Lt => IntCC::SignedLessThan,
+        BinOp::Le => IntCC::SignedLessThanOrEqual,
+        BinOp::Gt => IntCC::SignedGreaterThan,
+        BinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+        _ => unreachable!("comparison operator"),
+    };
+    if signed { cc } else { cc.unsigned() }
 }
 
 /// Nodes up to which a side-effect-free operand is computed outright rather than behind a

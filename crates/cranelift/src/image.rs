@@ -568,16 +568,14 @@ pub(crate) struct Loaded {
 }
 
 impl Loaded {
-    /// Whether the image exports `name`
-    pub(crate) fn has(&self, name: &str) -> bool {
-        self.ptrs.contains_key(name)
+    /// The address of `name` when the image exports it
+    pub(crate) fn optional_ptr(&self, name: &str) -> Option<*const u8> {
+        self.ptrs.get(name).copied()
     }
 
     /// The address of `name`, which the image must export
     pub(crate) fn ptr(&self, name: &str) -> Result<*const u8, Error> {
-        self.ptrs
-            .get(name)
-            .copied()
+        self.optional_ptr(name)
             .ok_or_else(|| Error::new(name, "the compiled code has no such function"))
     }
 

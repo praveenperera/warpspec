@@ -2,7 +2,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Read};
 use std::marker::PhantomData;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use color_eyre::eyre::{Result, ensure};
 use serde::Deserialize;
@@ -155,64 +155,83 @@ pub fn child(expected: &Request, command: &mut Command) -> Result<HostExit> {
     child_pausable(expected, command, false, None)
 }
 
-/// What `child` wrote once it exits, without the stderr lines `take` took
-fn finished(mut child: Child, take: Option<TakeLine>) -> std::io::Result<Output> {
-    let Some(take) = take else {
-        return child.wait_with_output();
-    };
-    let stderr = child.stderr.take();
-    std::thread::scope(|s| {
-        // both pipes drain at once, so the child never waits on one for the other
-        let log = s.spawn(move || {
-            let mut log = Vec::new();
-            let mut lines = BufReader::new(stderr?);
-            let mut line = Vec::new();
-            while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-                if !take(&String::from_utf8_lossy(&line)) {
-                    log.extend_from_slice(&line);
-                }
-                line.clear();
-            }
-            Some(log)
-        });
-        let mut output = child.wait_with_output()?;
-        output.stderr = log.join().ok().flatten().unwrap_or_default();
-        Ok(output)
-    })
+enum Running {
+    Tracked(proc::Group),
+    Checkpoint {
+        child: Child,
+        _signals: pause::Guard,
+    },
 }
 
-/// What `group` wrote once it exits, without the stderr lines `take` took; dropping early kills
-/// and reaps the tracked process group
-fn finished_group(mut group: proc::Group, take: Option<TakeLine>) -> std::io::Result<Output> {
-    let Some(take) = take else {
-        return group.wait_with_output();
-    };
-    let stderr = group.take_stderr();
-    // drain stderr on an unscoped thread so an error reading stdout drops `group` immediately
-    // and kills the child instead of waiting for stderr EOF
-    let log = std::thread::spawn(move || {
-        let mut log = Vec::new();
-        let mut lines = BufReader::new(stderr?);
-        let mut line = Vec::new();
-        while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-            if !take(&String::from_utf8_lossy(&line)) {
-                log.extend_from_slice(&line);
-            }
-            line.clear();
+impl Running {
+    fn spawn(command: &mut Command, checkpointing: bool) -> std::io::Result<Self> {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if checkpointing {
+            let signals = pause::hold();
+            pause::own_group(command);
+            let child = command.spawn()?;
+            signals.forward_to(child.id());
+            Ok(Self::Checkpoint {
+                child,
+                _signals: signals,
+            })
+        } else {
+            proc::Group::spawn(command).map(Self::Tracked)
         }
-        Some(log)
-    });
-    let mut stdout = Vec::new();
-    if let Some(mut out) = group.take_stdout() {
-        out.read_to_end(&mut stdout)?;
     }
-    let status = group.wait()?;
-    let stderr = log.join().ok().flatten().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+
+    fn finish(mut self, take: Option<TakeLine>) -> Result<Vec<u8>> {
+        let (stdout, stderr) = match &mut self {
+            Self::Tracked(group) => (group.take_stdout(), group.take_stderr()),
+            Self::Checkpoint { child, .. } => (child.stdout.take(), child.stderr.take()),
+        };
+        let mut stdout = stdout.ok_or_else(|| std::io::Error::other("missing runner stdout"))?;
+        let stderr = stderr.ok_or_else(|| std::io::Error::other("missing runner stderr"))?;
+        std::thread::scope(|scope| {
+            let log = scope.spawn(move || read_log(stderr, take));
+            // On a read error the process must drop before the scope joins the other pipe.
+            let mut running = self;
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes)?;
+            let status = match &mut running {
+                Self::Tracked(group) => group.wait()?,
+                Self::Checkpoint { child, .. } => child.wait()?,
+            };
+            let stderr = log
+                .join()
+                .map_err(|_| std::io::Error::other("runner stderr reader panicked"))??;
+            ensure!(
+                status.success(),
+                "runner failed ({status}):\n{}",
+                tail(&String::from_utf8_lossy(&stderr), 60)
+            );
+            Ok(bytes)
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Self::Checkpoint { child, .. } = self
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn read_log(stderr: impl Read, take: Option<TakeLine>) -> std::io::Result<Vec<u8>> {
+    let mut log = Vec::new();
+    let mut lines = BufReader::new(stderr);
+    let mut line = Vec::new();
+    while lines.read_until(b'\n', &mut line)? != 0 {
+        if !take.is_some_and(|take| take(&String::from_utf8_lossy(&line))) {
+            log.extend_from_slice(&line);
+        }
+        line.clear();
+    }
+    Ok(log)
 }
 
 /// Takes a line of a child's stderr as it is written, or leaves it for the child's log
@@ -231,23 +250,8 @@ pub fn child_pausable(
         Some(_) => command.env(warpspec_host::progress::ENV, "1"),
         None => command.env_remove(warpspec_host::progress::ENV),
     };
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = if checkpointing {
-        let guard = pause::hold();
-        pause::own_group(command);
-        let spawned = command.spawn()?;
-        guard.forward_to(spawned.id());
-        finished(spawned, take)?
-    } else {
-        finished_group(proc::Group::spawn(command)?, take)?
-    };
-    ensure!(
-        output.status.success(),
-        "runner failed ({}):\n{}",
-        output.status,
-        tail(&String::from_utf8_lossy(&output.stderr), 60)
-    );
-    receive(expected, &output.stdout)
+    let bytes = Running::spawn(command, checkpointing)?.finish(take)?;
+    receive(expected, &bytes)
 }
 
 /// The last `n` lines of `text`
@@ -335,4 +339,27 @@ pub fn conform_child<T: serde::de::DeserializeOwned>(
         out.status
     );
     Ok(report)
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn progress_filter_preserves_diagnostics_and_propagates_pipe_errors() {
+        let bytes = b"progress 12\nwarning\npartial";
+        let filtered =
+            read_log(bytes.as_slice(), Some(|line| line.starts_with("progress "))).unwrap();
+        assert_eq!(filtered, b"warning\npartial");
+        assert_eq!(read_log(bytes.as_slice(), None).unwrap(), bytes);
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let err = read_log(bytes.as_slice().chain(Broken), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
 }

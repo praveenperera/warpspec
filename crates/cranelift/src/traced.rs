@@ -244,12 +244,8 @@ impl TracedImage {
             pruned: shape.pruned,
         };
         let with = opt::optimize(m);
-        let exports = [
-            Export::plain(TraceWalk::Full.name()),
-            Export::plain(TraceWalk::Builds.name()),
-            Export::plain(TraceWalk::Ordered.name()),
-            Export::plain(TRACE_FAULT_FN),
-        ];
+        let [full, builds, ordered] = TraceWalk::ALL.map(|walk| Export::plain(walk.name()));
+        let exports = [full, builds, ordered, Export::plain(TRACE_FAULT_FN)];
         let image = Image::compile(&with, &exports, runtime)?;
         Ok(TracedImage {
             image,
@@ -265,27 +261,20 @@ impl TracedImage {
         // SAFETY: the signatures below are the ones the image compiled these functions with: a
         // reference is a pointer, a u32 an i32, the sink a pointer; the verifier fixed the
         // walks' and `trace_fault`'s signatures
-        let (full, builds, ordered, fault) = unsafe {
-            let walk = |name: &str| {
-                jit.ptr(name)
+        unsafe {
+            let walk = |kind: TraceWalk| {
+                jit.ptr(kind.name())
                     .map(|p| std::mem::transmute::<*const u8, WalkFn>(p))
             };
-            let fault = std::mem::transmute::<*const u8, FaultFn>(jit.ptr(TRACE_FAULT_FN)?);
-            (
-                walk(TraceWalk::Full.name())?,
-                walk(TraceWalk::Builds.name())?,
-                walk(TraceWalk::Ordered.name())?,
-                fault,
-            )
-        };
-        Ok(TracedModel {
-            _code: jit.code,
-            shape: self.shape,
-            full,
-            builds,
-            ordered,
-            fault,
-        })
+            Ok(TracedModel {
+                full: walk(TraceWalk::Full)?,
+                builds: walk(TraceWalk::Builds)?,
+                ordered: walk(TraceWalk::Ordered)?,
+                fault: std::mem::transmute::<*const u8, FaultFn>(jit.ptr(TRACE_FAULT_FN)?),
+                shape: self.shape,
+                _code: jit.code,
+            })
+        }
     }
 
     /// State width in `u64` words that these trace walks were compiled for
