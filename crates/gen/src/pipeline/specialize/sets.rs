@@ -1398,7 +1398,9 @@ impl<'a> Spec<'a> {
             }
             Some(_) => None,
         };
-        if let Some(values) = (probe.as_ref()).and_then(|p| self.probes.answer(p, universe)) {
+        if let Some(probe) = &probe
+            && let Some(values) = self.answered(probe, universe, st)?
+        {
             self.charge(1)?;
             return Ok(values);
         }

@@ -168,13 +168,22 @@ impl<'a> LazyArgument<'a> {
     }
 
     pub(super) fn needs_value(&self, spec: &mut Spec) -> bool {
-        if matches!(self.usage.get(), ArgumentUse::MayHaveValue) {
+        if self.may_have_value() {
             return true;
         }
         if spec.loops > self.bound_loop_depth {
             self.record(spec, ArgumentUse::WalkedInLoop);
         }
         false
+    }
+
+    /// Whether an action in a loop was walked through it before any value read of it
+    pub(super) fn walked_in_loop(&self) -> bool {
+        matches!(self.usage.get(), ArgumentUse::WalkedInLoop)
+    }
+
+    pub(super) fn may_have_value(&self) -> bool {
+        matches!(self.usage.get(), ArgumentUse::MayHaveValue)
     }
 
     pub(super) fn uncertain<T>() -> super::R<T> {
