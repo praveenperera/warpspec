@@ -21,7 +21,8 @@ use super::{
     Read, SortId, Store, to_tlc_string,
 };
 use crate::error::{Refusal, ResourceStop};
-use crate::kind::MAX_SUBSET_BASE;
+use crate::kind::{MAX_SUBSET_BASE, Top};
+use crate::operation::GraphDomain;
 use crate::text::str_lit;
 
 /// An error an operator may return: TLC's error, this core's decline or the store's stop
@@ -789,6 +790,17 @@ pub fn range<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, f: S::Ref<'s>) -> Result
     set(s, (0..g.len()).map(|i| g.val_child(i).clone()).collect())
 }
 
+fn top<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Top {
+    match s.node(v) {
+        Node::Bool(_) => Top::Bool,
+        Node::Int(_) => Top::Int,
+        Node::Str(_) => Top::Str,
+        Node::Model(m) => Top::Model(s.model_type(m)),
+        Node::Set(_) => Top::Set,
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Top::Fcn,
+    }
+}
+
 fn except_index<'s, S: Store + ?Sized, E: OpErr>(
     s: &'s S,
     f: S::Ref<'s>,
@@ -797,14 +809,15 @@ fn except_index<'s, S: Store + ?Sized, E: OpErr>(
 ) -> Result<Option<usize>, E> {
     // TLC's EXCEPT on a tuple or record fails on a key of another kind, while on a function
     // with the same graph it compares the key with its own and leaves the function as it
-    // is: the answers part for a model value, which every key compares with, and for any
-    // key of the empty function. Which form TLC holds is no part of the value
-    let open = match (g, s.node(x)) {
-        (Fcn::Fun(_), _) | (_, Node::Int(_)) => false,
-        (_, Node::Model(_)) => true,
-        (g, _) => g.is_empty(),
+    // is, and which form TLC holds is no part of the value. A function on other integers may
+    // be one on an interval, whose form its evaluator keeps and decides by before this
+    let domain = match g {
+        _ if g.is_empty() => GraphDomain::Empty,
+        Fcn::Seq(_) => GraphDomain::Sequence,
+        Fcn::Rec(_) => GraphDomain::Fields,
+        Fcn::Fun(_) => GraphDomain::Listed,
     };
-    if open {
+    if !domain.agree_at(top(s, x)) {
         return Err(Decline::Identity(format!(
             "[{} EXCEPT ![{}] = ...] fails on a tuple or record but not on a function",
             to_tlc_string(s, f),

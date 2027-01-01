@@ -47,7 +47,8 @@ pub mod val;
 mod vect;
 
 pub use function::{
-    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy, SelectMiss,
+    DomainOrder, FcnDomain, FcnKind, FcnSpec, KeyRefusal, LINEAR_SEARCH_THRESHOLD, LookupStrategy,
+    SelectMiss,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
 pub use memory::{ADMIT_FROM, BudgetedDeque, BudgetedVec, Gate, Held, MemoryLimit, held};

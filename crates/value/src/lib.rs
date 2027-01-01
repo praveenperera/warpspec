@@ -18,6 +18,8 @@
 //! - [`integer`]: TLC's checked integer arithmetic
 //! - [`kind`]: TLC value-kind clash table (`Top`, `Clash`, `clash`), set representation lattice
 //!   (`SetRep`), and canonical enumeration limits
+//! - [`operation`]: what TLC's function and set classes do with a lookup, `DOMAIN`, `EXCEPT` or a
+//!   walk, which a canonical value does not show
 //! - [`text`]: record field names and string literals as TLC prints them
 
 #![warn(clippy::fn_params_excessive_bools, clippy::struct_excessive_bools)]
@@ -28,6 +30,7 @@ pub mod entries;
 pub mod error;
 pub mod integer;
 pub mod kind;
+pub mod operation;
 pub mod text;
 
 pub use error::{
