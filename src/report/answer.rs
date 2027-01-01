@@ -10,7 +10,7 @@ use warpspec_abi::trace_recovery::{
     InvariantSite, RecoveryFailureKind, RecoveryPhase, TraceFailure, TraceRecoveryOutcome,
 };
 use warpspec_interp::{
-    CheckMessages, FinalReport, HeldWrite, InitDiagnostic, InitialContext, PendingWrites,
+    CheckMessages, FinalReport, HeldWrite, InitDiagnostic, InitialContext, Lasso, PendingWrites,
     PostconditionHeld, PostconditionOutcome, Postconditions, PrintAt, PrintLog, PropertyKind,
     ShownState, StartupReport, Stats, Stop, Trace, TraceDump, Verdict,
 };
@@ -25,6 +25,39 @@ pub(crate) enum Answer {
 pub(super) enum CheckTrace<'a> {
     Initial(&'a ShownState),
     Behavior(&'a Trace),
+}
+
+/// The counterexample a verdict promises, whose states the report must hold
+pub(super) enum Counterexample<'a> {
+    /// A pass has none, an error's trace may be missing, and each continued failure has its own
+    None,
+    /// The states up to the failure
+    Path,
+    Lasso(&'a Lasso),
+}
+
+impl<'a> Counterexample<'a> {
+    pub(super) fn of(verdict: &'a Verdict) -> Self {
+        match verdict {
+            Verdict::Violated { .. } | Verdict::PropertyViolated { .. } | Verdict::Deadlock => {
+                Self::Path
+            }
+            Verdict::LivenessViolated { lasso, .. } => Self::Lasso(lasso),
+            Verdict::Passed
+            | Verdict::Continued(_)
+            | Verdict::NoNextAction
+            | Verdict::Assumption { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. } => Self::None,
+        }
+    }
 }
 
 impl Answer {
@@ -42,13 +75,15 @@ impl Answer {
 
     /// How many states the counterexample has, a lasso's stem and cycle each once
     pub(super) fn trace_states(&self) -> u64 {
-        match (self.verdict(), self.check_trace()) {
-            (Verdict::LivenessViolated { lasso, .. }, _) => lasso.stem + lasso.cycle,
-            (_, Some(CheckTrace::Initial(_))) => 1,
-            (_, Some(CheckTrace::Behavior(t))) => t.json["trace"]
+        if let Counterexample::Lasso(lasso) = Counterexample::of(self.verdict()) {
+            return lasso.stem + lasso.cycle;
+        }
+        match self.check_trace() {
+            Some(CheckTrace::Initial(_)) => 1,
+            Some(CheckTrace::Behavior(t)) => t.json["trace"]
                 .as_array()
                 .map_or(0, |rows| rows.len() as u64),
-            (_, None) => 0,
+            None => 0,
         }
     }
 
@@ -97,7 +132,10 @@ impl Answer {
     pub(crate) fn checks(&self) -> &[PostconditionOutcome] {
         match self.post() {
             Postconditions::Ran { outcomes } => outcomes,
-            _ => &[],
+            Postconditions::NotRun
+            | Postconditions::None
+            | Postconditions::OverIncompleteInit
+            | Postconditions::Unresolved { .. } => &[],
         }
     }
 
@@ -160,25 +198,40 @@ pub(super) enum Rows {
 impl Rows {
     fn of(verdict: &Verdict, output: &Output) -> Self {
         let dfid = output.dfid.is_some();
-        // only a false invariant uses DFID's difference-aware state printer
-        if dfid && !matches!(verdict, Verdict::Violated { .. }) {
-            return Self::Bare;
-        }
-        if !output.diff_trace {
-            return Self::Full;
-        }
-        let liveness = matches!(
-            verdict,
+        // whether DFID shows the failure with its difference-aware state printer, and whether
+        // TLC's liveness printer shows it
+        let (aware, liveness) = match verdict {
+            Verdict::Violated { .. } => (true, false),
             Verdict::LivenessViolated { .. }
-                | Verdict::PropertyViolated {
-                    kind: PropertyKind::SafetyTemporal,
-                    ..
-                }
-        );
-        if dfid || liveness {
-            Self::DiffRest
-        } else {
-            Self::DiffBetween
+            | Verdict::PropertyViolated {
+                kind: PropertyKind::SafetyTemporal,
+                ..
+            } => (false, true),
+            Verdict::PropertyViolated {
+                kind: PropertyKind::Initial | PropertyKind::Action,
+                ..
+            }
+            | Verdict::Passed
+            | Verdict::Deadlock
+            | Verdict::Continued(_)
+            | Verdict::NoNextAction
+            | Verdict::Assumption { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. } => (false, false),
+        };
+        match (dfid, output.diff_trace) {
+            (true, _) if !aware => Self::Bare,
+            (_, false) => Self::Full,
+            (true, true) => Self::DiffRest,
+            (false, true) if liveness => Self::DiffRest,
+            (false, true) => Self::DiffBetween,
         }
     }
 }
@@ -328,13 +381,10 @@ fn prepare_trace(result: &mut FinalReport, json: bool) -> Result<(), Stop> {
 }
 
 pub(super) fn has_counterexample(verdict: &Verdict) -> bool {
-    matches!(
-        verdict,
-        Verdict::Violated { .. }
-            | Verdict::PropertyViolated { .. }
-            | Verdict::Deadlock
-            | Verdict::LivenessViolated { .. }
-    )
+    match Counterexample::of(verdict) {
+        Counterexample::None => false,
+        Counterexample::Path | Counterexample::Lasso(_) => true,
+    }
 }
 
 /// Whether TLC found no successor as it rebuilt the trace's last step, so that it prints only
@@ -572,7 +622,21 @@ pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
         Verdict::PropertyViolated { property, .. } | Verdict::LivenessViolated { property, .. } => {
             format!("property {property} is violated")
         }
-        _ => match outcome(verdict, mode, None) {
+        Verdict::Passed
+        | Verdict::Violated { .. }
+        | Verdict::Deadlock
+        | Verdict::Continued(_)
+        | Verdict::NoNextAction
+        | Verdict::Assumption { .. }
+        | Verdict::SpecError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. } => match outcome(verdict, mode, None) {
             VerdictOutcome::Answered { message, .. } | VerdictOutcome::Stopped(message) => message,
         },
     }

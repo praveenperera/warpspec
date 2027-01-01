@@ -340,11 +340,6 @@ pub enum Stop {
 }
 
 impl Stop {
-    /// [`Self::from_trap_at`] for a producer that does not know the stage
-    pub fn from_trap(site: NonZeroU64, reason: Option<TrapReason>) -> Self {
-        Self::from_trap_at(site, reason, None)
-    }
-
     /// Classifies a non-TLC build stop by [`TrapReason::class`], where no reason means a bare
     /// `EncodingLimit`. Every variant keeps the reason and stage, which admission checks again
     pub fn from_trap_at(

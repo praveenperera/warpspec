@@ -334,7 +334,47 @@
       ]
     }
   },
+  "if": { "properties": { "result": { "const": "stopped" } }, "additionalProperties": true },
+  "then": { "$ref": "#/$defs/stopped_report" },
   "$defs": {
+    "stopped_report": {
+      "description": "A stopped check gives no part of an answer. It may still carry what startup printed, a compiled search's partial `compiled_bfs` and `invariants_before_stop`, the `postcondition` that stopped it, the prints a full table stopped after, and the path and prints an encoding overflow was met on.",
+      "properties": {
+        "error": { "type": "object" },
+        "stats": { "type": "null" },
+        "stopped_bfs": { "type": "null" },
+        "simulation": { "type": "null" },
+        "violation": { "type": "null" },
+        "violations": { "type": "null" },
+        "lasso_trace": { "type": "null" },
+        "checkpoint": { "type": "null" },
+        "cache": { "type": "null" },
+        "runner": { "type": "null" },
+        "trace_rebuild": false,
+        "failures_before_stop": false,
+        "error_before_stop": false,
+        "speculative": false,
+        "tier0": {
+          "properties": {
+            "outcome": { "enum": ["promoted", "declined", "refused"] },
+            "fallback_kind": false,
+            "fallback_trap": false
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true,
+      "if": {
+        "properties": {
+          "error": {
+            "properties": { "kind": { "const": "encoding_overflow" } },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "else": { "properties": { "trace": { "type": "null" } }, "additionalProperties": true }
+    },
     "count": { "type": "integer", "minimum": 0 },
     "seconds": { "type": "number", "minimum": 0 },
     "rate": { "type": ["number", "null"], "minimum": 0 },

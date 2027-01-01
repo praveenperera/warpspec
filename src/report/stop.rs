@@ -355,12 +355,25 @@ pub(crate) fn fork_overflow(
 }
 
 /// The path to a state whose invariant left the compiled encoding, as the runner's claim
-/// carries it: its states in the compiled layout, the original occurrence of each step, and the pruned
-/// successor it ends at when the CONSTRAINT or ACTION_CONSTRAINT pruned that state
+/// carries it: its states in the compiled layout, the original occurrence of each step, and where
+/// it ends
 pub(crate) struct OverflowPath<'a> {
     pub states: Vec<Vec<u64>>,
     pub steps: Vec<&'a warpspec_abi::wire::claim::Occurrence>,
-    pub pruned: Option<(&'a warpspec_abi::wire::claim::Occurrence, Vec<u64>)>,
+    pub end: OverflowEnd<'a>,
+}
+
+/// The state the invariant was evaluated on
+pub(crate) enum OverflowEnd<'a> {
+    /// The path's last state
+    Last,
+    /// A successor of the last state that the CONSTRAINT or ACTION_CONSTRAINT pruned
+    PrunedSuccessor {
+        step: &'a warpspec_abi::wire::claim::Occurrence,
+        state: Vec<u64>,
+    },
+    /// This pruned state of Init, counted among the pruned ones, which no state comes before
+    PrunedInitial { index: usize, state: Vec<u64> },
 }
 
 /// The stop of a run whose invariant `which` left the compiled encoding along `path`, with the
@@ -372,27 +385,28 @@ pub(crate) fn overflow(
     path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
-    use warpspec_trace::{End, Failure, InvKind, Path, render::render_with};
+    use warpspec_trace::{End, Failure, InvKind, Path, PrunedEnd, render::render_with};
     let layout = package.layout();
     let resolve = |id| package.resolve_handle(id);
     let undecodable = |e: String| Stop::Fault(format!("decode the overflow trace: {e}"));
-    let (end, values) = match path.pruned {
-        Some((end, state)) => {
-            let values = layout
-                .try_decode_with(&state, Some(&resolve))
-                .map_err(undecodable)?
-                .into_iter()
-                .map(|(_, v)| v)
-                .collect::<Vec<_>>();
-            (
-                End::Pruned(warpspec_trace::PrunedEnd::Successor {
-                    slot: end.slot,
-                    it: end.cursor.clone(),
-                }),
-                Some(values),
-            )
+    let decoded = |state: &[u64]| {
+        let values = layout
+            .try_decode_with(state, Some(&resolve))
+            .map_err(undecodable)?;
+        Ok::<_, Stop>(values.into_iter().map(|(_, v)| v).collect::<Vec<_>>())
+    };
+    let (end, values) = match path.end {
+        OverflowEnd::Last => (End::Last, None),
+        OverflowEnd::PrunedSuccessor { step, state } => {
+            let end = PrunedEnd::Successor {
+                slot: step.slot,
+                it: step.cursor.clone(),
+            };
+            (End::Pruned(end), Some(decoded(&state)?))
         }
-        None => (End::Last, None),
+        OverflowEnd::PrunedInitial { index, state } => {
+            (End::Pruned(PrunedEnd::Init(index)), Some(decoded(&state)?))
+        }
     };
     let path = Path {
         states: path.states,

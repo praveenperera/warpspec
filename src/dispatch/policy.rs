@@ -1,6 +1,6 @@
 //! Which engine may answer after a compiled attempt.
 use super::{COMPILE_DEADLINE_REASON, ClaimStop, Engine, Path, Plan, TrapStage, tier0};
-use crate::{progress, report};
+use crate::{progress, report, request::Cpu};
 use report::{Decline, Fallback, FallbackKind};
 use warpspec_abi::TrapClass;
 use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
@@ -108,21 +108,44 @@ pub(crate) fn neither(why: String, stop: Stop) -> Result<report::Completion, Sto
     }
 }
 
-#[derive(Clone, Copy)]
+/// Whether another engine may answer once the chosen one gives no answer
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Policy {
+    /// The JIT, and the interpreter for whatever it declines or stops on
     PreferJit,
+    /// This engine or no answer
     Require(Engine),
 }
 
 impl Policy {
-    pub(super) fn permits_fallback(&self) -> bool {
-        matches!(self, Self::PreferJit)
+    /// What `cpu` asks of the compiled engines, none where the interpreter alone searches
+    pub(super) fn of(cpu: Cpu) -> Option<Self> {
+        match cpu {
+            Cpu::Interp => None,
+            Cpu::Auto => Some(Self::PreferJit),
+            Cpu::Jit => Some(Self::Require(Engine::Jit)),
+            Cpu::Rustc => Some(Self::Require(Engine::Rustc)),
+        }
+    }
+
+    pub(super) fn engine(self) -> Engine {
+        match self {
+            Self::PreferJit => Engine::Jit,
+            Self::Require(engine) => engine,
+        }
+    }
+
+    pub(super) fn permits_fallback(self) -> bool {
+        match self {
+            Self::PreferJit => true,
+            Self::Require(_) => false,
+        }
     }
 
     /// The interpreter's answer where this policy lets it take a spec the compiled pipeline
     /// declined: tier 0's probe if it proves complete, else the check's own run
     pub(super) fn decline(
-        &self,
+        self,
         ready: ReadyRun<'_, LiveEffects>,
         plan: &Plan,
         fallback: Fallback,

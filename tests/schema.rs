@@ -831,28 +831,30 @@ Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
         &format!("{cfg}INVARIANT Inv\n"),
     );
     let mixed = [
-        "specs/regress/InternLazyProduct.tla".into(),
-        "specs/regress/InternLazyProduct.cfg".into(),
+        "specs/regress/EnumExceptKinds.tla".into(),
+        "specs/regress/EnumExceptKinds.cfg".into(),
     ];
     let cache = dir.path().join("cache");
-    for ([spec, cfg], trap, stage, bits, counts) in [
-        (order, TrapReason::SetOrder, "next", 5, (10, 14, 2)),
+    for ([spec, cfg], trap, stage, bits, actions, counts) in [
+        (order, TrapReason::SetOrder, "next", 5, 1, (10, 14, 2)),
         (
             builtin,
             TrapReason::UnsupportedBuiltin,
             "next",
             1,
+            1,
             (2, 2, 2),
         ),
-        (depth, TrapReason::RecursionDepth, "next", 2, (4, 4, 4)),
+        (depth, TrapReason::RecursionDepth, "next", 2, 1, (4, 4, 4)),
         (
             interval,
             TrapReason::IntervalRoom,
             "invariant",
             21,
+            1,
             (15, 15, 15),
         ),
-        (mixed, TrapReason::MixedKinds, "invariant", 33, (2, 2, 2)),
+        (mixed, TrapReason::MixedKinds, "invariant", 34, 2, (3, 7, 2)),
     ] {
         let run = |backend, exit, result| {
             let args = [
@@ -881,7 +883,7 @@ Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
         assert_eq!(compiled["stage"], stage);
         assert_eq!(compiled["state"]["words"], 1);
         assert_eq!(compiled["state"]["bits"], bits);
-        assert_eq!(compiled["state"]["actions"], 1);
+        assert_eq!(compiled["state"]["actions"], actions);
         let auto = run("auto", 0, "ok");
         assert_eq!(auto["cpu_backend"], "interp");
         assert_eq!(auto["tier0"]["fallback_trap"], trap.as_wire());
@@ -1406,6 +1408,110 @@ fn the_schema_requires_what_every_report_carries() {
         !v.is_valid(&report),
         "a report without timings passed the schema"
     );
+}
+
+/// The schema itself refuses a part of an answer on a stopped report, so a reader of
+/// `result: stopped` can rely on it, and takes each thing a stop may still carry
+#[test]
+fn the_schema_refuses_an_answer_on_a_stopped_report() {
+    let published = jsonschema::draft202012::new(&schema()).expect("the schema compiles");
+    let dir = tempfile::tempdir().unwrap();
+    let [spec, cfg] = write_model(
+        dir.path(),
+        "Overflow",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 5\n\
+         Next == x' = IF x = 5 THEN 1 ELSE 5\n\
+         Inv == (IF x = 5 THEN x + 2147483647 ELSE 1) > 0",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let model = [spec.as_str(), &cfg, "--cpu", "--cpu-backend"];
+    let v = validator();
+    let passed = check(&v, &[&model[..], &["interp"]].concat(), 0, "ok");
+    let overflow = check(&v, &[&model[..], &["jit"]].concat(), 1, "stopped");
+    let refused = check(&v, &["missing/Nope.tla"], 151, "stopped");
+    let with = |report: &Value, field: &str, value: Value| {
+        let mut report = report.clone();
+        report[field] = value;
+        report
+    };
+    let totals = serde_json::json!({
+        "generated":1, "distinct":1, "depth":1, "queue":0, "init":1
+    });
+    for stopped in [&overflow, &refused] {
+        for (field, answer) in [
+            ("stats", passed["stats"].clone()),
+            ("stopped_bfs", totals.clone()),
+            ("violations", serde_json::json!([])),
+            ("lasso_trace", serde_json::json!({"stem":[], "cycle":[]})),
+            ("speculative", "tier0".into()),
+            (
+                "tier0",
+                serde_json::json!({"outcome":"checked", "seconds":0}),
+            ),
+            ("error", Value::Null),
+        ] {
+            let report = with(stopped, field, answer);
+            assert!(!published.is_valid(&report), "{field}: {report:#}");
+        }
+        for (field, allowed) in [
+            ("compiled_bfs", totals.clone()),
+            ("invariants_before_stop", serde_json::json!(["Inv"])),
+            ("prints", serde_json::json!(["\"start\""])),
+            (
+                "tier0",
+                serde_json::json!({"outcome":"promoted", "seconds":0}),
+            ),
+        ] {
+            let report = with(stopped, field, allowed);
+            assert!(published.is_valid(&report), "{field}: {report:#}");
+        }
+    }
+    // only an encoding overflow was met on a path
+    let path = overflow["trace"].clone();
+    assert_eq!(path.as_array().map(Vec::len), Some(1), "{overflow:#}");
+    assert!(!published.is_valid(&with(&refused, "trace", path.clone())));
+    let mut violated = with(&refused, "trace", path);
+    violated["result"] = "violation".into();
+    assert!(published.is_valid(&violated), "{violated:#}");
+}
+
+/// A CONSTRAINT prunes the only initial state, whose invariant then leaves the compiled
+/// encoding. `auto` hands it to the interpreter, which passes as TLC does, and a forced JIT
+/// stops there with the pruned state as its path
+#[test]
+fn a_pruned_initial_states_overflow_falls_back_or_stops_with_its_state() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let [spec, cfg] = write_model(
+        dir.path(),
+        "PrunedInit",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 5\n\
+         Next == x' = IF x = 5 THEN 1 ELSE 5\n\
+         Inv == (IF x = 5 THEN x + 2147483647 ELSE 1) > 0\nSmall == x < 3",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Small\nCHECK_DEADLOCK FALSE\n",
+    );
+    let run = |backend, exit, result| {
+        let args = [spec.as_str(), &cfg, "--cpu", "--cpu-backend", backend];
+        check_tier0(&v, &args, &[("WARPSPEC_TIER0", "off")], exit, result)
+    };
+    let auto = run("auto", 0, "ok");
+    assert_eq!(auto["cpu_backend"], "interp", "{auto:#}");
+    assert_eq!(harness::counts(&auto), (0, 1, 1));
+    assert_eq!(auto["tier0"]["fallback_kind"], "encoding", "{auto:#}");
+    assert_eq!(auto["tier0"]["fallback_trap"], "capacity", "{auto:#}");
+    assert_eq!(auto["compile"]["stage"], "invariant", "{auto:#}");
+
+    let forced = run("jit", 1, "stopped");
+    assert_closed_stop(&forced, 0);
+    assert_eq!(forced["error"]["kind"], "encoding_overflow", "{forced:#}");
+    assert_eq!(forced["error"]["invariant"], "Inv", "{forced:#}");
+    assert_eq!(forced["compile"], auto["compile"]);
+    let trace = forced["trace"].as_array().expect("the pruned state");
+    assert_eq!(trace.len(), 1, "{forced:#}");
+    assert_eq!(trace[0]["vars"], serde_json::json!({"x": 5}));
+    assert_eq!(trace[0]["pruned"], true);
+    assert_eq!(forced["compiled_bfs"]["generated"], 1, "{forced:#}");
+    assert_eq!(forced["compiled_bfs"]["distinct"], 0, "{forced:#}");
 }
 
 /// The tier-0 interpreter's reports keep the contract: `cpu_backend` `interp` and the `tier0`

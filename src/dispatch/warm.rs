@@ -8,6 +8,8 @@
 //! directly with the same capacity report as a cold run, while any miss, modified file, shadow
 //! module, violation, error, or other stop falls through seamlessly to full interpreter startup.
 
+pub(super) mod keep;
+
 use std::{
     collections::BTreeMap,
     num::{NonZeroU32, NonZeroU64},
