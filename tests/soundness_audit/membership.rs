@@ -937,24 +937,23 @@ fn except_listed_domains_and_nested_intervals() {
 
 /// TLC's `OPCODE_cup` puts a reducible set (`{1}`) ahead of an infinite set (`STRING`), so
 /// `1 \in (STRING \cup {1})` passes (exit 0), while two non-reducible sets keep left-to-right
-/// order, so `1 \in (STRING \cup Nat)` stops on `STRING` (exit 75) and `1 \in (Nat \cup
-/// STRING)` passes (exit 0)
+/// order, so `1 \in (STRING \cup Nat)` stops on `STRING` (exit 75, naming no state) and
+/// `1 \in (Nat \cup STRING)` passes (exit 0)
 #[test]
 fn union_with_infinite_set_preserves_tlc_order() {
     let dir = tempfile::tempdir().expect("temp dir");
-    stops_everywhere(
-        dir.path(),
-        &[
-            ("UnionInfA", "", "v = 1", r"v \in (STRING \cup Nat)", "1"),
-            (
-                "UnionNestedInf",
-                "",
-                "v = 1",
-                r"v \in (STRING \cup (Nat \cup {1}))",
-                "1",
-            ),
-        ],
-    );
+    for (name, inv) in [
+        ("UnionInfA", r"v \in (STRING \cup Nat)"),
+        ("UnionNestedInf", r"v \in (STRING \cup (Nat \cup {1}))"),
+    ] {
+        let (tla, cfg) = spec(name, "", "v = 1", inv);
+        check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+        });
+    }
     passes_everywhere(
         dir.path(),
         &[
