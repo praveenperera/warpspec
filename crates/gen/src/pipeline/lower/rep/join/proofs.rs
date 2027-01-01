@@ -312,7 +312,7 @@ fn nested_sequences() {
 fn boolean_padding() {
     let cap: u32 = kani::any();
     let list = Form::Members(cap);
-    let bits = Form::Bits(Kind::Bool);
+    let bits = Form::Bits(Kind::Bool, 2);
     let arena = kani::any();
     if cap == 0 {
         assert!(decide(list, bits, arena) == Join::Right);
@@ -323,4 +323,31 @@ fn boolean_padding() {
     }
     kani::cover!(cap == 0);
     kani::cover!(cap == 1 && !arena);
+}
+
+#[kani::proof]
+fn atom_words_take_room_for_either_set() {
+    let kind = match kani::any::<u8>() {
+        0 => Kind::Bool,
+        1 => Kind::Int,
+        2 => Kind::Str,
+        3 => Kind::Model,
+        _ => Kind::Symbol,
+    };
+    let atoms: u32 = kani::any();
+    let members: u32 = kani::any();
+    kani::assume(atoms <= 64 && members != 0);
+    let word = Form::Bits(kind, atoms);
+    let arena = kani::any();
+    for other in [Form::Mask(members as usize), Form::Members(members)] {
+        for join in [decide(word, other, arena), decide(other, word, arena)] {
+            if matches!(kind, Kind::Str | Kind::Model) {
+                assert!(join == Join::Members(atoms.max(members) as usize));
+            } else {
+                assert!(join == Join::Incompatible);
+            }
+        }
+    }
+    kani::cover!(kind == Kind::Str && members > atoms);
+    kani::cover!(kind == Kind::Model && members < atoms);
 }

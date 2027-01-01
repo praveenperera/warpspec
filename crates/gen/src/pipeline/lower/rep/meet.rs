@@ -1,13 +1,37 @@
 //! The form two values of one sort share, where an operation needs both alike
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use warpspec_value::canon::Tree;
 
 use super::super::stop::LR;
 use super::collect::variant_domain;
 use super::sequence::SeqSpec;
-use super::{Kind, Rep, Universes, index, join, unsupported};
+use super::{Kind, Rep, Universes, index, join};
+use crate::pipeline::types::DeclineReason;
+
+/// Two register forms that no third one holds the values of
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NoCommonForm {
+    left: Rep,
+    right: Rep,
+}
+
+impl fmt::Display for NoCommonForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { left, right } = self;
+        write!(f, "no register form holds both {left:?} and {right:?}")
+    }
+}
+
+impl From<NoCommonForm> for DeclineReason {
+    fn from(why: NoCommonForm) -> Self {
+        DeclineReason::UnsupportedFeature {
+            why: why.to_string(),
+        }
+    }
+}
 
 impl Rep {
     pub(super) fn form(&self, u: &Universes) -> join::Form {
@@ -17,7 +41,7 @@ impl Rep {
             Rep::Bool => Form::Scalar(Kind::Bool),
             Rep::Int => Form::Scalar(Kind::Int),
             Rep::Atom(k) => Form::Scalar(*k),
-            Rep::Set(k) => Form::Bits(*k),
+            Rep::Set(k) => Form::Bits(*k, u32::try_from(u.values(*k).len()).unwrap_or(u32::MAX)),
             Rep::Mask(id) => Form::Mask(u.universe(*id).len()),
             Rep::Members(_, cap) => Form::Members(*cap),
             Rep::Seq(_, spec) => Form::Sequence(spec.cap),
@@ -37,15 +61,21 @@ pub(in crate::pipeline::lower) fn meet_rep(
 ) -> LR<Rep> {
     use join::Join;
     let meet = |a, b| meet_rep(u, tree, a, b);
-    let incompatible = || unsupported("no common register form for comparison".into());
+    let none = NoCommonForm {
+        left: ra.clone(),
+        right: rb.clone(),
+    };
+    let incompatible = || DeclineReason::from(none.clone());
     let elem = |r| match r {
         Rep::Mask(id) => Ok(u.universe(id).rep().clone()),
         Rep::Members(e, _) | Rep::Seq(e, _) => Ok(*e),
+        Rep::Set(Kind::Bool) => Ok(Rep::Bool),
+        Rep::Set(Kind::Int) => Ok(Rep::Int),
+        Rep::Set(k @ (Kind::Str | Kind::Model | Kind::Symbol)) => Ok(Rep::Atom(k)),
         Rep::Handle
         | Rep::Bool
         | Rep::Int
         | Rep::Atom(_)
-        | Rep::Set(_)
         | Rep::Tuple(_)
         | Rep::Record(_)
         | Rep::Variants(_)

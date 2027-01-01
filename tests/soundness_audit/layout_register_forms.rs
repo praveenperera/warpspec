@@ -209,3 +209,59 @@ Inv == Cardinality(c) <= 2 * Cardinality(i)"#,
         None,
     );
 }
+
+/// `s` may hold the model value and `t` holds strings alone, so a bit for one string is at a
+/// different position in each. A set of either form meets the other in every operation
+const ATOMS: &str = r#"CONSTANT m
+VARIABLES s, t
+S == {"a", "b", "c"}
+Init == s = {} /\ t = {}"#;
+
+const ATOMS_CFG: &str = "CONSTANT m = m\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+#[test]
+fn a_set_of_strings_meets_a_set_that_may_hold_a_model_value() {
+    assert_configured(
+        &format!(
+            r#"{ATOMS}
+Next ==
+  \/ \E e \in S \cup {{m}} : s' = s \cup {{e}} /\ t' = t
+  \/ \E e \in S : t' = (IF e \in t THEN t \ {{e}} ELSE t \cup {{e}}) /\ s' = s
+  \/ s' = s \cup t /\ t' = t
+  \/ t \subseteq s /\ s' = s \ t /\ t' = {{}}
+Inv ==
+  /\ (t \subseteq s) = (\A e \in t : e \in s)
+  /\ (s \subseteq t) = (\A e \in s : e \in t)
+  /\ (s = t) = (s \subseteq t /\ t \subseteq s)
+  /\ Cardinality(s \cap t) <= Cardinality(t)
+  /\ m \in s \/ s \subseteq S"#
+        ),
+        ATOMS_CFG,
+        0,
+        (128, 1079, 6),
+        None,
+    );
+}
+
+#[test]
+fn a_subset_test_between_strings_and_a_model_value_set_is_violated() {
+    assert_configured(
+        &format!(
+            r#"{ATOMS}
+Next ==
+  \/ s = {{}} /\ s' = {{m}} /\ t' = t
+  \/ s = {{m}} /\ t = {{}} /\ t' = {{"b"}} /\ s' = s
+  \/ s = {{m}} /\ t # {{}} /\ s' = {{m, "b"}} /\ t' = t
+Inv == t = {{}} \/ ~(t \subseteq s)"#
+        ),
+        ATOMS_CFG,
+        12,
+        (4, 4, 4),
+        Some(json!([
+            {"s": "{}", "t": "{}"},
+            {"s": "{m}", "t": "{}"},
+            {"s": "{m}", "t": r#"{"b"}"#},
+            {"s": r#"{m, "b"}"#, "t": r#"{"b"}"#},
+        ])),
+    );
+}
