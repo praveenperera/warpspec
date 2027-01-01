@@ -26,12 +26,12 @@ mod table;
 
 use std::collections::HashMap;
 
-use crate::analysis::{index_in_bounds, safe_divisor};
+use crate::analysis::{Bounds, Shift, may_trap};
 use crate::build::reachable_stmts;
 use crate::interp::{self, Value};
 use crate::ir::{
-    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place,
-    Stmt, Ty, UnOp,
+    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Local, Module, Pass, Place, Stmt, Ty,
+    UnOp,
 };
 use crate::walk::{Access, Node, Walk};
 
@@ -494,30 +494,14 @@ fn binary(op: BinOp, a: &Expr, b: &Expr, ty: &Ty) -> Option<Expr> {
         BinOp::BitOr if all_ones(b, i) => drop_other(a, b),
         BinOp::BitOr if all_ones(a, i) => drop_other(b, a),
         // a shift by a multiple of the width is masked to none
-        BinOp::Shl | BinOp::Shr => match b.kind {
-            ExprKind::Int(n) if (n as u32) & (i.bits() - 1) == 0 => keep(a),
-            _ => None,
-        },
+        _ if Shift::of_binary(op, i).and_then(|s| s.literal_places(b)) == Some(0) => keep(a),
         _ => None,
     }
 }
 
 /// Whether evaluating `e` can be skipped: it calls nothing, runs no block and cannot panic
 fn droppable(e: &Expr) -> bool {
-    !e.any(&|x| match &x.kind {
-        // a runtime call prints or reads and sets the registers
-        ExprKind::Call { .. }
-        | ExprKind::Host(..)
-        | ExprKind::Arena(..)
-        | ExprKind::Sink(_)
-        | ExprKind::Block { .. } => true,
-        ExprKind::Binary(BinOp::Div | BinOp::Rem, a, d) => !safe_divisor(d, a.ty.int()),
-        ExprKind::Intrinsic(Intrinsic::DivEuclid | Intrinsic::RemEuclid, xs) => {
-            !matches!(xs.as_slice(), [a, d] if safe_divisor(d, a.ty.int()))
-        }
-        ExprKind::Index(a, i) => !index_in_bounds(a, i),
-        _ => false,
-    })
+    !e.any(&|x| x.acts() || may_trap(x))
 }
 
 /// How many times each local is read: as a value, or as the root of a place a reference or a
@@ -593,10 +577,7 @@ fn in_bounds<'t>(p: &Place, tys: &'t [Ty]) -> Option<&'t Ty> {
         Place::Local(l) => tys.get(l.0 as usize),
         Place::Index(b, i) => {
             let (elem, n) = in_bounds(b, tys)?.array()?;
-            match i.kind {
-                ExprKind::Int(k) if (0..i128::from(n)).contains(&k) => Some(elem),
-                _ => None,
-            }
+            Bounds(n).proven_by(i).then_some(elem)
         }
         Place::Field(b, j) => match in_bounds(b, tys)? {
             Ty::Tuple(ts) => ts.get(*j as usize),

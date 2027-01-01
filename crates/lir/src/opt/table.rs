@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::analysis::index_in_bounds;
+use crate::analysis::{Shift, may_trap};
 use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Local, Module, Pass, Stmt, Ty, UnOp};
 use crate::walk::{Node, Walk};
 
@@ -189,10 +189,7 @@ impl<'a> FnCx<'a> {
             ExprKind::Local(l) => {
                 !self.defs.contains_key(&l.0) && !self.stable_params.contains(&l.0)
             }
-            ExprKind::Index(a, i) => !index_in_bounds(a, i),
-            ExprKind::Binary(BinOp::Div | BinOp::Rem, _, r) => {
-                !matches!(r.kind, ExprKind::Int(v) if v != 0 && v != -1)
-            }
+            ExprKind::Index(..) | ExprKind::Binary(..) => may_trap(x),
             ExprKind::Int(_)
             | ExprKind::Bool(_)
             | ExprKind::Const(_)
@@ -202,8 +199,7 @@ impl<'a> FnCx<'a> {
             | ExprKind::Select(..)
             | ExprKind::Array(_)
             | ExprKind::Tuple(_)
-            | ExprKind::Fill(_)
-            | ExprKind::Binary(..) => false,
+            | ExprKind::Fill(_) => false,
             ExprKind::Intrinsic(..)
             | ExprKind::Call { .. }
             | ExprKind::Host(..)
@@ -262,12 +258,12 @@ impl<'a> FnCx<'a> {
                 }
                 BinOp::Shr => {
                     let a = self.bits(l)?;
-                    let k = const_shift(r, w)?;
+                    let k = Shift::right(int).literal_places(r)?;
                     Some(a.saturating_sub(k))
                 }
                 BinOp::Shl => {
                     let a = self.bits(l)?;
-                    let k = const_shift(r, w)?;
+                    let k = Shift::left(int).literal_places(r)?;
                     fit(a + k)
                 }
                 BinOp::Add | BinOp::Sub if matches!(r.kind, ExprKind::Int(0)) => self.bits(l),
@@ -644,13 +640,6 @@ impl<'a> FnCx<'a> {
     }
 }
 
-fn const_shift(r: &Expr, w: u32) -> Option<u32> {
-    match r.kind {
-        ExprKind::Int(k) if k >= 0 => Some((k as u32) & (w - 1)),
-        _ => None,
-    }
-}
-
 /// Evaluates an expression at compile time, its atoms given
 struct Eval<'c, 'a> {
     cx: &'c FnCx<'a>,
@@ -720,17 +709,7 @@ impl Eval<'_, '_> {
                     BinOp::BitOr => wrap(a | b),
                     BinOp::BitXor => wrap(a ^ b),
                     BinOp::Shl | BinOp::Shr => {
-                        let w = w?;
-                        let n = (b as u32) & (w - 1);
-                        let i = l.ty.int()?;
-                        if *op == BinOp::Shl {
-                            wrap(a << n)
-                        } else if i.signed() {
-                            a >> n
-                        } else {
-                            // unsigned values are held non-negative
-                            a >> n
-                        }
+                        wrap(Shift::of_binary(*op, l.ty.int()?)?.apply(a, b))
                     }
                     BinOp::Eq => i128::from(a == b),
                     BinOp::Ne => i128::from(a != b),

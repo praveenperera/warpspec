@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use crate::analysis::index_in_bounds;
+use crate::analysis::{Shift, index_in_bounds};
 use crate::interp::{self, Value};
 use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Stmt, Ty, UnOp};
 
@@ -479,7 +479,9 @@ impl Cx {
                     _ => return None,
                 };
                 let (word, shift) = match &x.kind {
-                    ExprKind::Binary(BinOp::Shr, w, k) => (self.word(w)?, shift_of(k, ty)?),
+                    ExprKind::Binary(BinOp::Shr, w, k) => {
+                        (self.word(w)?, Shift::right(ty).unmasked(k)?)
+                    }
                     _ => (self.word(x)?, 0),
                 };
                 Some(Field {
@@ -490,7 +492,7 @@ impl Cx {
                 })
             }
             ExprKind::Binary(BinOp::Shr, w, k) => {
-                let shift = shift_of(k, ty)?;
+                let shift = Shift::right(ty).unmasked(k)?;
                 Some(Field {
                     word: self.word(w)?,
                     shift,
@@ -551,14 +553,6 @@ fn is_field_shape(e: &Expr) -> bool {
 /// The unsigned types a word may have, whose masks and values fit a u64
 fn word_type(i: Int) -> bool {
     !i.signed() && i.bits() <= 64
-}
-
-/// The literal shift `k` below the width of `ty`
-fn shift_of(k: &Expr, ty: Int) -> Option<u32> {
-    match k.kind {
-        ExprKind::Int(v) if (0..i128::from(ty.bits())).contains(&v) => Some(v as u32),
-        _ => None,
-    }
 }
 
 /// The `n` low bits set

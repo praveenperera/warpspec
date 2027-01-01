@@ -3,15 +3,22 @@
 //! [`in_memory`] finds which locals a register-based backend must keep in memory: those
 //! written or read through an index not known when compiling. Cranelift and the direct PTX
 //! emitter keep every other local in registers, one per scalar leaf
+//!
+//! [`arith`] owns what the checked integer operations trap on and compute
 
 #![deny(clippy::struct_excessive_bools, clippy::too_many_lines)]
 
+mod arith;
+
 use std::collections::HashMap;
 
-use crate::ir::{
-    BinOp, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place, Stmt, Ty,
-};
+use crate::ir::{BinOp, Expr, ExprKind, Func, Intrinsic, Local, Module, Pass, Place, Stmt, Ty};
 use crate::walk::{Access, Node, Walk};
+
+pub use arith::index_in_bounds;
+pub(crate) use arith::{
+    Bounds, Division, DivisionOp, Shift, ShiftDirection, Trap, bits_of, may_trap,
+};
 
 /// Scalar leaves in a value of type `t`
 pub fn leaf_count(t: &Ty) -> u64 {
@@ -72,17 +79,6 @@ struct Analysis<'a, 'm> {
 /// Whether an index is a literal
 pub fn is_const_index(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Int(_))
-}
-
-/// Whether `a[i]` can never panic: `i` a literal within the length of `a`, an array; a literal
-/// out of range still panics whenever it runs, so it is no more safe to speculate or drop
-pub fn index_in_bounds(a: &Expr, i: &Expr) -> bool {
-    a.ty.array().is_some_and(|(_, n)| index_below(i, n))
-}
-
-/// Whether index `i` into an array of `n` is a literal that can never trap
-pub(crate) fn index_below(i: &Expr, n: u64) -> bool {
-    matches!(i.kind, ExprKind::Int(k) if (0..i128::from(n)).contains(&k))
 }
 
 impl Analysis<'_, '_> {
@@ -194,40 +190,33 @@ pub fn pure_within(e: &Expr, budget: &mut u32) -> bool {
         return false;
     }
     *budget -= 1;
+    if e.acts() || may_trap(e) {
+        return false;
+    }
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => true,
         ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Fill(x) | ExprKind::Field(x, _) => {
             pure_within(x, budget)
         }
-        ExprKind::Binary(BinOp::Div | BinOp::Rem, l, r) => {
-            safe_divisor(r, l.ty.int()) && pure_within(l, budget)
+        // the other operand is the literal that proves the operation cannot trap
+        ExprKind::Binary(BinOp::Div | BinOp::Rem, x, _) | ExprKind::Index(x, _) => {
+            pure_within(x, budget)
+        }
+        ExprKind::Intrinsic(Intrinsic::DivEuclid | Intrinsic::RemEuclid, xs) => {
+            pure_within(&xs[0], budget)
         }
         ExprKind::Binary(_, l, r) => pure_within(l, budget) && pure_within(r, budget),
-        ExprKind::Intrinsic(Intrinsic::DivEuclid | Intrinsic::RemEuclid, xs) => {
-            xs.len() == 2 && safe_divisor(&xs[1], xs[0].ty.int()) && pure_within(&xs[0], budget)
-        }
         ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
             xs.iter().all(|x| pure_within(x, budget))
         }
-        // an index not known at compile time may be out of bounds
-        ExprKind::Index(a, i) => index_in_bounds(a, i) && pure_within(a, budget),
         ExprKind::Select(c, a, b) => {
             pure_within(c, budget) && pure_within(a, budget) && pure_within(b, budget)
         }
-        // a runtime call prints or reads and sets the registers
         ExprKind::Call { .. }
         | ExprKind::Host(..)
         | ExprKind::Arena(..)
         | ExprKind::Sink(_)
         | ExprKind::Block { .. } => false,
-    }
-}
-
-/// A literal divisor that is neither zero nor, for a signed type, -1 (`MIN / -1` overflows)
-pub(crate) fn safe_divisor(d: &Expr, i: Option<Int>) -> bool {
-    match (&d.kind, i) {
-        (ExprKind::Int(v), Some(i)) => *v != 0 && !(i.signed() && *v == -1),
-        _ => false,
     }
 }
 

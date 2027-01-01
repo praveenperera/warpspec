@@ -53,13 +53,14 @@ use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::analysis::{Bounds, Shift};
 use crate::budget::{BudgetExceeded, NodeBudget};
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intern,
     Intrinsic, Label, Live, Liveness, Local, LocalDecl, Meta, Module, Param, Pass, Place,
     PrunedTrace, SinkCall, Stmt, Table, Ty, UnOp,
 };
-use crate::meta::{self, ModelMeta};
+use crate::meta::{self, LiveEntry, ModelMeta};
 use crate::walk::{Node, Walk};
 
 pub mod state;
@@ -370,48 +371,6 @@ pub(crate) fn is_non_live_model_hook(name: &str) -> bool {
 /// Validates that `live_state` and `live_step` exist inside `live.funcs` with the expected
 /// liveness runner signatures.
 fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
-    let words_ty = |n: u64| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
-    let state_ty = (words > 0).then(|| words_ty(words));
-    let check_hook = |name: &str, expected_params: Vec<(Pass, Option<Ty>)>| -> BuildResult<()> {
-        let Some(f) = live.funcs.iter().find(|f| f.name == name) else {
-            return Err(BuildError::InvalidLiveness(format!(
-                "lowered liveness module is missing `{name}`"
-            )));
-        };
-        if f.sink || f.ret != Ty::Int(Int::U32) || f.params.len() != expected_params.len() {
-            return Err(BuildError::InvalidLiveness(format!(
-                "`{name}` does not match the liveness runner signature"
-            )));
-        }
-        for (p, (want_pass, want_ty)) in f.params.iter().zip(expected_params) {
-            let Some(decl) = f.locals.get(p.local.0 as usize) else {
-                return Err(BuildError::InvalidLiveness(format!(
-                    "`{name}` parameter local {} is out of range",
-                    p.local.0
-                )));
-            };
-            let actual_ty = &decl.ty;
-            if p.pass != want_pass {
-                return Err(BuildError::InvalidLiveness(format!(
-                    "`{name}` parameter pass mode does not match the liveness runner signature"
-                )));
-            }
-            match want_ty {
-                Some(wt) if actual_ty != &wt => {
-                    return Err(BuildError::InvalidLiveness(format!(
-                        "`{name}` parameter type {actual_ty:?} does not match expected {wt:?}"
-                    )));
-                }
-                None if !matches!(actual_ty.array(), Some((Ty::Int(Int::U64), _))) => {
-                    return Err(BuildError::InvalidLiveness(format!(
-                        "`{name}` state parameter must be `[u64; W]`, found {actual_ty:?}"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    };
     for f in &live.funcs {
         if is_non_live_model_hook(&f.name) {
             return Err(BuildError::InvalidLiveness(format!(
@@ -420,23 +379,19 @@ fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
             )));
         }
     }
-    check_hook(
-        "live_state",
-        vec![
-            (Pass::Ref, state_ty.clone()),
-            (Pass::Value, Some(Ty::Bool)),
-            (Pass::RefMut, Some(words_ty(live.state_words()))),
-        ],
-    )?;
-    check_hook(
-        "live_step",
-        vec![
-            (Pass::Ref, state_ty.clone()),
-            (Pass::Ref, state_ty),
-            (Pass::Value, Some(Ty::Bool)),
-            (Pass::RefMut, Some(words_ty(live.step_words()))),
-        ],
-    )?;
+    for entry in LiveEntry::ALL {
+        let name = entry.name();
+        let Some(f) = entry.of(live) else {
+            return Err(BuildError::InvalidLiveness(format!(
+                "lowered liveness module is missing `{name}`"
+            )));
+        };
+        if !entry.matches(f, live, words) {
+            return Err(BuildError::InvalidLiveness(format!(
+                "`{name}` does not match the liveness runner signature"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1559,8 +1514,8 @@ impl StagedVal {
         match (op, lit_int(&rhs.expr), res_ty.int()) {
             (BinOp::Div, Some(0), _) => return Err(BuildError::DivisionByZero("BinOp::Div")),
             (BinOp::Rem, Some(0), _) => return Err(BuildError::DivisionByZero("BinOp::Rem")),
-            (BinOp::Shl | BinOp::Shr, Some(amount), Some(i))
-                if amount < 0 || amount >= i128::from(i.bits()) =>
+            (_, Some(amount), Some(i))
+                if Shift::of_binary(op, i).is_some_and(|shift| !shift.in_range(amount)) =>
             {
                 return Err(BuildError::ShiftOutOfRange {
                     amount,
@@ -1676,19 +1631,7 @@ impl StagedVal {
     }
 
     pub fn intrinsic(k: Intrinsic, args: Vec<StagedVal>) -> BuildResult<Self> {
-        let arity = match k {
-            Intrinsic::Abs
-            | Intrinsic::CountOnes
-            | Intrinsic::TrailingZeros
-            | Intrinsic::LeadingZeros
-            | Intrinsic::ReverseBits => 1,
-            Intrinsic::WrappingShl
-            | Intrinsic::WrappingShr
-            | Intrinsic::DivEuclid
-            | Intrinsic::RemEuclid
-            | Intrinsic::Min
-            | Intrinsic::Max => 2,
-        };
+        let arity = k.arity();
         if args.len() != arity {
             return Err(BuildError::ArityMismatch {
                 context: format!("intrinsic {k:?}"),
@@ -2773,13 +2716,7 @@ impl ModuleBuilder {
         name: &str,
     ) -> BuildResult<(crate::verify::VerifiedModule, ModelMeta)> {
         let module = crate::verify::verify(self.finish()?).map_err(BuildError::Unverified)?;
-        let liveness = match &module.live {
-            Liveness::Off => None,
-            Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
-            Liveness::Lowered(l) => Some(meta::Liveness::Lowered(
-                l.meta().map_err(BuildError::InvalidLiveness)?,
-            )),
-        };
+        let liveness = module.checked().liveness().cloned();
         let model_meta = ModelMeta::new(name, &module, liveness);
         Ok((module, model_meta))
     }
@@ -4577,12 +4514,10 @@ fn lit_int(e: &Expr) -> Option<i128> {
 /// Refuses a literal index at or past `len`, which every backend would reject or trap on
 fn check_literal_index(idx: &Expr, len: u64) -> BuildResult<()> {
     match lit_int(idx) {
-        Some(v) if u64::try_from(v).map_or(true, |i| i >= len) => {
-            Err(BuildError::IndexOutOfBounds {
-                index: u64::try_from(v).unwrap_or(u64::MAX),
-                len,
-            })
-        }
+        Some(v) if Bounds(len).position(v).is_none() => Err(BuildError::IndexOutOfBounds {
+            index: u64::try_from(v).unwrap_or(u64::MAX),
+            len,
+        }),
         _ => Ok(()),
     }
 }

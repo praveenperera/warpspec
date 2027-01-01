@@ -372,6 +372,25 @@ pub enum Intrinsic {
     ReverseBits,
 }
 
+impl Intrinsic {
+    /// The operands it takes, its receiver counted
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::CountOnes
+            | Self::TrailingZeros
+            | Self::LeadingZeros
+            | Self::ReverseBits => 1,
+            Self::WrappingShl
+            | Self::WrappingShr
+            | Self::DivEuclid
+            | Self::RemEuclid
+            | Self::Min
+            | Self::Max => 2,
+        }
+    }
+}
+
 /// A call of the checker's runtime, which a model running TLC's `TLCGet`, `TLCSet`, `Print`
 /// or `PrintT` makes as the search runs (`rt::name(..)` in the generated model,
 /// host/src/rt.rs); only the CPU backends provide it
@@ -990,16 +1009,20 @@ impl Expr {
     /// Whether evaluating it may do more than read: it calls a function or the sink, or runs
     /// a block, whose statements may assign
     pub fn has_call(&self) -> bool {
-        self.any(&|e| {
-            matches!(
-                e.kind,
-                ExprKind::Call { .. }
-                    | ExprKind::Sink(_)
-                    | ExprKind::Host(..)
-                    | ExprKind::Arena(..)
-                    | ExprKind::Block { .. }
-            )
-        })
+        self.any(&Self::acts)
+    }
+
+    /// Whether the node itself calls or runs a block, whatever its operands do. A runtime call
+    /// prints, or reads and sets the registers
+    pub(crate) fn acts(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Call { .. }
+                | ExprKind::Sink(_)
+                | ExprKind::Host(..)
+                | ExprKind::Arena(..)
+                | ExprKind::Block { .. }
+        )
     }
 
     /// Whether `f` holds for it or any expression inside it, a block's statements aside

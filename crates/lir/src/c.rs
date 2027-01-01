@@ -34,14 +34,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::ModelMeta;
-use crate::analysis::{index_below, safe_divisor};
+use crate::analysis::{Bounds, Division, DivisionOp, Shift, ShiftDirection};
 use crate::build::{block_diverges, reachable_stmts};
 use crate::gpu::{self, Blocker, Capabilities, EntryPoint, IntegerLimit, PrunedCoverage, Reducer};
 use crate::ir::{
     Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
     Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
 };
-use crate::meta::{LIVE_TRAPPED, Pruned};
+use crate::meta::{LIVE_TRAPPED, LiveEntry, Pruned};
 use crate::verify::{CPU_ONLY_FNS, GpuModule, Purpose};
 use crate::walk::Walk;
 
@@ -559,44 +559,16 @@ fn entry_points<P: Purpose>(m: &GpuModule<P>) -> R<BTreeSet<EntryPoint>> {
     if m.shape().is_some() {
         entries.extend([EntryPoint::Trace, EntryPoint::Ordered]);
     }
-    if let Liveness::Lowered(l) = &m.live {
-        let words = |n: u64| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
-        for (entry, args) in [
-            (
-                EntryPoint::LiveState,
-                vec![
-                    (Pass::Ref, state.clone()),
-                    (Pass::Value, Ty::Bool),
-                    (Pass::RefMut, words(l.state_words())),
-                ],
-            ),
-            (
-                EntryPoint::LiveStep,
-                vec![
-                    (Pass::Ref, state.clone()),
-                    (Pass::Ref, state.clone()),
-                    (Pass::Value, Ty::Bool),
-                    (Pass::RefMut, words(l.step_words())),
-                ],
-            ),
+    // verification checked the signature of each atom entry the pass has
+    if let Liveness::Lowered(live) = &m.live {
+        for (entry, atoms) in [
+            (EntryPoint::LiveState, LiveEntry::State),
+            (EntryPoint::LiveStep, LiveEntry::Step),
         ] {
-            let name = entry.name();
-            entries.insert(entry);
-            let f = l
-                .funcs
-                .iter()
-                .find(|f| f.name == name)
-                .ok_or_else(|| format!("the model has no {name}"))?;
-            let params: Vec<(Pass, Ty)> = f
-                .params
-                .iter()
-                .map(|p| (p.pass, f.locals[p.local.0 as usize].ty.clone()))
-                .collect();
-            if f.sink || f.ret != Ty::Int(Int::U32) || params != args {
-                return Err(format!(
-                    "{name}: not the signature the liveness kernels call"
-                ));
+            if atoms.of(live).is_none() {
+                return Err(format!("the model has no {}", atoms.name()));
             }
+            entries.insert(entry);
         }
     }
     if let Some(c) = m.consts.iter().find(|c| c.name == "CHECK_DEADLOCK")
@@ -621,35 +593,27 @@ struct Emitter {
 /// MSL's trap flag, and CUDA's function that traps
 const TRAP: &str = "ws_trap";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Division {
-    Div,
-    Rem,
-    DivEuclid,
-    RemEuclid,
-}
-
 /// An operation undefined in C++ for some operands, emitted as a helper function that traps on
 /// those and does the operation on the rest
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Guard {
     /// `i` as a 64-bit index into an array of `n`, for `i` of this type
     Index(Int),
-    Divide(Division, Int),
+    Divide(Division),
 }
 
 impl Guard {
     fn name(self) -> String {
         match self {
             Self::Index(i) => format!("ws_index_{}", i.rust_name()),
-            Self::Divide(op, i) => {
+            Self::Divide(Division { op, int }) => {
                 let op = match op {
-                    Division::Div => "div",
-                    Division::Rem => "rem",
-                    Division::DivEuclid => "div_euclid",
-                    Division::RemEuclid => "rem_euclid",
+                    DivisionOp::Div => "div",
+                    DivisionOp::Rem => "rem",
+                    DivisionOp::DivEuclid => "div_euclid",
+                    DivisionOp::RemEuclid => "rem_euclid",
                 };
-                format!("ws_checked_{op}_{}", i.rust_name())
+                format!("ws_checked_{op}_{}", int.rust_name())
             }
         }
     }
@@ -686,20 +650,21 @@ impl Guard {
                 let params = format!("{} i, {u64_} n", d.int(i)?);
                 (Int::U64, params, format!("{at} >= {len}"), value)
             }
-            Self::Divide(op, i) => {
+            Self::Divide(division) => {
+                let i = division.int;
                 let t = d.int(i)?;
                 let ty = Ty::Int(i);
                 let mut bad = d.equal(&ty, "b", &d.lit(i, 0)?);
-                if i.signed() {
+                if division.can_overflow() {
                     let minus_one = d.equal(&ty, "b", &d.lit(i, -1)?);
                     let min = d.equal(&ty, "a", &d.lit(i, i.min())?);
                     bad = format!("{bad} || ({minus_one} && {min})");
                 }
-                let value = match op {
-                    Division::Div => "a / b",
-                    Division::Rem => "a % b",
-                    Division::DivEuclid => "ws_div_euclid(a, b)",
-                    Division::RemEuclid => "ws_rem_euclid(a, b)",
+                let value = match division.op {
+                    DivisionOp::Div => "a / b",
+                    DivisionOp::Rem => "a % b",
+                    DivisionOp::DivEuclid => "ws_div_euclid(a, b)",
+                    DivisionOp::RemEuclid => "ws_rem_euclid(a, b)",
                 };
                 // C++ promotes an 8- or 16-bit operand to int
                 let value = if i.bits() < 32 {
@@ -1009,7 +974,7 @@ impl<'a> FnEmitter<'a> {
     /// Index `i` into an array of `n`, checked unless it is a literal in range, and kept in a
     /// local when `need_temp`
     fn index(&mut self, i: &Expr, n: u64, need_temp: bool) -> R<String> {
-        if index_below(i, n) {
+        if Bounds(n).proven_by(i) {
             // MSL cannot subscript with its 128-bit struct
             return match i.kind {
                 ExprKind::Int(k) if wide(&i.ty) => self.d.lit(Int::U64, k),
@@ -1473,18 +1438,19 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    /// A shift of `l` (type `i`) by `n`, masked to the width as Rust's release builds do
-    fn shift(&mut self, right: bool, i: Int, l: &Expr, n: &Expr) -> R<String> {
+    /// `l` shifted by `n`, masked to the width as Rust's release builds do
+    fn shift(&mut self, shift: Shift, l: &Expr, n: &Expr) -> R<String> {
+        let i = shift.int;
         let lc = self.expr_maybe_temp(l, l.has_call() || staged(n))?;
-        let in_range = matches!(n.kind, ExprKind::Int(a) if (0..i128::from(i.bits())).contains(&a));
         // a constant amount in range shifts directly, except a signed value left, whose
         // overflow C++ leaves undefined
-        if in_range && (right || !i.signed()) {
-            let ExprKind::Int(a) = n.kind else {
-                unreachable!("checked above")
-            };
-            let op = if right { ">>" } else { "<<" };
-            return self.narrow(Some(i), format!("({lc} {op} {a})"));
+        let direct = match shift.direction {
+            ShiftDirection::Left if i.signed() => None,
+            ShiftDirection::Left => shift.unmasked(n).map(|a| ("<<", a)),
+            ShiftDirection::Right => shift.unmasked(n).map(|a| (">>", a)),
+        };
+        if let Some((op, amount)) = direct {
+            return self.narrow(Some(i), format!("({lc} {op} {amount})"));
         }
         let u32_ = self.d.int(Int::U32)?;
         let nc = self.expr(n)?;
@@ -1497,9 +1463,12 @@ impl<'a> FnEmitter<'a> {
         };
         if i.bits() < 32 {
             // the helpers take a promoted operand, so mask to the narrow width here
-            amount = format!("({amount} & {}u)", i.bits() - 1);
+            amount = format!("({amount} & {}u)", shift.mask());
         }
-        let h = if right { "ws_shr" } else { "ws_shl" };
+        let h = match shift.direction {
+            ShiftDirection::Left => "ws_shl",
+            ShiftDirection::Right => "ws_shr",
+        };
         self.narrow(Some(i), format!("{h}({lc}, {amount})"))
     }
 
@@ -1790,8 +1759,10 @@ impl<'a> FnEmitter<'a> {
             return Ok(tmp);
         }
         if matches!(op, BinOp::Shl | BinOp::Shr) {
-            let i = int.ok_or("a shift of a non-integer")?;
-            return self.shift(op == BinOp::Shr, i, l, r);
+            let shift = int
+                .and_then(|i| Shift::of_binary(op, i))
+                .ok_or("a shift of a non-integer")?;
+            return self.shift(shift, l, r);
         }
         let fields = op.is_cmp() && composite(&l.ty);
         let lc = self.expr_maybe_temp(l, fields || l.has_call() || staged(r))?;
@@ -1822,15 +1793,10 @@ impl<'a> FnEmitter<'a> {
                 _ => format!("(!ws_lt({lc}, {rc}))"),
             });
         }
-        if let (BinOp::Div | BinOp::Rem, Some(i)) = (op, int)
-            && !safe_divisor(r, int)
+        if let Some(division) = int.and_then(|i| Division::of_binary(op, i))
+            && !division.proven_by(r)
         {
-            let op = if op == BinOp::Div {
-                Division::Div
-            } else {
-                Division::Rem
-            };
-            return Ok(self.guarded(Guard::Divide(op, i), &[&lc, &rc]));
+            return Ok(self.guarded(Guard::Divide(division), &[&lc, &rc]));
         }
         match op {
             BinOp::Eq => return Ok(self.d.equal(&l.ty, &lc, &rc)),
@@ -1883,25 +1849,17 @@ impl<'a> FnEmitter<'a> {
 
     fn intrinsic(&mut self, k: Intrinsic, args: &[Expr], e: &Expr) -> R<String> {
         let int = e.ty.int();
-        let arity = match k {
-            Intrinsic::Abs
-            | Intrinsic::CountOnes
-            | Intrinsic::TrailingZeros
-            | Intrinsic::LeadingZeros
-            | Intrinsic::ReverseBits => 1,
-            _ => 2,
-        };
-        if args.len() != arity {
+        if args.len() != k.arity() {
             return Err(format!("{k:?} with {} arguments", args.len()));
         }
         let arg_int = args[0]
             .ty
             .int()
             .ok_or("an integer method of a non-integer")?;
+        if let Some(shift) = Shift::of_intrinsic(k, arg_int) {
+            return self.shift(shift, &args[0], &args[1]);
+        }
         match k {
-            Intrinsic::WrappingShl | Intrinsic::WrappingShr => {
-                return self.shift(k == Intrinsic::WrappingShr, arg_int, &args[0], &args[1]);
-            }
             Intrinsic::ReverseBits if arg_int.bits() < 32 => {
                 // reverse a narrow value's own bits, zero-extended to 32, which leaves them on top
                 let x = self.expr(&args[0])?;
@@ -1944,15 +1902,10 @@ impl<'a> FnEmitter<'a> {
             _ => {}
         }
         let cs = self.expr_list(args)?;
-        if let Intrinsic::DivEuclid | Intrinsic::RemEuclid = k
-            && !safe_divisor(&args[1], int)
+        if let Some(division) = Division::of_intrinsic(k, arg_int)
+            && !division.proven_by(&args[1])
         {
-            let op = if k == Intrinsic::DivEuclid {
-                Division::DivEuclid
-            } else {
-                Division::RemEuclid
-            };
-            return Ok(self.guarded(Guard::Divide(op, arg_int), &[&cs[0], &cs[1]]));
+            return Ok(self.guarded(Guard::Divide(division), &[&cs[0], &cs[1]]));
         }
         let call = |h: &str| format!("{h}({})", cs.join(", "));
         match k {

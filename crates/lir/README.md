@@ -10,11 +10,11 @@ or `Walk::Operands` to leave nested statement scopes to the caller. A place
 appears once with its access kind, followed by its indices from base to tip.
 Analyses that need a different evaluation order can visit individual children.
 
-For Rust emission, set `RustOptions::pruned_trace` to `PrunedTraceMode::Inline`
-(the default), `Detached` to take the decoders from `EmittedRust::pruned_trace`,
-or `Omit` to skip them. This replaces `emit_pruned_trace` and
-`detach_pruned_trace`. Both modes that request decoders reject an unsupported
-decoder even when the caller supplies its own trace module.
+For Rust emission, `RustOptions::emit_pruned_trace` (the default) writes the
+pruned trace decoders in a `trace` module. Add `detach_pruned_trace` to take them
+from `EmittedRust::pruned_trace` instead, or clear `emit_pruned_trace` to skip
+them. Asking for decoders either way rejects a model whose decoder is
+unsupported, even when the caller supplies its own trace module.
 
 Every backend takes a module only after `verify` or `verify_probe` checks it.
 `verify` returns a `VerifiedModule`, which a verdict can rest on: it keeps every

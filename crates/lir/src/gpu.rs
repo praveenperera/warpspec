@@ -504,7 +504,7 @@ pub(crate) fn metadata<P: Purpose>(
     name: &str,
     dialect: Dialect,
 ) -> Result<ModelMeta, Blocker> {
-    let meta = ModelMeta::new(name, module, meta::Liveness::of_module(&module.live));
+    let meta = ModelMeta::new(name, module, module.checked().liveness().cloned());
     meta::gpu_checks::<P>(&meta).map_err(|e| e.into_blocker(dialect.backend()))?;
     Ok(meta)
 }

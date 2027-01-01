@@ -6,7 +6,11 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 mod init;
+mod live;
+
 pub use init::{InitEmission, InitError, InitEvidence, PrunedFail, Seed};
+pub(crate) use live::LiveEntry;
+pub use live::{Atom, Check, Fair, Literal, LiveMeta, Node, Solution, lowered_liveness_tables};
 
 /// Why a model's metadata cannot support a verdict search, simulation, trace, or liveness pass
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,17 +96,6 @@ impl fmt::Display for ChecksRefusal {
 
 impl std::error::Error for ChecksRefusal {}
 
-/// Validate that a lowered liveness pass has both atom entry points and well-formed tables
-pub fn lowered_liveness_tables(live: &crate::ir::Live) -> Result<LiveMeta, String> {
-    if ["live_state", "live_step"]
-        .iter()
-        .any(|name| !live.funcs.iter().any(|f| f.name == *name))
-    {
-        return Err("the liveness pass lacks an atom entry point".into());
-    }
-    live.meta()
-}
-
 impl Liveness {
     /// The one reading of a module's liveness pass that metadata and every GPU admission
     /// share: none when the PROPERTIES need none, and unsupported when the atoms did not
@@ -125,7 +118,7 @@ impl Liveness {
 pub fn check_liveness_module(
     module: &crate::GpuModule<crate::VerdictReady>,
 ) -> Result<LiveMeta, ChecksRefusal> {
-    let meta = ModelMeta::new("liveness", module, Liveness::of_module(&module.live));
+    let meta = ModelMeta::new("liveness", module, module.checked().liveness().cloned());
     gpu_checks::<crate::VerdictReady>(&meta)?;
     match meta.liveness {
         None => Err(ChecksRefusal::MissingLiveness(
@@ -344,277 +337,6 @@ pub enum Liveness {
 /// before it reads a code as an atom's error
 pub const LIVE_TRAPPED: u32 = u32::MAX;
 
-/// The `live` module's tables (`crates/lir/src/rust_emit/runner.rs` `live`), as the liveness
-/// kernels read them; [`crate::ir::Live`] serializes as this
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LiveMeta {
-    /// Atoms over one state, then atoms over a step `s -> t`
-    pub state_atoms: u32,
-    pub step_atoms: u32,
-    /// Labels of the state atoms, then the step atoms
-    pub atom_names: Vec<String>,
-    /// The SPECIFICATION's fairness constraints
-    pub fair: Vec<Fair>,
-    /// Property conjuncts checked on the initial states: (property, state atom)
-    pub init: Vec<(String, u32)>,
-    /// `[][A]_v` property conjuncts checked on every step Next generates: (property, step atom)
-    pub action: Vec<(String, u32)>,
-    /// One tableau per liveness check
-    pub checks: Vec<Check>,
-    /// TLC's liveness solutions (`OrderOfSolution[]`), in evaluation order
-    pub solutions: Vec<Solution>,
-    /// Under a VIEW, the state atoms the tableaux read, which TLC tests on each successor as
-    /// Next generates it (`live_tableau`); empty otherwise
-    #[serde(default)]
-    pub tableau_atoms: Vec<u32>,
-    /// Per-check safety-temporal accepting sink node index (`u32::MAX` for none), parallel to
-    /// [`Self::checks`]; empty when no check has a safety sink or on older generated models
-    #[serde(default)]
-    pub safety_sinks: Vec<u32>,
-}
-
-/// One TLC liveness solution: its `checkAction` entries (`atom << 1 | step`), its `checkState`
-/// state atoms, and its particle-tableau nodes (the first `init_nodes` initial), each an
-/// ordered list of state literals `atom << 1 | positive`
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Solution {
-    pub action: Vec<u32>,
-    pub state: Vec<u32>,
-    pub init_nodes: usize,
-    pub nodes: Vec<Vec<u32>>,
-}
-
-/// `WF_v(A)` or `SF_v(A)`: the state atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Fair {
-    pub strong: bool,
-    pub enabled: u32,
-    pub step: u32,
-}
-
-/// One liveness check: the property, its tableau's nodes and acceptance sets (lists of node
-/// indices)
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Check {
-    pub property: String,
-    pub nodes: Vec<Node>,
-    pub accept: Vec<Vec<u32>>,
-}
-
-/// A tableau node: whether a behavior may start in it, its literals
-/// (`atom << 2 | step << 1 | positive`) and its successors
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Node {
-    pub init: bool,
-    pub lits: Vec<u32>,
-    pub succ: Vec<u32>,
-}
-
-impl LiveMeta {
-    /// Whether the PROPERTIES need TLC's liveness checker, not only checks on the initial
-    /// states and on each step
-    pub fn checks_temporal(&self) -> bool {
-        !self.checks.is_empty() || !self.solutions.is_empty() || !self.fair.is_empty()
-    }
-
-    /// Whether a finite behavior can violate one of the PROPERTIES, which TLC then reports from
-    /// the search itself, at the first such state. With fairness it checks cycles alone
-    pub fn has_safety_temporal(&self) -> bool {
-        self.fair.is_empty() && self.safety_sinks.iter().any(|&s| s != u32::MAX)
-    }
-
-    /// u64 words of state atom bits per state, one at least
-    pub fn state_words(&self) -> usize {
-        (self.state_atoms as usize).div_ceil(64).max(1)
-    }
-
-    /// u64 words of step atom bits per edge, one at least
-    pub fn step_words(&self) -> usize {
-        (self.step_atoms as usize).div_ceil(64).max(1)
-    }
-
-    /// Whether every index in the tables is in range: a name per atom, fairness and property
-    /// atoms of their kind, and literals, successors and acceptance sets within their check.
-    /// The model ABI passes the atom names without a length, so a host reads exactly
-    /// `state_atoms + step_atoms` of them
-    pub fn check(&self) -> Result<(), String> {
-        let (sa, ea) = (self.state_atoms, self.step_atoms);
-        let names = self.atom_names.len();
-        if Some(names) != (sa as usize).checked_add(ea as usize) {
-            return Err(format!(
-                "{names} atom names for {sa} state and {ea} step atoms"
-            ));
-        }
-        let atom = |a: u32, step: bool, what: &str| {
-            let n = if step { ea } else { sa };
-            if a < n {
-                Ok(())
-            } else {
-                let kind = if step { "step" } else { "state" };
-                Err(format!("{what} names {kind} atom {a} of {n}"))
-            }
-        };
-        for f in &self.fair {
-            atom(f.enabled, false, "a fairness constraint")?;
-            atom(f.step, true, "a fairness constraint")?;
-        }
-        for (p, a) in &self.init {
-            atom(*a, false, p)?;
-        }
-        for (p, a) in &self.action {
-            atom(*a, true, p)?;
-        }
-        for c in &self.checks {
-            let n = c.nodes.len();
-            let node = |q: &u32| {
-                if (*q as usize) < n {
-                    Ok(())
-                } else {
-                    Err(format!("{} names node {q} of {n}", c.property))
-                }
-            };
-            for nd in &c.nodes {
-                for l in &nd.lits {
-                    atom(l >> 2, l & 2 != 0, &c.property)?;
-                }
-                nd.succ.iter().try_for_each(node)?;
-            }
-            c.accept.iter().flatten().try_for_each(node)?;
-        }
-        if !self.safety_sinks.is_empty() {
-            if self.safety_sinks.len() != self.checks.len() {
-                return Err(format!(
-                    "{} safety_sinks for {} checks",
-                    self.safety_sinks.len(),
-                    self.checks.len()
-                ));
-            }
-            for (k, &sink) in self.safety_sinks.iter().enumerate() {
-                if sink != u32::MAX {
-                    let nodes = &self.checks[k].nodes;
-                    if (sink as usize) >= nodes.len() {
-                        return Err(format!(
-                            "{} safety_sink {sink} past {} nodes",
-                            self.checks[k].property,
-                            nodes.len()
-                        ));
-                    }
-                    let nd = &nodes[sink as usize];
-                    if !nd.lits.is_empty() || nd.succ != [sink] {
-                        return Err(format!(
-                            "{} safety_sink node {sink} is not a literal-free self-loop",
-                            self.checks[k].property
-                        ));
-                    }
-                    if !self.checks[k].accept.iter().all(|acc| acc.contains(&sink)) {
-                        return Err(format!(
-                            "{} safety_sink node {sink} is not accepting",
-                            self.checks[k].property
-                        ));
-                    }
-                    if nodes.iter().any(|n| n.lits.iter().any(|&l| l & 2 != 0)) {
-                        return Err(format!(
-                            "{} safety_sink tableau contains a step literal",
-                            self.checks[k].property
-                        ));
-                    }
-                }
-            }
-        }
-        for &a in &self.tableau_atoms {
-            atom(a, false, "the tableaux's atoms")?;
-        }
-        for (k, s) in self.solutions.iter().enumerate() {
-            let what = format!("solution {k}");
-            for &entry in &s.action {
-                atom(entry >> 1, entry & 1 != 0, &what)?;
-            }
-            for &a in &s.state {
-                atom(a, false, &what)?;
-            }
-            if s.init_nodes > s.nodes.len() {
-                return Err(format!(
-                    "{what} names {} initial nodes of {}",
-                    s.init_nodes,
-                    s.nodes.len()
-                ));
-            }
-            for nd in &s.nodes {
-                for &lit in nd {
-                    atom(lit >> 1, false, &what)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether state atom `code - 1` (from a live function's 1-based error code) is only
-    /// evaluated on an initial state in `LiveCheck.addInitState` (never in an expansion-time
-    /// check or non-initial tableau node)
-    pub fn only_found_on_init(&self, code: u32) -> bool {
-        let Some(a) = code.checked_sub(1) else {
-            return false;
-        };
-        let in_init_tab = self.solutions.iter().any(|s| {
-            s.nodes[..s.init_nodes.min(s.nodes.len())]
-                .iter()
-                .any(|nd| nd.iter().any(|&l| l >> 1 == a))
-        });
-        let in_expanded = self.solutions.iter().any(|s| {
-            s.action.iter().any(|&e| e & 1 == 0 && e >> 1 == a)
-                || s.state.contains(&a)
-                || s.nodes[s.init_nodes.min(s.nodes.len())..]
-                    .iter()
-                    .any(|nd| nd.iter().any(|&l| l >> 1 == a))
-        });
-        in_init_tab && !in_expanded
-    }
-
-    /// Whether state atom `code - 1` (from a live function's 1-based error code) is only
-    /// evaluated in a tableau on non-initial states (never as an expansion-time `checkAction`
-    /// or `checkState` atom), so a GPU recording error on admission is unambiguous
-    pub fn only_found_on_admission(&self, code: u32) -> bool {
-        let Some(a) = code.checked_sub(1) else {
-            return false;
-        };
-        let in_tab = self
-            .solutions
-            .iter()
-            .any(|s| s.nodes.iter().any(|nd| nd.iter().any(|&l| l >> 1 == a)));
-        let in_expanded = self
-            .solutions
-            .iter()
-            .any(|s| s.action.iter().any(|&e| e & 1 == 0 && e >> 1 == a) || s.state.contains(&a));
-        in_tab && !in_expanded
-    }
-
-    /// The label of state atom `code - 1` (`base` 0) or step atom `code - 1` (`base`
-    /// `state_atoms`), from a live function's 1-based error code
-    pub fn atom_name(&self, base: u32, code: u32) -> &str {
-        (base + code)
-            .checked_sub(1)
-            .and_then(|i| self.atom_names.get(i as usize))
-            .map_or("?", String::as_str)
-    }
-
-    /// The error evaluating state atom `code - 1` (`base` 0) or step atom `code - 1` (`base`
-    /// `state_atoms`) raised, in `phase`
-    pub fn atom_error(&self, base: u32, code: u32, phase: AtomPhase) -> AtomError {
-        AtomError {
-            atom: self.atom_name(base, code).to_string(),
-            phase,
-        }
-    }
-
-    /// Checks [`LiveMeta::init`] in cfg order against `bits` and `live_state`'s 1-based error
-    /// `err` (0 when every atom evaluated). Relies on `live_state` evaluating state atoms in
-    /// ascending index order and stopping at the first error `err`, so an atom `a` was
-    /// evaluated iff `err == 0 || a + 1 < err`
-    pub fn check_init_props(&self, bits: &[u64], err: u32) -> InitPropCheck {
-        warpspec_abi::check_init_props(&self.init, bits, err)
-    }
-}
-
 /// What TLC has counted when it stops inside Init at a failure
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitCutoff {
@@ -802,7 +524,7 @@ impl ModelMeta {
             dropped_checks: m.dropped_checks,
             init_at: m.init_at.clone(),
             tlc_action_ids: m.tlc_action_ids.clone(),
-            cursor_words: module.shape().map_or(1, |s| s.famw as usize),
+            cursor_words: module.checked().cursor_words().get() as usize,
         }
     }
 

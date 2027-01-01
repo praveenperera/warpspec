@@ -22,8 +22,7 @@ pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
 pub use rust_emit::{
-    EmittedFeatures, EmittedRust, PrunedDecoders, PrunedTraceMode, RustOptions, emit_rust,
-    emit_rust_with,
+    EmittedFeatures, EmittedRust, PrunedDecoders, RustOptions, emit_rust, emit_rust_with,
 };
 #[cfg(feature = "runner")]
 pub use rust_emit::{RunnerSource, emit_runner};

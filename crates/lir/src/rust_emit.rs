@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::analysis::{index_below, safe_divisor};
+use crate::analysis::{Bounds, Division};
 use crate::build::{
     const_val_matches_ty, func_has_sink_pruned, is_reserved_meta_item, is_rust_keyword,
     is_valid_ident, reachable_stmts, validate_meta_consts,
@@ -43,12 +43,12 @@ const SINK_PARAM: &str = "ws_sink";
 /// Name of the visitor parameter in emitted pruned-state trace decoder functions.
 const VISIT_PARAM: &str = "ws_v";
 
-/// Where to emit the variable decoders for pruned states.
+/// Where to emit the variable decoders for pruned states
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrunedTraceMode {
+enum PrunedTraceMode {
     Omit,
     Inline,
-    /// Return the decoders for a runner that supplies its own trace module.
+    /// Return the decoders for a runner that supplies its own trace module
     Detached,
 }
 
@@ -65,7 +65,12 @@ pub struct RustOptions {
     /// Emit `pub mod live { ... }` when `Module::live` is [`Liveness::Lowered`], and refuse
     /// [`Liveness::Unsupported`] unless disabled for intentional safety-only emission.
     pub emit_live_module: bool,
-    pub pruned_trace: PrunedTraceMode,
+    /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
+    /// `Some(Err(..))` unless disabled.
+    pub emit_pruned_trace: bool,
+    /// With `emit_pruned_trace`, return the pruned trace decoders apart, in
+    /// [`EmittedRust::pruned_trace`], for a caller that writes the `trace` module around them
+    pub detach_pruned_trace: bool,
     /// Allow emitting a module carrying `Module::intern` seed/lazy/permutation data without
     /// serializing that arena initializer. Defaults to `false` so interned arena data is never
     /// silently dropped.
@@ -88,12 +93,23 @@ impl Default for RustOptions {
             emit_meta_consts: true,
             emit_sink_trait: true,
             emit_live_module: true,
-            pruned_trace: PrunedTraceMode::Inline,
+            emit_pruned_trace: true,
+            detach_pruned_trace: false,
             allow_omitted_intern: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
             arena_module: "gm".into(),
             visit_module: None,
+        }
+    }
+}
+
+impl RustOptions {
+    fn pruned_trace_mode(&self) -> PrunedTraceMode {
+        match (self.emit_pruned_trace, self.detach_pruned_trace) {
+            (false, _) => PrunedTraceMode::Omit,
+            (true, false) => PrunedTraceMode::Inline,
+            (true, true) => PrunedTraceMode::Detached,
         }
     }
 }
@@ -117,7 +133,7 @@ pub struct EmittedFeatures {
 pub struct EmittedRust {
     pub code: String,
     pub features: EmittedFeatures,
-    /// The pruned trace decoders, when [`PrunedTraceMode::Detached`] asked for them apart
+    /// The pruned trace decoders, when [`RustOptions::detach_pruned_trace`] asked for them apart
     pub pruned_trace: Option<PrunedDecoders>,
 }
 
@@ -423,7 +439,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             features,
         )
     };
-    let detached = match (opts.pruned_trace, &m.pruned_trace) {
+    let detached = match (opts.pruned_trace_mode(), &m.pruned_trace) {
         (PrunedTraceMode::Omit, _) | (_, None) => None,
         (PrunedTraceMode::Inline, Some(Ok(pt))) => {
             pruned_trace_module(&decoders(pt, &mut features)?, &mut trace_out);
@@ -432,7 +448,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         (PrunedTraceMode::Detached, Some(Ok(pt))) => Some(decoders(pt, &mut features)?),
         (PrunedTraceMode::Inline | PrunedTraceMode::Detached, Some(Err(why))) => {
             return Err(format!(
-                "cannot emit unsupported pruned trace decoders (use PrunedTraceMode::Omit to omit them): {why}"
+                "cannot emit unsupported pruned trace decoders (set emit_pruned_trace=false to omit them): {why}"
             ));
         }
     };
@@ -1964,7 +1980,7 @@ impl<'a> FnEmitter<'a> {
     /// conversion is a call, which rustc's `unconditional_panic` lint does not see through, so
     /// code that always panics, or never runs, still compiles
     fn index(&mut self, i: &Expr, n: u64) -> R<String> {
-        if index_below(i, n) {
+        if Bounds(n).proven_by(i) {
             let c = self.expr_atom(i)?;
             return Ok(format!("{c} as usize"));
         }
@@ -2314,19 +2330,25 @@ impl<'a> FnEmitter<'a> {
         if op.is_cmp() && has_wide_tuple(&l.ty) {
             return self.wide_tuple_cmp(op, l, r);
         }
+        // the operator would be refused by rustc's lints where it sees that the division always
+        // panics, even in code that never runs
+        let checked = match op {
+            BinOp::Div => Some("Div::div"),
+            BinOp::Rem => Some("Rem::rem"),
+            _ => None,
+        };
+        if let Some(f) = checked
+            && !l
+                .ty
+                .int()
+                .and_then(|i| Division::of_binary(op, i))
+                .is_some_and(|division| division.proven_by(r))
+        {
+            let lc = self.expr(l)?;
+            let rc = self.expr(r)?;
+            return Ok((format!("::core::ops::{f}({lc}, {rc})"), true));
+        }
         match op {
-            // the operator would be refused by rustc's lints where it sees that the division
-            // always panics, even in code that never runs
-            BinOp::Div | BinOp::Rem if !safe_divisor(r, l.ty.int()) => {
-                let lc = self.expr(l)?;
-                let rc = self.expr(r)?;
-                let f = if op == BinOp::Div {
-                    "Div::div"
-                } else {
-                    "Rem::rem"
-                };
-                Ok((format!("::core::ops::{f}({lc}, {rc})"), true))
-            }
             BinOp::Add => {
                 let lc = self.expr_atom(l)?;
                 let rc = self.expr(r)?;
@@ -2565,15 +2587,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn intrinsic(&mut self, k: Intrinsic, args: &[Expr]) -> R<String> {
-        let arity = match k {
-            Intrinsic::Abs
-            | Intrinsic::CountOnes
-            | Intrinsic::TrailingZeros
-            | Intrinsic::LeadingZeros
-            | Intrinsic::ReverseBits => 1,
-            _ => 2,
-        };
-        if args.len() != arity {
+        if args.len() != k.arity() {
             return Err(format!("{k:?} with {} arguments", args.len()));
         }
         let recv = self.expr_atom(&args[0])?;
