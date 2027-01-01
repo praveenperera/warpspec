@@ -108,7 +108,7 @@ pub(super) fn check<P: Spec>(storage: &Storage) -> Result<Outcome> {
             level_end = states.len();
             table.start_level(level_end);
             states.start_level(true);
-            states.drop_before(expanded);
+            states.drop_before(expanded)?;
         }
         let index = expanded;
         let state = states.get(index)?;

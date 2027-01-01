@@ -206,6 +206,22 @@ enum Kept {
     },
 }
 
+impl Kept {
+    /// Frees the blocks or pages that hold only states before `id`. A spilled page freed in
+    /// memory is never written out
+    fn drop_before(&mut self, id: usize) -> Result<()> {
+        match self {
+            Self::Packed(packed) => packed.drop_before(id),
+            Self::Paged { pages, offset, dropped } => {
+                let len = *offset + pages.len() as usize;
+                *dropped = (*dropped).max(id.min(len));
+                pages.release_before((*dropped - *offset) as u64)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The discovered states
 pub(crate) struct Discovered<P: Spec> {
     kept: Kept,
@@ -249,21 +265,16 @@ impl<P: Spec> Discovered<P> {
         read.1 = Vec::new();
     }
 
-    /// Drops packed state blocks strictly before `id`, freeing expanded BFS levels
-    pub(crate) fn drop_before(&mut self, id: usize) {
+    /// Frees the memory of the states before `id`, the expanded levels, which are not read
+    /// again. A block or page that holds a later state too stays whole
+    pub(crate) fn drop_before(&mut self, id: usize) -> Result<()> {
         let mut read = self.read.borrow_mut();
         if read.0.start < id {
             read.0 = 0..0;
             read.1.clear();
         }
         drop(read);
-        match &mut self.kept {
-            Kept::Packed(packed) => packed.drop_before(id),
-            Kept::Paged { pages, offset, dropped } => {
-                let len = *offset + pages.len() as usize;
-                *dropped = (*dropped).max(id.min(len));
-            }
-        }
+        self.kept.drop_before(id)
     }
 
     pub(crate) fn push(&mut self, state: &P::St) -> Result<()> {
@@ -426,5 +437,37 @@ mod tests {
         assert!(packed.blocks.is_empty());
         assert_eq!(packed.live_bytes(), 0);
         assert_eq!(packed.block(BLOCK * 3), (BLOCK * 3)..(BLOCK * 3 + 10));
+    }
+    #[test]
+    fn dropping_expanded_levels_keeps_a_paged_frontier_within_its_memory() {
+        let dir = std::env::temp_dir().join(format!("warpspec-frontier-{}", std::process::id()));
+        // 64 pages of 256 two-word states, for 400 pages of states
+        let cfg = Config { dir: dir.clone(), ram: 1 << 18 };
+        let (offset, level, states) = (1000, 4000, 102_400);
+        let filed = |drops: bool| {
+            let pages = Pages::new(2, Some(&cfg)).unwrap();
+            let mut kept = Kept::Paged { pages, offset, dropped: offset };
+            for id in offset..offset + states {
+                if let Kept::Paged { pages, .. } = &mut kept {
+                    pages.push(&[id as u64, !(id as u64)]).unwrap();
+                }
+                if drops && id.is_multiple_of(level) {
+                    kept.drop_before(id.saturating_sub(level)).unwrap();
+                }
+            }
+            let Kept::Paged { pages, dropped, .. } = &kept else {
+                panic!("a spilled frontier is paged");
+            };
+            assert_eq!(pages.len() as usize, states);
+            for id in *dropped..offset + states {
+                let words = pages.with((id - offset) as u64, |w| [w[0], w[1]]).unwrap();
+                assert_eq!(words, [id as u64, !(id as u64)]);
+            }
+            assert_eq!(pages.with(0, |_| ()).is_err(), drops);
+            (pages.filed_bytes(), *dropped)
+        };
+        assert_eq!(filed(true), (0, 96_000));
+        assert_eq!(filed(false), ((400 - 60) * 4096, offset));
+        std::fs::remove_dir(&dir).unwrap();
     }
 }
