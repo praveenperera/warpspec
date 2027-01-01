@@ -200,3 +200,20 @@ Next == UNCHANGED edges",
         assert_eq!(why, "a large initial filter with too much work");
     });
 }
+
+const LAMBDA: &str = r"EXTENDS Naturals
+VARIABLE n
+D == {0, 1} \X {0, 1} \X {0, 1}
+G == [k \in D |-> k[1] + 1]
+H == IF n = 0 THEN G ELSE [k \in D |-> n]
+Init == n = 0
+Next == n' = (n + 1) % 2
+Applied == G[n % 2, 1, 1] = n + 1";
+
+#[test]
+fn a_function_only_an_unused_definition_shares_compiles() {
+    on_checker_stack(|| {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Applied\n";
+        check(Case::new("Unshared", LAMBDA, cfg), 1, 3, 2, 2);
+    });
+}

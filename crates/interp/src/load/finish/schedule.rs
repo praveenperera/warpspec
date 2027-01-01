@@ -29,6 +29,7 @@ use super::checks::Checked;
 use super::index::Substitution;
 use crate::constraints::WrittenConstraints;
 use crate::eval::CachePlan;
+use crate::reach::Reached;
 use crate::value::holds_unsorted;
 
 /// A bound that needs no early evaluation, including a named enumeration or interval
@@ -228,11 +229,8 @@ impl<'a> Checked<'a> {
             notes,
         } = self;
 
-        let mut uses = vec![FunctionUse::Unseen; ops.len()];
-        for e in ops
+        let checked: Vec<&Expr> = init
             .iter()
-            .map(|op| &op.body)
-            .chain(init.iter())
             .chain(&next)
             .chain(&view)
             .chain(&symmetry)
@@ -240,16 +238,48 @@ impl<'a> Checked<'a> {
             .chain(&spec_split)
             .chain(invariants.iter().chain(&assumes).map(|(_, e)| e))
             .chain(prop_parts.iter().map(PropPart::expr))
-        {
-            FunctionUse::record(e, &mut uses);
-        }
-        for id in copies
+            .chain(constraints.state.lowered())
+            .chain(constraints.action.lowered())
+            .collect();
+        let named: Vec<OpId> = copies
             .iter()
             .map(|copy| copy.of)
             .chain(finalizer_roots.iter().copied())
             .chain(command_checks.iter().filter_map(ProgramCheck::op))
+            .chain(possible_checks.iter().map(|possible| possible.check))
             .chain(alias.iter().chain(&postconditions).filter_map(CfgOp::op))
-        {
+            .collect();
+        // a definition that reads the state runs only where a check uses it, so one no check
+        // reaches never sees a function another definition builds
+        let runs_at_startup = |op: &&OpDef| {
+            op.constant
+                || op.recursive
+                || op.rec_fn
+                || op.startup_reads_state
+                || op.startup.keeps_value()
+                || op.startup.keeps_domain()
+        };
+        let reached = Reached::by_bodies(
+            &ops,
+            ops.iter()
+                .filter(runs_at_startup)
+                .map(|op| &op.body)
+                .chain(named.iter().map(|id| &ops[id.index()].body))
+                .chain(checked.iter().copied()),
+        );
+        let mut uses = vec![FunctionUse::Unseen; ops.len()];
+        for (index, op) in ops.iter().enumerate() {
+            if runs_at_startup(&op)
+                || reached.holds(index)
+                || named.iter().any(|id| id.index() == index)
+            {
+                FunctionUse::record(&op.body, &mut uses);
+            }
+        }
+        for e in checked {
+            FunctionUse::record(e, &mut uses);
+        }
+        for id in named {
             uses[id.index()] = FunctionUse::Escapes;
         }
         let walk = fields.ordered(ops.len(), alias.iter().chain(&postconditions));

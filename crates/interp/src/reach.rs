@@ -224,6 +224,13 @@ impl Reached {
         reached
     }
 
+    /// The definitions the written expressions `roots` can use
+    pub(crate) fn by_bodies<'p>(ops: &[OpDef], roots: impl IntoIterator<Item = &'p Expr>) -> Self {
+        let mut reached = Self(vec![false; ops.len()]);
+        reached.walk(ops, roots, |_| None, |_| false);
+        reached
+    }
+
     /// The definitions the search can use
     pub(crate) fn by_search(m: &Machine<'_>) -> Self {
         Self::from(m.prog, searched_exprs(m))
