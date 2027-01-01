@@ -11,7 +11,7 @@ use super::report::{ArchReport, Found, Location, RuleKind};
 use super::rules::{
     BACKEND_CRATES, BUILD_DECODERS, COMPLETION_DECISIONS, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
     OptionalBinary, Pattern, REACHABLE_CRATES, REPORT_DECISIONS, RETIRED_MODULES, SINGLE_OWNERS,
-    SLOT_FUNCTIONS, Scope, TEST_HELPERS, TestHelper,
+    SLOT_FUNCTIONS, Scope, SingleOwner, TEST_HELPERS, TestHelper,
 };
 use crate::util;
 
@@ -72,6 +72,11 @@ impl Fixture {
             dir: tempfile::tempdir().unwrap(),
         };
         f.write("AGENTS.md", "See `src/dispatch.rs`.");
+        f.write(
+            "README.md",
+            "See [the CLI](docs/cli.md) and target/release/warpspec.",
+        );
+        f.write("docs/cli.md", "");
         f.write("xtask/src/lib.rs", "pub mod completion; pub mod bench;");
         f.write("xtask/src/completion.rs", "pub enum Completion {}");
         f.write("xtask/src/bench.rs", "pub fn bench() {}");
@@ -337,6 +342,13 @@ impl Fixture {
         cur.push('\n');
         cur.push_str(text);
         fs::write(path, cur).unwrap();
+    }
+
+    /// The owner and citation checks alone
+    fn navigate(&self) -> ArchReport {
+        let mut found = Found::default();
+        navigation(self.root(), &mut found);
+        found.into_report()
     }
 
     fn check(&self, deps: &WorkspaceDeps) -> ArchReport {
@@ -1511,6 +1523,104 @@ fn decisions_reject_wildcards_only_at_the_matching_boundary() {
     );
     f.append("src/report.rs", "mod answer;");
     assert_eq!(f.kinds(), only(RuleKind::WildcardDecision));
+}
+
+#[test]
+fn a_missing_owner_fails_with_no_pattern_to_match() {
+    for rule in SINGLE_OWNERS {
+        for owner in rule.owners {
+            let f = Fixture::clean();
+            fs::remove_file(f.root().join(owner)).unwrap();
+            let report = f.navigate();
+            let [violation] = report.violations() else {
+                panic!("{owner}: {report}");
+            };
+            assert_eq!(violation.rule, RuleKind::MissingSource);
+            assert_eq!(violation.at, Location::Path(owner.into()));
+            // a file that owns two jobs is one missing path, reported for the first
+            let owned =
+                |r: &&SingleOwner| r.owners.contains(owner) && violation.reason.contains(r.job);
+            assert!(SINGLE_OWNERS.iter().any(|r| owned(&r)), "{report}");
+        }
+    }
+}
+
+#[test]
+fn readmes_cite_live_sources_from_the_checkout_or_the_crate() {
+    let f = Fixture::clean();
+    f.write(
+        "crates/gen/README.md",
+        "`src/lib.rs`, `crates/gen/src/`, `crates/*/src`.",
+    );
+    assert!(f.navigate().is_clean(), "{}", f.navigate());
+    for (doc, path) in [
+        ("README.md", "crates/gen/src/gone.rs"),
+        ("crates/gen/README.md", "crates/gen/src/gone.rs"),
+        ("crates/gen/README.md", "src/gone"),
+        // only a crate's own README may leave the crate out
+        ("README.md", "src/lib.rs"),
+    ] {
+        let f = Fixture::clean();
+        f.write(doc, &format!("first line\nsee `{path}`."));
+        let report = f.navigate();
+        let [violation] = report.violations() else {
+            panic!("{doc} {path}: {report}");
+        };
+        assert_eq!(violation.at, Location::Path(doc.into()));
+        assert_eq!(violation.lines, [2]);
+        assert!(violation.reason.ends_with(path), "{report}");
+    }
+    let f = Fixture::clean();
+    fs::remove_file(f.root().join("README.md")).unwrap();
+    assert_eq!(f.navigate().kinds(), only(RuleKind::MissingSource));
+}
+
+#[test]
+fn a_decision_match_may_not_take_the_rest_however_it_is_spelled() {
+    for code in [
+        // renamed imports, aliases and qualified paths
+        "use a::Change as C; fn f(x: C) { match x { C::Same => (), _ => () } }",
+        "use a::{Change as C}; type D = C; fn f(x: D) { match x { D::Same => (), _ => () } }",
+        "use a::Change::{self as C}; fn f(x: C) { match x { C::Same => (), _ => () } }",
+        "fn f(x: a::b::Change) { match x { a::b::Change::Same => (), _ => () } }",
+        "fn f(x: a::Change) { match x { crate::a::Change::Wider { .. } => (), _ => () } }",
+        "use a::Change::Same; fn f(x: a::Change) { match x { Same => (), _ => () } }",
+        "use a::Change::{Same as S}; fn f(x: a::Change) { match x { S => (), _ => () } }",
+        "fn f(x: a::Change) { use a::Change::*; match x { Same => (), _ => () } }",
+        "impl Change { fn f(self) { match self { Self::Same => (), _ => () } } }",
+        "impl Show for a::Change { fn f(&self) { match self { Self::Same => (), _ => () } } }",
+        // catch-alls that bind, and ones in an alternative, a tuple or a wrapper
+        "fn f(x: Change) { match x { Change::Same => (), other => drop(other) } }",
+        "fn f(x: Change) { match x { Change::Same => (), other @ _ => drop(other) } }",
+        "fn f(x: Change) { match x { Change::Same => (), Change::Lost | _ => () } }",
+        "fn f(x: &Change) { match x { &Change::Same => (), &_ => () } }",
+        "fn f(x: Change) { match (x, 1) { (Change::Same, 1) => (), (_, _) => () } }",
+        "fn f(x: Option<Change>) { match x { Some(Change::Same) => (), Some(_) => (), None => () } }",
+        "fn f(x: Option<Change>) { match x { Some(Change::Same) => (), _ => () } }",
+        // matches inside an arm, a closure and a macro
+        "fn f(x: Cause) { match 1 { 1 => match x { Cause::Limit => (), _ => () }, _ => () } }",
+        "fn f(x: Cause) { match x { Cause::Limit => g(|| match x { Cause::Limit => (), _ => () }), Cause::Declined(_) => () } }",
+        "fn f(x: Cause) { println!(\"{}\", match x { Cause::Limit => 1, rest => 2 }) }",
+    ] {
+        let f = Fixture::clean();
+        f.append("xtask/src/bench.rs", code);
+        let report = f.check(&clean_deps());
+        assert_eq!(report.kinds(), only(RuleKind::WildcardDecision), "{code}");
+    }
+    for code in [
+        "fn f(x: Change) { match x { Change::Same => (), Change::Wider { .. } | Change::Lost => () } }",
+        "fn f(x: Cause) { match x { Cause::Limit => (), Cause::Declined(why) => drop(why), Cause::Trapped(_) => () } }",
+        "fn f(x: Change) { match x { Change::Same => (), c @ Change::Lost => drop(c) } }",
+        "fn f(x: Result<Change, E>) { match x { Ok(Change::Same) => (), Ok(Change::Lost) => (), Err(e) => drop(e) } }",
+        "impl Other { fn f(self) { match self { Self::Same => (), _ => () } } }",
+        "use a::Other::*; fn f(x: Change, y: Other) { match y { Same => (), _ => () } }",
+        "fn f(x: Change) -> impl Fn() { match 1 { 1 => x, _ => x } }",
+    ] {
+        let f = Fixture::clean();
+        f.append("xtask/src/bench.rs", code);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{code}: {report}");
+    }
 }
 
 /// Code doing what `pattern` matches, which parses as an item

@@ -433,10 +433,16 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         patterns: &[
             Pattern::Enum("Completion"),
             Pattern::Enum("Cause"),
+            Pattern::Enum("BuildReceipt"),
             Pattern::Function("coverage"),
             Pattern::Function("compare_completion"),
+            Pattern::Function("compare_expected"),
+            Pattern::Function("compare_limit"),
+            Pattern::Function("compare_search"),
+            Pattern::Function("compare_dispatch"),
         ],
-        why: "compare forced search receipts through bench::cli::completion",
+        why: "bench jit-coverage, sentinel and continuous-check grade completion evidence \
+              through bench::cli::completion",
     },
     SingleOwner {
         job: "ordered-event",
@@ -838,8 +844,16 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
     ("warpspec-value", &[]),
 ];
 
-pub(super) const COMPLETION_DECISIONS: &[&str] = &["Completion", "Cause", "Change"];
+/// The tracked source directories a README may cite
+pub(super) const SOURCE_DIRS: &[&str] = &[
+    "crates", "docs", "formal", "scripts", "specs", "src", "tests", "xtask",
+];
 
+/// The types that decide a completion grade. A match on one names every variant
+pub(super) const COMPLETION_DECISIONS: &[&str] =
+    &["BuildReceipt", "Capture", "Cause", "Change", "Completion"];
+
+/// The types that decide a report's outcome or the order of its failures
 pub(super) const REPORT_DECISIONS: &[&str] = &["Verdict", "ContinueFailure", "ContinueKind"];
 
 /// Register decision surfaces by owner. Host search has a different Cause,

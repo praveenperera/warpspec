@@ -1,37 +1,198 @@
-//! Matches that must name every decision variant
+//! Matches that must name every decision variant, however the file spells the type
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use proc_macro2::{TokenStream, TokenTree};
-use syn::{Item, Token};
+use quote::ToTokens;
+use syn::parse::{ParseStream, Parser};
+use syn::spanned::Spanned;
+use syn::{Item, Pat, Token, UseTree};
 
 use super::report::{Found, RuleKind};
 use super::rules::decision_names;
 use super::scan::Tok;
 
-pub(super) fn decision_pattern(pat: &syn::Pat, names: &BTreeSet<String>) -> bool {
-    let path = match pat {
-        syn::Pat::Path(p) => &p.path,
-        syn::Pat::Struct(p) => &p.path,
-        syn::Pat::TupleStruct(p) => &p.path,
-        syn::Pat::Or(p) => return p.cases.iter().any(|p| decision_pattern(p, names)),
-        syn::Pat::Tuple(p) => return p.elems.iter().any(|p| decision_pattern(p, names)),
-        syn::Pat::Reference(p) => return decision_pattern(&p.pat, names),
-        syn::Pat::Paren(p) => return decision_pattern(&p.pat, names),
-        syn::Pat::Ident(p) => {
-            return p
-                .subpat
-                .as_ref()
-                .is_some_and(|(_, p)| decision_pattern(p, names));
+/// The names one file gives decision types and their variants
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Spelling {
+    /// The types, with every rename, alias and `Self` inside their own impls
+    types: BTreeSet<String>,
+    /// Variants imported by name
+    variants: BTreeSet<String>,
+    /// Whether a glob import brings in every variant
+    glob: bool,
+}
+
+impl Spelling {
+    fn import(&mut self, parent: Option<&str>, tree: &UseTree) {
+        let of_decision = parent.is_some_and(|name| self.types.contains(name));
+        match tree {
+            UseTree::Path(path) => self.import(Some(&path.ident.to_string()), &path.tree),
+            UseTree::Group(group) => {
+                for tree in &group.items {
+                    self.import(parent, tree);
+                }
+            }
+            UseTree::Name(name) if of_decision => {
+                self.variants.insert(name.ident.to_string());
+            }
+            UseTree::Name(_) => {}
+            UseTree::Rename(rename) => {
+                let new = rename.rename.to_string();
+                if self.types.contains(&rename.ident.to_string())
+                    || of_decision && rename.ident == "self"
+                {
+                    self.types.insert(new);
+                } else if of_decision {
+                    self.variants.insert(new);
+                }
+            }
+            UseTree::Glob(_) => self.glob |= of_decision,
         }
-        _ => return false,
-    };
-    path.segments
-        .iter()
-        .rev()
-        .nth(1)
-        .is_some_and(|s| names.contains(&s.ident.to_string()))
+    }
+
+    fn learn(&mut self, input: ParseStream<'_>) -> syn::Result<()> {
+        while !input.is_empty() {
+            if input.peek(Token![use])
+                && let Ok(item) = input.fork().parse::<syn::ItemUse>()
+            {
+                self.import(None, &item.tree);
+            } else if input.peek(Token![type])
+                && let Ok(item) = input.fork().parse::<syn::ItemType>()
+                && self.names_type(&item.ty)
+            {
+                self.types.insert(item.ident.to_string());
+            }
+            if let TokenTree::Group(group) = input.parse()? {
+                (|input: ParseStream<'_>| self.learn(input)).parse2(group.stream())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn names_type(&self, ty: &syn::Type) -> bool {
+        matches!(ty, syn::Type::Path(ty) if ty
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| self.types.contains(&s.ident.to_string())))
+    }
+
+    fn bare_variant(&self, name: &str) -> bool {
+        self.variants.contains(name)
+            || self.glob
+                && name.starts_with(|c: char| c.is_ascii_uppercase())
+                && !["Some", "None", "Ok", "Err"].contains(&name)
+    }
+
+    fn names_variant(&self, path: &syn::Path) -> bool {
+        let mut names = path.segments.iter().rev().map(|s| s.ident.to_string());
+        match (names.next(), names.next()) {
+            (Some(_), Some(ty)) => self.types.contains(&ty),
+            (Some(variant), None) => self.bare_variant(&variant),
+            (None, _) => false,
+        }
+    }
+
+    /// Whether `pat` names a variant, recording each wrapper such as `Some` it is inside
+    fn selects(&self, pat: &Pat, wrappers: &mut BTreeSet<String>) -> bool {
+        match pat {
+            Pat::Path(p) => self.names_variant(&p.path),
+            Pat::Struct(p) => self.names_variant(&p.path),
+            Pat::TupleStruct(p) => {
+                if self.names_variant(&p.path) {
+                    return true;
+                }
+                let inside = self.any_selects(&p.elems, wrappers);
+                if inside {
+                    wrappers.insert(p.path.to_token_stream().to_string());
+                }
+                inside
+            }
+            Pat::Or(p) => self.any_selects(&p.cases, wrappers),
+            Pat::Tuple(p) => self.any_selects(&p.elems, wrappers),
+            Pat::Reference(p) => self.selects(&p.pat, wrappers),
+            Pat::Paren(p) => self.selects(&p.pat, wrappers),
+            Pat::Ident(p) => match &p.subpat {
+                Some((_, pat)) => self.selects(pat, wrappers),
+                None => self.bare_variant(&p.ident.to_string()),
+            },
+            _ => false,
+        }
+    }
+
+    fn any_selects<'a>(
+        &self,
+        pats: impl IntoIterator<Item = &'a Pat>,
+        wrappers: &mut BTreeSet<String>,
+    ) -> bool {
+        // every pattern is read, so each wrapper is recorded
+        pats.into_iter()
+            .fold(false, |found, pat| self.selects(pat, wrappers) | found)
+    }
+
+    /// Whether `pat` takes every variant that no earlier arm named
+    fn takes_rest(&self, pat: &Pat, wrappers: &BTreeSet<String>) -> bool {
+        match pat {
+            Pat::Wild(_) | Pat::Rest(_) => true,
+            Pat::Ident(p) => match &p.subpat {
+                Some((_, pat)) => self.takes_rest(pat, wrappers),
+                None => {
+                    let name = p.ident.to_string();
+                    !self.bare_variant(&name)
+                        && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                }
+            },
+            Pat::Tuple(p) => p.elems.iter().all(|pat| self.takes_rest(pat, wrappers)),
+            Pat::TupleStruct(p) => {
+                wrappers.contains(&p.path.to_token_stream().to_string())
+                    && p.elems.iter().all(|pat| self.takes_rest(pat, wrappers))
+            }
+            Pat::Or(p) => p.cases.iter().any(|pat| self.takes_rest(pat, wrappers)),
+            Pat::Reference(p) => self.takes_rest(&p.pat, wrappers),
+            Pat::Paren(p) => self.takes_rest(&p.pat, wrappers),
+            _ => false,
+        }
+    }
+
+    /// Adds the line of every arm of a decision match that takes the rest
+    fn scan(&self, input: ParseStream<'_>, lines: &mut Vec<usize>) -> syn::Result<()> {
+        while !input.is_empty() {
+            if input.peek(Token![impl]) {
+                let fork = input.fork();
+                if let Ok(item) = fork.parse::<syn::ItemImpl>()
+                    && self.names_type(&item.self_ty)
+                {
+                    let mut inside = self.clone();
+                    inside.types.insert("Self".into());
+                    for item in &item.items {
+                        (|input: ParseStream<'_>| inside.scan(input, lines))
+                            .parse2(item.to_token_stream())?;
+                    }
+                    input.parse::<syn::ItemImpl>()?;
+                    continue;
+                }
+            }
+            if input.peek(Token![match])
+                && let Ok(expr) = input.fork().parse::<syn::ExprMatch>()
+            {
+                let mut wrappers = BTreeSet::new();
+                if self.any_selects(expr.arms.iter().map(|arm| &arm.pat), &mut wrappers) {
+                    lines.extend(
+                        expr.arms
+                            .iter()
+                            .filter(|arm| self.takes_rest(&arm.pat, &wrappers))
+                            .map(|arm| arm.pat.span().start().line),
+                    );
+                }
+            }
+            if let TokenTree::Group(group) = input.parse()? {
+                (|input: ParseStream<'_>| self.scan(input, lines)).parse2(group.stream())?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn check_decisions(
@@ -40,54 +201,27 @@ pub(super) fn check_decisions(
     toks: &[Tok],
     found: &mut Found,
 ) {
-    use syn::parse::{ParseStream, Parser};
     let decisions = decision_names(path);
-    if decisions.is_empty()
-        || !toks
-            .iter()
-            .any(|t| matches!(t, Tok::Ident(name, _) if name == "_"))
-        || !toks
-            .iter()
-            .any(|t| matches!(t, Tok::Ident(name, _) if decisions.contains(&name.as_str())))
+    if !toks
+        .iter()
+        .any(|t| matches!(t, Tok::Ident(name, _) if decisions.contains(&name.as_str())))
     {
         return;
     }
-    fn scan(
-        input: ParseStream<'_>,
-        names: &BTreeSet<String>,
-        lines: &mut Vec<usize>,
-    ) -> syn::Result<()> {
-        while !input.is_empty() {
-            if input.peek(Token![match])
-                && let Ok(expr) = input.fork().parse::<syn::ExprMatch>()
-                && expr
-                    .arms
-                    .iter()
-                    .any(|arm| decision_pattern(&arm.pat, names))
-            {
-                for arm in expr.arms {
-                    if let syn::Pat::Wild(pat) = arm.pat {
-                        lines.push(pat.underscore_token.span.start().line);
-                    }
-                }
-            }
-            if let TokenTree::Group(group) = input.parse::<TokenTree>()? {
-                (|input: ParseStream<'_>| scan(input, names, lines)).parse2(group.stream())?;
-            }
+    let mut spelling = Spelling {
+        types: decisions.iter().map(|name| name.to_string()).collect(),
+        ..Spelling::default()
+    };
+    // an alias can name a later alias
+    loop {
+        let before = spelling.clone();
+        for ts in &streams {
+            (|input: ParseStream<'_>| spelling.learn(input))
+                .parse2(ts.clone())
+                .expect("token tree");
         }
-        Ok(())
-    }
-    let mut names: BTreeSet<_> = decisions.iter().map(|name| name.to_string()).collect();
-    for window in toks.windows(3) {
-        if let [
-            Tok::Ident(name, _),
-            Tok::Ident(as_kw, _),
-            Tok::Ident(alias, _),
-        ] = window
-            && as_kw == "as"
-            && names.contains(name)
-        {
-            names.insert(alias.clone());
+        if spelling == before {
+            break;
         }
     }
     let mut lines = Vec::new();
@@ -105,7 +239,7 @@ pub(super) fn check_decisions(
         {
             continue;
         }
-        (|input: ParseStream<'_>| scan(input, &names, &mut lines))
+        (|input: ParseStream<'_>| spelling.scan(input, &mut lines))
             .parse2(ts)
             .expect("token tree");
     }

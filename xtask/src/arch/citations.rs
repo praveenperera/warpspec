@@ -1,11 +1,13 @@
 //! Repository paths the rules and the docs cite
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::report::{Found, RuleKind};
-use super::rules::SINGLE_OWNERS;
+use super::rules::{SINGLE_OWNERS, SOURCE_DIRS};
+use super::scan::rel;
 
+/// Checks that every owner a rule names and every source the contributor docs cite exists
 pub(super) fn navigation(root: &Path, found: &mut Found) {
     for rule in SINGLE_OWNERS {
         for owner in rule.owners {
@@ -23,25 +25,23 @@ pub(super) fn navigation(root: &Path, found: &mut Found) {
             }
         }
     }
-    let doc = Path::new("AGENTS.md");
-    let text = match fs::read_to_string(root.join(doc)) {
-        Ok(text) => text,
-        Err(e) => {
-            found.at_path(RuleKind::MissingSource, doc, None, e.to_string());
-            return;
-        }
-    };
+    check_agents(root, found);
+    check_readmes(root, found);
+}
+
+/// Reads a document the rules need, or records that it is gone
+fn document(root: &Path, doc: &Path, found: &mut Found) -> Option<String> {
+    fs::read_to_string(root.join(doc))
+        .map_err(|e| found.at_path(RuleKind::MissingSource, doc, None, e.to_string()))
+        .ok()
+}
+
+/// Calls `missing` for each path-like word of `text`, and records the ones it is true for
+fn check_words(doc: &Path, text: &str, found: &mut Found, missing: impl Fn(&str) -> bool) {
     for (line, text) in text.lines().enumerate() {
         for word in text.split(|c: char| !c.is_ascii_alphanumeric() && !"/._-".contains(c)) {
             let path = word.trim_end_matches('.');
-            let cited = path.split_once('/').is_some_and(|(dir, rest)| {
-                !dir.is_empty()
-                    && (root.join(dir).is_dir() || rest.contains('.') || rest.contains('/'))
-            }) || matches!(
-                Path::new(path).extension().and_then(|ext| ext.to_str()),
-                Some("rs" | "md" | "toml" | "json" | "yml" | "yaml" | "py" | "sh" | "tla" | "cfg")
-            );
-            if cited && !root.join(path).exists() {
+            if missing(path) {
                 found.at_path(
                     RuleKind::MissingSource,
                     doc,
@@ -50,5 +50,50 @@ pub(super) fn navigation(root: &Path, found: &mut Found) {
                 );
             }
         }
+    }
+}
+
+/// Every path in `AGENTS.md` is relative to the checkout
+fn check_agents(root: &Path, found: &mut Found) {
+    let doc = Path::new("AGENTS.md");
+    let Some(text) = document(root, doc, found) else {
+        return;
+    };
+    check_words(doc, &text, found, |path| {
+        let cited = path.split_once('/').is_some_and(|(dir, rest)| {
+            !dir.is_empty() && (root.join(dir).is_dir() || rest.contains('.') || rest.contains('/'))
+        }) || matches!(
+            Path::new(path).extension().and_then(|ext| ext.to_str()),
+            Some("rs" | "md" | "toml" | "json" | "yml" | "yaml" | "py" | "sh" | "tla" | "cfg")
+        );
+        cited && !root.join(path).exists()
+    });
+}
+
+/// The READMEs that map the code for a reader cite live sources. A path starts at one of
+/// [`SOURCE_DIRS`] and is relative to the checkout or, in a crate's README, to the crate.
+/// Build outputs and downloads are no sources and may be absent
+fn check_readmes(root: &Path, found: &mut Found) {
+    let mut docs = vec![PathBuf::from("README.md")];
+    if let Ok(entries) = fs::read_dir(root.join("crates")) {
+        docs.extend(
+            entries
+                .flatten()
+                .map(|entry| rel(root, &entry.path().join("README.md")))
+                .filter(|doc| root.join(doc).is_file()),
+        );
+    }
+    docs.sort();
+    for doc in docs {
+        let Some(text) = document(root, &doc, found) else {
+            continue;
+        };
+        let beside = doc.parent().unwrap_or(Path::new(""));
+        check_words(&doc, &text, found, |path| {
+            path.split_once('/')
+                .is_some_and(|(dir, rest)| SOURCE_DIRS.contains(&dir) && !rest.is_empty())
+                && !root.join(path).exists()
+                && !root.join(beside).join(path).exists()
+        });
     }
 }
