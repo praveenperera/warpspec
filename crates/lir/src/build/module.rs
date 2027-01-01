@@ -649,7 +649,7 @@ impl LiveBuilder<'_> {
 fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
     Node::Block(b).try_visit(Walk::All, &mut |node| {
         if let Node::Expr(e) = node
-            && let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
+            && let ExprKind::Sink(SinkCall::Emit(s) | SinkCall::Initial(s)) = &e.kind
             && !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == words)
         {
             return Err(BuildError::TypeMismatch {

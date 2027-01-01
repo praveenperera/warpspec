@@ -19,7 +19,7 @@ use super::edge::{Side, Sides};
 use super::parts::{Part, Parts};
 use super::rep::{Kind, Rep, Universes};
 use super::stop::{LR, Stop, bug, carry};
-use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
+use super::walk::{Ctx, Delivery, Ending, Held, HeldValue, Lowering, Role};
 use crate::pipeline::core_ir::visit::Visit;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
@@ -190,7 +190,14 @@ impl<'m> Ctx<'m> {
 
     /// Binds what `s` does by calling its function, or answers that it has none here
     pub(super) fn shared(&mut self, b: &mut BlockBuilder<'_, '_>, s: &Stmt) -> LR<bool> {
-        if matches!(self.role, Role::Fingerprint | Role::InitialView) {
+        // a shared statement answers only the kind of its fault, and Init's name its site
+        if matches!(
+            self.role,
+            Role::Fingerprint
+                | Role::InitialView
+                | Role::InitialConstraint(_)
+                | Role::Slot(Delivery::Initial)
+        ) {
             return Ok(false);
         }
         let regions = self.l.regions;

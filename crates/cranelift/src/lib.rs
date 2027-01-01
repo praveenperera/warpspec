@@ -65,6 +65,7 @@ mod image;
 mod intern;
 mod live;
 mod lower;
+pub mod initial;
 mod traced;
 pub mod wscode;
 

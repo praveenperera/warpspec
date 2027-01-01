@@ -200,6 +200,8 @@ fn specialize_search<'i, 's>(
     };
     s.fold_spent = 0;
     let live = s.live(search)?;
+    s.fold_spent = 0;
+    let initial = s.initial(&init)?;
     let init_reads = s.init_reads;
     let budget = s.budget;
     let unrolled = s.unrolled;
@@ -207,6 +209,7 @@ fn specialize_search<'i, 's>(
     let program = builder.finish(CoreParts {
         vars,
         init,
+        initial,
         next,
         invariants,
         view,

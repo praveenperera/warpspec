@@ -43,6 +43,7 @@ impl Ctx<'_> {
             Role::Slot(_)
             | Role::Fault
             | Role::LiveAtom(_)
+            | Role::InitialConstraint(_)
             | Role::Check(_)
             | Role::Atom(_)
             | Role::Fingerprint

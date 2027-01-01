@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use warpspec_abi::initial::{InitialEnd, InitialJudgment};
 use warpspec_abi::{BuildOutcome, FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
@@ -31,6 +32,8 @@ pub(in crate::pipeline::lower) enum Delivery {
     Search(Rc<SinkWalk>),
     Measure(Rc<Meter>),
     Build(Rc<Cursor>),
+    /// Init's walk, which hands each state to its sink before any check on it
+    Initial,
 }
 
 impl Delivery {
@@ -39,6 +42,7 @@ impl Delivery {
             Self::Measure(meter) => Some(meter),
             Self::Search(sink) => sink.meter.as_ref(),
             Self::Build(cursor) => cursor.meter.as_ref(),
+            Self::Initial => None,
         }
     }
 }
@@ -54,6 +58,8 @@ pub enum Role {
     LiveAtom(Rc<Cell<bool>>),
     /// The projection check on a kept initial state, before the runner owns an arena
     InitialView,
+    /// The CONSTRAINTs on an initial state, in the one of this index
+    InitialConstraint(Option<u32>),
     /// The check `code` stands for, an invariant or a PROPERTY of a pruned state: an error
     /// answers the code flagged with what kind it is
     Check(u32),
@@ -239,8 +245,12 @@ impl<'m> Ctx<'m> {
                 Delivery::Search(_) => self.count_generated(b),
                 Delivery::Build(_) => self.emit_charged(b, BuildOutcome::Intermediate),
                 Delivery::Measure(_) => Ok(()),
+                Delivery::Initial => bug("an intermediate state in Init"),
             },
-            Action::Generate(Generated::Incomplete { .. }) => {
+            Action::Generate(Generated::Incomplete { site, .. }) => {
+                if let Delivery::Initial = self.delivery()?.0 {
+                    return self.fail(b, Some(*site));
+                }
                 // An incomplete successor counts as generated. Its site tells the host
                 // that this encoding fault is TLC's unassigned-variable error.
                 self.count_generated(b)?;
@@ -404,11 +414,27 @@ impl<'m> Ctx<'m> {
     }
 
     /// The constraints on a generated successor
-    pub(super) fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
+    pub(in crate::pipeline::lower) fn judge(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        j: &Judge,
+    ) -> LR<()> {
         match j {
-            Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
-            Judge::Keep => self.emission(b, BuildOutcome::Built),
-            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
+            Judge::Constraint { index, check } => {
+                let Role::InitialConstraint(_) = &self.role else {
+                    return bug("initial constraint in a successor walk");
+                };
+                let Some(index) = (u32::try_from(*index).ok())
+                    .filter(|i| *i < warpspec_abi::initial::MAX_INITIAL_CONSTRAINTS)
+                else {
+                    return self.l.no("more constraints than a judgment names");
+                };
+                let mut cx = self.clone();
+                cx.role = Role::InitialConstraint(Some(index));
+                cx.judge(b, check)
+            }
+            Judge::Keep => self.judged(b, BuildOutcome::Built),
+            Judge::Prune => self.judged(b, BuildOutcome::Constrained),
             Judge::Raise(site) => self.fail(b, Some(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
@@ -420,6 +446,19 @@ impl<'m> Ctx<'m> {
                 carry(|k| b.if_else(c, |b| k.hold(x.judge(b, then)), |b| k.hold(y.judge(b, els))))
             }
         }
+    }
+
+    /// What the constraints, all of them read, say of the state: an initial one's are all its
+    /// function answers, and a successor is emitted
+    fn judged(&self, b: &mut BlockBuilder<'_, '_>, outcome: BuildOutcome) -> LR<()> {
+        if let Role::InitialConstraint(_) = &self.role {
+            let judgment = match outcome {
+                BuildOutcome::Built => InitialJudgment::Keep,
+                _ => InitialJudgment::Prune,
+            };
+            return Ok(b.ret(u64v(judgment.to_code()))?);
+        }
+        self.emission(b, outcome)
     }
 
     pub(in crate::pipeline::lower) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
@@ -478,6 +517,12 @@ impl<'m> Ctx<'m> {
         let (delivery, t) = self.delivery()?;
         match delivery {
             Delivery::Measure(_) => Ok(()),
+            Delivery::Initial if keyed => {
+                let stop = b.sink_initial(t.get())?;
+                let stopped = u64v(InitialEnd::Stopped.to_code());
+                Ok(b.if_then(stop, |b| b.ret(stopped))?)
+            }
+            Delivery::Initial => bug("Init's walk judges no state"),
             Delivery::Search(sink) => {
                 if keyed {
                     self.view_checks(b)?;

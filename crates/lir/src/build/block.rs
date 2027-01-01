@@ -286,6 +286,32 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         Ok(())
     }
 
+    /// Delivers the initial state `state`, a bool that is true when the sink stops the walk
+    pub fn sink_initial(&mut self, state: StagedVal) -> BuildResult<StagedVal> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.initial()".into(),
+            });
+        }
+        self.state.check_expr(&state.expr, state.owner)?;
+        let words = self.state.state_words;
+        if !matches!(state.expr.ty.array(), Some((Ty::Int(Int::U64), n)) if words == 0 || n == words)
+        {
+            return Err(BuildError::TypeMismatch {
+                context: "sink.initial",
+                expected: format!("[u64; {words}]"),
+                found: state.expr.ty,
+            });
+        }
+        Ok(StagedVal {
+            expr: Expr {
+                kind: ExprKind::Sink(SinkCall::Initial(Box::new(state.expr))),
+                ty: Ty::Bool,
+            },
+            owner: state.owner,
+        })
+    }
+
     /// Emits `sink.pruned(code)`.
     pub fn sink_pruned(&mut self, code: impl Into<StagedVal>) -> BuildResult<()> {
         if !self.state.sink {

@@ -78,6 +78,14 @@ impl EdgeStates {
         }
     }
 
+    /// The one state a walk of Init writes, which follows none
+    pub fn initial(next: StagedLocal) -> Self {
+        Self {
+            current: None,
+            next: Some(next),
+        }
+    }
+
     pub fn set_current(&mut self, current: StagedLocal) {
         self.current = Some(current);
     }

@@ -314,6 +314,11 @@ impl<'m> Ctx<'m> {
         Self::new(l, Role::Slot(delivery), s, Some(t))
     }
 
+    /// The walk of Init, which writes each state it generates in `t`
+    pub(super) fn initial(l: &'m Lowering<'m>, t: StagedLocal) -> Self {
+        Self::over(l, Role::Slot(Delivery::Initial), EdgeStates::initial(t))
+    }
+
     fn delivery(&self) -> LR<(&Delivery, &StagedLocal)> {
         let (Role::Slot(delivery), Some(t)) = (&self.role, self.states.at(Side::Next)) else {
             return bug("a successor outside a slot walk");

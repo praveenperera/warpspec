@@ -137,6 +137,11 @@ pub trait Sink {
     fn overflow(&mut self);
     /// A successor that satisfies the CONSTRAINT
     fn emit(&mut self, state: Value);
+    /// An initial state, in Init's order, before any check on it; true stops the walk. A sink of
+    /// the search's protocol refuses it
+    fn initial(&mut self, state: Value) -> R<bool> {
+        malformed(format!("{state:?}: the sink takes no initial states"))
+    }
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes on
     /// it, with this code; only a module lowered with its pruned checks calls it
     fn pruned(&mut self, code: u32);
@@ -885,6 +890,17 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                     .ok_or_else(|| Error::Malformed("a sink call without a sink".into()))?;
                 Value::Bool(trace(sink, ev, &vs)?)
             }
+            ExprKind::Sink(SinkCall::Initial(x)) => {
+                let state = self.expr(fr, x)?;
+                if !fr.f.sink {
+                    return malformed(format!("{}: a sink call without a sink", fr.f.name));
+                }
+                let sink = self
+                    .sink
+                    .as_deref_mut()
+                    .ok_or_else(|| Error::Malformed("a sink call without a sink".into()))?;
+                Value::Bool(sink.initial(state)?)
+            }
             ExprKind::Sink(s) => {
                 let v = match s {
                     SinkCall::Emit(x) | SinkCall::Pruned(x) => Some(self.expr(fr, x)?),
@@ -915,7 +931,7 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                     (SinkCall::Emit(_) | SinkCall::Pruned(_), None) => {
                         unreachable!("evaluated above")
                     }
-                    (SinkCall::Trace(_) | SinkCall::ChecksPruned, _) => {
+                    (SinkCall::Trace(_) | SinkCall::ChecksPruned | SinkCall::Initial(_), _) => {
                         unreachable!("matched above")
                     }
                 }

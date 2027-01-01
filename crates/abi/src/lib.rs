@@ -56,6 +56,7 @@ pub mod effect_gate;
 pub mod fault;
 pub mod finalization;
 pub mod hash;
+pub mod initial;
 #[cfg(kani)]
 mod kani_proofs;
 #[cfg(kani)]

@@ -7,6 +7,7 @@ use warpspec_value::canon::{AdmissionError, Decline as ValueDecline};
 use super::super::admission::Decline;
 use super::super::control;
 use super::super::control::ControlledError;
+use super::super::types::LowerError;
 use super::super::core_ir::{Action, Block, End, Judge, Stmt};
 use super::super::types::{CoreVal, DeclineReason, FaultSiteId};
 use super::R;
@@ -134,6 +135,14 @@ pub(super) fn refused(h: Halt) -> ControlledError {
         Halt::Halted(h) => ControlledError::Halted(h),
         // a root closes every path that fails into its regions
         Halt::Fails(_) => DeclineReason::InitialEvaluation.into(),
+    }
+}
+
+/// Why a walk the program can do without was declined, or the defect or halt that stopped it
+pub(super) fn declined(h: Halt) -> Result<DeclineReason, ControlledError> {
+    match refused(h) {
+        ControlledError::Lower(LowerError::Declined(why)) => Ok(why),
+        e => Err(e),
     }
 }
 

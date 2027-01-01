@@ -254,8 +254,12 @@ pub(crate) trait Visit<'a> {
         self.block(body);
     }
 
-    /// Init is evaluated separately, before search workers run.
+    /// Everything a run evaluates
     fn search(&mut self, p: &'a CoreProgram) {
+        if let Ok(initial) = &p.initial {
+            self.action(&initial.walk);
+            self.judge(&initial.judge);
+        }
         for slot in &p.next {
             self.action(&slot.body);
         }

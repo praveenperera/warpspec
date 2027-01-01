@@ -771,6 +771,9 @@ pub enum SinkCall {
     /// it hide a wide fork. Every backend's sink checks them but a Rust one with
     /// `Sink::PRUNED` false
     ChecksPruned,
+    /// A bool: an initial state, before any check on it, true when the sink stops the walk of
+    /// Init. Only `initial_states` and what it passes its sink to make it
+    Initial(Box<Expr>),
     /// An event of a trace walk ([`crate::traced`]), whose sink is the trace's rather than the
     /// search's: a bool, true when the sink stops the walk
     Trace(TraceEvent),
@@ -781,7 +784,7 @@ impl SinkCall {
     pub fn operands(&self) -> Vec<&Expr> {
         match self {
             SinkCall::Generated | SinkCall::Overflow | SinkCall::ChecksPruned => Vec::new(),
-            SinkCall::Emit(x) | SinkCall::Pruned(x) => vec![x],
+            SinkCall::Emit(x) | SinkCall::Pruned(x) | SinkCall::Initial(x) => vec![x],
             SinkCall::Trace(e) => e.operands(),
         }
     }
@@ -790,7 +793,7 @@ impl SinkCall {
     pub fn operands_mut(&mut self) -> Vec<&mut Expr> {
         match self {
             SinkCall::Generated | SinkCall::Overflow | SinkCall::ChecksPruned => Vec::new(),
-            SinkCall::Emit(x) | SinkCall::Pruned(x) => vec![x],
+            SinkCall::Emit(x) | SinkCall::Pruned(x) | SinkCall::Initial(x) => vec![x],
             SinkCall::Trace(e) => e.operands_mut(),
         }
     }
@@ -803,16 +806,21 @@ impl SinkCall {
             | SinkCall::Emit(_)
             | SinkCall::Pruned(_)
             | SinkCall::ChecksPruned => SinkProtocol::Search,
+            SinkCall::Initial(_) => SinkProtocol::Initial,
             SinkCall::Trace(_) => SinkProtocol::Trace,
         }
     }
 }
 
-/// Which sink a function takes: the search's, which `successors` reports to, or a trace
-/// walk's ([`crate::traced`]); a function never calls both
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Which sink a function takes: the search's, which `successors` reports to, the one
+/// `initial_states` gives each initial state, or a trace walk's ([`crate::traced`]). A function
+/// calls only one
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub enum SinkProtocol {
     Search,
+    Initial,
     Trace,
 }
 

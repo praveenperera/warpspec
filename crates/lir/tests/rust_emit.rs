@@ -13,7 +13,7 @@ mod pipeline;
 use fixtures::{module, probe};
 use warpspec_lir::build::{ModuleBuilder, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
+use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, SinkProtocol, Ty};
 use warpspec_lir::traced::{Event, TraceWalk};
 use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 use warpspec_lir::{
@@ -264,8 +264,8 @@ fn every_checked_in_model_emits_warning_free_rust() {
                         Ok(e) => e,
                         Err(e) => return Some(format!("{name}: emit_rust failed: {e}")),
                     };
-                    if !emitted.features.uses_sink {
-                        return Some(format!("{name}: expected uses_sink=true"));
+                    if !emitted.features.sinks.contains(&SinkProtocol::Search) {
+                        return Some(format!("{name}: expected the search sink"));
                     }
                     if emitted.features.widest_int < m.widest_int() {
                         return Some(format!(
@@ -654,7 +654,7 @@ fn emitted_rust_host_arena_visitor_and_features() {
         ..RustOptions::default()
     };
     let emitted = emit_rust_with(&verified(m.clone()), &opts).expect("emit with visit_module");
-    assert!(!emitted.features.uses_sink);
+    assert!(!emitted.features.sinks.contains(&SinkProtocol::Search));
     assert!(!emitted.features.uses_live);
     assert_eq!(emitted.features.widest_int, 64);
     assert_eq!(
@@ -2130,7 +2130,7 @@ fn main() {
             },
         )
         .unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(emitted.features.uses_trace_sink, "{name}");
+        assert!(emitted.features.sinks.contains(&SinkProtocol::Trace), "{name}");
         let indented: String = emitted.code.lines().map(|l| format!("    {l}\n")).collect();
         let literal: Vec<String> = states
             .iter()

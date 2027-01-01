@@ -166,6 +166,7 @@ impl<'m> Tr<'_, 'm> {
             SinkCall::Trace(_) | SinkCall::ChecksPruned => {
                 return Err("a trace event or a sink query is a value, not a statement".into());
             }
+            SinkCall::Initial(_) => return Err("Init's walk, which only the CPU runs".into()),
             SinkCall::Generated => sink.generated(self.b),
             SinkCall::Overflow => sink.overflow(self.b),
             SinkCall::Emit(x) => {

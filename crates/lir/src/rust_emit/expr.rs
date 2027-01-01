@@ -183,6 +183,12 @@ impl<'a> FnEmitter<'a> {
                             format!("{sp}.emit(&{{ {c} }})")
                         }
                     }
+                    SinkCall::Initial(x) => {
+                        let c = self.expr(x)?;
+                        let t = self.fresh_temp("initial")?;
+                        let ty = fmt_ty(&x.ty);
+                        format!("{{ let {t}: {ty} = {c}; {sp}.initial(&{t}) }}")
+                    }
                     // the module guards the whole check on `SinkCall::ChecksPruned`, so
                     // this call reports what that check found
                     SinkCall::Pruned(x) => {

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use env::Env;
-use warpspec_sema::hir::Expr;
+use warpspec_abi::FaultStage;
+use warpspec_sema::hir::{Expr, VarId};
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
 use warpspec_value::canon::Node;
 
@@ -11,11 +12,12 @@ use super::super::analysis;
 use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
-    Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
-    StateValue, StepAtom, action_raises,
+    Action, AtomEval, AtomSource, Block, CoreExpr, EffectPhase, End, Generated, Initial, Invariant,
+    Judge, LiveProgram, Slot, StateAtom, StateValue, StepAtom, action_needs_runtime, action_raises,
+    judge_needs_runtime,
 };
 use super::super::types::{CoreVal, DeclineReason};
-use super::outcome::{Fails, refused, unsupported};
+use super::outcome::{Fails, declined, judge_prefix, refused, unsupported};
 use super::sites::Raising;
 use super::{Mode, R, Spec, St, env, static_bool};
 
@@ -91,6 +93,45 @@ impl<'a> Spec<'a> {
             .map(|(k, _)| k)
             .collect();
         r
+    }
+
+    /// Init as a run walks it, once its listed form `init` is known
+    pub(super) fn initial(
+        &mut self,
+        init: &Action,
+    ) -> Result<Result<Initial, DeclineReason>, ControlledError> {
+        let walk = match unjudged(init, &mut LISTED.clone()) {
+            Ok(walk) => walk,
+            Err(why) => return Ok(Err(why)),
+        };
+        self.phase = EffectPhase::InitCheck;
+        self.open();
+        let state: Vec<CoreVal> = (0..self.vars())
+            .map(VarId::from_index)
+            .map(|v| match self.fixed(v) {
+                Some(value) => value,
+                None => {
+                    let sort = self.var_sort(v);
+                    self.bind(CoreExpr::ReadVar(v), sort)
+                }
+            })
+            .collect();
+        let constraints: Vec<_> = (self.input.checks.constraints.iter())
+            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
+            .collect();
+        let judge = self.judge(&constraints, &state);
+        let reads = self.close();
+        let judge = match judge {
+            Ok(judge) => judge_prefix(reads, judge),
+            Err(halt) => return declined(halt).map(Err),
+        };
+        if action_needs_runtime(&walk) || judge_needs_runtime(&judge) {
+            return Ok(Err(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "an effect in the walk of Init".into(),
+            }));
+        }
+        Ok(Ok(Initial { walk, judge }))
     }
 
     pub(super) fn next(
@@ -349,4 +390,37 @@ impl<'a> Spec<'a> {
         let stmts = self.close();
         Ok(Block { stmts, end: end? })
     }
+}
+
+/// The most parts of a listed Init a run walks as written out
+const LISTED: usize = 256;
+
+/// `init` with every state it generates kept, none judged, where it has at most `room` parts
+fn unjudged(init: &Action, room: &mut usize) -> Result<Action, DeclineReason> {
+    *room = room.checked_sub(1).ok_or_else(|| DeclineReason::UnsupportedFeature {
+        why: "an Init of more parts than a walk writes out".into(),
+    })?;
+    Ok(match init {
+        Action::Disabled | Action::Raise(_) | Action::Found => init.clone(),
+        Action::Generate(Generated::Intermediate | Generated::Incomplete { .. }) => init.clone(),
+        Action::Generate(Generated::Complete { state, .. }) => {
+            Action::Generate(Generated::Complete {
+                state: state.clone(),
+                judge: Judge::Keep,
+            })
+        }
+        Action::Do(stmts, rest) => Action::Do(stmts.clone(), Box::new(unjudged(rest, room)?)),
+        Action::Choose(xs) => {
+            Action::Choose(xs.iter().map(|x| unjudged(x, room)).collect::<Result<_, _>>()?)
+        }
+        Action::If { cond, then, els } => Action::If {
+            cond: cond.clone(),
+            then: Box::new(unjudged(then, room)?),
+            els: Box::new(unjudged(els, room)?),
+        },
+        Action::ForEach { plan, body } => Action::ForEach {
+            plan: plan.clone(),
+            body: Box::new(unjudged(body, room)?),
+        },
+    })
 }

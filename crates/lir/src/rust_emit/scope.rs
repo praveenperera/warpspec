@@ -79,10 +79,6 @@ impl Scope<'_> {
         matches!(self, Scope::TraceSubmod { .. })
     }
 
-    pub(super) fn sink_trait(self) -> &'static str {
-        "Sink"
-    }
-
     pub(super) fn external_mod(self, path: &str) -> String {
         path.to_string()
     }

@@ -111,7 +111,7 @@ impl<'a> FnEmitter<'a> {
             SinkCall::Overflow => "overflow",
             SinkCall::Emit(_) => "emit",
             SinkCall::Pruned(_) => "pruned",
-            SinkCall::ChecksPruned | SinkCall::Trace(_) => {
+            SinkCall::ChecksPruned | SinkCall::Trace(_) | SinkCall::Initial(_) => {
                 return Err("a sink call that gives a value back, as a unit".into());
             }
         };

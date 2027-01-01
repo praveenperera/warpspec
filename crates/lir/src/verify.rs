@@ -295,6 +295,7 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     if let Some(shape) = &shape {
         m.funcs.extend(traced::walks(shape));
     }
+    initial_entries(&m)?;
     check_module(&m, shape.as_ref())?;
     let entries = if P::VERDICT && crate::build::declares_runner(&m.consts) {
         let shape = shape.ok_or_else(|| err("missing slot functions".into()))?;
@@ -326,6 +327,8 @@ pub const CPU_ONLY_FNS: &[&str] = &[
     "live_atom_fault",
     "live_tableau",
     TraceWalk::Builds.name(),
+    INITIAL_STATES,
+    INITIAL_CONSTRAINT,
     traced::TRACE_FAULT_FN,
 ];
 
@@ -439,19 +442,52 @@ fn runtime(why: &str) -> Blocker {
     )
 }
 
+/// The function that walks Init, and the prefix of the parts it is split into
+pub const INITIAL_STATES: &str = "initial_states";
+
+/// The function answering what the CONSTRAINTs say of one initial state
+pub const INITIAL_CONSTRAINT: &str = "initial_constraint";
+
 /// The sink protocol of a sink-taking function named `name`: a trace walk's for the walks
-/// verification writes, which alone report trace events, else the search's. The verifier
+/// verification writes, which alone report trace events, Init's for its walk, else the
+/// search's. The verifier
 /// refuses a sink call or a sink passed across protocols, so a backend lowers each function
 /// against the one sink layout its protocol names
 pub fn sink_protocol(name: &str) -> SinkProtocol {
     if TraceWalk::from_name(name).is_some() {
         SinkProtocol::Trace
+    } else if name.starts_with(INITIAL_STATES) {
+        SinkProtocol::Initial
     } else {
         SinkProtocol::Search
     }
 }
 
 /// The typing rules every backend relies on, over every function
+/// Init's walk and its CONSTRAINTs come together, each with the signature the host calls
+fn initial_entries(m: &Module) -> Result<(), VerifyError> {
+    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
+    let (walk, judge) = (m.func(INITIAL_STATES), m.func(INITIAL_CONSTRAINT));
+    let word = |f: &Func, sink: bool| f.sink == sink && f.ret == Ty::Int(Int::U64);
+    let one = |f: &Func| match f.params.as_slice() {
+        [p] => {
+            let local = f.locals.get(p.local.0 as usize);
+            p.pass == Pass::Ref && local.is_some_and(|l| l.ty == state)
+        }
+        _ => false,
+    };
+    match (walk, judge) {
+        (None, None) => Ok(()),
+        (Some(w), _) if !word(w, true) || !w.params.is_empty() => {
+            Err(malformed(INITIAL_STATES)("not the signature the host calls".into()))
+        }
+        (Some(_), Some(j)) if word(j, false) && one(j) => Ok(()),
+        _ => Err(malformed(INITIAL_CONSTRAINT)(
+            "missing or not the signature the host calls".into(),
+        )),
+    }
+}
+
 fn check_module(m: &Module, shape: Option<&SlotShape>) -> Result<(), VerifyError> {
     let mut consts: HashMap<&str, &Ty> = HashMap::new();
     for c in &m.consts {
@@ -950,12 +986,15 @@ impl Checker<'_> {
                         SinkProtocol::Trace => {
                             "a trace event outside the trace walks the verifier writes".into()
                         }
-                        SinkProtocol::Search => "a search sink call in a trace walk".into(),
+                        SinkProtocol::Initial => "an initial state outside Init's walk".into(),
+                        SinkProtocol::Search => {
+                            "a search sink call outside the search's walk".into()
+                        }
                     });
                 }
                 let (operands, ret) = match s {
                     SinkCall::Generated | SinkCall::Overflow => (vec![], Ty::Unit),
-                    SinkCall::Emit(x) => {
+                    SinkCall::Emit(x) | SinkCall::Initial(x) => {
                         if self.m.meta.words > 0 {
                             want(
                                 "an emitted state",
@@ -965,7 +1004,11 @@ impl Checker<'_> {
                         } else if !matches!(x.ty.array(), Some((Ty::Int(Int::U64), _))) {
                             return Err(format!("an emitted state of {:?}", x.ty));
                         }
-                        (vec![x.ty.clone()], Ty::Unit)
+                        let ret = match s {
+                            SinkCall::Initial(_) => Ty::Bool,
+                            _ => Ty::Unit,
+                        };
+                        (vec![x.ty.clone()], ret)
                     }
                     SinkCall::Pruned(_) => (vec![Ty::Int(Int::U32)], Ty::Unit),
                     SinkCall::ChecksPruned => (vec![], Ty::Bool),

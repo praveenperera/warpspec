@@ -33,6 +33,7 @@ use warpspec_lir::ir::{
 
 use crate::image::{Import, Syms};
 use crate::sink_layout;
+use crate::initial::initial_layout;
 use crate::traced::trace_layout;
 
 type R<T> = Result<T, String>;
@@ -1363,6 +1364,7 @@ impl<'a> Tr<'a, '_> {
             ExprKind::Sink(SinkCall::Trace(ev)) => self.trace_event(ev),
             // the JIT and the PTX kernels check every pruned successor
             ExprKind::Sink(SinkCall::ChecksPruned) => Ok(Val::S(self.bool_const(true))),
+            ExprKind::Sink(SinkCall::Initial(x)) => self.initial_state(x),
             ExprKind::Sink(s) => {
                 self.sink_call(s)?;
                 Ok(Val::Unit)
@@ -2023,12 +2025,82 @@ impl<'a> Tr<'a, '_> {
         Ok(Val::S(self.b.inst_results(call)[0]))
     }
 
+    /// Appends an initial state to the [`crate::initial::InitialSink`]'s block, and hands the
+    /// block over once it is full; the bool is true when the sink stops the walk
+    fn initial_state(&mut self, x: &'a Expr) -> R<Val> {
+        let sink = self.sink.ok_or("a sink call from a function without one")?;
+        let words = self.state_words(x)?;
+        if !self.live {
+            return Ok(Val::S(self.bool_const(false)));
+        }
+        let fl = MemFlagsData::trusted();
+        let len = self.b.ins().load(types::I64, fl, sink, initial_layout::LEN);
+        let states = self
+            .b
+            .ins()
+            .load(types::I64, fl, sink, initial_layout::STATES);
+        let off = self.b.ins().imul_imm_u(len, 8 * words.len() as i64);
+        let at = self.b.ins().iadd(states, off);
+        for (k, w) in words.iter().enumerate() {
+            self.b.ins().store(fl, *w, at, 8 * k as i32);
+        }
+        let len = self.b.ins().iadd_imm_s(len, 1);
+        self.b.ins().store(fl, len, sink, initial_layout::LEN);
+        let cap = self.b.ins().load(types::I64, fl, sink, initial_layout::CAP);
+        let full = self.b.ins().icmp(IntCC::Equal, len, cap);
+        let (flush, done) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(flush);
+        let stop = self.b.append_block_param(done, types::I8);
+        let go_on = self.bool_const(false);
+        self.b
+            .ins()
+            .brif(full, flush, &[], done, &[go_on.into()]);
+        self.terminate();
+        self.open(flush);
+        let mut sig = Signature::new(self.syms.call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I8).uext());
+        let sig = self.b.import_signature(sig);
+        let f = self
+            .b
+            .ins()
+            .load(types::I64, fl, sink, initial_layout::FLUSH);
+        let call = self.b.ins().call_indirect(sig, f, &[sink]);
+        let stopped = self.b.inst_results(call)[0];
+        self.b.ins().jump(done, &[stopped.into()]);
+        self.terminate();
+        self.open(done);
+        Ok(Val::S(stop))
+    }
+
+    /// The words of a state `x` handed to a sink, whose buffer holds states of exactly the
+    /// model's width
+    fn state_words(&mut self, x: &'a Expr) -> R<Vec<Value>> {
+        let v = self.eval(x)?;
+        let mut words = Vec::new();
+        v.leaves(&mut words);
+        if words
+            .iter()
+            .any(|w| self.b.func.dfg.value_type(*w) != types::I64)
+        {
+            return Err("an emitted state that is not u64 words".into());
+        }
+        if words.len() != self.cx.words {
+            return Err(format!(
+                "an emitted state of {} words in a model of {}",
+                words.len(),
+                self.cx.words
+            ));
+        }
+        Ok(words)
+    }
+
     fn sink_call(&mut self, s: &'a SinkCall) -> R<()> {
         let sink = self.sink.ok_or("a sink call from a function without one")?;
         let fl = MemFlagsData::trusted();
         match s {
-            SinkCall::Trace(_) | SinkCall::ChecksPruned => {
-                return Err("a trace event or a sink query is a value, not a statement".into());
+            SinkCall::Trace(_) | SinkCall::ChecksPruned | SinkCall::Initial(_) => {
+                return Err("a sink call that returns a value is not a statement".into());
             }
             SinkCall::Generated => {
                 if !self.live {
@@ -2065,23 +2137,7 @@ impl<'a> Tr<'a, '_> {
                 self.b.ins().call_indirect(sig, f, &[sink, code]);
             }
             SinkCall::Emit(x) => {
-                let v = self.eval(x)?;
-                let mut words = Vec::new();
-                v.leaves(&mut words);
-                if words
-                    .iter()
-                    .any(|w| self.b.func.dfg.value_type(*w) != types::I64)
-                {
-                    return Err("an emitted state that is not u64 words".into());
-                }
-                // the sink's buffer holds states of exactly the model's width
-                if words.len() != self.cx.words {
-                    return Err(format!(
-                        "an emitted state of {} words in a model of {}",
-                        words.len(),
-                        self.cx.words
-                    ));
-                }
+                let words = self.state_words(x)?;
                 if !self.live {
                     return Ok(());
                 }

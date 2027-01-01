@@ -45,7 +45,7 @@ mod view;
 mod walk;
 mod weight;
 
-use entry::{batch_fits, fingerprints, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
+use entry::{batch_fits, fingerprints, initial_fns, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
 use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
@@ -709,6 +709,11 @@ fn module(
     let sink = checking.then_some(edge_checks);
     successors_fn(&mut out, l, &actions, words, sink, rt.is_some(), batch)?;
     fingerprints(&mut out, l, words, layout)?;
+    if let Ok(initial) = &program.initial
+        && !input.request.target().is_gpu()
+    {
+        initial_fns(&mut out, l, initial, words)?;
+    }
     if let Some(program) = &program.live {
         let schedule = temporal_plan(input).map(|p| p.schedule);
         live::build(&mut out, l, program, schedule, words)?;

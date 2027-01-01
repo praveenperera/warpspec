@@ -797,6 +797,15 @@ impl LiveProgram {
     }
 }
 
+/// Init as a run walks it, apart from the checks on the states it generates
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Initial {
+    /// Every path of Init, each complete state kept: nothing is judged on the way
+    pub walk: Action,
+    /// The CONSTRAINTs on one of its states, read back from the words it is stored in
+    pub judge: Judge,
+}
+
 /// The whole specialized check
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreProgram {
@@ -804,6 +813,8 @@ pub struct CoreProgram {
     pub vars: usize,
     /// Init, every value known, its constraints judged on each state
     pub init: Action,
+    /// Init as a run walks it, or why no run can
+    pub initial: Result<Initial, DeclineReason>,
     /// Next's startup actions in TLC's order
     pub next: Vec<Slot>,
     pub invariants: Vec<Invariant>,
@@ -1291,6 +1302,7 @@ impl CoreBuilder {
         CoreProgram {
             vars: parts.vars,
             init: parts.init,
+            initial: parts.initial,
             next: parts.next,
             invariants: parts.invariants,
             view: parts.view,
@@ -1305,6 +1317,7 @@ impl CoreBuilder {
 pub struct CoreParts {
     pub vars: usize,
     pub init: Action,
+    pub initial: Result<Initial, DeclineReason>,
     pub next: Vec<Slot>,
     pub invariants: Vec<Invariant>,
     pub view: Option<Block>,
@@ -1427,6 +1440,13 @@ pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
 pub(super) fn action_needs_runtime(a: &Action) -> bool {
     let mut found = false;
     each_action_stmt(a, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Whether judging a state observes or modifies the runtime
+pub(super) fn judge_needs_runtime(j: &Judge) -> bool {
+    let mut found = false;
+    each_judge_stmt(j, &mut |s| found |= calls_runtime(s));
     found
 }
 

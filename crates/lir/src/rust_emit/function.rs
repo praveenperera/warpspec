@@ -7,9 +7,10 @@ use super::borrow::writes;
 use super::inline::Inline;
 use super::literal::{fmt_int_pat, fmt_ty};
 use super::scope::{BindingKind, Scope};
+use super::sink;
 use super::{EmittedFeatures, R, RustOptions, SINK_PARAM, VISIT_PARAM};
 use crate::build::{is_rust_keyword, reachable_stmts};
-use crate::ir::{Arm, Block, Expr, ExprKind, Func, HostFn, Label, Local, Pass, Place, Stmt, Ty};
+use crate::ir::{Arm, Block, Expr, ExprKind, Func, HostFn, Label, Local, Pass, Place, SinkProtocol, Stmt, Ty};
 use crate::walk::{Node, Walk};
 
 pub(super) struct FnEmitter<'a> {
@@ -37,7 +38,7 @@ pub(super) struct FnEmitter<'a> {
     pub(super) ind: usize,
     temp_counter: u32,
     /// Whether the function takes a trace walk's sink ([`SinkProtocol::Trace`](crate::ir::SinkProtocol::Trace))
-    pub(super) trace_sink: bool,
+    pub(super) sink_protocol: SinkProtocol,
     /// The inlining attribute written before it
     pub(super) inline: Inline,
 }
@@ -140,7 +141,7 @@ impl<'a> FnEmitter<'a> {
             out: String::new(),
             ind: 1,
             temp_counter: 0,
-            trace_sink: false,
+            sink_protocol: SinkProtocol::Search,
             inline: Inline::Free,
         })
     }
@@ -182,12 +183,7 @@ impl<'a> FnEmitter<'a> {
         let mut generic_params = Vec::new();
         if self.f.sink {
             params.push(format!("{}: &mut S", self.sink_param));
-            let bound = if self.trace_sink {
-                "TraceSink"
-            } else {
-                self.scope.sink_trait()
-            };
-            generic_params.push(format!("S: {bound}"));
+            generic_params.push(format!("S: {}", sink::trait_name(self.sink_protocol)));
         }
         if self.scope.is_trace() {
             params.push(format!("{}: &mut V", self.visit_param));

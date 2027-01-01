@@ -18,7 +18,7 @@ use std::process::Command;
 
 use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Table, Ty};
+use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, SinkProtocol, Table, Ty};
 use warpspec_lir::opt::optimize;
 use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 use warpspec_lir::{Dialect, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe};
@@ -386,7 +386,7 @@ fn direct_built_model_matches_across_interp_c_and_rust_emit() {
         },
     )
     .expect("emit_rust");
-    assert!(emitted.features.uses_sink);
+    assert!(emitted.features.sinks.contains(&SinkProtocol::Search));
     assert!(emitted.features.uses_live);
 
     let harness = format!(

@@ -1594,7 +1594,11 @@ impl<'a> Spec<'a> {
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
+    pub(super) fn judge(
+        &mut self,
+        cs: &[(&'a Expr, FaultStage, Mode)],
+        state: &[CoreVal],
+    ) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return Ok(Judge::Keep);
         };

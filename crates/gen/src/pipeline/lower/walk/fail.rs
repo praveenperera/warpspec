@@ -1,5 +1,6 @@
 //! Where a run stops: each check, the site it reports and the code it returns
 
+use warpspec_abi::initial::{InitialEnd, InitialFault, InitialJudgment};
 use warpspec_abi::{FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
@@ -131,7 +132,28 @@ impl<'m> Ctx<'m> {
             },
             None => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
         };
-        self.fail_kind(b, kind)
+        match self.initial_fault(kind, site)? {
+            Some(code) => Ok(b.ret(u64v(code))?),
+            None => self.fail_kind(b, kind),
+        }
+    }
+
+    /// The word Init's walk or a CONSTRAINT on an initial state answers for a fault, none in
+    /// any other function
+    fn initial_fault(&self, kind: FaultKind, site: Option<FaultSiteId>) -> LR<Option<u64>> {
+        let fault = InitialFault {
+            kind,
+            site: site.map(|s| s.0),
+        };
+        Ok(match &self.role {
+            Role::Slot(Delivery::Initial) => Some(InitialEnd::Fault(fault).to_code()),
+            Role::InitialConstraint(Some(index)) => {
+                let index = *index;
+                Some(InitialJudgment::Fault { index, fault }.to_code())
+            }
+            Role::InitialConstraint(None) => return bug("a fault outside every constraint"),
+            _ => None,
+        })
     }
 
     /// Stops the walk with `kind`
@@ -150,10 +172,15 @@ impl<'m> Ctx<'m> {
     }
 
     pub(super) fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
+        if let Some(code) = self.initial_fault(kind, None)? {
+            return Ok(b.ret(u64v(code))?);
+        }
         match &self.role {
+            Role::InitialConstraint(_) => bug("a fault no constraint answers"),
             Role::Slot(_) => {
                 let (delivery, t) = self.delivery()?;
                 match delivery {
+                    Delivery::Initial => bug("a fault Init's walk does not answer"),
                     // Leave faults to the real walk, in order with earlier candidates.
                     Delivery::Measure(meter) => Ok(b.ret(meter.measured(Measurement::End))?),
                     Delivery::Search(sink) => {

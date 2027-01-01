@@ -6,9 +6,11 @@ use std::rc::Rc;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedVal,
 };
+use warpspec_abi::initial::InitialEnd;
 use warpspec_lir::ir::{HostFn, Int, Pass, Ty};
+use warpspec_lir::verify::{INITIAL_CONSTRAINT, INITIAL_STATES};
 
-use super::super::core_ir::CoreProgram;
+use super::super::core_ir::{CoreProgram, Initial};
 use super::super::core_ir::emission::{Batch, ExecutableSlot, Prefix, Storage};
 use super::super::types::LayoutPlan;
 use super::stop::{LR, carry};
@@ -450,6 +452,32 @@ pub(in crate::pipeline) fn successors_fn(
             });
             walk_slots(&mut b, l, slots, &s, Delivery::Search(sink.clone()), held)?;
             b.ret(sink.result(false))
+        })
+    })
+}
+
+/// Init's walk, which hands each state to its sink, and what the CONSTRAINTs say of one
+pub(in crate::pipeline) fn initial_fns(
+    out: &mut ModuleBuilder,
+    l: &Lowering<'_>,
+    initial: &Initial,
+    words: u64,
+) -> LR<()> {
+    let word = Ty::Int(Int::U64);
+    carry(|held| {
+        out.func(INITIAL_STATES, word.clone(), true, |f| {
+            let mut b = f.body();
+            let t = b.let_val("t", StagedVal::fill(StagedVal::u64(0), words))?;
+            held.hold(Ctx::initial(l, t).action(&mut b, &initial.walk))?;
+            b.ret(StagedVal::u64(InitialEnd::Complete.to_code()))
+        })
+    })?;
+    carry(|held| {
+        out.func(INITIAL_CONSTRAINT, word, false, |f| {
+            let s = f.param("s", words_ty(words), Pass::Ref)?;
+            let mut b = f.body();
+            let mut cx = Ctx::new(l, Role::InitialConstraint(None), s, None);
+            held.hold(cx.judge(&mut b, &initial.judge))
         })
     })
 }
