@@ -826,9 +826,7 @@ pub(crate) struct Spec<'a> {
     names: Vec<Vec<env::Named>>,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
-    /// How many members the sets built on the current path may have listed in all, which
-    /// bounds the repeats any one of them lists
-    entries: u64,
+    entries: entries::LazyListings,
     /// The effects the target grants, from the input's request
     effects: EffectGrant,
     b: CoreBuilder,
@@ -1135,7 +1133,7 @@ impl<'a> Spec<'a> {
             joined: 0,
             kept_domains: kept_domains(input),
             levels: Vec::new(),
-            entries: 0,
+            entries: entries::LazyListings::default(),
             guards: 0,
             order: OperandOrder::OnDemand,
             target: FunctionTarget::Reduce,
@@ -1191,20 +1189,19 @@ impl<'a> Spec<'a> {
             return false;
         }
         match mode {
-            Mode::Next | Mode::Step => true,
-            Mode::State => {
+            Mode::Next | Mode::Step | Mode::Edge => true,
+            Mode::Witness if self.phase == EffectPhase::Successor => true,
+            Mode::Witness if self.phase != EffectPhase::State => false,
+            Mode::State | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
-                checks.constraints.is_empty() && checks.action_constraints.is_empty()
+                self.raising == Raising::Liveness
+                    || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
             }
-            // an ENABLED can sit in Init, a constraint or a prime
             Mode::Init
-            | Mode::Witness
             | Mode::WitnessPrime
             | Mode::View
             | Mode::Candidate
             | Mode::Primed
-            | Mode::Atom
-            | Mode::Edge
             | Mode::Post => false,
         }
     }
@@ -1922,17 +1919,11 @@ impl<'a> Spec<'a> {
         warpspec_value::value_vec_limit(self.input.config.max_set_size)
     }
 
-    /// Counts `n` members listed to build the set at `expr`, or stops where TLC may raise its
-    /// `-maxSetSize` error growing it. The count runs over the whole path, so it covers the
-    /// repeats a set TLC keeps lazily lists
-    fn lists(&mut self, n: Option<u64>, expr: Option<ExprId>) -> R<()> {
+    /// TLC checks the capacity of each growing ValueVec independently.
+    fn lists(&self, entries: Option<u64>, expr: Option<ExprId>) -> R<()> {
         let limit = self.vector_limit();
-        let entries = n.and_then(|n| self.entries.checked_add(n));
         match entries {
-            Some(n) if n <= limit => {
-                self.entries = n;
-                Ok(())
-            }
+            Some(n) if n <= limit => Ok(()),
             Some(_) | None => Err(DeclineReason::UnboundedSet {
                 expr,
                 entries,

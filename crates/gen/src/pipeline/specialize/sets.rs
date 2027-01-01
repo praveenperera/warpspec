@@ -664,7 +664,7 @@ impl<'a> Spec<'a> {
             // a set TLC keeps may list repeats, no more than its parts listed
             let most = match self.form(st, &b.set, env).lists_canonically() {
                 true => most,
-                false => most.max(self.entries),
+                false => self.entries.including(most),
             };
             n = n.and_then(|n| n.checked_mul(most));
         }
@@ -1293,7 +1293,6 @@ impl<'a> Spec<'a> {
                 if ms.is_empty() {
                     return Ok(CoreVal::Static(s));
                 }
-                self.lists(Some((ms.len() as u64).max(self.entries)), id)?;
                 let mut kept: Vec<CanonValue> = Vec::new();
                 let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
                 for m in ms {
@@ -1324,8 +1323,6 @@ impl<'a> Spec<'a> {
                 Ok(acc)
             }
             domain @ CoreVal::Dynamic(..) => {
-                let listed = self.most(&domain).map(|n| u64::from(n).max(self.entries));
-                self.lists(listed, id)?;
                 let (bound, x) = self.bound(Domain::Set(domain));
                 let elem = bound.sort.clone();
                 let plan = IterPlan {
@@ -3129,10 +3126,13 @@ impl<'a> Spec<'a> {
                 .map(|v| s.set_members(v, id))
                 .collect::<R<Vec<_>>>()?;
             // product_rows advances its first coordinate fastest, TLC its last.
-            let rows = ops::product_rows(factors, super::value::INIT_LISTED, "an initial product");
+            let rows =
+                match ops::product_rows(factors, super::value::INIT_LISTED, "an initial product") {
+                    Ok(rows) => rows,
+                    Err(stop) => return Ok(Some(Err(stop))),
+                };
             let tree = s.tree;
-            let mut members = s
-                .op(rows, id)?
+            let mut members = rows
                 .map(|row| tree.function(keys.iter().cloned().zip(row.into_iter().rev()).collect()))
                 .peekable();
             let Some(Ok(first)) = members.peek() else {
@@ -3140,11 +3140,12 @@ impl<'a> Spec<'a> {
             };
             let sort = sorts::of_value(first);
             s.filter_initial(sort, members, (bind, TupleWidth::Exact), pred, env, st)
-                .map(Some)
+                .map(|rows| Some(Ok(rows)))
         });
         match result {
+            Ok(rows) => self.op(rows.transpose(), id),
             Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
-            other => other,
+            Err(h @ Halt::Halted(_)) => Err(h),
         }
     }
 

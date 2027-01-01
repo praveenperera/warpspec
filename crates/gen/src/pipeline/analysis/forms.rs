@@ -753,6 +753,45 @@ impl<'v> FormScope<'v> {
         Forms::new(input, self, None, Asked::EmptyReduced).settled(e, frames, DEPTH)
     }
 
+    /// A set map appends every entry to a growing vector. A successful evaluation
+    /// therefore bounds all its copies, even after destructuring a mapped tuple.
+    pub(crate) fn mapped_set<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        slot: LocalSlot,
+        frames: &F,
+    ) -> bool {
+        let Origin::MemberOf(source, outer) = frames.origin(slot) else {
+            return false;
+        };
+        let forms = Forms::new(input, self, None, Asked::EnumSets);
+        let resolve = |mut e: &'a Expr, mut at: F| {
+            for _ in 0..DEPTH {
+                let Some(next) = forms.follow(e, &at) else {
+                    return Some((e, at));
+                };
+                (e, at) = next;
+            }
+            None
+        };
+        let Some((source, outer)) = resolve(source, outer) else {
+            return false;
+        };
+        let ExprKind::SetMap(body, binds) = &source.kind else {
+            return false;
+        };
+        let Some((body, _)) = resolve(body, bound(&outer, binds)) else {
+            return false;
+        };
+        match &body.kind {
+            ExprKind::Tuple(xs) => xs
+                .get(slot.idx as usize)
+                .is_some_and(|x| matches!(x.kind, ExprKind::SetMap(..))),
+            ExprKind::SetMap(..) => true,
+            _ => false,
+        }
+    }
+
     /// The form every value of this assignment has, even through a member or subset binding
     pub(crate) fn assignment<'a, F: ShapeFrames<'a>>(
         self,
@@ -1032,7 +1071,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                     && !def.rec_fn
                     && def.rec_dom_owner.is_none()
                     && def.params.len() == args.len()
-                    && def.params.iter().all(|&arity| arity == 0))
+                    && def
+                        .params
+                        .iter()
+                        .zip(args)
+                        .all(|(&arity, arg)| arity == 0 || matches!(arg.kind, ExprKind::Lambda(_))))
                 .then(|| {
                     let inner = match args.is_empty() {
                         true => F::global(),
@@ -2893,6 +2936,7 @@ struct Scan<'a, 'r> {
     input: &'a CompilerInput<'a>,
     init: bool,
     sites: Vec<(VarId, Given, &'a Expr, Scope<'a>)>,
+    writes: Vec<FormalWrite<'a>>,
     /// What each call gives a parameter
     passed: Vec<((ExprId, u32), &'a Expr, Scope<'a>)>,
     /// Parameters given values the scan cannot see
@@ -2910,6 +2954,13 @@ struct Scan<'a, 'r> {
     seen: Vec<bool>,
 }
 
+struct FormalWrite<'a> {
+    parameter: (ExprId, u32),
+    given: Given,
+    value: &'a Expr,
+    scope: Scope<'a>,
+}
+
 /// What the assignments of the search say of each variable
 pub(super) fn variables<'a>(
     input: &'a CompilerInput<'a>,
@@ -2922,6 +2973,7 @@ pub(super) fn variables<'a>(
         recursion,
         init: true,
         sites: Vec::new(),
+        writes: Vec::new(),
         passed: Vec::new(),
         hidden: HashSet::new(),
         bodies: Vec::new(),
@@ -2948,6 +3000,7 @@ pub(super) fn variables<'a>(
         });
         scan.visit(a.root.expr, &scope);
     }
+    scan.resolve_writes();
     if scan.indirect {
         (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
     }
@@ -3339,6 +3392,19 @@ impl<'a> Scan<'a, '_> {
     fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
         let v = match scan_target(self.input, lhs, self.init, scope) {
             AliasTarget::Variable(v) => v,
+            AliasTarget::Argument
+                if let ExprKind::Prime(arg) = &lhs.kind
+                    && let ExprKind::Local(slot) = arg.kind
+                    && let Origin::Parameter(body, index) = scope.origin(slot) =>
+            {
+                self.writes.push(FormalWrite {
+                    parameter: (body, index),
+                    given,
+                    value: x,
+                    scope: scope.clone(),
+                });
+                return;
+            }
             AliasTarget::Argument | AliasTarget::Unresolved(_) => {
                 self.indirect = true;
                 return;
@@ -3350,6 +3416,28 @@ impl<'a> Scan<'a, '_> {
             self.changed[v.index()] = true;
         }
         self.sites.push((v, given, x, scope.clone()));
+    }
+
+    /// A primed formal assigns each variable passed to that parameter. Keep the
+    /// right-hand side in the callee's scope, where facts hold for every caller.
+    fn resolve_writes(&mut self) {
+        for write in self.writes.drain(..) {
+            let mut found = false;
+            for (_, arg, scope) in self.passed.iter().filter(|(p, ..)| *p == write.parameter) {
+                let AliasTarget::Variable(v) = scan_target(self.input, arg, true, scope) else {
+                    self.indirect = true;
+                    return;
+                };
+                found = true;
+                self.changed[v.index()] = true;
+                self.sites
+                    .push((v, write.given, write.value, write.scope.clone()));
+            }
+            if !found || self.hidden.contains(&write.parameter) {
+                self.indirect = true;
+                return;
+            }
+        }
     }
 
     /// Notes what a call gives the parameters of the definition with body `body`
