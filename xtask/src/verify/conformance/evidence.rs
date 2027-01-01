@@ -223,9 +223,14 @@ impl Evidence {
 
     /// Whether the traces took different paths at a depth both reached
     pub(crate) fn diverges_from(&self, other: &Self) -> bool {
+        self.diverges_within(other, self.trace_len())
+    }
+
+    pub(crate) fn diverges_within(&self, other: &Self, depth: usize) -> bool {
         self.states
             .iter()
             .zip(&other.states)
+            .take(depth)
             .any(|(a, b)| !a.is_empty() && a.keys().eq(b.keys()) && a != b)
     }
 

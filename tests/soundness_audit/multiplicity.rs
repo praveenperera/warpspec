@@ -1873,3 +1873,45 @@ fn bakery_checks_exact_counts_on_jit() {
     assert_eq!(v["cpu_backend"], "jit");
     assert_eq!(v["stats"]["init_generated"], 655_200);
 }
+
+#[test]
+fn continued_fork_reports_the_fatal_step_before_diagnostic_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    for width in [29, 30] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            "FatalFork",
+            &format!(
+                r"---- MODULE FatalFork ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Fork == \A i \in 1..{width} : (TRUE \/ TRUE)
+Next == x = 0 /\ Fork /\ x' \in {{1, 2}}
+Inv == 1 \div (1 - x) > 0
+====
+"
+            ),
+            CFG,
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(
+                &tla,
+                &cfg,
+                backend,
+                &["--continue".into(), "--tlc-ints".into()],
+            );
+            assert_eq!(code, Some(255), "{backend} width {width}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+            assert_eq!(xs(&v), [0, 1]);
+            assert_eq!(v["invariants_before_stop"], json!([]));
+            assert_eq!(v["violations"].as_array().unwrap().len(), 1);
+            assert_eq!(v["violations"][0]["kind"], "evaluation");
+            let counts = stop_totals(&v);
+            assert_eq!(counts["depth"], 2);
+            assert_eq!(counts["generated"], 2);
+            assert_eq!(counts["distinct"], 3);
+        }
+    }
+}

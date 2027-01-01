@@ -154,3 +154,52 @@ Inv == x = 2 => 1 \div 0 = 1"#;
         );
     }
 }
+
+#[test]
+fn each_parent_checks_pruned_successors_before_moving_to_another_root() {
+    let dir = tempfile::tempdir().unwrap();
+    for (init, deadlocked) in [("0..2", false), ("2..4", true)] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            "CompetingRoots",
+            &format!(
+                r"---- MODULE CompetingRoots ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x \in {init} /\ y = 0
+Next == x # 2 /\ UNCHANGED x /\ y' = -1
+TypeOK == y = 0
+====
+"
+            ),
+            "INIT Init\nNEXT Next\nCONSTRAINT TypeOK\nINVARIANT TypeOK\nCHECK_DEADLOCK TRUE\n",
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(
+                &tla,
+                &cfg,
+                backend,
+                &["--dfid".into(), "4".into(), "--tlc-ints".into()],
+            );
+            let states: Vec<_> = v["trace"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| &s["vars"])
+                .collect();
+            assert_eq!(v["stats"]["distinct"], 3, "{backend}: {v}");
+            if deadlocked {
+                assert_eq!(code, Some(11), "{backend}: {v}");
+                assert_eq!(v["result"], "deadlock", "{v}");
+                assert_eq!(v["stats"]["generated"], 3, "{v}");
+                assert_eq!(states, [&json!({"x":2, "y":0})]);
+            } else {
+                assert_eq!(code, Some(12), "{backend}: {v}");
+                assert_eq!(v["violation"]["property"], "TypeOK", "{v}");
+                assert_eq!(v["stats"]["generated"], 4, "{v}");
+                assert_eq!(states, [&json!({"x":0, "y":0}), &json!({"x":0, "y":-1})]);
+                assert_eq!(v["trace"][1]["pruned"], true, "{v}");
+            }
+        }
+    }
+}
