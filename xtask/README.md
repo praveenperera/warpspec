@@ -29,7 +29,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. A documented TLC soundness bug (`soundResult` in the manifest) must report its sound verdict and TLC's counts; TLC's known-wrong verdict fails. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
-| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, single owners of a job, wildcard arms in decision matches, and the source paths cited in `AGENTS.md`, `README.md` and `crates/*/README.md`. The rules live in `xtask/src/arch/rules.rs`. |
+| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, single owners of a job, wildcard arms in decision matches, and the source paths cited in `AGENTS.md`, `docs/architecture.md`, `README.md` and `crates/*/README.md`. The rules live in `xtask/src/arch/rules.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
@@ -58,6 +58,7 @@ its owner, never in the command that runs it.
 | `cargo xtask continuous-check` | Commits to `master`, rotating models against the previous binary | `xtask/src/completion.rs`. `xtask/src/continuous/compare.rs` names the subsystem and screens time, memory and growth | `xtask/tests/completion_gate.rs`, `xtask/src/continuous/compare.rs` |
 | `cargo xtask bench cli` | Speed and memory against v0.4.0 | `xtask/src/bench/cli.rs` | `xtask/tests/bench_cli.rs` |
 | `cargo xtask fuzz diff` | Random and adversarial specs against TLC | `xtask/src/fuzz/diff.rs`, with the cases in `xtask/src/fuzz/templates.rs` | `xtask/tests/fuzz_diff.rs`, `xtask/tests/fuzz_soundness_templates.rs` |
+| `cargo test --manifest-path xtask/Cargo.toml --test soundness_oracles` | Small graphs, symmetry orbits, stored actions and ordered arms, each with the answer a finite model computes | `xtask/src/fuzz/soundness_oracles.rs`, which depends on no engine | `xtask/tests/soundness_oracles.rs` |
 | `cargo xtask verify` | Oracles, traces, suites and release records | one module per task in `xtask/src/verify` | beside each module |
 
 ### Completion evidence
@@ -99,11 +100,12 @@ To change an architecture rule, edit its table in `xtask/src/arch/rules.rs`. The
 the same tables, so a new `SINGLE_OWNERS` entry is checked for a second owner, a missing
 owner file and test-only code without further edits, unless it reads a crate that
 `bystander` in the tests has no file for. A new decision type goes in
-`COMPLETION_DECISIONS` or `REPORT_DECISIONS`, after which every match on it must name its
-variants.
+a list that `DECISION_SURFACES` uses, with the file that defines it. Every match on it in
+that surface's modules, and in any module they are split into, must then name its variants.
 
 To change what a code path selects, edit `RULES` in `xtask/src/audit.rs` and add the path to
-the table in its tests. `Area::select` in `xtask/src/sentinel.rs` does the same for models.
+the table in its tests. Write a prefix without `.rs`, so it also covers the module's
+directory. `Area::select` in `xtask/src/sentinel.rs` does the same for models.
 
 ## Checking a change before handoff
 
