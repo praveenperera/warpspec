@@ -6,7 +6,8 @@ contract except where a documented TLC soundness bug (recorded in
 `docs/tlc-compatibility.md`) or the documented integer policy applies. Use checked signed
 64-bit arithmetic by default. With `--tlc-ints` or `warpspec tlc`, use TLC’s signed
 32-bit literals, arithmetic, open bounds and stage-specific errors throughout the run.
-See `docs/cli.md` and `docs/architecture.md`. Never copy a known TLC soundness bug for parity;
+See `docs/cli.md` and `docs/architecture.md`, whose "Where each rule lives" section names the
+owner, failure behavior and tests of each cross-crate rule. Never copy a known TLC soundness bug for parity;
 use the full state graph for temporal verdicts under SYMMETRY. Refuse temporal
 checks with both VIEW and SYMMETRY rather than checking cycles of orbits.
 
@@ -197,7 +198,7 @@ Classify every TLC difference before changing code or test expectations:
   owner (`SINGLE_OWNERS`: record normalization, settling kept states, the VIEW key, calling
   and resolving the finalizers, splicing prints, the interpreter's host access, and the CPU
   runners' claim search, successor table and result decoding, with no slot walk in the CLI). The
-  typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
+  typed rule tables live in `xtask/src/arch/rules.rs`, each with a regression test. Never narrow a
   rule to make a change pass; move the code to its owner instead.
 
 Use `xtask::bench::cli::completion` in `xtask/src/completion.rs` for completion comparisons.
