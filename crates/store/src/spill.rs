@@ -345,23 +345,24 @@ enum Chunk {
 
 /// The spilled runs and frontier chunks, and the host memory they take
 pub struct Store {
-    /// A directory of this run's own inside `--spill`'s, removed on drop
-    dir: PathBuf,
     budget: u64,
     used: u64,
-    seq: u64,
     runs: Vec<Run>,
+    dir: SpillDir,
     threads: usize,
     stats: Stats,
 }
 
-impl Drop for Store {
+/// A private directory registered for cancellation before creation. Store
+/// this after its open files so they close before directory removal.
+pub struct SpillDir {
+    path: PathBuf,
+    seq: AtomicU64,
+}
+
+impl Drop for SpillDir {
     fn drop(&mut self) {
-        // every file is unlinked once written, so only the empty directory is left; Windows
-        // keeps an unlinked file in the directory until its last handle closes, so the runs'
-        // files close first
-        self.runs.clear();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -379,7 +380,7 @@ pub fn as_bytes_mut(w: &mut [u64]) -> &mut [u8] {
 
 /// Creates a directory of the caller's own under `root`, `warpspec-spill-<pid>-<nanos>-<n>`,
 /// and lists it in [`live_dirs`], from which `warpspec` removes it when a signal ends the process
-pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
+fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
     // one search makes several at once, so the clock alone may not tell them apart
     static MADE: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(root)?;
@@ -390,12 +391,27 @@ pub fn own_dir(root: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+impl SpillDir {
+    pub fn new(root: &Path) -> Result<Self> {
+        let path = own_dir(root).map_err(|e| eyre!("--spill {}: {e}", root.display()))?;
+        Ok(Self { path, seq: AtomicU64::new(0) })
+    }
+
+    pub fn file(&self) -> Result<File> {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let path = self.path.join(format!("{seq}.bin"));
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e| eyre!("{}: {e}", path.display()))?;
+        std::fs::remove_file(&path)?;
+        Ok(file)
+    }
+}
+
 impl Store {
     /// A store in a new directory of its own under `cfg.dir`, sorting and looking up across
     /// `threads`
     pub fn new(cfg: &Config, threads: usize) -> Result<Self> {
-        let dir = own_dir(&cfg.dir).map_err(|e| eyre!("--spill {}: {e}", cfg.dir.display()))?;
-        Ok(Self { dir, budget: cfg.ram, used: 0, seq: 0, runs: Vec::new(), threads: threads.max(1), stats: Stats::default() })
+        let dir = SpillDir::new(&cfg.dir)?;
+        Ok(Self { dir, budget: cfg.ram, used: 0, runs: Vec::new(), threads: threads.max(1), stats: Stats::default() })
     }
 
     /// Sets the host memory runs and frontier chunks may take from now on. What is held past
@@ -418,13 +434,22 @@ impl Store {
         true
     }
 
-    /// A new file in the directory, unlinked at once so nothing outlives the process
-    fn file(&mut self) -> Result<File> {
-        let path = self.dir.join(format!("{}.bin", self.seq));
-        self.seq += 1;
-        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e| eyre!("{}: {e}", path.display()))?;
-        std::fs::remove_file(&path)?;
-        Ok(file)
+    fn file(&self) -> Result<File> { self.dir.file() }
+
+    fn buffer<T>(&mut self, len: u64) -> Result<Option<Vec<T>>> {
+        let bytes = len.checked_mul(size_of::<T>() as u64).ok_or_else(|| eyre!("spill run size overflow"))?;
+        let count = usize::try_from(len)?;
+        let peak = self.stats.peak_ram;
+        if !self.reserve(bytes) {
+            return Ok(None);
+        }
+        let mut buf = Vec::new();
+        if let Err(e) = buf.try_reserve_exact(count) {
+            self.used -= bytes;
+            self.stats.peak_ram = peak;
+            return Err(e.into());
+        }
+        Ok(Some(buf))
     }
 
     /// Keeps a frontier chunk, `states` states packed into `bytes`, in host memory while the
@@ -510,8 +535,8 @@ impl Store {
 
     /// Where a run of at most `bound` keys goes: host memory while the budget allows
     fn writer(&mut self, bound: u64) -> Result<Writer> {
-        if self.reserve(bound * 8) {
-            return Ok(Writer::Ram(Vec::with_capacity(bound as usize), bound));
+        if let Some(buf) = self.buffer(bound)? {
+            return Ok(Writer::Ram(buf, bound));
         }
 
         let file = self.file()?;
@@ -1962,6 +1987,20 @@ mod tests {
             },
             2,
         );
+    }
+
+    #[test]
+    fn failed_reservation_and_failed_file_creation_release_the_store() {
+        let cfg = Config { dir: dir("reservation"), ram: u64::MAX };
+        let mut store = Store::new(&cfg, 1).unwrap();
+        assert!(store.buffer::<u64>(u64::MAX).is_err());
+        assert!(store.buffer::<u8>(u64::MAX).is_err());
+        assert_eq!((store.used, store.stats.peak_ram), (0, 0));
+        std::fs::create_dir(store.dir.path.join("0.bin")).unwrap();
+        assert!(store.file().is_err());
+        drop(store);
+        assert_eq!(cfg.dir.read_dir().unwrap().count(), 0);
+        std::fs::remove_dir(cfg.dir).unwrap();
     }
 
     #[test]

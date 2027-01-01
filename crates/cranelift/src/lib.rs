@@ -44,6 +44,8 @@
 //! model ([`CompiledModel`]) enters its search; a probe ([`CompiledProbe`]) only counts states
 //! ([`bfs::count`])
 
+#![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
@@ -727,7 +729,8 @@ pub type InvariantFailedFn = unsafe extern "C" fn(*mut c_void, *const u64, u32) 
 
 /// The compiled entry points, for a host's function table
 ///
-/// Each takes a pointer to one state's `words` words, which must not alias the sink's buffer.
+/// Each takes a pointer to one state's `words` words. Those words must remain immutable
+/// throughout the call, including callbacks, and must not alias the sink's buffer.
 /// They stay valid while the [`CompiledModel`] that gave them lives
 #[derive(Clone, Copy, Debug)]
 pub struct EntryPoints {
@@ -839,55 +842,112 @@ impl LoadedCode {
     }
 }
 
-/// The searchable view of loaded code, private to this crate so only the purposes that may
-/// search reach [`bfs`]'s walk: [`CompiledModel`] through [`bfs::search`], [`CompiledProbe`]
-/// through the count-only [`bfs::count`]
-pub(crate) struct Walk<'a>(&'a LoadedCode);
-
-impl bfs::Model for Walk<'_> {
-    fn words(&self) -> usize {
-        self.0.words()
-    }
-
-    fn init(&self) -> &[u64] {
-        &self.0.meta.init
-    }
-
-    fn init_generated(&self) -> u64 {
-        self.0.meta.init_generated
-    }
-
-    fn init_stopped(&self) -> bool {
-        self.0.meta.init_stop.is_some()
-    }
-
-    fn check_deadlock(&self) -> bool {
-        self.0.meta.check_deadlock
-    }
-
-    fn init_pruned(&self) -> &[u32] {
-        &self.0.meta.init_pruned
-    }
-
-    fn init_at(&self) -> &[u32] {
-        &self.0.meta.init_at
-    }
-
-    #[inline]
-    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
-        self.0.successors(s, out)
-    }
-
-    #[inline]
-    fn invariants_hold(&self, s: &[u64]) -> u32 {
-        self.0.invariants_hold(s)
-    }
-
-    #[inline]
-    fn fingerprint(&self, s: &[u64]) -> u64 {
-        self.0.fingerprint(s)
-    }
+// Keep the two purposes distinct. Only the verdict model exposes raw entries
+// and implements the public search trait. A probe lends a private view to count.
+struct Walk<'a> {
+    loaded: &'a LoadedCode,
 }
+
+macro_rules! searchable {
+    ($model:ty) => {
+        impl bfs::Model for $model {
+            fn words(&self) -> usize {
+                self.loaded.words()
+            }
+
+            fn init(&self) -> &[u64] {
+                &self.loaded.meta.init
+            }
+
+            fn init_generated(&self) -> u64 {
+                self.loaded.meta.init_generated
+            }
+
+            fn init_stopped(&self) -> bool {
+                self.loaded.meta.init_stop.is_some()
+            }
+
+            fn check_deadlock(&self) -> bool {
+                self.loaded.meta.check_deadlock
+            }
+
+            fn init_pruned(&self) -> &[u32] {
+                &self.loaded.meta.init_pruned
+            }
+
+            fn init_at(&self) -> &[u32] {
+                &self.loaded.meta.init_at
+            }
+
+            #[inline]
+            fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+                self.loaded.successors(s, out)
+            }
+
+            #[inline]
+            fn invariants_hold(&self, s: &[u64]) -> u32 {
+                self.loaded.invariants_hold(s)
+            }
+
+            #[inline]
+            fn fingerprint(&self, s: &[u64]) -> u64 {
+                self.loaded.fingerprint(s)
+            }
+        }
+    };
+}
+searchable!(Walk<'_>);
+searchable!(CompiledModel);
+
+macro_rules! state_methods {
+    ($model:ty) => {
+        impl $model {
+            /// u64 words per state
+            pub fn words(&self) -> usize {
+                self.loaded.words()
+            }
+
+            /// What the host needs besides the code: Init's states, the invariants' names, ...
+            pub fn meta(&self) -> &Meta {
+                &self.loaded.meta
+            }
+
+            /// The time `compile` took, Cranelift's code generation included, or
+            /// the time spent loading the image
+            pub fn compile_time(&self) -> Duration {
+                self.loaded.compile_time
+            }
+
+            /// Appends `s`'s successors that satisfy the CONSTRAINT to `out`, counting what Next
+            /// generated there too; returns the successors generated (0 is a deadlock)
+            pub fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+                self.loaded.successors(s, out)
+            }
+
+            /// 0 when every invariant holds in `s`, else the code of the first that fails
+            pub fn invariants_hold(&self, s: &[u64]) -> u32 {
+                self.loaded.invariants_hold(s)
+            }
+
+            pub fn fingerprint(&self, s: &[u64]) -> u64 {
+                self.loaded.fingerprint(s)
+            }
+
+            /// The model's second hash of `s`, or None for a model without `fingerprint_hi`
+            pub fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
+                self.loaded.fingerprint_hi(s)
+            }
+
+            /// The code of the invariant at the 1-based index `k` alone, 0 when it holds; `None` when
+            /// the image omits `invariant_failed` (see [`EntryPoints::invariant_failed`])
+            pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
+                self.loaded.invariant_failed(s, k)
+            }
+        }
+    };
+}
+state_methods!(CompiledModel);
+state_methods!(CompiledProbe);
 
 /// A verdict model compiled to native code: compiled only from a [`VerifiedModule`] or loaded
 /// only from a [`ModelImage`], so a search over it ([`bfs::search`]) may report TLC's verdict
@@ -918,103 +978,16 @@ impl CompiledModel {
         Ok(model)
     }
 
-    /// u64 words per state
-    pub fn words(&self) -> usize {
-        self.loaded.words()
-    }
-
-    /// What the host needs besides the code: Init's states, the invariants' names, ...
-    pub fn meta(&self) -> &Meta {
-        &self.loaded.meta
-    }
-
     /// The arena the code calls, for a model that has one: its handles name the values in
     /// the states the code produces
     pub fn arena(&self) -> Option<&Arc<Arena>> {
         self.loaded.code.arena()
     }
 
-    /// The time `compile` took, Cranelift's code generation included, or
-    /// [`ModelImage::load`] the image
-    pub fn compile_time(&self) -> Duration {
-        self.loaded.compile_time
-    }
-
     /// The raw entry points, valid while `self` lives
     pub fn entry_points(&self) -> EntryPoints {
         let _ = &self.loaded.code;
         self.loaded.entry
-    }
-
-    /// Appends `s`'s successors that satisfy the CONSTRAINT to `out`, counting what Next
-    /// generated there too; returns the successors generated (0 is a deadlock)
-    pub fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
-        self.loaded.successors(s, out)
-    }
-
-    /// 0 when every invariant holds in `s`, else the code of the first that fails
-    pub fn invariants_hold(&self, s: &[u64]) -> u32 {
-        self.loaded.invariants_hold(s)
-    }
-
-    pub fn fingerprint(&self, s: &[u64]) -> u64 {
-        self.loaded.fingerprint(s)
-    }
-
-    /// The model's second hash of `s`, or None for a model without `fingerprint_hi`
-    pub fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
-        self.loaded.fingerprint_hi(s)
-    }
-
-    /// The code of the invariant at the 1-based index `k` alone, 0 when it holds; `None` when
-    /// the image omits `invariant_failed` (see [`EntryPoints::invariant_failed`])
-    pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
-        self.loaded.invariant_failed(s, k)
-    }
-}
-
-impl bfs::Model for CompiledModel {
-    fn words(&self) -> usize {
-        self.words()
-    }
-
-    fn init(&self) -> &[u64] {
-        &self.loaded.meta.init
-    }
-
-    fn init_generated(&self) -> u64 {
-        self.loaded.meta.init_generated
-    }
-
-    fn init_stopped(&self) -> bool {
-        self.loaded.meta.init_stop.is_some()
-    }
-
-    fn check_deadlock(&self) -> bool {
-        self.loaded.meta.check_deadlock
-    }
-
-    fn init_pruned(&self) -> &[u32] {
-        &self.loaded.meta.init_pruned
-    }
-
-    fn init_at(&self) -> &[u32] {
-        &self.loaded.meta.init_at
-    }
-
-    #[inline]
-    fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
-        self.loaded.successors(s, out)
-    }
-
-    #[inline]
-    fn invariants_hold(&self, s: &[u64]) -> u32 {
-        self.loaded.invariants_hold(s)
-    }
-
-    #[inline]
-    fn fingerprint(&self, s: &[u64]) -> u64 {
-        self.loaded.fingerprint(s)
     }
 }
 
@@ -1039,50 +1012,10 @@ impl CompiledProbe {
         Ok(probe)
     }
 
-    /// u64 words per state
-    pub fn words(&self) -> usize {
-        self.loaded.words()
-    }
-
-    /// What the host needs besides the code
-    pub fn meta(&self) -> &Meta {
-        &self.loaded.meta
-    }
-
-    /// The time `compile` took, or [`ProbeImage::load`] the image
-    pub fn compile_time(&self) -> Duration {
-        self.loaded.compile_time
-    }
-
-    /// Appends `s`'s successors that satisfy the CONSTRAINT to `out`, as
-    /// [`CompiledModel::successors`]
-    pub fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
-        self.loaded.successors(s, out)
-    }
-
-    /// As [`CompiledModel::invariants_hold`], for comparing one state's code with another
-    /// compilation's
-    pub fn invariants_hold(&self, s: &[u64]) -> u32 {
-        self.loaded.invariants_hold(s)
-    }
-
-    /// As [`CompiledModel::fingerprint`]
-    pub fn fingerprint(&self, s: &[u64]) -> u64 {
-        self.loaded.fingerprint(s)
-    }
-
-    /// As [`CompiledModel::fingerprint_hi`]
-    pub fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
-        self.loaded.fingerprint_hi(s)
-    }
-
-    /// As [`CompiledModel::invariant_failed`]
-    pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
-        self.loaded.invariant_failed(s, k)
-    }
-
-    pub(crate) fn walk(&self) -> Walk<'_> {
-        Walk(&self.loaded)
+    fn walk(&self) -> Walk<'_> {
+        Walk {
+            loaded: &self.loaded,
+        }
     }
 }
 
@@ -1103,25 +1036,10 @@ pub(crate) struct ImageParts {
 
 impl ImageParts {
     fn compile(m: &Module, runtime: bool) -> Result<Self, Error> {
-        check_entry_points(m)?;
+        let exports = checked_exports(m)?;
+        let one_by_one = exports.iter().any(|e| e.name == "invariant_failed");
         let module_digest =
             warpspec_lir::wire::module_digest(m).map_err(|reason| Error::new("module", reason))?;
-        let mut exports = vec![
-            Export::plain("successors"),
-            Export::abi("invariants_hold"),
-            Export::abi("fingerprint"),
-        ];
-        if m.meta.runtime {
-            exports.push(Export::plain("rt_start"));
-        }
-        // a model generated before the second hash existed has none, and runs no --fp128
-        if m.func("fingerprint_hi").is_some() {
-            exports.push(Export::abi("fingerprint_hi"));
-        }
-        let one_by_one = m.func("invariant_failed").is_some();
-        if one_by_one {
-            exports.push(Export::abi("invariant_failed"));
-        }
         // only what the entry points call is compiled, so only that is optimized
         let names: Vec<&str> = exports.iter().map(|e| e.name).collect();
         let optimized = warpspec_lir::opt::optimize_reachable(m, &names);
@@ -1164,8 +1082,8 @@ impl ImageParts {
             .transpose()?;
         let rt_start = self.meta.runtime.then(|| ptr("rt_start")).transpose()?;
         // exported exactly when the model has it, which an older model does not
-        let fp_hi = ptr("fingerprint_hi").ok();
-        // SAFETY: check_entry_points fixed these signatures, rt_start's included, which the
+        let fp_hi = jit.optional_ptr("fingerprint_hi");
+        // SAFETY: checked_exports verified these signatures, rt_start's included, which the
         // image compiled them with; an image read back from disk is one whose reader vouched
         // it is this build's (`wscode::Artifact::decode`)
         let entry = unsafe {
@@ -1338,75 +1256,77 @@ impl ProbeImage {
     }
 }
 
-/// Checks that the entry points have the signatures [`EntryPoints`] calls them with
-fn check_entry_points(m: &Module) -> Result<(), Error> {
-    let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
+/// Verify every parameter before exposing a raw entry point to the host.
+fn signature_matches(
+    f: &Func,
+    sink: bool,
+    ret: Int,
+    params: &[(Pass, &Ty)],
+) -> Result<bool, Error> {
+    if f.sink != sink || f.ret != Ty::Int(ret) || f.params.len() != params.len() {
+        return Ok(false);
+    }
+    for (p, &(pass, ty)) in f.params.iter().zip(params) {
+        let local = f
+            .locals
+            .get(p.local.0 as usize)
+            .ok_or_else(|| Error::new(&f.name, "a parameter local undeclared"))?;
+        if p.pass != pass || &local.ty != ty {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The host exports only signatures checked against the entry points it calls.
+fn checked_exports(m: &Module) -> Result<Vec<Export<'static>>, Error> {
     if m.meta.words == 0 {
         return Err(Error::new("module", "a model of zero-word states"));
     }
-    for (name, sink, ret) in [
-        ("successors", true, Int::U32),
-        ("invariants_hold", false, Int::U32),
-        ("fingerprint", false, Int::U64),
+    let state = (
+        Pass::Ref,
+        &Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words),
+    );
+    let index = (Pass::Value, &Ty::Int(Int::U32));
+    let mut exports = Vec::new();
+    enum HostCall {
+        Successors,
+        State(Int),
+        Invariant,
+        Start,
+    }
+    use HostCall::*;
+    for (entry, call) in [
+        (Export::plain("successors"), Successors),
+        (Export::abi("invariants_hold"), State(Int::U32)),
+        (Export::abi("fingerprint"), State(Int::U64)),
+        (Export::plain("rt_start"), Start),
+        (Export::abi("fingerprint_hi"), State(Int::U64)),
+        (Export::abi("invariant_failed"), Invariant),
     ] {
-        let f = m
-            .func(name)
-            .ok_or_else(|| Error::new(name, "the model has no such function"))?;
-        let ok = f.sink == sink
-            && f.ret == Ty::Int(ret)
-            && matches!(f.params.as_slice(), [p] if p.pass == Pass::Ref
-                && f.locals.get(p.local.0 as usize).is_some_and(|d| d.ty == state));
-        if !ok {
+        let name = entry.name;
+        let (params, ret, args) = match call {
+            Successors => (&[state][..], Int::U32, "&State, sink"),
+            State(ret) => (&[state][..], ret, "&State"),
+            Invariant => (&[state, index][..], Int::U32, "&State, U32"),
+            Start if m.meta.runtime => (&[][..], Int::U64, ""),
+            Start => continue,
+        };
+        let Some(f) = m.func(name) else {
+            if matches!(name, "fingerprint_hi" | "invariant_failed") {
+                continue;
+            }
+            return Err(Error::new(name, "the model has no such function"));
+        };
+        if !signature_matches(f, matches!(call, Successors), ret, params)? {
             return Err(Error::new(
                 name,
-                format!(
-                    "not the signature the host calls (fn(&State{}) -> {ret:?})",
-                    if sink { ", sink" } else { "" }
-                ),
+                format!("not the signature the host calls (fn({args}) -> {ret:?})"),
             ));
         }
+        exports.push(entry);
     }
-    // optional, as a model generated before the second hash has none; when present it is
-    // called on one state as `fingerprint` is
-    if let Some(f) = m.func("fingerprint_hi") {
-        let ok = !f.sink
-            && f.ret == Ty::Int(Int::U64)
-            && matches!(f.params.as_slice(), [p] if p.pass == Pass::Ref
-                && f.locals.get(p.local.0 as usize).is_some_and(|d| d.ty == state));
-        if !ok {
-            return Err(Error::new(
-                "fingerprint_hi",
-                "not the signature the host calls (fn(&State) -> U64)",
-            ));
-        }
-    }
-    // optional, as a module the generator did not write may lack it
-    if let Some(f) = m.func("invariant_failed") {
-        let ok = !f.sink
-            && f.ret == Ty::Int(Int::U32)
-            && matches!(f.params.as_slice(), [s, k] if s.pass == Pass::Ref
-                && f.locals.get(s.local.0 as usize).is_some_and(|d| d.ty == state)
-                && k.pass == Pass::Value
-                && f.locals.get(k.local.0 as usize).is_some_and(|d| d.ty == Ty::Int(Int::U32)));
-        if !ok {
-            return Err(Error::new(
-                "invariant_failed",
-                "not the signature the host calls (fn(&State, U32) -> U32)",
-            ));
-        }
-    }
-    if m.meta.runtime {
-        let f = m
-            .func("rt_start")
-            .ok_or_else(|| Error::new("rt_start", "the model has no such function"))?;
-        if f.sink || !f.params.is_empty() || f.ret != Ty::Int(Int::U64) {
-            return Err(Error::new(
-                "rt_start",
-                "not the signature the host calls (fn() -> U64)",
-            ));
-        }
-    }
-    Ok(())
+    Ok(exports)
 }
 
 /// Compiles the functions `exports` of `m` and loads them against `hosts`
