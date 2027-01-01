@@ -38,7 +38,7 @@ The generator was written without looking at PaxosCommit. On RM = 3, GPU search 
 
 ### Apple silicon (Metal)
 
-On an Apple M4 Pro Mac mini, the Metal backend searches the same generated models, lowered to MSL and compiled in-process (0.05 to 0.3 s, against 1.4 to 2.9 s of `rustc` for the rustc CPU runner, which `--cpu-backend rustc` selects; the default CPU backend, the Cranelift JIT, compiles in-process too). Times are medians of 7 runs of search time, except PaxosCommit RM = 3 (median search of repeated runs with `--slots 2^31 --frontier 160000000`). The CPU column is the rustc-built CPU checker on the same Mac with 14 threads. Every row matches TLC's distinct, generated and depth exactly.
+On an Apple M4 Pro Mac mini, the Metal backend searches the same generated models, lowered to MSL and compiled in-process (0.05 to 0.3 s, against 1.4 to 2.9 s of `rustc` for the rustc CPU runner, which `--cpu-backend rustc` selects; automatic CPU selection can also compile in-process with Cranelift). Times are medians of 7 runs of search time, except PaxosCommit RM = 3 (median search of repeated runs with `--slots 2^31 --frontier 160000000`). The CPU column is the rustc-built CPU checker on the same Mac with 14 threads. Every row matches TLC's distinct, generated and depth exactly.
 
 | Model | Distinct states | Generated | Depth | CPU (M4 Pro) | Metal (M4 Pro) |
 |---|---:|---:|---:|---:|---:|
@@ -226,9 +226,9 @@ Call-by-need staging, word-parallel bitset lowering and runtime family loops cut
 
 ### `warpspec check --cpu` compile time
 
-These times are for the rustc CPU runner, which `--cpu-backend rustc` selects. The default CPU backend compiles the model in-process with the Cranelift JIT and builds no runner.
+These times are for the rustc CPU runner, which `--cpu-backend rustc` selects. Use `--cpu-backend jit` to compile in-process with Cranelift.
 
-Building the drivers once as the `warpspec_host` library, with incremental release builds and without the `--inline` ablation, cut the compile time of a new or edited spec's CPU runner. The table gives end-to-end `warpspec check --cpu` times, medians of four runs on a 24-core machine under other load, with a warm shared Cargo target directory, comparing the previous release build against this one. An edit is a check with `--no-cache`, so it regenerates the model and rebuilds the runner binary. A cached check starts an existing runner, and now also skips the generator. State counts matched, and search times stayed within the run-to-run variation.
+Building the drivers once as the `warpspec_host` library with incremental release builds reduced compile time for new and edited specs. The table compares builds before and after that change, with inlining experiments disabled. Each entry is the median of four end-to-end runs on a 24-core machine under other load, with a warm shared Cargo target directory. The edit runs used `--no-cache` to regenerate the model and rebuild the runner. The cached runs reused a runner and, after the change, skipped generation. State counts matched and search times stayed within run-to-run variation.
 
 | Spec | Edit (wall / CPU) before | Edit after | Cached before | Cached after |
 | --- | --- | --- | --- | --- |
@@ -241,7 +241,9 @@ The very first check, which compiles every dependency into an empty cache, took 
 
 ### Cold checks on the interpreter
 
-A cold `warpspec check --cpu --no-cache` runs the spec on the built-in interpreter in `warpspec`'s own process beside the compiled pipeline, and takes the interpreter's answer if it finishes within 25 ms by default (`WARPSPEC_TIER0_MAX_MS`) or before the compiled search starts. The table was measured when the interpreter ran first, with limits of 50,000 distinct states and 100 ms, before the interpreter checked liveness: `DiningPhilosophers` and `Prisoners`, declined there for their liveness `PROPERTIES`, now finish on the interpreter. It gives medians of five cold runs on an Apple M-series Mac, each into an empty cache, with peak RSS taken over the whole process tree, before the interpreter and with it. Distinct counts match in every row.
+On a cold, plain breadth-first check with `warpspec check --cpu --no-cache` and automatic backend selection, the interpreter races compilation. By default the race has no time or state limit. The interpreter can answer before the compiled search starts if it needs no observable effects. Set `WARPSPEC_TIER0_RACE=off` for a bounded run (25 ms and 25,000 distinct states by default) or specify a bound with `WARPSPEC_TIER0_MAX_MS` or `WARPSPEC_TIER0_MAX_STATES`.
+
+The table was measured when the interpreter ran first, with limits of 50,000 distinct states and 100 ms, before the interpreter checked liveness: `DiningPhilosophers` and `Prisoners`, declined there for their liveness `PROPERTIES`, now finish on the interpreter. It gives medians of five cold runs on an Apple M-series Mac, each into an empty cache, with peak RSS taken over the whole process tree, before the interpreter and with it. Distinct counts match in every row.
 
 | Spec | Before (JIT) | With the interpreter | Interpreter |
 | --- | --- | --- | --- |
@@ -252,7 +254,9 @@ A cold `warpspec check --cpu --no-cache` runs the spec on the built-in interpret
 | `Prisoners` | 41.4 ms / 21.2 MB | 43.6 ms / 23.1 MB | declined: liveness |
 | `SimplifiedFastPaxos/Paxos` | 1.36 s / 264 MB | 1.46 s / 264 MB | promoted after 100 ms |
 
-The interpreter generates about 0.3 to 1.1 million states a second, and a cold compiled check spends 50 to 270 ms generating and compiling before its search starts, so below the limits the interpreter finishes first, and past them a promoted check costs about the limit more than the compiled check alone. The interpreter reads the clock between evaluation steps, so one long step, such as building a large set, can run past the limit before the check is promoted. `warpspec --version` peaks at 6.9 MB, so a check on the interpreter adds about 4 MB to the process.
+In those measurements the interpreter generated about 0.3 to 1.1 million states a second, and a cold compiled check spent 50 to 270 ms generating and compiling before search. In that sequential setup, a check that reached the interpreter’s time limit paid that cost before compilation began.
+
+The measured peak for `warpspec --version` was 6.9 MB, about 4 MB below a check on the interpreter.
 
 ## Reproducing
 
@@ -269,9 +273,9 @@ cargo xtask bench cli --baseline v0.4.0/warpspec --gate     # exit 1 when a limi
 cargo xtask bench cli --baseline v0.4.0/warpspec --case grid --rounds 3
 ```
 
-The command refuses a baseline whose SHA-256 is not the pinned one. For another release or platform, pass `--baseline-tag` and `--baseline-sha256`. `--candidate` picks a binary other than `target/release/warpspec`.
+The command verifies the baseline version and binary SHA-256. The built-in digest covers v0.4.0 on x86-64 Linux. For another build, pass `--baseline-tag` and `--baseline-sha256` with the digest of the extracted executable. `--candidate` picks a binary other than `target/release/warpspec`.
 
-The default suite runs `warpspec check SPEC CFG --json --cpu --cpu-backend jit --threads N`, plus the case's storage or simulation flags. The two binaries alternate, and the one that goes first changes each round. A run counts only if it gives the expected answer on the JIT.
+The default suite runs `warpspec check SPEC CFG --json --cpu --cpu-backend jit --threads N`, plus the case's storage or simulation flags. By default, each binary runs seven warm rounds with one thread, seven with eight threads and three cold rounds with eight threads. Set `--threads`, `--rounds` and `--cold-rounds` to change these settings. Each check has a 120-second limit (`--timeout`). The two binaries alternate, and the one that goes first changes each round. A run counts only if it gives the expected answer on the JIT.
 
 | Measurement | Source |
 | --- | --- |
@@ -347,11 +351,11 @@ If most baseline measurements are positive, use only those pairs to calculate th
 
 ### JIT coverage
 
-`cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries. It reports the actual engines and compares verdicts, exit codes, violations, counts and ordered trace digests. A changed trace is a `DIFF` even if both runs name the same invariant and report the same counts. Only matching answers from two JIT runs count as keeping the JIT. The report separates answers from other engines and cases where both runs stopped without an answer (`UNRESOLVED`).
+`cargo xtask bench jit-coverage --baseline v0.4.0/warpspec` runs the regression manifest with both binaries. It reports the actual engines and compares verdicts, exit codes, violations, counts and ordered trace digests. A changed safety trace is a `DIFF` even if both runs name the same invariant and report the same counts. The comparison excludes liveness lassos because different fair cycles can witness the same violation. Only matching answers from two JIT runs count as keeping the JIT. The report separates answers from other engines and cases where both runs stopped without an answer (`UNRESOLVED`).
 
 The `ENGINE_TOTALS` line of each binary puts every model in one class, so its counts add up to the models checked: `compiled`, `interp` (chosen by the options or the model), `race_winner`, `fallback:` with the report's `tier0.fallback_kind` (`fallback:unreported` for a release without that field), `settled` at startup, `refused`, `stopped`, `timed_out` or `faulted`. v0.4.0 does not tell a race winner from `interp`. The Arena benchmark uses the same classes, plus `killed` for a check over its memory limit.
 
-The command flags a lost baseline answer (`ANSWER_LOST`), a timeout or fault after a baseline stop (`FAULTED`), and models that left the JIT (`LOST`). It also reports models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`). Use `--fail-on-newly-answered` to make these fail the check.
+The command flags a lost baseline answer (`ANSWER_LOST`), a timeout or fault after a baseline stop (`FAULTED`), and models that left the JIT (`LOST`). It also reports models the baseline stopped on that the candidate now answers (`NEWLY_ANSWERED`). Use `--gate --fail-on-newly-answered` to fail on those answers too.
 
 Use `--corpus` instead of `--manifest` to check every manifest entry under `corpus/examples/specifications` (narrowed only by `--filter`). The command pairs each module with the exact configurations listed for it. For example, `--filter MCNanoSmall` selects `MCNano.tla` with `MCNanoSmall.cfg`. Corpus checks use no exceptions. Each invocation of either binary gets a new temporary working directory. Files the model writes there are removed after the check.
 
@@ -368,11 +372,13 @@ cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
 
 Each check uses one CPU thread. Use `--jobs 1` to run one model at a time. For matching JIT answers, the table shows search times (`timings.run_s`, excluding compilation) in seconds, largest slowdown first. This example fails if the baseline took at least 0.5 seconds (the default minimum) and the candidate took **more than** 1.5 times as long. Without `--max-slowdown`, the table lists all increases above the minimum baseline time, but timing cannot fail the check. Without `--gate`, the command only reports regressions.
 
-The `CLI benchmark` workflow runs `--quick --threads 1,4 --confirm-rounds 3 --gate` on pull requests that change the workspace manifest or lockfile, CLI, CPU engines, code generation, host, storage, value handling, interning, ABI, cache files, module library, tableau, trace, parser, semantic analysis, benchmark cases, benchmark code or the workflow itself. The three-pair range check limits false alarms from timing variation on shared runners. It builds the pull request head and its merge base on the same runner. It passes the base binary's version and SHA-256 to the benchmark. A manual run uses the pinned v0.4.0 release for the full default suite and JIT coverage comparison.
+The [CLI benchmark workflow](../.github/workflows/cli-benchmark.yml) builds the pull request head and merge base on the same runner for changes to the paths listed in the workflow. It pins the base binary by version and SHA-256 and runs `--quick --threads 1,4 --confirm-rounds 3 --timeout 60 --idle-wait 600 --gate`.
+
+A manual run compares the full default suite against v0.4.0 with `--threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate`. It also reports JIT coverage without enforcing it.
 
 ### Engine microbenchmarks
 
-`cargo xtask bench cpu` and `cargo xtask bench lm-cpu-suite` time hand-written EWD998 and LamportMutex models inside `warpspec-host`. No spec is parsed or compiled, so they measure the search engine alone and cannot show a regression in `warpspec check`.
+`cargo xtask bench cpu TAG` and `cargo xtask bench lm-cpu-suite` time hand-written EWD998 and LamportMutex models inside `warpspec-host`. The `cpu` command requires a run name and writes `results/cpu/<TAG>.json`. Both commands look for `~/.cache/tla-gpu/target-host/release/warpspec-host` unless you supply `--host-bin PATH`. No spec is parsed or compiled, so they measure the search engine alone and cannot show a regression in `warpspec check`.
 
 Release builds are stripped. To use a profiler or read a backtrace, build with symbols:
 
@@ -390,13 +396,17 @@ cargo xtask gen models --check
 
 For the Hanoi trace, verification copies only `MC.tla`, `MC.cfg`, `Hanoi.tla` and `Bits.tla` from the pinned example into a temporary directory. Running the generator directly in the original directory still fails because it contains the local Java override `Bits.class`.
 
-The tlaplus/Examples sweep, which needs `corpus/examples` and, for new TLC references, `tla2tools.jar` and CommunityModules (the generator has its own copy of CommunityModules):
+Both sweep commands use the `warpspec` CLI. Set `SWEEP_GEN` to the release binary or pass `--gen-bin PATH` to each command. To collect new TLC logs, install the TLC and CommunityModules jars first.
 
 ```bash
-cargo build --release --manifest-path crates/gen/Cargo.toml
+cargo fetch-corpus
+cargo build --release --bin warpspec
+export SWEEP_GEN="${CARGO_TARGET_DIR:-target}/release/warpspec"
 cargo xtask gen sweep                       # results/gen/sweep.tsv
-cargo xtask tlc examples-oracle             # optional: single-worker TLC logs
+cargo xtask tlc examples-oracle             # optional single-worker TLC logs
 cargo xtask verify sweep-check              # results/gen/sweep-check.tsv
 ```
 
-Each model runs once on the auto-sized table (no `--slots`). `--auto-ram 1M` (`SWEEP_AUTO_RAM`) gives every run a 1 MiB budget, so any model past a few tens of thousands of states moves to the compact set and spills to files partway through, into `results/gen/sweep-check-autospill.tsv`; `--spill BUCKETS` forces the `--compact --spill` tier instead.
+By default, `verify sweep-check` uses an auto-sized table for models with an oracle. Pass `--auto-ram 1M` (or set `SWEEP_AUTO_RAM=1M`) to limit the table and frontier to 1 MiB before switching to compact storage and spilling to disk. The report goes to `results/gen/sweep-check-autospill.tsv`.
+
+For a safety-only run, use `--spill BUCKETS` instead of `--auto-ram`. It forces compact storage with disk spill and writes `results/gen/sweep-check-spill.tsv`.

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use parity::{Case, End, rustc_agrees, violated};
 use warpspec_gen::pipeline;
 use warpspec_lir::VerifiedModule;
-use warpspec_lir::ir::{ConstVal, Int, Ty};
+use warpspec_lir::ir::{Block, ConstVal, Int, Stmt, Ty};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 const FIXTURE: &str = "crates/ptx/fixtures";
@@ -285,4 +285,49 @@ fn interpret_full_paxos_graphs() {
             },
         );
     }
+}
+
+/// Loops of every function of `m`
+fn loops(m: &VerifiedModule) -> usize {
+    fn of(b: &Block) -> usize {
+        (b.stmts.iter())
+            .map(|s| match s {
+                Stmt::While { body, .. } | Stmt::Loop { body } => 1 + of(body),
+                Stmt::If { then, els, .. } => of(then) + els.as_ref().map_or(0, of),
+                Stmt::Block(body) | Stmt::Labeled { body, .. } => of(body),
+                Stmt::Switch { arms, .. } => arms.iter().map(|arm| of(&arm.body)).sum(),
+                Stmt::Let { .. }
+                | Stmt::LetRef { .. }
+                | Stmt::Expr(_)
+                | Stmt::Assign { .. }
+                | Stmt::Break
+                | Stmt::Continue
+                | Stmt::Return(_)
+                | Stmt::Exit { .. } => 0,
+            })
+            .sum()
+    }
+    m.all_funcs().map(|f| of(&f.body)).sum()
+}
+
+#[test]
+fn a_filter_of_operator_arguments_stays_a_mask_however_often_it_is_read() {
+    let model = |reads: usize| {
+        let body = format!(
+            r#"
+EXTENDS Naturals
+VARIABLE msgs
+Msg == [type : {{"a", "b"}}, bal : 0..1, n : 0..23]
+Sent(t, b) == {{m \in msgs : m.type = t /\ m.bal = b}}
+Init == msgs \in {{{{}}, Msg}}
+Next == \E b \in 0..1 :
+          /\ Sent("a", b) = {{}}
+          /\ msgs' = msgs \cup {{[type |-> "a", bal |-> b, n |-> 0]}}
+Inv == /\ msgs \subseteq Msg
+       /\ \A i \in 1..{reads} : \A b \in 0..1 : Sent("b", b) = {{}} \/ Sent("a", b) = {{}} \/ msgs = Msg
+"#
+        );
+        Case::new("ReadMasks", &body, CFG).compiles(End::Pass, (5, 6, 3))
+    };
+    assert_eq!(loops(model(150).lir()), loops(model(1).lir()));
 }

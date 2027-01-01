@@ -31,24 +31,14 @@ pub enum InterpRole {
 /// Why the interpreter took over, `tier0.fallback_kind` in the check's schema
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 pub enum FallbackKind {
     Declined,
     Unsupported,
     Unsettled,
     Encoding,
     Limit,
-}
-
-impl FallbackKind {
-    fn as_wire(self) -> &'static str {
-        match self {
-            Self::Declined => "declined",
-            Self::Unsupported => "unsupported",
-            Self::Unsettled => "unsettled",
-            Self::Encoding => "encoding",
-            Self::Limit => "limit",
-        }
-    }
 }
 
 /// `cpu_backend` in the check's schema
@@ -169,7 +159,7 @@ impl fmt::Display for EngineClass {
             Self::Chosen => "interp",
             Self::RaceWinner => "race_winner",
             Self::Fallback(kind) => {
-                let kind = kind.map_or("unreported", FallbackKind::as_wire);
+                let kind = kind.map_or("unreported", Into::<&str>::into);
                 return write!(f, "fallback:{kind}");
             }
             Self::Settled => "settled",

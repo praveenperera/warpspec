@@ -5,7 +5,7 @@
 //!
 //! - [`ProgramFacts`] hold of every run: what the syntax says of effects, set forms,
 //!   recursion and variables no step changes. Every later pass may rely on them
-//! - [`LayoutHints`] are guesses of what each variable holds, taken by running the program
+//! - `LayoutHints` are guesses of what each variable holds, taken by running the program
 //!   over shapes. Only the pass that lays out the state reads them, by consuming the
 //!   [`PipelineFacts`] that hold them, and every store checks its value against the layout,
 //!   so a wrong guess stops a run without an answer
@@ -37,12 +37,14 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 use self::callgraph::CallGraph;
 pub(super) use self::callgraph::{kept, private_union};
 pub(crate) use self::effects::EffectFacts;
+pub use self::effects::EffectSummary;
 pub(crate) use self::forms::{
-    ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm, MAX_REPEATS, Origin,
-    SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms, WitnessForms, computed,
-    enumerates_distinct, func_kind, func_kind_at, inspect_set, lists_tuples, member_func_kind,
-    over_interval, set_form, unwrap_set,
+    Assignment, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm,
+    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms,
+    WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
+    lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };
+pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
@@ -56,8 +58,7 @@ use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, EffectGrant, EffectSummary,
-    ModelPurpose, Sort,
+    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, EffectGrant, ModelPurpose, Sort,
 };
 
 impl Sort {
@@ -566,6 +567,8 @@ impl fmt::Debug for ProgramFacts<'_, '_> {
 pub(super) struct LayoutHints<'i> {
     shapes: shape::Shapes<'i, Guessed>,
     vars: Vec<GuessedShape>,
+    /// How each of `vars` was arrived at
+    proofs: Vec<BoundProof>,
     /// Pre-widen shapes observed in the initial exact rounds, preserving concrete integer bounds
     /// when a growing side is later left open
     exact_vars: Vec<GuessedShape>,
@@ -575,39 +578,59 @@ pub(super) struct LayoutHints<'i> {
     exact_view: Option<GuessedShape>,
 }
 
-/// The sort and bounds a value is laid out for, none where the hints saw it take no value
-pub(super) type Projected = Option<(Sort, Bounds)>;
+/// What one variable or the VIEW is laid out for
+pub(super) struct Hint {
+    pub sort: Sort,
+    pub bounds: Bounds,
+    pub proof: BoundProof,
+}
+
+/// Every [`Hint`] of a check, each none where the rounds saw the value take no form
+pub(super) struct Projection {
+    /// By [`VarId`]
+    pub vars: Vec<Option<Hint>>,
+    /// None where the cfg names no VIEW
+    pub view: Option<Option<Hint>>,
+    /// The values of a VIEW whose shape bounds them
+    pub view_values: Option<Vec<CanonValue>>,
+}
 
 impl LayoutHints<'_> {
-    /// What each variable is laid out for, by [`warpspec_sema::hir::VarId`], the VIEW, and
-    /// any finite canonical value set the VIEW shape bounded
-    pub(super) fn project(
-        mut self,
-        maps: Maps,
-        symbols: bool,
-    ) -> (Vec<Projected>, Option<Projected>, Option<Vec<CanonValue>>) {
+    /// What each variable and the VIEW are laid out for
+    pub(super) fn project(mut self, maps: Maps, symbols: bool) -> Projection {
         self.shapes.symbols = symbols;
         let view_values = self.view.and_then(|v| self.shapes.list(v, MAX_SET_BITS));
-        let mut one = |v: GuessedShape, exact: Option<GuessedShape>, maps: Maps| {
-            Some(self.shapes.project_with(v, exact, maps)).filter(|(sort, _)| *sort != Sort::Bottom)
+        let mut one = |v: GuessedShape, exact: Option<GuessedShape>, maps: Maps, proof| {
+            let (sort, bounds) = self.shapes.project_with(v, exact, maps);
+            (sort != Sort::Bottom).then_some(Hint {
+                sort,
+                bounds,
+                proof,
+            })
         };
-        let vars = self
-            .vars
-            .iter()
-            .enumerate()
-            .map(|(i, v)| one(*v, self.exact_vars.get(i).copied(), maps))
+        let vars = (self.vars.iter().zip(&self.proofs).enumerate())
+            .map(|(i, (v, proof))| one(*v, self.exact_vars.get(i).copied(), maps, *proof))
             .collect();
+        // the VIEW is read off the variables' shapes, so it is known no better than the worst
+        let worst = (self.proofs.iter().copied())
+            .max_by_key(|proof| match proof {
+                BoundProof::Stated | BoundProof::Settled => 0,
+                BoundProof::Widened => 1,
+                BoundProof::CutOff => 2,
+            })
+            .unwrap_or(BoundProof::Settled);
         // a map in a VIEW is one the layout refuses by name
-        (
+        let view = (self.view).map(|v| one(v, self.exact_view, Maps::Stored, worst));
+        Projection {
             vars,
-            self.view.map(|v| one(v, self.exact_view, Maps::Stored)),
+            view,
             view_values,
-        )
+        }
     }
 }
 
 /// The facts of a check with the hints its layout is chosen from. The hints leave only by
-/// [`Self::into_parts`], which the layout pass calls, so no pass after it can read one
+/// `into_parts`, which the layout pass calls, so no pass after it can read one
 pub struct PipelineFacts<'i, 's> {
     program: ProgramFacts<'i, 's>,
     hints: LayoutHints<'i>,

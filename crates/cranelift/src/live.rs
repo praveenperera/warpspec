@@ -91,123 +91,34 @@ impl LiveImage {
             Liveness::Lowered(l) => l,
         };
         let words = |n: u64| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
-        let state = words(m.meta.words);
+        let state = (Pass::Ref, &words(m.meta.words));
+        let flag = (Pass::Value, &Ty::Bool);
         let (sw, ew) = (live.state_words(), live.step_words());
-        for (name, want) in [
-            (
-                "live_state",
-                vec![
-                    (Pass::Ref, state.clone()),
-                    (Pass::Value, Ty::Bool),
-                    (Pass::RefMut, words(sw)),
-                ],
-            ),
-            (
-                "live_step",
-                vec![
-                    (Pass::Ref, state.clone()),
-                    (Pass::Ref, state.clone()),
-                    (Pass::Value, Ty::Bool),
-                    (Pass::RefMut, words(ew)),
-                ],
-            ),
+        let state_out = (Pass::RefMut, &words(sw));
+        let step_out = (Pass::RefMut, &words(ew));
+        let atom = (Pass::Value, &Ty::Int(Int::U32));
+        let mut exports = Vec::new();
+        for (name, params) in [
+            ("live_state", &[state, flag, state_out][..]),
+            ("live_step", &[state, state, flag, step_out]),
+            (FAULT, &[state, state]),
+            (INIT, &[state, state_out]),
+            (TABLEAU, &[state, state_out]),
+            (ATOM_FAULT, &[state, state, atom]),
         ] {
-            let f = live
-                .funcs
-                .iter()
-                .find(|f| f.name == name)
-                .ok_or_else(|| Error::new(name, "the model has no such function"))?;
-            let got: Vec<(Pass, Ty)> = f
-                .params
-                .iter()
-                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
-                .collect::<Option<_>>()
-                .ok_or_else(|| Error::new(name, "a parameter local undeclared"))?;
-            if f.sink || f.ret != Ty::Int(Int::U32) || got != want {
-                return Err(Error::new(
-                    name,
-                    "not the signature the liveness pass calls",
-                ));
-            }
-        }
-
-        let fault = live.funcs.iter().find(|f| f.name == "live_step_fault");
-        if let Some(f) = fault {
-            let got: Vec<(Pass, Ty)> = f
-                .params
-                .iter()
-                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
-                .collect::<Option<_>>()
-                .ok_or_else(|| Error::new("live_step_fault", "a parameter local undeclared"))?;
-            if f.sink
-                || f.ret != Ty::Int(Int::U32)
-                || got != [(Pass::Ref, state.clone()), (Pass::Ref, state.clone())]
-            {
-                return Err(Error::new(
-                    "live_step_fault",
-                    "not the signature the liveness pass calls",
-                ));
-            }
-        }
-        // `live_init` and `live_tableau` both read one state and write the state atoms' bits
-        let one_state = |name: &'static str| -> Result<bool, Error> {
             let Some(f) = live.funcs.iter().find(|f| f.name == name) else {
-                return Ok(false);
+                if matches!(name, "live_state" | "live_step") {
+                    return Err(Error::new(name, "the model has no such function"));
+                }
+                continue;
             };
-            let got: Vec<(Pass, Ty)> = f
-                .params
-                .iter()
-                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
-                .collect::<Option<_>>()
-                .ok_or_else(|| Error::new(name, "a parameter local undeclared"))?;
-            if f.sink
-                || f.ret != Ty::Int(Int::U32)
-                || got != [(Pass::Ref, state.clone()), (Pass::RefMut, words(sw))]
-            {
+            if !crate::signature_matches(f, false, Int::U32, params)? {
                 return Err(Error::new(
                     name,
                     "not the signature the liveness pass calls",
                 ));
             }
-            Ok(true)
-        };
-        let init = one_state(INIT)?;
-        let tableau = one_state(TABLEAU)?;
-        let atom_fault = live.funcs.iter().find(|f| f.name == ATOM_FAULT);
-        if let Some(f) = atom_fault {
-            let got: Vec<(Pass, Ty)> = f
-                .params
-                .iter()
-                .map(|p| Some((p.pass, f.locals.get(p.local.0 as usize)?.ty.clone())))
-                .collect::<Option<_>>()
-                .ok_or_else(|| Error::new(ATOM_FAULT, "a parameter local undeclared"))?;
-            if f.sink
-                || f.ret != Ty::Int(Int::U32)
-                || got
-                    != [
-                        (Pass::Ref, state.clone()),
-                        (Pass::Ref, state.clone()),
-                        (Pass::Value, Ty::Int(Int::U32)),
-                    ]
-            {
-                return Err(Error::new(
-                    ATOM_FAULT,
-                    "not the signature the liveness pass calls",
-                ));
-            }
-        }
-        let mut exports = vec![Export::abi("live_state"), Export::abi("live_step")];
-        if fault.is_some() {
-            exports.push(Export::abi(FAULT));
-        }
-        if init {
-            exports.push(Export::abi(INIT));
-        }
-        if tableau {
-            exports.push(Export::abi(TABLEAU));
-        }
-        if atom_fault.is_some() {
-            exports.push(Export::abi(ATOM_FAULT));
+            exports.push(Export::abi(name));
         }
 
         // the atoms are ordinary functions of a module without a liveness pass of its own
@@ -246,27 +157,19 @@ impl LiveImage {
         };
         // SAFETY: as above; the image exports it only when `compile` checked its signature
         let step_fault = jit
-            .has(FAULT)
-            .then(|| jit.ptr(FAULT))
-            .transpose()?
+            .optional_ptr(FAULT)
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveStepFaultFn>(p) });
         // SAFETY: as above
         let init = jit
-            .has(INIT)
-            .then(|| jit.ptr(INIT))
-            .transpose()?
+            .optional_ptr(INIT)
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveInitFn>(p) });
         // SAFETY: as above
         let atom_fault = jit
-            .has(ATOM_FAULT)
-            .then(|| jit.ptr(ATOM_FAULT))
-            .transpose()?
+            .optional_ptr(ATOM_FAULT)
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveAtomFaultFn>(p) });
         // SAFETY: as above
         let tableau = jit
-            .has(TABLEAU)
-            .then(|| jit.ptr(TABLEAU))
-            .transpose()?
+            .optional_ptr(TABLEAU)
             .map(|p| unsafe { std::mem::transmute::<*const u8, LiveTableauFn>(p) });
         Ok(LiveModel {
             _code: jit.code,

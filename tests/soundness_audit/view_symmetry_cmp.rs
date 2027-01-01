@@ -461,14 +461,12 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
             }
             assert_eq!(report["prints"], serde_json::json!([]), "{at}");
         } else {
-            let expected_ran = if ran == "auto-cold" {
-                if matches!(tier0, Tlc::Unsupported) {
-                    "jit"
-                } else {
-                    "interp"
-                }
-            } else {
-                ran
+            // tier 0 races the compiled search on a cold check, and either may answer first
+            let expected_ran = match (ran, report["tier0"]["outcome"].as_str()) {
+                ("auto-cold", Some("checked")) if !matches!(tier0, Tlc::Unsupported) => "interp",
+                ("auto-cold", Some("promoted" | "refused" | "declined")) => "jit",
+                ("auto-cold", how) => panic!("{at}: {how:?}: {report}"),
+                (ran, _) => ran,
             };
             assert_eq!(report["cpu_backend"], expected_ran, "{at}");
             match expected {

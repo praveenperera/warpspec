@@ -29,7 +29,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. A documented TLC soundness bug (`soundResult` in the manifest) must report its sound verdict and TLC's counts; TLC's known-wrong verdict fails. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
-| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, and ownership of slot walks and ordered event decoding. The rules live in `xtask/src/arch.rs`. |
+| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, single owners of a job, wildcard arms in decision matches, and the source paths cited in `AGENTS.md`, `docs/architecture.md`, `README.md` and `crates/*/README.md`. The rules live in `xtask/src/arch/rules.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
@@ -43,7 +43,77 @@ For a failure in `Next` or `Init`, add the observed TLC exit to the model in `sp
 
 Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar`.
 
+## Where each decision lives
+
+Each entry point gathers evidence, and one owner decides what it means. Change a rule in
+its owner, never in the command that runs it.
+
+| Command | Use | Decides in | Tested in |
+| --- | --- | --- | --- |
+| `cargo xtask check-arch` | Crate layers, single owners, wildcard arms and cited paths | tables in `xtask/src/arch/rules.rs`, one check module per rule family beside it | `xtask/src/arch/tests.rs` |
+| `cargo xtask select-audit` | Pick the `soundness_audit` modules a diff affects | `RULES` in `xtask/src/audit.rs` | the same file |
+| `python3 scripts/ci_tests.py fast-local` (`just fast-check`) | Quick checks while editing | `scripts/ci_tests.py`, which calls `check-arch` and `select-audit` | `scripts/test_ci_tests.py` |
+| `cargo xtask bench jit-coverage --completion-diff` | Release panel, two binaries | `xtask/src/completion.rs` | `xtask/src/completion/tests.rs`, `xtask/tests/completion_gate.rs` |
+| `cargo xtask sentinel` | Small reviewed models, one binary against fixed limits | `xtask/src/completion.rs`. `xtask/src/sentinel/probe.rs` checks only continued traces, postconditions and interpreter scaling | `xtask/tests/completion_gate.rs`, `xtask/src/sentinel.rs` |
+| `cargo xtask continuous-check` | Commits to `master`, rotating models against the previous binary | `xtask/src/completion.rs`. `xtask/src/continuous/compare.rs` names the subsystem and screens time, memory and growth | `xtask/tests/completion_gate.rs`, `xtask/src/continuous/compare.rs` |
+| `cargo xtask bench cli` | Speed and memory against v0.4.0 | `xtask/src/bench/cli.rs` | `xtask/tests/bench_cli.rs` |
+| `cargo xtask fuzz diff` | Random and adversarial specs against TLC | `xtask/src/fuzz/diff.rs`, with the cases in `xtask/src/fuzz/templates.rs` | `xtask/tests/fuzz_diff.rs`, `xtask/tests/fuzz_soundness_templates.rs` |
+| `cargo test --manifest-path xtask/Cargo.toml --test soundness_oracles` | Small graphs, symmetry orbits, stored actions and ordered arms, each with the answer a finite model computes | `xtask/src/fuzz/soundness_oracles.rs`, which depends on no engine | `xtask/tests/soundness_oracles.rs` |
+| `cargo xtask verify` | Oracles, traces, suites and release records | one module per task in `xtask/src/verify` | beside each module |
+
+### Completion evidence
+
+A completion loss hides behind a correct answer: the interpreter takes over and the verdict
+still matches. `xtask/src/completion.rs` is the only place that decides whether that happened.
+
+1. `Probe::capture` runs one `Mode` of a model. Its result is a `Capture`, which keeps a
+   timeout or a crash as evidence instead of an error.
+2. `Receipts::parse` decodes the forced build, the forced search and the cold automatic
+   search together. A report that is missing or contradicts itself does not parse.
+3. A grader returns a `Change`. `compare_completion` and `compare_expected` compare two
+   binaries, `compare_limit` holds one to a word limit, `compare_search` checks a diagnostic
+   or interpreter search and `compare_dispatch` checks which engine the automatic search
+   reached.
+4. Only `Change::holds` passes a change by itself. `Ledger::accepts` passes a reviewed loss
+   in `specs/completion/accepted-losses.toml` until its release expires, in the panel only.
+
+| Evidence | Change |
+| --- | --- |
+| The forced JIT falls back, stops or declines where it compiled before, or the checker refuses the whole model | `Lost` |
+| The packed state needs more words | `Wider` |
+| Either search answers differently, or contradicts the reviewed or TLC answer | `AnswerChanged` |
+| A process times out, crashes or reports something contradictory, or a binary has no row | `Undecided` |
+
+`Undecided` always fails and no ledger entry can cover it.
+
+`Mode::Auto` is the automatic search as users get it, where a fast interpreter may win the
+tier 0 race. `Mode::Diagnostic` turns the race off. Only the first is completion evidence.
+
+### Following a rule change
+
+To change a completion rule, edit the grader, then `xtask/src/completion/tests.rs`. Extend
+the `Fault` table in `xtask/tests/completion_gate.rs` for a new way to fail. It runs all three
+commands on a fake checker with that fault and requires the same `Change` from each. If the
+report format changes, `xtask/src/completion/wire.rs` is the only decoder.
+
+To change an architecture rule, edit its table in `xtask/src/arch/rules.rs`. The tests read
+the same tables, so a new `SINGLE_OWNERS` entry is checked for a second owner, a missing
+owner file and test-only code without further edits, unless it reads a crate that
+`bystander` in the tests has no file for. A new decision type goes in
+a list that `DECISION_SURFACES` uses, with the file that defines it. Every match on it in
+that surface's modules, and in any module they are split into, must then name its variants.
+
+To change what a code path selects, edit `RULES` in `xtask/src/audit.rs` and add the path to
+the table in its tests. Write a prefix without `.rs`, so it also covers the module's
+directory. `Area::select` in `xtask/src/sentinel.rs` does the same for models.
+
 ## Checking a change before handoff
+
+Use `just fast-check` for incremental feedback. It runs the architecture and
+internal-ID checks, then checks the packages, scripts and workflows selected
+from the diff. Use `just fast-check --dry-run` to inspect the commands and
+`just fast-check --force` to repeat a successful run. See
+[Fast feedback](../docs/fast-feedback.md) for scope, reuse and shard commands.
 
 Changes to `xtask/fetch-corpus` run formatting and Clippy with that tool’s own manifest.
 
@@ -353,6 +423,39 @@ rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The che
 fails when a listed blocker is gone, so the list only shrinks.
 
 ## Select soundness tests
+
+Run `just pre-push` against `origin/master` or pass another base ref. It checks
+audit sources for `#[ignore]` before compiling anything. For a nonempty selection,
+it builds the audit once and asks that binary for all tests and for ignored tests
+before starting Clippy or crate tests. It prints the selected modules, test count
+and estimated serial time. Unmeasured tests use the suite median from
+`scripts/ci_test_timings.json`, or a rough five seconds each without audit data.
+The estimate excludes compilation. On success the last line lists HEAD and the
+checks that passed. `just audit` runs only the affected audit.
+
+Local runs stop above 200 selected tests or if any selected test has a recorded
+duration over ten minutes. Narrow the selection, or explicitly allow the original
+selection when needed.
+
+```bash
+python3 scripts/ci_tests.py audit-modules membership unfiltered_guard
+python3 scripts/ci_tests.py audit-modules evaluation_order 1/2
+python3 scripts/ci_tests.py audit-modules evaluation_order 2/2
+python3 scripts/ci_tests.py affected-audit modules.txt 1/2 --full
+WARPSPEC_ALLOW_LARGE_PR_AUDIT=1 just pre-push
+```
+
+The override only lifts the size and duration limits. It preserves the filters,
+shard boundaries and ignored-test checks. GitHub Actions jobs already have
+separate workspaces and run their assigned tests without local size limits.
+
+Use the script for parallel local shards. Each job owns its Cargo target,
+intermediate outputs and test cache until it exits. On POSIX one job can reuse
+the locked `target/local-tests` directory. With an explicit `CARGO_TARGET_DIR`,
+each worktree has its own subdirectory there.
+Concurrent jobs and other platforms use temporary directories there. Shards
+list and execute the same prebuilt test binary. For parallel Cargo commands
+outside the script, give each job its own target and build directories.
 
 ```bash
 python3 scripts/ci_tests.py fast-audit

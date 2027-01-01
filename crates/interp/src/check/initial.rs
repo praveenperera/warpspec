@@ -17,12 +17,12 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::load::Program;
 use crate::memory::BudgetedVec;
-use crate::par::{self, Carried, ParPool};
+use crate::par::{self, Handoff, ParPool};
 use crate::render::show_state;
 use crate::value::{self, Value};
 
 use crate::check::dfid;
-use crate::check::failure::{At, Failure};
+use crate::check::failure::{At, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks, ConstraintError};
 use crate::check::limits::{Limits, Progress};
 use crate::check::recovery::RecoverFrom;
@@ -31,18 +31,17 @@ use crate::check::recovery::render::Head;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
-use crate::check::symmetry::Permutations;
 use crate::check::verdict::{
-    CheckError, InitStep, InitTotals, InitialContext, InvariantErrorAt, PropertyKind, Raised,
-    Verdict,
+    CheckError, InitStep, InitTotals, InitialContext, InvariantErrorAt, Raised, Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
+use crate::startup::{InitialPart, Invariant, Ordinal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InitialSite {
     Admission,
-    Invariant(usize),
-    Property(usize),
+    Invariant(Ordinal<Invariant>),
+    Property(Ordinal<InitialPart>),
 }
 
 pub(super) struct InitAtomError {
@@ -63,10 +62,9 @@ const FAN_CHUNK: usize = 1024;
 struct InitFan<'a, 'm, 'p> {
     pub(super) m: &'m Machine<'p>,
     pub(super) prog: &'p Program,
-    /// The SYMMETRY's permutations, for the pool this may leave to Next
-    pub(super) perms: Permutations,
     pub(super) limits: Limits,
-    pub(super) carried: Carried,
+    /// What the workers take over, none once the pool has it or where they cannot
+    pub(super) handoff: Option<Handoff>,
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     pub(super) check_invs: bool,
     /// When the walk reached the choice
@@ -92,14 +90,9 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
             return false;
         }
         if self.pool.is_none() {
-            *self.pool = ParPool::new(
-                self.m,
-                self.prog,
-                &self.perms,
-                &self.limits,
-                self.m.deadline(),
-                self.carried.clone(),
-            );
+            *self.pool = self.handoff.take().and_then(|handoff| {
+                ParPool::new(self.m, self.prog, handoff, &self.limits, self.m.deadline())
+            });
             self.no_pool = self.pool.is_none();
         }
         self.pool.is_some()
@@ -174,14 +167,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         progress: &mut dyn FnMut(Progress),
         past_init: Fault,
     ) -> R<(Verdict, Option<Trace>)> {
-        let result = self.initial_then(progress, |_, _, _, _| Err(past_init))?;
+        self.initial_only(progress)?.ok_or(past_init)
+    }
+
+    pub(super) fn initial_only(
+        &mut self,
+        progress: &mut dyn FnMut(Progress),
+    ) -> R<Option<(Verdict, Option<Trace>)>> {
+        let Some(result) = self.initial_then(progress, |_, _, _, _| Ok(None))? else {
+            return Ok(None);
+        };
         self.stats
             .close_depth(if matches!(result.0, Verdict::Violated { .. }) {
                 0
             } else {
                 self.depth()
             });
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Whether the check deepens iteratively, on its own or in the claim it replays, so that TLC
@@ -190,7 +192,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.dfid.is_some() || self.evidence.deepened()
     }
 
-    pub(super) fn initial_then(
+    pub(super) fn initial_then<T: From<(Verdict, Option<Trace>)>>(
         &mut self,
         progress: &mut dyn FnMut(Progress),
         expand: impl FnOnce(
@@ -198,8 +200,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             &mut dyn FnMut(Progress),
             BudgetedVec<u32>,
             Option<ParPool>,
-        ) -> R<(Verdict, Option<Trace>)>,
-    ) -> R<(Verdict, Option<Trace>)> {
+        ) -> R<T>,
+    ) -> R<T> {
         let mut found: Option<Failure> = None;
         let mut level: BudgetedVec<u32> = BudgetedVec::new();
 
@@ -219,9 +221,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .then(|| InitFan {
                 m,
                 prog,
-                perms: self.perms.clone(),
+                handoff: Handoff::of(m, self.props, &self.perms, self.live.as_ref()).ok(),
                 limits: self.limits.clone(),
-                carried: Carried::of(self.live.as_ref()),
                 check_invs: self.checks == Checks::All && !par::inv_uses_level(prog),
                 started: None,
                 pool: &mut init_pool,
@@ -248,7 +249,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             );
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
-                return self.failed_generation(f.fault, &mut level);
+                return self.failed_generation(f.fault, &mut level).map(T::from);
             }
             let all = all.states();
             self.stats.generated(all.len() as u64);
@@ -388,18 +389,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             Some(t),
                             self.take_display(),
                         );
-                        return Ok((Verdict::Continued(cont.finish()), None));
+                        return Ok(T::from((Verdict::Continued(cont.finish()), None)));
                     }
-                    return Ok((
+                    return Ok(T::from((
                         Verdict::InitError {
                             message: CheckError::Incomplete(message),
                             at: InitStep::Incomplete,
                         },
                         Some(t),
-                    ));
+                    )));
                 }
                 fault if fault.is_tlc_error() => {
-                    return self.failed_generation(fault, &mut level);
+                    return self.failed_generation(fault, &mut level).map(T::from);
                 }
                 u => return Err(u),
             },
@@ -407,7 +408,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if let Some((cause, claimed)) = replay_check {
             E::initial_check(self, claimed)?;
             let result = self.initial_error(cause, &mut level)?;
-            return self.initial_result(result);
+            return self.initial_result(result).map(T::from);
         }
         if let Some(message) = unprintable {
             if self.cont.is_some() {
@@ -416,20 +417,22 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                      {message}"
                 )));
             }
-            return Ok((
+            return Ok(T::from((
                 Verdict::InitError {
                     message: CheckError::Unprintable(message),
                     at: InitStep::Unprintable,
                 },
                 None,
-            ));
+            )));
         }
         if let Some(error) = live_init_err {
             E::initial_atom(self, &error)?;
-            return self.initial_error(InitReplay::Live(error), &mut level);
+            return self
+                .initial_error(InitReplay::Live(error), &mut level)
+                .map(T::from);
         }
         if let Some(f) = found {
-            return self.failed(f);
+            return self.failed(f).map(T::from);
         }
         self.end_of_level()?;
         self.stats.finish_init();
@@ -586,7 +589,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             // Under --continue, TLC checks every invariant of an initial state past a false
             // one (`CheckMode::Continue.invariant_scan`) and keeps going
             let scan = CheckMode::Continue.invariant_scan(true);
-            for (k, inv) in self.props.invariants.iter().enumerate() {
+            for (k, inv) in self.props.invariants.ordered() {
                 let _level = self.m.at_level(1);
                 let name = &inv.name;
                 match self.m.initial_invariant(|| {
@@ -644,7 +647,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(
             |(k, breach)| match breach {
-                Breach::False => Failure::Property(PropertyKind::Initial, k, at),
+                Breach::False => Failure::Property(FailedPart::Initial(k), at),
                 Breach::Error { message, raised } => Failure::InitPropertyError {
                     k,
                     at,
@@ -740,7 +743,25 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 0,
             ),
             Verdict::InitError { .. } => return Ok(result),
-            _ => return Err(mismatch()),
+            Verdict::Passed
+            | Verdict::NoNextAction
+            | Verdict::Violated { .. }
+            | Verdict::InvariantError {
+                at: InvariantErrorAt::Successor(_),
+                ..
+            }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::LivenessViolated { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => return Err(mismatch()),
         };
         let mut snap = self.stats.clone();
         snap.depth = self.depth();

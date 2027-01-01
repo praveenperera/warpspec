@@ -9,10 +9,14 @@ error[E0277]: the trait bound `CompiledProbe: Model` is not satisfied
 help: the trait `Model` is implemented for `CompiledModel`
  --> src/lib.rs
   |
-  | impl bfs::Model for CompiledModel {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |         impl bfs::Model for $model {
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  | searchable!(CompiledModel);
+  | -------------------------- in this macro invocation
 note: required by a bound in `search`
  --> src/bfs.rs
   |
   | pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
   |                  ^^^^^ required by this bound in `search`
+  = note: this error originates in the macro `searchable` (in Nightly builds, run with -Z macro-backtrace for more info)

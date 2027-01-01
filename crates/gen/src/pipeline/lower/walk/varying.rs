@@ -40,10 +40,7 @@ impl Ctx<'_> {
         }
         match self.role {
             Role::InitialView => (self.l).no("a VIEW computation that needs the runner's arena"),
-            Role::Measure
-            | Role::Search
-            | Role::Build
-            | Role::BuildValue
+            Role::Slot(_)
             | Role::Fault
             | Role::LiveAtom(_)
             | Role::Check(_)

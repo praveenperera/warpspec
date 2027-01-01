@@ -6,7 +6,9 @@ use pipeline::Fixture;
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, EffectGrant, ProbePlatform,
 };
-use warpspec_lir::{RunnerSource, VerifyError, emit_runner, ir::LayoutId, opt::optimize, verify};
+use warpspec_lir::{
+    RunnerSource, VerifyError, emit_runner, ir::LayoutId, opt::optimize, verify, verify::MetaFault,
+};
 use warpspec_trace::{Layout, Val};
 
 const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -132,7 +134,10 @@ fn ordered_splits_and_fault_sites_survive_optimization() {
         == warpspec_abi::FaultKind::ConstraintError(warpspec_abi::FaultCause::AssertFalse)));
     let mut broken = m.clone().into_module();
     broken.meta.sites[0].id = 1;
-    assert!(matches!(verify(broken), Err(VerifyError::Malformed { .. })));
+    assert!(matches!(
+        verify(broken),
+        Err(VerifyError::Metadata(MetaFault::FaultSiteOutOfPlace))
+    ));
     let optimized = optimize(&m.clone().into_module());
     assert_eq!(optimized.meta.sites, m.meta.sites);
     assert_eq!(optimized.meta.layout, m.meta.layout);
@@ -336,7 +341,7 @@ TypeOK == clock \in [1..3 -> 0..255]
         .iter()
         .find(|v| v.name == "clock")
         .unwrap();
-    assert_eq!(clock.bit_width.bits(), 11, "clock={:?}", clock.repr);
+    assert_eq!(clock.bit_width().bits(), 11, "clock={:?}", clock.repr);
 }
 
 #[test]
@@ -369,7 +374,7 @@ TypeOK == q \in [1..1 -> 0..255]
         .find(|v| v.name == "q")
         .unwrap();
     assert!(
-        q.bit_width.bits() >= 4,
+        q.bit_width().bits() >= 4,
         "q must not over-narrow to 0..1 when inner quantifier can be empty: {:?}",
         q.repr
     );
@@ -402,7 +407,7 @@ TypeOK == clock \in [1..3 -> 0..255]
         .find(|v| v.name == "clock")
         .unwrap();
     assert!(
-        clock.bit_width.bits() > 11,
+        clock.bit_width().bits() > 11,
         "clock must not narrow to 0..5 through operator argument turn: {:?}",
         clock.repr
     );
@@ -431,7 +436,7 @@ TypeOK == f \in [1..3 -> 0..9]
         .find(|v| v.name == "f")
         .unwrap();
     assert!(
-        f_var.bit_width.bits() >= 10,
+        f_var.bit_width().bits() >= 10,
         "f must keep 0..9, not narrow to 0..5 via shifted LET scope: {:?}",
         f_var.repr
     );
@@ -460,7 +465,7 @@ TypeOK == f \in [1..3 -> 0..9]
         .find(|v| v.name == "f")
         .unwrap();
     assert!(
-        f_comma.bit_width.bits() >= 10,
+        f_comma.bit_width().bits() >= 10,
         "f must keep 0..9, not narrow to 0..5 via shifted comma-quantifier LET scope: {:?}",
         f_comma.repr
     );
@@ -493,7 +498,7 @@ Inv == \A p \in 1..3 : flag[p] = (clock[p] > 5 /\ clock[1] <= 5)
         .find(|v| v.name == "y")
         .unwrap();
     assert!(
-        y_var.bit_width.bits() > 0,
+        y_var.bit_width().bits() > 0,
         "y = 100 must remain reachable in layout: {:?}",
         y_var.repr
     );
@@ -566,7 +571,7 @@ TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
     // 2x2 Seq of 0..9 needs 4 bits per entry (22 bits total); wrongly narrowing f[2] would shrink
     // the shared element width below 4 bits
     assert!(
-        f_shadow.bit_width.bits() >= 20,
+        f_shadow.bit_width().bits() >= 20,
         "f[2] must keep 0..9, not narrow through shadowed q in DOMAIN f[p]: {:?}",
         f_shadow.repr
     );
@@ -599,7 +604,7 @@ TypeOK == clock \in [1..3 -> 0..9]
         .unwrap();
     // clock[2] and clock[3] still reach 9 (4 bits each), plus clock[1] <= 5 (3 bits) => >= 11
     assert!(
-        clock_var.bit_width.bits() >= 11,
+        clock_var.bit_width().bits() >= 11,
         "clock[2..3] must keep 0..9 across comma quantifiers and operator calls: {:?}",
         clock_var.repr
     );
@@ -632,10 +637,10 @@ TypeOK == f \in [1..2 -> [1..2 -> 0..9]]
         .find(|v| v.name == "f")
         .unwrap();
     assert!(
-        f_narrow.bit_width.bits() < f_shadow.bit_width.bits(),
+        f_narrow.bit_width().bits() < f_shadow.bit_width().bits(),
         "f must narrow strictly more when inner DOMAIN f[p] refers to the same outer p ({} bits) than when shadowed by q ({} bits): narrow={:?}, shadow={:?}",
-        f_narrow.bit_width.bits(),
-        f_shadow.bit_width.bits(),
+        f_narrow.bit_width().bits(),
+        f_shadow.bit_width().bits(),
         f_narrow.repr,
         f_shadow.repr
     );

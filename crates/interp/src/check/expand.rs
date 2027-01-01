@@ -9,15 +9,15 @@ use warpspec_abi::wire::claim;
 use crate::action::{Sink, Succ, enumerate_named, generation_result};
 use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
-use crate::eval::{Ctx, St};
+use crate::eval::{Ctx, SearchClosures, St};
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::{AtomFault, Expansion, StepRow};
 use crate::memory::BudgetedVec;
-use crate::par::{self, Carried, Judging, ParPool};
+use crate::par::{self, Handoff, Judging, ParPool};
 use crate::value::Value;
 
-use crate::check::failure::{At, Broken, Failure};
+use crate::check::failure::{At, Broken, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks, InModel};
 use crate::check::limits::Progress;
 use crate::check::parallel::{ParStep, Window};
@@ -26,8 +26,8 @@ use crate::check::recovery::render::Head;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
-use crate::check::store::Admitted;
-use crate::check::verdict::{CheckError, NextCause, PropertyKind, Raised, Replay, Verdict};
+use crate::check::store::{Admitted, kept_state};
+use crate::check::verdict::{CheckError, NextCause, Raised, Replay, Verdict};
 use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -67,6 +67,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut pool: Option<ParPool> =
             init_pool.filter(|p| par_eligible && p.base_ranked == self.prog.interner.ranked());
 
+        let mut closures = SearchClosures::of(m);
         while !level.is_empty() && m.search.queue.get() == crate::eval::Queue::Running {
             depth += 1;
             self.stats.expanded(level.len());
@@ -74,14 +75,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
 
             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
             if use_par && pool.is_none() {
-                pool = ParPool::new(
-                    self.m,
-                    self.prog,
-                    &self.perms,
-                    &self.limits,
-                    self.m.deadline(),
-                    Carried::of(self.live.as_ref()),
-                );
+                // a plan no worker can hold leaves every level to this thread
+                let handoff = Handoff::of(self.m, self.props, &self.perms, self.live.as_ref());
+                pool = handoff.ok().and_then(|handoff| {
+                    ParPool::new(self.m, self.prog, handoff, &self.limits, self.m.deadline())
+                });
                 if pool.is_none() {
                     par_eligible = false;
                 }
@@ -118,6 +116,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     let queue = (level.len() - at + next_level.len()) as u64;
                     progress(self.counts(depth, queue, 1));
                 }
+                self.collect_closures(&mut closures)?;
                 if let Some(done) =
                     self.expand_parent_seq(at, level.len(), i, depth, &mut buf, &mut next_level)?
                 {
@@ -716,14 +715,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 g.admit_state(self.m, to, &self.nodes[to as usize].state, false)?;
             }
             // equal values can expose different representations through DOMAIN and ToString
-            let concrete = g.view
-                || (matches!(went, Went::Seen(_))
-                    && !State::Held(t)
-                        .values()
-                        .zip(self.nodes[to as usize].state.iter())
-                        .all(|(a, b)| a.identical(b)));
-            let ahead = StepRow::default();
-            g.edge(self.m, i, to, act.label(), concrete.then(eff_list), ahead)?;
+            let kept = &self.nodes[to as usize].state;
+            let reached = match (&went, g.view) {
+                // the graph of views reads the state its step reached, this one
+                (Went::Kept(_), true) => Some(kept.clone()),
+                (Went::Seen(_), true) => Some(kept_state(&eff_list(), self.m.budget())?),
+                (Went::Seen(_), false) => {
+                    let mut pairs = State::Held(t).values().zip(kept.iter());
+                    let alike = pairs.all(|(a, b)| a.identical(b));
+                    (!alike).then(eff_list)
+                }
+                (Went::Kept(_) | Went::Pruned | Went::VerifiedRepeat(_), _) => None,
+            };
+            g.edge(self.m, i, to, act.label(), reached, StepRow::default())?;
         }
         if self.checks != Checks::Temporal {
             // TLC checks the invariants of a state it has not seen, then the PROPERTY's
@@ -733,7 +737,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     // Under --continue, TLC stops at the first false invariant of a successor
                     // (`CheckMode::Continue.invariant_scan`) and keeps exploring
                     let scan = CheckMode::Continue.invariant_scan(false);
-                    for (k, inv) in self.props.invariants.iter().enumerate() {
+                    for (k, inv) in self.props.invariants.ordered() {
                         let _level = self.m.at_level(depth);
                         let name = &inv.name;
                         match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, eff_st)) {
@@ -801,7 +805,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             };
             let prop_res = self.action_properties(s, eff_st, depth - 1).map(|opt| {
                 opt.map(|(k, breach)| match breach {
-                    Breach::False => Failure::Property(PropertyKind::Action, k, at(&went)),
+                    Breach::False => Failure::Property(FailedPart::Action(k), at(&went)),
                     Breach::Error { message, raised } => Failure::ActionPropertyError {
                         k,
                         at: at(&went),

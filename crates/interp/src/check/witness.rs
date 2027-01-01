@@ -18,6 +18,7 @@ use crate::eval::Machine;
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::{Expansion, Plan};
+use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
 use crate::check::failure::Failure;
@@ -909,7 +910,7 @@ pub(super) trait Evidence: Sized {
     ) -> R<()>;
 
     /// Checks that invariant `index` is the next one the search went past
-    fn violation(&mut self, index: usize, name: &str) -> R<ContinueStep>;
+    fn violation(&mut self, index: Ordinal<Invariant>, name: &str) -> R<ContinueStep>;
 
     /// What the search made of successor `at` of the failing step, which is `t`
     fn standing(&self, b: crate::value::Budget<'_>, at: u64, t: &List<Value>) -> R<RowStanding>;
@@ -1015,7 +1016,7 @@ impl Evidence for Live {
     }
 
     #[inline]
-    fn violation(&mut self, _: usize, _: &str) -> R<ContinueStep> {
+    fn violation(&mut self, _: Ordinal<Invariant>, _: &str) -> R<ContinueStep> {
         Ok(ContinueStep(()))
     }
 

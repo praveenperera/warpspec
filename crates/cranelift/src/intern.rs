@@ -10,16 +10,20 @@
 //! thread that runs the model: it never moves a value once interned, so reads take no lock
 //! (`warpspec_intern::arena`)
 
+mod memo;
+use memo::{Literal, Part};
 use std::sync::Arc;
 
 use warpspec_intern::compiled::{CompiledArena, Seed};
-use warpspec_intern::{ArenaConfig, InternArena, RestoreError, Unanswered, gm};
+use warpspec_intern::{
+    ArenaConfig, CheckpointError, InternArena, RestoreError, Snapshot, Unanswered, gm,
+};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet, Ty};
 
 /// A model's arena, with the sets it tests lazily and its SYMMETRY's permutations
 pub struct Arena {
-    inner: CompiledArena,
+    inner: Arc<CompiledArena>,
 }
 
 impl Arena {
@@ -31,7 +35,7 @@ impl Arena {
     /// Use the same bounded layout as the generator that assigned the seed ids
     pub fn with_config(i: &Intern, config: ArenaConfig) -> Arc<Arena> {
         Arc::new(Arena {
-            inner: CompiledArena::with_config(
+            inner: Arc::new(CompiledArena::with_config(
                 Seed {
                     order: i.order.clone(),
                     steps: i.seed.clone(),
@@ -40,7 +44,7 @@ impl Arena {
                     perms: i.perms.clone(),
                 },
                 config,
-            ),
+            )),
         })
     }
 
@@ -50,9 +54,9 @@ impl Arena {
         self.inner.get()
     }
 
-    /// The arena's contents, for a checkpoint
-    pub fn export(&self) -> Vec<u8> {
-        self.inner.export()
+    /// The arena's contents, for a checkpoint ([`CompiledArena::checkpoint`])
+    pub fn checkpoint(&self) -> Result<Snapshot, CheckpointError> {
+        self.inner.checkpoint()
     }
 
     /// Restores a checkpoint's arena; fails once the model has used its own
@@ -121,56 +125,6 @@ impl Arena {
     }
 }
 
-/// `f`'s trampoline
-fn tramp(f: ArenaFn) -> Tramp {
-    match f {
-        ArenaFn::Boolean => boolean,
-        ArenaFn::Int => int,
-        ArenaFn::Interval => interval,
-        ArenaFn::GetInt => get_int,
-        ArenaFn::GetBool => get_bool,
-        ArenaFn::IsABag => is_a_bag,
-        ArenaFn::Eq => eq,
-        ArenaFn::Mem => mem,
-        ArenaFn::Union => union,
-        ArenaFn::Inter => inter,
-        ArenaFn::Diff => diff,
-        ArenaFn::Subseteq => subseteq,
-        ArenaFn::Card => card,
-        ArenaFn::BigUnion => big_union,
-        ArenaFn::Powerset => powerset,
-        ArenaFn::Len => len,
-        ArenaFn::Head => head,
-        ArenaFn::Tail => tail,
-        ArenaFn::Append => append,
-        ArenaFn::Concat => concat,
-        ArenaFn::Subseq => subseq,
-        ArenaFn::IsTuple => is_tuple,
-        ArenaFn::Apply => apply,
-        ArenaFn::Field => field,
-        ArenaFn::Except => except,
-        ArenaFn::Range => range,
-        ArenaFn::Domain => domain,
-        ArenaFn::FuncMerge => func_merge,
-        ArenaFn::Single => single,
-        ArenaFn::MemLazy => mem_lazy,
-        ArenaFn::SubseteqLazy => subseteq_lazy,
-        ArenaFn::Permute => permute,
-        ArenaFn::OrbitOk => orbit_ok,
-        ArenaFn::SymLess => sym_less,
-        ArenaFn::Members => members,
-        ArenaFn::Elems => elems,
-        ArenaFn::At => at,
-        ArenaFn::VecNew => vec_new,
-        ArenaFn::VecPush => vec_push,
-        ArenaFn::VecPush2 => vec_push2,
-        ArenaFn::SetOfVec => set_of_vec,
-        ArenaFn::SeqOfVec => seq_of_vec,
-        ArenaFn::RecOfVec => rec_of_vec,
-        ArenaFn::FunOfVec => fun_of_vec,
-    }
-}
-
 fn lazy(l: &LazySet) -> gm::Lazy {
     let b = |l: &LazySet| Box::new(lazy(l));
     match l {
@@ -214,60 +168,68 @@ fn pack_slice(((_, n), ok): ((u32, u64), bool)) -> u64 {
 
 /// The trampolines, each over the model's arena `a` and its arguments `x`, `y`, `z`
 macro_rules! tramps {
-    ($($name:ident |$a:ident, $x:ident, $y:ident, $z:ident| $body:expr;)*) => {$(
+    ($($variant:ident => $name:ident $([$cached:ident])? |$a:ident, $x:ident, $y:ident, $z:ident| $body:expr;)*) => {
+        fn tramp(f: ArenaFn) -> Tramp {
+            match f { $(ArenaFn::$variant => $name,)* }
+        }
+        $(
         #[allow(unused_variables)]
         extern "C" fn $name(ctx: *const Arena, $x: u64, $y: u64, $z: u64) -> u64 {
             // SAFETY: compiled code passes the Arena it was compiled against, which the
             // compiled model keeps alive
             let $a = unsafe { &(*ctx).inner };
-            $body
+            tramps!(@call $([$cached])? $variant, $a, [$x, $y, $z], $body)
         }
     )*};
+    (@call [memo] $variant:ident, $arena:ident, $args:expr, $body:expr) => {
+        memo::call($arena, ArenaFn::$variant, $args, || $body)
+    };
+    (@call $variant:ident, $arena:ident, $args:expr, $body:expr) => { $body };
 }
 
 tramps! {
-    boolean |a, x, y, z| u64::from(a.boolean(x != 0));
-    int |a, x, y, z| pack_h(a.int(x as i64));
-    interval |a, x, y, z| pack_h(a.interval(x as i64, y as i64));
-    get_int |a, x, y, z| pack_i(a.get_int(x as u32));
-    get_bool |a, x, y, z| pack_b(a.get_bool(x as u32));
-    is_a_bag |a, x, y, z| pack_b(a.is_a_bag(x as u32));
-    eq |a, x, y, z| pack_b(a.eq(x as u32, y as u32));
-    mem |a, x, y, z| pack_b(a.mem(x as u32, y as u32));
-    union |a, x, y, z| pack_h(a.union(x as u32, y as u32));
-    inter |a, x, y, z| pack_h(a.inter(x as u32, y as u32));
-    diff |a, x, y, z| pack_h(a.diff(x as u32, y as u32));
-    subseteq |a, x, y, z| pack_b(a.subseteq(x as u32, y as u32));
-    card |a, x, y, z| pack_i(a.card(x as u32));
-    big_union |a, x, y, z| pack_h(a.big_union(x as u32));
-    powerset |a, x, y, z| pack_h(a.powerset(x as u32));
-    len |a, x, y, z| pack_i(a.len(x as u32));
-    head |a, x, y, z| pack_h(a.head(x as u32));
-    tail |a, x, y, z| pack_h(a.tail(x as u32));
-    append |a, x, y, z| pack_h(a.append(x as u32, y as u32));
-    concat |a, x, y, z| pack_h(a.concat(x as u32, y as u32));
-    subseq |a, x, y, z| pack_h(a.subseq(x as u32, y as i64, z as i64));
-    is_tuple |a, x, y, z| u64::from(a.is_tuple(x as u32, y));
-    apply |a, x, y, z| pack_h(a.apply(x as u32, y as u32));
-    field |a, x, y, z| pack_h(a.field(x as u32, y as u32));
-    except |a, x, y, z| pack_h(a.except(x as u32, y as u32, z as u32));
-    range |a, x, y, z| pack_h(a.range(x as u32));
-    domain |a, x, y, z| pack_h(a.domain(x as u32));
-    func_merge |a, x, y, z| pack_h(a.func_merge(x as u32, y as u32));
-    single |a, x, y, z| pack_h(a.single(x as u32, y as u32));
-    mem_lazy |a, x, y, z| pack_b(a.mem_lazy(x as u32, y as u32));
-    subseteq_lazy |a, x, y, z| pack_b(a.subseteq_lazy(x as u32, y as u32));
-    permute |a, x, y, z| u64::from(a.permute(x as u32, y as u32));
-    orbit_ok |a, x, y, z| pack_b(a.orbit_ok(x as u32));
-    sym_less |a, x, y, z| u64::from(a.sym_less(x as u32, y as u32));
-    members |a, x, y, z| pack_slice(a.members(x as u32));
-    elems |a, x, y, z| pack_slice(a.elems(x as u32));
-    at |a, x, y, z| u64::from(a.at(x as u32, y));
-    vec_new |a, x, y, z| a.vec_new();
-    vec_push |a, x, y, z| { a.vec_push(x, y as u32); 0 };
-    vec_push2 |a, x, y, z| { a.vec_push2(x, y as u32, z as u32); 0 };
-    set_of_vec |a, x, y, z| pack_h(a.set_of_vec(x));
-    seq_of_vec |a, x, y, z| pack_h(a.seq_of_vec(x));
-    rec_of_vec |a, x, y, z| pack_h(a.rec_of_vec(x));
-    fun_of_vec |a, x, y, z| pack_h(a.fun_of_vec(x));
+    Boolean => boolean |a, x, y, z| u64::from(a.boolean(x != 0));
+    Int => int [memo] |a, x, y, z| pack_h(a.int(x as i64));
+    Interval => interval |a, x, y, z| pack_h(a.interval(x as i64, y as i64));
+    GetInt => get_int [memo] |a, x, y, z| pack_i(a.get_int(x as u32));
+    GetBool => get_bool |a, x, y, z| pack_b(a.get_bool(x as u32));
+    IsABag => is_a_bag |a, x, y, z| pack_b(a.is_a_bag(x as u32));
+    Eq => eq [memo] |a, x, y, z| pack_b(a.eq(x as u32, y as u32));
+    Mem => mem [memo] |a, x, y, z| pack_b(a.mem(x as u32, y as u32));
+    Union => union |a, x, y, z| pack_h(a.union(x as u32, y as u32));
+    Inter => inter |a, x, y, z| pack_h(a.inter(x as u32, y as u32));
+    Diff => diff [memo] |a, x, y, z| pack_h(a.diff(x as u32, y as u32));
+    Subseteq => subseteq |a, x, y, z| pack_b(a.subseteq(x as u32, y as u32));
+    Card => card |a, x, y, z| pack_i(a.card(x as u32));
+    BigUnion => big_union |a, x, y, z| pack_h(a.big_union(x as u32));
+    Powerset => powerset |a, x, y, z| pack_h(a.powerset(x as u32));
+    Len => len |a, x, y, z| pack_i(a.len(x as u32));
+    Head => head |a, x, y, z| pack_h(a.head(x as u32));
+    Tail => tail |a, x, y, z| pack_h(a.tail(x as u32));
+    Append => append [memo] |a, x, y, z| pack_h(a.append(x as u32, y as u32));
+    Concat => concat |a, x, y, z| pack_h(a.concat(x as u32, y as u32));
+    Subseq => subseq |a, x, y, z| pack_h(a.subseq(x as u32, y as i64, z as i64));
+    IsTuple => is_tuple |a, x, y, z| u64::from(a.is_tuple(x as u32, y));
+    Apply => apply [memo] |a, x, y, z| pack_h(a.apply(x as u32, y as u32));
+    Field => field [memo] |a, x, y, z| pack_h(a.field(x as u32, y as u32));
+    Except => except [memo] |a, x, y, z| pack_h(a.except(x as u32, y as u32, z as u32));
+    Range => range |a, x, y, z| pack_h(a.range(x as u32));
+    Domain => domain [memo] |a, x, y, z| pack_h(a.domain(x as u32));
+    FuncMerge => func_merge |a, x, y, z| pack_h(a.func_merge(x as u32, y as u32));
+    Single => single |a, x, y, z| pack_h(a.single(x as u32, y as u32));
+    MemLazy => mem_lazy [memo] |a, x, y, z| pack_b(a.mem_lazy(x as u32, y as u32));
+    SubseteqLazy => subseteq_lazy |a, x, y, z| pack_b(a.subseteq_lazy(x as u32, y as u32));
+    Permute => permute |a, x, y, z| u64::from(a.permute(x as u32, y as u32));
+    OrbitOk => orbit_ok |a, x, y, z| pack_b(a.orbit_ok(x as u32));
+    SymLess => sym_less |a, x, y, z| u64::from(a.sym_less(x as u32, y as u32));
+    Members => members |a, x, y, z| pack_slice(a.members(x as u32));
+    Elems => elems |a, x, y, z| pack_slice(a.elems(x as u32));
+    At => at |a, x, y, z| u64::from(a.at(x as u32, y));
+    VecNew => vec_new |a, x, y, z| memo::begin();
+    VecPush => vec_push |a, x, y, z| { memo::push(x, Part::One(y as u32)); 0 };
+    VecPush2 => vec_push2 |a, x, y, z| { memo::push(x, Part::Pair(y as u32, z as u32)); 0 };
+    SetOfVec => set_of_vec |a, x, y, z| pack_h(Literal::Set.finish(a, x));
+    SeqOfVec => seq_of_vec |a, x, y, z| pack_h(Literal::Sequence.finish(a, x));
+    RecOfVec => rec_of_vec |a, x, y, z| pack_h(Literal::Record.finish(a, x));
+    FunOfVec => fun_of_vec |a, x, y, z| pack_h(Literal::Function.finish(a, x));
 }

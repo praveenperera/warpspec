@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use crate::analysis::{Bounds, Division, Shift, Trap, bits_of};
 use crate::cpu::RuntimeHooks;
 use crate::ir::{
     ArenaFn, Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
@@ -1066,8 +1067,8 @@ pub(crate) fn binary(op: BinOp, a: Value, b: Value) -> R<Value> {
             _ => return malformed(format!("{op:?} of bools")),
         })),
         (Value::Int(i, x), Value::Int(j, y)) => {
-            if matches!(op, BinOp::Shl | BinOp::Shr) {
-                return Ok(shift(op == BinOp::Shr, i, x, y));
+            if let Some(shift) = Shift::of_binary(op, i) {
+                return Ok(Value::int(i, shift.apply(x, y)));
             }
             if i != j {
                 return malformed(format!("{op:?} of a {i:?} and a {j:?}"));
@@ -1202,9 +1203,9 @@ fn child(v: &Value, k: usize) -> R<&Value> {
 /// Index `x` of type `i` into an array of `n`. A u128 above i128::MAX is negative here, as its
 /// twin, and so out of range as its value is
 fn bounded((i, x): (Int, i128), n: usize) -> R<usize> {
-    match usize::try_from(x) {
-        Ok(k) if k < n => Ok(k),
-        _ => {
+    match Bounds(n as u64).position(x) {
+        Some(k) => Ok(k as usize),
+        None => {
             let shown = match i {
                 Int::U128 => (x as u128).to_string(),
                 _ => x.to_string(),
@@ -1260,64 +1261,29 @@ fn compare(a: &Value, b: &Value) -> R<std::cmp::Ordering> {
     })
 }
 
-/// The bits of `x` of type `i`, zero-extended
-fn ubits(i: Int, x: i128) -> u128 {
-    let u = x as u128;
-    if i.bits() == 128 {
-        u
-    } else {
-        u & ((1u128 << i.bits()) - 1)
+impl From<Trap> for Error {
+    fn from(trap: Trap) -> Self {
+        Self::Panic(trap.to_string())
     }
-}
-
-/// `x << n` or `x >> n` for `x` of type `i`, the amount (of any integer type) masked to the
-/// width as Rust's release builds mask it
-fn shift(right: bool, i: Int, x: i128, n: i128) -> Value {
-    let n = (n as u32) & (i.bits() - 1);
-    let v = if !right {
-        x.wrapping_shl(n)
-    } else if i.signed() {
-        x >> n
-    } else {
-        (ubits(i, x) >> n) as i128
-    };
-    Value::int(i, v)
 }
 
 /// Integer `x op y`, both of type `i`
 fn arith(op: BinOp, i: Int, x: i128, y: i128) -> R<Value> {
+    if let Some(division) = Division::of_binary(op, i) {
+        return Ok(Value::int(i, division.apply(x, y)?));
+    }
     Ok(Value::int(
         i,
         match op {
             BinOp::Add => x.wrapping_add(y),
             BinOp::Sub => x.wrapping_sub(y),
             BinOp::Mul => x.wrapping_mul(y),
-            BinOp::Div | BinOp::Rem => {
-                divisible(i, x, y)?;
-                match (op, i.signed()) {
-                    (BinOp::Div, true) => x / y,
-                    (BinOp::Div, false) => (ubits(i, x) / ubits(i, y)) as i128,
-                    (_, true) => x % y,
-                    (_, false) => (ubits(i, x) % ubits(i, y)) as i128,
-                }
-            }
             BinOp::BitAnd => x & y,
             BinOp::BitOr => x | y,
             BinOp::BitXor => x ^ y,
             _ => return malformed(format!("{op:?} of integers")),
         },
     ))
-}
-
-/// What Rust panics on before it divides `x` by `y`, even in a release build
-fn divisible(i: Int, x: i128, y: i128) -> R<()> {
-    if y == 0 {
-        return Err(Error::Panic("attempt to divide by zero".into()));
-    }
-    if i.signed() && y == -1 && x == i.min() {
-        return Err(Error::Panic("attempt to divide with overflow".into()));
-    }
-    Ok(())
 }
 
 /// An intrinsic of `args`, as a run computes it
@@ -1329,15 +1295,7 @@ pub(crate) fn intrinsic(k: Intrinsic, args: &[Value]) -> R<Value> {
                 .ok_or_else(|| Error::Malformed(format!("{k:?} of {a:?}")))
         })
         .collect::<R<_>>()?;
-    let arity = match k {
-        Intrinsic::Abs
-        | Intrinsic::CountOnes
-        | Intrinsic::TrailingZeros
-        | Intrinsic::LeadingZeros
-        | Intrinsic::ReverseBits => 1,
-        _ => 2,
-    };
-    if ints.len() != arity {
+    if ints.len() != k.arity() {
         return malformed(format!("{k:?} with {} arguments", ints.len()));
     }
     let (i, x) = ints[0];
@@ -1349,39 +1307,21 @@ pub(crate) fn intrinsic(k: Intrinsic, args: &[Value]) -> R<Value> {
         Ok(y)
     };
     let count = |n: u32| Value::Int(Int::U32, i128::from(n));
+    if let Some(shift) = Shift::of_intrinsic(k, i) {
+        let (j, n) = ints[1];
+        if j != Int::U32 {
+            return malformed(format!("{k:?} by a {j:?}"));
+        }
+        return Ok(Value::int(i, shift.apply(x, n)));
+    }
+    if let Some(division) = Division::of_intrinsic(k, i) {
+        return Ok(Value::int(i, division.apply(x, same()?)?));
+    }
     Ok(match k {
-        Intrinsic::WrappingShl | Intrinsic::WrappingShr => {
-            let (j, n) = ints[1];
-            if j != Int::U32 {
-                return malformed(format!("{k:?} by a {j:?}"));
-            }
-            shift(k == Intrinsic::WrappingShr, i, x, n)
-        }
-        Intrinsic::DivEuclid | Intrinsic::RemEuclid => {
-            let y = same()?;
-            divisible(i, x, y)?;
-            if !i.signed() {
-                let (a, b) = (ubits(i, x), ubits(i, y));
-                let v = if k == Intrinsic::DivEuclid {
-                    a / b
-                } else {
-                    a % b
-                };
-                return Ok(Value::int(i, v as i128));
-            }
-            let (q, r) = (x / y, x % y);
-            Value::int(
-                i,
-                match (k, r < 0) {
-                    (Intrinsic::DivEuclid, true) if y > 0 => q - 1,
-                    (Intrinsic::DivEuclid, true) => q + 1,
-                    (Intrinsic::DivEuclid, false) => q,
-                    // |y| may be i128::MIN, so the sum wraps, as Rust's does
-                    (_, true) => r.wrapping_add(y.wrapping_abs()),
-                    (_, false) => r,
-                },
-            )
-        }
+        Intrinsic::WrappingShl
+        | Intrinsic::WrappingShr
+        | Intrinsic::DivEuclid
+        | Intrinsic::RemEuclid => unreachable!("handled above"),
         Intrinsic::Min | Intrinsic::Max => {
             let y = same()?;
             let pick_y = if k == Intrinsic::Min {
@@ -1397,13 +1337,14 @@ pub(crate) fn intrinsic(k: Intrinsic, args: &[Value]) -> R<Value> {
             }
             Value::int(i, x.wrapping_abs())
         }
-        Intrinsic::CountOnes => count(ubits(i, x).count_ones()),
-        Intrinsic::TrailingZeros => count(ubits(i, x).trailing_zeros().min(i.bits())),
-        Intrinsic::LeadingZeros => count(ubits(i, x).leading_zeros() - (128 - i.bits())),
+        Intrinsic::CountOnes => count(bits_of(i, x).count_ones()),
+        Intrinsic::TrailingZeros => count(bits_of(i, x).trailing_zeros().min(i.bits())),
+        Intrinsic::LeadingZeros => count(bits_of(i, x).leading_zeros() - (128 - i.bits())),
         // reversing all 128 bits leaves the width's reversal in its top bits
-        Intrinsic::ReverseBits => {
-            Value::int(i, (ubits(i, x).reverse_bits() >> (128 - i.bits())) as i128)
-        }
+        Intrinsic::ReverseBits => Value::int(
+            i,
+            (bits_of(i, x).reverse_bits() >> (128 - i.bits())) as i128,
+        ),
     })
 }
 

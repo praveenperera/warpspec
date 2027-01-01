@@ -26,7 +26,7 @@ use std::time::Instant;
 use crate::eval::Machine;
 use crate::finalize::{Finalized, Finalizers, finish_search};
 use crate::load::Program;
-use crate::startup::{Begun, run_startup};
+use crate::startup::{Begun, StartupMode, run_startup};
 use crate::value::Cutoff;
 
 pub use crate::memory::MemoryLimit;
@@ -172,7 +172,7 @@ fn run_with<'a, F: FnMut(Progress)>(
             finalized,
         ))
     };
-    let started = match run_startup(m, notes)? {
+    let started = match run_startup(m, StartupMode::Search, notes)? {
         Begun::Searching(started) => *started,
         Begun::Settled {
             verdict,
@@ -196,4 +196,41 @@ fn run_with<'a, F: FnMut(Progress)>(
         .map(|ending| finish_search(m, &found.0, &found.1, ending))
         .transpose()?;
     Ok((found, finalized))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::{LoadMode, Options, load};
+    use std::path::Path;
+
+    /// Next and eight invariants each make a function a state, and no state keeps one
+    #[test]
+    fn a_serial_search_holds_a_bounded_number_of_closures() {
+        let sentinel = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/sentinel");
+        let prog = load(
+            &sentinel.join("Closures.tla"),
+            &sentinel.join("Closures2000.cfg"),
+            &Options::default(),
+            LoadMode::Bfs,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let quiet = |_: &PrintLog, _: Option<&UnderSymmetry>| |_: Progress| {};
+        let (found, _) = run_with(&m, &prog, Limits::default(), &mut Vec::new(), quiet).unwrap();
+        assert_eq!(found.0, Verdict::Passed);
+        let stats = &found.1;
+        assert_eq!(
+            (stats.generated, stats.distinct, stats.depth),
+            (2001, 2001, 2001)
+        );
+        let held = m.lazy.funs.borrow().len();
+        assert!(held <= 256 + 8, "{held} functions held after 2001 states");
+    }
 }

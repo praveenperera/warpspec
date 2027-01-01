@@ -1,3 +1,5 @@
+excessive-nesting-threshold = 8
+
 # listing a filter does not affect its identity
 # runtime atoms have fixed ranks. Staged names use the generation and text for
 # identity, and NameRanks refuses a rank that would invalidate an earlier sort

@@ -2,7 +2,11 @@
 
 import io
 import json
+import os
 import re
+import statistics
+import subprocess
+import sys
 import tomllib
 import unittest
 import tempfile
@@ -11,6 +15,302 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import ci_tests as ci
+
+
+def binary(suite: str, names: list[str]) -> ci.TestBinary:
+    return ci.TestBinary(suite, Path("test-binary"), names)
+
+
+class FastLocal(unittest.TestCase):
+    def test_empty_regression_filter_is_a_failure(self):
+        checks = list(ci.impact({"tests/check.rs"}))
+        with patch.object(ci, "libtest_results", return_value=(0, [(0, 0, 0, 211)])) as run, \
+                redirect_stderr(io.StringIO()) as log, patch.dict(os.environ, GITHUB_ACTIONS="false"):
+            self.assertFalse(ci.run_checks([checks[-1]]))
+        self.assertIn("no tests passed for tests/check", log.getvalue())
+        self.assertIn("--exact", run.call_args.args[0])
+
+    def test_exact_packages_targets_and_filters(self):
+        checks = list(ci.impact({
+            "crates/gen/src/pipeline/specialize.rs", "crates/gen/src/pipeline/specialize/env.rs",
+            "crates/interp/src/eval/closures.rs", "tests/soundness_audit/lazy_apply/stored.rs",
+            "crates/host/tests/chaos.rs", "tests/soundness_audit/membership.rs", "scripts/check.py",
+        }))
+        self.assertEqual([c.name for c in checks[:3]], ["scripts", "check-arch", "check-internal-ids"])
+        self.assertEqual([c.owner for c in checks if c.name == "clippy"],
+                         ["crates/gen", "crates/host/tests/chaos", "crates/interp", "tests/soundness_audit"])
+        tests = [c.command for c in checks if c.name == "test"]
+        self.assertEqual([cmd[cmd.index("-p") + 1:] for cmd in tests], [
+            ("warpspec-gen", "--lib", "--", "pipeline::specialize::"),
+            ("warpspec-host", "--test", "chaos", "--features", "dynamic,lean", "--"),
+            ("warpspec-interp", "--lib", "--", "eval::", "closure"),
+        ])
+        self.assertEqual([c.command[2:] for c in checks if c.name == "audit"],
+                         [("audit-modules", "lazy_apply", "membership")])
+
+    def test_real_diff_includes_index_worktree_and_untracked_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            ci.git("init", "-q", "-b", "master")
+            for name in ("staged", "unstaged", "changed"):
+                (ci.ROOT / name).write_text("before")
+            ci.git("add", ".")
+            commit = ("-c", "user.name=Praveen Perera", "-c", "user.email=praveen@avencera.com",
+                      "commit", "--no-gpg-sign", "-qm")
+            ci.git(*commit, "Add inputs")
+            base = ci.head()
+            (ci.ROOT / "changed").write_text("after")
+            ci.git("add", "changed")
+            ci.git(*commit, "Change one input")
+            (ci.ROOT / "staged").write_text("after")
+            ci.git("add", "staged")
+            (ci.ROOT / "unstaged").write_text("after")
+            extra = ci.ROOT / "new file"
+            extra.write_text("1")
+            paths, key = ci.snapshot(base)
+            self.assertEqual(paths, {"changed", "staged", "unstaged", "new file"})
+            extra.write_text("2")
+            self.assertNotEqual(ci.snapshot(base)[1], key)
+
+    def test_only_success_is_reused_and_force_invalidates_a_previous_pass(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CARGO_TARGET_DIR=tmp), \
+                patch.object(ci, "snapshot", return_value=({"README.md"}, "tree")) as tree, \
+                patch.object(ci.subprocess, "check_output", return_value=b"version") as version, \
+                patch.object(ci, "run_checks", return_value=True) as run, \
+                redirect_stdout(io.StringIO()) as output:
+            ci.main(["fast-local"])
+            ci.main(["fast-local"])
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("reused (unchanged)", output.getvalue())
+            tree.return_value = ({"README.md"}, "different")
+            ci.main(["fast-local"])
+            version.return_value = b"new version"
+            ci.main(["fast-local"])
+            ci.main(["fast-local", "--paths", "scripts/ci_tests.py"])
+            self.assertEqual(run.call_count, 8)
+            run.side_effect = [True, False]
+            with self.assertRaises(SystemExit):
+                ci.main(["fast-local", "--force", "--paths", "scripts/ci_tests.py"])
+            run.side_effect = None
+            ci.main(["fast-local", "--paths", "scripts/ci_tests.py"])
+            self.assertEqual(run.call_count, 12)
+            self.assertEqual(output.getvalue().count("reused (unchanged)"), 1)
+
+    def test_failure_is_visible_before_next_check_and_does_not_cancel_it(self):
+        first = ci.Check("one", "crates/gen", ("fake", "a b"))
+        second = ci.Check("two", "scripts/", ("next",))
+        with redirect_stderr(io.StringIO()) as log, patch.dict(os.environ, GITHUB_ACTIONS="false"):
+            def execute(command, **kwargs):
+                if command == first.command:
+                    raise subprocess.CalledProcessError(7, command)
+                self.assertEqual(command, second.command)
+                self.assertEqual(json.loads(log.getvalue().splitlines()[1]), {
+                    "owner": "crates/gen", "check": "one", "repro": "fake 'a b'", "exit": 7,
+                })
+
+            with patch.object(subprocess, "run", side_effect=execute) as run:
+                self.assertFalse(ci.run_checks([first, second]))
+                self.assertEqual(run.call_count, 2)
+
+    def test_shard_failure_annotates_and_preserves_status(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()), patch.dict(os.environ, GITHUB_ACTIONS="true",
+                GITHUB_STEP_SUMMARY=str(Path(tmp) / "summary")), \
+                patch.object(ci, "run_shard", side_effect=SystemExit(9)):
+            with self.assertRaises(SystemExit) as status:
+                ci.entrypoint(["run", "soundness_audit", "7/18"])
+            self.assertIn("soundness_audit 7/18 --full", (Path(tmp) / "summary").read_text())
+            modules = Path(tmp) / "modules"
+            modules.write_text("membership\nvalue_order\n")
+            self.assertEqual(ci.ci_check(["affected-audit", str(modules), "2/3"]).command[2:],
+                             ("audit-modules", "membership", "value_order", "2/3", "--full"))
+        self.assertEqual(status.exception.code, 9)
+        self.assertIn("::error::", out.getvalue())
+        self.assertIn("tests/soundness_audit.rs", out.getvalue())
+        self.assertIn("python3 scripts/ci_tests.py run soundness_audit 7/18 --full", out.getvalue())
+
+    def test_platform_shell_failure_expands_the_reproduction_command(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        report = workflow.split("  REPORT_CHECK: |\n")[1].split("\n\n")[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            env = dict(os.environ, GITHUB_JOB="windows", GITHUB_STEP_SUMMARY=str(summary),
+                       CLI_TESTS_CORE_FAST="--test alias", SKIP_SLOW="--skip real_rustc")
+            command = "false warpspec-gen $CLI_TESTS_CORE_FAST -- $SKIP_SLOW"
+            result = subprocess.run(["bash", "-ec", report + "\n" + command], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("::error::", result.stdout)
+            self.assertIn("crates/gen", summary.read_text())
+            self.assertIn("false warpspec-gen --test alias -- --skip real_rustc", summary.read_text())
+
+
+
+class LocalAudit(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        env = patch.dict(os.environ, GITHUB_ACTIONS="false", WARPSPEC_ALLOW_LARGE_PR_AUDIT="",
+                         CARGO_TARGET_DIR=str(self.root), CARGO_BUILD_BUILD_DIR=str(self.root))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_concurrent_shards_keep_both_binaries_private(self) -> None:
+        # Stand in for Cargo and libtest. Neither job may start testing until
+        # both builds have written their CLI and identically named test binary.
+        cargo = self.root / "cargo"
+        cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+
+job = os.environ["JOB"]
+root = Path(os.environ["SYNC"])
+target = Path(os.environ["CARGO_TARGET_DIR"])
+assert target == Path(os.environ["CARGO_BUILD_BUILD_DIR"])
+cli = target / "warpspec"
+test = target / "soundness_audit-test"
+if Path(sys.argv[0]).name == "cargo":
+    assert "--no-run" in sys.argv and not (root / job).exists()
+    cli.write_text(job)
+    test.write_text(Path(__file__).read_text() + "\\n# " + job)
+    test.chmod(0o755)
+    (root / job).write_text(str(target))
+    for _ in range(500):
+        if (root / "one").exists() and (root / "two").exists():
+            break
+        time.sleep(0.01)
+    else:
+        raise RuntimeError("builds did not overlap")
+    print(json.dumps(dict(reason="compiler-artifact", executable=str(test),
+                          target=dict(name="soundness_audit", kind=["test"]))))
+else:
+    assert cli.read_text() == job and Path(__file__).read_text().endswith("# " + job)
+    if "--list" in sys.argv:
+        if "--ignored" not in sys.argv:
+            print("sample::one: test\\nsample::two: test")
+    else:
+        assert sys.argv[1:3] == ["--exact", "sample::" + job]
+        print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out")
+""")
+        cargo.chmod(0o755)
+        modules = self.root / "modules"
+        modules.write_text("sample\n")
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                   SYNC=str(self.root))
+        jobs = [subprocess.Popen(
+            [sys.executable, ci.__file__, "affected-audit", str(modules), f"{i}/2"],
+            env=dict(env, JOB=job), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) for i, job in enumerate(("one", "two"), 1)]
+        for job in jobs:
+            out, err = job.communicate(timeout=20)
+            self.assertEqual(job.returncode, 0, err)
+            self.assertIn("1 passed", out)
+        self.assertNotEqual((self.root / "one").read_text(), (self.root / "two").read_text())
+
+    def test_pre_push_rejects_large_selection_before_other_checks(self) -> None:
+        tests = binary("soundness_audit", [f"sample::t{i}" for i in range(201)])
+        with patch.object(ci, "cargo", return_value="sample\n"), \
+                patch.object(ci, "head", return_value="abc123"), \
+                patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run, \
+                patch.object(subprocess, "run") as checks, redirect_stderr(io.StringIO()) as log, \
+                self.assertRaises(SystemExit):
+            ci.main(["pre-push", "origin/master"])
+        self.assertIn("[sample]: 201 tests, ~", log.getvalue())
+        self.assertIn("audit-modules sample 1/2", log.getvalue())
+        checks.assert_not_called()
+        run.assert_not_called()
+        with patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run, \
+                redirect_stderr(io.StringIO()):
+            for shard in ("1/2", "2/2"):
+                ci.main(["audit-modules", "sample", shard])
+            parts = [call.args[1] for call in run.call_args_list]
+            self.assertEqual([len(part) for part in parts], [101, 100])
+            self.assertCountEqual(parts[0] + parts[1], tests.names)
+
+    def test_cap_boundary_outliers_and_overrides(self) -> None:
+        names = [f"sample::t{i}" for i in range(200)]
+        times = {names[0]: 600.0, "other::slow": 700.0, "sample::slow": 601.0}
+        with patch.object(ci, "load_timings", return_value=times), \
+                patch.object(ci, "listed", return_value=binary("soundness_audit", ["sample::slow"])), \
+                patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()) as log:
+            ci.preview_audit(names, False)
+            with self.assertRaises(SystemExit):
+                ci.main(["audit-modules", "sample"])
+            self.assertIn("~601s", log.getvalue())
+            self.assertIn("sample::slow", log.getvalue())
+            run.assert_not_called()
+            ci.main(["audit-modules", "sample", "--full"])
+            with patch.dict(os.environ, WARPSPEC_ALLOW_LARGE_PR_AUDIT="1"):
+                ci.main(["audit-modules", "sample"])
+            with patch.dict(os.environ, GITHUB_ACTIONS="true"):
+                ci.main(["audit-modules", "sample"])
+            self.assertEqual(run.call_count, 3)
+
+    def test_source_policy_precedes_even_selection(self) -> None:
+        source = self.root / "tests/soundness_audit.rs"
+        source.parent.mkdir()
+        with patch.object(ci, "ROOT", self.root), patch.object(ci, "cargo") as cargo, \
+                redirect_stderr(io.StringIO()):
+            for attr in ["#[ignore]", '#[ignore = "slow"]', "#[cfg_attr(unix, ignore)]"]:
+                source.write_text(attr)
+                with self.assertRaises(SystemExit):
+                    ci.main(["pre-push", "origin/master", "--full"])
+            cargo.assert_not_called()
+
+    def test_release_shard_locally_checks_its_own_tests_and_keeps_filters(self) -> None:
+        names = ["sample::slow", "other::fast"]
+        with patch.object(ci, "listed", return_value=binary("soundness_audit", names)), \
+                patch.object(ci, "load_timings", return_value={names[0]: 650, names[1]: 1}), \
+                patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
+            args = ["run", "soundness_audit", "1/18"]
+            with self.assertRaises(SystemExit):
+                ci.main(args)
+            with self.assertRaises(SystemExit):
+                ci.main([*args, "--full", "--", "--skip", names[0]])
+            run.assert_not_called()
+            ci.main([*args, "--full"])
+            ci.main(["run", "soundness_audit", "2/18"])
+            self.assertEqual([call.args[1] for call in run.call_args_list], [[n] for n in names])
+
+    def test_compiled_ignored_test_blocks_execution_even_with_override(self) -> None:
+        artifact = json.dumps({"reason": "compiler-artifact", "executable": "test-binary",
+                               "target": {"name": "soundness_audit", "kind": ["test"]}})
+        with patch.object(ci, "cargo", return_value=artifact) as build, \
+                patch.object(subprocess, "check_output", return_value="sample::t: test\n") as ls, \
+                patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()) as log, \
+                self.assertRaises(SystemExit):
+            ci.main(["audit-modules", "sample", "--full"])
+        build.assert_called_once()
+        self.assertIn("--ignored", ls.call_args.args[0])
+        self.assertIn("ignored soundness_audit tests: sample::t", log.getvalue())
+        run.assert_not_called()
+
+    def test_pre_push_reuses_listing_and_reports_only_success(self) -> None:
+        tests = binary("soundness_audit", ["sample::a", "other::b"])
+        with patch.object(ci, "cargo", return_value="sample\n"), \
+                patch.object(ci, "listed", return_value=tests) as listed, \
+                patch.object(subprocess, "run") as checks, \
+                patch.object(ci, "head", return_value="abc123"), \
+                patch.object(ci, "run_exact") as run, redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()):
+            ci.main(["pre-push", "origin/master"])
+            listed.assert_called_once()
+            checks.assert_called_once()
+            run.assert_called_once_with(tests, ["sample::a"], ["--test-threads=2"])
+            self.assertIn("Passed at abc123", out.getvalue())
+            run.side_effect = SystemExit(1)
+            with self.assertRaises(SystemExit):
+                ci.main(["pre-push", "origin/master"])
+            self.assertEqual(out.getvalue().count("Passed at"), 1)
+
+    def test_no_modules_does_not_build_and_changed_head_cannot_pass(self) -> None:
+        with patch.object(ci, "cargo", return_value=""), patch.object(ci, "listed") as listed, \
+                patch.object(ci, "head", side_effect=["before", "after"]), \
+                patch.object(subprocess, "run"), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ci.main(["pre-push", "origin/master"])
+        listed.assert_not_called()
+        self.assertEqual(out.getvalue(), "")
 
 
 class AuditReceipts(unittest.TestCase):
@@ -43,7 +343,96 @@ class AuditReceipts(unittest.TestCase):
                 summary("4")
 
 
+class Preflight(unittest.TestCase):
+    def test_duplicate_worker_is_rejected_before_emitting_the_matrix(self):
+        with patch.object(ci, "CRATE_JOBS", {"xtask": ("warpspec-gen",)}), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit):
+            ci.main(["matrix", "--include-soundness"])
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("duplicate job for xtask", err.getvalue())
+
+    def test_workflow_requires_preflight_and_every_job(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        preflight = workflow.split("\n  preflight:\n")[1].split("\n  choose-runner:\n")[0]
+        self.assertIn("runs-on: ubuntu-latest", preflight)
+        self.assertIn("run: python3 -m unittest discover -s scripts\n", preflight)
+        self.assertIn("run: python3 scripts/ci_tests.py validate\n", preflight)
+        self.assertNotIn("continue-on-error", preflight)
+        with patch.object(ci, "cargo") as cargo:
+            ci.main(["validate"])
+            cargo.assert_not_called()
+        for old, new in [
+            ("needs: [preflight, choose-runner", "needs: [choose-runner"),
+            ("needs: preflight", "needs: choose-runner"),
+            ("macos, windows, action]", "macos, action]"),
+            ("length == 11", "length == 10"),
+            ("fail-fast: false", "fail-fast: true"),
+            ("--skip real_rustc", "--skip real_rustc --skip slow"),
+            ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
+            ("if: always()\n", "if: success()\n"),
+        ]:
+            with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ci.validate_workflow(workflow.replace(old, new, 1))
+
+    def test_audit_skip_policy_includes_nested_modules_and_conditional_attributes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "soundness_audit.rs").touch()
+            (root / "tlc.rs").touch()
+            nested = root / "soundness_audit" / "nested" / "case.rs"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("#[cfg_attr(unix, allow(dead_code))]")
+            ci.validate_audit(root)
+            for attr in ["#[ignore]", '#[ignore = "slow"]', "#[cfg_attr(unix, ignore)]",
+                         '# [ cfg_attr( all(unix, test),\n ignore = "slow" ) ]']:
+                nested.write_text(attr)
+                with self.subTest(attr=attr), redirect_stderr(io.StringIO()) as err, \
+                        self.assertRaises(SystemExit):
+                    ci.validate_audit(root)
+                self.assertIn("case.rs", err.getvalue())
+
+
+class KaniPlan(unittest.TestCase):
+    def test_a_first_harness_gets_a_job_and_a_mention_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for crate, source in [("tableau", "mod proofs {\n    #[kani::proof]\n    fn f() {}\n}"),
+                                  ("gen", "// #[kani::proof]\nconst S: &str = \"kani::proof\";"),
+                                  ("sema", "#[kani::proof_for_contract(f)]\nfn g() {}")]:
+                (root / "crates" / crate / "proofs").mkdir(parents=True)
+                (root / "crates" / crate / "proofs/p.rs").write_text(source)
+                (root / "crates" / crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "warpspec-{crate}"\n')
+            with redirect_stdout(io.StringIO()) as out:
+                ci.kani_matrix(root)
+            self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
+                {"package": "warpspec-sema", "flags": ""},
+                {"package": "warpspec-tableau", "flags": "--no-default-features"}]})
+            (root / "crates/tableau/proofs/p.rs").unlink()
+            (root / "crates/sema/proofs/p.rs").unlink()
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ci.kani_matrix(root)
+
+    def test_every_harness_crate_starts_the_workflow(self):
+        workflow = (ci.ROOT / ".github/workflows/kani.yml").read_text()
+        crates = ci.kani_crates(ci.ROOT)
+        self.assertLessEqual({"abi", "gen", "gpu", "lir", "sema", "store", "trace", "value"},
+                             set(crates))
+        ci.validate_kani(crates, workflow)
+        for broken in [workflow.replace("      - 'crates/sema/**'\n", "", 1),
+                       workflow.replace("      - 'crates/sema/**'\n", "")]:
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ci.validate_kani(crates, broken)
+            self.assertIn("crates/sema", err.getvalue())
+
+
 class WindowsShards(unittest.TestCase):
+    core = [
+        {"name": "core-fast", "part": "core-fast", "save": True},
+        {"name": "core-slow", "part": "core-slow", "save": False},
+    ]
+
     def matrix(self, *args):
         with redirect_stdout(io.StringIO()) as output:
             ci.main(["windows-matrix", *args])
@@ -53,7 +442,7 @@ class WindowsShards(unittest.TestCase):
 
     def test_pull_request_runs_core_and_one_smoke_job(self):
         self.assertEqual(self.matrix("--pull-request"), [
-            {"name": "core", "part": "core", "save": True},
+            *self.core,
             {"name": "tlc", "part": "tlc", "save": False},
         ])
 
@@ -154,14 +543,15 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(users & elsewhere, set())
 
     def test_full_matrix_runs_the_six_planned_shards_once(self):
-        core, *jobs = self.matrix()
-        self.assertEqual(core, {"name": "core", "part": "core", "save": True})
+        fast, slow, *jobs = self.matrix()
+        self.assertEqual([fast, slow], self.core)
         self.assertEqual(jobs, [
             {"name": f"tlc {k}/6", "part": "tlc", "shard": f"{k}/6", "save": False}
             for k in range(1, 7)
         ])
         names = list("abcdefghijklm")
-        with patch.object(ci, "listed", return_value=names) as listed, \
+        tests = binary("tlc", names)
+        with patch.object(ci, "listed", return_value=tests) as listed, \
                 patch.object(ci, "run_exact") as run, redirect_stdout(io.StringIO()) as plan, \
                 redirect_stderr(io.StringIO()):
             ci.main(["plan", "windows-tlc"])
@@ -169,10 +559,45 @@ class WindowsShards(unittest.TestCase):
             for i, job in enumerate(jobs):
                 mine = names[i::6]
                 ci.main(["run", "windows-tlc", job["shard"], "--", "--quiet"])
-                run.assert_called_once_with("tlc", mine, len(names), ["--quiet"])
+                run.assert_called_once_with(tests, mine, ["--quiet"])
                 run.reset_mock()
                 expected = f"tlc {job['shard']}: {len(mine)} tests\n"
                 self.assertIn(expected + "".join(f"  {name}\n" for name in mine), plan.getvalue())
+
+    def test_windows_weights_drive_execution_and_cover_new_tests(self):
+        timings = ci.load_timings("windows-tlc")
+        self.assertEqual(len(timings), 123)
+        names = sorted([*timings, "untimed"])
+        expected = ci.shards(names, 6, timings)
+        loads = [sum(timings.get(name, statistics.median(timings.values())) for name in bucket)
+                 for bucket in expected]
+        self.assertLess(max(loads), 1.05 * min(loads))
+        with patch.object(ci, "listed", return_value=binary("tlc", names)), \
+                patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
+            for k in range(1, 7):
+                ci.main(["run", "windows-tlc", f"{k}/6"])
+        actual = [call.args[1] for call in run.call_args_list]
+        self.assertEqual(actual, expected)
+        self.assertEqual(sorted(name for group in actual for name in group), names)
+
+    def test_windows_core_runs_the_original_commands_once(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        windows = workflow.split("\n  windows:\n")[1].split("\n  action:\n")[0]
+        self.assertIn("include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}", windows)
+        self.assertIn("  SKIP_SLOW: --skip real_rustc\n", workflow)
+        branches = re.split(r'(?:if|elif) \[ "\$PART" = "(core-\w+)" \]; then', windows)
+        self.assertCountEqual(branches[1::2], [job["part"] for job in self.core])
+        commands = []
+        for body in branches[2::2]:
+            calls = re.findall(r"^ +(cargo test .+)$", body, re.M)
+            self.assertTrue(calls)
+            commands.extend(calls)
+        self.assertCountEqual(commands, [
+            "cargo test --locked -p warpspec-gen --no-fail-fast",
+            "cargo test --locked -p warpspec-cachefile --no-fail-fast",
+            "cargo test --locked -p warpspec --no-fail-fast --bins "
+            "$CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW",
+        ])
 
     def test_macos_core_covers_windows_suites_and_routes_metal_tests(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
@@ -180,6 +605,7 @@ class WindowsShards(unittest.TestCase):
         for line in workflow.splitlines():
             if line.startswith("  CLI_TESTS_CORE_"):
                 key, args = line.strip().split(": ")
+                self.assertEqual(set(args.split()[::2]), {"--test"})
                 groups[key] = args.split()[1::2]
         fast = groups["CLI_TESTS_CORE_FAST"]
         slow = groups["CLI_TESTS_CORE_SLOW"]
@@ -214,11 +640,12 @@ class WindowsShards(unittest.TestCase):
     def test_macos_runs_every_eligible_tlc_test_once(self):
         names = list("abcdefg")
         full = [*names, "metal_case", "cold_real_rustc"]
-        with patch.object(ci, "listed", return_value=full), patch.object(ci, "run_exact") as run:
+        tests = binary("tlc", full)
+        with patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run:
             for shard in ("1/2", "2/2"):
                 ci.main(["run", "macos-tlc", shard])
         self.assertEqual(len(run.call_args_list), 2)
-        self.assertEqual([call.args[2] for call in run.call_args_list], [len(full)] * 2)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [tests] * 2)
         self.assertEqual(sorted(n for call in run.call_args_list for n in call.args[1]), names)
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
@@ -231,7 +658,7 @@ class WindowsShards(unittest.TestCase):
             listed.assert_not_called()
 
     def test_ignored_tlc_test_fails_the_shard(self):
-        with patch.object(ci, "listed", return_value=list("abcdef")), \
+        with patch.object(ci, "listed", return_value=binary("tlc", list("abcdef"))), \
                 patch.object(ci.subprocess, "Popen") as process, redirect_stdout(io.StringIO()), \
                 redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             process.return_value.stdout = [
@@ -247,15 +674,17 @@ class WindowsSmoke(unittest.TestCase):
         selected = sorted(ci.WINDOWS_TLC_SMOKE)
         self.assertGreaterEqual(len(selected), 12)
         self.assertFalse(any("real_rustc" in name for name in selected))
-        with patch.object(ci, "listed", return_value=selected + ["other"]) as listed, \
+        tests = binary("tlc", selected + ["other"])
+        with patch.object(ci, "listed", return_value=tests) as listed, \
                 patch.object(ci, "run_exact") as run:
             ci.main(["run", "windows-tlc-smoke"])
             listed.assert_called_once_with("tlc")
-            run.assert_called_once_with("tlc", selected, len(selected) + 1, [])
+            run.assert_called_once_with(tests, selected, [])
 
     def test_missing_test_stops_before_execution(self):
         missing, *others = sorted(ci.WINDOWS_TLC_SMOKE)
-        with patch.object(ci, "listed", return_value=others), patch.object(ci, "run_exact") as run, \
+        with patch.object(ci, "listed", return_value=binary("tlc", others)), \
+                patch.object(ci, "run_exact") as run, \
                 redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
             ci.main(["run", "windows-tlc-smoke"])
         self.assertIn(missing, errors.getvalue())
@@ -268,12 +697,13 @@ class WindowsSmoke(unittest.TestCase):
                 ci.main(["run", "windows-tlc-smoke", *args])
 
     def test_plan_and_shard_agree(self):
-        with patch.object(ci, "listed", return_value=list("abcdefghij")), \
+        tests = binary("check", list("abcdefghij"))
+        with patch.object(ci, "listed", return_value=tests), \
                 redirect_stdout(io.StringIO()) as plan, patch.object(ci, "run_exact") as run:
             ci.main(["plan", "check"])
             ci.main(["run", "check", "2/8"])
         self.assertIn("check 2/8: 2 tests\n  b\n  j\n", plan.getvalue())
-        run.assert_called_once_with("check", ["b", "j"], 10, ["--test-threads=1"])
+        run.assert_called_once_with(tests, ["b", "j"], ["--test-threads=1"])
 
     def test_affected_audit_shards_and_skips_empty_shards(self):
         import tempfile
@@ -283,11 +713,12 @@ class WindowsSmoke(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mod_file = Path(tmp) / "modules"
             mod_file.write_text("a\nb\n")
-            with patch.object(ci, "listed", return_value=names), \
+            tests = binary("soundness_audit", names)
+            with patch.object(ci, "listed", return_value=tests), \
                     patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
                 ci.main(["affected-audit", str(mod_file), "1/4"])
                 run.assert_called_once_with(
-                    "soundness_audit", ["a::t1"], 4, ["--test-threads=2"]
+                    tests, ["a::t1"], ["--test-threads=2"]
                 )
                 run.reset_mock()
                 ci.main(["affected-audit", str(mod_file), "4/4"])
@@ -373,16 +804,55 @@ class TimingWeightedShards(unittest.TestCase):
                 "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
             ]
             process.return_value.wait.return_value = 0
-            ci.run_exact("soundness_audit", ["a::case"], 1, [])
+            ci.run_exact(binary("soundness_audit", ["a::case"]), ["a::case"], [])
 
     def test_soundness_audit_has_no_ignored_tests(self):
-        ignored = []
-        pattern = re.compile(r"#\[(?:cfg_attr\([^]]*,\s*)?ignore\b")
-        for path in sorted((ci.ROOT / "tests/soundness_audit").rglob("*.rs")):
-            if pattern.search(path.read_text()):
-                ignored.append(path.relative_to(ci.ROOT).as_posix())
-        self.assertEqual(ignored, [])
+        ci.validate_audit(ci.ROOT / "tests")
 
+    def test_cli_measured_loads_stay_balanced(self):
+        timings = ci.load_timings("cli")
+        suites = sorted(p.stem for p in (ci.ROOT / "tests").glob("*.rs"))
+        with patch.object(ci, "test_targets", return_value=suites):
+            split = ci.cli_shards()
+            with redirect_stdout(io.StringIO()) as output:
+                ci.main(["plan", "cli"])
+            listed = [line.strip() for line in output.getvalue().splitlines() if line.startswith("  ")]
+            self.assertEqual(listed, [name for group in split for name in group])
+        self.assertEqual(len(split), 4)
+        self.assertGreater(timings["generate_mode"], 800)
+        self.assertEqual(len({i for i, group in enumerate(split)
+                              if set(group) & {"generate_mode", "view_identity", "display_matrix"}}), 3)
+        fallback = statistics.median(timings.values())
+        loads = [sum(timings.get(name, fallback) for name in group)
+                 for group in split]
+        self.assertLess(max(loads), 1.05 * min(loads))
+
+    def test_audit_isolates_the_longest_case_and_balances_the_rest(self):
+        suite = "soundness_audit"
+        longest = "startup_scope::interval_difference_at_endpoints_matches_exact_set"
+        timings = ci.load_timings(suite)
+        self.assertGreaterEqual(timings[longest], 49 * 60)
+        fallback = statistics.median(timings.values())
+        names = sorted([*timings, *(f"new::{i}" for i in range(600))])
+        split = ci.suite_shards(suite, names, ci.ALL_SHARDED[suite], timings)
+        self.assertEqual(len(split), 18)
+        self.assertEqual(sorted(n for shard in split for n in shard), names)
+        self.assertIn([longest], split)
+        loads = [sum(timings.get(n, fallback) for n in group)
+                 for group in split if longest not in group]
+        self.assertLess(max(loads), 1.05 * min(loads))
+        self.assertLess(max(loads), 2 * timings[longest])
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            modules.write_text("startup_scope\n")
+            with redirect_stdout(io.StringIO()) as output:
+                ci.audit_matrix(modules)
+            workers = json.loads(output.getvalue().splitlines()[0].split("=", 1)[1])
+            self.assertGreaterEqual(len(workers), 2)
+            tests = binary(suite, names)
+            with patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run:
+                ci.main(["affected-audit", str(modules), workers[0], "--full"])
+                run.assert_called_once_with(tests, [longest], ["--test-threads=2"])
 
     def test_lpt_isolates_heavy_tests_and_covers_all_once(self):
         names = ["a_heavy", "b_heavy", "c_med", "d_med", "e_fast", "f_fast", "g_new"]

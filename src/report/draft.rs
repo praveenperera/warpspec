@@ -11,6 +11,47 @@ use serde_json::{Value, json};
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
 
+/// What a report says of the check, which alone decides what of the run it may carry
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    Answer(&'a AnswerKind),
+    /// A search saved in a checkpoint before it ended
+    Paused,
+    /// A model compiled with no search run
+    Built,
+    /// A spec or cfg TLC rejects before any search
+    Rejected,
+    /// No answer, for this reason
+    Stopped(Halt<'a>),
+}
+
+impl<'a> Kind<'a> {
+    fn as_wire(self) -> &'static str {
+        match self {
+            Self::Answer(kind) => kind.as_wire(),
+            Self::Paused => "paused",
+            Self::Built => "built",
+            Self::Rejected => "error",
+            Self::Stopped(_) => "stopped",
+        }
+    }
+
+    fn halt(self) -> Option<Halt<'a>> {
+        match self {
+            Self::Stopped(halt) => Some(halt),
+            Self::Answer(_) | Self::Paused | Self::Built | Self::Rejected => None,
+        }
+    }
+
+    /// Whether the report names the cache entry its code came from
+    fn names_cache(self) -> bool {
+        match self {
+            Self::Answer(_) | Self::Built => true,
+            Self::Paused | Self::Rejected | Self::Stopped(_) => false,
+        }
+    }
+}
+
 /// A report that will hold an answer
 pub(super) fn answered<'a>(
     output: &Output,
@@ -18,21 +59,17 @@ pub(super) fn answered<'a>(
     code: u8,
     prints: impl IntoIterator<Item = &'a Vec<String>>,
 ) -> Value {
-    let mut out = envelope(output, kind.as_wire(), code, prints);
-    out["cache"] = cache_entry(output);
-    out
+    envelope(output, Kind::Answer(kind), code, prints)
 }
 
 /// A search saved in a checkpoint before it ended
 pub(super) fn paused(output: &Output, code: u8, startup: &[Vec<String>]) -> Value {
-    envelope(output, "paused", code, startup)
+    envelope(output, Kind::Paused, code, startup)
 }
 
 /// A model compiled into the cache with no search run
 pub(super) fn built(output: &Output) -> Value {
-    let mut out = envelope(output, "built", 0, []);
-    out["cache"] = cache_entry(output);
-    out
+    envelope(output, Kind::Built, 0, [])
 }
 
 /// What TLC could not read of the spec or cfg, which it reports as the spec's error
@@ -43,7 +80,7 @@ pub(super) fn unread(
     what: Unread<'_>,
     message: &str,
 ) -> Value {
-    let mut out = envelope(output, "error", code, startup);
+    let mut out = envelope(output, Kind::Rejected, code, startup);
     out["error"] = json!({"kind":"spec_evaluation","invariant":null,"message":message,"hint":null});
     if let Unread::Numeral { site, numeral } = what {
         out["error"]["kind"] = json!("number_too_big");
@@ -60,20 +97,17 @@ pub(super) fn unread(
 pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Value {
     let stop = &transcript.stop;
     let (kind, message) = (stop.tag.kind(), stop.message);
-    let (result, halt) = match &stop.cause {
-        StopCause::InvariantLevel(_) | StopCause::Tautology { .. } => ("error", None),
-        StopCause::NoEngine => ("stopped", Some(Halt::Unsupported(message))),
+    let result = match &stop.cause {
+        StopCause::InvariantLevel(_) | StopCause::Tautology { .. } => Kind::Rejected,
+        StopCause::NoEngine => Kind::Stopped(Halt::Unsupported(message)),
         StopCause::Other
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
         | StopCause::Encoding { .. }
-        | StopCause::RunnerEncoding(_) => ("stopped", Some(Halt::Other(message))),
+        | StopCause::RunnerEncoding(_) => Kind::Stopped(Halt::Other(message)),
     };
     let mut out = envelope(output, result, kind.exit_code(), transcript.prints());
     out["error"] = json!({"kind":kind.as_wire(),"message":message,"hint":stop.hint});
-    if let Some(tier0) = halt.and_then(|halt| output.tier0(Some(halt))) {
-        out["tier0"] = tier0;
-    }
     if let Some(reason) = stop.tag.reason() {
         out["error"]["reason"] = json!(reason);
     }
@@ -163,7 +197,7 @@ pub(super) fn note(out: &mut Value, note: impl Into<Value>) {
     }
 }
 
-/// The cache entry an answer's code came from; a stopped check reports none
+/// The cache entry the check's code came from
 fn cache_entry(output: &Output) -> Value {
     output.cache.as_ref().map_or(Value::Null, |c| {
         // the pipeline compiles the model on every check, so only its code is ever cached
@@ -171,16 +205,18 @@ fn cache_entry(output: &Output) -> Value {
     })
 }
 
-/// Every field a report must have, with how the check ran and no part of an answer
+/// Every field a report must have, with how the check ran and no part of an answer. A stopped
+/// report also names no cache entry, checkpoint, visited table or liveness pass, and no probe
+/// as its answerer
 fn envelope<'a>(
     output: &Output,
-    result: &str,
+    kind: Kind<'_>,
     code: u8,
     prints: impl IntoIterator<Item = &'a Vec<String>>,
 ) -> Value {
     let mut out = json!({
         "tool":"warpspec","version":env!("CARGO_PKG_VERSION"),"schema_version":1,
-        "result":result,"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
+        "result":kind.as_wire(),"exit_code":code,"mode":"exhaustive","spec":null,"cfg":null,
         "backend":null,"cpu_backend":null,"threads":null,"device":null,
         "stats":null,"stopped_bfs":null,"compiled_bfs":null,"simulation":null,"violation":null,"trace":null,"lasso_trace":null,
         "error":null,"notes":[],"prints":lines(prints),"gpu_ineligible":output.decline,"model":null,
@@ -188,10 +224,15 @@ fn envelope<'a>(
         "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
         "total_s":output.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
     });
-    if result != "stopped" {
-        if let Some(tier0) = output.tier0(None) {
-            out["tier0"] = tier0;
-        }
+    out["compile"] = output.compile_summary();
+    let halt = kind.halt();
+    if let Some(tier0) = output.tier0(halt) {
+        out["tier0"] = tier0;
+    }
+    if kind.names_cache() {
+        out["cache"] = cache_entry(output);
+    }
+    if halt.is_none() {
         out["checkpoint"] = json!(output.checkpoint);
         if let Some(index) = output.index {
             out["runner"] = json!({"index":index});
@@ -216,11 +257,10 @@ fn envelope<'a>(
         }
         if let Some(Started { path, at, by }) = &output.path {
             out["timings"]["run_s"] = json!(at.elapsed().as_secs_f64());
-            match by {
-                Answerer::Check => {}
+            match (by, halt) {
+                (Answerer::Tier0Probe, None) => out["speculative"] = json!("tier0"),
                 // a stopped report takes no answer, the probe's included
-                Answerer::Tier0Probe if result == "stopped" => {}
-                Answerer::Tier0Probe => out["speculative"] = json!("tier0"),
+                (Answerer::Tier0Probe, Some(_)) | (Answerer::Check, _) => {}
             }
             if matches!(path, Path::Device(..) | Path::Compiled(_))
                 && let Some(model) = &output.model
@@ -379,18 +419,69 @@ mod tests {
         assert!(report["tier0"]["fallback_kind"].is_null(), "{report}");
     }
 
+    #[test]
+    fn a_stop_after_speculation_keeps_the_trap_but_no_answer() {
+        use warpspec_abi::{TrapReason, wire::claim::TrapStage};
+        for trap in TrapReason::ALL {
+            let mut output = Output::default();
+            output.adopt_at(
+                Path::Fallback(Fallback::new(
+                    FallbackKind::Trapped(trap, Some(TrapStage::Property)),
+                    "refused operation".into(),
+                )),
+                Instant::now(),
+            );
+            let answer = answered(&output, &AnswerKind::Passed, 0, []);
+            assert_eq!(answer["tier0"]["fallback_trap"], trap.as_wire());
+            let stop = StopNotice {
+                tag: StopTag::Reason(StopDisposition::Fault),
+                message: "finalizer failed",
+                hint: None,
+                cause: StopCause::Other,
+            };
+            let stopped = close_stop(&output, &StopTranscript::new(&[], StopExtras::None, stop));
+            assert_eq!(stopped["result"], "stopped");
+            assert_eq!(
+                stopped["compile"],
+                json!({
+                    "outcome":"trapped", "reason":trap.as_wire(), "stage":"property", "state":null
+                })
+            );
+            for field in [
+                "stats",
+                "violation",
+                "violations",
+                "trace",
+                "lasso_trace",
+                "simulation",
+                "checkpoint",
+                "speculative",
+                "verdict",
+            ] {
+                assert!(stopped[field].is_null(), "{field}: {stopped}");
+            }
+            assert_eq!(stopped["prints"], json!([]));
+            assert_ne!(stopped["tier0"]["outcome"], "checked");
+            assert!(stopped["tier0"]["fallback_trap"].is_null());
+        }
+    }
+
     /// The class of a takeover is part of the interpreter's answer, so a check that stops after
     /// one names none, whichever class it was
     #[test]
     fn only_an_answered_takeover_names_its_class() {
         use warpspec_abi::TrapReason;
         for (kind, wire, trap) in [
-            (FallbackKind::Declined, "declined", None),
+            (
+                FallbackKind::Declined(crate::report::Decline::Runner),
+                "declined",
+                None,
+            ),
             (FallbackKind::Unsupported, "unsupported", None),
             (FallbackKind::Unsettled, "unsettled", None),
             (FallbackKind::Encoding(None), "encoding", None),
             (
-                FallbackKind::Encoding(Some(TrapReason::Capacity)),
+                FallbackKind::Trapped(TrapReason::Capacity, None),
                 "encoding",
                 Some("capacity"),
             ),

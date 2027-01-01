@@ -6,7 +6,8 @@ contract except where a documented TLC soundness bug (recorded in
 `docs/tlc-compatibility.md`) or the documented integer policy applies. Use checked signed
 64-bit arithmetic by default. With `--tlc-ints` or `warpspec tlc`, use TLC’s signed
 32-bit literals, arithmetic, open bounds and stage-specific errors throughout the run.
-See `docs/cli.md` and `docs/architecture.md`. Never copy a known TLC soundness bug for parity;
+See `docs/cli.md` and `docs/architecture.md`, whose "Where each rule lives" section names the
+owner, failure behavior and tests of each cross-crate rule. Never copy a known TLC soundness bug for parity;
 use the full state graph for temporal verdicts under SYMMETRY. Refuse temporal
 checks with both VIEW and SYMMETRY rather than checking cycles of orbits.
 
@@ -69,10 +70,10 @@ Classify every TLC difference before changing code or test expectations:
 - A soundness fix in one engine or storage mode lands in every sibling, with a test on
   each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
   runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
-- Keep the packed build results and fault codes in `crates/gen/src/pipeline/lower/walk.rs`
-  and the `build`, `fault` and invariant functions in `crates/gen/src/pipeline/lower.rs`
-  consistent with the shared trace walks in `crates/lir/src/traced.rs`.
-  `crates/lir/src/verify.rs` installs the walks. The Cranelift and PTX adapters in
+- Keep the packed build results in `crates/gen/src/pipeline/lower/walk.rs`, the fault codes
+  in `crates/gen/src/pipeline/lower/walk/fail.rs`, and the `build`, `fault` and invariant
+  functions in `crates/gen/src/pipeline/lower/entry.rs` consistent with the shared trace
+  walks in `crates/lir/src/traced.rs`. `crates/lir/src/verify.rs` installs the walks. The Cranelift and PTX adapters in
   `crates/cranelift/src/traced.rs` and `crates/ptx/src/trace.rs` consume their events, as do
   the MSL and CUDA trace functors. Do not decode results or walk slots in a backend.
   Add a fixture in `crates/ptx/fixtures/` for trace-kernel parity.
@@ -129,14 +130,14 @@ Classify every TLC difference before changing code or test expectations:
   `soundness_audit` modules), then review the whole diff afresh, without the reasoning that
   produced it.
 - Before implementing a TLC-semantics fix or changing a test expectation, run a minimal repro
-  through `cargo xtask tlc probe` against `tools/tla2tools.jar` so exit code, counts and
+  through `cargo xtask tlc probe` against the pinned TLC jar so exit code, counts and
   formatted output are confirmed first. A TLC probe establishes what the tested TLC version
   did; it does not establish mathematical correctness. Investigate conflicts with TLA+
   semantics before adopting the result. Missing output, timeouts and JVM failures provide no
   verdict evidence.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
-  formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
+  formulas), inspect TLC's actual Java implementation in the pinned TLC jar (`javap -c`
   on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.). For supported semantics (category 1),
   implement TLC's whole rule or a complete, narrow refusal rule for that bug class rather
   than special-casing a single AST shape. For a documented TLC soundness bug (category 3),
@@ -156,6 +157,12 @@ Classify every TLC difference before changing code or test expectations:
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse (replacing a documented TLC
   soundness-bug verdict with the sound result is an improvement, not a regression).
+- Run `cargo xtask bench jit-coverage --completion-diff --baseline OLD --candidate NEW`.
+  Each model in `specs/completion/cases.toml` must give its expected automatic answer.
+  Compare forced JIT builds and searches separately from the automatic engine, wall time
+  and peak RSS. Missing evidence fails. Record each accepted loss or wider state in
+  `specs/completion/accepted-losses.toml` with its exact cause or word counts, owner,
+  evidence and first excluded release. The panel always gates and ignores no failed row.
 - Run the representation × storage × feature cross-product: packed, interned and sparse
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
   liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
@@ -191,8 +198,15 @@ Classify every TLC difference before changing code or test expectations:
   owner (`SINGLE_OWNERS`: record normalization, settling kept states, the VIEW key, calling
   and resolving the finalizers, splicing prints, the interpreter's host access, and the CPU
   runners' claim search, successor table and result decoding, with no slot walk in the CLI). The
-  typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
+  typed rule tables live in `xtask/src/arch/rules.rs`, each with a regression test. Never narrow a
   rule to make a change pass; move the code to its owner instead.
+
+Use `xtask::bench::cli::completion` in `xtask/src/completion.rs` for completion comparisons.
+Parse each binary's three reports with `Receipts::parse`, pass both sides to
+`compare_completion` and apply `Ledger::accepts`. Match every variant of `Completion`,
+`Cause`, `Change`, `Verdict` and `ContinueKind` explicitly. The architecture check rejects
+wildcard arms in these decisions and checks the repository paths cited here and in
+`SINGLE_OWNERS`. Cite repository paths in backticks.
 
 ## Rewrites and retiring old code
 

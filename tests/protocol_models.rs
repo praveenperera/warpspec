@@ -2,84 +2,17 @@
 #[path = "support/capped.rs"]
 mod capped;
 
-use std::process::Command;
+#[path = "support/protocol_model.rs"]
+mod protocol_model;
 
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-#[serde(tag = "result", rename_all = "lowercase")]
-enum Report {
-    Ok {
-        cpu_backend: String,
-        stats: Stats,
-    },
-    Violation {
-        stopped_bfs: Stats,
-        violation: Violation,
-        trace: Vec<serde_json::Value>,
-    },
-}
-
-#[derive(Deserialize)]
-struct Violation {
-    property: String,
-}
-
-#[derive(Deserialize)]
-struct Stats {
-    generated: u64,
-    distinct: u64,
-    depth: usize,
-}
-
-struct Model(&'static str, &'static str);
+use protocol_model::{Counts, Model, Report};
 
 impl Model {
-    fn check(&self, config: &str, expected: Option<&str>, counts: (u64, u64, usize)) {
-        let Self(dir, model) = self;
-        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .current_dir(dir)
-            .args([
-                "check",
-                &format!("{model}.tla"),
-                &format!("{config}.cfg"),
-                "--cpu",
-                "--cpu-backend",
-                "interp",
-                "--json",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(if expected.is_some() { 12 } else { 0 }),
-            "{config}: {output:?}"
-        );
-        let report = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|e| panic!("{config}: {e}: {output:?}"));
-        let (stats, actual) = match report {
-            Report::Ok { stats, cpu_backend } => {
-                assert_eq!(cpu_backend, "interp");
-                (stats, None)
-            }
-            Report::Violation {
-                stopped_bfs,
-                violation,
-                trace,
-            } => {
-                assert_eq!(trace.len(), stopped_bfs.depth, "{config}");
-                (stopped_bfs, Some(violation.property))
-            }
-        };
-        assert_eq!(actual.as_deref(), expected, "{config}");
-        assert_eq!(
-            (stats.generated, stats.distinct, stats.depth),
-            counts,
-            "{config}"
-        );
+    fn check(&self, config: &str, expected: Option<&str>, counts: Counts) {
+        self.run(config, None, expected, counts);
     }
 
-    fn baseline(&self, counts: (u64, u64, usize)) {
+    fn baseline(&self, counts: Counts) {
         self.check(self.1, None, counts);
     }
 
@@ -139,18 +72,19 @@ fn gpu_pause_refill() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let Report::Ok { stats, cpu_backend } = serde_json::from_slice(&out.stdout).unwrap() else {
+    let Report::Ok {
+        stats, cpu_backend, ..
+    } = Report::parse("GpuBfsPauseRefill", &out)
+    else {
         panic!("{out:?}")
     };
     assert!(
         matches!(cpu_backend.as_str(), "interp" | "jit"),
         "{cpu_backend}"
     );
-    assert_eq!(
-        (stats.generated, stats.distinct, stats.depth),
-        (8340, 6268, 86)
-    );
+    assert_eq!(stats.counts(), (8340, 6268, 86));
 }
+
 #[test]
 fn gpu_protocols() {
     let dir = "formal/tla/gpu-protocols";
@@ -216,4 +150,47 @@ fn stopped_reports_and_dfid_ordering() {
     dfid.baseline((245, 220, 36));
     dfid.fault("AcceptTruncatedFrontier", "Exhaustion", 8);
     dfid.fault("DeeperFailureFirst", "ShallowestFirst", 14);
+}
+
+#[test]
+fn queued_gpu_batches() {
+    let batches = Model("formal/tla/queued-gpu-batches", "QueuedGpuBatches");
+    batches.baseline((136, 87, 11));
+    batches.check("MissedStop", Some("Frozen"), (16, 15, 3));
+    batches.check("ReallocBeforeWritesComplete", Some("Drained"), (17, 16, 3));
+    batches.check(
+        "WrongFrontierAfterOddLevels",
+        Some("ResumeFrontier"),
+        (63, 46, 6),
+    );
+    batches.check("SumCumulativeSnapshots", Some("CountedOnce"), (24, 17, 10));
+}
+
+#[test]
+fn compact_set_publish() {
+    let set = Model("formal/tla/compact-set-publish", "CompactSetPublish");
+    set.baseline((88, 54, 15));
+    set.fault("CheckInvariantBeforeFilter", "AfterFilter", 2);
+    set.check("EarlyReadBeforeComplete", Some("Published"), (31, 23, 10));
+    set.check(
+        "StaleKeyAfterAbandonedExpand",
+        Some("ExactlyOnce"),
+        (53, 38, 9),
+    );
+}
+
+#[test]
+fn worker_cancel() {
+    let workers = Model("formal/tla/worker-cancel", "WorkerCancel");
+    workers.baseline((221, 137, 6));
+    workers.check(
+        "CommitBeyondSerialFailure",
+        Some("SerialPrefix"),
+        (195, 130, 6),
+    );
+    workers.check(
+        "IgnoreCapacityExhaustion",
+        Some("FailClosed"),
+        (184, 119, 6),
+    );
 }

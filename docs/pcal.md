@@ -1,20 +1,28 @@
 # The Rust PlusCal translator
 
-`crates/pcal/` is `warpspec-pcal`, a PlusCal translator written in Rust that needs no Java. It is a port of `pcal.trans` 1.12, the translator in the [TLA+ tools](https://github.com/tlaplus/tlaplus) (rev `40a7882`, the `tla2tools.jar` 2.0 build of 2026-11-28 that the oracle scripts use). The goal is to write exactly the text pcal.trans writes: the same translation, the same checksums and the same `.cfg`. `warpspec pcal` runs it.
+`warpspec pcal` translates PlusCal to TLA+ without Java. The [Rust translator](../crates/pcal/src/) ports `pcal.trans` 1.12 from the [TLA+ tools](https://github.com/tlaplus/tlaplus), including the translation checksums and configuration file.
 
 ## Using it
 
 ```sh
 warpspec pcal Spec.tla                 # translate, keep Spec.old, write Spec.cfg
-warpspec pcal -wf -termination Spec    # pcal.trans's options work as written
+warpspec pcal -wf -termination Spec    # use the single-dash aliases
 warpspec pcal --nocfg --noold Spec.tla
 warpspec pcal --check Spec.tla         # exit 1 if the translation is out of date
 warpspec pcal --json Spec.tla          # one JSON object on stdout
 ```
 
-Like pcal.trans, `warpspec pcal` reads the algorithm in the module's `(* --algorithm ... *)` or `(* --fair algorithm ... *)` comment, in either syntax (P-syntax with `begin`/`end`, or C-syntax with braces). It replaces whatever lies between the `\* BEGIN TRANSLATION` and `\* END TRANSLATION` lines with the new translation, or adds both lines after the comment when the module has none. It renames the old file to `Spec.old` unless `--noold` is given, and writes `Spec.cfg` unless `--nocfg` is given. Both names are the module's path without `.tla`, so `S.copy.tla` gets `S.copy.old` and `S.copy.cfg`. A `.cfg` without read permission is left as it is, with a message; one that cannot be read for another reason, such as a directory of that name, is an error. The `.cfg` keeps everything from the line `\* Add statements after this line.` on (or the whole existing file, under a new delimiter line, when it has none) and puts `SPECIFICATION Spec`, `PROPERTY Termination` with `-termination` and `CONSTANT defaultInitValue = defaultInitValue` when a variable has no initial value above it. An existing `SPECIFICATION` line is kept rather than duplicated.
+Pass `Spec` or `Spec.tla`. If the name contains a dot, include the extension, as in `S.copy.tla`. The translator reads the algorithm in a `(* --algorithm ... *)` or `(* --fair algorithm ... *)` comment. Both P-syntax (`begin`/`end`) and C-syntax (braces) work.
 
-A `PlusCal options (...)` statement anywhere in the module adds options, as it does for pcal.trans. A fairness option there replaces the command line's. A malformed statement is reported and the module is still translated, with the options read before the error, as pcal.trans does. A `spec` or `myspec` option there is refused, since the port does not run TLC.
+A normal run rewrites the module even if the translation is unchanged. It replaces the text between `\* BEGIN TRANSLATION` and `\* END TRANSLATION`, adding the markers after the algorithm comment if needed. It saves the original as `Spec.old` unless you pass `--noold`.
+
+Unless you pass `--nocfg`, the translator then writes `Spec.cfg`. It preserves the section starting at `\* Add statements after this line.` or puts the whole existing file below a new delimiter. Above it, the translator adds `SPECIFICATION Spec` unless already present, `PROPERTY Termination` with `--termination`, and `CONSTANT defaultInitValue = defaultInitValue` for uninitialized variables. If reading the configuration fails with permission denied, the translator leaves it alone and prints a message. Other read errors, such as a directory at that path, fail the command.
+
+Use `--check` in CI with the same translation options. It compares the entire regenerated module, including line endings, with the file on disk. It writes nothing and never reads or checks the `.cfg`. A stale translation exits 1 and the text output suggests a repair command.
+
+Choose at most one of `--wf`, `--sf`, `--wf-next` and `--nof`.
+
+A `PlusCal options (...)` statement anywhere in the module adds options, as it does for pcal.trans. The first fairness option there overrides the command line. A malformed statement is reported and the module is still translated, with the options read before the error, as pcal.trans does. A `spec` or `myspec` option there is refused, since the port does not run TLC.
 
 | Option | pcal.trans | Meaning |
 | --- | --- | --- |
@@ -31,12 +39,20 @@ A `PlusCal options (...)` statement anywhere in the module adds options, as it d
 | `--line-width N` | `-lineWidth N` | The width translated lines try to fit, at least 60 (default 78) |
 | `--no-done-disjunct` | `-noDoneDisjunct` | No stuttering step once every process is done |
 | `--pcal-version V` | `-version V` | The PlusCal version the algorithm is written for |
-| `--check` | | Translate in memory and exit 1 if the file's text would change; write nothing. The hint it prints repeats the run's options |
+| `--check` | | Check the module without writing files |
 | `--json` | | Print one JSON object instead of lines of text |
 
 pcal.trans's TLC-driven modes (`-spec`, `-myspec`, `-spec2`, `-myspec2`), `-writeAST`, `-debug` and `-unixEOL` are not supported; files are always written with `\n` line ends.
 
-Errors print as `Spec.tla:LINE:COL: error: MESSAGE` when the message names a position, with pcal.trans's message text. With `--json` the error is an object with `kind` (`options`, `layout`, `tokenize`, `parse`, `symbol_table`, `translate`, `unsupported`, `bug`, or `io` for a file that cannot be read or written), `message`, `file`, `line` and `column`. A successful run's object has `file`, `ok`, `changed`, `old`, `cfg` and `messages`, or `up_to_date` with `--check`.
+### JSON and errors
+
+`--json` writes one object to stdout. A completed translation includes `file`, `ok` and `messages`.
+
+- A normal run adds `changed` for the module and the paths `old` and `cfg`. A path is `null` if the file was skipped.
+- A check adds `up_to_date`. A stale module sets both `ok` and `up_to_date` to `false` and has no `error` object.
+- An error returns `file`, `ok: false` and a nested `error` with `kind`, `message`, `file`, `line` and `column`. Unavailable locations are `null`. The kinds are `options`, `layout`, `tokenize`, `parse`, `symbol_table`, `translate`, `unsupported`, `bug` and `io`.
+
+Text errors with a position use `Spec.tla:LINE:COL: error: MESSAGE`. When loading a module, `warpspec sany` can report a parse error if it cannot process the algorithm comment. A stale recorded checksum produces a warning. Use `pcal --check` to catch edits even when the module has no checksums.
 
 ## How the port is laid out
 
@@ -44,24 +60,28 @@ Each module ports one or two of pcal.trans's classes and keeps their control flo
 
 | Module | pcal.trans |
 | --- | --- |
-| `trans.rs` | `trans.performTranslation`, `PCalTLAGenerator`, the checksum line and the `.cfg` |
-| `char_reader.rs` | `PcalCharReader` |
-| `tokenize.rs`, `builtin_symbols.rs` | `Tokenize`, `PcalBuiltInSymbols` and the parts of tla2tex's symbol tables they use |
-| `parse.rs` | `ParseAlgorithm`: parsing, macro expansion, label checking and added labels |
-| `symtab.rs` | `PcalSymTab`: declarations and the renaming that keeps names apart |
-| `fix_ids.rs` | `PcalFixIDs` |
-| `translate.rs` | `PcalTranslate.Explode` |
-| `tlagen.rs` | `PcalTLAGen`: the TLA+ text |
-| `expr.rs`, `token.rs`, `ast.rs` | `TLAExpr`, `TLAToken`, `Region`, `PCalLocation`, `AST` |
+| `crates/pcal/src/trans.rs` | `trans.performTranslation`, `PCalTLAGenerator`, the checksum line and the `.cfg` |
+| `crates/pcal/src/char_reader.rs` | `PcalCharReader` |
+| `crates/pcal/src/tokenize.rs`, `crates/pcal/src/builtin_symbols.rs` | `Tokenize`, `PcalBuiltInSymbols` and the parts of tla2tex's symbol tables they use |
+| `crates/pcal/src/parse.rs` | `ParseAlgorithm`: parsing, macro expansion, label checking and added labels |
+| `crates/pcal/src/symtab.rs` | `PcalSymTab`: declarations and the renaming that keeps names apart |
+| `crates/pcal/src/fix_ids.rs` | `PcalFixIDs` |
+| `crates/pcal/src/translate.rs` | `PcalTranslate.Explode` |
+| `crates/pcal/src/tlagen.rs` | `PcalTLAGen`: the TLA+ text |
+| `crates/pcal/src/expr.rs`, `crates/pcal/src/token.rs`, `crates/pcal/src/ast.rs` | `TLAExpr`, `TLAToken`, `Region`, `PCalLocation`, `AST` |
 
 pcal.trans keeps its state in static fields; the port keeps it in a context value per stage, so one process can translate many modules. Its untyped vectors become typed fields; statement sequences stay `Vec<Stmt>` because pcal.trans changes what a sequence holds as parsing proceeds. pcal.trans shares expressions and AST nodes by reference. Inside one expression the port does too: a line's anchor, the token it lines up under, is a shared token, so widening an earlier line moves the later ones as in pcal.trans. Across nodes it copies, and each stage reproduces the in-place updates pcal.trans makes visible elsewhere, such as the symbol table seeing renamed declarations.
 
-The `chksum(pcal)` in the `BEGIN TRANSLATION` line is the CRC-32 of pcal.trans's `AST.toString()` after translation, so `ast.rs` prints the AST exactly as that method does, including its indentation stack. `chksum(tla)` is the CRC-32 of the translation's lines joined. A line with no checksums gets none, and one with `\in STRING` keeps it, as with pcal.trans. The Toolbox's TLA+-to-PlusCal source mapping (`TLAtoPCalMapping`) is not ported, since it never changes the text.
+The `chksum(pcal)` in the `BEGIN TRANSLATION` line is the CRC-32 of pcal.trans's `AST.toString()` after translation, so `crates/pcal/src/ast.rs` prints the AST exactly as that method does, including its indentation stack. `chksum(tla)` is the CRC-32 of the translation's lines joined. A line with no checksums gets none, and one with `\in STRING` keeps it, as with pcal.trans. The Toolbox's TLA+-to-PlusCal source mapping (`TLAtoPCalMapping`) is not ported, since it never changes the text.
 
 ## Parity with pcal.trans
 
-`cargo xtask verify pcal-parity` finds every `.tla` file under `corpus/examples` and `specs` that holds an algorithm, translates it with `warpspec-pcal` and with pcal.trans (`tools/tla2tools.jar`, a dev-time oracle only), and compares the rewritten modules and the `.cfg` files byte for byte. A module both translators refuse counts as a match. `--extra DIR` adds a directory, such as the TLA+ tools' own `test-model/pcal`. `--sany` parses both translations with SANY, and `--tlc` model-checks both with TLC using the `.cfg` each translator wrote and compares the verdicts and state counts, so a byte difference could be told apart from a semantic one. It writes `results/pcal/parity.tsv` and exits 1 if a module has no byte parity, unless SANY accepted both translations and TLC checked both to the same verdict and state counts. Two translations that both fail to parse, or that TLC stops on before checking, do not count as matching. Oracle runs are cached under `target/pcal-oracle-cache`.
+Run `cargo xtask verify pcal-parity` with Java and `tools/tla2tools.jar` installed. It finds PlusCal algorithms in `corpus/examples` and `specs`, translates each with both translators and writes `results/pcal/parity.tsv`. Use `--tools DIR` for a different JAR directory and `--tsv PATH` for a separate report.
 
-On 2026-12-03, against pcal.trans 1.12 from `tla2tools.jar` (rev `40a7882`), all 125 modules matched byte for byte. These were the 40 PlusCal modules in `corpus/examples` (`specs` holds none) and the 85 in the TLA+ tools' `test-model/pcal`, run as `--extra`. The oracle translates 124 of them, and both translators refuse the remaining one, `bug-05-12-10.tla`, with the same message. With `--sany --tlc --tlc-timeout 180`, SANY accepted both translations of 123 of them and rejected both of `DiningPhilosophers2.tla`, which TLC therefore never checked. TLC checked 96 to the same verdict and state counts. It stopped on 24 before checking, the same way for both translations, because their `.cfg` gives no value to a constant, and 3 (`BPConProof.tla`, `PConProof.tla` and `AddTwo.tla`) ran past the limit, as they did with 600 seconds. The results are in `results/pcal/parity.tsv`. A further 500 modules, made by blanking a line, deleting or doubling a token, or swapping two adjacent lines inside these algorithms, also matched byte for byte: 229 translated identically, and both translators refused 271 with the same message.
+By default, a module passes if both translators produce identical module and configuration bytes or both refuse it. With `--sany --tlc`, different bytes also pass if SANY accepts both translations and TLC checks both to the same verdict and state counts. Two parse failures or two incomplete checks cannot establish that agreement. A failed comparison exits 1 unless you pass `--no-fail`.
+
+Repeat `--extra DIR` to add directories or `--only TEXT` to select paths containing any of the given strings. The defaults are four concurrent modules (`--jobs 4`) and 60 seconds per TLC run (`--tlc-timeout 60`). Use `--no-cache` to rerun the oracle instead of reusing `target/pcal-oracle-cache`.
+
+On 2026-12-03, against pcal.trans 1.12 from `tla2tools.jar` (rev `40a7882`), all 125 modules matched under the parity rules. These were the 40 PlusCal modules in `corpus/examples` (`specs` holds none) and the 85 in the TLA+ tools' `test-model/pcal`, run as `--extra`. The oracle translates 124 of them, and both translators refuse the remaining one, `bug-05-12-10.tla`, with the same message. With `--sany --tlc --tlc-timeout 180`, SANY accepted both translations of 123 of them and rejected both of `DiningPhilosophers2.tla`, which TLC therefore never checked. TLC checked 96 to the same verdict and state counts. It stopped on 24 before checking, the same way for both translations, because their `.cfg` gives no value to a constant, and 3 (`BPConProof.tla`, `PConProof.tla` and `AddTwo.tla`) ran past the limit, as they did with 600 seconds. See the [parity report](../results/pcal/parity.tsv). A further 500 modules, made by blanking a line, deleting or doubling a token, or swapping two adjacent lines inside these algorithms, also matched. Of these, 229 translated identically and both translators refused 271 with the same message.
 
 `crates/pcal/tests/` holds the tests that need no Java: small PlusCal modules with pcal.trans's output beside them, and, when the corpus is checked out, a manifest of the SHA-256 of pcal.trans's output for each corpus module that the port must reproduce.

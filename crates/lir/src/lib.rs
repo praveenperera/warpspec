@@ -1,4 +1,9 @@
 //! Typed model IR shared by the interpreter, native compiler and GPU emitters
+//!
+//! [`build`] constructs a [`ir::Module`], [`verify()`] admits it, and a backend takes what it
+//! returns: [`interp`] evaluates it, [`c`] writes MSL and CUDA C++, [`rust_emit`] writes Rust,
+//! and [`opt`] prepares it for Cranelift and PTX. The crate's README maps each rule to the module
+//! that owns it and the tests that check it
 
 pub mod analysis;
 pub mod budget;
@@ -14,8 +19,10 @@ pub mod pruned;
 pub mod rust_emit;
 pub mod traced;
 pub mod verify;
+mod walk;
 pub mod wire;
 
+pub use analysis::Division;
 pub use c::{Dialect, emit};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;

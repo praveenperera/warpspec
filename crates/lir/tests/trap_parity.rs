@@ -70,6 +70,37 @@ fn the_interpreter_traps_where_rust_does() {
     }
 }
 
+/// Operands run left to right and each check before its operation, so of two failures the
+/// first stops the run, in the module as it was built and once optimized
+#[test]
+fn the_first_failing_operand_stops_the_interpreter() {
+    let raw = trap_cases::module();
+    for m in [harness::probe(&raw), harness::probe(&optimize(&raw))] {
+        let it = Interp::new(&m).expect("an interpreter");
+        let stop = |func: &str, a: u64, b: u64| {
+            let mut args = [a, b].map(|x| Value::int(Int::U64, x.into()));
+            match it.call(func, &mut args, None) {
+                Err(Error::Panic(why)) => why,
+                other => panic!("{func}({a}, {b}): {other:?}"),
+            }
+        };
+        assert_eq!(stop("two_checks", 1, 0), "attempt to divide by zero");
+        let past = "index out of bounds: the len is 3 but the index is 3";
+        assert_eq!(stop("two_checks", 1, 3), past);
+        let both = u64::MAX;
+        assert_eq!(
+            stop("both_checks_fail", both, 0),
+            format!("index out of bounds: the len is 3 but the index is {both}")
+        );
+        let min = i64::MIN as u64;
+        for op in ["div", "rem", "div_euclid", "rem_euclid"] {
+            let f = format!("{op}_i64");
+            assert_eq!(stop(&f, min, both), "attempt to divide with overflow");
+            assert_eq!(stop(&f, min, 0), "attempt to divide by zero");
+        }
+    }
+}
+
 #[test]
 fn emitted_rust_traps_where_rust_does() {
     let (m, calls) = (trap_cases::module(), trap_cases::calls());

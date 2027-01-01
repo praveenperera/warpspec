@@ -1,6 +1,7 @@
 use crate::cache::{
     self,
-    eviction::{self, Area, Limit},
+    eviction::{self, Area, Limit, Removal},
+    lease::ExclusiveLayout,
 };
 use crate::request::parse_bytes as bytes;
 use clap::{Args, Subcommand};
@@ -144,18 +145,20 @@ pub(crate) fn run(args: Cache) -> Result<()> {
             max_bytes,
         } => (scope, prune_limit(max_age, max_bytes)?),
     };
-    let _lock = if !scope.dry_run && root.try_exists()? {
-        Some(cache::lock(&root, true)?)
+    // a cache that does not exist has nothing to remove, and holding it would create it
+    let layout = if !scope.dry_run && root.try_exists()? {
+        Some(ExclusiveLayout::try_hold(&root)?)
     } else {
         None
     };
+    let removal = layout.as_ref().map_or(Removal::DryRun, Removal::Under);
     let mut entries = eviction::scan(&root)?;
     entries.retain(|e| scope.includes(e, matches!(limit, Limit::Clean)));
-    let (count, size) = eviction::trim(entries, limit, scope.dry_run)?;
+    let trimmed = eviction::trim(entries, limit, removal)?;
     if args.json {
         println!(
             "{}",
-            json!({"cache_dir":root,"dry_run":scope.dry_run,"removed_entries":count,"removed_bytes":size})
+            json!({"cache_dir":root,"dry_run":scope.dry_run,"removed_entries":trimmed.entries,"removed_bytes":trimmed.bytes,"leased_entries":trimmed.leased})
         );
     } else {
         let action = if scope.dry_run {
@@ -164,9 +167,14 @@ pub(crate) fn run(args: Cache) -> Result<()> {
             "Removed"
         };
         println!(
-            "{action} {count} entries ({size} bytes) from {}",
+            "{action} {} entries ({} bytes) from {}",
+            trimmed.entries,
+            trimmed.bytes,
             root.display()
         );
+        if trimmed.leased > 0 {
+            println!("Kept {} entries in use", trimmed.leased);
+        }
     }
     Ok(())
 }

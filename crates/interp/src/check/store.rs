@@ -2,15 +2,18 @@
 
 use warpspec_abi::wire::claim;
 
-use crate::action::Label;
+use crate::action::{Label, LabelArgs};
 use crate::error::{Fault, R};
+use crate::eval::{KeptValues, SearchClosures, TemporalRoots};
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::load::OnFull;
-use crate::memory::{BudgetedTable, BudgetedVec};
-use crate::value::{Items, Value};
+use crate::memory::{BudgetedTable, BudgetedVec, Gate};
+use crate::value::{Budget, Dom, Items, Value};
+use warpspec_tlc_value::order;
 
 use crate::check::judge::Checks;
+use crate::check::liveness_step::Unrecorded;
 use crate::check::search::Search;
 use crate::check::witness::Evidence;
 
@@ -32,7 +35,8 @@ pub(super) struct Node {
 /// held already in place of its own where the two are built alike ([`Value::identical`]),
 /// so states share their parts, and comparing a successor with a kept state finds shared
 /// parts equal at once. Values equal but built differently (a domain's form, a set TLC
-/// holds unlisted) are never merged, as they behave differently
+/// holds unlisted) are never merged, as they behave differently. Every state and key the
+/// search keeps comes from here, so nothing it holds for long escapes the sharing
 #[derive(Default)]
 pub(super) struct Pool {
     pub(super) table: BudgetedTable<Value>,
@@ -40,25 +44,7 @@ pub(super) struct Pool {
 
 impl Pool {
     /// The value held built alike to `v`, which is held from now on when none was
-    pub(super) fn intern(&mut self, v: &Value) -> Value {
-        if matches!(
-            v,
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
-        ) {
-            return v.clone();
-        }
-        let h = v.hash64();
-        if let Some(x) = self.table.find(h, |x| x.identical(v)) {
-            return x.clone();
-        }
-        self.table.insert_unique(h, v.clone(), Value::hash64);
-        v.clone()
-    }
-
-    /// Budget-admitted interning for sub-values decoded on the coordinator from parallel workers
-    /// so nested compound values (such as blockchain ledgers) share `Rc` allocations just as in
-    /// single-worker execution.
-    pub(super) fn intern_budgeted(&mut self, v: Value, gate: &crate::memory::Gate) -> R<Value> {
+    pub(super) fn intern(&mut self, v: Value, gate: &Gate) -> R<Value> {
         if matches!(
             v,
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
@@ -75,10 +61,39 @@ impl Pool {
         Ok(v)
     }
 
-    /// State `t` with each value the one held
-    pub(super) fn state(&mut self, t: State<'_>) -> List<Value> {
-        t.values().map(|v| self.intern(v)).collect()
+    /// The settled state `t` as the search keeps it: each value in its kept form
+    /// ([`order::kept_form`]), and the one held
+    pub(super) fn state(&mut self, t: State<'_>, b: Budget<'_>, gate: &Gate) -> R<List<Value>> {
+        let values = t.values().map(|v| {
+            let kept = order::kept_form(v, b, &mut |part| self.intern(part, gate))?;
+            match kept {
+                Some(kept) => Ok(kept),
+                None => self.intern(v.clone(), gate),
+            }
+        });
+        Ok(List::from(values.collect::<R<Vec<_>>>()?))
     }
+
+    /// The key `k` with each entry the one held: a VIEW's tuple and a permuted state repeat
+    /// the states' own values, while no two keys are one value
+    pub(super) fn key(&mut self, k: Value, gate: &Gate) -> R<Value> {
+        let Value::Seq(xs, Dom::Tuple) = &k else {
+            return Ok(k);
+        };
+        let held = xs.iter().map(|x| self.intern(x.clone(), gate));
+        let held = List::from(held.collect::<R<Vec<_>>>()?);
+        Ok(Value::tuple(Items::small_shared(held)))
+    }
+}
+
+/// The settled state `t` as the search would keep it, sharing nothing, to compare with a kept
+/// state or stand in for one
+pub(super) fn kept_state(t: &List<Value>, b: Budget<'_>) -> R<List<Value>> {
+    let values = t.iter().map(|v| {
+        let kept = order::kept_form(v, b, &mut |part| Ok(part))?;
+        Ok(kept.unwrap_or_else(|| v.clone()))
+    });
+    Ok(List::from(values.collect::<R<Vec<_>>>()?))
 }
 
 /// Where [`Search::admit`] put a state: kept as the state with this id, or seen before as it
@@ -128,7 +143,42 @@ pub(super) fn node_id(index: usize) -> R<u32> {
     })
 }
 
+/// The kept states with their keys, each holding its values, its key and its action's arguments
+struct Kept<'a>(&'a [Node], &'a [Value]);
+
+impl KeptValues for Kept<'_> {
+    fn kept_values(&self, id: usize) -> impl Iterator<Item = &Value> {
+        let node = &self.0[id];
+        let args = match node.action.as_ref().and_then(|a| a.args.as_ref()) {
+            Some(LabelArgs::Values(xs)) => Some(xs),
+            Some(LabelArgs::WithOperator(_)) | None => None,
+        };
+        node.state
+            .iter()
+            .chain(self.1.get(id))
+            .chain(args.into_iter().flat_map(|xs| xs.iter()))
+    }
+}
+
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Collects the closures no kept state, check or evaluator cache holds, between two rows.
+    /// A replayed claim keeps rows of its own and a continued search keeps traces, so neither
+    /// collects
+    pub(super) fn collect_closures(&self, closures: &mut SearchClosures) -> R<()> {
+        if !E::LIVE || self.cont.is_some() {
+            return Ok(());
+        }
+        let temporal = match (&self.live, &self.unrecorded) {
+            (Some(recorder), _) => TemporalRoots::Plan(&recorder.plan),
+            (None, Some(Unrecorded::Symmetry(plan) | Unrecorded::Claimed(plan))) => {
+                TemporalRoots::Plan(plan)
+            }
+            (None, None) => TemporalRoots::Unread,
+        };
+        let kept = Kept(&self.nodes, &self.seen.keys);
+        closures.collect(self.m, &kept, self.nodes.len(), self.props, temporal)
+    }
+
     /// The key state `t`, at TLC level `level`, is told apart by, and the state TLC keeps
     /// ([`fingerprint::state_key`])
     pub(super) fn derived_key(&self, t: State<'_>, level: u64) -> R<StateKey> {
@@ -203,15 +253,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             return Ok(Admitted::Seen(j));
         }
-        let state = self.pool.state(effective);
+        let (budget, gate) = (self.m.budget(), &self.m.limits.memory);
+        let state = self.pool.state(effective, budget, gate)?;
+        let key = match derived.key {
+            Some(k) => Some(self.pool.key(k.into_value(), gate)?),
+            None => None,
+        };
         let id = self.keep(Node {
             state,
             parent,
             action: action(),
             level,
         })?;
-        if let Some(k) = derived.key {
-            self.seen.keys.push_within_capacity(k.into_value());
+        if let Some(k) = key {
+            self.seen.keys.push_within_capacity(k);
         }
         let Search { nodes, seen, .. } = self;
         let Seen { table, keys } = seen;

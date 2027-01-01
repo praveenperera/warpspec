@@ -78,6 +78,9 @@ impl FromIterator<Option<Label>> for EdgeLabels {
 
 /// Whether two labels name the same action called with arguments built alike
 fn alike(a: &Label, b: &Label) -> bool {
+    if a.shared(b) {
+        return true;
+    }
     let args = match (&a.args, &b.args) {
         (None, None) => true,
         (Some(LabelArgs::Values(a)), Some(LabelArgs::Values(b))) => {
@@ -94,16 +97,17 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::action::Called;
     use crate::value::Value;
 
     fn label(name: &str, args: &[i64], split: u64) -> Label {
-        Label {
+        Label::new(Called {
             name: Rc::from(name),
             args: Some(LabelArgs::Values(
                 args.iter().map(|&n| Value::Int(n)).collect(),
             )),
             split,
-        }
+        })
     }
 
     #[test]

@@ -720,7 +720,7 @@ Next == y < 2 /\ y' = y + 1 /\ x' = [s \in SUBSET {1} |-> y]
 Inv == ENABLED (x' = [x EXCEPT ![m] = 5] /\ y' = y)"#,
         "INVARIANT Inv",
         &[],
-        Interpreted(holds(3, 3, 3)),
+        All(holds(3, 3, 3)),
     );
 }
 

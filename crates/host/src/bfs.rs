@@ -457,8 +457,8 @@ impl Failure {
                 Err(HostStop::capacity(*limit, format!("checker error: {what}")).into())
             }
             Stop::Internal { message } => Err(eyre!("checker error: {}", message.as_str())),
-            Stop::Refusal { reason } => Err(HostStop::unsupported(reason.as_str()).into()),
-            Stop::Unsettled { reason } => Err(HostStop::unsettled(reason.as_str()).into()),
+            Stop::Refusal { reason, .. } => Err(HostStop::unsupported(reason.as_str()).into()),
+            Stop::Unsettled { reason, .. } => Err(HostStop::unsettled(reason.as_str()).into()),
         }
     }
 }
@@ -820,6 +820,7 @@ mod tests {
     fn encoding_origin_controls_next_vs_property_routing_regardless_of_progress() {
         let unavailable = SearchExit::Stopped(EngineStop {
             reason: Stop::Encoding {
+                stage: None,
                 site: NonZeroU64::new(warpspec_abi::FORK_SITE).unwrap(),
                 reason: None,
             },

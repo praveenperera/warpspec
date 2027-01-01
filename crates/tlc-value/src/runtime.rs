@@ -172,12 +172,7 @@ impl Value {
                 }
                 _ if l.permutation_listing().is_some() => Normalization::Insertion,
                 Lazy::Held(..) | Lazy::Interval(..) => Normalization::Normalized,
-                _ if l.union_listing().is_some_and(crate::Listed::known) => {
-                    Normalization::Normalized
-                }
-                Lazy::Unreduced(_, _, Origin::Filter(_, listed)) if listed.known() => {
-                    Normalization::Normalized
-                }
+                _ if l.converted() => Normalization::Normalized,
                 Lazy::Unreduced(_, _, Origin::Enum) if l.sorted_literal().is_some() => {
                     Normalization::Normalized
                 }

@@ -20,7 +20,7 @@ use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
-use super::{Ctx, Lowering, Role, u64v};
+use super::{Ctx, Delivery, Lowering, Role, u64v};
 use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite};
 use crate::pipeline::lower::mask::{self, Bits};
 use crate::pipeline::lower::rep::Rep;
@@ -83,7 +83,10 @@ impl Ctx<'_> {
     /// does it. An invariant's print or write is declined: TLC does it on every check, which
     /// neither the numbered effects nor a trace's recovery replays
     fn effect_number(&self, site: &EffectSite) -> LR<StagedVal> {
-        let in_slot = matches!(self.role, Role::Search | Role::Build | Role::BuildValue);
+        let in_slot = matches!(
+            self.role,
+            Role::Slot(Delivery::Search(_) | Delivery::Build(_))
+        );
         match (site.phase, site.number) {
             (EffectPhase::Successor, Some(n)) if in_slot => Ok(u64v(n)),
             (EffectPhase::Successor, None) => self.l.no_effect(

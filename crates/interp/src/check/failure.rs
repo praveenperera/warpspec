@@ -11,6 +11,7 @@ use crate::action::{Act, Label};
 use crate::error::{R, TlcError};
 use crate::eval::Machine;
 use crate::list::List;
+use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal};
 use crate::value::Value;
 
 use crate::check::judge::Breach;
@@ -43,28 +44,34 @@ pub(super) enum At {
     },
 }
 
+/// The PROPERTY part a state or step violates
+#[derive(Clone, Copy)]
+pub(super) enum FailedPart {
+    Initial(Ordinal<InitialPart>),
+    Action(Ordinal<ActionPart>),
+}
+
 /// The failure that stops the search, met in TLC's order: a single worker's, which expands
 /// the states in the order it found them and checks each successor as it generates it
 pub(super) enum Failure {
     Deadlock(u32),
-    /// The index of the invariant that fails, where, and how
-    Invariant(usize, At, Breach),
+    /// The invariant that fails, where, and how
+    Invariant(Ordinal<Invariant>, At, Breach),
     /// A kept state whose successors failed to compute
     Next(Broken),
-    /// The index of the PROPERTY part that fails, into the program's list of its kind
-    Property(PropertyKind, usize, At),
-    /// Evaluating the PROPERTY state predicate at this index into the program's list raised
-    /// an error TLC raises too, on an initial state
+    /// A PROPERTY part is false
+    Property(FailedPart, At),
+    /// Evaluating a PROPERTY's state predicate raised an error TLC raises too, on an initial
+    /// state
     InitPropertyError {
-        k: usize,
+        k: Ordinal<InitialPart>,
         at: At,
         message: CheckError,
         raised: Raised,
     },
-    /// Evaluating the `[][A]_v` action property at this index into `prog.action_props` raised
-    /// an error TLC raises too, on a step
+    /// Evaluating a `[][A]_v` action property raised an error TLC raises too, on a step
     ActionPropertyError {
-        k: usize,
+        k: Ordinal<ActionPart>,
         at: At,
         message: CheckError,
         raised: Raised,
@@ -100,7 +107,7 @@ impl Failure {
     pub(super) fn kept(&self) -> Option<u32> {
         match self {
             Failure::Invariant(_, At::Kept(id), _)
-            | Failure::Property(_, _, At::Kept(id))
+            | Failure::Property(_, At::Kept(id))
             | Failure::InitPropertyError {
                 at: At::Kept(id), ..
             }
@@ -228,17 +235,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-            Failure::Property(kind, k, at) => {
-                let parts = match kind {
-                    PropertyKind::Initial => &self.props.init_props,
-                    PropertyKind::Action => &self.props.action_props,
-                    PropertyKind::SafetyTemporal => {
-                        unreachable!(
-                            "safety-temporal violations return directly from expand_parent_seq"
-                        )
-                    }
+            Failure::Property(part, at) => {
+                let (kind, part) = match part {
+                    FailedPart::Initial(k) => (PropertyKind::Initial, &self.props.init_props[k]),
+                    FailedPart::Action(k) => (PropertyKind::Action, &self.props.action_props[k]),
                 };
-                let property = parts[k].name.clone();
+                let property = part.name.clone();
                 let t = self.render(&self.path(&at), Head::Property(kind, &property))?;
                 (Verdict::PropertyViolated { kind, property }, Some(t))
             }

@@ -158,7 +158,7 @@ mod tests {
         let Value::Lazy(l) = &actual[0] else {
             panic!("a lazy union")
         };
-        assert!(l.union_listing().is_some_and(|listed| !listed.known()));
+        assert!(!l.converted());
     }
 
     /// Comparing leaves the order a step wrote a record in, which the constraints still read

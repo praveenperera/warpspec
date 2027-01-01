@@ -9,10 +9,11 @@ use warpspec_sema::startup::UnderSymmetry;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
 use crate::finalize::LassoStates;
-use crate::live::{self, Recorder, ResolvedProps};
+use crate::live::{self, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::par;
+use crate::startup::ResolvedChecks;
 use crate::startup::Started;
 use crate::value::Cancel;
 
@@ -38,7 +39,7 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) init_rng: u64,
     pub(super) m: &'m Machine<'p>,
     pub(super) prog: &'p Program,
-    pub(super) props: &'m ResolvedProps<'p>,
+    pub(super) props: &'m ResolvedChecks<'p>,
     /// The initial predicate
     pub(super) init: &'p Expr,
     pub(super) nodes: BudgetedVec<Node>,
@@ -83,7 +84,7 @@ pub(crate) enum SearchInput<T> {
     Full,
     Dfid(std::num::NonZeroU32),
     /// Check Init in order, then stop at the boundary the selected backend cannot cross
-    InitialOnly(String),
+    InitialOnly,
     Compiled(T),
 }
 
@@ -104,50 +105,72 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
-    let finalizing = request.finalizing;
-    let (dfid, boundary) = match request.input {
-        SearchInput::Full => (None, None),
-        SearchInput::Dfid(n) => (
-            Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
-            None,
-        ),
-        SearchInput::InitialOnly(why) => (None, Some(why)),
-        SearchInput::Compiled(claim) => {
-            let dispatch = claim.claim.dispatch();
-            let run = Run {
-                evidence: Claimed::new(claim),
-                dfid: None,
-                finalizing,
-                explore: |s: &mut Search<'_, '_, Claimed>, publish: &mut dyn FnMut(Progress)| {
-                    s.verify(publish)
-                },
-            };
-            let (mut found, ending) = explored(m, prog, started, limits, start, progress, run)?;
-            found.1.dispatch = dispatch;
-            return Ok((found, ending));
-        }
-    };
-    // the interpreter cannot merge a continued violation list and a temporal verdict, where
-    // binding a claim's temporal witness has already excluded earlier violations
-    if prog.continue_search.is_some() && started.plan.is_some() {
-        return Err(Stop::Unsupported(
+    request
+        .run(m, prog, started, limits, start, progress)?
+        .ok_or_else(|| Stop::Fault("full search stopped at Init".into()))
+}
+
+impl TraceRequest {
+    pub(crate) fn run<'a, F: FnMut(Progress)>(
+        self,
+        m: &Machine<'a>,
+        prog: &'a Program,
+        started: Started<'a>,
+        limits: Limits,
+        start: Instant,
+        progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
+    ) -> Result<Option<(Found, Option<Ending>)>, Stop> {
+        let finalizing = self.finalizing;
+        let (dfid, boundary) = match self.input {
+            SearchInput::Full => (None, false),
+            SearchInput::Dfid(n) => (
+                Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
+                false,
+            ),
+            SearchInput::InitialOnly => (None, true),
+            SearchInput::Compiled(claim) => {
+                let dispatch = claim.claim.dispatch();
+                let run = Run {
+                    evidence: Claimed::new(claim),
+                    dfid: None,
+                    finalizing,
+                    explore: |s: &mut Search<'_, '_, Claimed>,
+                              publish: &mut dyn FnMut(Progress)| {
+                        s.verify(publish).map(Some)
+                    },
+                };
+                let Some((mut found, ending)) =
+                    explored(m, prog, started, limits, start, progress, run)?
+                else {
+                    return Err(stop(mismatch()));
+                };
+                found.1.dispatch = dispatch;
+                return Ok(Some((found, ending)));
+            }
+        };
+        // the interpreter cannot merge a continued violation list and a temporal verdict, where
+        // binding a claim's temporal witness has already excluded earlier violations
+        if prog.continue_search.is_some() && started.plan.is_some() {
+            return Err(Stop::Unsupported(
             "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
                 .into(),
         ));
+        }
+        let run = Run {
+            evidence: Live,
+            dfid,
+            finalizing,
+            explore: |s: &mut Search<'_, '_, Live>, publish: &mut dyn FnMut(Progress)| {
+                if boundary {
+                    s.initial_only(publish)
+                } else {
+                    s.search(publish).map(Some)
+                }
+                .map(|answer| answer.map(Explored::from))
+            },
+        };
+        explored(m, prog, started, limits, start, progress, run)
     }
-    let run = Run {
-        evidence: Live,
-        dfid,
-        finalizing,
-        explore: |s: &mut Search<'_, '_, Live>, publish: &mut dyn FnMut(Progress)| {
-            match boundary {
-                Some(why) => s.initial_failure(publish, Fault::unsupported(why)),
-                None => s.search(publish),
-            }
-            .map(Explored::from)
-        },
-    };
-    explored(m, prog, started, limits, start, progress, run)
 }
 
 /// What one run of the search confirms and how it goes about it
@@ -180,8 +203,11 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     limits: Limits,
     start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
-    run: Run<E, impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Explored>>,
-) -> Result<(Found, Option<Ending>), Stop> {
+    run: Run<
+        E,
+        impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Option<Explored>>,
+    >,
+) -> Result<Option<(Found, Option<Ending>)>, Stop> {
     let Run {
         evidence,
         dfid,
@@ -269,14 +295,17 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
-    let (mut verdict, trace) = match r.map_err(stop)? {
+    let Some(answer) = r.map_err(stop)? else {
+        return Ok(None);
+    };
+    let (mut verdict, trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
             let stats = s.stats.finish(start.elapsed().as_secs_f64());
-            return Ok((
+            return Ok(Some((
                 (verdict, stats, None, under_symmetry, None, None),
                 s.finalizing.map(|_| Ending::Lasso(states)),
-            ));
+            )));
         }
     };
     if prog.plan.alias.is_some()
@@ -355,7 +384,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         ending = ending.map(|_| Ending::Lasso(states));
     }
     let stats = stats.finish(start.elapsed().as_secs_f64());
-    Ok((
+    Ok(Some((
         (
             verdict,
             stats,
@@ -365,7 +394,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             dump_report,
         ),
         ending,
-    ))
+    )))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

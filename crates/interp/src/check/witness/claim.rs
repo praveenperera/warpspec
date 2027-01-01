@@ -11,8 +11,8 @@ use crate::error::{Fault, R};
 use crate::eval::{Deferral, Machine, St};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::ResolvedProps;
 use crate::par;
+use crate::startup::{Invariant, Ordinal, ResolvedChecks};
 use crate::value::{Budget, Value};
 
 use crate::check::dfid;
@@ -38,7 +38,7 @@ pub(crate) enum SeenInput {
 
 impl Lookups {
     /// A supplied pass set cannot contain a state that fails a state-only invariant
-    pub(crate) fn check_pass<'p>(&self, m: &Machine<'p>, props: &ResolvedProps<'p>) -> R<()> {
+    pub(crate) fn check_pass<'p>(&self, m: &Machine<'p>, props: &ResolvedChecks<'p>) -> R<()> {
         let SeenInput::Supplied(states) = &self.seen else {
             return Ok(());
         };
@@ -613,7 +613,7 @@ impl WireReplay {
         }
     }
 
-    pub(in crate::check) fn violation(&mut self, index: usize, name: &str) -> R<()> {
+    pub(in crate::check) fn violation(&mut self, index: Ordinal<Invariant>, name: &str) -> R<()> {
         use claim::{Event, InitialCheck, Predicate, SuccessorCheck};
         let c = self
             .continued
@@ -654,11 +654,11 @@ impl WireReplay {
             }
         };
         check(
-            which.index as usize == index && which.name.as_str() == name,
+            which.index as usize == index.number() && which.name.as_str() == name,
             || WitnessMismatch::ContinuedViolationCheck {
                 expected_index: which.index as usize,
                 expected_name: which.name.as_str().to_owned(),
-                actual_index: index,
+                actual_index: index.number(),
                 actual_name: name.to_owned(),
             },
         )?;

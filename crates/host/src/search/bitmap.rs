@@ -24,32 +24,10 @@ use crate::Storage;
 use crate::check_order::eval_action_props;
 use crate::generated::{GenSink, Spec};
 
-/// Whether a search may take the lock-free bitmap fast path. Requires plain in-memory bitmap
-/// storage without spilling, frontiers, checkpoints, liveness, or full discovery retention
-#[allow(clippy::too_many_arguments)]
-pub(super) fn eligible(
-    parallel: bool,
-    has_bitmap: bool,
-    plain: bool,
-    no_live: bool,
-    full_states: bool,
-    keep_all: bool,
-    checkpoint: bool,
-    dfid: bool,
-    custom_sizes: bool,
-    storage: &Storage,
-) -> bool {
-    parallel
-        && has_bitmap
-        && plain
-        && no_live
-        && !full_states
-        && !keep_all
-        && !checkpoint
-        && !dfid
-        && !custom_sizes
-        && storage.frontier.is_none()
-        && storage.spill.is_none()
+/// Whether `storage` keeps a bitmap search in memory, without a frontier file or a spill, as the
+/// lock-free fast path needs
+pub(super) fn in_memory(storage: &Storage) -> bool {
+    storage.frontier.is_none() && storage.spill.is_none()
 }
 
 /// Maximum states a worker claims at a time during a wide level
@@ -82,9 +60,47 @@ pub(super) struct FastTotals {
     pub(super) widest: u64,
 }
 
+type Chunk = (usize, usize, usize);
+
+#[derive(Clone, Copy)]
+struct Limit(usize);
+
+struct RetryOrdered;
+
+impl Limit {
+    fn push<T>(self, items: &mut Vec<T>, value: T) -> Result<(), RetryOrdered> {
+        if items.len() == items.capacity() {
+            let target = items.len().saturating_mul(2).max(8).min(self.0);
+            if target <= items.len() {
+                return Err(RetryOrdered);
+            }
+            items.try_reserve_exact(target - items.len()).map_err(|_| RetryOrdered)?;
+        }
+        items.push(value);
+        Ok(())
+    }
+}
+
+struct Buffers {
+    shard: Limit,
+    chunks: Limit,
+}
+
+impl Buffers {
+    fn fit<St>(bytes: usize, workers: usize, step_words: usize) -> Option<Self> {
+        let fixed = size_of::<Vec<St>>() + size_of::<Mutex<Shard<St>>>();
+        let per_worker = fixed.checked_add(step_words.checked_mul(size_of::<u64>())?)?;
+        let free = bytes.checked_sub(workers.checked_mul(per_worker)?)?;
+        let chunks = free / 8;
+        let states = (free - chunks) / workers / 2 / size_of::<St>();
+        Some(Self { shard: Limit(states), chunks: Limit(chunks / size_of::<Chunk>()) })
+    }
+}
+
 /// Padded per-worker output buffer to avoid false sharing across threads
 #[repr(align(128))]
 struct Shard<St> {
+    limit: Limit,
     next: Vec<St>,
     bits: Vec<u64>,
     generated: u64,
@@ -93,20 +109,25 @@ struct Shard<St> {
 }
 
 impl<St> Shard<St> {
-    fn new(step_words: usize) -> Self {
-        Self {
+    fn new(step_words: usize, limit: Limit) -> Result<Self, RetryOrdered> {
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(step_words).map_err(|_| RetryOrdered)?;
+        bits.resize(step_words, 0);
+        Ok(Self {
+            limit,
             next: Vec::new(),
-            bits: vec![0; step_words],
+            bits,
             generated: 0,
             kept: 0,
             inserted: 0,
-        }
+        })
     }
 }
 
 struct Sink<'a, P: Spec> {
     bits: &'a AtomicBitmap,
     parent: &'a P::St,
+    limit: Limit,
     next: &'a mut Vec<P::St>,
     step_bits: &'a mut [u64],
     has_invariants: bool,
@@ -145,7 +166,10 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
                     self.suspect = true;
                     return;
                 }
-                self.next.push(*s);
+                if self.limit.push(self.next, *s).is_err() {
+                    self.suspect = true;
+                    return;
+                }
                 self.inserted += 1;
             }
             Insert::Outside => {
@@ -181,6 +205,7 @@ fn expand_slice<P: Spec>(
         let mut sink = Sink::<P> {
             bits: bitmap,
             parent,
+            limit: shard.limit,
             next: &mut shard.next,
             step_bits: &mut shard.bits,
             has_invariants,
@@ -228,10 +253,24 @@ pub(super) fn run<P: Spec>(
     let workers = pool.workers().get();
     let has_invariants = !P::meta().invariant_names.is_empty();
     let step_words = P::meta().live.step_atoms.div_ceil(64).max(1);
-    let mut cur_shards: Vec<Vec<P::St>> = (0..workers).map(|_| Vec::new()).collect();
-    let mut out_shards: Vec<Mutex<Shard<P::St>>> =
-        (0..workers).map(|_| Mutex::new(Shard::new(step_words))).collect();
-    let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+    let budget = crate::storage::bitmap_budget().bitmap_buffers();
+    let Some(buffers) = Buffers::fit::<P::St>(budget, workers, step_words) else {
+        return Ok(None);
+    };
+    let mut cur_shards = Vec::new();
+    let mut out_shards = Vec::new();
+    if remaining_in_level.capacity().max(seeded_next_level.capacity()) > buffers.shard.0
+        || cur_shards.try_reserve_exact(workers).is_err()
+        || out_shards.try_reserve_exact(workers).is_err()
+    {
+        return Ok(None);
+    }
+    for _ in 0..workers {
+        let Ok(shard) = Shard::new(step_words, buffers.shard) else { return Ok(None) };
+        cur_shards.push(Vec::new());
+        out_shards.push(Mutex::new(shard));
+    }
+    let mut chunks = Vec::new();
     let aborted = AtomicBool::new(false);
     let mut expanded_rows = dequeued;
 
@@ -285,7 +324,9 @@ pub(super) fn run<P: Spec>(
                 let mut at = 0;
                 while at < src.len() {
                     let end = (at + chunk_rows).min(src.len());
-                    chunks.push((si, at, end));
+                    if buffers.chunks.push(&mut chunks, (si, at, end)).is_err() {
+                        return Ok(None);
+                    }
                     at = end;
                 }
             }
@@ -737,18 +778,33 @@ mod tests {
     }
 
     #[test]
+    fn bounded_shards_retry_in_order_without_losing_the_seed() {
+        let mut rows = vec![1; 3];
+        assert!(Limit(3).push(&mut rows, 4).is_err());
+        assert_eq!(rows, [1, 1, 1]);
+        assert!(Buffers::fit::<[u64; 1]>(usize::MAX, 2, usize::MAX).is_none());
+        let storage = Storage { workers: NonZeroUsize::new(2), ..Default::default() };
+        let expected = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });
+        let resolved = storage.resolve_with(|| crate::memory::MemorySnapshot::Available(64 << 10)).unwrap();
+        assert!(in_memory(&resolved));
+        let buffers = Buffers::fit::<[u64; 1]>(crate::storage::bitmap_budget().bitmap_buffers(), 2, 1).unwrap();
+        assert!(buffers.shard.0 < 512);
+        assert_eq!(run_model::<0>(&resolved), expected);
+    }
+
+    #[test]
     fn bitmap_fast_path_matches_ordered_search_across_workers_and_respects_spill() {
         let dir = std::env::temp_dir().join(format!("warpspec-bitmap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         // --spill must disable the bitmap fast path even when the bitmap fits in RAM
         let plain_storage = Storage::default();
-        assert!(eligible(true, true, true, true, false, false, false, false, false, &plain_storage));
+        assert!(in_memory(&plain_storage));
         let spill_storage = Storage {
             spill: Some((PathBuf::from(&dir), 64 << 20)),
             ..Default::default()
         };
-        assert!(!eligible(true, true, true, true, false, false, false, false, false, &spill_storage));
+        assert!(!in_memory(&spill_storage));
 
         // 0: passing wide graph (> 512 states per level), 1: invariant, 2: deadlock, 3: action property
         let ref_pass = run_model::<0>(&Storage { table: StorageTable::Exact, ..Default::default() });

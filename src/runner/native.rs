@@ -198,6 +198,7 @@ impl<'t> Admitted<'t> {
     /// Search with this run's explicit storage policy
     pub fn search_with(&self, storage: &warpspec_host::Storage) -> Result<HostExit, NativeError> {
         super::in_process(&self.request, |request| {
+            let storage = storage.clone().resolve()?;
             let exit = catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: `new`'s contract keeps the table valid for `'t`, which this borrow
                 // is within, and the session calls none of it after it returns
@@ -208,7 +209,7 @@ impl<'t> Admitted<'t> {
                         self.code,
                         self.extras.clone(),
                         &request,
-                        storage,
+                        &storage,
                     )
                 }
             }))

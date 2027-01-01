@@ -996,11 +996,13 @@ impl Session {
         // boundary no thread interns
         let arena = match self.intern {
             Some(h) => {
-                let bytes = (h.export)();
-                if let Some(why) = (h.unanswered)() {
-                    let _ = fs::remove_dir_all(&tmp);
-                    return Ok(Some(why));
-                }
+                let bytes = match h.checkpoint() {
+                    Ok(bytes) => bytes,
+                    Err(why) => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Ok(Some(why));
+                    }
+                };
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
                 f.sync_all()?;
@@ -1489,12 +1491,12 @@ mod tests {
         use std::sync::atomic::AtomicU8;
         type P = crate::generated::trace_diehard::Params;
         static MODE: AtomicU8 = AtomicU8::new(0);
-        fn export_sets_unanswered() -> Vec<u8> {
+        fn export_sets_unanswered() -> std::result::Result<Vec<u8>, ArenaUnanswered> {
             // simulate an arena recording an unanswered state by the time export completes
             if MODE.load(Ordering::SeqCst) == 3 {
                 MODE.store(1, Ordering::SeqCst);
             }
-            vec![1, 2, 3]
+            Ok(vec![1, 2, 3])
         }
         fn noop_install(_: &[u8]) -> Result<(), String> {
             Ok(())

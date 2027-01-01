@@ -176,8 +176,9 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         // TLC 2026.11.28: 20,001 states generated, 20,001 distinct, depth 2
         assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
         assert_eq!(counts(&v), (20_001, 20_001, 2), "{extra:?}: {v}");
-        let words = v["model"].as_str().and_then(|m| m.split(' ').next());
-        let words: u64 = words.expect("the state's words").parse().expect("a count");
+        let words = v["compile"]["state"]["words"]
+            .as_u64()
+            .expect("the state width");
         assert!(words >= 384, "a state of 3 KiB: {v}");
         (v, peak)
     };
@@ -9527,10 +9528,6 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
     let left_to_the_interpreter = [
         ("InternFunDomain", unsupported),
         ("InternLazyDomain", unsupported),
-        (
-            "InternLazyProduct",
-            ("runner", "comparison of mixed value kinds"),
-        ),
         ("InternNewNames", unsupported),
         ("InternSkippedNames", unsupported),
         ("InternLoopEffects", ("generation", "unsupported effect: ")),
@@ -9822,9 +9819,8 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
 
 /// The corpus models whose variables hold sets of sets (SlidingPuzzles) and sets built from
 /// packed ones (SDP_Verification) check to TLC's verdicts with no Rust toolchain. The JIT
-/// asked for by name refuses them without an answer: SlidingPuzzles tests membership in a set
-/// that TLC may keep lazily, and the SDP models build sets no bound covers or expand past the
-/// compiler's limit
+/// answers SlidingPuzzles. Asked for by name it refuses the SDP models without an answer, as
+/// they expand past the compiler's limit
 #[test]
 fn interned_corpus_models_check_without_a_rust_toolchain() {
     let sdp = "corpus/examples/specifications/SDP_Verification";
@@ -9835,7 +9831,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &[][..],
             12,
             "KlotskiGoal",
-            "identity-sensitive: ",
+            None,
         ),
         (
             format!("{sdp}/SDP_Attack_Spec/MC.tla"),
@@ -9843,7 +9839,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &[][..],
             12,
             "DataAccessSafeLaw",
-            "set size: no bound proves ",
+            Some("expansion needs "),
         ),
         (
             format!("{sdp}/SDP_Attack_New_Solution_Spec/MC.tla"),
@@ -9851,7 +9847,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &["--int-bits", "16"][..],
             0,
             "",
-            "expansion needs ",
+            Some("expansion needs "),
         ),
     ] {
         let check = |backend: &str| {
@@ -9861,20 +9857,34 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             let v = json(&out);
             (out, v)
         };
+        let answers = |(out, v): (Output, Value), by: &str| {
+            assert_eq!(v["cpu_backend"], by, "{spec}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{spec}: {v}");
+            if code == 0 {
+                assert_eq!(counts(&v), (2881, 6826, 21), "{spec}: {v}");
+            } else {
+                assert_eq!(v["violation"]["property"], want, "{spec}: {v}");
+                // TLC's counterexamples: 117 states to the solved puzzle, 11 to the data access
+                let n = if want == "KlotskiGoal" { 117 } else { 11 };
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(n), "{spec}: {v}");
+            }
+        };
         let (out, v) = check("cranelift");
+        let Some(declined) = declined else {
+            // TLC's counts where it stops at the solved puzzle
+            let met = |v: &Value| {
+                ["generated", "distinct", "depth"].map(|n| v["compiled_bfs"][n].as_u64())
+            };
+            assert_eq!(met(&v), [81_561, 24_005, 117].map(Some), "{spec}: {v}");
+            answers((out, v), "jit");
+            let (out, v) = check("auto");
+            assert_eq!(met(&v), [81_561, 24_005, 117].map(Some), "{spec}: {v}");
+            answers((out, v), "jit");
+            continue;
+        };
         assert_stopped(&spec, &out, &v, ("generation", declined));
         assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
-        let (out, v) = check("auto");
-        assert_eq!(v["cpu_backend"], "interp", "{spec}: {v}");
-        assert_eq!(out.status.code(), Some(code), "{spec}: {v}");
-        if code == 0 {
-            assert_eq!(counts(&v), (2881, 6826, 21), "{spec}: {v}");
-        } else {
-            assert_eq!(v["violation"]["property"], want, "{spec}: {v}");
-            // TLC's counterexamples: 117 states to the solved puzzle, 11 to the data access
-            let n = if want == "KlotskiGoal" { 117 } else { 11 };
-            assert_eq!(v["trace"].as_array().map(Vec::len), Some(n), "{spec}: {v}");
-        }
+        answers(check("auto"), "interp");
     }
 }
 
@@ -16563,4 +16573,68 @@ fn printed(v: &Value) -> Vec<&str> {
     (v["prints"].as_array().into_iter().flatten())
         .map(|p| p.as_str().expect("a line"))
         .collect()
+}
+
+/// A warm run evaluates nothing of the spec, so only a pass with no print, write, finalizer,
+/// graph dump or violation leaves an entry for one. Each other check leaves its compiled image
+/// alone, and the next one gives the same answer and prints again
+#[test]
+fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spec = dir.path().join("Warm.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Warm ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = (x + 1) % 6\nSmall == x < 3\nPost == TLCGet(\"distinct\") = 6\n\
+         Loud == x = 5 => PrintT(\"five\")\n====\n",
+    )
+    .expect("write the spec");
+    let dot = dir.path().join("graph.dot");
+    let dump = ["--dump-dot", dot.to_str().expect("a UTF-8 path")];
+    let walks = ["--simulate", "--traces", "2", "--depth", "4", "--seed", "1"];
+    // the cfg's extra lines and the flags, then the engine, exit code, result and prints, and
+    // whether an entry is left
+    for (at, (extra, flags, (engine, exit, result, prints), kept)) in [
+        ("", &[][..], ("jit", 0, "ok", &[][..]), true),
+        ("", &walks, ("jit", 0, "ok", &[]), true),
+        ("INVARIANT Small", &[], ("jit", 12, "violation", &[]), false),
+        (
+            "INVARIANT Small",
+            &walks,
+            ("jit", 12, "violation", &[]),
+            false,
+        ),
+        ("POSTCONDITION Post", &[], ("jit", 0, "ok", &[]), false),
+        (
+            "INVARIANT Loud",
+            &[],
+            ("interp", 0, "ok", &["\"five\""]),
+            false,
+        ),
+        ("", &dump, ("interp", 0, "ok", &[]), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{extra} {flags:?}");
+        let cfg = dir.path().join(format!("Warm{at}.cfg"));
+        std::fs::write(&cfg, format!("INIT Init\nNEXT Next\n{extra}\n")).expect("write the cfg");
+        let cache = dir.path().join(format!("cache{at}"));
+        let entries = || std::fs::read_dir(cache.join("v1/warm")).map_or(0, |d| d.count());
+        for _ in 0..2 {
+            let out = warpspec(&["check", spec.to_str().unwrap(), cfg.to_str().unwrap()])
+                .args(["--cpu", "--cpu-backend", "auto", "--json", "--cache-dir"])
+                .arg(&cache)
+                .args(flags)
+                .env("WARPSPEC_TIER0", "off")
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{what}: {v}");
+            assert_eq!(v["result"], result, "{what}: {v}");
+            assert_eq!(printed(&v), prints, "{what}: {v}");
+            assert_eq!(v["cpu_backend"], engine, "{what}: {v}");
+            assert_eq!(entries(), usize::from(kept), "{what}: {v}");
+        }
+    }
 }

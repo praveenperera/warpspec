@@ -459,8 +459,9 @@ pub type WriteBytes = unsafe extern "C" fn(user: *mut c_void, bytes: *const u8, 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ModelIntern {
-    /// Required: writes the arena's snapshot through `write`, which preserves every handle;
-    /// returns 0
+    /// Required: writes the arena's snapshot through `write`, which preserves every handle, and
+    /// returns 0. Nonzero, with nothing written, when the arena cannot stand for the run, as
+    /// once `unanswered` names an operation
     pub export: Option<unsafe extern "C" fn(ctx: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32>,
     /// Required: restores a snapshot `export` wrote, before the model first uses its arena;
     /// nonzero when it cannot, as once the model has used it
@@ -695,17 +696,18 @@ unsafe extern "C" fn write_vec(user: *mut c_void, bytes: *const u8, len: usize) 
     unsafe { (*user.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len)) };
 }
 
-/// `InternHooks::export` of an installed model whose states hold interned handles
-fn dynamic_export() -> Vec<u8> {
+/// `InternHooks::export` of an installed model whose states hold interned handles. A model that
+/// refuses the export names the operation its arena left unanswered, or is at fault
+fn dynamic_export() -> std::result::Result<Vec<u8>, crate::generated::ArenaUnanswered> {
     let l = current();
     let i = l.intern.unwrap_or_else(|| fault(l, "a checkpoint asked for the arena of a model without one"));
     let mut out = Vec::new();
     // SAFETY: the ABI's export contract; `out` outlives the call
     let status = unsafe { (i.export)(l.ctx, write_vec, (&raw mut out).cast()) };
-    if status != 0 {
-        fault(l, format_args!("intern.export failed with status {status}"));
+    if status == 0 {
+        return Ok(out);
     }
-    out
+    Err(unanswered_of(l).unwrap_or_else(|| fault(l, format_args!("intern.export failed with status {status}"))))
 }
 
 /// `InternHooks::install` of an installed model whose states hold interned handles
@@ -3668,7 +3670,7 @@ mod tests {
             matches!(
                 declined.expect("declined exit").claim().outcome(),
                 SearchExit::Stopped(EngineStop {
-                    reason: Stop::Unsettled { reason },
+                    reason: Stop::Unsettled { reason, .. },
                     ..
                 }) if reason.as_str() == "declined: x < y"
             ),

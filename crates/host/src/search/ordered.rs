@@ -32,7 +32,6 @@ use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
 use crate::generated::{
     BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
-    claim_unsettled as unsettled,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
 use crate::{Storage, Totals};
@@ -48,6 +47,10 @@ fn estimated_fanout(generated: u64, init_emitted: u64, expanded: usize) -> usize
     } else {
         4
     }
+}
+
+fn settled_progress(counts: Option<WorkerStop>) -> Progress {
+    counts.filter(|counts| counts.reachable()).map_or(Progress::Unavailable, Progress::WorkerStop)
 }
 
 /// The counts of a breadth-first search as it goes
@@ -168,7 +171,7 @@ impl<St: Copy + Send + Sync> Ahead<St> {
         }
         match row.end {
             OrderedWalk::Walked(n) if n != visited || n == u32::MAX => OrderedWalk::Malformed,
-            end => end,
+            end @ (OrderedWalk::Missing | OrderedWalk::Malformed | OrderedWalk::Walked(_)) => end,
         }
     }
 }
@@ -211,18 +214,17 @@ impl<P: Spec> Search<'_, P> {
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
-        let can_fast_bitmap = bitmap::eligible(
-            matches!(route, Route::Parallel(_)),
-            self.table.bitmap().is_some(),
-            checks.plain,
-            self.live.is_none(),
-            self.full_states,
-            keep_all,
-            self.seen.checkpoint.is_some(),
-            dfid.is_some(),
-            sizes.is_some(),
-            self.storage,
-        );
+        // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
+        let can_fast_bitmap = matches!(route, Route::Parallel(_))
+            && self.table.bitmap().is_some()
+            && checks.plain
+            && self.live.is_none()
+            && !self.full_states
+            && !keep_all
+            && self.seen.checkpoint.is_none()
+            && dfid.is_none()
+            && sizes.is_none()
+            && bitmap::in_memory(self.storage);
         let mut fast_bitmap_tried = false;
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
@@ -294,7 +296,7 @@ impl<P: Spec> Search<'_, P> {
             if boundary {
                 self.seen.states.start_level(!keep_all);
                 if !keep_all {
-                    self.seen.states.drop_before(index);
+                    self.seen.states.drop_before(index)?;
                 }
                 self.seen.tally.widest = self.seen.tally.widest.max(cursor.level.width.get());
                 if let Some(exit) = self.save(cursor, index)? {
@@ -405,10 +407,9 @@ impl<P: Spec> Search<'_, P> {
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
             if let Some(stop) = row.stop {
-                let stop = match stop {
-                    RowStop::Storage(stop) => return full(stop),
-                    stop => stop,
-                };
+                if let RowStop::Storage(stop) = stop {
+                    return full(stop);
+                }
                 ensure!(stepped.is_none(), "checker error: a row the workers passed failed in order");
                 let step = |recorder: &mut Recorder<P>| liveness_step(recorder, &row.found, index, &state, initial, &row.kept);
                 let progress = |end| {
@@ -425,23 +426,18 @@ impl<P: Spec> Search<'_, P> {
                         "missing successor invariant evidence",
                         progress(VisitEnd::Inserted).map_or(Progress::Unavailable, Progress::WorkerStop),
                     )),
-                    RowStop::Encoding { site, origin, reason } => {
-                        self.seen.encoding = Some(origin);
+                    RowStop::Encoding { site, stage, reason } => {
+                        self.seen.encoding = Some(stage.into());
                         let reason = if site.get() == warpspec_abi::FORK_SITE && dfid.is_none() {
                             Stop::Fork { path: self.fork_path(index, &state)? }
                         } else {
-                            Stop::Encoding { site, reason }
+                            Stop::Encoding { site, reason, stage: Some(stage) }
                         };
-                        Ok(SearchExit::Stopped(EngineStop {
-                            reason,
-                            progress: progress(VisitEnd::Settled)
-                                .filter(|counts| counts.reachable())
-                                .map_or(Progress::Unavailable, Progress::WorkerStop),
-                        }))
+                        Ok(SearchExit::Stopped(EngineStop { reason, progress: settled_progress(progress(VisitEnd::Settled)) }))
                     }
                     RowStop::Damaged(why) => Ok(damaged(why)),
                     RowStop::Refusal(why) => Ok(refusal(why, Progress::Unavailable)),
-                    RowStop::Unsettled(why) => Ok(unsettled(why, Progress::Unavailable)),
+                    RowStop::Trap(reason) => Ok(SearchExit::Stopped(EngineStop { reason, progress: Progress::Unavailable })),
                 };
             }
             if let Some(recorder) = &mut self.live {

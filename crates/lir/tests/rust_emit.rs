@@ -1736,6 +1736,20 @@ fn emitted_rust_pruned_round_trip() {
         let orig = module(name);
         let emitted_pt = emit_rust_with(&orig, &RustOptions::default()).expect("emit with trace");
         assert!(emitted_pt.features.uses_pruned_trace, "{name}");
+        assert!(emitted_pt.pruned_trace.is_none());
+        for emit_pruned_trace in [true, false] {
+            let result = emit_rust_with(
+                &orig,
+                &RustOptions {
+                    emit_pruned_trace,
+                    detach_pruned_trace: true,
+                    ..RustOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result.features.uses_pruned_trace, emit_pruned_trace);
+            assert_eq!(result.pruned_trace.is_some(), emit_pruned_trace);
+        }
 
         let rs_path = dir.join(format!("{name}_pt.rs"));
         let rlib_path = dir.join(format!("lib{name}_pt.rlib"));

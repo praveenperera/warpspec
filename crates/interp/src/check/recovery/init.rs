@@ -28,6 +28,7 @@ use crate::check::verdict::{
     InvariantErrorAt, PropertyKind, Raised, Verdict,
 };
 use crate::check::witness::{Evidence, WitnessMismatch};
+use crate::startup::{InitialPart, Invariant, Ordinal};
 
 pub(in crate::check) enum InitReplay {
     Evaluation(TlcError),
@@ -83,14 +84,14 @@ enum Pass2 {
         raised: Raised,
     },
     InvError {
-        k: usize,
+        k: Ordinal<Invariant>,
         state: List<Value>,
         pruned: bool,
         message: CheckError,
         raised: Raised,
     },
     InitPropError {
-        k: usize,
+        k: Ordinal<InitialPart>,
         message: CheckError,
         raised: Raised,
     },
@@ -265,7 +266,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         &mut self,
         t: &List<Value>,
         pruned: bool,
-    ) -> R<Option<(usize, Breach)>> {
+    ) -> R<Option<(Ordinal<Invariant>, Breach)>> {
         let _level = self.m.at_level(1);
         scan_invariants(self.m, self.props, St::Full(t), |name| {
             let Some(cont) = &mut self.cont else {

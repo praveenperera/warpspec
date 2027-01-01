@@ -28,6 +28,7 @@ use warpspec_sema::hir::VarId;
 use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
 use warpspec_value::canon::CanonValue;
 
+use super::edge::Side;
 use super::parts::{Part, Vars};
 use super::rep::{Rep, Seen, visit_program};
 use super::stop::{LR, bug, carry};
@@ -43,7 +44,7 @@ pub(super) struct Edit {
     pub var: VarId,
     pub key: CanonValue,
     pub value: CoreVal,
-    pub next: bool,
+    pub side: Side,
     pub update: TempId,
     pub read: TempId,
     pub base: TempId,
@@ -113,13 +114,19 @@ pub(super) fn edits(
                 else {
                     continue;
                 };
-                let Some(Part::Read { var: other, next }) = defs.get(&read) else {
+                let Some(Part::Read { var: other, side }) = defs.get(&read) else {
                     continue;
                 };
                 if var == other
                     && left == right
                     && Rep::of(left, vars.u).is_ok_and(|r| r == vars.reps[var.index()])
-                    && matches!(defs.get(base), Some(Part::Read { next: false, .. }))
+                    && matches!(
+                        defs.get(base),
+                        Some(Part::Read {
+                            side: Side::Current,
+                            ..
+                        })
+                    )
                     && let Some(entry) = vars.entry(*var, key)
                     && matches!(entry.rep, Rep::Int | Rep::Bool | Rep::Atom(_))
                 {
@@ -129,7 +136,7 @@ pub(super) fn edits(
                             var: *var,
                             key: key.clone(),
                             value: value.clone(),
-                            next: *next,
+                            side: *side,
                             update,
                             read,
                             base: *base,
@@ -205,7 +212,7 @@ fn define_atom(
                 false => None,
             };
             let mut b = f.body();
-            let mut cx = Ctx::new(l, Role::LiveAtom(stopped.clone()), s, t, None);
+            let mut cx = Ctx::new(l, Role::LiveAtom(stopped.clone()), s, t);
             held.hold(cx.truth(&mut b, body, &|b, x| {
                 let (no, yes) = (StagedVal::u32(DECIDED), StagedVal::u32(DECIDED | 1));
                 b.ret(StagedVal::select(x, yes, no)?)
@@ -422,7 +429,7 @@ impl<'m> Atoms<'m> {
                 })
             }
             StateValue::Eval(e) => {
-                let mut cx = Ctx::new(self.l, Role::Atom(code(k)?), s.clone(), None, None);
+                let mut cx = Ctx::new(self.l, Role::Atom(code(k)?), s.clone(), None);
                 carry(|held| {
                     b.block(|b| held.hold(cx.truth(b, &e.body, &|b, x| set_bit(b, bits, k, x))))
                 })
@@ -614,7 +621,7 @@ impl<'m> Atoms<'m> {
                 );
             }
             let t = Some(edge.t.clone());
-            let mut cx = Ctx::new(self.l, role.clone(), edge.s.clone(), t, None);
+            let mut cx = Ctx::new(self.l, role.clone(), edge.s.clone(), t);
             cx.truth(b, &self.live.step[k].eval.body, then)
         };
         let guard = self.guarded(b, &edge.s, role, k)?;

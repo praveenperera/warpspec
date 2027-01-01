@@ -15,7 +15,8 @@ use warpspec_sema::startup::ConstantForm;
 use super::apply::Constructor;
 use super::env::{Bound, Callable, Env, Source, lookup};
 use super::sets::member_frames;
-use super::{Doubt, Halt, Mode, R, Spec, St};
+use super::{Halt, Mode, R, Spec, St};
+use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{Application, OperatorCall, ShapeFrames, application};
 use crate::pipeline::types::DeclineReason;
 
@@ -107,7 +108,7 @@ impl<'a> Spec<'a> {
         built: Option<&Constructor<'a>>,
         st: &St<'a>,
     ) -> R<()> {
-        let anew = st.mode.action() && built.is_some_and(|c| c.anew);
+        let anew = st.mode.action() && built.is_some_and(|c| c.fresh_at(f, env));
         self.one_path(f.id(), st, |p| anew || p.applied(f, env, 0))
     }
 
@@ -151,14 +152,14 @@ impl<'a> Spec<'a> {
                 "an action applies a function TLC may or may not have built",
             )),
             // a runtime trap cannot recover paths lost when the action was compiled
-            Uncertain::StoredGuard(expr) => Halt::Decline(Doubt {
-                trap: None,
-                reason: reason(expr, "VIEW may leave a stored action function unbuilt"),
-            }),
-            Uncertain::RecursiveCall(expr) => Halt::Decline(Doubt {
-                trap: None,
-                reason: reason(expr, "a recursive call can change the action paths"),
-            }),
+            Uncertain::StoredGuard(expr) => Halt::Decline(Decline::check(reason(
+                expr,
+                "VIEW may leave a stored action function unbuilt",
+            ))),
+            Uncertain::RecursiveCall(expr) => Halt::Decline(Decline::check(reason(
+                expr,
+                "a recursive call can change the action paths",
+            ))),
         })
     }
 }

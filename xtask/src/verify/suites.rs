@@ -35,9 +35,11 @@ use sha2::{Digest, Sha256};
 
 use super::conformance::{SuiteModel, SuiteTarget};
 use super::tlc_suite::{self, Model};
-use crate::util;
+use crate::util::{self, hex};
 
 /// One suite `--suite` names
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 pub enum SuiteName {
     Pstack,
@@ -51,14 +53,7 @@ pub enum SuiteName {
 impl SuiteName {
     /// The name reports record
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Pstack => "pstack",
-            Self::TlcTestModel => "tlc-test-model",
-            Self::ValidationTestSuite => "validation-test-suite",
-            Self::CommunityModules => "community-modules",
-            Self::MchConformance => "mch-conformance",
-            Self::ValueModuleSemantics => "value-module-semantics",
-        }
+        self.into()
     }
 }
 
@@ -214,14 +209,6 @@ fn download(root: &Path, f: &PinnedFile) -> Result<PathBuf> {
     }
     fs::rename(&partial, &target)?;
     Ok(target)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 /// Fetches, generates or extracts what `suite` needs and lists its models

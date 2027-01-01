@@ -4,6 +4,8 @@
 //! emits PTX from that same IR. [`compile`] lowers it to CUDA C++ on demand and
 //! invokes NVRTC. Both load their kernels through the CUDA driver at run time.
 
+#![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
+
 pub mod compile;
 pub mod driver;
 pub mod live;

@@ -364,75 +364,34 @@ pub struct MacroCall {
     pub args: Vec<TLAExpr>,
 }
 
-/// Any node that can sit in a statement sequence
-#[derive(Clone, Debug)]
-pub enum Stmt {
-    LabeledStmt(LabeledStmt),
-    While(While),
-    Assign(Assign),
-    If(If),
-    Either(Either),
-    With(With),
-    When(When),
-    PrintS(PrintS),
-    Assert(Assert),
-    Skip(Skip),
-    LabelIf(LabelIf),
-    LabelEither(LabelEither),
-    Call(Call),
-    Return(Return),
-    CallReturn(CallReturn),
-    CallGoto(CallGoto),
-    Goto(Goto),
-    MacroCall(MacroCall),
+// The Java class and both metadata accessors follow the statement type.
+macro_rules! statements {
+    ($($node:ident),+ $(,)?) => {
+        /// Any node that can sit in a statement sequence
+        #[derive(Clone, Debug)]
+        pub enum Stmt {
+            $($node($node)),+
+        }
+
+        impl Stmt {
+            pub fn meta(&self) -> &Meta {
+                match self { $(Self::$node(s) => &s.meta),+ }
+            }
+
+            pub fn meta_mut(&mut self) -> &mut Meta {
+                match self { $(Self::$node(s) => &mut s.meta),+ }
+            }
+
+            pub(crate) fn java_class(&self) -> &'static str {
+                match self { $(Self::$node(_) => concat!("class pcal.AST$", stringify!($node))),+ }
+            }
+        }
+    };
 }
 
-impl Stmt {
-    pub fn meta(&self) -> &Meta {
-        match self {
-            Stmt::LabeledStmt(s) => &s.meta,
-            Stmt::While(s) => &s.meta,
-            Stmt::Assign(s) => &s.meta,
-            Stmt::If(s) => &s.meta,
-            Stmt::Either(s) => &s.meta,
-            Stmt::With(s) => &s.meta,
-            Stmt::When(s) => &s.meta,
-            Stmt::PrintS(s) => &s.meta,
-            Stmt::Assert(s) => &s.meta,
-            Stmt::Skip(s) => &s.meta,
-            Stmt::LabelIf(s) => &s.meta,
-            Stmt::LabelEither(s) => &s.meta,
-            Stmt::Call(s) => &s.meta,
-            Stmt::Return(s) => &s.meta,
-            Stmt::CallReturn(s) => &s.meta,
-            Stmt::CallGoto(s) => &s.meta,
-            Stmt::Goto(s) => &s.meta,
-            Stmt::MacroCall(s) => &s.meta,
-        }
-    }
-
-    pub fn meta_mut(&mut self) -> &mut Meta {
-        match self {
-            Stmt::LabeledStmt(s) => &mut s.meta,
-            Stmt::While(s) => &mut s.meta,
-            Stmt::Assign(s) => &mut s.meta,
-            Stmt::If(s) => &mut s.meta,
-            Stmt::Either(s) => &mut s.meta,
-            Stmt::With(s) => &mut s.meta,
-            Stmt::When(s) => &mut s.meta,
-            Stmt::PrintS(s) => &mut s.meta,
-            Stmt::Assert(s) => &mut s.meta,
-            Stmt::Skip(s) => &mut s.meta,
-            Stmt::LabelIf(s) => &mut s.meta,
-            Stmt::LabelEither(s) => &mut s.meta,
-            Stmt::Call(s) => &mut s.meta,
-            Stmt::Return(s) => &mut s.meta,
-            Stmt::CallReturn(s) => &mut s.meta,
-            Stmt::CallGoto(s) => &mut s.meta,
-            Stmt::Goto(s) => &mut s.meta,
-            Stmt::MacroCall(s) => &mut s.meta,
-        }
-    }
+statements! {
+    LabeledStmt, While, Assign, If, Either, With, When, PrintS, Assert,
+    Skip, LabelIf, LabelEither, Call, Return, CallReturn, CallGoto, Goto, MacroCall,
 }
 
 /// pcal.trans prints the AST with a global indentation stack (`AST.Indent`, `EndIndent`,

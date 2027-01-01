@@ -19,15 +19,71 @@ compiles links only the core, through `warpspec-intern`.
   `ResourceStop`, such as a full table or the time limit. Only a `TlcError` may
   be caught as TLC's fault. A refusal or a stop never becomes a verdict.
 
+## Source map
+
+Start from the facade (`src/val.rs`, `src/formats.rs`), which lists its modules and holds
+every public path.
+
+| To change | Read |
+|---|---|
+| The forms a value has, and how each is built | `src/val.rs` |
+| `=` and `<` as TLC's objects answer them | `src/val/compare.rs` |
+| Equality, order and hashing of states and keys | `src/val/identity.rs` |
+| `\in` and `\subseteq` | `src/val/member.rs` |
+| The order `elements()` walks a set in | `src/val/iterate.rs`, `src/val/first.rs` |
+| Listing a set or building a function | `src/val/convert.rs` |
+| Sets kept unlisted, and what their listing has come to | `src/val/lazy.rs` |
+| What TLC can tell about a set without listing it | `src/val/classify.rs` |
+| `Cardinality` and the size TLC counts | `src/val/size.rs` |
+| Sorting whose comparisons can fail | `src/val/sort.rs` |
+| `DOMAIN` and application | `src/val/graph.rs`, `src/function.rs` |
+| Time, memory and `-maxSetSize` limits | `src/val/budget.rs` |
+| Printed text and JSON of a value | `src/val/write.rs` |
+| Errors TLC defers until it prints or fingerprints | `src/val/report.rs` |
+| The source a fault picks up as it leaves a value | `src/val/receiver.rs` |
+| Functions and filters the evaluator owns | `src/val/closure.rs` |
+| When a list TLC holds as written becomes sorted | `src/order.rs` |
+| The class a call dispatches on | `src/runtime.rs` |
+| JSON, CSV, SVG, ChiSquare and `Print` layout | `src/formats.rs`, `src/formats/` |
+
+`src/order.rs` alone changes a list from written to normalized, and `src/val/lazy.rs` alone
+changes what a set's listing has come to. Other modules ask them.
+
+## When TLC converts a lazy set
+
+- **Must hold:** until TLC converts a set in place, a walk of it meets every entry its parts
+  walk, repeats included, and `-maxSetSize` bounds those entries rather than the set's members.
+  After, every alias walks the sorted listing.
+- **Enforced by:** `LazySet::conversion`, `converted` and `mark_converted` in `src/val/lazy.rs`. A
+  held set answers for the set TLC holds. `walk` in `src/val/iterate.rs` is the only walk, for
+  nested parts and for the set itself. Only sizing a set, fingerprinting it or comparing it as
+  the receiver marks it, as `convertAndCache` does.
+- **On failure:** too many entries are `Fault::Method`, TLC's exit 75. A speculative budget marks
+  nothing.
+- **A change reaches:** `src/val/convert.rs`, `src/val/size.rs`, `src/val/compare.rs`, the
+  evaluator's own walks in `crates/interp/src/eval/members.rs`, and the flag a worker sends in
+  `crates/interp/src/par/wire.rs`. The tests are in `src/val/tests.rs` and
+  `crates/interp/tests/baseline_interp_core.rs`.
+
+What a class does with a key or a set is `warpspec-value`'s `operation` table.
+`src/function.rs` applies it to a value: `Value::fcn_kind` names the class,
+`Value::key_refusal` gives the reason it rejects a key by kind, and `Value::select_slot`
+looks the key up. A tuple and a record raise their refusal inside `select_slot`. A function on
+an interval does not, because an evaluator may have built early a function TLC holds unbuilt,
+so the evaluator asks `key_refusal` itself.
+
+## Use
+
 Use one interner and evaluation budget for all values in a check.
 
 Use `Value::normalize_constant` before caching a definition. If a nested
 comparison fails, this restores the order of all entries already visited.
 
-Use `list::isolated_order` around speculative evaluations that share values
-with the caller. Comparisons can change the order seen inside the evaluation.
-The caller sees the original order when the evaluation ends. An `EXCEPT`
-update copies the current order and keeps its own normalization state.
+Use `Value::with_print_copy` to print or compare a normalized copy. Comparisons
+can change the order seen inside the call, and the caller sees the original
+order when it ends: `OrderLog::isolated` in `src/order.rs` undoes each
+normalization made inside. An `EXCEPT` update takes `Order::copied`, the current
+order with a normalization state of its own.
 
 - Use `Value::runtime_class`, `domain_form`, and `normalization` for TLC dispatch.
   A tuple and a function on the same integers can share their storage.
@@ -37,27 +93,30 @@ update copies the current order and keeps its own normalization state.
   TLC comparison, equality, domain access and fingerprinting normalize shared
   functions. Rust structural equality and hashing leave the order unchanged.
 - `function` owns TLC's function semantics. `Value::fcn_spec` gives the receiver
-  class and key-order evidence. `Value::select_slot` and `Value::select` are TLC's
-  lookup for every engine. `Items::normalized_graph` and `tlc_order` lay out keys
-  by TLC's comparisons, never by `Ord`. `Value::hash_runtime_identity` hashes the
-  runtime snapshot, including nested keys and images. Normalization can change
-  this hash. `Value::domain` and `Items::listed_domain` share the rule that
-  raises a pending sort error as soon as TLC reads the domain.
-  `Budget::with_storage_sets` serves a caller that
-  holds sets sorted by `Ord`: set comparisons, including one against a described
-  set, sort them as TLC does first. Set equality compares every pair of members
-  it reaches, even of a set compared with itself.
-- Use `cmp`, `eq`, and `member` for fallible TLC operations.
-  `Value::force` builds the outer value. `normalized_for_fingerprint` also
-  processes nested values. A speculative budget refuses a listing past
-  `-maxSetSize` when the evaluator cannot tell if TLC will need that listing.
+  class and key-order evidence. `Value::select_slot` and `Value::select` are
+  TLC's lookup for every engine. `prepare_insertion` lays out the keys of a
+  function built in insertion order by TLC's comparisons, and falls back to
+  `Ord` only to store keys TLC cannot sort, whose error it keeps as
+  `Order::Unsortable`. `Value::hash_runtime_identity` hashes the runtime
+  snapshot, including nested keys and images. Normalization can change this
+  hash. `Value::domain` raises a pending sort error as soon as TLC reads a
+  domain it sorts. `Budget::for_storage` serves a comparison that only lays out
+  storage: it raises the same errors but normalizes and converts nothing. Set
+  equality compares every pair of members it reaches, even of a set compared
+  with itself.
+- Use `cmp`, `eq`, and `member` for fallible TLC operations. `Value::force`
+  builds the outer value. `fingerprinted` in `src/order.rs` normalizes a value
+  TLC has fingerprinted, and the values nested in it, in place and marks each
+  set TLC lists on the way as converted. A speculative budget refuses a listing
+  past `-maxSetSize` when the evaluator cannot tell if TLC will need that
+  listing.
 - Use `Value::to_tla_string` for strict printing and `module_argument` when
   constructing a Java module error. A printing error takes precedence.
   In a successor evaluation, an evaluation fault has exit code 75 and a
   module fault has exit code 255. A refusal supplies no verdict.
 - `bags` evaluates Bags and FoldBag. `stdlib` supplies set, sequence, function,
   bitwise and vector clock operators. Callbacks receive arguments in TLC order.
-  `formats` handles JSON, CSV, SVG, ChiSquare and pretty printing.
+  `formats` handles JSON, CSV, SVG, ChiSquare and pretty printing, one module each.
   `tlc_ext` supplies fingerprints, model values, AssertError and ToTrace.
   The caller owns file access and the evaluation of expressions.
 

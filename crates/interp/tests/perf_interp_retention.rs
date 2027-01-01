@@ -1,53 +1,29 @@
-//! Exercise closure reclamation through the interpreter search.
+//! The closures the interpreter's search holds from one state to the next, as its states need
 
-use std::fs;
-use warpspec_interp::{Limits, Options, Verdict, check};
+use warpspec_interp::Limits;
+
+#[path = "support/retention.rs"]
+mod retention;
+use retention::{assert_passed, run_spec};
 
 fn run(next: &str, invariant: &str, limit: u32, workers: u32, counts: (u64, u64, u64)) {
-    let dir = std::env::temp_dir().join(format!(
-        "warpspec_retention_{}_{}",
-        std::process::id(),
-        std::thread::current().name().unwrap()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let spec = dir.join("Retention.tla");
-    let cfg = spec.with_extension("cfg");
-    fs::write(
-        &spec,
-        format!(
-            r"---- MODULE Retention ----
-EXTENDS Integers
+    let report = run_spec(
+        &format!(
+            r"EXTENDS Integers
 VARIABLE x
 Wrap(f) == <<f>>
 Inv == {invariant}
 Init == x = 0
-Next == {next}
-====
-"
+Next == {next}"
         ),
-    )
-    .unwrap();
-    fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-    let options = Options {
+        "",
         workers,
-        ..Options::default()
-    };
-    let limits = Limits {
-        max_distinct: Some(u64::from(limit)),
-        ..Limits::default()
-    };
-    let report = check(&spec, &cfg, &options, limits);
-    fs::remove_dir_all(dir).unwrap();
-    let report = report.unwrap();
-    assert_eq!(report.verdict, Verdict::Passed);
-    assert_eq!(
-        (
-            report.stats.generated,
-            report.stats.distinct,
-            report.stats.depth
-        ),
-        counts
+        Limits {
+            max_distinct: Some(u64::from(limit)),
+            ..Limits::default()
+        },
     );
+    assert_passed(&report, counts);
 }
 
 #[test]
@@ -77,5 +53,27 @@ fn wrapped_and_inline_functions_agree_over_a_chain() {
             1,
             (1001, 1000, 1000),
         );
+    }
+}
+
+/// Functions the cfg's VIEW leaves unfingerprinted stay unbuilt in the states that hold them,
+/// each needed when its state is expanded a level of 300 states later
+#[test]
+fn kept_states_keep_the_functions_they_hold() {
+    for workers in [1, 4] {
+        let report = run_spec(
+            r"EXTENDS Integers
+VARIABLES x, f
+Init == x \in 0..299 /\ f = [i \in 1..3 |-> x + i]
+Next == /\ x < 900 /\ f[1] = x + 1
+        /\ x' = x + 300
+        /\ f' = <<[i \in 1..3 |-> x + 300 + i]>>[1]
+View == x
+Inv == f[3] = x + 3",
+            "VIEW View\nCHECK_DEADLOCK FALSE\n",
+            workers,
+            Limits::default(),
+        );
+        assert_passed(&report, (1200, 1200, 4));
     }
 }

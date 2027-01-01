@@ -474,6 +474,81 @@ pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
     Ok(Settled(v))
 }
 
+/// A settled value in the form the search keeps it, or None where it already is. TLC sorted
+/// every set enumeration in place as it settled the value, and built every function it
+/// fingerprinted, so each reads as its sorted set or its graph from then on. Holding those
+/// drops the written order and the closure, and lets kept states share the set and the graph.
+/// Sets TLC still holds lazily, and functions it has not built, stay as they are. `share`
+/// gets each value rebuilt here, innermost first, and returns the one to hold
+pub fn kept_form(
+    v: &Value,
+    b: Budget<'_>,
+    share: &mut dyn FnMut(Value) -> R<Value>,
+) -> R<Option<Value>> {
+    if !v.needs_fingerprint_norm() {
+        return Ok(None);
+    }
+    b.tick()?;
+    let mut entry = |x: &Value, changed: &mut bool| -> R<Value> {
+        let kept = kept_form(x, b, share)?;
+        *changed |= kept.is_some();
+        Ok(kept.unwrap_or_else(|| x.clone()))
+    };
+    let mut changed = false;
+    let rebuilt = match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => return Ok(None),
+        Value::Set(xs) => {
+            let mut out = b.vec(xs.len())?;
+            for x in xs.iter() {
+                out.push(entry(x, &mut changed)?);
+            }
+            changed.then(|| b.items(out).map(Value::Set))
+        }
+        Value::Seq(xs, dom) => {
+            let mut out = b.vec(xs.len())?;
+            for x in xs.iter() {
+                out.push(entry(x, &mut changed)?);
+            }
+            changed.then(|| Ok(Value::Seq(b.entries(out, xs.order().settled())?, *dom)))
+        }
+        Value::Rec(fs, form) => {
+            let mut out = b.vec(fs.len())?;
+            for (a, x) in fs.iter() {
+                out.push((a.clone(), entry(x, &mut changed)?));
+            }
+            changed.then(|| Ok(Value::Rec(b.entries(out, fs.order().settled())?, *form)))
+        }
+        Value::Fun(kv, dom) => {
+            let mut out = b.vec(kv.len())?;
+            for (k, x) in kv.iter() {
+                let k = entry(k, &mut changed)?;
+                out.push((k, entry(x, &mut changed)?));
+            }
+            changed.then(|| Ok(Value::Fun(b.entries(out, kv.order().settled())?, *dom)))
+        }
+        Value::LazyFun(id) => {
+            let Some(graph) = b.lazy_eval()?.fun_built(*id) else {
+                return Ok(None);
+            };
+            return match kept_form(&graph, b, share)? {
+                Some(kept) => Ok(Some(kept)),
+                None => share(graph).map(Some),
+            };
+        }
+        Value::Lazy(l) => {
+            let Some(sorted) = l.sorted_literal() else {
+                return Ok(None);
+            };
+            let set = Value::Set(sorted.clone());
+            return match kept_form(&set, b, share)? {
+                Some(kept) => Ok(Some(kept)),
+                None => share(set).map(Some),
+            };
+        }
+    };
+    rebuilt.map(|v| share(v?)).transpose()
+}
+
 /// Records that TLC has listed each filter or union it lists to fingerprint `v`, a value of a
 /// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
 /// set it lists, but not one a held set was built from, which TLC walks without listing
@@ -481,7 +556,7 @@ pub fn fingerprinted(v: &Value) {
     let _ = v
         .order()
         .map_or(Ok(()), |order| Normalizer::permanent().normalize(order));
-    crate::val::mark_union_listed(v);
+    crate::val::mark_converted(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
@@ -491,22 +566,11 @@ pub fn fingerprinted(v: &Value) {
             fingerprinted(x);
         }),
         Value::Lazy(l) => match &**l {
-            Lazy::Held(xs, held) => {
-                crate::val::mark_union_listed(held);
+            Lazy::Held(xs, _) => {
                 l.mark_permutations_listed();
-                if let Value::Lazy(h) = held
-                    && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
-                {
-                    listed.set();
-                }
                 xs.iter().for_each(fingerprinted);
             }
-            Lazy::Unreduced(xs, _, origin) => {
-                if let Origin::Filter(_, listed) = origin {
-                    listed.set();
-                }
-                xs.iter().for_each(fingerprinted);
-            }
+            Lazy::Unreduced(xs, ..) => xs.iter().for_each(fingerprinted),
             // TLC lists none of these to fingerprint the state, so none holds a listing to mark
             Lazy::Any
             | Lazy::Perms(_)
@@ -871,7 +935,7 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
         }
     }
     let mut members = crate::val::Listing::ValueOperation.list(l, b)?;
-    crate::val::mark_union_listed(v);
+    crate::val::mark_converted(v);
     listed(&mut members, n, b)?;
     let Value::Set(xs) = members else {
         unreachable!("a lazy set lists to a set");

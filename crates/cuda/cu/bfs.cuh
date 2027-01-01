@@ -2,7 +2,7 @@
 //
 //   template <typename S> ws_u32 successors(const State& s, S& sink);
 //   ws_u32 invariants_hold(const State& s);   // 0, or the code of the first that fails
-//   ws_u64 fingerprint(const State& s);       // never 0
+//   ws_u64 fingerprint(const State& s);       // never 0; only ws_key calls it
 //
 // and `successors` calls sink.generated(), sink.emit(t) and sink.overflow(), the Sink of the
 // Rust models, and sink.pruned(code) for a successor CONSTRAINT or ACTION_CONSTRAINT pruned
@@ -52,6 +52,11 @@
 // (warpspec_ptx::abi::FLAG_DENSE): the host sets it only for a model whose fingerprint is a
 // bijection of that word, so a bit stands for exactly the state a fingerprint would
 #define WS_FLAG_DENSE 8ull
+
+/// The key a kernel looks up, inserts or writes back: the one call of the model's
+/// `fingerprint`. Where evaluating the key fails the model traps, which ends the launch with
+/// an error before this returns, so no kernel holds a key for a state that has none
+WS_FN ws_u64 ws_key(const State& s) { return fingerprint(s); }
 
 // a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
 // plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
@@ -197,9 +202,9 @@ struct DevSink {
         // two fingerprints, and the action for fairness) before the duplicate check below
         // drops it
 #if WS_W == 1
-        ws_u32 r = dense ? ws_dense_insert(table, cap, s[0]) : ws_insert(table, cap, fingerprint(s), err_word);
+        ws_u32 r = dense ? ws_dense_insert(table, cap, s[0]) : ws_insert(table, cap, ws_key(s), err_word);
 #else
-        ws_u32 r = ws_insert(table, cap, fingerprint(s), err_word);
+        ws_u32 r = ws_insert(table, cap, ws_key(s), err_word);
 #endif
         if (r == 2) {
             err |= WS_ERR_TABLE_FULL;
@@ -401,7 +406,7 @@ WS_KERNEL ws_check(const ws_u64* states, ws_u64 n, ws_u64* stats) {
 WS_KERNEL ws_fingerprints(const ws_u64* states, ws_u64 n, ws_u64* out) {
     ws_u64 tid = ws_tid();
     if (tid < n) {
-        out[tid] = fingerprint(ws_load(states + tid * WS_W));
+        out[tid] = ws_key(ws_load(states + tid * WS_W));
     }
 }
 
@@ -575,7 +580,7 @@ WS_KERNEL ws_filter(const ws_u64* cand, ws_u64 n_cand, ws_u64* next, ws_u64* nex
     if (tid < n_cand) {
         WsGeo g = ws_geo(nb);
         State s = ws_load(cand + tid * WS_W);
-        if (!ws_cset_has(v, g, fingerprint(s))) {
+        if (!ws_cset_has(v, g, ws_key(s))) {
             added = 1;
             ws_u64 k = atomicAdd(next_len, 1ull);
             if (k < next_cap) {
@@ -594,7 +599,7 @@ WS_KERNEL ws_vinsert(const ws_u64* cur, ws_u64 n, ws_u64* v, ws_u64 nb, ws_u64* 
     ws_u64 lost = 0, err = 0;
     if (tid < n) {
         WsGeo g = ws_geo(nb);
-        if (!ws_cset_add(v, g, fingerprint(ws_load(cur + tid * WS_W)))) {
+        if (!ws_cset_add(v, g, ws_key(ws_load(cur + tid * WS_W)))) {
             lost = 1;
             err = WS_ERR_SET_FULL;
         }
@@ -658,7 +663,7 @@ struct SymSink {
 
     WS_FN void emit(const State& s) {
         gen_in += 1;
-        ws_u64 fp = fingerprint(s);
+        ws_u64 fp = ws_key(s);
         if (cap_or_nb != 0) {
             bool hit = use_cset ? ws_cset_has(visited, geo, fp) : ws_contains(visited, cap_or_nb, fp);
             if (hit) {
@@ -854,7 +859,7 @@ struct WsTrEmit {
     ws_u64 pat;
 
     WS_FN bool trace_kept(ws_u32 k, ws_u32 j, const State& t) {
-        ws_u64 h = fingerprint(t);
+        ws_u64 h = ws_key(t);
         ws_u32 c = invariants_hold(t);
         for (ws_u32 i = 0; i < j; i++) {
             ws_store(out + at * WS_W, t);
@@ -910,7 +915,7 @@ struct WsTrOrdered {
         ws_u64 h = 0;
         ws_u32 v = 0;
         if (o == TRACED_KEPT) {
-            h = fingerprint(t);
+            h = ws_key(t);
             v = invariants_hold(t);
         }
         for (ws_u32 i = 0; i < j; i++) {
@@ -936,7 +941,7 @@ WS_KERNEL ws_tr_eval(const ws_u64* cur, ws_u64 n, ws_u64* fp, ws_u32* code) {
     ws_u64 tid = ws_tid();
     if (tid < n) {
         State s = ws_load(cur + tid * WS_W);
-        fp[tid] = fingerprint(s);
+        fp[tid] = ws_key(s);
         code[tid] = invariants_hold(s);
     }
 }

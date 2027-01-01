@@ -21,3 +21,6 @@ wire = ["dep:serde", "dep:serde_json"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[lints.clippy]
+fn_params_excessive_bools = "warn"

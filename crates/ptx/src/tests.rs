@@ -20,7 +20,8 @@ use crate::isa::{Body, Class, Function, Inst, It, Kind, Module as Ptx, Reg, Src}
 use crate::kernels::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, abi,
 };
-use crate::lower::{DataSet, ModuleCx, Val, reg_bits, translate};
+use crate::lower::layout::reg_bits;
+use crate::lower::{DataSet, ModuleCx, Val, translate};
 use crate::test_support::{Machine, Stop};
 use crate::wide;
 
@@ -1783,13 +1784,13 @@ fn gpu_catalog_retains_probe_only_models() {
     }
 }
 
-/// Direct PTX `ws_expand_sym` + `ws_sym_commit` on a SYMMETRY model (`voting.rs`): verifies
+/// Direct PTX `ws_expand_sym` + `ws_sym_commit` on the SYMMETRY model `voting`: verifies
 /// read-only `ws_contains` filtering, `(parent << 32) | ord` key generation, deterministic
 /// winner selection, ordered frontier writes, and idempotent commit retry.
 #[test]
 fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     let m = model("voting");
-    assert!(m.meta.symmetry, "voting.rs is a SYMMETRY model");
+    assert!(m.meta.symmetry, "voting is a SYMMETRY model");
     let p = ptx(&m);
     let w = m.meta.words;
     let init = &m.meta.init;

@@ -4,48 +4,47 @@
 //! simulation and conformance run starts here, so what a later phase reads of startup is what
 //! the check itself computed
 
-use std::collections::HashMap;
-use std::ops::Range;
+mod checks;
+mod frozen;
+mod transport;
+
 use std::sync::{Arc, LazyLock};
 
 use warpspec_sema::evaluation::DefinitionSlot;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup};
+use warpspec_sema::hir::Expr;
 use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
-    BehaviorSelection, ConfigError, ConfigFault, ConfigReference, DefinitionRefusal, Destination,
-    GeneratedModule, StartupError, StartupStep, SubstituteFailure,
+    BehaviorSelection, ConfigError, ConfigFault, ConfigField, ConfigReference, DefinitionRefusal,
+    Destination, GeneratedModule, Scheduled, StartupError, StartupStep, SubstituteFailure,
 };
-use warpspec_sema::startup::{
-    ActionArgs, ActionCheck, ActiveCheck, ActiveChecks, CapturedBinding, CapturedScope,
-    CheckSource, Compound, DeferredBinding, Fairness, StartupAction, TemporalAtom, TemporalCheck,
-    TemporalFormula, TemporalNode, TemporalPlan, TemporalReplay, TemporalSchedule,
-    TemporalSolution, TemporalTest,
-};
-use warpspec_tableau::Tf;
-use warpspec_tableau::frontend::{self, AtomKind, TableauError};
-use warpspec_tableau::tlc_schedule;
-use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
+use warpspec_tableau::frontend::TableauError;
 use warpspec_value::error::TlcException;
 
-use crate::action::LabelArgs;
 use crate::check::PrintPhase;
 use crate::check::{
-    CheckError, Permutations, SpecError, Stop, UnderSymmetry, Verdict, permutations, stop,
+    CheckError, InitialAction, Permutations, SpecError, Stop, UnderSymmetry, Verdict, permutations,
+    stop,
 };
 use crate::constraints::ActiveConstraints;
 use crate::error::Fault;
-use crate::eval::{Binding, Ctx, Deferral, Env, Machine, Queue, RootEntry, Stage};
-use crate::live::{Plan, PlanError, ResolvedProps};
-use crate::load::{FrozenProgram, PropPart, SpecConstant};
-use crate::par::encode_value;
-use crate::snapshot::CompileDecline;
+use crate::eval::{Ctx, Deferral, Machine, Queue, RootEntry, Stage};
+use crate::live::{Plan, PlanError};
+use crate::load::SpecConstant;
 use crate::value::Value;
+
+pub(crate) use checks::{
+    ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks, ScopedTemporal,
+};
+use checks::{ActiveId, Decision};
+pub(crate) use checks::{DomainPhase, constant_error};
+pub(crate) use frozen::{FrozenChecks, program_nodes};
+pub(crate) use transport::{Installed, ReadAtoms, TransportRefusal, WorkerPlan};
 
 /// Inputs to checker construction after TLC has processed the configuration
 pub(crate) struct Prepared<'p> {
     pub init: Option<&'p Expr>,
     pub perms: Permutations,
-    pub props: ResolvedProps<'p>,
+    pub props: ResolvedChecks<'p>,
 }
 
 /// Configuration and checker construction can stop the interpreter or settle a TLC error
@@ -93,7 +92,7 @@ impl StartupFail {
 }
 
 /// Read a root-table entry, never a declaration memo or an estimate of what might fold
-fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, Stop> {
+fn predicate(m: &Machine<'_>, r: &ConfigReference, field: ConfigField) -> Result<bool, Stop> {
     let shown = match m.root_entry(r.op) {
         RootEntry::Definition => return Ok(true),
         RootEntry::Value(Value::Bool(true)) => return Ok(false),
@@ -106,7 +105,11 @@ fn predicate(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<bool, 
         RootEntry::Withheld => return Err(withheld(r)),
     };
     Err(Stop::ConstantCheck {
-        message: format!("The {field} of {} is equal to {shown}", r.name),
+        message: format!(
+            "The {} of {} is equal to {shown}",
+            field.description(),
+            r.name
+        ),
     })
 }
 
@@ -124,11 +127,19 @@ fn record_once(names: &mut Vec<String>, name: &String) {
     }
 }
 
-fn require_definition(m: &Machine<'_>, r: &ConfigReference, field: &str) -> Result<(), Stop> {
+fn require_definition(
+    m: &Machine<'_>,
+    r: &ConfigReference,
+    field: ConfigField,
+) -> Result<(), Stop> {
     if m.root_written(r.op) {
         return Err(Stop::Config(ConfigError::new(
             ConfigFault::IsConstant,
-            format!("The {field} {} cannot be a constant.", r.name),
+            format!(
+                "The {} {} cannot be a constant.",
+                field.description(),
+                r.name
+            ),
         )));
     }
     Ok(())
@@ -146,6 +157,19 @@ fn scheduled(e: &StartupError) -> StartupFail {
         StartupError::Unsupported(s) => Stop::Unsupported(s.clone()),
     };
     StartupFail::Stop(stop)
+}
+
+/// The place of a constraint's lowered body, none where TLC holds the constraint as TRUE
+fn constraint(
+    m: &Machine<'_>,
+    r: &ConfigReference,
+    field: ConfigField,
+    kept: &Result<usize, StartupError>,
+) -> Result<Option<usize>, StartupFail> {
+    match predicate(m, r, field)? {
+        true => Ok(Some(*kept.as_ref().map_err(scheduled)?)),
+        false => Ok(None),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -166,11 +190,17 @@ impl StartupSite {
 /// active constraints on the machine, where every enumeration reads them
 pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> {
     let prog = m.prog;
-    let mut props = ResolvedProps::default();
-    let mut invariants = prog.plan.invariants.iter();
+    let mut props = ResolvedChecks::default();
     let mut perms = Permutations::default();
     let (mut state, mut action) = (Vec::new(), Vec::new());
-    for step in &prog.plan.startup.steps {
+    let scheduled_steps =
+        (prog.plan.scheduled()).map_err(|unpaired| stop(Fault::Internal(unpaired.to_string())))?;
+    for Scheduled {
+        step,
+        source,
+        invariant,
+    } in scheduled_steps
+    {
         match step {
             StartupStep::Substitute(c) => {
                 m.startup.at.set(Some(StartupSite::Substitution(c.at)));
@@ -210,8 +240,13 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::Invariant(r) => {
-                let (name, expr) = invariants.next().expect("one expression per invariant");
-                if predicate(m, r, "invariant")? {
+                let (name, expr) = invariant.ok_or_else(|| {
+                    stop(Fault::Internal(format!(
+                        "no expression for the invariant {}",
+                        r.name
+                    )))
+                })?;
+                if predicate(m, r, ConfigField::Invariant)? {
                     if r.level > Level::State {
                         return Err(Stop::InvariantLevel {
                             name: r.name.clone(),
@@ -223,8 +258,9 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                         }
                         .into());
                     }
-                    props.invariant(name, expr);
+                    props.invariant(source, name, expr);
                 } else {
+                    props.decide(source, &r.name, Decision::Constant);
                     record_once(
                         &mut m.output.messages.borrow_mut().constant_invariants,
                         &r.name,
@@ -232,6 +268,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::ConstantInvariant(name) => {
+                props.decide(source, name, Decision::Constant);
                 record_once(
                     &mut m.output.messages.borrow_mut().constant_invariants,
                     name,
@@ -254,19 +291,21 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                     }
                     specification(m)?;
                 }
-                BehaviorSelection::Init(r) => require_definition(m, r, "initial predicate")?,
-                BehaviorSelection::Next(r) => require_definition(m, r, "next state action")?,
+                BehaviorSelection::Init(r) => require_definition(m, r, ConfigField::Init)?,
+                BehaviorSelection::Next(r) => require_definition(m, r, ConfigField::Next)?,
                 BehaviorSelection::Absent => {}
             },
             StartupStep::Property(r, range) => {
-                if predicate(m, r, "property")? {
+                if predicate(m, r, ConfigField::Property)? {
                     if r.level == Level::State {
                         record_once(
                             &mut m.output.messages.borrow_mut().state_properties,
                             &r.name,
                         );
                     }
-                    props.property(m, range.clone())?;
+                    props.property(m, source, range.clone())?;
+                } else {
+                    props.decide(source, &r.name, Decision::Constant);
                 }
             }
             StartupStep::RequireBehavior => {
@@ -287,14 +326,24 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::Constraint(r, kept) => {
-                if predicate(m, r, "constraint")? {
-                    state.push(*kept.as_ref().map_err(scheduled)?);
-                }
+                let kept = constraint(m, r, ConfigField::Constraint, kept)?;
+                state.extend(kept);
+                let id = kept.map(ActiveId::Constraint);
+                props.decide(
+                    source,
+                    &r.name,
+                    id.map_or(Decision::Constant, Decision::Active),
+                );
             }
             StartupStep::ActionConstraint(r, kept) => {
-                if predicate(m, r, "action constraint")? {
-                    action.push(*kept.as_ref().map_err(scheduled)?);
-                }
+                let kept = constraint(m, r, ConfigField::ActionConstraint, kept)?;
+                action.extend(kept);
+                let id = kept.map(ActiveId::ActionConstraint);
+                props.decide(
+                    source,
+                    &r.name,
+                    id.map_or(Decision::Constant, Decision::Active),
+                );
             }
             // these two fields use TLC's saved pre-fold table
             StartupStep::Reward(_) => {}
@@ -303,14 +352,14 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
             }
             StartupStep::ValidatePossible(names) => {
                 for r in names {
-                    require_definition(m, r, "possible")?;
+                    require_definition(m, r, ConfigField::Possible)?;
                 }
             }
             StartupStep::InstallPossible(GeneratedModule::Refused(why)) => {
                 return Err(Stop::Unsupported(why.to_string()).into());
             }
             StartupStep::InstallPossible(GeneratedModule::Installed) => {}
-            StartupStep::View(r) => require_definition(m, r, "view function")?,
+            StartupStep::View(r) => require_definition(m, r, ConfigField::View)?,
             StartupStep::Symmetry(r) => {
                 // TLC evaluates the original expression even if startup already stored its value
                 perms = permutations(m, &prog.hir.ops[r.op]).map_err(stop)?;
@@ -504,7 +553,7 @@ pub(crate) fn check_assumptions(m: &Machine<'_>) -> Result<Option<AssumptionFail
 /// the SYMMETRY's permutations and what the report says of the symmetry
 pub(crate) struct Started<'p> {
     pub init: &'p Expr,
-    pub props: ResolvedProps<'p>,
+    pub props: ResolvedChecks<'p>,
     pub plan: Option<Plan<'p>>,
     /// What each phase of the check may do, over the PROPERTIES as startup resolved them
     pub exec: crate::uses::ExecutionPlan,
@@ -521,64 +570,107 @@ pub(crate) enum Begun<'p> {
     },
 }
 
-/// TLC's startup in its order: the constants and the cfg ([`prepare`]), the checker's
-/// tableau and the ASSUMEs once the checker exists. Every
-/// caller that runs startup runs it here, so a snapshot of it is the check's own
-pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Result<Begun<'a>, Stop> {
+/// The checker TLC constructs once startup resolved the cfg, which decides what it asks of the
+/// PROPERTIES and what `TLCGet` reads before the first state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartupMode {
+    /// `ModelChecker` or `DFIDModelChecker`, which search every state
+    Search,
+    /// `Simulator`, which walks behaviors
+    RandomWalk,
+}
+
+impl StartupMode {
+    /// Refuses what the checker answers otherwise than this one would
+    fn admit(self, m: &Machine<'_>, props: &ResolvedChecks<'_>) -> Result<(), Stop> {
+        match self {
+            // TLC's -continue reports a false [][A]_v on a successor and searches on
+            // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a
+            // false initial PROPERTY predicate, where this search would stop at the property
+            // and drop them, so it refuses any PROPERTY as the compiled engines do rather
+            // than answer otherwise than TLC
+            Self::Search
+                if m.prog.continue_search.is_some()
+                    && !(props.action_props.is_empty() && props.init_props.is_empty()) =>
+            {
+                Err(Stop::Unsupported(
+                    "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
+                     --skip-liveness"
+                        .into(),
+                ))
+            }
+            Self::RandomWalk if m.prog.possible => {
+                Err(Stop::Unsupported("the cfg's _POSSIBLE".into()))
+            }
+            Self::Search | Self::RandomWalk => Ok(()),
+        }
+    }
+
+    /// The temporal checks. Only TLC's model checker refuses PROPERTIES that simplify to TRUE
+    fn plan<'p>(
+        self,
+        m: &Machine<'p>,
+        temporal: &[ScopedTemporal<'p>],
+    ) -> Result<Option<Plan<'p>>, PlanError> {
+        match self {
+            Self::Search => Plan::new(m, temporal),
+            Self::RandomWalk => Plan::build(m, temporal),
+        }
+    }
+
+    /// What `TLCGet` reads from the constructed checker on
+    fn construct(self, m: &Machine<'_>) {
+        match self {
+            Self::Search => {
+                m.search.diameter.set(Some(1));
+                m.search.queue.set(Queue::Running);
+                m.search.distinct.set(Some(0));
+            }
+            Self::RandomWalk => m.search.diameter.set(Some(0)),
+        }
+    }
+}
+
+/// TLC's startup in its order: the constants and the cfg ([`prepare`]), the checker's tableau
+/// and the ASSUMEs once the checker exists. Every caller that runs startup runs it here, so a
+/// snapshot of it is the check's own
+pub(crate) fn run_startup<'a>(
+    m: &Machine<'a>,
+    mode: StartupMode,
+    notes: &mut Vec<String>,
+) -> Result<Begun<'a>, Stop> {
     let prog = m.prog;
     m.output
         .messages
         .borrow_mut()
         .modules
         .clone_from(&prog.modules);
+    let settled = |e: StartupFail| {
+        Ok(Begun::Settled {
+            verdict: e.into_verdict()?,
+            under_symmetry: None,
+        })
+    };
     let Prepared { init, props, perms } = match prepare(m) {
         Ok(prepared) => prepared,
-        Err(e) => {
-            return Ok(Begun::Settled {
-                verdict: e.into_verdict()?,
-                under_symmetry: None,
-            });
-        }
+        Err(e) => return settled(e),
     };
+    mode.admit(m, &props)?;
     notes.extend(props.notes.iter().cloned());
-    // TLC's -continue reports a false [][A]_v on a successor and searches on
-    // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
-    // initial PROPERTY predicate, where this search would stop at the property and drop
-    // them, so it refuses any PROPERTY as the compiled engines do rather than answer
-    // otherwise than TLC
-    if prog.continue_search.is_some()
-        && !(props.action_props.is_empty() && props.init_props.is_empty())
-    {
-        return Err(Stop::Unsupported(
-            "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
-             --skip-liveness"
-                .into(),
-        ));
-    }
     // TLC builds the tableau before checking the ASSUMEs
-    let plan = match Plan::new(m, &props.temporal) {
-        Ok(p) => p,
-        Err(e) => {
-            return Ok(Begun::Settled {
-                verdict: StartupFail::from(e).into_verdict()?,
-                under_symmetry: None,
-            });
-        }
+    let plan = match mode.plan(m, &props.temporal) {
+        Ok(plan) => plan,
+        Err(e) => return settled(e.into()),
     };
     m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
-    let under_symmetry = prog
-        .plan
-        .symmetry
-        .as_ref()
-        .and(plan.as_ref())
-        .map(|p| UnderSymmetry {
-            tableau: p.tableau_props.clone(),
-        });
-    // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
-    // TLCGet("distinct") starts at 0
-    m.search.diameter.set(Some(1));
-    m.search.queue.set(Queue::Running);
-    m.search.distinct.set(Some(0));
+    let under_symmetry = match mode {
+        StartupMode::Search => prog.plan.symmetry.as_ref().and(plan.as_ref()),
+        StartupMode::RandomWalk => None,
+    }
+    .map(|p| UnderSymmetry {
+        tableau: p.tableau_props.clone(),
+    });
+    mode.construct(m);
     m.output.prints.enter(PrintPhase::Assumptions);
     if let Some((message, error)) = check_assumptions(m)? {
         return Ok(Begun::Settled {
@@ -586,21 +678,42 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
             under_symmetry,
         });
     }
-    let init = match init {
-        Some(init) => init,
+    let init = match (mode, init) {
+        (StartupMode::Search, Some(init)) => init,
         // after RequireBehavior, a missing Init with Next means zero initial states,
         // not a completed check: TLC still runs the search's finalizers
-        None if prog.plan.next.is_some() => {
+        (StartupMode::Search, None) if prog.plan.next.is_some() => {
             static EMPTY_INIT: LazyLock<Expr> = LazyLock::new(|| Expr::bool(false));
             &EMPTY_INIT
         }
-        None => {
+        (StartupMode::Search, None) => {
             return Ok(Begun::Settled {
                 verdict: Verdict::Passed,
                 under_symmetry,
             });
         }
+        (StartupMode::RandomWalk, Some(init)) if !prog.hir.vars.is_empty() => init,
+        // the exhaustive search passes with zero states, but TLC's simulator stops here
+        // (exit 255)
+        (StartupMode::RandomWalk, Some(_) | None) => {
+            return Err(Stop::Unsupported(
+                "a spec with no variables has no initial state, so a random walk has no behavior"
+                    .into(),
+            ));
+        }
     };
+    if mode == StartupMode::RandomWalk {
+        // TLC's simulator keeps each state's action, so its traces name where the spec
+        // writes it
+        m.output.messages.borrow_mut().initial_action =
+            prog.last_init.as_ref().map(|init| InitialAction {
+                name: init.name.clone(),
+                at: init.loc.location(),
+            });
+        if let Some(actions) = m.actions.get() {
+            m.name_actions(actions);
+        }
+    }
     crate::finalize::admit_view(m)?;
     let exec = crate::uses::ExecutionPlan::new(m, &props);
     Ok(Begun::Searching(Box::new(Started {
@@ -611,517 +724,4 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, notes: &mut Vec<String>) -> Resul
         under_symmetry,
         perms,
     })))
-}
-
-/// One slot of a scope frozen for another thread: a value encoded in the frozen checks'
-/// buffer, a value that lives in one machine, or a binding that is no value
-enum FrozenBinding {
-    Value(Range<usize>),
-    Opaque,
-    Deferred(DeferredBinding),
-}
-
-/// A captured scope frozen for another thread, frames innermost first
-struct FrozenScope(Vec<Vec<FrozenBinding>>);
-
-/// An active check frozen for another thread: its source, its expression by id in the frozen
-/// program, and its scope
-struct FrozenCheck {
-    source: CheckSource,
-    expr: ExprId,
-    scope: FrozenScope,
-}
-
-/// The arguments of a frozen action's label
-enum FrozenArgs {
-    None,
-    Values(Vec<Option<Range<usize>>>),
-    Operator(String),
-}
-
-/// One action of Next's split frozen for another thread
-struct FrozenAction {
-    name: String,
-    args: FrozenArgs,
-    split: u64,
-    expr: ExprId,
-    scope: FrozenScope,
-}
-
-/// The checks startup made active and the actions it split Next into, frozen once with the
-/// startup snapshot so a compiler reads exactly what the check itself resolved
-pub(crate) struct FrozenChecks {
-    buf: Vec<u8>,
-    invariants: Vec<FrozenCheck>,
-    init: Vec<FrozenCheck>,
-    action: Vec<FrozenCheck>,
-    temporal: Vec<FrozenCheck>,
-    constraints: Arc<ActiveConstraints>,
-    actions: Vec<FrozenAction>,
-    plan: Option<FrozenTemporal>,
-}
-
-type Projection<'s> = (
-    ActiveChecks<'s>,
-    Vec<StartupAction<'s>>,
-    Option<TemporalPlan<'s>>,
-);
-
-impl FrozenChecks {
-    /// Freezes the checks `started` resolved and the actions `m` split Next into, encoding
-    /// their values against the `base_ranked` strings the startup store ranks
-    pub(crate) fn freeze(
-        m: &Machine<'_>,
-        started: &Started<'_>,
-        base_ranked: usize,
-    ) -> Result<Self, CompileDecline> {
-        let mut f = Freezer {
-            buf: Vec::new(),
-            fresh: false,
-            base_ranked,
-        };
-        let props = &started.props;
-        let invariants = (props.invariants.iter())
-            .map(|p| f.check(&p.property, &p.name, p.expr, &p.env))
-            .collect();
-        let init = (props.init_props.iter())
-            .map(|p| f.check(&p.property, &p.name, p.expr, &p.env))
-            .collect();
-        let action = (props.action_props.iter())
-            .map(|p| f.check(&p.property, &p.name, p.expr, &p.env))
-            .collect();
-        let temporal = (props.temporal.iter())
-            .map(|t| f.check(&t.property, &t.property, t.expr, &t.env))
-            .collect();
-        // only read the split that prepare completed, never ask for another split
-        let planned = m.actions.get().ok_or(CompileDecline::ActionSplit)?;
-        // a compiled deadlock cannot stand in for TLC's missing-action error
-        if planned.is_empty() && !m.prog.hir.vars.is_empty() {
-            return Err(CompileDecline::ActionSplit);
-        }
-        let mut actions = Vec::with_capacity(planned.len());
-        for p in planned {
-            let (pred, env) = p.predicate();
-            let label = p.act.label();
-            let args = match &label.args {
-                None => FrozenArgs::None,
-                Some(LabelArgs::Values(xs)) => {
-                    FrozenArgs::Values(xs.iter().map(|v| f.value(v)).collect())
-                }
-                Some(LabelArgs::WithOperator(s)) => FrozenArgs::Operator(s.to_string()),
-            };
-            actions.push(FrozenAction {
-                name: label.name.to_string(),
-                args,
-                split: p.act.split(),
-                expr: pred.id(),
-                scope: f.scope(env),
-            });
-        }
-        let plan = started.plan.as_ref().map(|p| f.temporal(p));
-        Ok(FrozenChecks {
-            buf: f.buf,
-            invariants,
-            init,
-            action,
-            temporal,
-            constraints: Arc::clone(m.constraints()),
-            actions,
-            plan,
-        })
-    }
-
-    /// The checks and actions as a compiler reads them: each expression found in `exprs`, the
-    /// frozen program's own, and each value admitted by `admit`
-    pub(crate) fn thaw<'s>(
-        &'s self,
-        program: &'s FrozenProgram,
-        exprs: &HashMap<ExprId, &'s Expr>,
-        admit: &dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>,
-    ) -> Result<Projection<'s>, CompileDecline> {
-        let expr = |id: ExprId| {
-            exprs
-                .get(&id)
-                .copied()
-                .ok_or(CompileDecline::UnresolvedCheck)
-        };
-        let value = |r: &Option<Range<usize>>| match r {
-            Some(r) => admit(&self.buf[r.clone()]),
-            None => Err(opaque()),
-        };
-        let scope = |s: &FrozenScope| CapturedScope {
-            frames: s
-                .0
-                .iter()
-                .map(|f| {
-                    f.iter()
-                        .map(|b| match b {
-                            FrozenBinding::Value(r) => {
-                                CapturedBinding::Value(admit(&self.buf[r.clone()]))
-                            }
-                            FrozenBinding::Opaque => CapturedBinding::Value(Err(opaque())),
-                            FrozenBinding::Deferred(d) => CapturedBinding::Deferred(*d),
-                        })
-                        .collect()
-                })
-                .collect(),
-        };
-        let checks = |cs: &[FrozenCheck]| -> Result<Vec<ActiveCheck<'s>>, CompileDecline> {
-            cs.iter()
-                .map(|c| {
-                    Ok(ActiveCheck {
-                        source: c.source.clone(),
-                        expr: expr(c.expr)?,
-                        scope: scope(&c.scope),
-                    })
-                })
-                .collect()
-        };
-        let (constraints, action_constraints) =
-            self.constraints.project(&program.written_constraints);
-        let active = ActiveChecks {
-            invariants: checks(&self.invariants)?,
-            init: checks(&self.init)?,
-            action: checks(&self.action)?,
-            temporal: checks(&self.temporal)?,
-            constraints,
-            action_constraints,
-        };
-        let actions = self
-            .actions
-            .iter()
-            .map(|a| {
-                Ok(StartupAction {
-                    name: a.name.clone(),
-                    args: match &a.args {
-                        FrozenArgs::None => ActionArgs::None,
-                        FrozenArgs::Values(xs) => {
-                            ActionArgs::Values(xs.iter().map(value).collect())
-                        }
-                        FrozenArgs::Operator(s) => ActionArgs::Operator(s.clone()),
-                    },
-                    split: a.split,
-                    expr: expr(a.expr)?,
-                    scope: scope(&a.scope),
-                })
-            })
-            .collect::<Result<_, CompileDecline>>()?;
-        let plan = self
-            .plan
-            .as_ref()
-            .map(|p| p.thaw(&expr, &scope))
-            .transpose()?;
-        Ok((active, actions, plan))
-    }
-}
-
-/// Why a value that lives in one machine has no canonical form
-fn opaque() -> AdmissionError {
-    AdmissionError::Decline(Decline::Identity(
-        "a lazy function or filter startup bound, which lives in one machine".into(),
-    ))
-}
-
-/// Index expressions in operator bodies, checked plan roots and property parts by ID
-/// and nonempty LET groups by the ID of their first definition body
-pub(crate) fn program_nodes(
-    program: &FrozenProgram,
-) -> (HashMap<ExprId, &Expr>, HashMap<ExprId, &LetGroup>) {
-    let (hir, plan) = (&program.hir, &program.plan);
-    fn walk<'s>(
-        e: &'s Expr,
-        exprs: &mut HashMap<ExprId, &'s Expr>,
-        lets: &mut HashMap<ExprId, &'s LetGroup>,
-    ) {
-        exprs.insert(e.id(), e);
-        if let ExprKind::Let(group, _) = &e.kind
-            && let Some(first) = group.defs.first()
-        {
-            lets.insert(first.body.id(), group);
-        }
-        e.each_child(&mut |c| walk(c, exprs, lets));
-    }
-    let mut exprs = HashMap::new();
-    let mut lets = HashMap::new();
-    for (_, op) in hir.ops.iter() {
-        walk(&op.body, &mut exprs, &mut lets);
-    }
-    // an active constraint is found by its place, so none is looked up here
-    let roots = plan
-        .checked_exprs()
-        .chain(program.prop_parts.iter().map(PropPart::expr));
-    for e in roots {
-        walk(e, &mut exprs, &mut lets);
-    }
-    (exprs, lets)
-}
-
-/// Encodes the values of checks and actions into one buffer against the strings startup
-/// ranked
-struct Freezer {
-    buf: Vec<u8>,
-    fresh: bool,
-    base_ranked: usize,
-}
-
-impl Freezer {
-    /// The range `v` is encoded in, none for a value that lives in one machine
-    fn value(&mut self, v: &Value) -> Option<Range<usize>> {
-        if v.has_opaque_lazy() {
-            return None;
-        }
-        let s = self.buf.len();
-        encode_value(&mut self.buf, v, self.base_ranked, &mut self.fresh);
-        Some(s..self.buf.len())
-    }
-
-    /// The scope `env`, frames innermost first
-    fn scope(&mut self, env: &Env<'_>) -> FrozenScope {
-        let mut frames = Vec::new();
-        let mut at = env.clone();
-        while let Some(frame) = at {
-            let slots = (frame.slots.iter())
-                .map(|b| match b {
-                    Binding::Val(v) => match self.value(v) {
-                        Some(r) => FrozenBinding::Value(r),
-                        None => FrozenBinding::Opaque,
-                    },
-                    Binding::Thunk(..) | Binding::Arg(..) => {
-                        FrozenBinding::Deferred(DeferredBinding::Argument)
-                    }
-                    Binding::Op(_) => FrozenBinding::Deferred(DeferredBinding::Operator),
-                    Binding::Let(d, ..) => {
-                        FrozenBinding::Deferred(DeferredBinding::Definition(d.body.id()))
-                    }
-                })
-                .collect();
-            frames.push(slots);
-            at = frame.next.clone();
-        }
-        FrozenScope(frames)
-    }
-
-    /// The check of the cfg's `property`, reported as `name`, resolved as `expr` in `env`
-    fn check(&mut self, property: &str, name: &str, expr: &Expr, env: &Env<'_>) -> FrozenCheck {
-        FrozenCheck {
-            source: CheckSource {
-                property: property.to_owned(),
-                name: name.to_owned(),
-            },
-            expr: expr.id(),
-            scope: self.scope(env),
-        }
-    }
-}
-
-/// Atom numbers in the schedule refer to these arrays, not the original replay arrays
-struct FrozenTemporal {
-    state: Vec<FrozenAtom>,
-    step: Vec<FrozenAtom>,
-    schedule: TemporalSchedule,
-    replay: Option<FrozenReplay>,
-}
-
-struct FrozenReplay {
-    state: Vec<FrozenAtom>,
-    step: Vec<FrozenAtom>,
-    formulas: Vec<TemporalFormula>,
-}
-
-struct FrozenAtom {
-    test: TemporalTest<ExprId>,
-    scope: FrozenScope,
-    label: String,
-}
-
-impl Freezer {
-    fn atoms(&mut self, atoms: &[frontend::Atom<&Expr, Env<'_>>]) -> Vec<FrozenAtom> {
-        atoms
-            .iter()
-            .map(|a| {
-                let test = match a.kind {
-                    AtomKind::Pred(e) => TemporalTest::Pred(e.id()),
-                    AtomKind::Enabled { act, sub } => TemporalTest::Enabled {
-                        act: act.id(),
-                        sub: sub.id(),
-                    },
-                    AtomKind::Angle { act, sub, enabled } => TemporalTest::Angle {
-                        act: act.id(),
-                        sub: sub.id(),
-                        enabled,
-                    },
-                    AtomKind::Square { act, sub } => TemporalTest::Square {
-                        act: act.id(),
-                        sub: sub.id(),
-                    },
-                    AtomKind::Bare(act) => TemporalTest::Bare(act.id()),
-                    AtomKind::Implied { act, sub } => TemporalTest::Implied {
-                        act: act.id(),
-                        sub: sub.id(),
-                    },
-                };
-                FrozenAtom {
-                    test,
-                    scope: self.scope(&a.env),
-                    label: a.label.clone(),
-                }
-            })
-            .collect()
-    }
-
-    fn temporal(&mut self, p: &Plan<'_>) -> FrozenTemporal {
-        let schedule = TemporalSchedule {
-            used_step: p.used_step.clone(),
-            fair: p
-                .fair
-                .iter()
-                .map(|f| Fairness {
-                    strong: f.strong,
-                    enabled: f.enabled,
-                    step: f.step,
-                })
-                .collect(),
-            checks: p
-                .checks
-                .iter()
-                .map(|c| TemporalCheck {
-                    property: c.property.clone(),
-                    formula: formula(&c.formula),
-                    tableau_free: c.tableau_free,
-                    tableau_atoms: c.tableau_atoms.clone(),
-                    source_atoms: c.source_atoms.clone(),
-                    step_atoms: c.step_atoms.clone(),
-                    nodes: c
-                        .tableau
-                        .nodes
-                        .iter()
-                        .map(|n| TemporalNode {
-                            init: n.init,
-                            lits: n.lits.clone(),
-                            succ: n.succ.clone(),
-                        })
-                        .collect(),
-                    accept: c.tableau.accept.clone(),
-                    safety_sink: c.tableau.safety_sink,
-                })
-                .collect(),
-            tableau_props: p.tableau_props.clone(),
-            tableau_atoms: p.tableau_atoms.clone(),
-            source_atoms: p.source_atoms.clone(),
-            solutions: p.schedule.solutions.iter().map(solution).collect(),
-            first_compound: p.schedule.first_compound,
-            compounds: p
-                .schedule
-                .compounds
-                .iter()
-                .map(|c| Compound {
-                    and: c.and,
-                    parts: c.parts,
-                })
-                .collect(),
-        };
-        FrozenTemporal {
-            state: self.atoms(&p.state),
-            step: self.atoms(&p.step),
-            schedule,
-            replay: p.replay.as_ref().map(|r| FrozenReplay {
-                state: self.atoms(&r.atoms.state),
-                step: self.atoms(&r.atoms.step),
-                formulas: r.formulas.iter().map(formula).collect(),
-            }),
-        }
-    }
-}
-
-/// Keep the ordered formula tree intact, including repeated leaves that can print
-fn formula(f: &Tf) -> TemporalFormula {
-    match f {
-        Tf::Bool(b) => TemporalFormula::Bool(*b),
-        Tf::State(i, pos) => TemporalFormula::State(*i, *pos),
-        Tf::Step(i, pos) => TemporalFormula::Step(*i, *pos),
-        Tf::And(xs) => TemporalFormula::And(xs.iter().map(formula).collect()),
-        Tf::Or(xs) => TemporalFormula::Or(xs.iter().map(formula).collect()),
-        Tf::Always(x) => TemporalFormula::Always(Box::new(formula(x))),
-        Tf::Eventually(x) => TemporalFormula::Eventually(Box::new(formula(x))),
-    }
-}
-
-fn solution(s: &tlc_schedule::Solution) -> TemporalSolution {
-    use tlc_schedule::ActionCheck as Check;
-
-    TemporalSolution {
-        action: s.action.clone(),
-        action_checks: s
-            .action_checks
-            .iter()
-            .map(|&c| match c {
-                Check::State(i) => ActionCheck::State(i),
-                Check::Step(i) => ActionCheck::Step(i),
-                Check::Wf { enabled, step } => ActionCheck::Wf { enabled, step },
-            })
-            .collect(),
-        state: s.state.clone(),
-        init_nodes: s.init_nodes,
-        nodes: s.nodes.clone(),
-    }
-}
-
-impl FrozenTemporal {
-    fn thaw<'s>(
-        &'s self,
-        expr: &impl Fn(ExprId) -> Result<&'s Expr, CompileDecline>,
-        scope: &impl Fn(&FrozenScope) -> CapturedScope,
-    ) -> Result<TemporalPlan<'s>, CompileDecline> {
-        use TemporalTest::{Angle, Bare, Enabled, Implied, Pred, Square};
-
-        let atoms = |xs: &'s [FrozenAtom]| -> Result<Vec<_>, CompileDecline> {
-            xs.iter()
-                .map(|a| {
-                    let test = match a.test {
-                        Pred(e) => Pred(expr(e)?),
-                        Enabled { act, sub } => Enabled {
-                            act: expr(act)?,
-                            sub: expr(sub)?,
-                        },
-                        Angle { act, sub, enabled } => Angle {
-                            act: expr(act)?,
-                            sub: expr(sub)?,
-                            enabled,
-                        },
-                        Square { act, sub } => Square {
-                            act: expr(act)?,
-                            sub: expr(sub)?,
-                        },
-                        Bare(act) => Bare(expr(act)?),
-                        Implied { act, sub } => Implied {
-                            act: expr(act)?,
-                            sub: expr(sub)?,
-                        },
-                    };
-                    Ok(TemporalAtom {
-                        test,
-                        scope: scope(&a.scope),
-                        label: &a.label,
-                    })
-                })
-                .collect()
-        };
-        let replay = self
-            .replay
-            .as_ref()
-            .map(|r| -> Result<_, CompileDecline> {
-                Ok(TemporalReplay {
-                    state: atoms(&r.state)?,
-                    step: atoms(&r.step)?,
-                    formulas: &r.formulas,
-                })
-            })
-            .transpose()?;
-        Ok(TemporalPlan {
-            state: atoms(&self.state)?,
-            step: atoms(&self.step)?,
-            schedule: &self.schedule,
-            replay,
-        })
-    }
 }

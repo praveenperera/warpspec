@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::Path;
 
-use warpspec_pcal::{Params, build_cfg, join_lines, split_lines, translate_source};
+use warpspec_pcal::{LineOrigin, Params, build_cfg, join_lines, split_lines, translate_source};
 
 fn fixtures() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -94,4 +94,66 @@ fn translating_twice_is_stable() {
         assert_eq!(join_lines(&twice.lines), once, "{name}");
         assert_eq!(split_lines(&once), twice.lines);
     }
+}
+
+/// Every line of a translated module is either a line of the source, each given once and in
+/// order, or the translator's, which stands for the algorithm
+#[test]
+fn a_translated_line_maps_to_its_source() {
+    let (mut marked, mut unmarked) = (0, 0);
+    for name in [
+        "AddedLabels",
+        "CMultiProc",
+        "FairAlgorithm",
+        "OptionsInFile",
+        "Renamed",
+        "UniFeatures",
+    ] {
+        let input = fs::read_to_string(fixtures().join(format!("{name}.tla"))).unwrap();
+        let expected = fixtures().join(format!("expected/{name}.tla"));
+        let retranslated = fs::read_to_string(expected).unwrap();
+        for text in [input, retranslated] {
+            let source = split_lines(&text);
+            let translation = translate_source(&text, &mut Params::default()).unwrap();
+            let marker = |line: &&String| {
+                let line = line.trim_start();
+                line.starts_with("\\* BEGIN TRANSLATION") || line.starts_with("\\* END TRANSLATION")
+            };
+            let markers = source.iter().filter(marker).count();
+            if markers == 0 {
+                unmarked += 1;
+            } else {
+                marked += 1;
+            }
+            let algorithm = source
+                .iter()
+                .position(|line| line.contains("--algorithm") || line.contains("--fair"))
+                .unwrap()
+                + 1;
+
+            let mut kept = Vec::new();
+            for (i, line) in translation.lines.iter().enumerate() {
+                match translation.source_map.origin(i + 1) {
+                    LineOrigin::Algorithm(at) => assert_eq!(at, algorithm, "{name}: {line}"),
+                    LineOrigin::Source(at) => {
+                        if !marker(&line) {
+                            assert_eq!(line, &source[at - 1], "{name}: line {}", i + 1);
+                        }
+                        kept.push(at);
+                    }
+                }
+            }
+            // the only lines of the source with no place are those the new translation replaced
+            let begin = source.iter().position(|line| marker(&line));
+            let end = source.iter().rposition(|line| marker(&line));
+            let want: Vec<usize> = (1..=source.len())
+                .filter(|&at| match (begin, end) {
+                    (Some(begin), Some(end)) => at <= begin + 1 || at > end,
+                    _ => true,
+                })
+                .collect();
+            assert_eq!(kept, want, "{name}");
+        }
+    }
+    assert!(marked > 0 && unmarked > 0, "{marked} {unmarked}");
 }

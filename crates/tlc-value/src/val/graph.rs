@@ -1,0 +1,130 @@
+//! Functions as graphs: the domain, the key and value pairs, and application
+
+use warpspec_value::error::Fault;
+use warpspec_value::error::R;
+
+use super::budget::Budget;
+use super::lazy::{Lazy, LazySet};
+use super::{Dom, Value};
+
+pub(crate) enum IntervalCheck {
+    Equality,
+    Left,
+    Right,
+}
+
+impl Value {
+    pub(crate) fn prepare_domain(&self, budget: Budget<'_>) -> R<()> {
+        if self.domain_sorts() {
+            budget.compare_function(self)?;
+        }
+        Ok(())
+    }
+
+    // compareToInterval checks the key class even for untyped model values
+    pub(crate) fn check_interval_key(
+        &self,
+        key: &Value,
+        check: IntervalCheck,
+        b: Budget<'_>,
+    ) -> R<()> {
+        if matches!(
+            self,
+            Self::Fun(_, Dom::Interval) | Self::Seq(_, Dom::Interval | Dom::Tuple)
+        ) && !matches!(key, Self::Int(_))
+        {
+            let detail = match check {
+                IntervalCheck::Equality => "an integer with non-integer:",
+                IntervalCheck::Left => "integer with non-integer:",
+                IntervalCheck::Right => "integer with non-integer",
+            };
+            return Err(Fault::eval(format!(
+                "Attempted to compare {detail}\n{}.",
+                crate::formats::ppr(&key.to_tla_string(b)?)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The domain of a function, in the form it was built in
+    pub fn domain(&self, budget: Budget<'_>) -> R<Value> {
+        self.prepare_domain(budget)?;
+        match self {
+            // TLC's domain is the set the function was built on, which may raise an error
+            // testing a member where its listing, empty, does not
+            Value::Seq(xs, Dom::Unbuilt) if xs.is_empty() => Err(Fault::unsupported(
+                "DOMAIN of an empty function built on a set TLC holds unbuilt, which it tests members against",
+            )),
+            Value::Seq(xs, Dom::Interval | Dom::Tuple) => Ok(Value::Lazy(LazySet::new(
+                Lazy::Interval(1, xs.len() as i64),
+            ))),
+            Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
+                budget.items_from(xs.len(), (1..=xs.len() as i64).map(Value::Int))?,
+            )),
+            Value::Rec(fs, _) => Ok(Value::set_sorted(
+                budget.items_from(fs.len(), fs.iter().map(|(a, _)| Value::Str(a.clone())))?,
+            )),
+            Value::Fun(kv, Dom::Interval) => match (kv.first(), kv.last()) {
+                (Some((Value::Int(a), _)), Some((Value::Int(b), _))) => {
+                    Ok(Value::Lazy(LazySet::new(Lazy::Interval(*a, *b))))
+                }
+                _ => unreachable!("a function on an interval has integer keys"),
+            },
+            Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
+                budget.items_from(kv.len(), kv.iter().map(|(k, _)| k.clone()))?,
+            )),
+            Value::LazyFun(id) => budget.lazy_eval()?.fun_domain(*id),
+            v => Err(Fault::eval(format!(
+                "Attempted to compute the domain of {} {}, which is not a function",
+                v.describe(),
+                v
+            ))),
+        }
+    }
+
+    /// The function's graph, in key order
+    pub fn graph(&self, budget: Budget<'_>) -> R<Option<Vec<(Value, Value)>>> {
+        if let Some(f) = self.sort_fault() {
+            return Err(f.to_fault());
+        }
+        Ok(Some(match self {
+            Value::Seq(xs, _) => budget.collect(
+                xs.iter()
+                    .enumerate()
+                    .map(|(i, x)| (Value::Int(i as i64 + 1), x.clone())),
+            )?,
+            Value::Rec(fs, _) => {
+                budget.collect(fs.iter().map(|(a, v)| (Value::Str(a.clone()), v.clone())))?
+            }
+            Value::Fun(kv, _) => budget.vec_of(kv)?,
+            Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(*id)?.graph(budget),
+            _ => return Ok(None),
+        }))
+    }
+
+    // comparisons have already checked the domain fault, so explicit keys
+    // can be borrowed even during the many comparisons of a set sort
+    pub(super) fn comparison_graph(
+        &self,
+        b: Budget<'_>,
+    ) -> R<std::borrow::Cow<'_, [(Value, Value)]>> {
+        match self {
+            Self::Fun(kv, _) => Ok(std::borrow::Cow::Borrowed(kv)),
+            _ => Ok(std::borrow::Cow::Owned(
+                self.graph(b)?.expect("function graph"),
+            )),
+        }
+    }
+
+    /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
+    /// with the domain's members
+    pub fn apply(&self, k: &Value, budget: Budget<'_>) -> R<Option<Value>> {
+        Ok(match self {
+            Value::LazyFun(id) => return budget.lazy_eval()?.fun_select(*id, k),
+            Value::Seq(xs, _) => self.select_slot(k, budget)?.map(|i| xs[i].clone()),
+            Value::Rec(fs, _) => self.select_slot(k, budget)?.map(|i| fs[i].1.clone()),
+            Value::Fun(kv, _) => kv.lookup_slot(k, budget)?.map(|i| kv[i].1.clone()),
+            _ => return self.select_slot(k, budget).map(|_| None),
+        })
+    }
+}

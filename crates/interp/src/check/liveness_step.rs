@@ -16,8 +16,9 @@ use crate::finalize::{
     recover_liveness,
 };
 use crate::list::List;
-use crate::live::{self, AtomFault, Expansion, Plan, Recorder, ResolvedProps, WalkReplay};
+use crate::live::{self, AtomFault, Expansion, Plan, Recorder, WalkReplay};
 use crate::memory::BudgetedVec;
+use crate::startup::ResolvedChecks;
 use crate::value::Value;
 
 use crate::check::failure::Failure;
@@ -50,7 +51,7 @@ pub(super) enum Unrecorded<'p> {
 /// the states a second time, and the counts stay the first search's, as TLC's are
 pub(super) fn unreduced_liveness<'p>(
     m: &Machine<'p>,
-    props: &ResolvedProps<'p>,
+    props: &ResolvedChecks<'p>,
     init: &'p Expr,
     plan: Plan<'p>,
     exec: crate::uses::ExecutionPlan,
@@ -102,7 +103,20 @@ pub(super) fn unreduced_liveness<'p>(
         Verdict::Passed => None,
         Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
         Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
-        v => Some(format!("{v:?}")),
+        v @ (Verdict::NoNextAction
+        | Verdict::Violated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. }
+        | Verdict::Continued(_)) => Some(format!("{v:?}")),
     };
     if let Some(met) = met {
         return Err(Stop::Unsupported(format!(

@@ -21,10 +21,11 @@ use warpspec_abi::wire::claim::{
     ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
     ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
     Node, PartialState, Predicate, Progress, SearchExit, Stop as ClaimStop, SuccessorCheck,
-    TemporalStatus, Visit,
+    TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{
-    DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, classify_site,
+    DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, TrapReason,
+    classify_site,
 };
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use warpspec_gpu::bfs::{PlainEnd, PlainOutcome};
@@ -199,7 +200,11 @@ impl DeviceStop {
             | Self::Driver(_)
             | Self::Evidence(Evidence::TraceLimit(_)) => ClaimStop::Internal { message: text },
             _ => match self.decline_blocker() {
-                Some(_) => ClaimStop::Refusal { reason: text },
+                Some(_) => ClaimStop::Refusal {
+                    reason: text,
+                    trap: None,
+                    stage: None,
+                },
                 None => ClaimStop::Internal { message: text },
             },
         };
@@ -1029,9 +1034,25 @@ pub(super) enum Failure<T> {
     },
     Encoding {
         site: u64,
-        reason: Option<warpspec_abi::TrapReason>,
+        reason: Option<TrapReason>,
+        stage: Option<TrapStage>,
         bits: u64,
     },
+}
+
+/// What a failed build tells about its stage. The trace record keeps a build's site and
+/// reason, so only the fork, which no constraint can raise, names one
+fn build_stage(site: u64) -> Option<TrapStage> {
+    match classify_site(site) {
+        SiteRef::Fork => Some(TrapStage::Next),
+        SiteRef::EvalError
+        | SiteRef::Table(_)
+        | SiteRef::Generated
+        | SiteRef::Composed
+        | SiteRef::Incomplete
+        | SiteRef::Truncated
+        | SiteRef::None => None,
+    }
 }
 
 /// An invariant failure from its code, kept or pruned
@@ -1048,6 +1069,7 @@ pub(super) fn invariant(
                 return Ok(Failure::Encoding {
                     site: TRUNCATED_SITE,
                     reason: None,
+                    stage: Some(TrapStage::Next),
                     bits: ERR_ENCODING,
                 });
             }
@@ -1071,6 +1093,7 @@ pub(super) fn invariant(
         InvFailureKind::Overflow => Ok(Failure::Encoding {
             site: NO_SITE,
             reason: decoded.trap,
+            stage: Some(TrapStage::Invariant),
             bits: ERR_INVARIANT,
         }),
     }
@@ -1156,7 +1179,11 @@ fn ordered(
     }
     let exit = match outcome {
         Settled::Answer(exit) => *exit,
-        Settled::Encoding { site, reason } => {
+        Settled::Encoding {
+            site,
+            reason,
+            stage,
+        } => {
             let site = NonZeroU64::new(site)
                 .filter(|s| {
                     matches!(
@@ -1177,7 +1204,7 @@ fn ordered(
             };
             return stopped(
                 request,
-                ClaimStop::from_trap(site, reason),
+                ClaimStop::from_trap_at(site, reason, stage),
                 Some(progress),
                 None,
             );
@@ -1204,7 +1231,8 @@ enum Settled {
     Answer(Box<BfsExit>),
     Encoding {
         site: u64,
-        reason: Option<warpspec_abi::TrapReason>,
+        reason: Option<TrapReason>,
+        stage: Option<TrapStage>,
     },
 }
 
@@ -1214,7 +1242,19 @@ fn settled<T>(
 ) -> Result<(Settled, u64), DeviceStop> {
     Ok(match failure {
         Failure::Check { check, bits } => (Settled::Answer(Box::new(answer(check))), bits),
-        Failure::Encoding { site, reason, bits } => (Settled::Encoding { site, reason }, bits),
+        Failure::Encoding {
+            site,
+            reason,
+            stage,
+            bits,
+        } => (
+            Settled::Encoding {
+                site,
+                reason,
+                stage,
+            },
+            bits,
+        ),
     })
 }
 
@@ -1273,6 +1313,7 @@ fn init_failure(
         Candidate::Overflow { site, reason, .. } => Failure::Encoding {
             site: *site,
             reason: *reason,
+            stage: build_stage(*site),
             bits: ERR_ENCODING,
         },
         Candidate::Incomplete(words) => Failure::Check {
@@ -1322,7 +1363,17 @@ impl<T> Failure<T> {
                 check: wrap(f(check)),
                 bits,
             },
-            Self::Encoding { site, reason, bits } => Failure::Encoding { site, reason, bits },
+            Self::Encoding {
+                site,
+                reason,
+                stage,
+                bits,
+            } => Failure::Encoding {
+                site,
+                reason,
+                stage,
+                bits,
+            },
         }
     }
 }
@@ -1451,6 +1502,7 @@ fn successor(
         Candidate::Overflow { site, reason, .. } => Failure::Encoding {
             site: *site,
             reason: *reason,
+            stage: build_stage(*site),
             bits: ERR_ENCODING,
         },
         Candidate::Incomplete(words) => Failure::Check {

@@ -343,8 +343,14 @@ fn lir_checks_order_after_resolving_each_nested_member_and_declines_devices() {
     );
     assert!(package.install_arena(None).is_err());
     let other = Arena::new(&Default::default());
-    assert!(package.install_arena(Some(&other.export())).is_err());
-    package.install_arena(Some(&walk.arena.export())).unwrap();
+    assert!(
+        package
+            .install_arena(Some(&other.checkpoint().unwrap().to_bytes()))
+            .is_err()
+    );
+    package
+        .install_arena(Some(&walk.arena.checkpoint().unwrap().to_bytes()))
+        .unwrap();
     assert_eq!(
         package
             .decode(&input.startup.tree, &walk.states[1])

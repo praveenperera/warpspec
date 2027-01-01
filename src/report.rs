@@ -9,7 +9,7 @@ mod fallback;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
-pub(crate) use fallback::{Fallback, FallbackKind};
+pub(crate) use fallback::{Decline, Fallback, FallbackKind, Route};
 mod render;
 mod simulate;
 mod stop;
@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stop::StopExtras;
-pub(crate) use stop::{OverflowPath, fork_overflow, overflow, uncompiled, usage};
+pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, uncompiled, usage};
 use transcript::OrderedTranscript;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_gen::pipeline::CompiledPackage;
@@ -133,6 +133,11 @@ enum Answerer {
     Tier0Probe,
 }
 
+enum CompileStop {
+    Cause(FallbackKind),
+    Capacity(warpspec_abi::CapacityKind),
+}
+
 #[derive(Default)]
 pub(crate) struct Output {
     pub(crate) tlc: Option<Arc<crate::tlc::tool::Printer>>,
@@ -143,6 +148,7 @@ pub(crate) struct Output {
     pub(crate) handles: bool,
     /// The model the check compiled last
     model: Option<model::Model>,
+    compile_stop: Option<CompileStop>,
     no_deadlock: bool,
     stage: Stage,
     path: Option<Started>,
@@ -355,6 +361,9 @@ impl Output {
     }
 
     fn answered_by(&mut self, path: Path, at: Instant, by: Answerer) {
+        if let Path::Fallback(fallback) = &path {
+            self.record_fallback(fallback.kind);
+        }
         self.path = Some(Started { path, at, by });
         self.cache = None;
     }
@@ -387,23 +396,38 @@ impl Output {
         self.progress.take();
     }
 
+    pub(crate) fn record_fallback(&mut self, kind: FallbackKind) {
+        self.compile_stop = Some(CompileStop::Cause(kind));
+    }
+
+    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+        self.compile_stop = Some(CompileStop::Capacity(limit));
+        Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
+    }
+
+    pub(crate) fn compile_summary(&self) -> Value {
+        let mut compile = match self.compile_stop {
+            Some(CompileStop::Cause(cause)) => cause.describe(),
+            Some(CompileStop::Capacity(limit)) => {
+                json!({"outcome":"limit","reason":limit.as_wire(),"stage":null})
+            }
+            None if self.model.is_some() => {
+                json!({"outcome":"compiled","reason":null,"stage":null})
+            }
+            None => json!({"outcome":"not_attempted","reason":null,"stage":null}),
+        };
+        compile["state"] = json!(self.model.as_ref().map(|model| &model.state));
+        compile
+    }
+
     /// Records the model the compiler took `generate` to make for the search that follows
     pub(crate) fn generated(&mut self, package: &CompiledPackage, generate: Duration) {
         self.model = model::Model::of(package, self.no_deadlock, generate);
     }
 
     /// Records the model loaded from the warm JIT cache without invoking `pipeline::compile`
-    pub(crate) fn generated_cached(
-        &mut self,
-        meta: &warpspec_lir::meta::ModelMeta,
-        unkeyed_init: usize,
-    ) {
-        self.model = Some(model::Model::of_meta(
-            meta,
-            unkeyed_init,
-            self.no_deadlock,
-            Duration::ZERO,
-        ));
+    pub(crate) fn generated_cached(&mut self, model: &crate::cache::CachedModel) {
+        self.model = Some(model::Model::cached(model, self.no_deadlock));
     }
 
     /// Records that `build` went into the model's native code, which is no part of a search
@@ -478,6 +502,7 @@ impl Output {
             tlc: None,
             progress: None,
             model: None,
+            compile_stop: None,
             no_deadlock: r.options.no_deadlock,
             stage: Stage::Options,
             path: None,
@@ -719,7 +744,7 @@ mod tests {
             Stop::Unsupported("no interpreter".into())
         }
         fn declined(stop: Stop) -> Result<Completion, Stop> {
-            crate::dispatch::neither("no compiler".into(), stop)
+            crate::dispatch::policy::neither("no compiler".into(), stop)
         }
         let both = "no interpreter. Compilation stopped because no compiler";
         let cases: [(&str, Run, Value, &str, Value); 7] = [
@@ -785,7 +810,7 @@ mod tests {
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
             let path = Path::Fallback(Fallback {
-                kind: FallbackKind::Declined,
+                kind: FallbackKind::Declined(Decline::Runner),
                 why: "no compiler".into(),
             });
             if name == "adopted" {

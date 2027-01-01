@@ -8,9 +8,12 @@
 //! startup settles the check or errors after skipping a write, the build refuses rather than
 //! publish a result computed past an unvalidated or skipped write
 
-use super::{CheckEffects, Engine, Path, Plan, Prepared, Run, eligibility, lower_decline, prepare};
+use super::{
+    CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility, lower_decline,
+    prepare,
+};
 use crate::cache::{CodeUse, Store};
-use crate::report;
+use crate::report::{self, Fallback, FallbackKind};
 use crate::request::{Backend, Cpu, Mode, Request};
 use crate::runner::rustc;
 use std::path::Path as FilePath;
@@ -93,7 +96,7 @@ enum Outcome {
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
     Built(Engine, Option<CodeUse>),
     /// The compiler declined the model
-    Declined(String),
+    Declined(Fallback),
 }
 
 /// Builds the code the check `r` asks for would run, in place of making it
@@ -185,7 +188,9 @@ pub(super) fn run(
             output.cached(code);
             output.built()
         }
-        Ok(StartupBuild::Ready(Ok(Outcome::Declined(why)))) => {
+        Ok(StartupBuild::Ready(Ok(Outcome::Declined(cause)))) => {
+            output.record_fallback(cause.kind);
+            let why = format!("--build-only built nothing: {}", cause.why);
             output.show(Ok(report::Completion::declined(why)), Vec::new(), &effects)
         }
         Ok(StartupBuild::Ready(Ok(Outcome::NoCargo))) => {
@@ -205,22 +210,26 @@ fn build(
     store: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<Outcome, Stop> {
-    let nothing = |why: &str| format!("--build-only built nothing: {why}");
-    let declined = |why: String| Ok(Outcome::Declined(nothing(&why)));
     let snapshot = match ready.snapshot() {
         Ok(snapshot) => snapshot,
-        Err(e) => return declined(e.to_string()),
+        Err(e) => return Ok(Outcome::Declined(Fallback::startup(e))),
     };
     let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let input = match snapshot.compiler_input(request) {
         Ok(input) => input,
-        Err(e) => return declined(e.to_string()),
+        Err(e) => return Ok(Outcome::Declined(Fallback::startup(&e))),
     };
     let compilation = engine.compilation(opts);
     let generating = Instant::now();
     let package = match compilation.compile(&input) {
         Ok(package) => package,
-        Err(error) => return declined(lower_decline(error)?.to_string()),
+        Err(error) => {
+            let reason = lower_decline(error)?;
+            return Ok(Outcome::Declined(Fallback::new(
+                FallbackKind::from(&reason),
+                reason.to_string(),
+            )));
+        }
     };
     output.generated(&package, generating.elapsed());
     let bound = ready
@@ -229,9 +238,17 @@ fn build(
     let request = ready.packed_request(&bound, &package)?;
     let keyed =
         store.and_then(|store| store.keyed(ready.source_deps(), &input, compilation, &package));
-    let prepared = match prepare(engine, &package, &request, None, keyed.as_ref(), output) {
+    let prepared = match prepare(
+        engine,
+        &package,
+        &request,
+        None,
+        keyed.as_ref(),
+        TraceWalks::OnDemand,
+        output,
+    ) {
         Ok(prepared) => prepared,
-        Err(Run::Declined(why)) => return declined(why),
+        Err(Run::Declined(why)) => return Ok(Outcome::Declined(Fallback::runner(why))),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
         Err(Run::NoCargo) => return Ok(Outcome::NoCargo),
     };
@@ -243,7 +260,10 @@ fn build(
                 .as_ref()
                 .filter(|keyed| keyed.keeps_runners())
                 .ok_or_else(|| {
-                    Stop::Unsupported(nothing("the cache has no entry to keep the runner in"))
+                    Stop::Unsupported(
+                        "--build-only built nothing: the cache has no entry to keep the runner in"
+                            .into(),
+                    )
                 })?;
             let building = Instant::now();
             let runner = match keyed.runner(&source) {

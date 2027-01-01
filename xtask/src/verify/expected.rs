@@ -19,6 +19,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// A documented TLC soundness bug or artificial implementation limit
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TlcBug {
@@ -53,15 +55,7 @@ impl TlcBug {
 
     /// The class's name in a baseline row
     pub fn label(self) -> &'static str {
-        match self {
-            Self::SymmetryLiveness => "symmetry_liveness",
-            Self::LazyExcept => "lazy_except",
-            Self::UnicodeFingerprint => "unicode_fingerprint",
-            Self::TemporalDnfLimit => "temporal_dnf_limit",
-            Self::ViewLiveness => "view_liveness",
-            Self::SimulationInitialProperty => "simulation_initial_property",
-            Self::NonPermutationSymmetry => "non_permutation_symmetry",
-        }
+        self.into()
     }
 
     /// The class a baseline row names
@@ -89,109 +83,73 @@ pub enum BugSource {
 
 /// Every model `docs/tlc-compatibility.md` lists as a confirmed TLC soundness bug, with where
 /// its expectation is recorded
-pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = &[
-    (
-        "ViewAtomsBranch",
-        BugSource::IntegrationTest,
-        TlcBug::ViewLiveness,
-    ),
-    ("ViewPass", BugSource::IntegrationTest, TlcBug::ViewLiveness),
-    (
-        "view_replay_checks_concrete_closure_even_without_trace_output",
-        BugSource::IntegrationTest,
-        TlcBug::ViewLiveness,
-    ),
-    (
-        "specs/regress/SymEdges.cfg",
-        BugSource::RegressManifest,
-        TlcBug::SymmetryLiveness,
-    ),
-    (
-        "specs/regress/SymFairExit.cfg",
-        BugSource::RegressManifest,
-        TlcBug::SymmetryLiveness,
-    ),
-    (
-        "specs/regress/SymMutexSFStarve.cfg",
-        BugSource::RegressManifest,
-        TlcBug::SymmetryLiveness,
-    ),
-    (
-        "symmetry/NQ/MC",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::SymmetryLiveness,
-    ),
-    (
-        "NotPerm",
-        BugSource::IntegrationTest,
-        TlcBug::NonPermutationSymmetry,
-    ),
-    (
-        "Github1515Enabled",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::LazyExcept,
-    ),
-    (
-        "Github1515Initial",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::LazyExcept,
-    ),
-    (
-        "Github1515Liveness",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::LazyExcept,
-    ),
-    (
-        "Github1515Nested",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::LazyExcept,
-    ),
-    (
-        "Github1515Successor",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::LazyExcept,
-    ),
-    (
-        "UnicodeFunctionFingerprint",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::UnicodeFingerprint,
-    ),
-    (
-        "UnicodeRecordFingerprint",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::UnicodeFingerprint,
-    ),
-    (
-        "UnicodeStringFingerprint",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::UnicodeFingerprint,
-    ),
-    (
-        "SfIfLabelDnfLimit",
-        BugSource::IntegrationTest,
-        TlcBug::TemporalDnfLimit,
-    ),
-    (
-        "SfLimit",
-        BugSource::IntegrationTest,
-        TlcBug::TemporalDnfLimit,
-    ),
-    (
-        "Github742",
-        BugSource::TlcSuiteBaseline,
-        TlcBug::TemporalDnfLimit,
-    ),
-    (
-        "SimInitialProperty",
-        BugSource::IntegrationTest,
-        TlcBug::SimulationInitialProperty,
-    ),
-    (
-        "CounterInitProperty",
-        BugSource::IntegrationTest,
-        TlcBug::SimulationInitialProperty,
-    ),
-];
+pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
+    use BugSource::{IntegrationTest, RegressManifest, TlcSuiteBaseline};
+    use TlcBug::{
+        LazyExcept, NonPermutationSymmetry, SimulationInitialProperty, SymmetryLiveness,
+        TemporalDnfLimit, UnicodeFingerprint, ViewLiveness,
+    };
+    &[
+        ("ViewAtomsBranch", IntegrationTest, ViewLiveness),
+        ("ViewPass", IntegrationTest, ViewLiveness),
+        (
+            "view_replay_checks_concrete_closure_even_without_trace_output",
+            IntegrationTest,
+            ViewLiveness,
+        ),
+        ("MCDistributedReplicatedLog", IntegrationTest, ViewLiveness),
+        (
+            "specs/regress/SymEdges.cfg",
+            RegressManifest,
+            SymmetryLiveness,
+        ),
+        (
+            "specs/regress/SymFairExit.cfg",
+            RegressManifest,
+            SymmetryLiveness,
+        ),
+        (
+            "specs/regress/SymMutexSFStarve.cfg",
+            RegressManifest,
+            SymmetryLiveness,
+        ),
+        ("symmetry/NQ/MC", TlcSuiteBaseline, SymmetryLiveness),
+        ("NotPerm", IntegrationTest, NonPermutationSymmetry),
+        ("Github1515Enabled", TlcSuiteBaseline, LazyExcept),
+        ("Github1515Initial", TlcSuiteBaseline, LazyExcept),
+        ("Github1515Liveness", TlcSuiteBaseline, LazyExcept),
+        ("Github1515Nested", TlcSuiteBaseline, LazyExcept),
+        ("Github1515Successor", TlcSuiteBaseline, LazyExcept),
+        (
+            "UnicodeFunctionFingerprint",
+            TlcSuiteBaseline,
+            UnicodeFingerprint,
+        ),
+        (
+            "UnicodeRecordFingerprint",
+            TlcSuiteBaseline,
+            UnicodeFingerprint,
+        ),
+        (
+            "UnicodeStringFingerprint",
+            TlcSuiteBaseline,
+            UnicodeFingerprint,
+        ),
+        ("SfIfLabelDnfLimit", IntegrationTest, TemporalDnfLimit),
+        ("SfLimit", IntegrationTest, TemporalDnfLimit),
+        ("Github742", TlcSuiteBaseline, TemporalDnfLimit),
+        (
+            "SimInitialProperty",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        (
+            "CounterInitProperty",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+    ]
+};
 
 /// The documented bug class of `model` from `source`, if it is one
 pub fn documented_bug(source: BugSource, model: &str) -> Option<TlcBug> {

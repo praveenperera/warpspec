@@ -1328,10 +1328,7 @@ fn regression_specs() {
             "InternLoopEffects",
             Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
         ),
-        (
-            "InternLazyProduct",
-            Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::MixedKinds)),
-        ),
+        ("InternLazyProduct", Answer::Compiles(End::Pass, (2, 2, 2))),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),
         ("FamilyCut", Answer::Compiles(violated("Safe"), (1, 2, 1))),
@@ -2417,4 +2414,49 @@ Inv == n < 2"
         let cfg = "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE";
         Case::new(name, &body, cfg).compiles(End::Pass, (2, 2, 2));
     }
+}
+
+#[test]
+fn product_key_receivers() {
+    use warpspec_gen::pipeline::{
+        self, CompileRequest, CompileTarget, DeclineReason, lower::LowerError,
+    };
+    let symmetry = case(
+        "ProductSymmetry",
+        r#"EXTENDS TLC, Naturals
+CONSTANTS a,b
+VARIABLE f
+Keys == {a,b} \X (1..2) \X (1..2)
+Init == f = [t \in Keys |-> FALSE]
+Next == \E v \in {a,b} : f' = [f EXCEPT ![<<v,1,2>>] = TRUE]
+Sym == Permutations({a,b})
+TypeOK == f \in [Keys -> BOOLEAN]"#,
+        "CONSTANTS a=a b=b\nSYMMETRY Sym\nINVARIANT TypeOK",
+    );
+    let model = symmetry.compiles(End::Pass, (3, 7, 3));
+    assert_eq!(model.lir().meta.words, 1);
+    assert!(
+        matches!(&model.package.plan().schema.vars[0].repr, VarRepr::Function { keys, .. } if keys.len() == 8)
+    );
+    symmetry.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
+        assert!(matches!(
+            pipeline::compile(input, Default::default()),
+            Err(LowerError::Declined(
+                DeclineReason::UnsupportedFeature { .. }
+            ))
+        ));
+    });
+    rustc_agrees(&[&model]);
+
+    case(
+        "ProductTemporal",
+        r"EXTENDS Naturals
+VARIABLE f
+Keys == (1..2) \X (1..2) \X (1..2)
+Init == f = [t \in Keys |-> FALSE]
+Next == f' = [f EXCEPT ![<<1,1,2>>] = ~@]
+Safe == [] (f[<<1,1,2>>] \in BOOLEAN)",
+        "PROPERTY Safe",
+    )
+    .compiles(End::Pass, (2, 3, 2));
 }

@@ -23,7 +23,9 @@ use cranelift_codegen::ir::{
     Type, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
-use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count, pure_within};
+use warpspec_lir::analysis::{
+    CallMode, Division, DivisionOp, Trap, TrapTest, call_modes, in_memory, leaf_count, pure_within,
+};
 use warpspec_lir::ir::{
     ArenaFn, Arg, BinOp, Block as LBlock, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int,
     Intrinsic, Local, Module, Pass, Place, SinkCall, Stmt, TraceEvent, Ty, UnOp,
@@ -398,9 +400,11 @@ impl<'a> Tr<'a, '_> {
                 Entry::Export { .. } => p.pass != Pass::Value,
             };
             let loc = if by_pointer {
-                // plain loads keep the egraph from hoisting every switch arm's work
-                // on the state out of the successor loop
-                Loc::Mem(Mem::pointer(v))
+                let mut mem = Mem::pointer(v);
+                if matches!(abi, Entry::Export { .. }) && p.pass == Pass::Ref {
+                    mem.flags = mem.flags.with_readonly(true).with_can_move(true);
+                }
+                Loc::Mem(mem)
             } else {
                 let loc = self.new_local(p.local, ty)?;
                 self.write(&loc, ty, Val::S(v))?;
@@ -483,7 +487,7 @@ impl<'a> Tr<'a, '_> {
 
     /// Whether `p` lies behind a shared reference
     fn is_shared(&self, p: &Place) -> R<bool> {
-        let l = place_root(p);
+        let l = p.root();
         self.frame()
             .shared
             .get(l.0 as usize)
@@ -495,7 +499,7 @@ impl<'a> Tr<'a, '_> {
     /// reference: the caller's state is `&` and must come back unchanged
     fn writable(&self, p: &Place) -> R<()> {
         if self.is_shared(p)? {
-            let name = self.local_name(place_root(p));
+            let name = self.local_name(p.root());
             return Err(format!("a write through the shared reference {name}"));
         }
         Ok(())
@@ -1024,38 +1028,25 @@ impl<'a> Tr<'a, '_> {
             }
             blocks.push(blk);
         }
-        let default = match default {
-            Some(d) => d,
-            None => {
-                let d = self.b.create_block();
-                blocks.push(d);
-                d
-            }
-        };
+        let fallback = default.unwrap_or_else(|| self.b.create_block());
         if it.bits() == 128 {
-            self.wide_dispatch(it, v, &entries, default);
+            self.wide_dispatch(it, v, &entries, fallback);
         } else {
             let mut sw = Switch::new();
             for (key, blk) in entries {
                 sw.set_entry(key, blk);
             }
-            sw.emit(&mut self.b, v, default);
+            sw.emit(&mut self.b, v, fallback);
         }
         self.terminate();
-        for (arm, &blk) in arms
-            .iter()
-            .map(Some)
-            .chain(std::iter::once(None))
-            .zip(&blocks)
-        {
+        for (arm, blk) in arms.iter().zip(blocks) {
             self.open(blk);
-            match arm {
-                Some(arm) => {
-                    self.block(&arm.body)?;
-                    self.goto(merge);
-                }
-                None => self.trap(),
-            }
+            self.block(&arm.body)?;
+            self.goto(merge);
+        }
+        if default.is_none() {
+            self.open(fallback);
+            self.trap();
         }
         self.open_if_reached(merge);
         Ok(())
@@ -1198,6 +1189,8 @@ impl<'a> Tr<'a, '_> {
         };
         Mem {
             dynoff: Some(dynoff),
+            // A computed address is valid only after its bounds check.
+            flags: m.flags.with_can_move(false),
             ..m
         }
     }
@@ -1455,17 +1448,16 @@ impl<'a> Tr<'a, '_> {
         let x = self.eval_scalar(l)?;
         let y = self.eval_scalar(r)?;
         let int = l.ty.int();
+        if let Some(division) = int.and_then(|i| Division::of_binary(op, i)) {
+            return self.divide(division, x, y).map(Val::S);
+        }
         let signed = int.is_some_and(Int::signed);
         let ins = self.b.ins();
         Ok(Val::S(match op {
             BinOp::Add => ins.iadd(x, y),
             BinOp::Sub => ins.isub(x, y),
             BinOp::Mul => ins.imul(x, y),
-            BinOp::Div | BinOp::Rem => {
-                let i = int.ok_or("a division of a non-integer")?;
-                let rem = op == BinOp::Rem;
-                return self.divide(i, rem, false, x, y).map(Val::S);
-            }
+            BinOp::Div | BinOp::Rem => return Err("a division of a non-integer".into()),
             BinOp::BitAnd => ins.band(x, y),
             BinOp::BitOr => ins.bor(x, y),
             BinOp::BitXor => ins.bxor(x, y),
@@ -1544,11 +1536,7 @@ impl<'a> Tr<'a, '_> {
             let mut acc = me.bool_const(false);
             for k in (0..a.len()).rev() {
                 let signed = ints[k].is_some_and(Int::signed);
-                let c = if signed {
-                    IntCC::SignedLessThan
-                } else {
-                    IntCC::UnsignedLessThan
-                };
+                let c = cc(BinOp::Lt, signed);
                 let less = me.b.ins().icmp(c, a[k], b[k]);
                 let same = me.b.ins().icmp(IntCC::Equal, a[k], b[k]);
                 acc = me.b.ins().select(same, acc, less);
@@ -1575,60 +1563,71 @@ impl<'a> Tr<'a, '_> {
         })
     }
 
-    /// Division or remainder, truncating or Euclidean; zero divisors and `MIN / -1` trap
-    /// where Rust panics
-    fn divide(&mut self, i: Int, rem: bool, euclid: bool, x: Value, y: Value) -> R<Value> {
-        if i.bits() == 128 {
-            let op = match (i.signed(), euclid, rem) {
-                (true, false, false) => I128_SDIV,
-                (true, false, true) => I128_SREM,
-                (false, _, false) => I128_UDIV,
-                (false, _, true) => I128_UREM,
-                (true, true, false) => I128_SDIV_EUCLID,
-                (true, true, true) => I128_SREM_EUCLID,
-            };
-            return Ok(self.i128_helper(op, x, y));
+    /// `x` by `y`, trapping on what [`Division::trap_tests`] gives
+    fn divide(&mut self, division: Division, x: Value, y: Value) -> R<Value> {
+        let Division { op, int } = division;
+        if int.bits() == 128 {
+            return self.wide_divide(division, x, y);
         }
-        if !i.signed() {
-            let ins = self.b.ins();
-            return Ok(if rem { ins.urem(x, y) } else { ins.udiv(x, y) });
-        }
-        if rem {
-            // Cranelift's srem gives 0 for MIN % -1, where Rust panics as it does for the
-            // quotient, which sdiv traps on
-            let min = self.int_const(i, -(1i128 << (i.bits() - 1)));
-            let m1 = self.int_const(i, -1);
-            let at_min = self.b.ins().icmp(IntCC::Equal, x, min);
-            let by_m1 = self.b.ins().icmp(IntCC::Equal, y, m1);
-            let ov = self.b.ins().band(at_min, by_m1);
-            self.b.ins().trapnz(ov, TrapCode::INTEGER_OVERFLOW);
+        for test in division.trap_tests() {
+            if !instruction_traps(op, test.trap) {
+                self.trap_on(int, test, x, y);
+            }
         }
         let ins = self.b.ins();
-        if !euclid {
-            return Ok(if rem { ins.srem(x, y) } else { ins.sdiv(x, y) });
-        }
-        let r = self.b.ins().srem(x, y);
-        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
-        if rem {
-            // r < 0: r + |y|, wrapping
-            let ny = self.b.ins().ineg(y);
-            let yneg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, y, 0);
-            let abs = self.b.ins().select(yneg, ny, y);
-            let fixed = self.b.ins().iadd(r, abs);
-            Ok(self.b.ins().select(neg, fixed, r))
-        } else {
-            // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
-            let q = self.b.ins().sdiv(x, y);
-            let ypos = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, y, 0);
-            let down = self.b.ins().iadd_imm_s(q, -1);
-            let up = self.b.ins().iadd_imm_s(q, 1);
-            let adj = self.b.ins().select(ypos, down, up);
-            Ok(self.b.ins().select(neg, adj, q))
-        }
+        Ok(match (op, int.signed()) {
+            (DivisionOp::Div | DivisionOp::DivEuclid, false) => ins.udiv(x, y),
+            (DivisionOp::Rem | DivisionOp::RemEuclid, false) => ins.urem(x, y),
+            (DivisionOp::Div, true) => ins.sdiv(x, y),
+            (DivisionOp::Rem, true) => ins.srem(x, y),
+            (DivisionOp::DivEuclid, true) => {
+                let r = ins.srem(x, y);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+                // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
+                let q = self.b.ins().sdiv(x, y);
+                let ypos = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, y, 0);
+                let down = self.b.ins().iadd_imm_s(q, -1);
+                let up = self.b.ins().iadd_imm_s(q, 1);
+                let adj = self.b.ins().select(ypos, down, up);
+                self.b.ins().select(neg, adj, q)
+            }
+            (DivisionOp::RemEuclid, true) => {
+                let r = ins.srem(x, y);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+                // r < 0: r + |y|, wrapping
+                let ny = self.b.ins().ineg(y);
+                let yneg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, y, 0);
+                let abs = self.b.ins().select(yneg, ny, y);
+                let fixed = self.b.ins().iadd(r, abs);
+                self.b.ins().select(neg, fixed, r)
+            }
+        })
     }
 
-    /// Calls the Rust helper for 128-bit division `op`
-    fn i128_helper(&mut self, op: u32, x: Value, y: Value) -> Value {
+    /// Traps where `test` holds of `x` by `y`, of type `int`
+    fn trap_on(&mut self, int: Int, test: TrapTest, x: Value, y: Value) {
+        let dividend = test.dividend.map(|dividend| {
+            let dividend = self.int_const(int, dividend);
+            self.b.ins().icmp(IntCC::Equal, x, dividend)
+        });
+        let divisor = self.int_const(int, test.divisor);
+        let mut holds = self.b.ins().icmp(IntCC::Equal, y, divisor);
+        if let Some(dividend) = dividend {
+            holds = self.b.ins().band(dividend, holds);
+        }
+        let code = match test.trap {
+            Trap::DivideByZero => TrapCode::INTEGER_DIVISION_BY_ZERO,
+            Trap::DivideOverflow => TrapCode::INTEGER_OVERFLOW,
+        };
+        self.b.ins().trapnz(holds, code);
+    }
+
+    /// Calls [`i128_op`] for a 128-bit `division`
+    fn wide_divide(&mut self, division: Division, x: Value, y: Value) -> R<Value> {
+        let op = WIDE_DIVISIONS
+            .iter()
+            .position(|&d| d == division)
+            .ok_or_else(|| format!("no helper for {division:?}"))?;
         let sig = match self.i128_sig {
             Some(s) => s,
             None => {
@@ -1648,14 +1647,14 @@ impl<'a> Tr<'a, '_> {
         let (xl, xh) = self.b.ins().isplit(x);
         let (yl, yh) = self.b.ins().isplit(y);
         let p = self.b.ins().stack_addr(types::I64, out, 0);
-        let opv = self.b.ins().iconst(types::I32, i64::from(op));
+        let opv = self.b.ins().iconst(types::I32, op as i64);
         let f = self.import(Import::I128);
         self.b
             .ins()
             .call_indirect(sig, f, &[opv, xl, xh, yl, yh, p]);
         let lo = self.b.ins().stack_load(types::I64, types::I64, out, 0);
         let hi = self.b.ins().stack_load(types::I64, types::I64, out, 8);
-        self.b.ins().iconcat(lo, hi)
+        Ok(self.b.ins().iconcat(lo, hi))
     }
 
     fn intrinsic(&mut self, k: Intrinsic, args: &'a [Expr], e: &Expr) -> R<Value> {
@@ -1681,21 +1680,22 @@ impl<'a> Tr<'a, '_> {
             None
         };
         let y2 = || y.ok_or_else(|| "a missing argument".to_string());
+        if let Some(division) = Division::of_intrinsic(k, i) {
+            return self.divide(division, x, y2()?);
+        }
         Ok(match k {
             Intrinsic::WrappingShl | Intrinsic::WrappingShr => {
                 self.shift(k == Intrinsic::WrappingShr, i, x, y2()?)
             }
-            Intrinsic::DivEuclid => self.divide(i, false, true, x, y2()?)?,
-            Intrinsic::RemEuclid => self.divide(i, true, true, x, y2()?)?,
+            Intrinsic::DivEuclid | Intrinsic::RemEuclid => unreachable!("handled above"),
             Intrinsic::Min | Intrinsic::Max => {
                 let y = y2()?;
-                let c = match (k == Intrinsic::Min, i.signed()) {
-                    (true, true) => IntCC::SignedLessThan,
-                    (true, false) => IntCC::UnsignedLessThan,
-                    (false, true) => IntCC::SignedGreaterThan,
-                    (false, false) => IntCC::UnsignedGreaterThan,
+                let op = if k == Intrinsic::Min {
+                    BinOp::Lt
+                } else {
+                    BinOp::Gt
                 };
-                let pick_x = self.b.ins().icmp(c, x, y);
+                let pick_x = self.b.ins().icmp(cc(op, i.signed()), x, y);
                 self.b.ins().select(pick_x, x, y)
             }
             Intrinsic::Abs => {
@@ -2196,14 +2196,6 @@ impl<'a> Tr<'a, '_> {
     }
 }
 
-/// The local a place projects from
-fn place_root(p: &Place) -> Local {
-    match p {
-        Place::Local(l) => *l,
-        Place::Index(p, _) | Place::Field(p, _) => place_root(p),
-    }
-}
-
 /// Per local of `f`, whether it is a parameter passed by shared reference
 fn shared_params(f: &Func) -> Vec<bool> {
     let mut v = vec![false; f.locals.len()];
@@ -2217,18 +2209,16 @@ fn shared_params(f: &Func) -> Vec<bool> {
 }
 
 fn cc(op: BinOp, signed: bool) -> IntCC {
-    match (op, signed) {
-        (BinOp::Eq, _) => IntCC::Equal,
-        (BinOp::Ne, _) => IntCC::NotEqual,
-        (BinOp::Lt, true) => IntCC::SignedLessThan,
-        (BinOp::Lt, false) => IntCC::UnsignedLessThan,
-        (BinOp::Le, true) => IntCC::SignedLessThanOrEqual,
-        (BinOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
-        (BinOp::Gt, true) => IntCC::SignedGreaterThan,
-        (BinOp::Gt, false) => IntCC::UnsignedGreaterThan,
-        (BinOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
-        _ => IntCC::UnsignedGreaterThanOrEqual,
-    }
+    let cc = match op {
+        BinOp::Eq => IntCC::Equal,
+        BinOp::Ne => IntCC::NotEqual,
+        BinOp::Lt => IntCC::SignedLessThan,
+        BinOp::Le => IntCC::SignedLessThanOrEqual,
+        BinOp::Gt => IntCC::SignedGreaterThan,
+        BinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+        _ => unreachable!("comparison operator"),
+    };
+    if signed { cc } else { cc.unsigned() }
 }
 
 /// Nodes up to which a side-effect-free operand is computed outright rather than behind a
@@ -2241,26 +2231,42 @@ fn safe(e: &Expr) -> bool {
     pure_within(e, &mut { SAFE_BUDGET })
 }
 
-const I128_SDIV: u32 = 0;
-const I128_SREM: u32 = 1;
-const I128_UDIV: u32 = 2;
-const I128_UREM: u32 = 3;
-const I128_SDIV_EUCLID: u32 = 4;
-const I128_SREM_EUCLID: u32 = 5;
+/// Whether the instructions [`Tr::divide`] computes `op` with trap on `trap` themselves, in
+/// each type the operation can trap on it. Cranelift divides with a trap on both, but its
+/// `srem` gives 0 for `MIN % -1`
+fn instruction_traps(op: DivisionOp, trap: Trap) -> bool {
+    match (trap, op) {
+        (Trap::DivideByZero, _) => true,
+        (Trap::DivideOverflow, DivisionOp::Div | DivisionOp::DivEuclid) => true,
+        (Trap::DivideOverflow, DivisionOp::Rem | DivisionOp::RemEuclid) => false,
+    }
+}
+
+/// Each 128-bit division, at the number compiled code passes [`i128_op`] for it
+const WIDE_DIVISIONS: [Division; 8] = {
+    const fn of(op: DivisionOp, int: Int) -> Division {
+        Division { op, int }
+    }
+    [
+        of(DivisionOp::Div, Int::I128),
+        of(DivisionOp::Rem, Int::I128),
+        of(DivisionOp::Div, Int::U128),
+        of(DivisionOp::Rem, Int::U128),
+        of(DivisionOp::DivEuclid, Int::I128),
+        of(DivisionOp::RemEuclid, Int::I128),
+        of(DivisionOp::DivEuclid, Int::U128),
+        of(DivisionOp::RemEuclid, Int::U128),
+    ]
+};
 
 /// 128-bit division for the compiled code, which Cranelift does not lower natively; it panics,
-/// and so aborts, where Rust's operators panic
+/// and so aborts, where the division traps
 pub(crate) extern "C" fn i128_op(op: u32, xl: u64, xh: u64, yl: u64, yh: u64, out: *mut u64) {
     let x = (u128::from(xh) << 64) | u128::from(xl);
     let y = (u128::from(yh) << 64) | u128::from(yl);
-    let (sx, sy) = (x as i128, y as i128);
-    let r: u128 = match op {
-        I128_SDIV => (sx / sy) as u128,
-        I128_SREM => (sx % sy) as u128,
-        I128_UDIV => x / y,
-        I128_UREM => x % y,
-        I128_SDIV_EUCLID => sx.div_euclid(sy) as u128,
-        _ => sx.rem_euclid(sy) as u128,
+    let r = match WIDE_DIVISIONS[op as usize].apply(x as i128, y as i128) {
+        Ok(r) => r as u128,
+        Err(trap) => panic!("{trap}"),
     };
     // SAFETY: the compiled code passes a 16-byte stack slot
     unsafe {

@@ -1,6 +1,33 @@
 //! The physical memory the system has available, which sizes the liveness graph's budget and
 //! the spill tier's default `--spill-ram` on every backend
 
+/// Headroom measured once at search admission. Zero is a measured limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemorySnapshot {
+    Available(u64),
+    Unknown,
+}
+
+impl MemorySnapshot {
+    pub fn capture() -> Self {
+        available().map_or(Self::Unknown, Self::Available)
+    }
+
+    pub fn half(self) -> Option<u64> {
+        match self {
+            Self::Available(bytes) => Some(bytes / 2),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Memory requested before a backend has been selected.
+pub enum Memory {
+    Automatic,
+    AutoRam(u64),
+    Spill { dir: std::path::PathBuf, ram: Option<u64> },
+}
+
 /// Bytes of physical memory available now on Linux: `MemAvailable` from `/proc/meminfo`, or
 /// less when the process's cgroup leaves it less, as a container's memory limit does
 #[cfg(all(target_os = "linux", not(miri)))]

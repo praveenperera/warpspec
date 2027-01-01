@@ -52,7 +52,7 @@ npx warpspec check Spec.tla
 
 The prebuilt binary needs no Java, Rust toolchain, or CUDA toolkit. To build from source or use `--cpu-backend rustc`, install stable Rust with Cargo. Apple silicon GPUs require macOS 15 or later. Run `warpspec doctor` to check CPU support and cached code without writing files.
 
-For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
+For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.5.0`. The [install script](scripts/install.sh) installs the [agent skill](skills/warpspec/SKILL.md) when you pass `--skill-dir DIR`.
 
 ## Quickstart
 
@@ -156,6 +156,8 @@ The CPU can store nested values in an arena. Keep the complete checkpoint direct
 ## Docs
 
 [CLI reference](docs/cli.md) · [Benchmarks and TLC parity](docs/benchmarks.md) · [TLC compatibility](docs/tlc-compatibility.md) · [Architecture](docs/architecture.md) · [Formal models and proofs](formal/README.md) · [TLA+ syntax](docs/syntax.md) · [PlusCal](docs/pcal.md) · [Trace conformance](docs/conform.md) · [GitHub Action](docs/github-action.md) · [Releasing](docs/releasing.md)
+
+To change the code, read [AGENTS.md](AGENTS.md) for the rules, then [where each rule lives](docs/architecture.md#where-each-rule-lives) for its owner and tests. Each crate has a README, listed in the [repository layout](docs/architecture.md#repository-layout).
 
 ## License
 

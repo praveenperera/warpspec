@@ -1071,7 +1071,7 @@ fn dfid_classifies_invariant_and_next_traps_on_each_compiler() {
             StopReason::Unsupported,
         ),
         (
-            r"x < 5 \/ Cardinality(SUBSET s) > 1",
+            r"x # 5 \/ Cardinality((SUBSET s) \cup {{9}}) > 1",
             TrapReason::SetCharge,
             StopReason::Unsettled,
         ),
@@ -1101,7 +1101,7 @@ Next == x < 6 /\ x' = x + 1 /\ s' = s \cup {x}";
                         "--cpu-backend",
                         backend,
                         "--max-set-size",
-                        "16",
+                        "33",
                     ],
                     10,
                 );

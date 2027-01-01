@@ -47,6 +47,9 @@ lean = []
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(warpspec_gpu_pruned_checks)"] }
 
+[lints.clippy]
+fn_params_excessive_bools = "warn"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 color-eyre = "0.6"

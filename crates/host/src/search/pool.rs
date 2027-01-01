@@ -322,6 +322,55 @@ mod tests {
     }
 
     #[test]
+    fn ordered_claim_schedule() {
+        use crate::generated::Fp128;
+        use crate::search::claims::{Claim, Pos, SpanClaims};
+
+        with_pool(2, |pool| {
+            pool.ensure_threads(1);
+            assert_eq!(pool.started(), 1);
+            let claims = SpanClaims::new(2, true).unwrap();
+            let key = Fp128 { lo: 7, hi: 11 };
+            let early = Pos::new(0, 0).unwrap();
+            let late = Pos::new(1, 0).unwrap();
+            let results = [AtomicU64::new(0), AtomicU64::new(0)];
+            let resolve = |slot| claims.winner(slot).map(|pos| results[pos.row() as usize].load(Ordering::Relaxed));
+            let premature = AtomicU64::new(u64::MAX);
+            let claimed = std::sync::Barrier::new(2);
+            let inspected = std::sync::Barrier::new(2);
+
+            // Row one finishes its claim first. Row zero supersedes it but
+            // stalls before writing the corresponding packed result.
+            pool.run(2, &|id| {
+                if id == WorkerId::CALLER {
+                    let later = claims.claim(key, late);
+                    results[1].store(99, Ordering::Relaxed);
+                    claimed.wait();
+                    inspected.wait();
+                    // Inject resolution before the batch has joined.
+                    if let Claim::First(slot) = later {
+                        premature.store(resolve(slot).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    }
+                    inspected.wait();
+                    assert!(matches!(later, Claim::First(_)));
+                } else {
+                    claimed.wait();
+                    let earlier = claims.claim(key, early);
+                    inspected.wait();
+                    inspected.wait();
+                    results[0].store(42, Ordering::Relaxed);
+                    assert!(matches!(earlier, Claim::First(_)));
+                }
+            });
+            // The pool's completion wait makes both relaxed writes visible.
+            let Claim::Seen(slot) = claims.claim(key, late) else { panic!("lost claim") };
+            assert_eq!(claims.winner(slot), Some(early));
+            assert_eq!(premature.into_inner(), 0);
+            assert_eq!(resolve(slot), Some(42));
+        });
+    }
+
+    #[test]
     fn dispatch_counts_workers_that_take_pieces_of_the_same_batch() {
         with_pool(2, |pool| {
             // a failed spawn must fail the test rather than strand the caller at the barrier

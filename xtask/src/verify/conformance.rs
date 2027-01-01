@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use super::tlc_suite::{self, Model, Run};
 use crate::fuzz::adapter::{ReportError, Stopped};
 use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, Reads, TlcArg, TlcCache};
-use crate::util::{Waited, absolute, capture, first_chars};
+use crate::util::{Waited, absolute, capture, first_chars, hex};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
 const PSTACK_CORPUS_SUBPATH: &str = "skills/statechart/scripts/test/corpus";
@@ -88,6 +88,8 @@ pub struct SuiteModel {
 }
 
 /// CPU selection requested for a direct comparison with TLC
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
@@ -100,13 +102,7 @@ pub enum Backend {
 
 impl Backend {
     fn label(self) -> &'static str {
-        match self {
-            Self::AutoCold => "auto-cold",
-            Self::AutoWarm => "auto-warm",
-            Self::Interp => "interp",
-            Self::Jit => "jit",
-            Self::Rustc => "rustc",
-        }
+        self.into()
     }
 
     fn configure(self, cmd: &mut Command) {
@@ -136,7 +132,9 @@ impl Backend {
                     matches!(actual_backend, Some(Engine::Jit | Engine::Rustc))
                         && *cache_hit == Some(true)
                 }
-                forced => actual_backend.is_some_and(|engine| engine.label() == forced.label()),
+                Self::Interp => *actual_backend == Some(Engine::Interp),
+                Self::Jit => *actual_backend == Some(Engine::Jit),
+                Self::Rustc => *actual_backend == Some(Engine::Rustc),
             };
             if !verified {
                 return (
@@ -153,6 +151,8 @@ impl Backend {
 }
 
 /// CPU engine reported by warpspec, independent of the requested cache mode
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
@@ -163,11 +163,7 @@ pub enum Engine {
 
 impl Engine {
     pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Interp => "interp",
-            Self::Jit => "jit",
-            Self::Rustc => "rustc",
-        }
+        self.into()
     }
 }
 
@@ -192,6 +188,8 @@ pub struct ConformanceOpts {
 }
 
 /// Classification of one side-by-side model check
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -212,13 +210,7 @@ impl Status {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Refused => "refused",
-            Self::Mismatch => "mismatch",
-            Self::Timeout => "timeout",
-            Self::HarnessError => "harness_error",
-        }
+        self.into()
     }
 }
 
@@ -1174,13 +1166,6 @@ impl TlcOracle<'_> {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-
 impl ModelReport {
     fn selection(&self) -> (&'static str, &'static str) {
         match self.warpspec {
@@ -1300,32 +1285,25 @@ pub fn render_markdown(report: &ConformanceReport) -> String {
     );
 
     for s in &report.suites {
-        let problems: Vec<&ModelReport> = s
-            .models
-            .iter()
-            .filter(|m| matches!(m.status, Status::Mismatch | Status::HarnessError))
-            .collect();
-        if !problems.is_empty() {
-            let _ = writeln!(md, "## Mismatches & Harness Errors (`{}`)\n", s.name);
-            let _ = writeln!(md, "| Model | Status | Detail |");
-            let _ = writeln!(md, "| --- | --- | --- |");
-            for m in problems {
-                let detail = m.detail.replace('|', "\\|");
-                let _ = writeln!(md, "| `{}` | `{}` | {detail} |", m.name, m.status.label());
+        for (title, statuses) in [
+            (
+                "Mismatches & Harness Errors",
+                [Status::Mismatch, Status::HarnessError],
+            ),
+            ("Refused & Timed Out", [Status::Refused, Status::Timeout]),
+        ] {
+            let mut rows = s
+                .models
+                .iter()
+                .filter(|m| statuses.contains(&m.status))
+                .peekable();
+            if rows.peek().is_none() {
+                continue;
             }
-            md.push('\n');
-        }
-
-        let refused: Vec<&ModelReport> = s
-            .models
-            .iter()
-            .filter(|m| matches!(m.status, Status::Refused | Status::Timeout))
-            .collect();
-        if !refused.is_empty() {
-            let _ = writeln!(md, "## Refused & Timed Out (`{}`)\n", s.name);
+            let _ = writeln!(md, "## {title} (`{}`)\n", s.name);
             let _ = writeln!(md, "| Model | Status | Detail |");
             let _ = writeln!(md, "| --- | --- | --- |");
-            for m in refused {
+            for m in rows {
                 let detail = m.detail.replace('|', "\\|");
                 let _ = writeln!(md, "| `{}` | `{}` | {detail} |", m.name, m.status.label());
             }

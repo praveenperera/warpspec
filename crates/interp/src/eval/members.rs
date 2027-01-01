@@ -157,6 +157,9 @@ impl Members {
         machine: Option<&Machine<'_>>,
     ) -> Walked<Self> {
         if let Value::Lazy(l) = set {
+            if l.converted() {
+                return Ok(Self::Listed(set.members_for_enum(budget)?));
+            }
             match &**l {
                 Lazy::Interval(a, z) => {
                     let len = if z < a {
@@ -244,10 +247,7 @@ impl Members {
                         return Ok(Self::RecSet { fields, sets, len });
                     }
                 }
-                Lazy::Cup(a, b, listed) => {
-                    if listed.known() {
-                        return Ok(Self::Listed(set.members(budget)?));
-                    }
+                Lazy::Cup(a, b, _) => {
                     let ma = Self::walk_in(a, budget, fresh_unions, machine)?;
                     let mb = Self::walk_in(b, budget, fresh_unions, machine)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
@@ -275,39 +275,14 @@ impl Members {
                 Lazy::Held(xs, Value::Lazy(hl)) => match &**hl {
                     Lazy::Union(s) => {
                         let raw = Self::of_union_in(set, s, budget, false, machine)?;
-                        if raw.len() != xs.len() as u128 {
+                        if !Self::same_walk(&[raw], xs, budget)? {
                             return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
                         }
-                        for j in 0..raw.len() {
-                            if raw.get(j, budget)? != xs[j as usize] {
-                                return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
-                            }
-                        }
                     }
-                    Lazy::Cup(a, b, listed) => {
-                        if listed.known() {
-                            return Ok(Self::Listed(xs.clone()));
-                        }
+                    Lazy::Cup(a, b, _) => {
                         let ma = Self::walk_in(a, budget, false, machine)?;
                         let mb = Self::walk_in(b, budget, false, machine)?;
-                        let total = ma.len().saturating_add(mb.len());
-                        let mut same = total == xs.len() as u128;
-                        if same {
-                            let mut idx = 0usize;
-                            for side in [&ma, &mb] {
-                                for j in 0..side.len() {
-                                    if side.get(j, budget)? != xs[idx] {
-                                        same = false;
-                                        break;
-                                    }
-                                    idx += 1;
-                                }
-                                if !same {
-                                    break;
-                                }
-                            }
-                        }
-                        if !same {
+                        if !Self::same_walk(&[ma, mb], xs, budget)? {
                             return Err(Fault::unsupported(format!(
                                 "the union {set} kept inside a value or state, which TLC \
                                  walks as written and with repeats until it converts it \
@@ -337,6 +312,24 @@ impl Members {
             }
         }
         Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// Compare a held listing to the original walk, checking length before
+    /// forcing any member and stopping at the first mismatch.
+    fn same_walk(parts: &[Self], held: &[Value], budget: value::Budget<'_>) -> R<bool> {
+        let len = parts.iter().fold(0u128, |n, m| n.saturating_add(m.len()));
+        if len != held.len() as u128 {
+            return Ok(false);
+        }
+        let mut expected = held.iter();
+        for part in parts {
+            for i in 0..part.len() {
+                if Some(&part.get(i, budget)?) != expected.next() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// SetOfTuplesValue.elements catches errors opening the factors, including
@@ -547,6 +540,29 @@ impl Members {
         }
     }
 
+    /// Split the index from the right, then force and normalize components
+    /// left to right so a later error never overtakes an earlier one.
+    fn combination<'a, T>(
+        mut rank: u128,
+        len: usize,
+        part: impl Fn(usize) -> &'a Self,
+        entry: impl Fn(usize, Value) -> T,
+        budget: value::Budget<'_>,
+    ) -> R<Vec<T>> {
+        let mut indices = vec![0; len];
+        for i in (0..len).rev() {
+            let size = part(i).len();
+            indices[i] = rank % size;
+            rank /= size;
+        }
+        let mut out = budget.vec(len)?;
+        for (i, index) in indices.into_iter().enumerate() {
+            let x = part(i).get(index, budget)?.normalized(budget)?;
+            out.push(entry(i, x));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn get(&self, i: u128, budget: value::Budget<'_>) -> R<Value> {
         Ok(match self {
             Self::Interval(a, _) => Value::Int(a + i as i64),
@@ -554,51 +570,22 @@ impl Members {
             Self::FunSet {
                 dom, dom_form, rng, ..
             } => {
-                let dlen = dom.len();
-                let rlen = rng.len();
-                let mut rem = i;
-                let mut indices = vec![0u128; dlen];
-                for j in (0..dlen).rev() {
-                    indices[j] = rem % rlen;
-                    rem /= rlen;
-                }
-                let mut kv = budget.vec(dlen)?;
-                for (k, ri) in dom.iter().zip(indices) {
-                    let v = rng.get(ri, budget)?.normalized(budget)?;
-                    kv.push((k.clone(), v));
-                }
+                let kv =
+                    Self::combination(i, dom.len(), |_| rng, |j, x| (dom[j].clone(), x), budget)?;
                 value::fun_sorted(kv, *dom_form, budget)?
             }
             Self::RecSet { fields, sets, .. } => {
-                let flen = fields.len();
-                let mut rem = i;
-                let mut indices = vec![0u128; flen];
-                for j in (0..flen).rev() {
-                    let slen = sets[j].len();
-                    indices[j] = rem % slen;
-                    rem /= slen;
-                }
-                let mut rec = budget.vec(flen)?;
-                for ((a, s), si) in fields.iter().zip(sets).zip(indices) {
-                    let v = s.get(si, budget)?.normalized(budget)?;
-                    rec.push((a.clone(), v));
-                }
+                let rec = Self::combination(
+                    i,
+                    fields.len(),
+                    |j| &sets[j],
+                    |j, x| (fields[j].clone(), x),
+                    budget,
+                )?;
                 Value::Rec(budget.items(rec)?, warpspec_tlc_value::RecordForm::Record)
             }
             Self::Product { sets, .. } => {
-                let plen = sets.len();
-                let mut rem = i;
-                let mut indices = vec![0u128; plen];
-                for j in (0..plen).rev() {
-                    let slen = sets[j].len();
-                    indices[j] = rem % slen;
-                    rem /= slen;
-                }
-                let mut vals = budget.vec(plen)?;
-                for (s, si) in sets.iter().zip(indices) {
-                    let v = s.get(si, budget)?.normalized(budget)?;
-                    vals.push(v);
-                }
+                let vals = Self::combination(i, sets.len(), |j| &sets[j], |_, x| x, budget)?;
                 Value::tuple(budget.items(vals)?)
             }
             Self::Pair(a, b) => {
@@ -860,21 +847,15 @@ impl<'p> Machine<'p> {
             return f(env, keys);
         };
         let members = &domains[0];
-        let go = |x: &Value,
-                  keys: &mut Vec<Value>,
-                  f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>|
-         -> R<bool> {
-            let env2 = push(env, enumeration_slots(b, x)?);
-            keys.push(x.clone());
-            let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
-            keys.pop();
-            Ok(more)
-        };
         let budget = self.budget();
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            if !go(&x, keys, f)? {
+            let env2 = push(env, enumeration_slots(b, &x)?);
+            keys.push(x);
+            let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
+            keys.pop();
+            if !more {
                 return Ok(false);
             }
         }

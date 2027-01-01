@@ -13,39 +13,19 @@ use std::sync::Arc;
 
 use warpspec_tableau::tlc_schedule::ActionCheck;
 
-use super::formula::{Atom, Plan, ScopedTemporal, translated};
+use super::formula::{Atom, Plan};
 use super::graph::{settled, state_atom, step_atom};
-use crate::eval::Machine;
+use crate::eval::{Env, Machine};
 use crate::list::List;
 use crate::value::Value;
 
-/// The atoms of a [`Plan`] an expansion reads, as another machine over the same program can
-/// find them in its own translation
+/// Which atoms of a [`Plan`] an expansion reads
 #[derive(Debug)]
 pub(crate) struct ReadPlan {
-    state: Vec<Numbered>,
-    step: Vec<Numbered>,
     /// Every solution's action checks, each once
     checks: Vec<ActionCheck>,
     /// Every solution's checks of the expanded state, each once
     source: Vec<usize>,
-}
-
-/// An atom by its number in the translation, and its name there
-#[derive(Debug)]
-struct Numbered {
-    at: usize,
-    label: String,
-}
-
-fn numbered(order: &[usize], atoms: &[Atom<'_>]) -> Vec<Numbered> {
-    let labelled = order.iter().zip(atoms);
-    labelled
-        .map(|(&at, atom)| Numbered {
-            at,
-            label: atom.label.clone(),
-        })
-        .collect()
 }
 
 fn push_new<T: PartialEq>(all: &mut Vec<T>, one: T) {
@@ -65,12 +45,7 @@ impl ReadPlan {
                 push_new(&mut source, k as usize);
             }
         }
-        ReadPlan {
-            state: numbered(&plan.state_order, &plan.state),
-            step: numbered(&plan.step_order, &plan.step),
-            checks,
-            source,
-        }
+        ReadPlan { checks, source }
     }
 }
 
@@ -139,7 +114,7 @@ impl ReadAhead {
     }
 }
 
-/// A worker's own translation of the atoms of a [`ReadPlan`]
+/// A worker's own hold of the atoms its [`ReadPlan`] numbers
 pub(crate) struct Reader<'p> {
     plan: Arc<ReadPlan>,
     state: Vec<Atom<'p>>,
@@ -147,26 +122,14 @@ pub(crate) struct Reader<'p> {
 }
 
 impl<'p> Reader<'p> {
-    /// The reader of `plan`, made from `temporal`, or none where this machine's translation is
-    /// not the one `plan` numbers
-    pub(crate) fn new(
-        m: &Machine<'p>,
-        temporal: &[ScopedTemporal<'p>],
-        plan: &Arc<ReadPlan>,
-    ) -> Option<Self> {
-        let atoms = translated(m, temporal)?;
-        let find = |from: &[Atom<'p>], wanted: &[Numbered]| -> Option<Vec<Atom<'p>>> {
-            let found = wanted.iter().map(|n| {
-                let atom = from.get(n.at).filter(|a| a.label == n.label)?;
-                Some(atom.clone())
-            });
-            found.collect()
-        };
-        Some(Reader {
-            state: find(&atoms.state, &plan.state)?,
-            step: find(&atoms.step, &plan.step)?,
-            plan: Arc::clone(plan),
-        })
+    /// The reader of `plan`, whose atoms are `state` and `step` as the schedule numbers them
+    pub(crate) fn new(plan: Arc<ReadPlan>, state: Vec<Atom<'p>>, step: Vec<Atom<'p>>) -> Self {
+        Reader { plan, state, step }
+    }
+
+    /// The scopes of every atom it reads
+    pub(crate) fn scopes(&self) -> impl Iterator<Item = &Env<'p>> {
+        self.state.iter().chain(&self.step).map(|atom| &atom.env)
     }
 
     /// Starts reading for the expansion of `source` at depth `level`, into `out`
@@ -322,6 +285,7 @@ mod tests {
     use super::*;
     use crate::eval::stack_for;
     use crate::load::{LoadMode, Options, Program, load};
+    use crate::startup::prepare;
 
     fn counter(tag: &str) -> Program {
         let name = format!("warpspec-interp-ahead-{tag}-{}", std::process::id());
@@ -351,24 +315,25 @@ mod tests {
         )
     }
 
-    fn planned<'p>(m: &Machine<'p>) -> (Vec<ScopedTemporal<'p>>, Plan<'p>) {
-        let props = crate::live::resolve_props(m).unwrap_or_else(|_| panic!("the properties"));
-        let plan = Plan::new(m, &props.temporal)
+    fn planned<'p>(m: &Machine<'p>) -> Plan<'p> {
+        let props = prepare(m)
+            .unwrap_or_else(|_| panic!("the properties"))
+            .props;
+        Plan::new(m, &props.temporal)
             .unwrap_or_else(|_| panic!("the plan"))
-            .expect("a temporal property");
-        (props.temporal, plan)
+            .expect("a temporal property")
     }
 
     #[test]
     fn a_worker_reads_what_the_step_evaluates_until_an_atom_raises() {
         let prog = counter("read");
         let m = machine(&prog);
-        let (temporal, plan) = planned(&m);
+        let plan = planned(&m);
         let fair = plan.fair[0];
         assert_eq!((plan.state.len(), plan.step.len()), (2, 2));
         let (back, bad) = (1 - fair.step, 1 - fair.enabled);
-        let reader = Reader::new(&m, &temporal, &Arc::new(ReadPlan::of(&plan)))
-            .expect("the translation the plan numbers");
+        let reads = Arc::new(ReadPlan::of(&plan));
+        let reader = Reader::new(reads, plan.state.clone(), plan.step.clone());
         let state = |x: i64| -> List<Value> { [Value::Int(x)].as_slice().into() };
 
         let one = state(1);
@@ -393,15 +358,5 @@ mod tests {
         let read = reading.finish();
         assert_eq!(read.source(bad), None);
         assert_eq!(read.step(&read.stutter(), back), None);
-    }
-
-    #[test]
-    fn a_reader_takes_no_translation_but_the_plans() {
-        let prog = counter("plan");
-        let m = machine(&prog);
-        let (temporal, plan) = planned(&m);
-        let read_plan = Arc::new(ReadPlan::of(&plan));
-        assert!(Reader::new(&m, &temporal, &read_plan).is_some());
-        assert!(Reader::new(&m, &temporal[..1], &read_plan).is_none());
     }
 }

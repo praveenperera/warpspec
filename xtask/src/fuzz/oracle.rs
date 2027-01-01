@@ -1178,8 +1178,8 @@ fn leaked_answer<'a>(raw: &'a Value, report: &Report) -> Option<&'a str> {
         // how the check was asked for and ran, and why it stopped
         "tool" | "version" | "schema_version" | "result" | "exit_code" | "mode" | "spec"
         | "cfg" | "backend" | "cpu_backend" | "threads" | "workers_ran" | "parallel_batches"
-        | "device" | "error" | "notes" | "prints" | "gpu_ineligible" | "model" | "runner_log"
-        | "timings" => true,
+        | "device" | "error" | "notes" | "prints" | "gpu_ineligible" | "model" | "compile"
+        | "runner_log" | "timings" => true,
         // how far a compiled search came before a value left its encoding
         "compiled_bfs" | "trace" => stop == Some(StopTag::Kind(StopKind::EncodingOverflow)),
         // a check after the search is shown only where it is what stopped the run, and then
@@ -1714,7 +1714,8 @@ mod tests {
             "stopped_bfs":null, "compiled_bfs":null, "simulation":null, "violation":null,
             "trace":null, "lasso_trace":null, "notes":["Requested backend: CPU (jit)"],
             "prints":["17"], "gpu_ineligible":{"outcome":"cpu_fallback"},
-            "model":"1 words, 1 slots", "cache":null, "checkpoint":null, "runner_log":[],
+            "model":"1 words, 1 slots", "compile":{"outcome":"unsupported","state":{"words":1}},
+            "cache":null, "checkpoint":null, "runner_log":[],
             "runner":null, "auto_widen":null, "timings":{"run_s":0.1},
             "error":{"kind":"runner","reason":"unsupported","message":"no seed","hint":null}
         });

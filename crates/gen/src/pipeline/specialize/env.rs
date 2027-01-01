@@ -9,6 +9,7 @@ use std::rc::Rc;
 use warpspec_abi::FaultStage;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
+use super::super::admission::Decline;
 use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
@@ -167,7 +168,7 @@ impl<'a> LazyArgument<'a> {
     }
 
     pub(super) fn needs_value(&self, spec: &mut Spec) -> bool {
-        if matches!(self.usage.get(), ArgumentUse::MayHaveValue) {
+        if self.may_have_value() {
             return true;
         }
         if spec.loops > self.bound_loop_depth {
@@ -176,13 +177,21 @@ impl<'a> LazyArgument<'a> {
         false
     }
 
+    /// Whether an action in a loop was walked through it before any value read of it
+    pub(super) fn walked_in_loop(&self) -> bool {
+        matches!(self.usage.get(), ArgumentUse::WalkedInLoop)
+    }
+
+    pub(super) fn may_have_value(&self) -> bool {
+        matches!(self.usage.get(), ArgumentUse::MayHaveValue)
+    }
+
     pub(super) fn uncertain<T>() -> super::R<T> {
-        Err(super::Halt::Decline(super::Doubt {
-            trap: None,
-            reason: super::DeclineReason::UnsupportedFeature {
+        Err(super::Halt::Decline(Decline::check(
+            super::DeclineReason::UnsupportedFeature {
                 why: "an action argument evaluated as a value on only some paths".into(),
             },
-        }))
+        )))
     }
 }
 

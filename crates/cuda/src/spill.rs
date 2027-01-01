@@ -12,8 +12,8 @@ use warpspec_store::spill::{Config, Faults, Misses, decode};
 use crate::cset;
 use crate::driver::Buffer;
 use crate::search::{
-    Defer, Gpu, Options, Progress, R, SearchError, Searched, SpillConfig, Totals, Visited, drv_err,
-    finish, pack_u32s,
+    Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable, Totals,
+    drv_err, finish,
 };
 use crate::{Model, ModelMeta, Stop};
 
@@ -22,8 +22,7 @@ struct SpillSymBufs {
     cand_key: Buffer,
     winners: Buffer,
     /// Tracks fingerprints already inserted into the hot tier during multi-batch `seed` levels.
-    seed_seen: std::collections::HashSet<u64>,
-    in_seed: bool,
+    seed_seen: Option<std::collections::HashSet<u64>>,
 }
 
 /// CUDA buffers implementing `warpspec_gpu::spill::SpillDevice`.
@@ -97,12 +96,8 @@ impl SpillDevice for CudaSpill<'_> {
         self.stats.zero()?;
         self.cand_len.zero()?;
 
-        if !seed && let Some(sym) = self.sym.as_mut() {
-            if sym.in_seed {
-                sym.in_seed = false;
-                sym.seed_seen.clear();
-                sym.seed_seen.shrink_to_fit();
-            }
+        if let (Some(sym), false) = (&mut self.sym, seed) {
+            sym.seed_seen = None;
             self.gpu.expand_sym(
                 &self.cur,
                 0,
@@ -112,103 +107,25 @@ impl SpillDevice for CudaSpill<'_> {
                 &sym.cand_key,
                 &self.cand_len,
                 self.cands,
-                Some((&self.set, self.g.nb)),
-                true,
+                SymTable::Compact(&self.set, self.g.nb),
                 &self.stats,
             )?;
-            let st = self.stats.download_prefix(5)?;
-            let n_cand = self.cand_len.download_prefix(1)?[0];
-            let overflowed = n_cand > self.cands
-                || st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
-            if !overflowed && n_cand > 0 {
-                let k = usize::try_from(n_cand)?;
-                let fps = self.fps.download_prefix(k)?;
-                let keys = sym.cand_key.download_prefix(k)?;
-                let winners = warpspec_gpu::symmetry::select_winners(&fps, &keys);
-                let n_win = winners.len();
-                if n_win > 0 {
-                    let packed = pack_u32s(&winners);
-                    if packed.len() > sym.winners.len() {
-                        sym.winners = self.gpu.alloc(packed.len() as u64, 1)?;
-                    }
-                    sym.winners.upload(&packed)?;
-                    self.gpu.sym_commit(
-                        &self.cand,
-                        &self.fps,
-                        &sym.winners,
-                        n_win as u64,
-                        &self.miss,
-                        0,
-                        self.cands,
-                        None,
-                        &self.stats,
-                        Defer::Invariants,
-                    )?;
-                    let at = out.words.len();
-                    out.words.resize(at + n_win * w, 0);
-                    self.miss.download(&mut out.words[at..])?;
-                    out.fps.reserve(n_win);
-                    for &idx in &winners {
-                        out.fps.push(fps[idx as usize]);
-                    }
-                }
-            }
-            return Ok(SpanExpand {
-                n_cand,
-                gen_all: st[0],
-                gen_in: st[1],
-                added: 0,
-                err: st[3],
-                inv: inv_code(st[4]),
-                misses_collected: !overflowed,
-            });
+        } else {
+            self.gpu.expand(
+                Level::Candidates { seed },
+                &self.cur,
+                n,
+                &self.cand,
+                &self.cand_len,
+                self.cands,
+                &self.table,
+                self.slots,
+                &self.stats,
+            )?;
         }
-
-        self.gpu.expand(
-            seed,
-            &self.cur,
-            n,
-            &self.cand,
-            &self.cand_len,
-            self.cands,
-            &self.table,
-            self.slots,
-            &self.stats,
-            None,
-            Defer::Invariants,
-            Visited::Hashed,
-        )?;
         let st = self.stats.download_prefix(5)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];
-        if seed && let Some(sym) = self.sym.as_mut() {
-            sym.in_seed = true;
-            let overflowed = n_cand > self.cands
-                || st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
-            if !overflowed && n_cand > 0 {
-                // `ws_seed` wrote candidates in exact Init order; preserve that order instead
-                // of scrambling via parallel `ws_filter`.
-                self.gpu.fingerprints(&self.cand, n_cand, &self.fps)?;
-                let k = usize::try_from(n_cand)?;
-                let cand_words = self.cand.download_prefix(k * w)?;
-                let cand_fps = self.fps.download_prefix(k)?;
-                for (i, &fp) in cand_fps.iter().enumerate() {
-                    if !sym.seed_seen.contains(&fp) {
-                        out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
-                        out.fps.push(fp);
-                    }
-                }
-            }
-            return Ok(SpanExpand {
-                n_cand,
-                gen_all: st[0],
-                gen_in: st[1],
-                added: st[2],
-                err: st[3],
-                inv: inv_code(st[4]),
-                misses_collected: !overflowed,
-            });
-        }
-        Ok(SpanExpand {
+        let mut span = SpanExpand {
             n_cand,
             gen_all: st[0],
             gen_in: st[1],
@@ -216,7 +133,62 @@ impl SpillDevice for CudaSpill<'_> {
             err: st[3],
             inv: inv_code(st[4]),
             misses_collected: false,
-        })
+        };
+        // Plain spans are filtered separately, after deciding whether to split.
+        let Some(sym) = &mut self.sym else {
+            return Ok(span);
+        };
+        if seed {
+            sym.seed_seen.get_or_insert_default();
+        } else {
+            span.added = 0;
+        }
+        span.misses_collected = n_cand <= self.cands
+            && st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0;
+        if !span.misses_collected || n_cand == 0 {
+            return Ok(span);
+        }
+        let k = usize::try_from(n_cand)?;
+        if let Some(seen) = &sym.seed_seen {
+            // `ws_seed` wrote candidates in exact Init order; preserve that order instead
+            // of scrambling via parallel `ws_filter`.
+            self.gpu.fingerprints(&self.cand, n_cand, &self.fps)?;
+            let cand_words = self.cand.download_prefix(k * w)?;
+            let cand_fps = self.fps.download_prefix(k)?;
+            for (i, &fp) in cand_fps.iter().enumerate() {
+                if !seen.contains(&fp) {
+                    out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
+                    out.fps.push(fp);
+                }
+            }
+        } else {
+            let fps = self.fps.download_prefix(k)?;
+            let keys = sym.cand_key.download_prefix(k)?;
+            let winners = warpspec_gpu::symmetry::select_winners(&fps, &keys);
+            let n_win = winners.len();
+            if n_win > 0 {
+                self.gpu.upload_winners(&mut sym.winners, &winners)?;
+                self.gpu.sym_commit(
+                    &self.cand,
+                    &self.fps,
+                    &sym.winners,
+                    n_win as u64,
+                    &self.miss,
+                    0,
+                    self.cands,
+                    Commit::DeferInvariants,
+                    &self.stats,
+                )?;
+                let at = out.words.len();
+                out.words.resize(at + n_win * w, 0);
+                self.miss.download(&mut out.words[at..])?;
+                out.fps.reserve(n_win);
+                for &idx in &winners {
+                    out.fps.push(fps[idx as usize]);
+                }
+            }
+        }
+        Ok(span)
     }
 
     fn filter_misses(&mut self, n_cand: u64, out: &mut Misses) -> Result<()> {
@@ -264,10 +236,8 @@ impl SpillDevice for CudaSpill<'_> {
     fn insert_batch(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
         let w = self.meta.words;
         let n = (words.len() / w) as u64;
-        if let Some(sym) = self.sym.as_mut()
-            && sym.in_seed
-        {
-            sym.seed_seen.extend(fps.iter().copied());
+        if let Some(seen) = self.sym.as_mut().and_then(|sym| sym.seed_seen.as_mut()) {
+            seen.extend(fps.iter().copied());
         }
         self.cur.upload(words)?;
         self.fstats.zero()?;
@@ -336,8 +306,7 @@ pub(crate) fn run(
         Some(SpillSymBufs {
             cand_key: gpu.alloc(cands, 1)?,
             winners: gpu.alloc(cands.div_ceil(2), 1)?,
-            seed_seen: std::collections::HashSet::new(),
-            in_seed: false,
+            seed_seen: None,
         })
     } else {
         None

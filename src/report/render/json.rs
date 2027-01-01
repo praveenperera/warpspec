@@ -119,30 +119,45 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
         {
             out["error"] = error(v, &resolved.message);
         }
-        if let Verdict::Violated { invariant } = v {
-            out["violation"] = json!({"property":invariant});
-        }
-        if let Verdict::PropertyViolated { kind, property } = v {
-            out["violation"] = json!({"kind":kind.name(),"property":property});
-        }
-        // TLC's second pass over Init reports a false check past the atom's error
-        if let Verdict::InitTemporalError {
-            reported: Some(check),
-            ..
-        } = v
-        {
-            out["violation"] = match check {
-                InitReported::Invariant(name) => json!({"property":name}),
-                InitReported::Property(name) => {
-                    json!({"kind":PropertyKind::Initial.name(),"property":name})
-                }
-            };
-        }
-        if let Verdict::LivenessViolated { property, lasso } = v {
-            out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
-            if *display == TraceDisplay::Shown {
-                out["lasso_trace"] = lasso.json.clone();
+        match v {
+            Verdict::Violated { invariant } => {
+                out["violation"] = json!({"property":invariant});
             }
+            Verdict::PropertyViolated { kind, property } => {
+                out["violation"] = json!({"kind":kind.name(),"property":property});
+            }
+            // TLC's second pass over Init reports a false check past the atom's error
+            Verdict::InitTemporalError {
+                reported: Some(check),
+                ..
+            } => {
+                out["violation"] = match check {
+                    InitReported::Invariant(name) => json!({"property":name}),
+                    InitReported::Property(name) => {
+                        json!({"kind":PropertyKind::Initial.name(),"property":name})
+                    }
+                };
+            }
+            Verdict::LivenessViolated { property, lasso } => {
+                out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
+                if *display == TraceDisplay::Shown {
+                    out["lasso_trace"] = lasso.json.clone();
+                }
+            }
+            Verdict::Passed
+            | Verdict::Deadlock
+            | Verdict::Continued(_)
+            | Verdict::NoNextAction
+            | Verdict::Assumption { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitTemporalError { reported: None, .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::ActionPropertyError { .. } => {}
         }
     }
     match a.check_trace() {

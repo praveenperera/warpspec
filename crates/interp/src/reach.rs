@@ -1,6 +1,9 @@
 //! Which definitions an evaluation can use, and whether the values kept for them can still change
 
-use warpspec_sema::hir::{Expr, ExprKind, OpId};
+use warpspec_sema::hir::{
+    self, BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDef, LetDefinitions, LocalSlot, OpDef,
+    OpId, PathEl,
+};
 use warpspec_tlc_value::order;
 
 use crate::eval::{Fold, Machine, RootEntry};
@@ -13,37 +16,212 @@ pub(crate) fn searched_exprs<'p>(m: &Machine<'p>) -> impl Iterator<Item = &'p Ex
         .chain(m.prog.prop_parts.iter().map(PropPart::expr))
 }
 
+/// Least fixed point of a monotone predicate on mutually recursive definitions.
+pub(crate) fn least(n: usize, holds: impl Fn(usize, &[bool]) -> bool) -> Vec<bool> {
+    let mut known = vec![false; n];
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !known[i] && holds(i, &known) {
+                known[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return known;
+        }
+    }
+}
+
+/// Syntactic occurrence only. Calls visit their arguments, never their definitions.
+pub(crate) fn mentions(e: &Expr, mut test: impl FnMut(&Expr) -> bool) -> bool {
+    fn visit(e: &Expr, test: &mut impl FnMut(&Expr) -> bool) -> bool {
+        if test(e) {
+            return true;
+        }
+        let mut found = false;
+        e.each_child(&mut |child| found = found || visit(child, test));
+        found
+    }
+    visit(e, &mut test)
+}
+
+/// A call and a passed operator both reach the named definition.
+pub(crate) fn callee(e: &Expr) -> Option<OpId> {
+    match e.kind {
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) => Some(id),
+        _ => None,
+    }
+}
+
+pub(crate) fn reaches_expr(e: &Expr, hit: &[bool], test: impl Fn(&Expr) -> bool + Copy) -> bool {
+    mentions(e, |node| {
+        test(node) || callee(node).is_some_and(|id| hit[id.index()])
+    })
+}
+
+/// Which operators reach an expression `test` picks, directly or through one they call or pass on
+pub(crate) fn ops_reaching_expr(ops: &[OpDef], test: impl Fn(&Expr) -> bool) -> Vec<bool> {
+    ops_reach(ops, test)
+}
+
+/// What each operator reaches of what `direct` reads from one expression. Every definition
+/// written in a body counts, and an operator argument counts where it is passed
+pub(crate) fn ops_reach<T: hir::Reached>(ops: &[OpDef], direct: impl Fn(&Expr) -> T) -> Vec<T> {
+    struct Written<F>(F);
+
+    impl<T: hir::Reached, F: Fn(&Expr) -> T> CallHost for Written<F> {
+        type Fact = T;
+
+        fn direct(&self, e: &Expr) -> T {
+            (self.0)(e)
+        }
+
+        fn unknown(&self) -> T {
+            T::default()
+        }
+
+        fn enters(&self, _: OpId) -> bool {
+            true
+        }
+
+        fn lets(&self) -> LetDefinitions {
+            LetDefinitions::Written
+        }
+    }
+
+    CallFacts::of(ops, Written(direct)).into_ops()
+}
+
+/// For a single query, visit only reachable definitions, each at most once.
+/// The worklist keeps recursive calls off the host stack.
+pub(crate) fn roots_reach<'p>(
+    ops: &[OpDef],
+    roots: impl IntoIterator<Item = &'p Expr>,
+    test: impl FnMut(&Expr) -> bool,
+) -> bool {
+    Reached(vec![false; ops.len()]).walk(ops, roots, |_| None, test)
+}
+
+/// Whether a search can observe the TLC runtime, including through a property.
+pub(crate) fn observes_runtime(m: &Machine<'_>) -> bool {
+    roots_reach(
+        m.prog.hir.ops.defs(),
+        searched_exprs(m),
+        |e| matches!(e.kind, ExprKind::Builtin(b, _) if b.impure()),
+    )
+}
+
+/// References visible from the environment outside an expression. A LET definition
+/// carries its own substitution metadata, even when nothing calls it.
+pub(crate) enum ScopedUse<'p> {
+    Outer(LocalSlot),
+    Global(OpId),
+    Definition(&'p LetDef),
+    Builtin(BuiltinId),
+}
+
+/// Visit uses in source order, subtracting frames introduced inside the expression.
+/// Domains and EXCEPT indices are outside the frame their body sees.
+pub(crate) fn any_use<'p>(
+    e: &'p Expr,
+    inner: u32,
+    test: &mut impl FnMut(ScopedUse<'p>) -> bool,
+) -> bool {
+    let mut visit = |child, extra| any_use(child, inner + extra, test);
+    match &e.kind {
+        ExprKind::Lambda(l) => return visit(&l.body, 1),
+        ExprKind::Let(group, body) => {
+            return group.defs.iter().any(|d| {
+                test(ScopedUse::Definition(d))
+                    || any_use(&d.body, inner + 1 + u32::from(!d.params.is_empty()), test)
+            }) || any_use(body, inner + 1, test);
+        }
+        ExprKind::Quant(_, bs, body)
+        | ExprKind::FuncCons(bs, body)
+        | ExprKind::SetMap(body, bs) => {
+            return bs.iter().any(|b| visit(&b.set, 0)) || visit(body, bs.len() as u32);
+        }
+        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
+            return visit(&b.set, 0) || visit(body, 1);
+        }
+        ExprKind::Except(base, updates) => {
+            return visit(base, 0)
+                || updates.iter().any(|(path, x)| {
+                    path.iter().any(|part| match part {
+                        PathEl::Idx(ix) => ix.iter().any(|i| visit(i, 0)),
+                        PathEl::Field(_) => false,
+                    }) || visit(x, 1)
+                });
+        }
+        ExprKind::Local(s) | ExprKind::CallLocal(s, _) if s.depth >= inner => {
+            if test(ScopedUse::Outer(LocalSlot {
+                depth: s.depth - inner,
+                ..*s
+            })) {
+                return true;
+            }
+        }
+        ExprKind::Call(id, _) | ExprKind::OpRef(id) if test(ScopedUse::Global(*id)) => return true,
+        ExprKind::Builtin(b, _) if test(ScopedUse::Builtin(*b)) => return true,
+        _ => {}
+    }
+    let mut found = false;
+    e.each_child(&mut |c| found = found || any_use(c, inner, test));
+    found
+}
+
 /// Definitions by id
 #[derive(Clone, Debug)]
 pub(crate) struct Reached(Vec<bool>);
 
 impl Reached {
+    /// Follow calls and operator arguments. Cache checks also follow a recursive
+    /// function's saved domain, which the entries read through its owner.
+    fn walk<'p>(
+        &mut self,
+        ops: &[OpDef],
+        roots: impl IntoIterator<Item = &'p Expr>,
+        owner: impl Fn(OpId) -> Option<OpId>,
+        mut test: impl FnMut(&Expr) -> bool,
+    ) -> bool {
+        let mut pending: Vec<OpId> = Vec::new();
+        let mut roots = roots.into_iter();
+        loop {
+            let e = if let Some(root) = roots.next() {
+                root
+            } else if let Some(id) = pending.pop() {
+                &ops[id.index()].body
+            } else {
+                return false;
+            };
+            if mentions(e, |node| {
+                let mut next = callee(node);
+                while let Some(id) = next {
+                    if std::mem::replace(&mut self.0[id.index()], true) {
+                        break;
+                    }
+                    pending.push(id);
+                    next = owner(id);
+                }
+                test(node)
+            }) {
+                return true;
+            }
+        }
+    }
+
     /// The definitions evaluating `roots` can use
     pub(crate) fn from<'p>(prog: &Program, roots: impl IntoIterator<Item = &'p Expr>) -> Self {
-        fn visit(e: &Expr, reached: &mut [bool], found: &mut Vec<OpId>) {
-            if let ExprKind::Call(id, _) | ExprKind::OpRef(id) = &e.kind
-                && !std::mem::replace(&mut reached[id.index()], true)
-            {
-                found.push(*id);
-            }
-            e.each_child(&mut |c| visit(c, reached, found));
-        }
         let ops = &prog.hir.ops;
-        let mut reached = vec![false; ops.len()];
-        let mut found = Vec::new();
-        for e in roots {
-            visit(e, &mut reached, &mut found);
-        }
-        while let Some(id) = found.pop() {
-            visit(&ops[id].body, &mut reached, &mut found);
-            // the entries of a recursive function read the domain its owner keeps
-            if let Some(owner) = ops.saved_domain_owner(id)
-                && !std::mem::replace(&mut reached[owner.index()], true)
-            {
-                found.push(owner);
-            }
-        }
-        Self(reached)
+        let mut reached = Self(vec![false; ops.len()]);
+        reached.walk(
+            ops.defs(),
+            roots,
+            |id| ops.saved_domain_owner(id),
+            |_| false,
+        );
+        reached
     }
 
     /// The definitions the search can use

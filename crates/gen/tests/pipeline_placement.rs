@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use warpspec_gen::pipeline::passes::{analyze, specialize};
-use warpspec_gen::pipeline::schema::{Placement, placement};
+use warpspec_gen::pipeline::schema::Placement;
 use warpspec_gen::pipeline::{DeclineReason, VarRepr, Width};
 use warpspec_trace::Val;
 use warpspec_trace::layout::{Lay, Layout, Pos, Ty, Var};
@@ -63,7 +63,7 @@ fn round_trip(
 
 #[test]
 fn singleton_domains_take_no_bits() {
-    let plan = placement(&VarRepr::Tuple(vec![int(0), int(0)]), Width::ZERO).unwrap();
+    let plan = Placement::of(&VarRepr::Tuple(vec![int(0), int(0)]), Width::ZERO, None).unwrap();
     assert_eq!(plan.len(), 2);
     round_trip(&plan, 0, &[(0, 0, 0, 0, 0), (1, 0, 0, 0, 0)], &[(0, 0)]);
 }
@@ -78,7 +78,7 @@ fn nested_records_pad_only_before_a_leaf_that_does_not_fit() {
         ),
         ("c".into(), VarRepr::Bool),
     ]);
-    let plan = placement(&record, Width::ZERO).unwrap();
+    let plan = Placement::of(&record, Width::ZERO, None).unwrap();
     round_trip(
         &plan,
         74,
@@ -99,7 +99,7 @@ fn sequence_length_ends_at_bit_63_and_elements_cross_words() {
         elem: Box::new(int(30)),
         word_bits: Width::new(30),
     };
-    let plan = placement(&seq, Width::new(61)).unwrap();
+    let plan = Placement::of(&seq, Width::new(61), None).unwrap();
     assert_eq!(plan.start(), 61);
     round_trip(
         &plan,
@@ -120,7 +120,7 @@ fn sparse_count_and_members_pad_independently() {
         cap: 4,
         elem: Box::new(int(21)),
     };
-    let plan = placement(&set, Width::new(63)).unwrap();
+    let plan = Placement::of(&set, Width::new(63), None).unwrap();
     round_trip(
         &plan,
         170,
@@ -137,7 +137,7 @@ fn sparse_count_and_members_pad_independently() {
 
 #[test]
 fn exact_word_end_does_not_add_a_trailing_word() {
-    let plan = placement(&VarRepr::Tuple(vec![int(63), int(64)]), Width::ZERO).unwrap();
+    let plan = Placement::of(&VarRepr::Tuple(vec![int(63), int(64)]), Width::ZERO, None).unwrap();
     assert_eq!(Width::new(plan.end().try_into().unwrap()).words_u64(), 2);
     round_trip(
         &plan,
@@ -146,7 +146,7 @@ fn exact_word_end_does_not_add_a_trailing_word() {
         &[(0, 17), (1, 23)],
     );
     assert!(matches!(
-        placement(&int(1), Width::new(u32::MAX)),
+        Placement::of(&int(1), Width::new(u32::MAX), None),
         Err(DeclineReason::LayoutLimit { .. })
     ));
 }
@@ -164,7 +164,7 @@ fn deeply_nested_functions_place_without_memory_blowup() {
             range: Box::new(depth5),
         };
     }
-    let plan = placement(&depth5, Width::ZERO).unwrap();
+    let plan = Placement::of(&depth5, Width::ZERO, None).unwrap();
     let expected_leaves = 65u64.pow(5);
     assert_eq!(plan.len(), expected_leaves);
     assert_eq!(plan.end(), expected_leaves);
@@ -182,14 +182,14 @@ fn deeply_nested_functions_place_without_memory_blowup() {
             1
         )
     );
-    assert_eq!(plan, placement(&depth5, Width::ZERO).unwrap());
+    assert_eq!(plan, Placement::of(&depth5, Width::ZERO, None).unwrap());
 
     let depth6 = VarRepr::Function {
         keys: keys.clone(),
         range: Box::new(depth5),
     };
     assert!(matches!(
-        placement(&depth6, Width::ZERO),
+        Placement::of(&depth6, Width::ZERO, None),
         Err(DeclineReason::LayoutLimit { .. })
     ));
 
@@ -201,9 +201,12 @@ fn deeply_nested_functions_place_without_memory_blowup() {
             range: Box::new(padded),
         };
     }
-    let padded_plan = placement(&padded, Width::ZERO).unwrap();
+    let padded_plan = Placement::of(&padded, Width::ZERO, None).unwrap();
     assert_eq!(padded_plan.len(), expected_leaves);
-    assert_eq!(padded_plan, placement(&padded, Width::ZERO).unwrap());
+    assert_eq!(
+        padded_plan,
+        Placement::of(&padded, Width::ZERO, None).unwrap()
+    );
 }
 
 #[test]
@@ -212,7 +215,7 @@ fn repeated_elements_place_a_billion_slots_without_expansion() {
         cap: 1_000_000_000,
         elem: Box::new(int(3)),
     };
-    let plan = placement(&set, Width::ZERO).unwrap();
+    let plan = Placement::of(&set, Width::ZERO, None).unwrap();
     assert_eq!(plan.len(), 1_000_000_001);
     round_trip(
         &plan,
@@ -285,7 +288,7 @@ fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
     };
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
-    let tuple = placement(&VarRepr::Tuple(vec![int(64), int(0)]), Width::ZERO).unwrap();
+    let tuple = Placement::of(&VarRepr::Tuple(vec![int(64), int(0)]), Width::ZERO, None).unwrap();
     assert_eq!(tuple.end(), 64);
     assert_eq!(Width::new(64).words_u64(), 1);
     let zero = tuple.get(1).unwrap();
@@ -369,75 +372,12 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
             let layout = infer_schema(solved).unwrap();
             let core = verify_core(specialize(layout).unwrap()).unwrap();
             let result = check_fixture_layout(&core, |p| {
-                // keep bit_offset/bit_width/placement at 2 bits while mutating repr to 1 bit
+                // the placement still holds 2 bits
                 p.schema.vars[0].repr = VarRepr::Int {
                     min: 0,
                     max: 1,
                     bits: Width::new(1),
                 };
-            });
-            assert!(matches!(result, Err(LowerError::Internal(_))));
-            Ok(())
-        },
-    )
-    .unwrap();
-}
-
-#[test]
-fn constant_end_span_shift_is_rejected_in_lowering_and_decoder() {
-    use warpspec_gen::pipeline::core_ir::verify_core;
-    use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
-    use warpspec_gen::pipeline::schema::infer_schema;
-    use warpspec_gen::pipeline::{
-        CompileOptions, CompileRequest, CompileTarget, EffectGrant, VarLayout,
-    };
-    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
-
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("SpanShift.tla");
-    let cfg = spec.with_extension("cfg");
-    std::fs::write(
-        &spec,
-        "---- MODULE SpanShift ----\n\
-         VARIABLES a, b\n\
-         Init == a \\in {0, 3} /\\ b \\in {0, 15}\n\
-         Next == UNCHANGED <<a, b>>\n\
-         ====\n",
-    )
-    .unwrap();
-    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
-    startup(
-        &spec,
-        &cfg,
-        RunConfig::recorded(Options::default(), Limits::default()),
-        |outcome| {
-            let StartupOutcome::Ready(ready) = outcome else {
-                panic!("startup stopped")
-            };
-            let snap = ready.snapshot().unwrap();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
-                .unwrap();
-            let solved = analyze(&input, CompileOptions::default()).unwrap();
-            let layout = infer_schema(solved).unwrap();
-            let core = verify_core(specialize(layout).unwrap()).unwrap();
-            let result = check_fixture_layout(&core, |p| {
-                // place b at 0..4 (aliasing a at 0..2), then claim b occupies 2..4 (same end 4)
-                let b = &p.schema.vars[1];
-                let mut aliased = VarLayout::placed(
-                    b.var,
-                    b.name.clone(),
-                    b.sort.clone(),
-                    b.bounds.clone(),
-                    b.repr.clone(),
-                    Width::ZERO,
-                )
-                .unwrap();
-                aliased.bit_offset = Width::new(2);
-                aliased.bit_width = Width::new(2);
-                p.schema.vars[1] = aliased;
             });
             assert!(matches!(result, Err(LowerError::Internal(_))));
             Ok(())

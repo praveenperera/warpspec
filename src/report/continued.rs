@@ -79,7 +79,13 @@ fn fields(f: &ContinueFailure) -> (&'static str, Option<&str>) {
                 NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
                 NextCause::Composed => "composed_evaluation",
                 NextCause::Incomplete => "incomplete_successor",
-                _ => "next_evaluation",
+                NextCause::Eval
+                | NextCause::Module
+                | NextCause::Overflow
+                | NextCause::ConstraintNotBoolean(_)
+                | NextCause::ConstraintEval(_)
+                | NextCause::ConstraintModule(_)
+                | NextCause::ConstraintOverflow(_) => "next_evaluation",
             },
             action.as_deref(),
         ),
@@ -120,39 +126,57 @@ pub(super) fn json(
     };
     out["trace"] = trace(f);
     let (kind, name) = fields(f);
-    match rank(f) {
-        ReportRank::Violation => out["violation"] = json!({"property":name}),
-        ReportRank::Deadlock => {}
-        ReportRank::Generation if matches!(f.kind, K::NextError { .. }) => {
-            out["error"] =
-                json!({"kind":kind,"action":name,"invariant":null,"message":message,"hint":null})
+    match &f.kind {
+        K::Invariant(_) => out["violation"] = json!({"property":name}),
+        K::Deadlock => {}
+        K::NextError { .. } => out["error"] = next_error(kind, name, message),
+        K::InvariantError { .. } | K::InitError { .. } | K::InitIncomplete { .. } => {
+            out["error"] = json!({"kind":kind,"invariant":name,"message":message,"hint":null});
         }
-        _ => out["error"] = json!({"kind":kind,"invariant":name,"message":message,"hint":null}),
     }
     if search == Search::Stopped {
-        let names: Vec<_> = items
-            .iter()
-            .filter_map(|v| {
-                if let K::Invariant(n) = &v.kind {
-                    Some(n)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        out["invariants_before_stop"] = json!(names);
-        if matches!(f.kind, K::Deadlock)
-            && let Some(e) = items.iter().find(|v| matches!(v.kind, K::NextError { .. }))
-            && let K::NextError { message, .. } = &e.kind
-        {
-            let (kind, action) = fields(e);
-            out["error_before_stop"] = json!({"kind":kind,"action":action,"invariant":null,"message":message.to_string(),"hint":null});
-        }
+        let names = items.iter().filter_map(|v| match &v.kind {
+            K::Invariant(name) => Some(name),
+            K::InvariantError { .. }
+            | K::NextError { .. }
+            | K::InitError { .. }
+            | K::InitIncomplete { .. }
+            | K::Deadlock => None,
+        });
+        out["invariants_before_stop"] = json!(names.collect::<Vec<_>>());
     }
-    if matches!(f.kind, K::Deadlock | K::NextError { .. }) {
-        out["failures_before_stop"] = list();
-    } else {
-        out["violations"] = list();
+    match &f.kind {
+        // a deadlock outranks the step error it follows, which the report keeps beside it
+        K::Deadlock => {
+            if search == Search::Stopped
+                && let Some((before, message)) = items.iter().find_map(step_error)
+            {
+                let (kind, action) = fields(before);
+                out["error_before_stop"] = next_error(kind, action, &message);
+            }
+            out["failures_before_stop"] = list();
+        }
+        K::NextError { .. } => out["failures_before_stop"] = list(),
+        K::Invariant(_)
+        | K::InvariantError { .. }
+        | K::InitError { .. }
+        | K::InitIncomplete { .. } => out["violations"] = list(),
+    }
+}
+
+fn next_error(kind: &str, action: Option<&str>, message: &str) -> Value {
+    json!({"kind":kind,"action":action,"invariant":null,"message":message,"hint":null})
+}
+
+/// `f` with its message where a step raised it
+fn step_error(f: &ContinueFailure) -> Option<(&ContinueFailure, String)> {
+    match &f.kind {
+        K::NextError { message, .. } => Some((f, message.to_string())),
+        K::Invariant(_)
+        | K::InvariantError { .. }
+        | K::InitError { .. }
+        | K::InitIncomplete { .. }
+        | K::Deadlock => None,
     }
 }
 

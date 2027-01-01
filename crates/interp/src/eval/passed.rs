@@ -245,7 +245,7 @@ mod tests {
     use crate::eval::context::St;
     use crate::eval::stack_for;
     use crate::load::{LoadMode, Options, Program, load};
-    use crate::startup::run_startup;
+    use crate::startup::{StartupMode, run_startup};
     use crate::value::Cutoff;
     use crate::{Recorded, capability};
 
@@ -289,7 +289,7 @@ mod tests {
             Default::default(),
             stack_for(None),
         );
-        run_startup(&m, &mut Vec::new()).expect("startup");
+        run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
         m
     }
 

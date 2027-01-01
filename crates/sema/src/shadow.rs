@@ -1,9 +1,17 @@
 //! Shared module ownership and built-in identity checks.
 //!
-//! Both the loader (`warpspec-syntax`) and the evaluators (`warpspec-gen`, `warpspec-interp`)
-//! must agree on every module: a local copy of a standard or proof module is either the
+//! The loader (`warpspec-syntax`) and every engine must agree on each module, which
+//! [`ModuleResolutions`] decides once from the loaded files: a local copy of a standard or proof module is either the
 //! built-in text (per [`warpspec_syntax::same_module_text`], where only comments and layout
 //! that moves no token may differ) or refused — never silently replaced by the built-in.
+
+mod resolution;
+
+use resolution::JavaModules;
+pub use resolution::{
+    BuiltInText, Evaluation, JavaBinding, ModuleRefusal, ModuleResolution, ModuleResolutions,
+    POSSIBLE_MODULE, is_native_op,
+};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -63,7 +71,7 @@ pub const PROOF_OR_REALS: &[&str] = &[
 ];
 
 /// Operators of the modules in [`STANDARD`] evaluated natively rather than from source.
-pub const STANDARD_OPS: &[&str] = &[
+const STANDARD_OPS: &[&str] = &[
     "Nat",
     "Int",
     "Real",
@@ -109,7 +117,7 @@ pub fn is_proof_module(name: &str) -> bool {
     PROOF.contains(&name)
 }
 
-/// Whether `name` is one of [`STANDARD_OPS`].
+/// Whether `name` is one of `STANDARD_OPS`.
 #[inline]
 pub fn is_standard_op(name: &str) -> bool {
     STANDARD_OPS.contains(&name)
@@ -172,15 +180,7 @@ pub const TLC_TRACE_MODULE: &str = "_TLCTrace";
 pub fn shadowed_tlc_trace(loaded: &[SourceFile]) -> Option<&Path> {
     let trace = loaded.iter().find(|f| &*f.name == TLC_TRACE_MODULE)?;
     let path = trace.path.as_deref()?;
-    let built_in = [
-        warpspec_syntax::standard_source(TLC_TRACE_MODULE),
-        warpspec_modules::source(TLC_TRACE_MODULE),
-    ];
-    let matches = built_in
-        .into_iter()
-        .flatten()
-        .any(|src| same_module_text(src, &trace.text));
-    (!matches).then_some(path)
+    (!holds_built_in_text(trace, warpspec_modules::source)).then_some(path)
 }
 
 /// Whether `name` is a non-standard bundled module with Java overrides in TLC/CommunityModules.
@@ -203,6 +203,26 @@ pub fn may_be_java_method(module: &str, name: &str) -> bool {
     is_java_bundled(module)
         && (!has_listed_java_methods(module)
             || crate::overrides::JavaOverride::lookup(module, name).is_some_and(|id| id.direct()))
+}
+
+/// The texts built in under `name`. `Bags` has two: the bundled one extends `TLC`, and SANY's
+/// does not
+fn built_in_texts(
+    name: &str,
+    bundled_source: impl Fn(&str) -> Option<&'static str>,
+) -> [Option<&'static str>; 2] {
+    [bundled_source(name), warpspec_syntax::standard_source(name)]
+}
+
+/// Whether `file` holds a text built in under its module's name
+fn holds_built_in_text(
+    file: &SourceFile,
+    bundled_source: impl Fn(&str) -> Option<&'static str>,
+) -> bool {
+    built_in_texts(&file.name, bundled_source)
+        .into_iter()
+        .flatten()
+        .any(|text| same_module_text(text, &file.text))
 }
 
 /// Whether TLC's Java class for `file`'s module has nothing to override in it: the module
@@ -230,10 +250,7 @@ pub fn source_only_copy(
     !is_standard_module(name)
         && is_java_bundled(name)
         && has_listed_java_methods(name)
-        && ![bundled_source(name), warpspec_syntax::standard_source(name)]
-            .into_iter()
-            .flatten()
-            .any(|b| same_module_text(b, &file.text))
+        && !holds_built_in_text(file, bundled_source)
         && defines_no_java_method(file)
 }
 
@@ -245,62 +262,15 @@ pub fn source_only_copy(
 /// matching TLC, as is a copy defining none of the operators TLC computes in Java
 /// ([`source_only_copy`]). A standalone module consisting only of native operators needs no
 /// TLA+ bodies
-pub fn modified_java_bundled_in<'a>(
-    files: &'a [SourceFile],
+pub fn modified_java_bundled_in(
+    files: &[SourceFile],
     bundled_source: impl Fn(&str) -> Option<&'static str>,
     native: impl Fn(&str, &str) -> bool,
-) -> Option<(&'a str, &'a str)> {
-    use std::collections::{HashMap, HashSet};
-
-    let by_name: HashMap<&str, &'a SourceFile> = files.iter().map(|f| (&*f.name, f)).collect();
-    for owner in files {
-        let owner_name = &*owner.name;
-        if is_standard_module(owner_name) || !is_java_bundled(owner_name) {
-            continue;
-        }
-        // a Java class can exist without any bundled TLA+ module
-        let class_only = bundled_source(owner_name).is_none()
-            && warpspec_syntax::standard_source(owner_name).is_none();
-        if (class_only || source_only_copy(owner, &bundled_source)) && defines_no_java_method(owner)
-        {
-            continue;
-        }
-        if owner.module.extends.is_empty()
-            && owner.module.instantiated.is_empty()
-            && owner
-                .module
-                .units
-                .iter()
-                .all(|unit| matches!(unit, Unit::Def(def) if native(owner_name, &def.name.name)))
-        {
-            continue;
-        }
-        let mut visited = HashSet::new();
-        let mut queue = vec![owner_name];
-        while let Some(cur) = queue.pop() {
-            if !visited.insert(cur) || is_standard_module(cur) {
-                continue;
-            }
-            let Some(file) = by_name.get(cur).copied() else {
-                continue;
-            };
-            // `Bags` exists in both `warpspec_modules` (with `EXTENDS TLC`) and SANY's stdlib
-            let matches_builtin = [bundled_source(cur), warpspec_syntax::standard_source(cur)]
-                .into_iter()
-                .flatten()
-                .any(|b| same_module_text(b, &file.text));
-            if !matches_builtin {
-                return Some((owner_name, &file.name));
-            }
-            for ext in &file.module.extends {
-                queue.push(&ext.name);
-            }
-            for inst in &file.module.instantiated {
-                queue.push(&inst.name);
-            }
-        }
-    }
-    None
+) -> Option<(&str, &str)> {
+    let modules = JavaModules::new(files, bundled_source, native);
+    files
+        .iter()
+        .find_map(|owner| Some((&*owner.name, modules.changed_dependency(owner)?)))
 }
 
 /// Checks whether any loaded module in `files` has a local Java override class
@@ -358,18 +328,6 @@ pub fn check_user_module_overrides(
         }
     }
     Ok(absent_paths)
-}
-
-/// Checks whether any loaded module in `files` has a local Java override class
-/// (`<Module>.class`) or `tlc2/overrides/TLCOverrides.class` in `search_dirs` (or beside
-/// any loaded module's `.tla` file), which TLC's `TLAClass.loadClass` loads in place of
-/// TLA+ operator definitions. Returns `Some((module_or_class, class_path))` for the first
-/// local `.class` override found.
-pub fn user_module_override(
-    files: &[SourceFile],
-    search_dirs: &[PathBuf],
-) -> Option<(String, PathBuf)> {
-    check_user_module_overrides(files, search_dirs).err()
 }
 
 /// What an evaluator does with a module the spec loads, decided once from its source.
@@ -431,12 +389,7 @@ impl Loaded {
             return Self::Lowered;
         }
         let proof = is_proof_module(name);
-        let builtin = if proof {
-            warpspec_modules::source(name)
-        } else {
-            warpspec_syntax::standard_source(name)
-        };
-        if builtin.is_some_and(|b| same_module_text(b, &file.text)) {
+        if holds_built_in_text(file, warpspec_modules::source) {
             return Self::BuiltIn;
         }
         let why = if proof {
@@ -538,182 +491,4 @@ impl fmt::Display for Ignored {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use warpspec_syntax::{Library, check_file};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    fn checked_file(name: &str, text: &str) -> SourceFile {
-        let dir = std::env::temp_dir().join(format!(
-            "warpspec-sema-shadow-{}-{}-{name}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{name}.tla"));
-        std::fs::write(&path, text).unwrap();
-        let lib = Library::default();
-        let checked = check_file(&path, &lib);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(checked.accepted(), "{:?}", checked.errors());
-        checked.sources().last().expect("root source").clone()
-    }
-
-    #[test]
-    fn unmodified_standard_module_with_comment_diff_is_builtin() {
-        let src = warpspec_syntax::standard_source("Naturals").expect("Naturals built-in");
-        let commented = format!("\\* extra comment\n{src}");
-        assert!(same_module_text(src, &commented));
-        let file = checked_file("Naturals", &commented);
-        assert!(matches!(Loaded::of(&file, |_| false), Loaded::BuiltIn));
-    }
-
-    #[test]
-    fn modified_standard_module_is_refused() {
-        let file = checked_file("Naturals", "---- MODULE Naturals ----\nExtra == 1\n====\n");
-        assert!(matches!(Loaded::of(&file, |_| false), Loaded::Ignored(_)));
-    }
-
-    #[test]
-    fn modified_proof_module_with_assume_or_shadow_is_refused() {
-        let ok = checked_file("TLAPS", "---- MODULE TLAPS ----\nHelper == TRUE\n====\n");
-        assert!(matches!(Loaded::of(&ok, |_| false), Loaded::Theorems));
-
-        let with_assume = checked_file("TLAPS", "---- MODULE TLAPS ----\nASSUME TRUE\n====\n");
-        assert!(matches!(
-            Loaded::of(&with_assume, |_| false),
-            Loaded::Ignored(_)
-        ));
-
-        let shadowing = checked_file("TLAPS", "---- MODULE TLAPS ----\nHead(s) == s\n====\n");
-        assert!(matches!(
-            Loaded::of(&shadowing, |_| false),
-            Loaded::Ignored(_)
-        ));
-    }
-
-    #[test]
-    fn modified_java_bundled_in_allows_pure_tla_and_refuses_java_or_dependency() {
-        let dir = std::env::temp_dir().join(format!(
-            "warpspec-sema-shadow-bundled-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let lib = warpspec_modules::all()
-            .fold(Library::default(), |lib, (n, src)| lib.with_module(n, src));
-
-        // pure-TLA+ local Relation.tla imported only by user code is allowed
-        let rel_dir = dir.join("rel");
-        let _ = std::fs::create_dir_all(&rel_dir);
-        std::fs::write(
-            rel_dir.join("Relation.tla"),
-            "---- MODULE Relation ----\nMyRel(x) == x\n====\n",
-        )
-        .unwrap();
-        let user_path = rel_dir.join("User.tla");
-        std::fs::write(
-            &user_path,
-            "---- MODULE User ----\nEXTENDS Relation\nOk == MyRel(1) = 1\n====\n",
-        )
-        .unwrap();
-        let checked = check_file(&user_path, &lib);
-        assert!(checked.accepted(), "{:?}", checked.errors());
-        assert_eq!(
-            modified_java_bundled_in(checked.sources(), warpspec_modules::source, |_, _| false),
-            None
-        );
-
-        // a Bitwise defining only an infix TLC has no method for is read as written, and one
-        // defining the method `And` is refused
-        for (name, body, want) in [
-            ("infix", "a & b == 42", None),
-            (
-                "method",
-                "And(a, b, n, m) == 42",
-                Some(("Bitwise", "Bitwise")),
-            ),
-        ] {
-            let bit_dir = dir.join(name);
-            let _ = std::fs::create_dir_all(&bit_dir);
-            std::fs::write(
-                bit_dir.join("Bitwise.tla"),
-                format!("---- MODULE Bitwise ----\n{body}\n====\n"),
-            )
-            .unwrap();
-            let user = bit_dir.join("BitUser.tla");
-            std::fs::write(
-                &user,
-                "---- MODULE BitUser ----\nEXTENDS Bitwise\nOk == TRUE\n====\n",
-            )
-            .unwrap();
-            let checked = check_file(&user, &lib);
-            assert!(checked.accepted(), "{:?}", checked.errors());
-            assert_eq!(
-                modified_java_bundled_in(checked.sources(), warpspec_modules::source, |_, _| false),
-                want,
-                "{name}"
-            );
-        }
-
-        // modified Folds.tla depended on by bundled Functions.tla (JAVA_BUNDLED) is refused
-        let fold_dir = dir.join("fold");
-        let _ = std::fs::create_dir_all(&fold_dir);
-        std::fs::write(
-            fold_dir.join("Folds.tla"),
-            "---- MODULE Folds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n",
-        )
-        .unwrap();
-        let fn_user = fold_dir.join("FnUser.tla");
-        std::fs::write(
-            &fn_user,
-            "---- MODULE FnUser ----\nEXTENDS Integers, Functions\nOk == FoldFunction(+, 0, <<1>>) = 0\n====\n",
-        )
-        .unwrap();
-        let checked = check_file(&fn_user, &lib);
-        assert!(checked.accepted(), "{:?}", checked.errors());
-        assert_eq!(
-            modified_java_bundled_in(checked.sources(), warpspec_modules::source, |_, _| false),
-            Some(("Functions", "Folds"))
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_local_tlc_trace_is_judged_by_the_text_that_was_loaded() {
-        let builtin = warpspec_syntax::standard_source(TLC_TRACE_MODULE).unwrap();
-        // `checked_file` removes the file, so only the loaded text can answer
-        let same = checked_file(TLC_TRACE_MODULE, &format!("\\* a comment\n{builtin}"));
-        assert_eq!(shadowed_tlc_trace(std::slice::from_ref(&same)), None);
-        let other = checked_file(
-            TLC_TRACE_MODULE,
-            "---- MODULE _TLCTrace ----\nExtra == 1\n====\n",
-        );
-        assert!(!other.path.as_ref().unwrap().exists());
-        assert_eq!(
-            shadowed_tlc_trace(std::slice::from_ref(&other)),
-            other.path.as_deref()
-        );
-        // the built-in module has no file to shadow it
-        let user = checked_file("User", "---- MODULE User ----\nEXTENDS _TLCTrace\n====\n");
-        assert_eq!(shadowed_tlc_trace(&[user]), None);
-    }
-
-    #[test]
-    fn may_be_java_method_distinguishes_overrides_from_pure_ops() {
-        // non-bundled modules never have bundled Java overrides
-        assert!(!may_be_java_method("UserModule", "Op"));
-        // direct Java methods in listed bundled modules return true
-        assert!(may_be_java_method("BagsExt", "FoldBag"));
-        assert!(may_be_java_method("Bitwise", "And"));
-        // pure-TLA+ operators and wrapper-only symbols in listed bundled modules return false
-        assert!(!may_be_java_method("Bitwise", "Op"));
-        assert!(!may_be_java_method("Bitwise", "&"));
-        assert!(!may_be_java_method("SequencesExt", "Last"));
-        // unlisted bundled modules conservatively return true for any operator
-        assert!(may_be_java_method("CommunityModules", "Anything"));
-    }
-}
+mod tests;

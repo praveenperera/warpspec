@@ -510,3 +510,219 @@ fn fault_kind_trap_round_trip() {
     );
     kani::cover!(FaultKind::from_code(code).is_none() && (code & FAULT_TRAP_MASK) != 0);
 }
+
+mod ordered {
+    use super::*;
+    use crate::FaultKind;
+    use crate::packed::PrunedCodes;
+    use crate::search_counts::VisitEnd;
+
+    #[derive(Clone, Copy)]
+    struct Slot {
+        parent: u64,
+        build: BuildOutcome,
+        count: u32,
+        tag: Option<u32>,
+        code: u32,
+    }
+
+    fn slot() -> Slot {
+        Slot {
+            parent: kani::any::<u64>() % 2,
+            build: if kani::any() {
+                BuildOutcome::Intermediate
+            } else {
+                outcome(kani::any::<u32>() % 4)
+            },
+            count: kani::any(),
+            tag: kani::any::<bool>().then_some(kani::any()),
+            code: kani::any(),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        Fault(u32, u64),
+        Pruned(u32),
+    }
+
+    #[derive(Default)]
+    struct Batch {
+        copies: [u64; 2],
+        pruned: [u64; 2],
+        inserted: u64,
+        first: Option<(u64, Stop)>,
+    }
+
+    fn consume(slots: &[Slot], declared: usize) -> Option<Batch> {
+        if slots.len() != declared {
+            return None;
+        }
+        let mut batch = Batch::default();
+        for (i, s) in slots.iter().enumerate() {
+            let p = s.parent as usize;
+            let rank = s.parent * 3 + i as u64;
+            let b = packed::decode_build(packed::pack_build(s.build, s.count));
+            batch.copies[p] += u64::from(b.copies);
+            if matches!(
+                b.outcome,
+                BuildOutcome::Disabled | BuildOutcome::Intermediate
+            ) {
+                if s.tag.is_some() || s.code != 0 {
+                    return None;
+                }
+                continue;
+            }
+            let step = StepEvent::from_u32(s.tag?)?;
+            let mut stop = None;
+            if b.stops_search() {
+                if step != StepEvent::Overflow {
+                    return None;
+                }
+                let code = if b.outcome == BuildOutcome::Overflow {
+                    FaultKind::from_code(s.code)?.to_code()
+                } else if s.code == 0 {
+                    0
+                } else {
+                    return None;
+                };
+                stop = Some(Stop::Fault(code, b.overflow_site(rank + 1)));
+            } else if b.outcome == BuildOutcome::Constrained {
+                batch.pruned[p] += u64::from(b.copies);
+                match step {
+                    StepEvent::Constrained if s.code == 0 => {}
+                    StepEvent::Pruned if s.code >> 31 == 0 => {
+                        PrunedCodes::CANONICAL.decode_pruned(s.code)?;
+                        stop = Some(Stop::Pruned(s.code));
+                    }
+                    _ => return None,
+                }
+            } else if step == StepEvent::Kept && s.code == 0 {
+                batch.inserted += 1;
+            } else {
+                return None;
+            }
+            if let Some(reason) = stop
+                && batch.first.is_none_or(|(at, _)| rank < at)
+            {
+                batch.first = Some((rank, reason));
+            }
+        }
+        Some(batch)
+    }
+
+    fn valid_prune(code: u32) -> bool {
+        let detail = (code >> 23) & 15;
+        let flags = code >> 29;
+        code == 1 << 27
+            || (code & 0x8800_0000 == 0
+                && code & 0x007f_ffff != 0
+                && (detail == 0
+                    || (flags == 1 && detail <= 9)
+                    || (flags == 2 && code & (1 << 28) != 0 && (13..=15).contains(&detail))))
+    }
+
+    fn valid_fault(code: u32) -> bool {
+        let cause = code & !12;
+        code & 12 != 12
+            && (matches!(cause, 1 | 2 | 3 | 18 | 34 | 66)
+                || (cause & 255 == 1 && (1..=9).contains(&(cause >> 8))))
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn ordered_events() {
+        let slots = [slot(), slot(), slot()];
+        let n = kani::any::<usize>() % 4;
+        let declared: usize = kani::any();
+        let slots = &slots[..n];
+        let actual = consume(slots, declared);
+        let mut valid = n == declared;
+        let mut copies = [0u128; 2];
+        let mut pruned = [0u128; 2];
+        let mut discoveries = 0u128;
+        let mut first = None;
+        for parent in 0..2 {
+            for (i, s) in slots.iter().enumerate() {
+                if s.parent != parent as u64 {
+                    continue;
+                }
+                if s.build == BuildOutcome::Disabled {
+                    valid &= s.tag.is_none() && s.code == 0;
+                    continue;
+                }
+                let rank = (3 * parent + i) as u64;
+                let sentinel = s.count == 0 || s.count >= 1 << 30;
+                let count = if sentinel { 1 } else { u128::from(s.count) };
+                copies[parent] += count;
+                let stop = if s.build == BuildOutcome::Overflow {
+                    valid &= s.tag == Some(2) && valid_fault(s.code);
+                    Some(Stop::Fault(s.code, rank + 1))
+                } else if sentinel {
+                    valid &= s.tag == Some(2) && s.code == 0;
+                    Some(Stop::Fault(0, u64::MAX - 2))
+                } else if s.build == BuildOutcome::Intermediate {
+                    valid &= s.tag.is_none() && s.code == 0;
+                    None
+                } else if s.build == BuildOutcome::Built {
+                    valid &= s.tag == Some(0) && s.code == 0;
+                    discoveries += 1;
+                    None
+                } else {
+                    pruned[parent] += count;
+                    if s.code == 0 {
+                        valid &= s.tag == Some(1);
+                        None
+                    } else {
+                        valid &= s.tag == Some(3) && valid_prune(s.code);
+                        Some(Stop::Pruned(s.code))
+                    }
+                };
+                if first.is_none() {
+                    first = stop.map(|reason| (rank, reason));
+                }
+            }
+        }
+        let pass = actual.as_ref().is_some_and(|b| b.first.is_none());
+        assert!(pass == (valid && first.is_none()));
+        assert!(actual.is_some() == valid);
+        kani::cover!(!pass && n > declared);
+        kani::cover!(!pass && n < declared);
+        kani::cover!(!valid && n == declared && n == 3);
+        kani::cover!(!pass && n == 1 && declared == 1 && slots[0].tag == Some(4));
+        if let Some(b) = actual {
+            assert!(b.first == first);
+            for p in 0..2 {
+                assert!(u128::from(b.copies[p]) == copies[p]);
+                assert!(u128::from(b.pruned[p]) == pruned[p]);
+            }
+            let delta = ExpansionDelta::from_visit(
+                b.copies[0] + b.copies[1],
+                0,
+                b.inserted,
+                VisitEnd::Settled,
+            )
+            .unwrap();
+            assert!(u128::from(delta.generated) == copies[0] + copies[1]);
+            assert!(u128::from(delta.inserted) == discoveries && delta.enqueued == delta.inserted);
+            kani::cover!(pass && n == 0);
+            kani::cover!(pass && n == 1 && slots[0].build == BuildOutcome::Intermediate);
+            kani::cover!(
+                first == Some((0, Stop::Fault(0, FORK_SITE)))
+                    && slots[0].build == BuildOutcome::Intermediate
+            );
+            kani::cover!(pass && n == 3 && copies[0] == 1 && pruned[1] == (1 << 30) - 1);
+            kani::cover!(first == Some((0, Stop::Pruned(1 << 27))));
+            kani::cover!(
+                first == Some((0, Stop::Fault(0, FORK_SITE))) && slots[0].count == 1 << 30
+            );
+            kani::cover!(first == Some((0, Stop::Fault(1, 1))) && slots[0].count == 0);
+            kani::cover!(
+                n == 3
+                    && slots[0].parent == 1
+                    && slots[0].build == BuildOutcome::Overflow
+                    && first == Some((1, Stop::Pruned(1)))
+            );
+        }
+    }
+}

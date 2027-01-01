@@ -4,7 +4,8 @@
 use warpspec_trace::layout::{Field, Lay, Map, Pos, READER_SOURCE, Ty};
 use warpspec_trace::{Layout, Val};
 
-use super::{R, rust_str_lit};
+use super::R;
+use super::literal::rust_str_lit;
 
 /// Embed the checked layout without making a standalone model depend on serde or the host
 pub(super) fn decoders(layout: &Layout, handles: bool) -> R<String> {

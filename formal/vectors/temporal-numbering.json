@@ -1,0 +1,21 @@
+{
+  "numbering": [
+    {"name": "nothing read", "atom_guard": [0, null], "state_order": [], "step_order": [], "step_guards": []},
+    {"name": "folded fairness leaves no guard", "atom_guard": [0, 1, null], "state_order": [1, 2], "step_order": [1, 2], "step_guards": [0, null]},
+    {"name": "a guard after the atoms of the checks", "atom_guard": [null, null, null, 7], "state_order": [0, 1, 2, 7], "step_order": [3], "step_guards": [3]},
+    {"name": "dropped atoms shift every number", "atom_guard": [null, null, null, null, 9], "state_order": [9], "step_order": [4], "step_guards": [0]},
+    {"name": "two steps share a guard", "atom_guard": [3, null, 3], "state_order": [0, 3], "step_order": [0, 1, 2], "step_guards": [1, null, 1]},
+    {"name": "guards in the other order than their steps", "atom_guard": [6, 2], "state_order": [2, 6], "step_order": [0, 1], "step_guards": [1, 0]}
+  ],
+  "weak_fairness_check": [
+    {"enabled": false, "step": false, "check": false},
+    {"enabled": false, "step": true, "check": false},
+    {"enabled": false, "step": "fault", "check": false},
+    {"enabled": true, "step": false, "check": true},
+    {"enabled": true, "step": true, "check": false},
+    {"enabled": true, "step": "fault", "check": "fault"},
+    {"enabled": "fault", "step": false, "check": "fault"},
+    {"enabled": "fault", "step": true, "check": "fault"},
+    {"enabled": "fault", "step": "fault", "check": "fault"}
+  ]
+}

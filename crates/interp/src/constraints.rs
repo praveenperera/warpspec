@@ -76,7 +76,7 @@ pub(crate) enum Asked {
 }
 
 /// The places startup kept in one [`WrittenField`], in the order TLC asks them
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq)]
 struct ActiveField {
     at: Vec<usize>,
     /// How many of them the cfg names, all before the tracking ones
@@ -114,6 +114,7 @@ impl ActiveField {
 
 /// The constraints startup kept as definitions. It holds places in the frozen program rather
 /// than expressions, so every thread of a run shares the one decision
+#[derive(Debug, PartialEq)]
 pub(crate) struct ActiveConstraints {
     state: ActiveField,
     action: ActiveField,

@@ -15,13 +15,14 @@ use std::cmp::Ordering;
 
 use super::checked::CheckError;
 pub use super::checked::FunctionParts;
-use super::order::{Fcn, Key, Probe, cmp_key, cmp_proven};
+use super::order::{Collection, Fcn, Key, Probe, cmp_key, cmp_proven};
 use super::{
     Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpErrorClass, OpFault,
     Read, SortId, Store, to_tlc_string,
 };
 use crate::error::{Refusal, ResourceStop};
-use crate::kind::MAX_SUBSET_BASE;
+use crate::kind::{MAX_SUBSET_BASE, Top};
+use crate::operation::GraphDomain;
 use crate::text::str_lit;
 
 /// An error an operator may return: TLC's error, this core's decline or the store's stop
@@ -444,72 +445,57 @@ pub fn mem<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
     if xs.is_empty() {
         return Ok(false);
     }
-    let probe = Probe::for_set(s, "test membership of", x, set).map_err(checked::<E>)?;
+    let probe =
+        Probe::check(s, "test membership of", x, Collection::Set(set)).map_err(checked::<E>)?;
     Ok(probe.search(xs.len(), |i| s.child(&xs[i])).is_ok())
 }
 
-/// Which members a merge of two sorted sets keeps: those of only the first, of only the
-/// second, and of both
-struct Keep {
-    first: bool,
-    second: bool,
-    both: bool,
+#[derive(Clone, Copy, PartialEq)]
+enum Merge {
+    Union,
+    Intersection,
+    Difference,
 }
 
 fn merge<'s, S: Build + ?Sized, E: OpErr>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
-    op: &'static str,
-    keep: Keep,
+    operation: Merge,
 ) -> Result<S::Child, E> {
+    let op = match operation {
+        Merge::Union => "\\cup",
+        Merge::Intersection => "\\cap",
+        Merge::Difference => "\\",
+    };
     let (xs, ys) = (set_members(s, a, op)?, set_members(s, b, op)?);
     if !xs.is_empty() && !ys.is_empty() {
         // every member of one is compared with members of the other
         super::ComparablePair::new(s, op, a, b).map_err(checked::<E>)?;
     }
     let mut out = Vec::with_capacity(xs.len() + ys.len());
-    // whether the result is `a`: every member of `a` kept and none only of `b`
-    let mut is_a = true;
     let (mut i, mut j) = (0, 0);
     while i < xs.len() && j < ys.len() {
-        match cmp_proven(s, s.child(&xs[i]), s.child(&ys[j])) {
-            Ordering::Less => {
-                if keep.first {
-                    out.push(xs[i].clone());
-                } else {
-                    is_a = false;
-                }
-                i += 1;
-            }
-            Ordering::Greater => {
-                if keep.second {
-                    out.push(ys[j].clone());
-                    is_a = false;
-                }
-                j += 1;
-            }
-            Ordering::Equal => {
-                if keep.both {
-                    out.push(xs[i].clone());
-                } else {
-                    is_a = false;
-                }
-                i += 1;
-                j += 1;
-            }
+        let order = cmp_proven(s, s.child(&xs[i]), s.child(&ys[j]));
+        match (operation, order) {
+            (Merge::Union, Ordering::Greater) => out.push(ys[j].clone()),
+            (Merge::Union, Ordering::Less | Ordering::Equal)
+            | (Merge::Intersection, Ordering::Equal)
+            | (Merge::Difference, Ordering::Less) => out.push(xs[i].clone()),
+            (Merge::Intersection, Ordering::Less | Ordering::Greater)
+            | (Merge::Difference, Ordering::Equal | Ordering::Greater) => {}
         }
+        i += usize::from(order != Ordering::Greater);
+        j += usize::from(order != Ordering::Less);
     }
-    if keep.first {
+    if operation != Merge::Intersection {
         out.extend_from_slice(&xs[i..]);
-    } else if i < xs.len() {
-        is_a = false;
     }
-    if keep.second && j < ys.len() {
+    if operation == Merge::Union {
         out.extend_from_slice(&ys[j..]);
-        is_a = false;
     }
-    if is_a {
+    // Union only adds to a. Intersection and difference only remove from it.
+    if out.len() == xs.len() {
         return Ok(s.own(a));
     }
     Ok(CheckedSet::ordered(s, out)?.build()?)
@@ -521,12 +507,7 @@ pub fn union<'s, S: Build + ?Sized, E: OpErr>(
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    let keep = Keep {
-        first: true,
-        second: true,
-        both: true,
-    };
-    merge(s, a, b, "\\cup", keep)
+    merge(s, a, b, Merge::Union)
 }
 
 /// `a \cap b`
@@ -535,12 +516,7 @@ pub fn intersect<'s, S: Build + ?Sized, E: OpErr>(
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    let keep = Keep {
-        first: false,
-        second: false,
-        both: true,
-    };
-    merge(s, a, b, "\\cap", keep)
+    merge(s, a, b, Merge::Intersection)
 }
 
 /// `a \ b`
@@ -549,12 +525,7 @@ pub fn diff<'s, S: Build + ?Sized, E: OpErr>(
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<S::Child, E> {
-    let keep = Keep {
-        first: true,
-        second: false,
-        both: false,
-    };
-    merge(s, a, b, "\\", keep)
+    merge(s, a, b, Merge::Difference)
 }
 
 /// `a \subseteq b`
@@ -754,7 +725,7 @@ fn find<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
             _ => Err(wrong("a string argument for a record").into()),
         },
         Fcn::Fun(kv) => {
-            let probe = Probe::for_fun_keys(s, op, x, f).map_err(checked::<E>)?;
+            let probe = Probe::check(s, op, x, Collection::Graph(f)).map_err(checked::<E>)?;
             Ok(probe.search(kv.len(), |i| s.child(&kv[i].0)).ok())
         }
     }
@@ -819,6 +790,17 @@ pub fn range<'s, S: Build + ?Sized, E: OpErr>(s: &'s S, f: S::Ref<'s>) -> Result
     set(s, (0..g.len()).map(|i| g.val_child(i).clone()).collect())
 }
 
+fn top<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> Top {
+    match s.node(v) {
+        Node::Bool(_) => Top::Bool,
+        Node::Int(_) => Top::Int,
+        Node::Str(_) => Top::Str,
+        Node::Model(m) => Top::Model(s.model_type(m)),
+        Node::Set(_) => Top::Set,
+        Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => Top::Fcn,
+    }
+}
+
 fn except_index<'s, S: Store + ?Sized, E: OpErr>(
     s: &'s S,
     f: S::Ref<'s>,
@@ -827,14 +809,15 @@ fn except_index<'s, S: Store + ?Sized, E: OpErr>(
 ) -> Result<Option<usize>, E> {
     // TLC's EXCEPT on a tuple or record fails on a key of another kind, while on a function
     // with the same graph it compares the key with its own and leaves the function as it
-    // is: the answers part for a model value, which every key compares with, and for any
-    // key of the empty function. Which form TLC holds is no part of the value
-    let open = match (g, s.node(x)) {
-        (Fcn::Fun(_), _) | (_, Node::Int(_)) => false,
-        (_, Node::Model(_)) => true,
-        (g, _) => g.is_empty(),
+    // is, and which form TLC holds is no part of the value. A function on other integers may
+    // be one on an interval, whose form its evaluator keeps and decides by before this
+    let domain = match g {
+        _ if g.is_empty() => GraphDomain::Empty,
+        Fcn::Seq(_) => GraphDomain::Sequence,
+        Fcn::Rec(_) => GraphDomain::Fields,
+        Fcn::Fun(_) => GraphDomain::Listed,
     };
-    if open {
+    if !domain.agree_at(top(s, x)) {
         return Err(Decline::Identity(format!(
             "[{} EXCEPT ![{}] = ...] fails on a tuple or record but not on a function",
             to_tlc_string(s, f),
@@ -1045,6 +1028,28 @@ mod tests {
             FunctionParts::new(&t, vec![(t.int(1), 1), (t.int(1), 2)]),
             Err(Decline::Layout(_))
         ));
+    }
+
+    #[test]
+    fn sorted_merges_match_bit_sets() {
+        let t = Tree::new(NameTable::new(["a"]));
+        let set = |bits: u32| {
+            t.set(
+                (0..4)
+                    .filter(|i| bits & (1 << i) != 0)
+                    .map(|i| t.int(i))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        for a in 0..16 {
+            for b in 0..16 {
+                let (x, y) = (set(a), set(b));
+                assert_eq!(union::<_, OpError>(&t, &x, &y), Ok(set(a | b)));
+                assert_eq!(intersect::<_, OpError>(&t, &x, &y), Ok(set(a & b)));
+                assert_eq!(diff::<_, OpError>(&t, &x, &y), Ok(set(a & !b)));
+            }
+        }
     }
 
     #[test]

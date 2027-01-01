@@ -4,14 +4,71 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    AssumeProve, AssumeProveOrExpr, Assumption, Decl, DeclKind, Ident, NewKind, NewSymb, Proof,
-    Step, StepBody, TakeOrPick, Theorem,
+    AssumeProve, AssumeProveOrExpr, Assumption, Decl, DeclKind, Fact, Ident, NewKind, NewSymb,
+    Proof, Step, StepBody, TakeOrPick, Theorem, UseKind, UseOrHide,
 };
 use crate::lexer::{Kw, StepKind, Tk, Token};
 
 use super::{PResult, Parser, span};
 
 impl<'a> Parser<'a> {
+    /// `UseOrHideOrBy`
+    pub(super) fn use_or_hide_or_by(&mut self) -> PResult<UseOrHide> {
+        let start = self.peek();
+        let mut only = false;
+        let kind = match start.kind {
+            Tk::Kw(Kw::Proof) | Tk::Kw(Kw::By) => {
+                self.eat(Tk::Kw(Kw::Proof));
+                self.expect(Tk::Kw(Kw::By), "BY")?;
+                only = self.eat(Tk::Kw(Kw::Only)).is_some();
+                UseKind::By
+            }
+            Tk::Kw(Kw::Use) => {
+                self.bump();
+                only = self.eat(Tk::Kw(Kw::Only)).is_some();
+                UseKind::Use
+            }
+            Tk::Kw(Kw::Hide) => {
+                self.bump();
+                UseKind::Hide
+            }
+            _ => return self.unexpected("USE, HIDE or BY"),
+        };
+        let mut end = self.toks[self.pos - 1].range();
+        let mut facts = Vec::new();
+        if self.kind() != Tk::Kw(Kw::Df) && self.starts_fact() {
+            facts = self.comma_list(Self::fact)?;
+        }
+        let mut defs = Vec::new();
+        if self.eat(Tk::Kw(Kw::Df)).is_some() {
+            defs = self.comma_list(Self::fact)?;
+        }
+        if self.pos > 0 {
+            end = span(end, self.toks[self.pos - 1].range());
+        }
+        Ok(UseOrHide {
+            kind,
+            only,
+            facts,
+            defs,
+            range: span(start.range(), end),
+        })
+    }
+
+    /// Whether the next token can begin a fact: `MODULE` or an expression
+    fn starts_fact(&self) -> bool {
+        self.kind() == Tk::Kw(Kw::Module) || self.starts_expression()
+    }
+
+    pub(super) fn fact(&mut self) -> PResult<Fact> {
+        if self.eat(Tk::Kw(Kw::Module)).is_some() {
+            // unlike EXTENDS and INSTANCE, SANY takes a plain identifier here
+            Ok(Fact::Module(self.identifier()?))
+        } else {
+            Ok(Fact::Expr(self.expression()?))
+        }
+    }
+
     pub(super) fn theorem(&mut self) -> PResult<Theorem> {
         let start = self.bump();
         let mut name = None;
@@ -55,10 +112,7 @@ impl<'a> Parser<'a> {
             _ => return self.unexpected("ASSUME"),
         };
         self.bump();
-        let mut assumes = vec![self.assumption_item()?];
-        while self.eat(Tk::Comma).is_some() {
-            assumes.push(self.assumption_item()?);
-        }
+        let assumes = self.comma_list(Self::assumption_item)?;
         let box_prove = match self.kind() {
             Tk::Kw(Kw::Prove) => false,
             Tk::Kw(Kw::BoxProve) => true,
@@ -374,10 +428,7 @@ impl<'a> Parser<'a> {
                 }
                 Tk::Kw(Kw::Witness) => {
                     self.bump();
-                    let mut exprs = vec![self.expression()?];
-                    while self.eat(Tk::Comma).is_some() {
-                        exprs.push(self.expression()?);
-                    }
+                    let exprs = self.comma_list(Self::expression)?;
                     StepBody::Witness(exprs)
                 }
                 Tk::Kw(Kw::Pick) => {
@@ -444,10 +495,7 @@ impl<'a> Parser<'a> {
         if bounded {
             Ok(TakeOrPick::Bounded(self.quant_bounds()?))
         } else {
-            let mut names = vec![self.identifier()?];
-            while self.eat(Tk::Comma).is_some() {
-                names.push(self.identifier()?);
-            }
+            let names = self.comma_list(Self::identifier)?;
             Ok(TakeOrPick::Unbounded(names))
         }
     }

@@ -7,6 +7,7 @@ use warpspec_lir::build::{StagedLocal, StagedVal};
 use warpspec_lir::ir::Ty;
 
 use super::Repeats;
+use super::edge::{EdgeStates, Side};
 use super::live::Edit;
 use super::mask::Bits;
 use super::parts::{self, Vars};
@@ -23,19 +24,20 @@ impl Edit {
         &self,
         b: &mut BlockBuilder<'_, '_>,
         vars: Vars<'_>,
-        s: StagedVal,
-        other: StagedVal,
+        states: &EdgeStates,
         replacement: StagedVal,
     ) -> LR<StagedVal> {
         let Some(entry) = vars.entry(self.var, &self.key) else {
             return bug("missing sequence entry");
         };
+        let s = states.read(Side::Current)?.get();
+        let other = states.read(self.side)?.get();
         let actual = entry.field.read(b, &other, entry.rep, vars.u)?;
         let mut same = actual.eq(replacement)?;
         if let Some(held) = entry.held(&s)? {
             same = held.logical_not()?.or(same)?;
         }
-        if self.next {
+        if self.side == Side::Next {
             let mut rest = vars.fields[self.var.index()].masks()?;
             for (word, bits) in entry.field.masks()? {
                 for (w, mask) in &mut rest {
@@ -44,11 +46,7 @@ impl Edit {
                     }
                 }
             }
-            let Some(unchanged) =
-                parts::Compared::Edge(rest).emit(b, &s, Some(&other), vars.words as u64)?
-            else {
-                return bug("an edge comparison without a successor");
-            };
+            let unchanged = parts::Compared::Edge(rest).emit(b, states, vars.words as u64)?;
             same = same.and(unchanged)?;
         }
         Ok(same)

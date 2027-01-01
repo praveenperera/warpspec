@@ -506,7 +506,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "C14",
@@ -881,7 +881,7 @@ const LIMIT_CASES: &[LimitCase] = &[
         fault: "",
         trace: "",
         tier0: Answers,
-        compiled: Declines,
+        compiled: Answers,
     },
     LimitCase {
         name: "E12",
@@ -1078,7 +1078,7 @@ fn check_limit(case: &LimitCase, backend: &str) {
         Declines => {
             assert_eq!(out.status.code(), Some(1), "{at}");
             assert_eq!(v["result"], "stopped", "{at}");
-            let kind = if backend != "interp" && INIT_WALK_DECLINES.contains(&case.name) {
+            let kind = if backend != "interp" && case.name == INIT_WALK_DECLINES {
                 "runner"
             } else {
                 harness::refusal_kind(&v)
@@ -1122,9 +1122,9 @@ fn set_operations_give_tlcs_answer_or_decline_under_max_set_size() {
     });
 }
 
-/// The cases a compiled backend accepts, whose refusal comes from the walk of `Init` that
+/// The case a compiled backend accepts, whose refusal comes from the walk of `Init` that
 /// computes its initial states
-const INIT_WALK_DECLINES: [&str; 2] = ["D4", "DA5"];
+const INIT_WALK_DECLINES: &str = "DA5";
 
 /// The cases whose size error comes from the vector `SelectSeq` or `@@` grows
 const GROWS_A_SEQUENCE: [&str; 2] = ["E6", "E8"];

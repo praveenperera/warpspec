@@ -40,9 +40,27 @@ impl Slots {
     }
 }
 
-/// What the shard's lock guards: how many entries it holds and the indexes it replaced
+/// What an entry holds outside its slot in the table
+pub(crate) trait Payload {
+    /// The bytes of the entry's own allocations
+    fn payload_bytes(&self) -> usize;
+}
+
+/// What a table holds and the memory it takes, counted where entries are inserted so a lookup
+/// pays nothing for it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub(crate) entries: u64,
+    pub(crate) payload_bytes: u64,
+    /// The buckets and indexes, replaced indexes included
+    pub(crate) table_bytes: u64,
+}
+
+/// What the shard's lock guards: how many entries it holds, the bytes they allocated and the
+/// indexes it replaced
 struct Writer {
     len: u32,
+    payload_bytes: u64,
     retired: Vec<Retired>,
 }
 
@@ -115,6 +133,7 @@ impl<T> Shard<T> {
         Shard {
             writer: Mutex::new(Writer {
                 len: 0,
+                payload_bytes: 0,
                 retired: Vec::new(),
             }),
             index: AtomicPtr::new(Slots::new(64)),
@@ -158,24 +177,29 @@ impl<T> Shard<T> {
     }
 }
 
+/// The most entries a shard's ids can name, one fewer than the index bits allow so no id is
+/// the failed handle
+pub(crate) const fn nameable(shard_bits: u32) -> u32 {
+    if shard_bits == 0 {
+        u32::MAX
+    } else {
+        (1u32 << (32 - shard_bits)) - 1
+    }
+}
+
 fn frag(hash: u64) -> u32 {
     (hash >> 16) as u32
 }
 
-impl<T> Table<T> {
+impl<T: Payload> Table<T> {
     /// A table of `2^shard_bits` shards, each holding at most `cap` entries (and never more
     /// than its ids can name)
     pub(crate) fn new(shard_bits: u32, cap: u32) -> Self {
         assert!(shard_bits <= 16, "at most 2^16 shards");
-        let named = if shard_bits == 0 {
-            u32::MAX
-        } else {
-            (1u32 << (32 - shard_bits)) - 1
-        };
         Table {
             shards: (0..1usize << shard_bits).map(|_| Shard::new()).collect(),
             shard_bits,
-            cap: cap.min(named),
+            cap: cap.min(nameable(shard_bits)),
         }
     }
 
@@ -276,13 +300,9 @@ impl<T> Table<T> {
                 .map(|_| OnceLock::new())
                 .collect()
         });
-        if bucket[off]
-            .set(Entry {
-                hash,
-                value: make(),
-            })
-            .is_err()
-        {
+        let value = make();
+        let payload = value.payload_bytes() as u64;
+        if bucket[off].set(Entry { hash, value }).is_err() {
             unreachable!("an index is written once");
         }
         slots.0[pos].store(
@@ -290,6 +310,7 @@ impl<T> Table<T> {
             Ordering::Release,
         );
         w.len = i + 1;
+        w.payload_bytes = w.payload_bytes.saturating_add(payload);
         if (w.len as usize) * 4 > slots.0.len() * 3 {
             grow(shard, &mut w, slots);
         }
@@ -302,6 +323,36 @@ impl<T> Table<T> {
             .iter()
             .map(|s| lock(&s.writer).len as usize)
             .sum()
+    }
+
+    /// What each shard holds, summed. Shards are read one after another, so inserts made
+    /// meanwhile may be counted in part
+    pub(crate) fn usage(&self) -> Usage {
+        let mut sum = Usage {
+            table_bytes: size_of_val(&*self.shards) as u64,
+            ..Usage::default()
+        };
+        for shard in &self.shards {
+            let w = lock(&shard.writer);
+            let slots = |s: &Slots| size_of_val(&*s.0) as u64;
+            let indexes = w.retired.iter().fold(slots(shard.slots()), |n, r| {
+                // SAFETY: a retired index stays allocated until the shard drops
+                n.saturating_add(slots(unsafe { &*r.0 }))
+            });
+            let buckets = shard
+                .buckets
+                .iter()
+                .filter_map(OnceLock::get)
+                .map(|b| size_of_val(&**b) as u64)
+                .fold(0, u64::saturating_add);
+            sum.entries = sum.entries.saturating_add(u64::from(w.len));
+            sum.payload_bytes = sum.payload_bytes.saturating_add(w.payload_bytes);
+            sum.table_bytes = sum
+                .table_bytes
+                .saturating_add(indexes)
+                .saturating_add(buckets);
+        }
+        sum
     }
 
     /// Locks every shard; while the guard lives no entry is added
@@ -361,6 +412,12 @@ fn grow<T>(shard: &Shard<T>, w: &mut Writer, old: &Slots) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Payload for u64 {
+        fn payload_bytes(&self) -> usize {
+            0
+        }
+    }
 
     #[test]
     fn locate_covers_every_index_once() {

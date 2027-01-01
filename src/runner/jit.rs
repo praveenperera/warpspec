@@ -1121,7 +1121,10 @@ fn arena_of<'a>(ctx: *mut c_void) -> &'a warpspec_cranelift::Arena {
 }
 
 unsafe extern "C" fn intern_export(ctx: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32 {
-    let bytes = arena_of(ctx).export();
+    let Ok(saved) = arena_of(ctx).checkpoint() else {
+        return 1;
+    };
+    let bytes = saved.to_bytes();
     // SAFETY: the ABI's export contract; `bytes` outlives the call
     unsafe { write(user, bytes.as_ptr(), bytes.len()) };
     0

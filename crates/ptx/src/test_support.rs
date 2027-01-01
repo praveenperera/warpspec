@@ -457,7 +457,7 @@ impl<'m, 'h> Machine<'m, 'h> {
                 }
                 Inst::Ld { sp, mt, d, a, off } => {
                     let at = regs.get(*a).wrapping_add(*off as u64);
-                    let x = self.mem.load(at, bytes(*mt), *sp)?;
+                    let x = self.mem.load(at, mt.bytes(), *sp)?;
                     let v = match mt {
                         Mt::S8 => sext(x, 8) as u64,
                         Mt::S16 => sext(x, 16) as u64,
@@ -468,7 +468,7 @@ impl<'m, 'h> Machine<'m, 'h> {
                 Inst::St { sp, mt, a, off, v } => {
                     let at = regs.get(*a).wrapping_add(*off as u64);
                     let x = Self::src(regs, *v, 64);
-                    self.mem.store(at, bytes(*mt), *sp, x)?;
+                    self.mem.store(at, mt.bytes(), *sp, x)?;
                 }
                 Inst::Label(_) => cc = None,
                 Inst::Bra { l, p } => {
@@ -569,7 +569,7 @@ impl<'m, 'h> Machine<'m, 'h> {
                 Inst::StRelaxed { mt, a, off, v } => {
                     let at = regs.get(*a).wrapping_add(*off as u64);
                     let x = Self::src(regs, *v, 64);
-                    self.mem.store(at, bytes(*mt), Space::Global, x)?;
+                    self.mem.store(at, mt.bytes(), Space::Global, x)?;
                 }
                 // every other lane of the warp is absent
                 Inst::Shfl { d, .. } => regs.set(*d, 0),
@@ -585,15 +585,6 @@ impl<'m, 'h> Machine<'m, 'h> {
             pc = next;
         }
         undefined(format!("{}: ran off its end", f.name))
-    }
-}
-
-fn bytes(mt: Mt) -> u64 {
-    match mt {
-        Mt::U8 | Mt::S8 => 1,
-        Mt::U16 | Mt::S16 => 2,
-        Mt::U32 => 4,
-        Mt::U64 => 8,
     }
 }
 

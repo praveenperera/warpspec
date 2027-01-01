@@ -12,16 +12,16 @@
 //! Handles cross this boundary as raw `u32` ids, the form a state word holds them in
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 
 use crate::arena::InternArena;
 use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
 
-use crate::error::{Rt, RtError, Unanswered};
-use crate::snapshot::{RestoreError, SeedIdentity, Snapshot};
+use crate::Decline;
+use crate::error::{Rt, RtError};
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle, ModelId, StrId};
-use crate::{ArenaConfig, Decline};
+
+pub use crate::seed::Model;
 
 /// One step of a model's seed, which the generator runs on its own arena to learn the id
 /// it writes into the model. A compound value names its parts by the ids earlier steps
@@ -76,43 +76,29 @@ pub fn encode_seed(ops: &[(SeedOp, u32)]) -> (Vec<u32>, Vec<String>) {
             u32::try_from(strs.len() - 1).expect("seed string index fits a word")
         })
     };
+    let len = |n| u32::try_from(n).expect("seed length fits a word");
     for (op, raw) in ops {
-        let (tag, args): (u32, Vec<u32>) = match op {
-            SeedOp::Bool(b) => (0, vec![u32::from(*b)]),
-            SeedOp::Int(i) => (1, vec![*i as u32]),
-            SeedOp::Str(s) => (2, vec![str_ix(s)]),
-            SeedOp::Model(m) => (3, vec![str_ix(m)]),
-            SeedOp::Field(s) => (4, vec![str_ix(s)]),
-            SeedOp::Set(xs) => (
-                5,
-                [u32::try_from(xs.len()).expect("seed length fits a word")]
-                    .into_iter()
-                    .chain(xs.iter().copied())
-                    .collect(),
-            ),
-            SeedOp::Seq(xs) => (
-                6,
-                [u32::try_from(xs.len()).expect("seed length fits a word")]
-                    .into_iter()
-                    .chain(xs.iter().copied())
-                    .collect(),
-            ),
-            SeedOp::Rec(kv) => (7, flat_pairs(kv)),
-            SeedOp::Func(kv) => (8, flat_pairs(kv)),
-        };
-        out.push(tag);
-        out.push(*raw);
-        out.extend(args);
+        match op {
+            SeedOp::Bool(b) => out.extend([0, *raw, u32::from(*b)]),
+            SeedOp::Int(i) => out.extend([1, *raw, *i as u32]),
+            SeedOp::Str(s) => out.extend([2, *raw, str_ix(s)]),
+            SeedOp::Model(m) => out.extend([3, *raw, str_ix(m)]),
+            SeedOp::Field(s) => out.extend([4, *raw, str_ix(s)]),
+            SeedOp::Set(xs) | SeedOp::Seq(xs) => {
+                let tag = if matches!(op, SeedOp::Set(_)) { 5 } else { 6 };
+                out.extend([tag, *raw, len(xs.len())]);
+                out.extend_from_slice(xs);
+            }
+            SeedOp::Rec(kv) | SeedOp::Func(kv) => {
+                let tag = if matches!(op, SeedOp::Rec(_)) { 7 } else { 8 };
+                out.extend([tag, *raw, len(kv.len())]);
+                for &(k, v) in kv {
+                    out.extend([k, v]);
+                }
+            }
+        }
     }
     (out, strs)
-}
-
-fn flat_pairs(kv: &[(u32, u32)]) -> Vec<u32> {
-    let mut v = vec![u32::try_from(kv.len()).expect("seed length fits a word")];
-    for &(k, x) in kv {
-        v.extend([k, x]);
-    }
-    v
 }
 
 /// Replays a seed `encode_seed` wrote, checking each step returns the id the generator saw
@@ -168,76 +154,6 @@ pub fn seed_stream(a: &InternArena, mut stream: &[u32], strs: &[&str]) -> Rt<()>
         }
     }
     Ok(())
-}
-
-/// A compiled model owns one seed, whether it starts fresh or restores a checkpoint
-pub struct Model {
-    cell: OnceLock<InternArena>,
-    seed: Arc<SeedIdentity>,
-    config: ArenaConfig,
-}
-
-impl Model {
-    /// The seed and layout that give meaning to every constant id in the compiled code
-    pub fn new(
-        order: Vec<String>,
-        steps: Vec<u32>,
-        strs: Vec<String>,
-        config: ArenaConfig,
-    ) -> Self {
-        Self {
-            cell: OnceLock::new(),
-            seed: Arc::new(SeedIdentity { order, steps, strs }),
-            config,
-        }
-    }
-
-    fn fresh(&self) -> Rt<InternArena> {
-        let mut a = InternArena::try_with_config(self.config)?.with_order(self.seed.order());
-        let strs: Vec<_> = self.seed.strs.iter().map(String::as_str).collect();
-        seed_stream(&a, &self.seed.steps, &strs)?;
-        a.seed = Some(Arc::clone(&self.seed));
-        Ok(a)
-    }
-
-    /// Seed once, never publishing a partially replayed arena
-    #[inline]
-    pub fn get(&self) -> &InternArena {
-        self.cell.get_or_init(|| {
-            self.fresh().unwrap_or_else(|e| {
-                // the compiled ABI requires an arena reference even on failure. With no
-                // slots and no built-ins this arena can neither resolve nor produce an id
-                let a = InternArena::empty(ArenaConfig {
-                    shard_bits: 0,
-                    shard_capacity: 0,
-                });
-                note_fatal(&a, e);
-                a
-            })
-        })
-    }
-
-    /// Restore only an extension of the freshly seeded tables, before the first use
-    pub fn install(&self, bytes: &[u8]) -> Result<(), RestoreError> {
-        if self.cell.get().is_some() {
-            return Err(RestoreError::InUse);
-        }
-        let snap = Snapshot::from_bytes(bytes).map_err(RestoreError::Invalid)?;
-        let fresh = self.fresh().map_err(RestoreError::Seed)?;
-        snap.check_seed(&fresh.export_arena())?;
-        let a = InternArena::import_arena(&snap, fresh.order).map_err(RestoreError::Invalid)?;
-        self.cell.set(a).map_err(|_| RestoreError::InUse)
-    }
-
-    /// The first operation the arena could not answer, if any
-    pub fn unanswered(&self) -> Option<&Unanswered> {
-        self.cell.get()?.unanswered()
-    }
-
-    /// The arena's contents, for a checkpoint
-    pub fn export(&self) -> Vec<u8> {
-        self.get().export_arena().to_bytes()
-    }
 }
 
 /// The raw id of [`Handle::FAILED`], what a handle-valued operation gives when it fails
@@ -590,12 +506,8 @@ impl Lazy {
         match self {
             Lazy::Fin(s) => a.rt_mem(x, h(*s)),
             Lazy::Any => Ok(true),
-            Lazy::Int => match value {
-                ArenaVal::Int(_) => Ok(true),
-                _ => other_kind(OpErrorClass::Module, "an integer"),
-            },
-            Lazy::Nat => match value {
-                ArenaVal::Int(i) => Ok(*i >= 0),
+            Lazy::Int | Lazy::Nat => match value {
+                ArenaVal::Int(i) => Ok(matches!(self, Lazy::Int) || *i >= 0),
                 _ => other_kind(OpErrorClass::Module, "an integer"),
             },
             Lazy::Str => match value {
@@ -707,10 +619,7 @@ impl Lazy {
     /// This set's members interned as a set, when it is finite with at most `cap` of them
     fn list(&self, a: &InternArena, cap: usize) -> Rt<Listed> {
         Ok(match self {
-            Lazy::Fin(s) => match a.set_members(h(*s), "a function set")?.len() > cap {
-                true => Listed::Over,
-                false => Listed::Set(h(*s)),
-            },
+            Lazy::Fin(s) => Listed::bounded(a, h(*s), cap, "a function set")?,
             Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Any | Lazy::Seq(_) => Listed::Unlisted,
             Lazy::FuncSet(d, r) => func_set(a, cap, d, r)?,
             // `2^n` subsets of `n` members, so at most `log2(cap)` members are listed
@@ -721,11 +630,7 @@ impl Lazy {
             // a union holds each side, so a side past `cap` puts it past too
             Lazy::Cup(l, r) => match (l.list(a, cap)?, r.list(a, cap)?) {
                 (Listed::Set(x), Listed::Set(y)) => {
-                    let u = a.rt_union(x, y)?;
-                    match a.set_members(u, "\\cup")?.len() > cap {
-                        true => Listed::Over,
-                        false => Listed::Set(u),
-                    }
+                    Listed::bounded(a, a.rt_union(x, y)?, cap, "\\cup")?
                 }
                 (Listed::Unlisted, _) | (_, Listed::Unlisted) => Listed::Unlisted,
                 _ => Listed::Over,
@@ -804,6 +709,16 @@ enum Listed {
     Over,
     /// Infinite, or of a kind no listing covers
     Unlisted,
+}
+
+impl Listed {
+    fn bounded(a: &InternArena, set: Handle, cap: usize, op: &'static str) -> Rt<Self> {
+        Ok(if a.set_members(set, op)?.len() > cap {
+            Self::Over
+        } else {
+            Self::Set(set)
+        })
+    }
 }
 
 /// The tuples or records `make` builds of one member of each of `parts`, when there are at
@@ -996,7 +911,7 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
 }
 
 /// Records any error from a state-only helper that has no success flag to report it
-fn note_fatal(a: &InternArena, e: RtError) {
+pub(crate) fn note_fatal(a: &InternArena, e: RtError) {
     a.note(&match e {
         RtError::Stop(_) | RtError::Decline(_) | RtError::InvalidHandle(_) => e,
         RtError::Tlc(_) => Decline::Layout(e.to_string()).into(),
@@ -1030,6 +945,7 @@ pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
 mod tests {
     use super::*;
     use crate::value::DynVal;
+    use crate::{ArenaConfig, RestoreError};
 
     #[test]
     fn seeded_ids_survive_a_checkpoint() {
@@ -1041,7 +957,7 @@ mod tests {
         assert!(okay);
         assert_eq!(card(a, s), (2, true));
         assert_eq!(mem(a, seven, s), (true, true));
-        let bytes = m.export();
+        let bytes = m.checkpoint().unwrap().to_bytes();
         let restored = model();
         restored.install(&bytes).unwrap();
         assert_eq!(restored.get().rt_fmt_tlc(h(s)), "{3, 7}");
@@ -1069,6 +985,13 @@ mod tests {
         let rec = step(SeedOp::Rec(vec![(f, seq)]));
         let fun = step(SeedOp::Func(vec![(neg, t), (p, rec)]));
         let (stream, strs) = encode_seed(&ops);
+        assert_eq!(strs, ["a\"b", "p1", "k"]);
+        assert_eq!(
+            stream[..15],
+            [0, t, 1, 1, neg, (-3i32) as u32, 2, s, 0, 3, p, 1, 4, f, 2]
+        );
+        assert_eq!(stream[15..26], [5, set, 3, neg, p, neg, 6, seq, 2, set, s]);
+        assert_eq!(stream[26..], [7, rec, 1, f, seq, 8, fun, 2, neg, t, p, rec]);
 
         // a fresh arena replaying the stream returns the same ids and the same values
         let a = InternArena::new();

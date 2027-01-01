@@ -109,7 +109,7 @@ use crate::capability::{RunGrant, host_of};
 use crate::check::{
     BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    run_started, settle_result, stop,
+    settle_result, stop,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
@@ -117,11 +117,11 @@ use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 
 use crate::load::{LoadMode, Options, Program, SourceDeps, load, load_under};
-use crate::par::{expr_reaches_pred, ops_reaching_pred};
+use crate::reach;
 use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
-use crate::startup::{Begun, Started, run_startup};
+use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::{Cutoff, Value};
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
@@ -483,11 +483,11 @@ fn begin<'run, C: RunGrant, T>(
             depth: plan.options.depth,
             completed: None,
         }));
-    let begun = if walk.is_some() {
-        crate::simulate::begin(&m, &mut notes)
-    } else {
-        run_startup(&m, &mut notes)
+    let mode = match walk {
+        Some(_) => StartupMode::RandomWalk,
+        None => StartupMode::Search,
     };
+    let begun = run_startup(&m, mode, &mut notes);
     let started = match settle_result(&m, &limits, begun)? {
         Begun::Settled {
             verdict,
@@ -774,15 +774,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         {
             return true;
         }
-        let runtime = |e: &Expr| match &e.kind {
-            ExprKind::Builtin(b, _) => b.impure(),
-            _ => false,
-        };
-        let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
-        self.m
-            .checked_exprs()
-            .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
-            .any(|e| expr_reaches_pred(e, &hit, &runtime))
+        reach::observes_runtime(&self.m)
     }
 
     /// Bind a detached projection only if this machine ran its startup
@@ -819,13 +811,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .is_some_and(|id| <K as sealed::Kind>::makes(id) || unknown(id)),
             _ => false,
         };
-        let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
         let mut roots = Finalizers::resolved_roots(prog)?;
         roots.extend(self.m.recovery_reads());
-        roots
-            .into_iter()
-            .all(|e| !expr_reaches_pred(e, &hit, &makes))
-            .then_some(proof)
+        (!reach::roots_reach(prog.hir.ops.defs(), roots, makes)).then_some(proof)
     }
 
     /// TLC's search from where startup ended, on the run's own machine
@@ -866,12 +854,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(())
     }
 
-    /// Check initial states in order, then stop with `why` before expanding any successor
+    /// An initial failure, or None when Init passed without expanding a successor.
     pub fn initial_only(
         self,
-        why: String,
-    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.complete(SearchInput::InitialOnly(why), |_| {})
+    ) -> Result<Option<(SearchedRun<'run, C>, VerifiedSearchExit<'run>)>, Stop> {
+        self.until_boundary(SearchInput::InitialOnly, |_| {})
     }
 
     /// Whether initial invariants can read registers written by startup or Init
@@ -893,19 +880,27 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         evidence: SearchInput<BoundEvidence>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.until_boundary(evidence, progress)?
+            .ok_or_else(|| Stop::Fault("unexpected Init boundary".into()))
+    }
+
+    fn until_boundary(
+        self,
+        evidence: SearchInput<BoundEvidence>,
+        progress: impl FnMut(crate::Progress),
+    ) -> Result<Option<(SearchedRun<'run, C>, VerifiedSearchExit<'run>)>, Stop> {
         let prog = self.prog;
         let unused_registers = self.prove_unused::<Registers>();
         let unused_seen = self.prove_unused::<SeenStates>();
         let finalizing = Finalizers::of(prog).map(Finalizing::new);
         let run = |started, finalizing, input| {
-            run_started(
+            TraceRequest { finalizing, input }.run(
                 &self.m,
                 prog,
                 started,
                 self.limits.clone(),
                 self.start,
                 |_, _| progress,
-                TraceRequest { finalizing, input },
             )
         };
         let r = match evidence {
@@ -940,7 +935,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     *self.m.seen_states.borrow_mut() = seen;
                 }
                 stats.seconds = self.start.elapsed().as_secs_f64();
-                Ok((
+                Ok(Some((
                     (
                         Verdict::Passed,
                         stats,
@@ -950,30 +945,35 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                         dump,
                     ),
                     finalizing.map(|_| Ending::NoTrace { initial }),
-                ))
+                )))
             }
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
                 let history = w
                     .graph(&self.m)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
-                run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(
-                    |((verdict, stats, trace, symmetry, coverage, dump), ending)| {
-                        let (coverage, dump) = history.unwrap_or((coverage, dump));
-                        ((verdict, stats, trace, symmetry, coverage, dump), ending)
-                    },
-                )
+                run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(|answer| {
+                    answer.map(
+                        |((verdict, stats, trace, symmetry, coverage, dump), ending)| {
+                            let (coverage, dump) = history.unwrap_or((coverage, dump));
+                            ((verdict, stats, trace, symmetry, coverage, dump), ending)
+                        },
+                    )
+                })
             }
             SearchInput::Dfid(depth) => {
                 run(*self.phase.started, finalizing, SearchInput::Dfid(depth))
             }
             SearchInput::Full => run(*self.phase.started, finalizing, SearchInput::Full),
-            SearchInput::InitialOnly(why) => run(
-                *self.phase.started,
-                finalizing,
-                SearchInput::InitialOnly(why),
-            ),
+            SearchInput::InitialOnly => {
+                run(*self.phase.started, finalizing, SearchInput::InitialOnly)
+            }
         };
-        let (found, ending) = settle_result(&self.m, &self.limits, r)?;
+        let Some((found, ending)) = settle_result(&self.m, &self.limits, r)? else {
+            if self.m.expired() {
+                return Err(after_startup(&self.m, Stop::Limit(self.limits.passed())));
+            }
+            return Ok(None);
+        };
         let registers = match unused_registers {
             Some(proof) => Requirement::Unused(proof),
             None => Requirement::Supplied(RunRegisters {
@@ -1007,7 +1007,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             phase: Searched,
             grant: PhantomData,
         };
-        Ok((searched, exit))
+        Ok(Some((searched, exit)))
     }
 
     fn rejected(&self) -> Stop {
@@ -1415,7 +1415,8 @@ mod tests {
             eval::stack_for(None),
         );
         let mut notes = prog.notes.clone();
-        let Begun::Searching(started) = run_startup(&m, &mut notes).unwrap() else {
+        let Begun::Searching(started) = run_startup(&m, StartupMode::Search, &mut notes).unwrap()
+        else {
             panic!("expected a search");
         };
         m.enter_stage(Stage::Search);

@@ -76,7 +76,7 @@ pub fn translate_file(arg: &Path, options: &FileOptions) -> Result<FileReport> {
     let mut params = options.params.clone();
     let translation = perform_translation(&split_lines(&text), &mut params)
         .map_err(eyre::Report::new::<PcalError>)?;
-    let new_text = join_lines(&translation.lines);
+    let new_text = translation.text();
     let mut report = FileReport {
         changed: new_text != text,
         tla: tla.clone(),

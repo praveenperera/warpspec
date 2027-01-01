@@ -33,6 +33,51 @@ pub struct Translation {
     pub flags: ParseFlags,
     /// What pcal.trans would print besides errors, in order: warnings and parser notes
     pub messages: Vec<String>,
+    /// Where each of `lines` comes from
+    pub source_map: SourceMap,
+}
+
+impl Translation {
+    /// The translated module as one text, which the TLA+ loader reads in the source's place
+    pub fn text(&self) -> String {
+        crate::join_lines(&self.lines)
+    }
+}
+
+/// Which lines of a translated module the source holds and which the translator wrote, so an
+/// error found in the translation can be placed in the module as written
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceMap {
+    /// The line the algorithm starts on, counted from 1 in the source
+    algorithm: usize,
+    /// How many source lines come first
+    head: usize,
+    /// How many lines the translator wrote after them
+    generated: usize,
+    /// How many source lines precede those that follow the written ones
+    resume: usize,
+}
+
+/// Where one line of a translated module comes from, lines counted from 1
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineOrigin {
+    /// This line of the source. The checksums of its `BEGIN TRANSLATION` line may be new
+    Source(usize),
+    /// The translator, for the algorithm that starts on this line of the source
+    Algorithm(usize),
+}
+
+impl SourceMap {
+    /// Where line `line` of the translated module comes from, both counted from 1
+    pub fn origin(&self, line: usize) -> LineOrigin {
+        if line <= self.head {
+            LineOrigin::Source(line)
+        } else if line <= self.head + self.generated {
+            LineOrigin::Algorithm(self.algorithm)
+        } else {
+            LineOrigin::Source(line - self.head - self.generated + self.resume)
+        }
+    }
 }
 
 /// `trans.performTranslation`: the module's lines with the algorithm translated. `params`
@@ -63,11 +108,13 @@ pub fn perform_translation(spec: &[String], params: &mut Params) -> PcalResult<T
     }
 
     let mut output: Vec<String> = spec.to_vec();
-    let mut translation_line = find_token_pair(&untab, 0, BEGIN_XLATION);
+    let mut replaced = 0;
+    let translation_line = find_token_pair(&untab, 0, BEGIN_XLATION);
     if let Some(begin) = translation_line {
         let Some(end) = find_token_pair(&untab, begin + 1, END_XLATION) else {
             return Err(layout_error("No line containing `END TRANSLATION"));
         };
+        replaced = end - begin - 1;
         output.drain(begin + 1..end);
         untab.drain(begin + 1..end);
     }
@@ -78,7 +125,8 @@ pub fn perform_translation(spec: &[String], params: &mut Params) -> PcalResult<T
         )));
     };
 
-    let translation_line = match translation_line.take() {
+    let marked = translation_line.is_some();
+    let translation_line = match translation_line {
         Some(line) => line,
         None => {
             let (ec_line, ec_col) = end_of_algorithm_comment(&untab, alg_line, alg_col)
@@ -144,13 +192,37 @@ pub fn perform_translation(spec: &[String], params: &mut Params) -> PcalResult<T
         }
     }
 
-    for (i, line) in translation.into_iter().enumerate() {
-        output.insert(translation_line + 1 + i, line);
-    }
+    let source_line = |kept: usize| {
+        if kept > translation_line {
+            kept + replaced
+        } else {
+            kept
+        }
+    };
+    let written = translation.len();
+    let source_map = if marked {
+        SourceMap {
+            algorithm: source_line(alg_line) + 1,
+            head: translation_line + 1,
+            generated: written,
+            resume: translation_line + 1 + replaced,
+        }
+    } else {
+        // both markers are the translator's
+        SourceMap {
+            algorithm: alg_line + 1,
+            head: translation_line,
+            generated: written + 2,
+            resume: translation_line,
+        }
+    };
+    let after = translation_line + 1;
+    output.splice(after..after, translation);
     Ok(Translation {
         lines: output,
         flags,
         messages,
+        source_map,
     })
 }
 

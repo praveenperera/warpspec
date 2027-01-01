@@ -915,7 +915,7 @@ Inv == s \in SUBSET M",
         );
     }
     // mixed BitSet + SparseSet integer variables: SparseSet filter must NOT fold to a static
-    // Intersect mask because lower/rep.rs does not give Sort::Int a bitmask universe here
+    // Intersect mask because lower/rep/collect.rs does not give Sort::Int a bitmask universe here
     let mixed_sparse = Case {
         name: "MaskMixedSparse",
         body: r"VARIABLES b, sparse

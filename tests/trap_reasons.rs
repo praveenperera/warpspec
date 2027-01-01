@@ -121,11 +121,11 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
         "EXTENDS Integers, FiniteSets\n\
          VARIABLES x, s\n\
          Init == x = 0 /\\ s = {}\n\
-         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} /\\ (x < 5 \\/ Cardinality(SUBSET s) > 1)",
+         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} /\\ (x < 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1)",
         cfg,
     );
     for backend in ["jit", "rustc"] {
-        let out = run_check(&charge_tla, &charge_cfg, backend, &["--max-set-size", "16"]);
+        let out = run_check(&charge_tla, &charge_cfg, backend, &["--max-set-size", "33"]);
         assert_eq!(out.status.code(), Some(1), "{backend}: {out:?}");
         let v = json(&out);
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
@@ -141,7 +141,7 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
             "{backend}: {msg}"
         );
     }
-    let auto = run_check(&charge_tla, &charge_cfg, "auto", &["--max-set-size", "16"]);
+    let auto = run_check(&charge_tla, &charge_cfg, "auto", &["--max-set-size", "33"]);
     assert!(auto.status.success(), "{auto:?}");
     let v = json(&auto);
     assert_eq!(v["result"], "ok", "{v}");
@@ -284,14 +284,14 @@ fn invariant_traps_preserve_reason_in_bfs_dfid_compact_and_spill() {
          VARIABLES x, s\n\
          Init == x = 0 /\\ s = {}\n\
          Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x}\n\
-         Inv == x < 5 \\/ Cardinality(SUBSET s) > 1",
+         Inv == x # 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1",
         cfg,
     );
     assert_inv_trap(
         "TrapSetChargeInv",
         &charge_tla,
         &charge_cfg,
-        &["--max-set-size", "16"],
+        &["--max-set-size", "33"],
         "unsettled",
         TrapReason::SetCharge,
     );
@@ -326,7 +326,7 @@ fn simulate_set_charge_trap_reports_unsettled() {
         "EXTENDS Integers, FiniteSets\n\
          VARIABLES x, s\n\
          Init == x = 0 /\\ s = {}\n\
-         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} /\\ (x < 5 \\/ Cardinality(SUBSET s) > 1)",
+         Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} /\\ (x < 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1)",
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
     let out = run_check(
@@ -335,7 +335,7 @@ fn simulate_set_charge_trap_reports_unsettled() {
         "jit",
         &[
             "--max-set-size",
-            "16",
+            "33",
             "--simulate",
             "--num-traces",
             "1",

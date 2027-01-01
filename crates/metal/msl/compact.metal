@@ -209,8 +209,9 @@ kernel void ws_cfilter(
     }
     State s = ws_load(cand + ulong(tid) * WS_W);
     ulong fp;
-    if (!fingerprint(s, fp)) {
-        atomic_fetch_or_explicit(stats + ST_ERR, ERR_ENCODING, memory_order_relaxed);
+    uint err = 0;
+    if (!ws_key(s, fp, err)) {
+        atomic_fetch_or_explicit(stats + ST_ERR, err, memory_order_relaxed);
         return;
     }
     if (!cs_has(set, g, fp)) {
@@ -311,8 +312,7 @@ struct CSymSink {
     void emit(thread const State& s) {
         gen_in += 1;
         ulong fp;
-        if (!fingerprint(s, fp)) {
-            err |= ERR_ENCODING;
+        if (!ws_key(s, fp, err)) {
             return;
         }
         if (cs_has(set, *g, fp)) {

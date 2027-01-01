@@ -23,7 +23,7 @@ use warpspec_abi::wire::claim::{
     Acceptance, Admission, BfsExit, Candidate as Checked, Check, ClaimError, Edge, Emission,
     EngineStop, Expansion, ExpansionExit, ExpansionFault, Fault, History, InitExit, InitFault,
     InitTail, InitialCheck, Lasso, Node, Occurrence, Predicate, Progress, Request, Search,
-    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, Visit,
+    SearchExit, Stop as ClaimStop, SuccessorCheck, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{CapacityKind, RaisedKind};
 use warpspec_gpu::abi::{
@@ -99,6 +99,10 @@ fn failing(b: &Build) -> Option<u64> {
         Candidate::Overflow { site, .. }
         | Candidate::Fault { site, .. }
         | Candidate::BeforeInsertion { site, .. } => Some(site),
+        Candidate::Pruned {
+            code: warpspec_abi::PRUNED_TRUNCATED,
+            ..
+        } => Some(warpspec_abi::TRUNCATED_SITE),
         Candidate::Intermediate
         | Candidate::Kept { .. }
         | Candidate::Pruned { .. }
@@ -160,7 +164,7 @@ impl TraceDevice for Device {
                     .map(|r| {
                         r.iter()
                             .filter(
-                                |b| matches!(b.result, Candidate::Pruned { code, .. } if code != 0),
+                                |b| matches!(b.result, Candidate::Pruned { code, .. } if code != 0 && code != warpspec_abi::PRUNED_TRUNCATED),
                             )
                             .count() as u32
                     })
@@ -395,6 +399,10 @@ fn level_search(meta: &ModelMeta, dev: &Device, table: Option<usize>) -> PlainOu
                             }
                         }
                     }
+                    Candidate::Pruned {
+                        code: warpspec_abi::PRUNED_TRUNCATED,
+                        ..
+                    } => err |= ERR_ENCODING,
                     Candidate::Pruned { code, .. } => inv = first_failure(inv, code),
                     Candidate::BeforeInsertion { .. }
                     | Candidate::Fault { .. }
@@ -890,6 +898,7 @@ fn an_encoding_overflow_is_a_stop_with_its_site() {
     assert_eq!(
         reason,
         ClaimStop::Encoding {
+            stage: None,
             site: NonZeroU64::new(3).unwrap(),
             reason: None,
         }
@@ -906,7 +915,7 @@ fn an_encoding_overflow_is_a_stop_with_its_site() {
     );
 }
 
-/// Typed compiled trap reasons route through `ClaimStop::from_trap` instead of collapsing into
+/// Typed compiled trap reasons route through `ClaimStop::from_trap_at` instead of collapsing into
 /// a generic encoding overflow
 #[test]
 fn typed_trap_reasons_route_to_matching_claim_stops() {
@@ -940,6 +949,7 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::Capacity.to_code() }>),
         ClaimStop::Encoding {
+            stage: None,
             site: NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
             reason: Some(TrapReason::Capacity),
         }
@@ -947,6 +957,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::Unsupported.to_code() }>),
         ClaimStop::Refusal {
+            trap: Some(TrapReason::Unsupported),
+            stage: None,
             reason: TrapReason::Unsupported
                 .description()
                 .to_owned()
@@ -957,6 +969,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::MixedKinds.to_code() }>),
         ClaimStop::Refusal {
+            trap: Some(TrapReason::MixedKinds),
+            stage: None,
             reason: TrapReason::MixedKinds
                 .description()
                 .to_owned()
@@ -967,6 +981,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::SetOrder.to_code() }>),
         ClaimStop::Unsettled {
+            trap: Some(TrapReason::SetOrder),
+            stage: None,
             reason: TrapReason::SetOrder
                 .description()
                 .to_owned()
@@ -977,6 +993,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::SetCharge.to_code() }>),
         ClaimStop::Unsettled {
+            trap: Some(TrapReason::SetCharge),
+            stage: None,
             reason: TrapReason::SetCharge
                 .description()
                 .to_owned()
@@ -984,6 +1002,76 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
                 .unwrap(),
         }
     );
+}
+
+/// A failed check knows its stage from the code it raised, and a failed build only where its
+/// site names one: the trace record keeps no stage, so an ordinary build site names none
+#[test]
+fn device_encoding_stops_name_the_stage_their_evidence_proves() {
+    use warpspec_abi::{
+        FORK_SITE, FaultCause, NO_SITE as UNSITED, PRUNED_TRUNCATED, TRUNCATED_SITE, TrapReason,
+    };
+
+    fn code() -> u32 {
+        FaultCause::Trap(TrapReason::IntervalRoom).check_code(1)
+    }
+    fn overflow(site: u64) -> Vec<Build> {
+        vec![build(
+            0,
+            0,
+            Candidate::Overflow {
+                state: vec![None],
+                site,
+                reason: None,
+            },
+        )]
+    }
+    let cases: [(Next, _, _, _); 5] = [
+        (
+            |_| vec![kept(0, 1, code())],
+            UNSITED,
+            Some(TrapReason::IntervalRoom),
+            Some(TrapStage::Invariant),
+        ),
+        (
+            |_| vec![pruned(0, 1, code())],
+            UNSITED,
+            Some(TrapReason::IntervalRoom),
+            Some(TrapStage::Invariant),
+        ),
+        (
+            |_| vec![pruned(0, 1, PRUNED_TRUNCATED)],
+            TRUNCATED_SITE,
+            None,
+            Some(TrapStage::Next),
+        ),
+        (
+            |_| overflow(FORK_SITE),
+            FORK_SITE,
+            None,
+            Some(TrapStage::Next),
+        ),
+        (|_| overflow(3), 3, None, None),
+    ];
+    for (next, site, reason, stage) in cases {
+        let m = with_pruned_init(meta(vec![0], true), Vec::new(), Vec::new(), 1);
+        let dev = Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        let SearchExit::Stopped(stop) = answer(&m, dev) else {
+            panic!("an encoding limit is no answer: {site}")
+        };
+        assert_eq!(
+            stop.reason,
+            ClaimStop::Encoding {
+                stage,
+                site: NonZeroU64::new(site).unwrap(),
+                reason,
+            }
+        );
+    }
 }
 
 /// A full buffer stops the search with its kind and no counts a total reads
