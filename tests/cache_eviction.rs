@@ -81,9 +81,10 @@ fn a_zero_cache_limit_keeps_no_jit_code() {
 }
 
 /// Two cold rustc checks of one model race for its cache entry: one builds and stamps the
-/// runner, the other waits on the build and runs that runner rather than replace it
+/// runner, the other waits on the build and runs that runner rather than replace it. A runner
+/// whose bytes its stamp does not name is built again rather than run
 #[test]
-fn racing_cold_rustc_checks_share_one_stamped_runner() {
+fn racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     let spawn = || {
@@ -143,6 +144,18 @@ fn racing_cold_rustc_checks_share_one_stamped_runner() {
         fs::read_to_string(entry.join(".warpspec-runner")).unwrap(),
         stamp
     );
+    let exe = entry.join(format!("runner{}", std::env::consts::EXE_SUFFIX));
+    let bytes = fs::read(&exe).unwrap();
+    fs::write(&exe, &bytes[..bytes.len() / 2]).unwrap();
+    let (code, rebuilt) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
+    assert_eq!(code, Some(0), "{rebuilt}");
+    assert_eq!(rebuilt["cache"]["hit"], false, "{rebuilt}");
+    assert_eq!(rebuilt["stats"]["distinct"], 20, "{rebuilt}");
+    assert!(fs::read(&exe).unwrap() == bytes);
+    assert_eq!(
+        fs::read_to_string(entry.join(".warpspec-runner")).unwrap(),
+        stamp
+    );
 }
 
 /// Only an answer names the cache entry its code came from: a check stopped after the JIT
@@ -188,6 +201,105 @@ Post == TLCGet("config").seed >= 0
     let (code, ok) = check_cached(LOCK, &cache, &["--cpu-backend", "jit"]);
     assert_eq!(code, Some(0), "{ok}");
     assert_eq!(ok["cache"]["hit"], true, "{ok}");
+}
+
+/// Cleanup leaves a runner some check still runs, whatever selects it, and removes the unused
+/// one beside it. Once the check lets go, the same command removes the runner it kept
+#[test]
+fn a_leased_runner_outlives_cleanup_and_its_unleased_neighbor_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let entry = |digit: &str| {
+        let name = digit.repeat(64);
+        let dir = root.join("v1/models").join(&name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".warpspec-model"),
+            format!("warpspec-model\n{name}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("runner"), "program").unwrap();
+        dir
+    };
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["cache", "--json", "--cache-dir"])
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        (
+            report["removed_entries"].as_u64().unwrap(),
+            report["leased_entries"].as_u64().unwrap(),
+        )
+    };
+    let leased = entry("a");
+    let lease = fs::File::create(leased.join(".warpspec-lease")).unwrap();
+    lease.lock_shared().unwrap();
+    for command in [
+        &["clean", "--models"][..],
+        &["clean", "--all"],
+        &["prune", "--max-bytes", "0"],
+        &["prune", "--max-age", "0"],
+    ] {
+        let unleased = entry("b");
+        assert_eq!(run(command), (1, 1), "{command:?}");
+        assert!(!unleased.exists(), "{command:?}");
+        assert_eq!(
+            fs::read_to_string(leased.join("runner")).unwrap(),
+            "program",
+            "{command:?}"
+        );
+    }
+    drop(lease);
+    assert_eq!(run(&["prune", "--max-bytes", "0"]), (1, 0));
+    assert!(!leased.exists());
+}
+
+/// A file a killed check had staged is never read as an entry, and cleanup removes it. A
+/// staged name that is not one of warpspec's stays
+#[test]
+fn an_abandoned_staged_image_is_never_used_and_is_reclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let code = root.join("v1/code");
+    let images = || {
+        fs::read_dir(&code)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".wscode"))
+            .collect::<Vec<_>>()
+    };
+    let (exit, cold) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
+    assert_eq!(exit, Some(0), "{cold}");
+    let image = match images().as_slice() {
+        [image] => image.clone(),
+        other => panic!("{other:?}"),
+    };
+    let staged = code.join(format!("{image}.partial-1-0"));
+    let foreign = code.join("notes.partial-1-0");
+    fs::rename(code.join(&image), &staged).unwrap();
+    fs::write(&foreign, "mine").unwrap();
+
+    let (exit, again) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
+    assert_eq!(exit, Some(0), "{again}");
+    assert_eq!(again["cache"]["hit"], false, "{again}");
+    assert_eq!(again["stats"]["distinct"], 20, "{again}");
+    assert_eq!(images(), [image]);
+
+    let out = harness::warpspec(&["cache", "prune", "--max-bytes", "1G", "--json"])
+        .arg("--cache-dir")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!staged.exists());
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "mine");
+    let (exit, warm) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
+    assert_eq!(exit, Some(0), "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
 }
 
 #[test]

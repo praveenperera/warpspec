@@ -129,7 +129,7 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
 }
 
 #[test]
-fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
+fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -169,14 +169,11 @@ fn rustc_builds_use_a_managed_target_or_a_temporary_directory() {
     assert_eq!(failed["error"]["kind"], "build", "{failed}");
     let status = run(&["cache", "status"]);
     let entries = status["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 2);
-    let model = entries.iter().find(|e| e["area"] == "models").unwrap();
-    let path = root.join(model["path"].as_str().unwrap());
-    assert!(path.join(".warpspec-model").is_file());
-    assert!(!path.join(".warpspec-runner").exists());
-    assert!(entries.iter().any(|e| e["area"] == "target"));
-    assert!(entries.iter().all(|e| e["old"] == false));
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 1);
+    assert_eq!(entries.len(), 1, "{status}");
+    assert_eq!(entries[0]["area"], "target", "{status}");
+    assert_eq!(entries[0]["old"], false, "{status}");
+    assert!(!root.join("selected/v1/models").exists());
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 0);
     assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
     assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
 }

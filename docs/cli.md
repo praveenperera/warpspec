@@ -464,7 +464,7 @@ The command exits 0 when the JIT is available and the checks pass. No GPU or Rus
 `check`, `gen`, `doctor` and `cache` use `--cache-dir DIR` first, then `WARPSPEC_CACHE_DIR`. An empty environment variable is unset. A path made only of spaces is an error. The default is `$XDG_CACHE_HOME/warpspec` or `~/.cache/warpspec`.
 
 - `cache status --json` reports `cache_dir`, `exists`, `total_bytes` and managed `entries`. Each entry has an `area`, `path`, `bytes` and `old`. Old entries are outside `v1/`. Status includes the size of the old `runner/` build directory as an old target. It has no ownership stamp, so clean and prune leave it in place.
-- `cache clean` removes current and old entries except NVRTC. Select areas with `--models`, `--code`, `--target` and `--nvrtc`. The rustc build and its runtime are one target entry. A failed build can leave a model directory with an ownership stamp. Only a completed runner can be reused.
+- `cache clean` removes current and old entries except NVRTC. Select areas with `--models`, `--code`, `--target` and `--nvrtc`. The rustc build and its runtime are one target entry. Only a completed rustc build creates a model entry, so a failed build leaves none.
 - `cache prune [--max-age DAYS | --max-bytes BYTES]` removes entries older than the age limit, or removes orphaned `.wswarm` and `.wsmeta` files first and then the least recently used entries (preferring optional `.wswarm` then `.wsmeta` before `.wscode`) until the selected total fits. The default scope excludes old entries and NVRTC. With neither limit, prune uses `WARPSPEC_CACHE_MAX` or 128 MiB.
 - Both commands accept `--old` (alias `--legacy`) for old entries only. **`--all` includes both old entries and NVRTC**, even for prune. Use `--dry-run --json` to see the entry and byte counts without deleting anything.
 
@@ -474,7 +474,7 @@ The JIT cache key includes the model, options including `--no-deadlock` (sharing
 
 ### Locking
 
-Native image access and rustc builds take a shared lock on `v1/cache.lock`. Cleanup and pruning require an exclusive lock. If the cache is busy, they exit 1 without deleting anything. Automatic trimming skips a busy cache. `v1/publish.lock` serializes JIT image publication, paired metadata updates and traced-image upgrades. A full warm hit with valid `.wscode` and `.wsmeta` (or `.wswarm`) does not trigger a trim; a `.wscode`-only hit that backfills `.wsmeta` does.
+Checks take a shared lock on `v1/cache.lock` while they read or publish cached code. Cleanup and pruning require an exclusive lock. If the cache is busy, they exit 1 without deleting anything. A check that runs a cached rustc runner holds a lease on that entry instead. Cleanup and pruning skip leased entries and report their number as `leased_entries` in the JSON output. Automatic trimming skips a busy cache. `v1/publish.lock` serializes JIT image publication, paired metadata updates and traced-image upgrades. A full warm hit with valid `.wscode` and `.wsmeta` (or `.wswarm`) does not trigger a trim; a `.wscode`-only hit that backfills `.wsmeta` does.
 
 ## `warpspec upgrade`
 
