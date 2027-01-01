@@ -27,7 +27,7 @@ What it cannot evaluate as TLC does stops the check with `Stop::Unsupported`.
 | Evaluate expressions | [src/eval.rs](src/eval.rs) | [tests/eval_parity.rs](tests/eval_parity.rs) |
 | Keep and free lazy closures | [src/eval/closures.rs](src/eval/closures.rs) | [src/eval/closures.rs](src/eval/closures.rs), [tests/perf_interp_retention.rs](tests/perf_interp_retention.rs) |
 | Search breadth first and commit each state | [src/check/search.rs](src/check/search.rs) | [tests/parity.rs](tests/parity.rs) |
-| Hold each value the kept states and keys repeat once | `Pool` in [src/check/store.rs](src/check/store.rs) | [tests/perf_interp_retention.rs](tests/perf_interp_retention.rs) |
+| Hold each value the kept states and keys repeat once | `Pool` in [src/check/store.rs](src/check/store.rs) | [tests/perf_view_retention.rs](tests/perf_view_retention.rs) |
 | Decide whether a search may use workers | [src/par.rs](src/par.rs) | [tests/parallel_search.rs](tests/parallel_search.rs) |
 | Encode states that cross threads | [src/par/wire.rs](src/par/wire.rs) | [src/par/wire.rs](src/par/wire.rs) |
 | Start workers and give them jobs | [src/par/pool.rs](src/par/pool.rs) | [src/par/pool.rs](src/par/pool.rs) |
@@ -101,4 +101,4 @@ The model is [WorkerClosureReclaim](../../formal/tla/parallel-interp-liveness/Wo
   answer.
 - **A change reaches:** every search that keeps states, the edges of the liveness graph under a
   VIEW, and the memory bound in
-  [tests/perf_interp_retention.rs](tests/perf_interp_retention.rs).
+  [tests/perf_view_retention.rs](tests/perf_view_retention.rs).
