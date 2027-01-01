@@ -58,49 +58,39 @@ pub enum TrapClass {
 }
 
 /// Why a compiled model stops at a point rather than go on.
+///
+/// Each discriminant is the 4-bit code in fault and invariant words, so never renumber one.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrapReason {
     /// A construct the compiler does not lower.
-    Unsupported,
+    Unsupported = 1,
     /// A result that depends on the order TLC lists a set in, which its Java form decides.
-    SetOrder,
+    SetOrder = 2,
     /// A set TLC may refuse to build under its `-maxSetSize`.
-    SetCharge,
+    SetCharge = 3,
     /// Values of kinds TLC compares only by their Java class.
-    MixedKinds,
+    MixedKinds = 4,
     /// A value outside the values a stored set can hold.
-    OutsideUniverse,
+    OutsideUniverse = 5,
     /// More entries than a register or a stored form holds.
-    Capacity,
+    Capacity = 6,
     /// An integer interval wider than its register.
-    IntervalRoom,
+    IntervalRoom = 7,
     /// Recursion deeper than the compiled levels.
-    RecursionDepth,
+    RecursionDepth = 8,
     /// A builtin without a compiled operand plan.
-    UnsupportedBuiltin,
+    UnsupportedBuiltin = 9,
 }
 
 impl TrapReason {
-    /// Every defined trap reason in wire-code order.
-    pub const ALL: [Self; 9] = [
-        Self::Unsupported,
-        Self::SetOrder,
-        Self::SetCharge,
-        Self::MixedKinds,
-        Self::OutsideUniverse,
-        Self::Capacity,
-        Self::IntervalRoom,
-        Self::RecursionDepth,
-        Self::UnsupportedBuiltin,
-    ];
-
     /// Non-zero 4-bit wire identifier (reserving `0` for bare `EncodingLimit`).
     #[inline]
     pub const fn to_code(self) -> u32 {
-        self as u32 + 1
+        self as u32
     }
 
-    /// Parses a 4-bit trap identifier, returning None for zero or unknown values.
+    /// Parses a 4-bit trap identifier, returning `None` for `0` or unknown values.
     #[inline]
     pub const fn from_code(id: u32) -> Option<Self> {
         if id == 0 || id > Self::ALL.len() as u32 {
@@ -130,6 +120,8 @@ impl TrapReason {
     }
 
     wire_tags! {
+        /// Every trap reason in wire-code order.
+        pub ALL;
         Unsupported => "unsupported",
         SetOrder => "set_order",
         SetCharge => "set_charge",
@@ -177,6 +169,15 @@ impl TrapReason {
         }
     }
 }
+
+// `from_code` indexes `ALL` by code
+const _: () = {
+    let mut i = 0;
+    while i < TrapReason::ALL.len() {
+        assert!(TrapReason::ALL[i].to_code() as usize == i + 1);
+        i += 1;
+    }
+};
 
 impl core::fmt::Display for TrapReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -333,41 +334,21 @@ pub enum ViolationKind {
 }
 
 impl ViolationKind {
-    /// Stable name in runner records and GPU traces
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Invariant => "invariant",
-            Self::InvariantEvaluation => "invariant evaluation error",
-            Self::InvariantOverflow => "invariant encoding overflow",
-            Self::Deadlock => "deadlock",
-            Self::Action => "action property",
-            Self::Initial => "initial property",
-            Self::ActionError => "action property error",
-            Self::AtomError => "liveness atom error",
-            Self::Assert => "assert",
-            Self::Encoding => "encoding overflow",
-            Self::Evaluation => "evaluation error",
-        }
+    wire_tags! {
+        /// Every violation kind, in the order the schema hash reads them.
+        pub(crate) ALL;
+        Invariant => "invariant",
+        InvariantEvaluation => "invariant evaluation error",
+        InvariantOverflow => "invariant encoding overflow",
+        Deadlock => "deadlock",
+        Action => "action property",
+        Initial => "initial property",
+        ActionError => "action property error",
+        AtomError => "liveness atom error",
+        Assert => "assert",
+        Encoding => "encoding overflow",
+        Evaluation => "evaluation error",
     }
-
-    /// Decodes a trace target without allocating
-    pub fn from_wire(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.as_wire() == name)
-    }
-
-    pub(crate) const ALL: [Self; 11] = [
-        Self::Invariant,
-        Self::InvariantEvaluation,
-        Self::InvariantOverflow,
-        Self::Deadlock,
-        Self::Action,
-        Self::Initial,
-        Self::ActionError,
-        Self::AtomError,
-        Self::Assert,
-        Self::Encoding,
-        Self::Evaluation,
-    ];
 }
 
 /// Which check stage raised a fault.

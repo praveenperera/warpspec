@@ -17,8 +17,18 @@
 #[cfg(any(test, feature = "wire"))]
 extern crate std;
 
-// Each tag is both an exhaustive pattern and the value returned when parsing it.
+/// Gives a closed enum its `as_wire` and `from_wire` pair from one list, which the compiler
+/// rejects when it misses a variant. `ALL;` also names every variant in that order
 macro_rules! wire_tags {
+    (
+        $(#[$meta:meta])* $vis:vis ALL;
+        $($variant:ident => $tag:literal),+ $(,)?
+    ) => {
+        $(#[$meta])*
+        $vis const ALL: [Self; [$($tag),+].len()] = [$(Self::$variant),+];
+
+        wire_tags! { $($variant => $tag),+ }
+    };
     ($($variant:ident $(($payload:path))? => $tag:literal),+ $(,)?) => {
         /// Stable name in the runner protocol.
         #[inline]
@@ -28,7 +38,7 @@ macro_rules! wire_tags {
             }
         }
 
-        /// Parse a tag emitted by [`Self::as_wire`].
+        /// Parses a tag emitted by [`Self::as_wire`].
         pub fn from_wire(s: &str) -> Option<Self> {
             match s {
                 $($tag => Some(Self::$variant $(($payload))?),)+
