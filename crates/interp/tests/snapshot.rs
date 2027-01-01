@@ -276,7 +276,7 @@ fn a_compiler_reads_the_value_startup_drew() {
     std::fs::write(
         &spec,
         "---- MODULE Drawn ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
-         C == RandomElement(1..3)\nASSUME PrintT(C)\nInit == x = 0\nNext == x' = x\n====\n",
+         C == RandomElement(1..3)\nASSUME PrintT(C)\nInit == x = C\nNext == x' = x\n====\n",
     )
     .unwrap();
     std::fs::write(&cfg, PLAIN_CFG).unwrap();
