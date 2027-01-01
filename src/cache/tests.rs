@@ -13,7 +13,6 @@ use crate::{
 use warpspec_cachefile::Replace;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, SuccessorSink};
 use warpspec_interp::PackedModel;
-use warpspec_lir::{CheckCoverage, PrunedChecks};
 
 fn trim(root: &Path, max_bytes: u64) -> eviction::Trimmed {
     let layout = ExclusiveLayout::try_hold(root).unwrap();
@@ -492,6 +491,13 @@ Inv == x # 1
             assert_eq!(warm.model.words(), package.words());
             assert_eq!(warm.model.artifact_id(), package.artifact_id());
 
+            // the code image records what its module said, so the model a warm check runs is the
+            // one the compile lowered
+            let module = package.lir().unwrap().clone();
+            let lowered = warpspec_lir::cpu::lower_cpu_module(module, package.name()).unwrap();
+            assert_eq!(warm.model.meta, lowered.meta);
+            assert_eq!(warm.model.meta.checks.pruned_codes().unwrap().init, [1]);
+
             // a tighter --max-temps limit than the cached model's temporaries refuses the warm hit
             // and keeps `has_cached_image` false so tier 0 is not cancelled on automatic paths
             if package.temps() > 1 {
@@ -513,14 +519,23 @@ Inv == x # 1
             }
 
             let good_meta = std::fs::read(&meta_path).unwrap();
-            // a valid checksum does not prove the two files describe the same Init
+            // a valid checksum does not prove the metadata was written for this image
             let mut altered = JitMeta::decode(key2.key(), &good_meta).unwrap();
-            let CheckCoverage::Complete(PrunedChecks::Lowered(codes)) = &mut altered.meta.checks
-            else {
-                panic!("missing pruned checks");
-            };
-            assert_eq!(codes.init, [1]);
-            codes.init.clear();
+            let layout = serde_json::to_string(&altered.layout).unwrap();
+            let renamed = layout.replace("\"x\"", "\"y\"");
+            assert_ne!(renamed, layout);
+            altered.layout = serde_json::from_str(&renamed).unwrap();
+            // a field the writer left out is an error, not a default
+            let fields = serde_json::to_value(&altered).unwrap();
+            for field in fields.as_object().unwrap().keys() {
+                let mut without = fields.clone();
+                without.as_object_mut().unwrap().remove(field);
+                assert!(
+                    serde_json::from_value::<JitMeta>(without).is_err(),
+                    "{field}"
+                );
+            }
+            assert!(serde_json::from_value::<JitMeta>(fields).is_ok());
             std::fs::write(&meta_path, altered.encode(key2.key()).unwrap().bytes()).unwrap();
             assert!(matches!(
                 key2.warm_jit(&input, CompileOptions::default()),

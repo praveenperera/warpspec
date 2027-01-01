@@ -2,13 +2,13 @@
 
 use super::{lookup::CodeUse, meta::JitMeta};
 use std::sync::Arc;
-use warpspec_abi::wire::claim::{ArtifactId, ExitClaim, UnkeyedInit};
+use warpspec_abi::wire::claim::{ArtifactId, ExitClaim};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
 use warpspec_interp::PackedModel;
 use warpspec_lir::{
-    ir::{InitReplay, InitStop, Intern, LayoutId},
-    meta::{Liveness, ModelMeta},
+    ir::{InitReplay, Intern, LayoutId},
+    meta::{CodeFacts, Liveness, ModelMeta},
 };
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
@@ -23,10 +23,9 @@ pub(crate) struct CachedModel {
     artifact_id: ArtifactId,
     pub(crate) meta: ModelMeta,
     pub(crate) layout: Layout,
-    pub(crate) intern: Option<Intern>,
-    pub(crate) init_stop: Option<InitStop>,
+    intern: Option<Intern>,
     pub(crate) init_replay: InitReplay,
-    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
+    pub(crate) unkeyed_init: usize,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
     slot_famw: Option<u64>,
@@ -50,31 +49,61 @@ impl WarmJit {
 }
 
 impl CachedModel {
-    /// The model `meta` and `artifact` describe, none unless the two describe the same one and
-    /// a warm check can run it as it is
+    /// The model of `artifact`, with what `meta` adds to it; none unless the two fit together
+    /// and a warm check can run it as it is
     pub(super) fn of_pair(
         meta: JitMeta,
         artifact: &Artifact,
         startup: StartupIdentity,
         request: CompileRequest,
     ) -> Option<Self> {
-        if !is_consistent(&meta, &startup) || !is_same_model(&meta, artifact) {
+        let JitMeta {
+            made_strings,
+            layout,
+            live,
+            checks_liveness,
+            int_bits,
+            slot_famw,
+            ..
+        } = meta;
+        let image = &artifact.model;
+        let recorded = image.meta();
+        if live.as_ref().is_some_and(|live| live.check().is_err())
+            || live.is_some() != artifact.live.is_some()
+            || recorded.layout != Some(LayoutId::for_model(&layout, image.intern()))
+            || layout.words() as u64 != recorded.words
+            || layout.slot_names().len() != recorded.tlc_action_ids.len()
+            || (layout.uses_intern() && image.intern().is_none())
+            || recorded.inv_eval_error != warpspec_abi::INV_EVAL_ERROR
+            || recorded.inv_overflow != warpspec_abi::INV_OVERFLOW
+            || recorded.runtime
+        {
             return None;
         }
+        let model = ModelMeta::of_code(
+            &startup.name,
+            recorded,
+            CodeFacts {
+                uses_intern: image.intern().is_some(),
+                invariant_failed: image.has_invariant_failed(),
+                int_bits,
+                slot_famw,
+                liveness: live.map(Liveness::Lowered),
+            },
+        );
         Some(Self {
-            made_strings: meta.made_strings,
+            made_strings,
             startup,
             request,
-            artifact_id: ArtifactId::from_hex(&meta.module_digest).ok()?,
-            meta: meta.meta,
-            layout: meta.layout,
-            intern: meta.intern,
-            init_stop: meta.init_stop,
-            init_replay: artifact.model.meta().init_replay,
-            unkeyed_init: meta.unkeyed_init,
-            checks_liveness: meta.checks_liveness,
-            module_digest: meta.module_digest,
-            slot_famw: meta.slot_famw,
+            artifact_id: ArtifactId::from_hex(image.module_digest()).ok()?,
+            meta: model,
+            layout,
+            intern: image.intern().cloned(),
+            init_replay: recorded.init_replay,
+            unkeyed_init: recorded.unkeyed_init.len(),
+            checks_liveness,
+            module_digest: image.module_digest().to_owned(),
+            slot_famw,
             arena: None,
         })
     }
@@ -105,49 +134,13 @@ impl CachedModel {
         &self.startup.name
     }
 
+    pub(crate) fn uses_intern(&self) -> bool {
+        self.intern.is_some()
+    }
+
     pub(crate) fn has_slots(&self) -> bool {
         self.slot_famw.is_some()
     }
-}
-
-/// Whether the parts of `meta` agree with each other and describe a model a warm check can run
-fn is_consistent(meta: &JitMeta, startup: &StartupIdentity) -> bool {
-    let model = &meta.meta;
-    let liveness_runs = match &model.liveness {
-        Some(Liveness::Lowered(live)) => live.check().is_ok(),
-        Some(Liveness::Unsupported(_)) => false,
-        None => true,
-    };
-    liveness_runs
-        && model.name == startup.name
-        && model.words == meta.layout.words()
-        && model.tlc_action_ids.len() == meta.layout.slot_names().len()
-        && model.uses_intern == meta.intern.is_some()
-        && (!meta.layout.uses_intern() || meta.intern.is_some())
-        && model.inv_eval_error == warpspec_abi::INV_EVAL_ERROR
-        && model.inv_overflow == warpspec_abi::INV_OVERFLOW
-        && model.checks.verdict().is_ok()
-        && model.runtime.is_none()
-}
-
-/// Whether `meta` and the metadata `artifact` carries describe the same model
-fn is_same_model(meta: &JitMeta, artifact: &Artifact) -> bool {
-    let (model, image) = (&meta.meta, artifact.model.meta());
-    image.checks == model.checks
-        && image.words as usize == model.words
-        && image.check_deadlock == model.check_deadlock
-        && image.view == model.view
-        && image.symmetry == model.symmetry
-        && image.init == model.init
-        && image.init_generated == model.init_generated
-        && image.init_at == model.init_at
-        && image.view_init_error() == model.view_init_error
-        && image.tlc_action_ids == model.tlc_action_ids
-        && image.init_stop == meta.init_stop
-        && image.unkeyed_init == meta.unkeyed_init
-        && !image.runtime
-        && image.layout == Some(LayoutId::for_model(&meta.layout, meta.intern.as_ref()))
-        && artifact.live.is_some() == matches!(model.liveness, Some(Liveness::Lowered(_)))
 }
 
 impl PackedModel for CachedModel {

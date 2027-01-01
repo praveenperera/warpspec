@@ -8,16 +8,11 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     types::GenerationLimit,
 };
-use warpspec_lir::{
-    cpu::lower_cpu_module,
-    ir::{InitStop, Intern},
-    meta::ModelMeta,
-};
+use warpspec_lir::{cpu::lower_cpu_module, meta::LiveMeta};
 use warpspec_trace::Layout;
 use warpspec_value::canon::MadeStrings;
 
@@ -33,20 +28,24 @@ enum StoredStrings {
     Some,
 }
 
-/// The exact model metadata, arena seeds and claim binding of one code image, bound to that
-/// image by its SHA-256
+/// What a warm check needs of a model that its code image does not hold, bound to that image by
+/// its SHA-256. Anything the image records is read from the image alone
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct JitMeta {
     #[serde(with = "StoredStrings")]
     pub(super) made_strings: MadeStrings,
     wscode_sha256: [u8; 32],
-    pub(super) module_digest: String,
-    pub(super) meta: ModelMeta,
     pub(super) layout: Layout,
-    pub(super) intern: Option<Intern>,
-    pub(super) init_stop: Option<InitStop>,
-    pub(super) unkeyed_init: Vec<UnkeyedInit>,
+    /// The tables of the image's liveness atoms, for a model that has them
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) live: Option<LiveMeta>,
+    /// Whether the run a claim asks for checks temporal properties
     pub(super) checks_liveness: bool,
+    /// The widest integer the model computes with, in bits
+    pub(super) int_bits: u32,
+    /// The cursor words of the slot shape, for a model with slot functions
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(super) slot_famw: Option<u64>,
     temps: usize,
 }
@@ -63,13 +62,10 @@ impl JitMeta {
         Some(Self {
             made_strings: package.compiled_strings(),
             wscode_sha256: Sha256::digest(image).into(),
-            module_digest: warpspec_lir::wire::module_digest(m.module()).ok()?,
-            meta: lowered.meta,
             layout: package.layout().clone(),
-            intern: m.intern.clone(),
-            init_stop: m.meta.init_stop.clone(),
-            unkeyed_init: m.meta.unkeyed_init.clone(),
+            live: lowered.meta.live_meta().cloned(),
             checks_liveness: package.checks_liveness(),
+            int_bits: lowered.meta.int_bits,
             slot_famw: m.shape().map(|s| s.famw),
             temps: package.temps(),
         })

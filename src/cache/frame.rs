@@ -14,7 +14,7 @@ const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 8 + 32;
 pub(super) const WARM_HEADER_LEN: usize = HEADER_LEN + 64;
 pub(super) const META_MAGIC: &[u8; 8] = b"WSMETA\0\n";
 const WARM_MAGIC: &[u8; 8] = b"WSWARM\0\n";
-const META_FORMAT: u32 = 2;
+const META_FORMAT: u32 = 3;
 const WARM_FORMAT: u32 = 2;
 
 #[derive(Clone, Copy)]
