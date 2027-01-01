@@ -1,0 +1,386 @@
+//! The storage a shape asks for, with what it cannot hold exactly
+
+use std::collections::BTreeMap;
+
+use warpspec_value::canon::{CanonValue, Node};
+
+use super::list::has_mixed_seq_lens;
+use super::widen::STEP_SIZE;
+use super::{Guessed, MAX_MAP_KEYS, MAX_SET_BITS, Maps, Shape, ShapeId, Shapes};
+use crate::pipeline::specialize::sorts;
+use crate::pipeline::types::{Bounds, Sort};
+
+/// Most bits of one packed leaf
+const LEAF_BITS: usize = 64;
+
+impl Shapes<'_, Guessed> {
+    /// The sort and bounds a layout stores the values of `id` by, functions on several domains
+    /// as `maps` says, preserving pre-widen integer bounds from `exact` when a side is left open
+    pub fn project_with(
+        &mut self,
+        id: ShapeId,
+        exact: Option<ShapeId>,
+        maps: Maps,
+    ) -> (Sort, Bounds) {
+        let dynamic = (Sort::Dynamic, Bounds::Dynamic);
+        let nothing = (Sort::Bottom, Bounds::None);
+        let id = self.open(id);
+        let exact = exact.map(|e| self.open(e));
+        match self.get(id).clone() {
+            Shape::Bottom => nothing,
+            Shape::Value(_) | Shape::Dynamic => dynamic,
+            Shape::Atoms(vs) => {
+                if let Some(cols) = self.uniform_tuple(id) {
+                    let tuple_shape = self.add(Shape::Tuple(cols));
+                    return self.project_with(tuple_shape, exact, maps);
+                }
+                let sort = sorts::listed(&vs, self.symbols);
+                match self.sorted(vs.to_vec()) {
+                    Some(vs)
+                        if matches!(
+                            sort,
+                            Sort::Bool | Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_)
+                        ) =>
+                    {
+                        (sort, Bounds::FiniteDomain(vs))
+                    }
+                    Some(vs) if sort == Sort::Int => {
+                        let (mut min, mut max) = (i64::MAX, i64::MIN);
+                        for v in &vs {
+                            if let Node::Int(i) = v.node() {
+                                let i = i64::from(i);
+                                min = min.min(i);
+                                max = max.max(i);
+                            }
+                        }
+                        if min <= max {
+                            (
+                                Sort::Int,
+                                Bounds::IntRange {
+                                    min,
+                                    max,
+                                    open_low: false,
+                                    open_high: false,
+                                },
+                            )
+                        } else {
+                            nothing
+                        }
+                    }
+                    Some(vs)
+                        if !sorts::has_dynamic(&sort)
+                            && vs.iter().all(|v| matches!(v.node(), Node::Seq(_))) =>
+                    {
+                        let (elem, len) = self.run(id);
+                        let exact_elem = exact.and_then(|e| match self.get(e).clone() {
+                            Shape::Seq { elem, .. } => Some(elem),
+                            Shape::Tuple(xs) if !xs.is_empty() => {
+                                Some(self.join_all(xs.iter().copied()))
+                            }
+                            Shape::Atoms(_) if self.is_seq_like(e) => Some(self.run(e).0),
+                            _ => None,
+                        });
+                        let (elem_sort, elem_bounds) = self.project_with(elem, exact_elem, maps);
+                        let max_len = match elem_sort {
+                            Sort::Bottom => 0,
+                            _ => len.unwrap_or(u32::MAX),
+                        };
+                        (
+                            Sort::Seq(Box::new(elem_sort)),
+                            Bounds::SeqLen {
+                                max_len,
+                                elem: Box::new(elem_bounds),
+                            },
+                        )
+                    }
+                    // a model value can stand for an empty cell beside an integer, record or
+                    // small sequence, and mixed-length small tuples can be enumerated directly.
+                    // keep the checked list even when operations need the arena
+                    Some(vs)
+                        if sort == Sort::Dynamic
+                            && vs.len() <= 64
+                            && vs
+                                .iter()
+                                .any(|v| matches!(v.node(), Node::Model(_) | Node::Seq(_)))
+                            && vs.iter().all(|v| match v.node() {
+                                Node::Model(m) => m.model_type().is_none(),
+                                Node::Int(_) => true,
+                                Node::Seq(xs) => xs.iter().all(|x| {
+                                    matches!(
+                                        x.node(),
+                                        Node::Int(_)
+                                            | Node::Model(_)
+                                            | Node::Str(_)
+                                            | Node::Bool(_)
+                                    )
+                                }),
+                                Node::Rec(fs) => fs.iter().all(|(_, x)| {
+                                    matches!(
+                                        x.node(),
+                                        Node::Int(_)
+                                            | Node::Model(_)
+                                            | Node::Str(_)
+                                            | Node::Bool(_)
+                                    )
+                                }),
+                                _ => false,
+                            }) =>
+                    {
+                        (sort, Bounds::FiniteDomain(vs))
+                    }
+                    _ => dynamic,
+                }
+            }
+            Shape::Int(s) => {
+                let seen = exact.and_then(|e| self.span(e));
+                let mut min =
+                    s.lo.or_else(|| seen.and_then(|x| x.lo))
+                        .or(s.hi.map(|h| h.min(0)))
+                        .unwrap_or(0);
+                let mut max =
+                    s.hi.or_else(|| seen.and_then(|x| x.hi))
+                        .or(s.lo.map(|l| l.max(0)))
+                        .unwrap_or(0);
+                if min > max {
+                    if s.lo.is_some() {
+                        max = min;
+                    } else {
+                        min = max;
+                    }
+                }
+                (
+                    Sort::Int,
+                    Bounds::IntRange {
+                        min,
+                        max,
+                        open_low: s.lo.is_none(),
+                        open_high: s.hi.is_none(),
+                    },
+                )
+            }
+            Shape::Set { elem, card } => {
+                let exact_elem = exact.and_then(|e| match self.get(e) {
+                    Shape::Set { elem, .. } => Some(*elem),
+                    _ => None,
+                });
+                let list_elem = match self.uniform_tuple(elem) {
+                    Some(cols) => self.add(Shape::Tuple(cols)),
+                    None => elem,
+                };
+                let listed = self
+                    .list(list_elem, MAX_SET_BITS)
+                    .and_then(|vs| self.sorted(vs))
+                    .filter(|vs| !vs.is_empty());
+                let universe = listed.as_ref().and_then(|vs| u32::try_from(vs.len()).ok());
+                let max_len = match (card, universe) {
+                    (Some(n), Some(u)) => n.min(u),
+                    (n, u) => n.or(u.filter(|&u| u <= STEP_SIZE)).unwrap_or(u32::MAX),
+                };
+                let (sort, bounds) =
+                    match (self.project_with(elem, exact_elem, Maps::Interned), listed) {
+                        // the ints of a set keep their range, which orders them as their universe
+                        (shape @ (Sort::Int | Sort::Bottom, _), _) | (shape, None) => shape,
+                        // mixed-length sequences keep their `SeqLen` form so lowering can still
+                        // coerce fixed-length tuple sets into them without a mask universe mismatch
+                        (shape @ (Sort::Seq(_), Bounds::SeqLen { .. }), Some(vs))
+                            if has_mixed_seq_lens(&vs) =>
+                        {
+                            shape
+                        }
+                        (_, Some(vs)) => {
+                            let sort = sorts::listed(&vs, self.symbols);
+                            match sorts::has_dynamic(&sort) {
+                                true => return dynamic,
+                                false => (sort, Bounds::FiniteDomain(vs)),
+                            }
+                        }
+                    };
+                if sorts::has_dynamic(&sort) {
+                    return dynamic;
+                }
+                // with no value to hold, only the empty set is left
+                let max_len = if sort == Sort::Bottom { 0 } else { max_len };
+                (
+                    Sort::Set(Box::new(sort)),
+                    Bounds::SetCap {
+                        max_len,
+                        elem: Box::new(bounds),
+                    },
+                )
+            }
+            Shape::Seq { elem, len } => {
+                let exact_elem = exact.and_then(|e| match self.get(e).clone() {
+                    Shape::Seq { elem, .. } => Some(elem),
+                    Shape::Tuple(xs) if !xs.is_empty() => Some(self.join_all(xs.iter().copied())),
+                    _ => None,
+                });
+                let (sort, bounds) = self.project_with(elem, exact_elem, maps);
+                let max_len = match sort {
+                    Sort::Bottom => 0,
+                    _ => len.unwrap_or(u32::MAX),
+                };
+                (
+                    Sort::Seq(Box::new(sort)),
+                    Bounds::SeqLen {
+                        max_len,
+                        elem: Box::new(bounds),
+                    },
+                )
+            }
+            Shape::Tuple(xs) => {
+                let exact_parts: Option<Vec<ShapeId>> = exact.and_then(|e| {
+                    let ys = self.uniform_tuple(e)?;
+                    (ys.len() == xs.len()).then(|| ys.to_vec())
+                });
+                let parts: Vec<(Sort, Bounds)> = xs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| self.project_with(*x, exact_parts.as_ref().map(|ys| ys[i]), maps))
+                    .collect();
+                if parts.iter().any(|(sort, _)| *sort == Sort::Bottom) {
+                    return nothing;
+                }
+                if parts.windows(2).any(|w| w[0].0 != w[1].0) {
+                    let (sorts, bounds) = parts.into_iter().unzip();
+                    return (Sort::Tuple(sorts), Bounds::Tuple(bounds));
+                }
+                let elem = self.join_all(xs.iter().copied());
+                let exact_elem = exact_parts.map(|ys| self.join_all(ys));
+                let (sort, bounds) = self.project_with(elem, exact_elem, maps);
+                (
+                    Sort::Seq(Box::new(sort)),
+                    Bounds::SeqLen {
+                        max_len: u32::try_from(xs.len()).unwrap_or(u32::MAX),
+                        elem: Box::new(bounds),
+                    },
+                )
+            }
+            Shape::Records(rows) => {
+                if !rows.iter().all(|row| row.same_names(&rows[0])) {
+                    return match self.list(id, MAX_SET_BITS).and_then(|vs| self.sorted(vs)) {
+                        Some(vs) => match sorts::listed(&vs, self.symbols) {
+                            sort if sorts::plain_rows(&sort) => (sort, Bounds::FiniteDomain(vs)),
+                            _ => dynamic,
+                        },
+                        None => dynamic,
+                    };
+                }
+                let mut fields: BTreeMap<String, ShapeId> = BTreeMap::new();
+                for row in rows.iter() {
+                    for (n, s) in row.0.iter() {
+                        let old = fields.get(&**n).copied().unwrap_or(Self::BOTTOM);
+                        let joined = self.join(old, *s);
+                        fields.insert(n.to_string(), joined);
+                    }
+                }
+                let exact_fields: BTreeMap<String, ShapeId> = exact
+                    .and_then(|e| match self.get(e).clone() {
+                        Shape::Records(erows) => {
+                            let mut map = BTreeMap::new();
+                            for row in erows.iter() {
+                                for (n, s) in row.0.iter() {
+                                    let old = map.get(&**n).copied().unwrap_or(Self::BOTTOM);
+                                    let joined = self.join(old, *s);
+                                    map.insert(n.to_string(), joined);
+                                }
+                            }
+                            Some(map)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let (mut sorts, mut bounds) = (BTreeMap::new(), BTreeMap::new());
+                for (n, s) in fields {
+                    let exact_s = exact_fields.get(&n).copied();
+                    let (sort, bound) = self.project_with(s, exact_s, maps);
+                    if sort == Sort::Bottom {
+                        return nothing;
+                    }
+                    sorts.insert(n.clone(), sort);
+                    bounds.insert(n, bound);
+                }
+                (Sort::Record(sorts), Bounds::Record(bounds))
+            }
+            Shape::Fun { keys, range } => {
+                let exact_range = exact.and_then(|e| match self.get(e) {
+                    Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
+                    _ => None,
+                });
+                let dom = sorts::listed(&keys, self.symbols);
+                let (range, bounds) = self.project_with(range, exact_range, maps);
+                if range == Sort::Bottom {
+                    return nothing;
+                }
+                match self.sorted(keys.to_vec()) {
+                    Some(keys) if !sorts::has_dynamic(&dom) => (
+                        Sort::Function {
+                            dom: Box::new(dom),
+                            range: Box::new(range),
+                        },
+                        Bounds::Tuple(vec![Bounds::FiniteDomain(keys), bounds]),
+                    ),
+                    _ => dynamic,
+                }
+            }
+            Shape::Map { keys, range } => {
+                let exact_range = exact.and_then(|e| match self.get(e) {
+                    Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
+                    _ => None,
+                });
+                let dom = sorts::listed(&keys, self.symbols);
+                let (range, bounds) = self.project_with(range, exact_range, Maps::Interned);
+                match self.sorted(keys.to_vec()) {
+                    Some(universe)
+                        if maps == Maps::Stored
+                            && universe.len() <= MAX_MAP_KEYS
+                            && !sorts::has_dynamic(&dom)
+                            && one_leaf(&range, &bounds, self.symbols) =>
+                    {
+                        (
+                            Sort::Function {
+                                dom: Box::new(dom),
+                                range: Box::new(range),
+                            },
+                            Bounds::Map {
+                                universe,
+                                range: Box::new(bounds),
+                            },
+                        )
+                    }
+                    _ => dynamic,
+                }
+            }
+        }
+    }
+}
+
+/// Whether a value of `sort` within `bounds` is stored in one packed leaf, which is what the
+/// state decoder reads at each key of a map
+fn one_leaf(sort: &Sort, bounds: &Bounds, symbols: bool) -> bool {
+    match (sort, bounds) {
+        (Sort::Bool | Sort::Int, _) => true,
+        (Sort::Str | Sort::Symbol | Sort::Model | Sort::Variants(_), Bounds::FiniteDomain(_)) => {
+            true
+        }
+        (Sort::Dynamic, Bounds::FiniteDomain(_)) => symbols,
+        (Sort::Set(_), Bounds::SetCap { elem, .. }) => match &**elem {
+            Bounds::FiniteDomain(vs) => vs.len() <= LEAF_BITS,
+            Bounds::IntRange {
+                min,
+                max,
+                open_low: false,
+                open_high: false,
+            } => i128::from(*max) - i128::from(*min) < LEAF_BITS as i128,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The text of a string value
+pub(crate) fn text(v: &CanonValue) -> Option<String> {
+    match v.node() {
+        Node::Str(n) => Some(n.as_str().to_owned()),
+        _ => None,
+    }
+}
