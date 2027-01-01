@@ -45,6 +45,12 @@ Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar
 
 ## Checking a change before handoff
 
+Use `just fast-check` for incremental feedback. It runs the architecture and
+internal-ID checks, then checks the packages, scripts and workflows selected
+from the diff. Use `just fast-check --dry-run` to inspect the commands and
+`just fast-check --force` to repeat a successful run. See
+[Fast feedback](../docs/fast-feedback.md) for scope, reuse and shard commands.
+
 Changes to `xtask/fetch-corpus` run formatting and Clippy with that tool’s own manifest.
 
 `cargo xtask verify handoff` maps each file changed since `--base` (default `origin/master`,
@@ -353,6 +359,39 @@ rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The che
 fails when a listed blocker is gone, so the list only shrinks.
 
 ## Select soundness tests
+
+Run `just pre-push` against `origin/master` or pass another base ref. It checks
+audit sources for `#[ignore]` before compiling anything. For a nonempty selection,
+it builds the audit once and asks that binary for all tests and for ignored tests
+before starting Clippy or crate tests. It prints the selected modules, test count
+and estimated serial time. Unmeasured tests use the suite median from
+`scripts/ci_test_timings.json`, or a rough five seconds each without audit data.
+The estimate excludes compilation. On success the last line lists HEAD and the
+checks that passed. `just audit` runs only the affected audit.
+
+Local runs stop above 200 selected tests or if any selected test has a recorded
+duration over ten minutes. Narrow the selection, or explicitly allow the original
+selection when needed.
+
+```bash
+python3 scripts/ci_tests.py audit-modules membership unfiltered_guard
+python3 scripts/ci_tests.py audit-modules evaluation_order 1/2
+python3 scripts/ci_tests.py audit-modules evaluation_order 2/2
+python3 scripts/ci_tests.py affected-audit modules.txt 1/2 --full
+WARPSPEC_ALLOW_LARGE_PR_AUDIT=1 just pre-push
+```
+
+The override only lifts the size and duration limits. It preserves the filters,
+shard boundaries and ignored-test checks. GitHub Actions jobs already have
+separate workspaces and run their assigned tests without local size limits.
+
+Use the script for parallel local shards. Each job owns its Cargo target,
+intermediate outputs and test cache until it exits. On POSIX one job can reuse
+the locked `target/local-tests` directory. With an explicit `CARGO_TARGET_DIR`,
+each worktree has its own subdirectory there.
+Concurrent jobs and other platforms use temporary directories there. Shards
+list and execute the same prebuilt test binary. For parallel Cargo commands
+outside the script, give each job its own target and build directories.
 
 ```bash
 python3 scripts/ci_tests.py fast-audit
