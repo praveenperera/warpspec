@@ -2,8 +2,8 @@
 //! Keep those facts with the evaluated value, including through local caches and joins.
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{Node, OpError, ops};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
 
 use super::env::{Callable, Env};
@@ -23,7 +23,7 @@ impl LazyListings {
         RawEntries::Bounded(self.0)
     }
 
-    pub(super) fn including(self, distinct: u64) -> u64 {
+    fn including(self, distinct: u64) -> u64 {
         if distinct == 0 {
             0
         } else {
@@ -38,21 +38,162 @@ impl LazyListings {
 
 /// How TLC walks a set to list what it builds from the set's members
 #[derive(Clone, Copy)]
-pub(super) enum SetWalk {
+enum SetWalk {
     /// Each member once
     Canonical,
     /// A set TLC may keep lazily, whose repeats no listing on the path passes
     Lazy(LazyListings),
 }
 
-impl SetWalk {
-    /// The most entries the walk gives of a set with `distinct` members
-    pub(super) fn entries(self, distinct: u64) -> u64 {
-        match self {
-            Self::Canonical => distinct,
-            Self::Lazy(listings) => listings.including(distinct),
+/// What TLC's walk of a set, or of the product of several, costs against `-maxSetSize`. It is
+/// made only from how each set is walked, so no count of members stands for the entries TLC lists
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CardinalityCharge {
+    members: u64,
+    entries: u64,
+}
+
+impl CardinalityCharge {
+    /// The one context, or the one tuple, of no sets
+    const EMPTY_PRODUCT: Self = Self {
+        members: 1,
+        entries: 1,
+    };
+
+    /// The entries of no set
+    const EMPTY_UNION: Self = Self {
+        members: 0,
+        entries: 0,
+    };
+
+    fn of(members: u64, walk: SetWalk) -> Self {
+        let entries = match walk {
+            SetWalk::Canonical => members,
+            SetWalk::Lazy(listings) => listings.including(members),
+        };
+        Self { members, entries }
+    }
+
+    /// Every combination of the entries of both, none past 64 bits
+    fn product(self, other: Self) -> Option<Self> {
+        Some(Self {
+            members: self.members.checked_mul(other.members)?,
+            entries: self.entries.checked_mul(other.entries)?,
+        })
+    }
+
+    /// The most entries listed, repeats included
+    pub(super) fn entries(self) -> u64 {
+        self.entries
+    }
+
+    /// The entries of both, one after the other, none past 64 bits
+    fn sum(self, other: Self) -> Option<Self> {
+        Some(Self {
+            members: self.members.checked_add(other.members)?,
+            entries: self.entries.checked_add(other.entries)?,
+        })
+    }
+
+    fn repeats(self) -> bool {
+        self.entries > self.members
+    }
+}
+
+/// How often TLC lists the entries of a set an operation builds
+#[derive(Clone, Copy)]
+enum Listed {
+    /// As it builds the set, which it holds as its members from then on
+    Once,
+    /// At every later walk too, since it keeps the set lazily with its repeats
+    EachWalk,
+}
+
+/// How TLC walks the sets a `UNION` joins and the members of each
+#[derive(Clone, Copy)]
+pub(super) struct UnionWalk {
+    sets: SetWalk,
+    members: SetWalk,
+    listed: Listed,
+}
+
+impl UnionWalk {
+    /// What the union of `sets` sets lists, each of at most `largest` members
+    pub(super) fn charge(self, sets: u64, largest: u64) -> Option<CardinalityCharge> {
+        CardinalityCharge::of(sets, self.sets).product(CardinalityCharge::of(largest, self.members))
+    }
+
+    /// What the union of sets of these `sizes` lists. A set TLC may walk twice can be any of them
+    pub(super) fn charge_each(self, sizes: &[u64]) -> Option<CardinalityCharge> {
+        match self.sets {
+            SetWalk::Canonical => sizes
+                .iter()
+                .map(|size| CardinalityCharge::of(*size, self.members))
+                .try_fold(CardinalityCharge::EMPTY_UNION, CardinalityCharge::sum),
+            SetWalk::Lazy(_) => {
+                let largest = sizes.iter().copied().max().unwrap_or(0);
+                self.charge(sizes.len() as u64, largest)
+            }
         }
     }
+
+    /// Whether TLC builds the union at once, as a set it holds as its members
+    pub(super) fn reducible(self) -> bool {
+        match self.listed {
+            Listed::Once => true,
+            Listed::EachWalk => false,
+        }
+    }
+}
+
+/// A set some larger set is built from, with how TLC walks it once it is evaluated
+#[derive(Clone)]
+pub(super) struct Factor<S> {
+    set: S,
+    walk: SetWalk,
+}
+
+impl<S> Factor<S> {
+    pub(super) fn set(&self) -> &S {
+        &self.set
+    }
+
+    pub(super) fn into_set(self) -> S {
+        self.set
+    }
+
+    /// The factor where its set is known to be `set`
+    pub(super) fn known_as<T>(&self, set: T) -> Factor<T> {
+        Factor {
+            set,
+            walk: self.walk,
+        }
+    }
+
+    fn charge(&self, members: u64) -> CardinalityCharge {
+        CardinalityCharge::of(members, self.walk)
+    }
+}
+
+impl Factor<CoreVal> {
+    /// The factor where its set is known at compile time
+    pub(super) fn constant(&self) -> Option<Factor<CanonValue>> {
+        match &self.set {
+            CoreVal::Static(set) => Some(self.known_as(set.clone())),
+            CoreVal::Dynamic(..) => None,
+        }
+    }
+}
+
+/// How a set TLC appends to one entry at a time stays within `-maxSetSize`, settled before the
+/// walk that builds it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SetMaterializationPlan {
+    /// No walk of its operands lists more entries than TLC allows
+    Fits,
+    /// Some walk may, and TLC appends exactly the entries the compiled walk keeps, so the run
+    /// counts those
+    CountAppends(Option<CardinalityCharge>),
 }
 
 /// The canonical value and what a Reducible operation can copy before normalization.
@@ -319,41 +460,164 @@ fn copy_entries<T, E>(
 }
 
 impl<'a> Spec<'a> {
-    pub(super) fn lists_lazy(&mut self, n: Option<u64>, id: Option<ExprId>) -> R<()> {
-        self.lists(n, id)?;
-        if let Some(n) = n {
-            self.entries.join(LazyListings(n));
+    /// Declines a walk of `charge`, or of no known size, that may pass what TLC lists
+    fn charge_listing(
+        &mut self,
+        charge: Option<CardinalityCharge>,
+        listed: Listed,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let entries = charge.map(CardinalityCharge::entries);
+        self.lists(entries, id)?;
+        match (listed, entries) {
+            (Listed::EachWalk, Some(entries)) => self.entries.join(LazyListings(entries)),
+            (Listed::EachWalk, None) | (Listed::Once, _) => {}
         }
         Ok(())
     }
 
-    /// How TLC walks the set `expr` gives, once the set is evaluated
-    pub(super) fn set_walk(&self, expr: &'a Expr, env: &Env<'a>, st: &St) -> SetWalk {
-        match self.form(st, expr, env).lists_canonically() {
+    /// How TLC walks `UNION sets` after it evaluated `sets`
+    pub(super) fn union_walk(&self, sets: &'a Expr, env: &Env<'a>, st: &St) -> UnionWalk {
+        let enumerated = self.form_scope(st).enumerated(self.input, sets, env);
+        let walk = |canonical| match canonical {
             true => SetWalk::Canonical,
             false => SetWalk::Lazy(self.entries),
+        };
+        UnionWalk {
+            sets: walk(enumerated || self.enumerates_distinct(st, sets, env)),
+            members: walk(enumerated || self.computed(st, sets, env)),
+            listed: match enumerated {
+                true => Listed::Once,
+                false => Listed::EachWalk,
+            },
         }
     }
 
-    /// Charges listing the product of `factors`, each a cardinality and how TLC walks the set.
-    /// TLC keeps the product lazily, so its own walk gives every combination of their entries
-    pub(super) fn lists_product(
+    /// Charges listing a union walked as `walk`, and the most entries it then has
+    pub(super) fn charge_union(
         &mut self,
-        factors: impl IntoIterator<Item = Option<(u64, SetWalk)>>,
+        walk: UnionWalk,
+        charge: Option<CardinalityCharge>,
+        id: Option<ExprId>,
+    ) -> R<Option<u64>> {
+        self.charge_listing(charge, walk.listed, id)?;
+        Ok(charge.map(CardinalityCharge::entries))
+    }
+
+    /// Charges listing the operands of `op`, each with the most members it may have where TLC
+    /// holds it as its members or may keep it lazily
+    pub(super) fn charge_operands(
+        &mut self,
+        op: SetOp,
+        operands: [(Option<u64>, bool); 2],
         id: Option<ExprId>,
     ) -> R<()> {
-        let sizes = factors
-            .into_iter()
-            .try_fold((1u64, 1u64), |(members, listed), factor| {
-                let (distinct, walk) = factor?;
-                Some((
-                    members.checked_mul(distinct)?,
-                    listed.checked_mul(walk.entries(distinct))?,
-                ))
-            });
-        match sizes {
-            Some((members, listed)) if listed > members => self.lists_lazy(Some(listed), id),
-            _ => self.lists(sizes.map(|(_, listed)| listed), id),
+        let listings = self.entries;
+        let [receiver, other] = operands.map(|(members, reduces)| {
+            let walk = match reduces {
+                true => SetWalk::Canonical,
+                false => SetWalk::Lazy(listings),
+            };
+            members.map(|members| CardinalityCharge::of(members, walk))
+        });
+        let charge = match op {
+            SetOp::Union => receiver.zip(other).and_then(|(x, y)| x.sum(y)),
+            SetOp::Intersect | SetOp::Difference => receiver,
+        };
+        let listed = match operands.map(|(_, reduces)| reduces) {
+            [true, true] => Listed::Once,
+            [false, _] | [_, false] => Listed::EachWalk,
+        };
+        self.charge_listing(charge, listed, id)
+    }
+
+    /// `set`, which `expr` evaluated to, as a factor of a set built from it
+    pub(super) fn factor<S>(&self, set: S, expr: &'a Expr, env: &Env<'a>, st: &St) -> Factor<S> {
+        let walk = match self.form(st, expr, env).lists_canonically() {
+            true => SetWalk::Canonical,
+            false => SetWalk::Lazy(self.entries),
+        };
+        Factor { set, walk }
+    }
+
+    /// What TLC lists to walk the contexts of `binds` over `sets`, none where nothing bounds it
+    pub(super) fn contexts_charge(
+        &mut self,
+        st: &St,
+        binds: &'a [Bind],
+        sets: &[CoreVal],
+        env: &Env<'a>,
+        id: Option<ExprId>,
+    ) -> R<Option<CardinalityCharge>> {
+        let mut charge = Some(CardinalityCharge::EMPTY_PRODUCT);
+        for (b, set) in binds.iter().zip(sets) {
+            let Some(members) = self.listed_most(set, id)? else {
+                return Ok(None);
+            };
+            let factor = self.factor(set, &b.set, env, st).charge(members);
+            charge = charge.and_then(|charge| charge.product(factor));
+        }
+        Ok(charge)
+    }
+
+    /// Charges listing the product of `factors`, each with the most members it may have. TLC
+    /// keeps the product lazily, so its own walk gives every combination of their entries
+    pub(super) fn charge_product<'f, S: 'f>(
+        &mut self,
+        factors: impl IntoIterator<Item = (&'f Factor<S>, Option<u64>)>,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let charge = factors.into_iter().try_fold(
+            CardinalityCharge::EMPTY_PRODUCT,
+            |charge, (factor, members)| charge.product(factor.charge(members?)),
+        );
+        let listed = match charge.is_some_and(CardinalityCharge::repeats) {
+            true => Listed::EachWalk,
+            false => Listed::Once,
+        };
+        self.charge_listing(charge, listed, id)
+    }
+
+    /// How a set built by walking contexts that cost `charge` stays within `-maxSetSize`, where
+    /// `appends_kept` tells that TLC appends exactly the entries the walk keeps. Declines where
+    /// the walk may pass the limit and nothing counts what TLC appends
+    pub(super) fn materialization(
+        &self,
+        charge: Option<CardinalityCharge>,
+        appends_kept: bool,
+        id: Option<ExprId>,
+    ) -> R<SetMaterializationPlan> {
+        let fits = charge.is_some_and(|charge| charge.entries <= self.vector_limit());
+        if appends_kept && !fits {
+            return Ok(SetMaterializationPlan::CountAppends(charge));
+        }
+        self.lists(charge.map(CardinalityCharge::entries), id)?;
+        Ok(SetMaterializationPlan::Fits)
+    }
+
+    /// Stops the run where the `appended` entries of a set pass what its `plan` leaves room for
+    pub(super) fn check_appended(
+        &mut self,
+        plan: SetMaterializationPlan,
+        appended: impl FnOnce(&mut Self) -> R<CoreVal>,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        match plan {
+            SetMaterializationPlan::Fits => Ok(()),
+            SetMaterializationPlan::CountAppends(_) => {
+                let count = appended(self)?;
+                self.check_count(count, id)
+            }
+        }
+    }
+
+    /// Declines a walk whose appends turned out not to be counted, unless it always fits
+    pub(super) fn require_fit(&self, plan: SetMaterializationPlan, id: Option<ExprId>) -> R<()> {
+        match plan {
+            SetMaterializationPlan::Fits => Ok(()),
+            SetMaterializationPlan::CountAppends(charge) => {
+                self.lists(charge.map(CardinalityCharge::entries), id)
+            }
         }
     }
 
@@ -1105,6 +1369,55 @@ mod tests {
             |&x| out.push(x),
         );
         (result, out)
+    }
+
+    #[test]
+    fn a_product_charges_the_repeats_of_every_factor() {
+        let lazy = |listed| SetWalk::Lazy(LazyListings(listed));
+        let factor = |walk| Factor { set: (), walk };
+        let charge = |(walk, members)| factor(walk).charge(members);
+        let product = |factors: &[(SetWalk, u64)]| {
+            (factors.iter().copied()).try_fold(CardinalityCharge::EMPTY_PRODUCT, |all, f| {
+                all.product(charge(f))
+            })
+        };
+        let twice = product(&[(lazy(16), 8), (SetWalk::Canonical, 2)]).unwrap();
+        assert_eq!((twice.members, twice.entries()), (16, 32));
+        assert!(twice.repeats());
+        let once = product(&[(SetWalk::Canonical, 8), (SetWalk::Canonical, 2)]).unwrap();
+        assert_eq!((once.entries(), once.repeats()), (16, false));
+        // an empty factor leaves nothing to walk, however much was listed before it
+        assert_eq!(product(&[(lazy(16), 0)]).unwrap().entries(), 0);
+        assert_eq!(
+            product(&[(SetWalk::Canonical, u64::MAX), (lazy(2), 1)]),
+            None
+        );
+        let known = factor(lazy(16)).known_as(8);
+        assert_eq!(known.charge(8).entries(), 16);
+    }
+
+    #[test]
+    fn a_union_charges_the_repeats_of_its_sets_and_of_their_members() {
+        let lazy = |listed| SetWalk::Lazy(LazyListings(listed));
+        let entries = |sets, members, sizes: &[u64]| {
+            let listed = Listed::EachWalk;
+            (UnionWalk {
+                sets,
+                members,
+                listed,
+            }
+            .charge_each(sizes))
+            .map(CardinalityCharge::entries)
+        };
+        let canonical = SetWalk::Canonical;
+        assert_eq!(entries(canonical, canonical, &[3, 0, 5]), Some(8));
+        // each nonempty part may hold what was listed before it, an empty one nothing
+        assert_eq!(entries(canonical, lazy(7), &[3, 0, 5]), Some(14));
+        // any of the sets may be walked again, up to the largest
+        assert_eq!(entries(lazy(4), canonical, &[3, 0, 5]), Some(20));
+        assert_eq!(entries(lazy(4), lazy(7), &[3, 0, 5]), Some(28));
+        assert_eq!(entries(canonical, canonical, &[]), Some(0));
+        assert_eq!(entries(canonical, canonical, &[u64::MAX, 1]), None);
     }
 
     #[test]

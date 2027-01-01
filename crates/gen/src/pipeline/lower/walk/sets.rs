@@ -231,23 +231,29 @@ impl<'m> Ctx<'m> {
         Ok(mask::add(b, rep, out, &at)?)
     }
 
-    /// A change of member sort can give the same value a different bit position.
+    /// The set of bits `value`, held as `held`, over the universe `target`, and whether that
+    /// has every member, none where it is certain to. A change of member sort can give the same
+    /// value a different bit position
     pub(super) fn remap(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         value: StagedVal,
-        src: UniverseId,
-        dst: UniverseId,
+        held: &Rep,
+        target: UniverseId,
     ) -> LR<(StagedVal, Option<StagedVal>)> {
         let u = self.u();
-        let source = u.universe(src);
-        let target = u.universe(dst);
+        let source = match held.as_set() {
+            Some(SetRep::Bits(kind)) => u.values(kind),
+            Some(SetRep::Mask(id)) => u.universe(id).values(),
+            Some(SetRep::Members(_)) | None => return bug("a bit set without a universe"),
+        };
+        let target = u.universe(target);
         let value = b.share("bits", value)?;
-        let Some(bits) = Bits::of(&Rep::Mask(src), &value, u)? else {
+        let Some(bits) = Bits::of(held, &value, u)? else {
             return bug("a mask without words");
         };
         let mut pairs = Vec::with_capacity(source.len().min(target.len()));
-        super::super::rep::join::ranks(source.values(), target.values(), |i, j| pairs.push((i, j)));
+        super::super::rep::join::ranks(source, target.values(), |i, j| pairs.push((i, j)));
         let inside = if pairs.len() == source.len() {
             None
         } else {
@@ -274,10 +280,15 @@ impl<'m> Ctx<'m> {
         if matches!(v, CoreVal::Dynamic(_, Sort::Set(e)) if **e == Sort::Bottom) {
             return Ok((rep.zero(self.u())?, None));
         }
-        if let (Rep::Mask(src), Rep::Mask(dst)) = (&held, rep)
-            && src != dst
+        if let CoreVal::Static(c) = v
+            && let Some(bits) = rep.konst(c, self.u())?
         {
-            return self.remap(b, self.operand(v, &held)?, *src, *dst);
+            return Ok((b.share("bits", bits)?, None));
+        }
+        if let (Rep::Set(_) | Rep::Mask(_), Rep::Mask(target)) = (&held, rep)
+            && held != *rep
+        {
+            return self.remap(b, self.operand(v, &held)?, &held, *target);
         }
         let (CoreVal::Dynamic(t, sort), Rep::Members(elem, _), Rep::Mask(id)) = (v, &held, rep)
         else {

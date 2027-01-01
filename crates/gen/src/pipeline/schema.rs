@@ -20,6 +20,7 @@ mod decision;
 mod placement;
 mod repr;
 mod sort;
+mod stored;
 
 use warpspec_abi::MAX_WORDS;
 use warpspec_sema::hir::{Expr, VarId};
@@ -32,6 +33,9 @@ pub use self::placement::{Placement, Position};
 pub use self::repr::OPEN_LEN;
 pub(crate) use self::sort::INT_SET;
 pub use self::sort::{Bounds, Sort, VarRepr, Width};
+pub(crate) use self::stored::{
+    AtomCounts, SetForm, Stored, StoredForm, StoredLayout, WORD_MEMBERS,
+};
 use crate::pipeline::admission::DeclineReason;
 use crate::pipeline::analysis::{BoundProof, Hint, Maps, PipelineFacts, ProgramFacts, Projection};
 use crate::pipeline::options::CompileOptions;

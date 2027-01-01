@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::bounds::ValInfo;
-use super::collect::{Stored, held_parts, stored_parts};
+use super::collect::held_parts;
 use super::sequence::ElemBounds;
 use crate::pipeline::core_ir::{CoreVal, Sort};
+use crate::pipeline::schema::{Stored, StoredForm};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::VarRepr;
 
 /// All values of one sort share a register form. Layouts, constants and
 /// producers contribute lower bounds that can only grow along coercions.
@@ -379,19 +379,36 @@ impl Rooms {
         });
     }
 
-    pub(super) fn layout(&mut self, s: &Sort, r: &VarRepr) {
-        stored_parts(s, r, &mut |sort, part| match part {
-            Stored::Value(v) => self.constant_as(sort, v, Transfer::Both),
-            Stored::Elements { max_len, elem } => {
-                self.seqs.reserve(sort, max_len);
-                if let Sort::Seq(e) = sort
-                    && max_len > 0
-                {
-                    self.elements
-                        .record_bounds(sort, ElemBounds::from_repr(e, elem));
-                }
+    /// Room for everything the layout stores in `slot`, at the sort of its place, which
+    /// [`super::super::state::Field::loaded`] requires of the register
+    pub(super) fn layout(&mut self, slot: &Stored<'_>) {
+        slot.each_part(&mut |part| {
+            let (place, values) = part.listed();
+            for v in values {
+                self.constant_as(place, v, Transfer::Both);
             }
-            Stored::Members(cap) => self.sets.reserve(sort, cap),
+            match part.form() {
+                StoredForm::Bits { universe, .. } => {
+                    let members = u32::try_from(universe.len()).unwrap_or(u32::MAX);
+                    self.sets.reserve(part.sort(), members);
+                }
+                StoredForm::Members { cap, .. } => self.sets.reserve(part.sort(), *cap),
+                StoredForm::Seq { max_len, elem } => {
+                    self.seqs.reserve(part.sort(), *max_len);
+                    if *max_len > 0 {
+                        self.elements
+                            .record_bounds(part.sort(), ElemBounds::from_stored(elem));
+                    }
+                }
+                StoredForm::Empty
+                | StoredForm::Handle
+                | StoredForm::Bool
+                | StoredForm::Int { .. }
+                | StoredForm::Listed(_)
+                | StoredForm::Tuple(_)
+                | StoredForm::Record(_)
+                | StoredForm::Function { .. } => {}
+            }
         });
     }
 }
@@ -399,7 +416,7 @@ impl Rooms {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::types::VarRepr;
+    use crate::pipeline::types::{VarRepr, Width};
     use std::collections::BTreeMap;
     use warpspec_value::canon::{NameTable, Tree};
 
@@ -455,7 +472,7 @@ mod tests {
             let bits = Width::new(universe.len() as u32);
             let repr = VarRepr::BitSet { universe, bits };
             let mut rooms = Rooms::default();
-            rooms.layout(&sort, &repr);
+            rooms.layout(&Stored::of(&sort, &repr).expect("bits hold a set"));
             (
                 rooms.sets.get(&sort),
                 rooms.sets.get(elem),
@@ -553,55 +570,35 @@ mod tests {
     }
 
     #[test]
-    fn val_info_and_layout_handle_function_repr_with_tuple_sort() {
-        let seq_sort = Sort::Seq(Box::new(Sort::Int));
-        let tuple_sort = Sort::Tuple(vec![seq_sort.clone(), seq_sort.clone()]);
-        let seq_repr = VarRepr::Seq {
-            max_len: 5,
-            word_bits: crate::pipeline::types::Width::new(13),
+    fn layouts_bound_each_sequence_at_the_sort_of_its_place() {
+        let ints = |max_len, min, max| VarRepr::Seq {
+            max_len,
+            word_bits: Width::new(3),
             elem: Box::new(VarRepr::Int {
-                min: 1,
-                max: 4,
-                bits: crate::pipeline::types::Width::new(2),
+                min,
+                max,
+                bits: Width::new(3),
             }),
         };
-        let fn_repr = VarRepr::Function {
-            keys: Vec::new(),
-            range: Box::new(seq_repr),
-        };
+        let seq_sort = Sort::Seq(Box::new(Sort::Int));
+        let pair_sort = Sort::Tuple(vec![seq_sort.clone(), seq_sort.clone()]);
+        let pair_repr = VarRepr::Tuple(vec![ints(5, 1, 4), ints(2, 0, 6)]);
+        let pair = Stored::of(&pair_sort, &pair_repr).unwrap();
 
         let mut rooms = Rooms::default();
-        rooms.layout(&tuple_sort, &fn_repr);
+        rooms.layout(&pair);
         assert_eq!(rooms.seqs.get(&seq_sort), 5);
         assert_eq!(
             rooms.elements.bounds(&seq_sort),
-            Some(&ElemBounds::Int { min: 1, max: 4 })
+            Some(&ElemBounds::Int { min: 0, max: 6 })
         );
 
-        let info = ValInfo::from_repr(&tuple_sort, &fn_repr);
-        let empty_seed = ValInfo::Tuple(vec![]);
-        let joined = empty_seed.join(&info);
-        rooms.widen_from_info(&tuple_sort, &joined);
-        let empty_seq = ValInfo::from_repr(
-            &Sort::Seq(Box::new(Sort::Bottom)),
-            &VarRepr::Seq {
-                max_len: 0,
-                word_bits: crate::pipeline::types::Width::ZERO,
-                elem: Box::new(VarRepr::Bool),
-            },
-        );
-        let non_empty_seq = ValInfo::from_repr(
-            &seq_sort,
-            &VarRepr::Seq {
-                max_len: 4,
-                word_bits: crate::pipeline::types::Width::new(11),
-                elem: Box::new(VarRepr::Int {
-                    min: 0,
-                    max: 6,
-                    bits: crate::pipeline::types::Width::new(3),
-                }),
-            },
-        );
-        assert_eq!(empty_seq.join(&non_empty_seq), non_empty_seq);
+        let of_nothing = Sort::Seq(Box::new(Sort::Bottom));
+        let empty_repr = ints(0, 0, 0);
+        let empty = ValInfo::from_stored(&Stored::of(&of_nothing, &empty_repr).unwrap());
+        let some_repr = ints(4, 0, 6);
+        let some = ValInfo::from_stored(&Stored::of(&seq_sort, &some_repr).unwrap());
+        assert_eq!(empty.join(&some), some);
+        assert_eq!(some.seq_len(), Some(4));
     }
 }

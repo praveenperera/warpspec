@@ -13,39 +13,31 @@ use crate::pipeline::core_ir::{
     Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
     FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
 };
+use crate::pipeline::schema::{Stored, StoredLayout};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::LayoutPlan;
 
 /// Computes sequence capacities and joins the member bounds of all sets sharing a form.
 pub(super) fn collect_bounds(
     p: &CoreProgram,
-    layout: &LayoutPlan,
+    layout: &StoredLayout<'_>,
     rooms: &mut Rooms,
     joined: u32,
 ) -> Vec<(Sort, ValInfo)> {
-    let vars: HashMap<VarId, ValInfo> = layout
-        .schema
-        .vars
-        .iter()
-        .map(|v| (v.var, ValInfo::from_repr(&v.sort, &v.repr)))
+    let vars = (layout.vars().iter().enumerate())
+        .map(|(i, v)| (VarId::from_index(i), ValInfo::from_stored(v)))
         .collect();
     let mut bounds = Bounds {
         vars,
         rooms,
         joined,
         infos: HashMap::new(),
-        view: layout.view.as_ref(),
+        view: layout.view(),
     };
     bounds.search(p);
     let mut infos = bounds.infos;
     let mut stored = Vec::new();
-    for var in layout
-        .schema
-        .vars
-        .iter()
-        .chain(layout.view.iter().flat_map(|v| &v.vars))
-    {
-        collection_sorts(&var.sort, &mut stored);
+    for slot in layout.slots() {
+        collection_sorts(slot.sort(), &mut stored);
     }
     let mut sets: Vec<(Sort, ValInfo)> = Vec::new();
     for (id, sort) in (0..).zip(&p.temps) {
@@ -71,19 +63,19 @@ pub(super) struct Bounds<'a> {
     rooms: &'a mut Rooms,
     joined: u32,
     infos: HashMap<TempId, ValInfo>,
-    view: Option<&'a crate::pipeline::types::StateSchema>,
+    view: &'a [Stored<'a>],
 }
 
 impl Visit<'_> for Bounds<'_> {
     fn view(&mut self, body: &Block) {
         let out = self.result(body);
-        for var in self.view.into_iter().flat_map(|v| &v.vars) {
-            if matches!(var.sort, Sort::Seq(_))
+        for slot in self.view {
+            if matches!(slot.sort(), Sort::Seq(_))
                 && let Some(n) = out.seq_len()
             {
-                self.rooms.reserve_seq(&var.sort, n);
+                self.rooms.reserve_seq(slot.sort(), n);
             }
-            self.rooms.widen_from_info(&var.sort, &out);
+            self.rooms.widen_from_info(slot.sort(), &out);
         }
     }
 

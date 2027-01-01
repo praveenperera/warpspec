@@ -7,7 +7,8 @@ use super::Kind;
 pub(super) enum Form {
     Scalar(Kind),
     Handle,
-    Bits(Kind),
+    /// A word over every value of the kind the model names, and how many those are
+    Bits(Kind, u32),
     Mask(usize),
     Members(u32),
     Sequence(u32),
@@ -75,11 +76,17 @@ pub(super) fn decide(a: Form, b: Form, allow_handle: bool) -> Join {
     match (a, b) {
         (Handle, _) if allow_handle => Left,
         (_, Handle) if allow_handle => Right,
-        (Scalar(x), Scalar(y)) | (Bits(x), Bits(y)) if x == y => Left,
+        (Scalar(x), Scalar(y)) | (Bits(x, _), Bits(y, _)) if x == y => Left,
         (Scalar(Kind::Symbol), Scalar(Kind::Str | Kind::Model)) => Left,
         (Scalar(Kind::Str | Kind::Model), Scalar(Kind::Symbol)) => Right,
-        (Members(0), Bits(_) | Mask(_) | Members(_)) => Right,
-        (Bits(_) | Mask(_) | Members(_), Members(0)) => Left,
+        (Members(0), Bits(..) | Mask(_) | Members(_)) => Right,
+        (Bits(..) | Mask(_) | Members(_), Members(0)) => Left,
+        // a set of strings or of model values is also a set of symbols, which holds them at other
+        // positions
+        (Bits(Kind::Str | Kind::Model, x), Mask(y))
+        | (Mask(y), Bits(Kind::Str | Kind::Model, x)) => Join::Members(y.max(x as usize)),
+        (Bits(Kind::Str | Kind::Model, x), Members(y))
+        | (Members(y), Bits(Kind::Str | Kind::Model, x)) => Join::Members(x.max(y) as usize),
         (Mask(x), Mask(y)) => Join::Members(x.max(y)),
         (Mask(x), Members(n)) | (Members(n), Mask(x)) => Join::Members(x.max(n as usize)),
         (Members(m), Members(n)) => Join::Members(m.max(n) as usize),

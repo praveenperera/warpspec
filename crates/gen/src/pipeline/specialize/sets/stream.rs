@@ -39,26 +39,6 @@ pub(super) enum Keep<'a> {
 }
 
 impl<'a> Spec<'a> {
-    /// How many members TLC may list to walk the contexts of `binds` over `sets`
-    pub(in crate::pipeline::specialize) fn listed_contexts(
-        &mut self,
-        st: &St,
-        binds: &'a [Bind],
-        sets: &[CoreVal],
-        env: &Env<'a>,
-        id: Option<ExprId>,
-    ) -> R<Option<u64>> {
-        let mut n = Some(1u64);
-        for (b, set) in binds.iter().zip(sets) {
-            let Some(most) = self.listed_most(set, id)? else {
-                return Ok(None);
-            };
-            let walk = self.set_walk(&b.set, env, st);
-            n = n.and_then(|n| n.checked_mul(walk.entries(most)));
-        }
-        Ok(n)
-    }
-
     /// The members `x' \in e` assigns, in TLC's order
     pub(in crate::pipeline::specialize) fn stream(
         &mut self,

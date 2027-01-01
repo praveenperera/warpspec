@@ -190,14 +190,14 @@ impl<'m> Ctx<'m> {
         match (from, rep) {
             (_, Rep::Handle) => self.interned(b, from, val),
             (Rep::Handle, _) => self.typed(b, val, rep, None),
-            (Rep::Mask(src), Rep::Mask(dst)) => {
-                let (bits, inside) = self.remap(b, val, *src, *dst)?;
+            (Rep::Set(_) | Rep::Mask(_), Rep::Mask(target)) => {
+                let (bits, inside) = self.remap(b, val, from, *target)?;
                 if let Some(inside) = inside {
                     self.guard_fail(b, inside, None)?;
                 }
                 Ok(bits)
             }
-            (Rep::Mask(_), Rep::Members(..)) | (Rep::Members(..), Rep::Mask(_)) => {
+            (Rep::Set(_) | Rep::Mask(_), Rep::Members(..)) | (Rep::Members(..), Rep::Mask(_)) => {
                 let Sort::Set(elem) = sort else {
                     return bug("a set conversion without a member sort");
                 };
@@ -400,8 +400,8 @@ impl<'m> Ctx<'m> {
             })
         };
         match (&left, &right) {
-            (Rep::Mask(_), Rep::Members(..)) if fits(b, &left)? => Ok(left),
-            (Rep::Members(..), Rep::Mask(_)) if fits(a, &right)? => Ok(right),
+            (Rep::Mask(_), Rep::Members(..) | Rep::Set(_)) if fits(b, &left)? => Ok(left),
+            (Rep::Members(..) | Rep::Set(_), Rep::Mask(_)) if fits(a, &right)? => Ok(right),
             _ => self.common_rep((&sorts::of(a), left), (&sorts::of(b), right)),
         }
     }

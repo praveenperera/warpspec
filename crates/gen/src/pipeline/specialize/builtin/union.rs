@@ -42,8 +42,8 @@ impl<'a> Spec<'a> {
         {
             let id = Some(a.id());
             let sets = self.bind_sets(binds, env, st, id)?;
-            let listed = self.listed_contexts(st, binds, &sets, env, id)?;
-            self.lists(listed, id)?;
+            let charge = self.contexts_charge(st, binds, &sets, env, id)?;
+            self.materialization(charge, false, id)?;
             return self.collect_set(
                 (Collect::Map, TupleWidth::Exact),
                 (params, sets),
@@ -77,52 +77,33 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let enumerated = self.form_scope(st).enumerated(self.input, sets, env);
-        let distinct = enumerated || self.enumerates_distinct(st, sets, env);
-        let listed_parts = enumerated || self.computed(st, sets, env);
-        let previous = self.entries;
-        let inner = |n| {
-            if listed_parts {
-                n
-            } else {
-                previous.including(n)
-            }
-        };
-        let product = |(n, m)| {
-            let outer = if distinct { n } else { previous.including(n) };
-            outer.checked_mul(inner(m))
-        };
-        let charge = |s: &mut Self, listed| {
-            if enumerated {
-                s.lists(listed, id)
-            } else {
-                s.lists_lazy(listed, id)
-            }
-        };
+        let walk = self.union_walk(sets, env, st);
         let (value, listed) = match v {
             CoreVal::Static(s) => {
-                let listed = if let Node::Set(parts) = s.node() {
-                    let mut sizes = parts.iter().map(|part| match part.node() {
-                        Node::Set(xs) => Some(xs.len() as u64),
-                        Node::Bool(_)
-                        | Node::Int(_)
-                        | Node::Str(_)
-                        | Node::Model(_)
-                        | Node::Seq(_)
-                        | Node::Rec(_)
-                        | Node::Fun(_) => None,
-                    });
-                    if distinct {
-                        sizes.try_fold(0u64, |sum, n| sum.checked_add(inner(n?)))
-                    } else {
-                        sizes
-                            .try_fold(0u64, |max, n| Some(max.max(n?)))
-                            .and_then(|largest| product((parts.len() as u64, largest)))
-                    }
-                } else {
-                    None
+                let sizes = match s.node() {
+                    Node::Set(parts) => parts
+                        .iter()
+                        .map(|part| match part.node() {
+                            Node::Set(xs) => Some(xs.len() as u64),
+                            Node::Bool(_)
+                            | Node::Int(_)
+                            | Node::Str(_)
+                            | Node::Model(_)
+                            | Node::Seq(_)
+                            | Node::Rec(_)
+                            | Node::Fun(_) => None,
+                        })
+                        .collect::<Option<Vec<_>>>(),
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Model(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => None,
                 };
-                charge(self, listed)?;
+                let charge = sizes.and_then(|sizes| walk.charge_each(&sizes));
+                let listed = self.charge_union(walk, charge, id)?;
                 let r = ops::big_union::<_, OpError>(self.tree, &s);
                 (CoreVal::Static(self.op(r, id)?), listed)
             }
@@ -131,10 +112,10 @@ impl<'a> Spec<'a> {
             {
                 let shape = self.shape(&v);
                 let member = self.shapes.elem(shape);
-                let listed = (self.capacity(shape))
+                let charge = (self.capacity(shape))
                     .zip(self.capacity(member))
-                    .and_then(|(n, m)| product((u64::from(n), u64::from(m))));
-                charge(self, listed)?;
+                    .and_then(|(n, m)| walk.charge(u64::from(n), u64::from(m)));
+                let listed = self.charge_union(walk, charge, id)?;
                 let sort = sorts::elem(&sorts::of(&v));
                 (self.produce(SetSource::Flatten(v), sort, id)?, listed)
             }
@@ -142,15 +123,16 @@ impl<'a> Spec<'a> {
                 let outer = self.listed_most(&v, id)?;
                 let all = self.on_arena(ArenaOp::Flatten, [v], id)?;
                 let each = self.listed_most(&all, id)?;
-                let listed = outer.zip(each).and_then(product);
-                charge(self, listed)?;
+                let charge = outer.zip(each).and_then(|(n, m)| walk.charge(n, m));
+                let listed = self.charge_union(walk, charge, id)?;
                 (all, listed)
             }
             CoreVal::Dynamic(..) => {
                 return unsupported("UNION of a value other than a set of sets");
             }
         };
-        Ok(Evaluated::bounded(value, listed.filter(|_| enumerated)).reducible(enumerated))
+        let reducible = walk.reducible();
+        Ok(Evaluated::bounded(value, listed.filter(|_| reducible)).reducible(reducible))
     }
 
     /// `f @@ g`, whose keys TLC lists into a growing vector: each of `f`, then each `f` lacks.
@@ -320,24 +302,7 @@ impl<'a> Spec<'a> {
             Listing::Counted => {}
         }
         let (n, m) = (self.listed_most(a, id)?, self.listed_most(b, id)?);
-        let [n, m] = std::array::from_fn(|i| {
-            [n, m][i].map(|size| {
-                if reduces[i] {
-                    size
-                } else {
-                    self.entries.including(size)
-                }
-            })
-        });
-        let listed = match op {
-            SetOp::Union => n.zip(m).and_then(|(n, m)| n.checked_add(m)),
-            SetOp::Intersect | SetOp::Difference => n,
-        };
-        if reduces == [true, true] {
-            self.lists(listed, id)
-        } else {
-            self.lists_lazy(listed, id)
-        }
+        self.charge_operands(op, [(n, reduces[0]), (m, reduces[1])], id)
     }
 
     pub(super) fn combined(
