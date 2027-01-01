@@ -762,7 +762,6 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
     if lists_into_vector(l) {
         budget.check_set_size(walked.len() as u64)?;
     }
-    let out = budget.vec_of(&walked)?;
     if !cached {
         // TLC normalizes the enumeration where something first walks or compares it, so a
         // walk that sorts as TLC sorts and repeats nothing is that sorted set; a walk whose
@@ -773,8 +772,9 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
             Err(f) if f.is_refusal() => return Err(f),
             Err(_) => {}
         }
-        return Value::enumeration(out, budget);
+        return Value::enumeration(budget.vec_of(&walked)?, budget);
     }
+    let out = budget.vec_of(&walked)?;
     // `deepNormalize()` normalizes each member before the enumeration itself
     for x in &out {
         x.deep_normalize(budget)?;

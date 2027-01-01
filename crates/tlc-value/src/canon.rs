@@ -56,29 +56,17 @@ impl Value {
             Node::Str(s) => Ok(Value::Str(interner.atom(s.as_str()))),
             Node::Model(m) => Ok(Value::Model(interner.atom(m.as_str()))),
             Node::Set(xs) => {
-                b.admit_items::<Value>(xs.len())?;
-                let members = xs
-                    .iter()
-                    .map(|x| Self::from_canon(x, interner, b))
-                    .collect::<R<Vec<_>>>()?;
+                let members = b.try_collect(xs.iter().map(|x| Self::from_canon(x, interner, b)))?;
                 Value::set_unsized(members, b, true)
             }
             Node::Seq(xs) => {
-                b.admit_items::<Value>(xs.len())?;
-                let elems = xs
-                    .iter()
-                    .map(|x| Self::from_canon(x, interner, b))
-                    .collect::<R<Vec<_>>>()?;
+                let elems = b.try_collect(xs.iter().map(|x| Self::from_canon(x, interner, b)))?;
                 Value::seq(elems, b)
             }
             Node::Rec(fs) => {
-                b.admit_items::<(Atom, Value)>(fs.len())?;
-                let fields = fs
-                    .iter()
-                    .map(|(n, x)| {
-                        Ok((interner.atom(n.as_str()), Self::from_canon(x, interner, b)?))
-                    })
-                    .collect::<R<Vec<_>>>()?;
+                let fields = b.try_collect(fs.iter().map(|(n, x)| {
+                    Ok((interner.atom(n.as_str()), Self::from_canon(x, interner, b)?))
+                }))?;
                 // canonical records also store functions on arbitrary string keys
                 let form = if prints_as_record(&Reader, fs) {
                     RecordForm::Record
@@ -88,16 +76,12 @@ impl Value {
                 Value::rec_with_form(fields, form, b)
             }
             Node::Fun(kv) => {
-                b.admit_items::<(Value, Value)>(kv.len())?;
-                let pairs = kv
-                    .iter()
-                    .map(|(k, x)| {
-                        Ok((
-                            Self::from_canon(k, interner, b)?,
-                            Self::from_canon(x, interner, b)?,
-                        ))
-                    })
-                    .collect::<R<Vec<_>>>()?;
+                let pairs = b.try_collect(kv.iter().map(|(k, x)| {
+                    Ok((
+                        Self::from_canon(k, interner, b)?,
+                        Self::from_canon(x, interner, b)?,
+                    ))
+                }))?;
                 Value::fun(pairs, Dom::Listed, b)
             }
         }
@@ -140,8 +124,7 @@ impl Admit<'_, '_> {
             Value::Str(s) => Ok(self.tree.str(self.name(s)?)?),
             Value::Model(m) => Ok(self.tree.model(self.name(m)?)?),
             Value::Set(xs) => {
-                self.b.admit_items::<CanonValue>(xs.len())?;
-                let members = xs.iter().map(|x| self.value(x)).collect::<Result<_, _>>()?;
+                let members = self.listed(xs.iter().map(|x| self.value(x)))?;
                 built(self.tree.set(members))
             }
             // An interval function on 1..n has the tuple's key checks, order and display.
@@ -150,8 +133,7 @@ impl Admit<'_, '_> {
             Value::Seq(xs, dom)
                 if *dom == Dom::Tuple || (*dom == Dom::Interval && !xs.is_empty()) =>
             {
-                self.b.admit_items::<CanonValue>(xs.len())?;
-                let elems = xs.iter().map(|x| self.value(x)).collect::<Result<_, _>>()?;
+                let elems = self.listed(xs.iter().map(|x| self.value(x)))?;
                 built(self.tree.seq(elems))
             }
             Value::Rec(fs, RecordForm::Record) if !fs.is_empty() => {
@@ -162,19 +144,13 @@ impl Admit<'_, '_> {
                         "a record with field {bad:?}, which TLC prints verbatim"
                     )));
                 }
-                self.b.admit_items::<(Name, CanonValue)>(fs.len())?;
-                let fields = fs
-                    .iter()
-                    .map(|(n, x)| Ok((self.name(n)?, self.value(x)?)))
-                    .collect::<Result<_, AdmissionError>>()?;
+                let fields =
+                    self.listed(fs.iter().map(|(n, x)| Ok((self.name(n)?, self.value(x)?))))?;
                 built(self.tree.record(fields))
             }
             Value::Fun(kv, Dom::Listed) => {
-                self.b.admit_items::<(CanonValue, CanonValue)>(kv.len())?;
-                let graph: Vec<_> = kv
-                    .iter()
-                    .map(|(k, x)| Ok((self.value(k)?, self.value(x)?)))
-                    .collect::<Result<_, AdmissionError>>()?;
+                let graph =
+                    self.listed(kv.iter().map(|(k, x)| Ok((self.value(k)?, self.value(x)?))))?;
                 let n = graph.len();
                 let f = Function::new(self.tree, graph).map_err(|e| match e {
                     // a duplicate key is a broken object, not an error TLC raises reading it
@@ -201,11 +177,7 @@ impl Admit<'_, '_> {
             // a set enumeration TLC has sorted in place is the set of its members, as one it
             // was built sorted: nothing reads its written order again
             Value::Lazy(l) if let Some(members) = l.sorted_literal() => {
-                self.b.admit_items::<CanonValue>(members.len())?;
-                let members = members
-                    .iter()
-                    .map(|x| self.value(x))
-                    .collect::<Result<_, _>>()?;
+                let members = self.listed(members.iter().map(|x| self.value(x)))?;
                 built(self.tree.set(members))
             }
             Value::Lazy(_) | Value::LazyFun(_) => Err(identity(format!(
@@ -225,8 +197,21 @@ impl Admit<'_, '_> {
         let bound = |i: i64| i32::try_from(i).map_err(|_| AdmissionError::IntegerWidth(i));
         // an empty interval's bounds are read too, as TLC's own 32-bit ones are
         let (lo, hi) = (bound(lo)?, bound(hi)?);
-        self.b.admit_items::<CanonValue>(len as usize)?;
-        built(self.tree.set((lo..=hi).map(|i| self.tree.int(i)).collect()))
+        let members = self.listed((lo..=hi).map(|i| Ok(self.tree.int(i))))?;
+        built(self.tree.set(members))
+    }
+
+    /// The parts of a value until one has no canonical form, each growth admitted before it is
+    /// made
+    fn listed<T>(
+        &self,
+        parts: impl Iterator<Item = Result<T, AdmissionError>>,
+    ) -> Result<Vec<T>, AdmissionError> {
+        let mut out = self.b.vec(parts.size_hint().0)?;
+        for part in parts {
+            self.b.push(&mut out, part?)?;
+        }
+        Ok(out)
     }
 
     /// The tree's name for `a`, at the rank `a` has in the interner's order
