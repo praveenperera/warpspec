@@ -21,6 +21,9 @@ use crate::eval::context::{Ctx, St};
 /// The closures a worker may hold before its next batch collects
 const WORKER_CLOSURES: usize = 256;
 
+/// The closures a serial search makes before it first collects
+const SEARCH_CLOSURES: usize = 256;
+
 #[derive(Clone)]
 pub(crate) struct Closures<T> {
     slots: BudgetedVec<Option<T>>,
@@ -71,11 +74,27 @@ impl<T> Closures<T> {
         self.next = 0;
     }
 
-    /// Keeps the earlier slots, which can be referenced by a suspended action walk.
-    fn sweep_tail(&mut self, start: usize, live: &[bool]) {
-        let freed = self.free(start, live);
+    /// Opens a scope whose closures all land past the slots held now, which a suspended action
+    /// walk may reference
+    fn open_scope(&mut self) -> Scope {
+        let scope = Scope {
+            start: self.len(),
+            resume: self.next,
+        };
+        self.next = scope.start;
+        scope
+    }
+
+    /// Frees what `scope` made and `live` leaves out
+    fn sweep_scope(&mut self, scope: Scope, live: &[bool]) {
+        let freed = self.free(scope.start, live);
         self.occupied -= freed;
         self.made -= freed;
+    }
+
+    /// Ends `scope`, so the next closure takes an empty slot from before it
+    fn close_scope(&mut self, scope: Scope) {
+        self.next = scope.resume;
     }
 
     /// Empties the slots from `start` on that `live` leaves out, and says how many held a
@@ -95,7 +114,6 @@ impl<T> Closures<T> {
                 *slot = None;
             }
         }
-        self.next = end;
         freed
     }
 
@@ -111,6 +129,14 @@ impl<T> Index<usize> for Closures<T> {
     fn index(&self, index: usize) -> &T {
         self.slots[index].as_ref().expect("live closure handle")
     }
+}
+
+/// Where a predicate's closures start in an arena, and where the search for an empty slot
+/// stood before it
+#[derive(Clone, Copy)]
+struct Scope {
+    start: usize,
+    resume: usize,
 }
 
 /// A closure a value holds by its place in an arena
@@ -174,6 +200,80 @@ impl OpenBatch {
     }
 }
 
+/// The values a search keeps for one state
+pub(crate) trait KeptValues {
+    fn kept_values(&self, id: usize) -> impl Iterator<Item = &Value>;
+}
+
+/// The closures a serial search holds between two rows, collected as it makes more, so what one
+/// row costs never grows with the rows before it
+pub(crate) struct SearchClosures {
+    /// The slots before these were filled before the search, and callers it cannot see may
+    /// hold them
+    functions: usize,
+    filters: usize,
+    /// How many kept states were searched for closures
+    scanned: usize,
+    /// Those of them that hold one
+    holders: BudgetedVec<u32>,
+    /// The closures to make before the next collection: as many as the values the last one
+    /// walked, so collections cost each closure a constant
+    due: usize,
+}
+
+impl SearchClosures {
+    pub(crate) fn of(m: &Machine<'_>) -> Self {
+        Self {
+            functions: m.lazy.funs.borrow().len(),
+            filters: m.lazy.filters.borrow().len(),
+            scanned: 0,
+            holders: BudgetedVec::new(),
+            due: SEARCH_CLOSURES,
+        }
+    }
+
+    /// Frees the closures nothing reaches once enough were made. The caller is between two
+    /// rows, with no successor pending, and `kept` holds the first `len` states it kept
+    pub(crate) fn collect<'p>(
+        &mut self,
+        m: &Machine<'p>,
+        kept: &impl KeptValues,
+        len: usize,
+        checks: &ResolvedChecks<'p>,
+        temporal: TemporalRoots<'_, 'p>,
+    ) -> R<()> {
+        let made = m.lazy.funs.borrow().made + m.lazy.filters.borrow().made;
+        if made < self.due {
+            return Ok(());
+        }
+        let mut live = m.closure_walk(false)?;
+        for id in self.scanned..len {
+            live.shared = Visited::default();
+            live.met = false;
+            live.values(kept.kept_values(id))?;
+            if live.met {
+                self.holders.push(id as u32, Some(&m.limits.memory), || {
+                    "the states holding closures".into()
+                })?;
+            }
+        }
+        let scanned = live.walked;
+        self.scanned = len;
+        for &id in self.holders.iter() {
+            live.values(kept.kept_values(id as usize))?;
+        }
+        live.earlier(&m.lazy.funs.borrow(), self.functions, |i| {
+            Handle::Function(LazyFunId(i))
+        });
+        live.earlier(&m.lazy.filters.borrow(), self.filters, |i| {
+            Handle::Filter(LazyFilterId(i))
+        });
+        m.sweep_unreached(&mut live, checks, temporal)?;
+        self.due = SEARCH_CLOSURES.max(live.walked - scanned);
+        Ok(())
+    }
+}
+
 /// The allocations a walk has met, by address, admitted against the check's memory
 #[derive(Default)]
 struct Visited(BudgetedTable<usize>);
@@ -213,11 +313,24 @@ struct Reachable<'b> {
     frames: Visited,
     /// The entries and lazy sets already walked
     shared: Visited,
+    /// Whether a closure was met since this was last cleared
+    met: bool,
+    /// How many values and frames the walk looked at
+    walked: usize,
     budget: Budget<'b>,
     gate: &'b Gate,
 }
 
 impl Reachable<'_> {
+    /// Marks every closure `arena` holds before slot `end`
+    fn earlier<T>(&mut self, arena: &Closures<T>, end: usize, handle: fn(u32) -> Handle) {
+        for (i, entry) in arena.slots.iter().take(end).enumerate() {
+            if entry.is_some() {
+                self.mark(handle(i as u32));
+            }
+        }
+    }
+
     fn values<'a>(&mut self, values: impl IntoIterator<Item = &'a Value>) -> R<()> {
         for v in values {
             self.value(v)?;
@@ -239,6 +352,7 @@ impl Reachable<'_> {
 
     fn value(&mut self, v: &Value) -> R<()> {
         self.budget.tick()?;
+        self.walked += 1;
         match v {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
             Value::LazyFun(id) => {
@@ -316,6 +430,7 @@ impl Reachable<'_> {
     }
 
     fn mark(&mut self, handle: Handle) {
+        self.met = true;
         let marked = match handle {
             Handle::Function(id) => &mut self.functions[id.0 as usize],
             Handle::Filter(id) => &mut self.filters[id.0 as usize],
@@ -365,6 +480,7 @@ impl Reachable<'_> {
                 break;
             }
             self.budget.tick()?;
+            self.walked += 1;
             if let Some(activation) = &frame.activation {
                 self.values(&activation.sets)?;
             }
@@ -417,6 +533,8 @@ impl<'p> Machine<'p> {
             filters: vec![false; filters],
             frames: Visited::default(),
             shared: Visited::default(),
+            met: false,
+            walked: 0,
             budget: self.budget(),
             gate: &self.limits.memory,
         })
@@ -467,6 +585,16 @@ impl<'p> Machine<'p> {
         }
         let mut live = self.closure_walk(false)?;
         live.values(states.iter().flatten())?;
+        self.sweep_unreached(&mut live, checks, temporal)
+    }
+
+    /// Frees every closure neither what `live` has walked, the checks nor the machine reach
+    fn sweep_unreached(
+        &self,
+        live: &mut Reachable<'_>,
+        checks: &ResolvedChecks<'p>,
+        temporal: TemporalRoots<'_, 'p>,
+    ) -> R<()> {
         // property quantifiers and LET bindings are resolved once for all traces
         for prop in checks
             .invariants
@@ -479,9 +607,9 @@ impl<'p> Machine<'p> {
         for prop in &checks.temporal {
             live.env(&prop.env)?;
         }
-        temporal.mark(&mut live)?;
-        self.evaluator_roots(&mut live)?;
-        self.follow_closures(&mut live)?;
+        temporal.mark(live)?;
+        self.evaluator_roots(live)?;
+        self.follow_closures(live)?;
         self.lazy.funs.borrow_mut().sweep(&live.functions);
         self.lazy.filters.borrow_mut().sweep(&live.filters);
         self.collect_memo_cycles();
@@ -571,30 +699,39 @@ impl<'p> Machine<'p> {
         cx: &Ctx<'_>,
         eval: impl FnOnce() -> R<Value>,
     ) -> R<Value> {
-        let fun_start = {
+        let functions = {
             let mut arena = self.lazy.funs.borrow_mut();
             arena.scoped = true;
-            arena.next = arena.len();
-            arena.len()
+            arena.open_scope()
         };
-        let filter_start = {
-            let mut arena = self.lazy.filters.borrow_mut();
-            arena.next = arena.len();
-            arena.len()
-        };
+        let filters = self.lazy.filters.borrow_mut().open_scope();
         let result = eval();
         self.lazy.funs.borrow_mut().scoped = false;
-        if result.is_err() {
-            self.collect_memo_cycles();
-            return result;
-        }
-        if self.lazy.funs.borrow().len() == fun_start
-            && self.lazy.filters.borrow().len() == filter_start
-        {
-            self.collect_memo_cycles();
-            return result;
-        }
+        let swept = match &result {
+            Ok(v) => self.sweep_predicate(env, cx, v, functions, filters),
+            Err(_) => Ok(()),
+        };
+        self.lazy.funs.borrow_mut().close_scope(functions);
+        self.lazy.filters.borrow_mut().close_scope(filters);
+        swept?;
+        self.collect_memo_cycles();
+        result
+    }
 
+    /// Frees what a predicate's evaluation to `result` made and left nothing holding
+    fn sweep_predicate(
+        &self,
+        env: &Env<'p>,
+        cx: &Ctx<'_>,
+        result: &Value,
+        functions: Scope,
+        filters: Scope,
+    ) -> R<()> {
+        if self.lazy.funs.borrow().len() == functions.start
+            && self.lazy.filters.borrow().len() == filters.start
+        {
+            return Ok(());
+        }
         let mut live = self.closure_walk(false)?;
         live.env(env)?;
         for state in [cx.cur, cx.next] {
@@ -604,35 +741,24 @@ impl<'p> Machine<'p> {
                 St::Partial(values) => live.values(values.iter().flatten())?,
             }
         }
-        live.values(result.as_ref().ok())?;
+        live.value(result)?;
         self.evaluator_roots(&mut live)?;
-        for (i, entry) in self.lazy.funs.borrow().slots[..fun_start]
-            .iter()
-            .enumerate()
-        {
-            if entry.is_some() {
-                live.mark(Handle::Function(LazyFunId(i as u32)));
-            }
-        }
-        for (i, entry) in self.lazy.filters.borrow().slots[..filter_start]
-            .iter()
-            .enumerate()
-        {
-            if entry.is_some() {
-                live.mark(Handle::Filter(LazyFilterId(i as u32)));
-            }
-        }
+        live.earlier(&self.lazy.funs.borrow(), functions.start, |i| {
+            Handle::Function(LazyFunId(i))
+        });
+        live.earlier(&self.lazy.filters.borrow(), filters.start, |i| {
+            Handle::Filter(LazyFilterId(i))
+        });
         self.follow_closures(&mut live)?;
         self.lazy
             .funs
             .borrow_mut()
-            .sweep_tail(fun_start, &live.functions);
+            .sweep_scope(functions, &live.functions);
         self.lazy
             .filters
             .borrow_mut()
-            .sweep_tail(filter_start, &live.filters);
-        self.collect_memo_cycles();
-        result
+            .sweep_scope(filters, &live.filters);
+        Ok(())
     }
 
     fn follow_closures(&self, live: &mut Reachable<'_>) -> R<()> {

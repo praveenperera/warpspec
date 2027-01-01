@@ -2,8 +2,9 @@
 
 use warpspec_abi::wire::claim;
 
-use crate::action::Label;
+use crate::action::{Label, LabelArgs};
 use crate::error::{Fault, R};
+use crate::eval::{KeptValues, SearchClosures, TemporalRoots};
 use crate::fingerprint::{self, State, StateKey};
 use crate::list::List;
 use crate::load::OnFull;
@@ -12,6 +13,7 @@ use crate::value::{Budget, Dom, Items, Value};
 use warpspec_tlc_value::order;
 
 use crate::check::judge::Checks;
+use crate::check::liveness_step::Unrecorded;
 use crate::check::search::Search;
 use crate::check::witness::Evidence;
 
@@ -141,7 +143,42 @@ pub(super) fn node_id(index: usize) -> R<u32> {
     })
 }
 
+/// The kept states with their keys, each holding its values, its key and its action's arguments
+struct Kept<'a>(&'a [Node], &'a [Value]);
+
+impl KeptValues for Kept<'_> {
+    fn kept_values(&self, id: usize) -> impl Iterator<Item = &Value> {
+        let node = &self.0[id];
+        let args = match node.action.as_ref().and_then(|a| a.args.as_ref()) {
+            Some(LabelArgs::Values(xs)) => Some(xs),
+            Some(LabelArgs::WithOperator(_)) | None => None,
+        };
+        node.state
+            .iter()
+            .chain(self.1.get(id))
+            .chain(args.into_iter().flat_map(|xs| xs.iter()))
+    }
+}
+
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Collects the closures no kept state, check or evaluator cache holds, between two rows.
+    /// A replayed claim keeps rows of its own and a continued search keeps traces, so neither
+    /// collects
+    pub(super) fn collect_closures(&self, closures: &mut SearchClosures) -> R<()> {
+        if !E::LIVE || self.cont.is_some() {
+            return Ok(());
+        }
+        let temporal = match (&self.live, &self.unrecorded) {
+            (Some(recorder), _) => TemporalRoots::Plan(&recorder.plan),
+            (None, Some(Unrecorded::Symmetry(plan) | Unrecorded::Claimed(plan))) => {
+                TemporalRoots::Plan(plan)
+            }
+            (None, None) => TemporalRoots::Unread,
+        };
+        let kept = Kept(&self.nodes, &self.seen.keys);
+        closures.collect(self.m, &kept, self.nodes.len(), self.props, temporal)
+    }
+
     /// The key state `t`, at TLC level `level`, is told apart by, and the state TLC keeps
     /// ([`fingerprint::state_key`])
     pub(super) fn derived_key(&self, t: State<'_>, level: u64) -> R<StateKey> {

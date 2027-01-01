@@ -9,7 +9,7 @@ use warpspec_abi::wire::claim;
 use crate::action::{Sink, Succ, enumerate_named, generation_result};
 use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
-use crate::eval::{Ctx, St};
+use crate::eval::{Ctx, SearchClosures, St};
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::{AtomFault, Expansion, StepRow};
@@ -67,6 +67,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut pool: Option<ParPool> =
             init_pool.filter(|p| par_eligible && p.base_ranked == self.prog.interner.ranked());
 
+        let mut closures = SearchClosures::of(m);
         while !level.is_empty() && m.search.queue.get() == crate::eval::Queue::Running {
             depth += 1;
             self.stats.expanded(level.len());
@@ -115,6 +116,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     let queue = (level.len() - at + next_level.len()) as u64;
                     progress(self.counts(depth, queue, 1));
                 }
+                self.collect_closures(&mut closures)?;
                 if let Some(done) =
                     self.expand_parent_seq(at, level.len(), i, depth, &mut buf, &mut next_level)?
                 {
