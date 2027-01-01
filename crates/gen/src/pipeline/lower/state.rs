@@ -33,7 +33,7 @@ use warpspec_sema::hir::VarId;
 
 use crate::pipeline::control::Polling;
 use crate::pipeline::schema::Placement;
-use crate::pipeline::types::{DeclineReason, VarLayout, VarRepr, Width};
+use crate::pipeline::types::{DeclineReason, LayoutDecision, VarRepr, Width};
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
@@ -499,14 +499,8 @@ fn unmatched<T>() -> LR<T> {
 
 impl Field {
     /// The packed form of variable `v` in a state of `words` words
-    pub fn of(v: &VarLayout, words: u64, control: Polling<'_>) -> LR<Field> {
+    pub fn of(v: &LayoutDecision, words: u64, control: Polling<'_>) -> LR<Field> {
         let placement = v.placement();
-        if !placement.spans(v.bit_offset, v.bit_width) {
-            return bug(format!(
-                "the placement of {} disagrees with its span",
-                v.name
-            ));
-        }
         let mut fields = Fields {
             control,
             var: v.var,
@@ -1759,25 +1753,21 @@ mod tests {
     use super::Field;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
     use crate::pipeline::lower::stop::{LR, Stop};
-    use crate::pipeline::schema::placement;
-    use crate::pipeline::types::{Bounds, DeclineReason, Sort, VarLayout, VarRepr, Width};
+    use crate::pipeline::types::{Bounds, DeclineReason, LayoutDecision, Sort, VarRepr, Width};
 
-    fn var_layout(name: &str, repr: VarRepr) -> VarLayout {
-        let placed = placement(&repr, Width::ZERO).expect("placement fits");
-        let bit_width = Width::new(u32::try_from(placed.end()).expect("width fits u32"));
-        VarLayout {
-            var: VarId::from_index(0),
-            name: name.into(),
-            sort: Sort::Int,
-            bounds: Bounds::None,
+    fn var_layout(name: &str, repr: VarRepr) -> LayoutDecision {
+        LayoutDecision::placed(
+            VarId::from_index(0),
+            name.into(),
+            Sort::Int,
+            Bounds::None,
             repr,
-            bit_offset: Width::ZERO,
-            bit_width,
-            placement: placed,
-        }
+            Width::ZERO,
+        )
+        .expect("placement fits")
     }
 
-    fn of(layout: &VarLayout, words: u64) -> LR<Field> {
+    fn of(layout: &LayoutDecision, words: u64) -> LR<Field> {
         let state = PollState::default();
         Field::of(layout, words, Polling::new(&Unbounded, &state))
     }
@@ -1831,7 +1821,7 @@ mod tests {
             range: Box::new(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
         };
         let layout = var_layout("f", repr);
-        assert_eq!(layout.bit_width.words_u64(), 375);
+        assert_eq!(layout.bit_width().words_u64(), 375);
         assert!(of(&layout, 375).is_ok());
     }
 }

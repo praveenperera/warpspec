@@ -39,9 +39,8 @@ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_fra
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
-    Binding, DeclineReason, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder,
-    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large,
-    unsupported,
+    Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
+    WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -973,7 +972,7 @@ impl<'a> Spec<'a> {
                     if can_loop
                         && self.init_expansion == InitExpansion::Standard
                         && let Err(Halt::Decline(d)) = &branch
-                        && matches!(d.reason, DeclineReason::Expansion(_))
+                        && d.ran_out()
                         && !k.mentions(self, v)?
                     {
                         self.init_expansion = InitExpansion::CanShare;
@@ -1066,6 +1065,21 @@ impl<'a> Spec<'a> {
                     alts.push(self.region(|s| {
                         let benv = s.bind_context(binds, &ctx, env, id)?;
                         s.act(body, &benv, k.clone(), st.clone())
+                    })?);
+                }
+                Ok(choose(alts))
+            }
+            None if let ([bind], [Domain::Set(set)]) = (binds, domains.as_slice())
+                && !bind.tuple
+                && let Some(members) = self.narrowed_members(set) =>
+            {
+                let mut alts = Vec::with_capacity(members.len());
+                for x in members.iter() {
+                    alts.push(self.region(|s| {
+                        let present = s.contains(CoreVal::Static(x.clone()), set.clone(), id)?;
+                        let benv = s.bind_context(binds, std::slice::from_ref(x), env, id)?;
+                        let body = Rc::new(Cont::Then(body, benv, k.clone()));
+                        s.guarded(present, body, st.clone())
                     })?);
                 }
                 Ok(choose(alts))

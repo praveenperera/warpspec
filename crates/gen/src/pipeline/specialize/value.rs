@@ -32,8 +32,8 @@ use super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::stored::Compared;
 use super::varying::{ModelTypes, varies};
 use super::{
-    Doubt, Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members,
-    model_member, sorts, static_bool, static_int, static_str, unsupported,
+    Failing, Fails, Halt, MAX_UNFOLD, Mode, R, Spec, St, admission, decline, members, model_member,
+    sorts, static_bool, static_int, static_str, unsupported,
 };
 use crate::pipeline::analysis::{
     Application, ExceptUpdate, FoldMethod, FuncKind, GraphKeys, LazyForm, OperatorCall, SetClass,
@@ -945,8 +945,8 @@ impl<'a> Spec<'a> {
                 continue;
             }
             if self.facts.effects.at(a.id()).any() {
-                return Err(Halt::Decline(super::Doubt::new(
-                    crate::pipeline::types::TrapReason::Unsupported,
+                return Err(Halt::Decline(crate::pipeline::admission::Decline::path(
+                    TrapReason::Unsupported,
                     DeclineReason::UnsupportedEffect {
                         op: None,
                         why: "an argument with effects, which TLC evaluates at each use".into(),
@@ -3878,7 +3878,7 @@ fn ranked(tree: &Tree, name: &str) -> Result<CanonValue, OpError> {
 
 /// Values TLC may compare only by their Java class
 pub(super) fn mixed<T>(expr: Option<ExprId>, why: String) -> R<T> {
-    Err(Halt::Decline(Doubt::new(
+    Err(Halt::Decline(crate::pipeline::admission::Decline::path(
         TrapReason::MixedKinds,
         DeclineReason::IdentitySensitive {
             op: None,

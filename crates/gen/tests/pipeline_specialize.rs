@@ -18,8 +18,8 @@ use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
-    EffectGrant, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema, VarLayout, VarRepr,
-    Width,
+    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
+    VarRepr, Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -153,7 +153,7 @@ fn schema(names: &[String], vars: Vec<(Sort, VarRepr)>) -> StateSchema {
     let mut at = Width::ZERO;
     let mut out = Vec::new();
     for (i, ((sort, repr), name)) in vars.into_iter().zip(names).enumerate() {
-        let var = VarLayout::placed(
+        let var = LayoutDecision::placed(
             VarId::from_index(i),
             name.clone(),
             sort,
@@ -162,15 +162,10 @@ fn schema(names: &[String], vars: Vec<(Sort, VarRepr)>) -> StateSchema {
             at,
         )
         .expect("fixture layout fits");
-        at = Width::new(var.bit_offset.bits() + var.bit_width.bits());
+        at = Width::new(at.bits() + var.bit_width().bits());
         out.push(var);
     }
-    StateSchema {
-        uses_intern: out.iter().any(|v| v.repr == VarRepr::Interned),
-        vars: out,
-        state_words: at.words_u64().max(1),
-        total_bits: at,
-    }
+    StateSchema::of(out)
 }
 
 fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>, view: Option<StateSchema>) -> LayoutPlan {
@@ -2297,13 +2292,10 @@ fn an_assert_whose_message_is_known_only_at_run_time_declines() {
 
 #[test]
 fn a_plan_that_breaks_the_layout_contract_is_a_compiler_defect_not_a_decline() {
-    // a width past the variable's parts, and a state of no words
-    let wide: fn(&mut LayoutPlan) = |p| {
-        let v = &mut p.schema.vars[0];
-        v.bit_width = Width::new(v.bit_width.bits() + 1);
-    };
+    // a storage narrower than the place it was given, and a state of no words
+    let narrow: fn(&mut LayoutPlan) = |p| p.schema.vars[0].repr = int(0, 1);
     let empty: fn(&mut LayoutPlan) = |p| p.schema.state_words = 0;
-    for (what, adjust) in [("wide", wide), ("empty", empty)] {
+    for (what, adjust) in [("narrow", narrow), ("empty", empty)] {
         let ran = run_with(
             &format!("contract_{what}"),
             HOUR_CLOCK,
@@ -2940,7 +2932,18 @@ Next == UNCHANGED <<r, y>>
             enum_values(p, |v| vec![v.clone(), v.clone()])
         }),
         // the second variable placed over the first's bits
-        ("overlap", |p| p.schema.vars[1].bit_offset = Width::new(0)),
+        ("overlap", |p| {
+            let v = &p.schema.vars[1];
+            p.schema.vars[1] = LayoutDecision::placed(
+                v.var,
+                v.name.clone(),
+                v.sort.clone(),
+                v.bounds.clone(),
+                v.repr.clone(),
+                Width::ZERO,
+            )
+            .expect("fixture layout fits");
+        }),
         // a record field the startup name table never ranked
         ("unranked_name", |p| {
             if let VarRepr::Record(fs) = &mut p.schema.vars[0].repr {

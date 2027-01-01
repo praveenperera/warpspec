@@ -26,6 +26,7 @@ use super::lexical::StateRead;
 use super::sets::TupleWidth;
 use super::value::{Demand, SEQ_ROOM, all_static, comparable};
 use super::varying::ModelTypes;
+use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{
     Application, BagCall, BitCall, FoldMethod, FuncKind, MAX_SET_BITS, SetClass, ShapeId, Shapes,
     Span, application, over_interval, unplanned_builtin,
@@ -86,12 +87,13 @@ impl Held {
 }
 
 fn unplanned(b: BuiltinId, id: Option<ExprId>) -> Halt {
-    Halt::Decline(super::Doubt {
-        trap: Some((TrapReason::UnsupportedBuiltin, id)),
-        reason: DeclineReason::UnsupportedFeature {
+    Halt::Decline(Decline::path_at(
+        TrapReason::UnsupportedBuiltin,
+        id,
+        DeclineReason::UnsupportedFeature {
             why: unplanned_builtin(b),
         },
-    })
+    ))
 }
 
 impl<'a> Spec<'a> {
@@ -1576,8 +1578,8 @@ impl<'a> Spec<'a> {
             // a named register has no compiled slot; under a dynamic guard (such as a short-
             // circuited invariant or a _POSSIBLE tracker after a raising constraint) it traps
             // if reached, and otherwise declines the check
-            (None, Some(name)) => Err(Halt::Decline(super::Doubt::new(
-                crate::pipeline::types::TrapReason::Unsupported,
+            (None, Some(name)) => Err(Halt::Decline(Decline::path(
+                TrapReason::Unsupported,
                 DeclineReason::UnsupportedEffect {
                     op: None,
                     why: format!("the named TLC register {name:?}"),
@@ -2519,10 +2521,11 @@ fn comparison_is_total(sort: &Sort, types: ModelTypes) -> bool {
 }
 
 fn unsupported_builtin<T>(why: &str, id: Option<ExprId>) -> R<T> {
-    Err(Halt::Decline(super::Doubt {
-        trap: Some((TrapReason::UnsupportedBuiltin, id)),
-        reason: DeclineReason::UnsupportedFeature { why: why.into() },
-    }))
+    Err(Halt::Decline(Decline::path_at(
+        TrapReason::UnsupportedBuiltin,
+        id,
+        DeclineReason::UnsupportedFeature { why: why.into() },
+    )))
 }
 
 /// Whether a value of sort `s` is a sequence whose length a run-time `Len` reads

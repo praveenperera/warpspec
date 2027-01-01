@@ -5,9 +5,8 @@
 //! hints, so what it returns, a [`Layout`], tells later passes only how each variable is
 //! stored and what holds of every run. A hint too narrow never gives a wrong answer: every
 //! store checks its value against the layout and stops the run where it does not fit.
-//! `repr::place` places every packed leaf in the order the lowering reads it, starting a leaf
-//! on the next 64-bit word where it would span two, so the offsets and widths in the plan are
-//! where the lowering finds each leaf, and a state has at least one word. A layout past a
+//! Each variable's storage, evidence and place is one [`LayoutDecision`] (`decision`), and
+//! [`Placement`] (`placement`) is where the lowering finds each of its leaves. A layout past a
 //! checked width, or one the target cannot hold, is a [`DeclineReason::LayoutLimit`]
 //!
 //! For a function whose values are open sequences of handles, the default CPU layout
@@ -17,21 +16,26 @@
 //! A check of no variables is not laid out as a state of zero words: TLC generates no initial
 //! state from it, so one packed state of no variables would count a state TLC never has
 
-pub(crate) mod repr;
+mod decision;
+mod placement;
+mod repr;
+mod sort;
 
 use warpspec_abi::MAX_WORDS;
 use warpspec_sema::hir::{Expr, VarId};
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::startup::CompilerInput;
 
-pub use self::repr::{OPEN_LEN, Placement, Position, placement};
-use crate::pipeline::analysis::{Maps, PipelineFacts, ProgramFacts};
+use self::decision::Unplaced;
+pub use self::decision::{LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, StateSchema};
+pub use self::placement::{Placement, Position};
+pub use self::repr::OPEN_LEN;
+pub(crate) use self::sort::INT_SET;
+pub use self::sort::{Bounds, Sort, VarRepr, Width};
+use crate::pipeline::admission::DeclineReason;
+use crate::pipeline::analysis::{BoundProof, Hint, Maps, PipelineFacts, ProgramFacts, Projection};
+use crate::pipeline::options::CompileOptions;
 use crate::pipeline::symmetry::Group;
-#[cfg(feature = "fixtures")]
-use crate::pipeline::types::VarRepr;
-use crate::pipeline::types::{
-    Bounds, CompileOptions, DeclineReason, LayoutPlan, Sort, StateSchema, VarLayout, Width,
-};
 
 /// The name of the layout slot a VIEW's value occupies
 pub const VIEW_SLOT: &str = "VIEW";
@@ -111,52 +115,50 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         });
     }
     let mut vars = Vec::with_capacity(input.program.vars.len());
-    let mut end = Width::ZERO;
     let mut valueless = None;
-    let (shapes, view, view_values) = hints.project(maps(input), symbols(input));
-    for (i, (name, shape)) in (input.program.vars.iter()).zip(shapes).enumerate() {
+    let Projection {
+        vars: hinted,
+        view,
+        view_values,
+    } = hints.project(maps(input), symbols(input));
+    for (i, (name, hint)) in (input.program.vars.iter()).zip(hinted).enumerate() {
         let var = VarId::from_index(i);
-        let shape = shape.unwrap_or_else(|| {
+        let hint = hint.unwrap_or_else(|| {
             valueless.get_or_insert_with(|| name.to_string());
-            (Sort::Bool, Bounds::None)
+            Hint {
+                sort: Sort::Bool,
+                bounds: Bounds::None,
+                proof: BoundProof::Settled,
+            }
         });
         let mut opts = *program.options();
         opts.seq_cap_room &= program.constrained_sequences().contains(&var);
-        let placed = layout(var, name, shape, &program, &opts, &mut end)?;
-        vars.push(placed);
+        vars.push(choose(var, name, hint, &program, &opts)?);
     }
-    if end.words_u64() > MAX_WORDS as u64 {
+    let schema = StateSchema::pack(&vars)?;
+    if schema.state_words > MAX_WORDS as u64 {
         return Err(DeclineReason::LayoutLimit {
             var: None,
             why: format!(
                 "a state of {} words, past the {MAX_WORDS} a search holds",
-                end.words_u64()
+                schema.state_words
             ),
         });
     }
-    let schema = pack(vars, end);
     if let (Some(group), Some(view)) = (program.symmetry(), &input.plan.view) {
         view_order(input, group, view, &schema)?;
     }
     let view = match view.flatten() {
-        Some((_, bounds)) if repr::holds_map(&bounds) => {
+        Some(hint) if repr::holds_map(&hint.bounds) => {
             return Err(DeclineReason::UnsupportedFeature {
                 why: "a VIEW of a function whose domain changes".into(),
             });
         }
         // the VIEW's value occupies one slot past the state's variables
-        Some(shape) => {
+        Some(hint) => {
             let slot = VarId::from_index(input.program.vars.len());
-            let mut end = Width::ZERO;
-            let view = layout(
-                slot,
-                VIEW_SLOT,
-                shape,
-                &program,
-                program.options(),
-                &mut end,
-            )?;
-            Some(pack(vec![view], end))
+            let view = choose(slot, VIEW_SLOT, hint, &program, program.options())?;
+            Some(StateSchema::pack(&[view])?)
         }
         // a run that reaches a state whose VIEW has a value then stops at it
         None => None,
@@ -237,11 +239,11 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
         .program
         .vars
         .iter()
-        .zip(hints.project(maps(input), symbols(input)).0))
+        .zip(hints.project(maps(input), symbols(input)).vars))
     .enumerate()
-    .filter_map(|(i, (name, shape))| {
+    .filter_map(|(i, (name, hint))| {
         let var = VarId::from_index(i);
-        let (sort, bounds) = shape?;
+        let Hint { sort, bounds, .. } = hint?;
         match repr::repr_of(&sort, &bounds, program.options(), input, tree, Some(var)) {
             Ok((repr, _)) if !repr.uses_intern() => None,
             Ok(_) => Some(DeclineReason::InternedHandle {
@@ -254,17 +256,22 @@ pub(super) fn unpacked(facts: PipelineFacts<'_, '_>) -> Vec<DeclineReason> {
     .collect()
 }
 
-/// One variable placed after the preceding ones
-fn layout(
+/// The storage of one variable, before it has a place
+fn choose(
     var: VarId,
     name: &str,
-    (mut sort, mut bounds): (Sort, Bounds),
+    hint: Hint,
     program: &ProgramFacts<'_, '_>,
     opts: &CompileOptions,
-    end: &mut Width,
-) -> Result<VarLayout, DeclineReason> {
+) -> Result<Unplaced, DeclineReason> {
+    let Hint {
+        mut sort,
+        mut bounds,
+        proof,
+    } = hint;
     let input = program.input();
     let tree = &input.startup.tree;
+    let mut whole_sequences = false;
     // change the sort with the bounds so Append operates on the handle itself
     if !input.request.target().is_gpu()
         && opts.seq_words.is_none()
@@ -282,73 +289,17 @@ fn layout(
     {
         **range = Sort::Dynamic;
         *values = Bounds::Dynamic;
+        whole_sequences = true;
     }
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
     repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
-    let bit_offset = *end;
-    let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
-    *end = width_of(placement.end(), Some(var))?;
-    Ok(VarLayout {
+    Ok(Unplaced {
         var,
         name: name.to_string(),
         sort,
         bounds,
+        proof,
         repr,
-        bit_offset,
-        bit_width: Width::new(end.bits() - bit_offset.bits()),
-        placement,
+        whole_sequences,
     })
-}
-
-impl VarLayout {
-    /// Positions for this variable, in representation order
-    pub fn placement(&self) -> &Placement {
-        &self.placement
-    }
-}
-
-#[cfg(feature = "fixtures")]
-impl VarLayout {
-    /// A variable layout placed from `bit_offset`, for pass-isolation tests
-    pub fn placed(
-        var: VarId,
-        name: String,
-        sort: Sort,
-        bounds: Bounds,
-        repr: VarRepr,
-        bit_offset: Width,
-    ) -> Result<Self, DeclineReason> {
-        let placement = repr::place(&repr, u64::from(bit_offset.bits()), Some(var))?;
-        let end = width_of(placement.end(), Some(var))?;
-        Ok(Self {
-            var,
-            name,
-            sort,
-            bounds,
-            repr,
-            bit_offset,
-            bit_width: Width::new(end.bits() - bit_offset.bits()),
-            placement,
-        })
-    }
-}
-
-fn pack(vars: Vec<VarLayout>, total_bits: Width) -> StateSchema {
-    let uses_intern = vars.iter().any(|v| v.repr.uses_intern());
-    StateSchema {
-        // a state of only zero-bit variables still has a word to hash and store
-        state_words: total_bits.words_u64().max(1),
-        total_bits,
-        uses_intern,
-        vars,
-    }
-}
-
-fn width_of(bits: u64, var: Option<VarId>) -> Result<Width, DeclineReason> {
-    u32::try_from(bits)
-        .map(Width::new)
-        .map_err(|_| DeclineReason::LayoutLimit {
-            var,
-            why: format!("a layout of {bits} bits is wider than a 32-bit width holds"),
-        })
 }

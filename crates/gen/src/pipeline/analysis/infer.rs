@@ -24,6 +24,21 @@ use super::{BagCall, BagQuery, BagScan, FoldMethod, LayoutHints};
 use crate::pipeline::control::{Halt, Polling};
 use crate::pipeline::symmetry::Group;
 
+/// How the rounds of inference arrived at a variable's bounds. None of them proves the bounds of
+/// every run, so every store checks its value against the layout
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundProof {
+    /// The joined shapes stopped growing by themselves: the bounds are of the values the rounds made
+    Settled,
+    /// A range still grew after the exact rounds, and a side of it was moved out to a constant
+    /// the model names or left open. Later rounds may have narrowed it again
+    Widened,
+    /// The rounds ran out while the shape still grew
+    CutOff,
+    /// A test stated the bounds
+    Stated,
+}
+
 /// Rounds over Next before a growing range is moved out to a constant the model names
 const EXACT_ROUNDS: usize = 4;
 
@@ -196,7 +211,11 @@ pub(super) fn infer<'a>(
         depth: 0,
         steps: steps(input),
     };
-    let (states, exact_states) = run.search(search);
+    let Searched {
+        states,
+        exact: exact_states,
+        proofs,
+    } = run.search(search);
     let mut vars = run.parts(states);
     let mut exact_vars = run.parts(exact_states);
     if let Some(group) = symmetry {
@@ -224,6 +243,7 @@ pub(super) fn infer<'a>(
         None => Ok(LayoutHints {
             shapes: run.s,
             vars,
+            proofs,
             exact_vars,
             view,
             exact_view,
@@ -255,9 +275,18 @@ fn steps(input: &CompilerInput<'_>) -> Vec<i64> {
     out
 }
 
+/// What the rounds over Init and Next found
+struct Searched {
+    /// Every state the search generates
+    states: ShapeId,
+    /// The states seen before widening
+    exact: ShapeId,
+    /// How each variable's shape in `states` was arrived at, by [`VarId`]
+    proofs: Vec<BoundProof>,
+}
+
 impl<'a> Infer<'a, '_> {
-    /// Every state the search generates, paired with the states observed before widening
-    fn search(&mut self, search: &SearchPlan<'a>) -> (ShapeId, ShapeId) {
+    fn search(&mut self, search: &SearchPlan<'a>) -> Searched {
         let vars = self.input.program.vars.len();
         let none = self.state(vec![Shapes::BOTTOM; vars]);
         let start = Cx {
@@ -276,6 +305,7 @@ impl<'a> Infer<'a, '_> {
             .collect();
         let (mut all, mut kept) = (first, first_kept);
         let mut exact = first;
+        let mut proofs = vec![BoundProof::Settled; vars];
         for round in 0..MAX_ROUNDS {
             let made = self.round(&actions, kept, none);
             all = self.join_states(all, made);
@@ -283,9 +313,17 @@ impl<'a> Infer<'a, '_> {
                 exact = self.cover_states(exact, made);
             }
             let reached = self.kept(made, kept);
-            let grown = self.widened(kept, reached, round);
+            let grown = self.widened(kept, reached, round, &mut proofs);
             if grown == kept || self.halted.is_some() {
                 break;
+            }
+            if round + 1 == MAX_ROUNDS {
+                let (old, new) = (self.parts(kept), self.parts(grown));
+                for (proof, _) in (proofs.iter_mut().zip(old.iter().zip(new)))
+                    .filter(|(_, (old, new))| *old != new)
+                {
+                    *proof = BoundProof::CutOff;
+                }
             }
             kept = grown;
         }
@@ -300,7 +338,11 @@ impl<'a> Infer<'a, '_> {
             }
             kept = narrowed;
         }
-        (all, exact)
+        Searched {
+            states: all,
+            exact,
+            proofs,
+        }
     }
 
     fn round(&mut self, actions: &[Scoped<'a>], now: ShapeId, none: ShapeId) -> ShapeId {
@@ -356,7 +398,15 @@ impl<'a> Infer<'a, '_> {
         step.next
     }
 
-    fn widened(&mut self, old: ShapeId, new: ShapeId, round: usize) -> ShapeId {
+    /// `old` joined with `new`, a range that still grows after the exact rounds widened, which
+    /// `proofs` records by variable
+    fn widened(
+        &mut self,
+        old: ShapeId,
+        new: ShapeId,
+        round: usize,
+        proofs: &mut [BoundProof],
+    ) -> ShapeId {
         if round < EXACT_ROUNDS {
             return self.join_states(old, new);
         }
@@ -365,10 +415,14 @@ impl<'a> Infer<'a, '_> {
             false => Vec::new(),
         };
         let (old, new) = (self.parts(old), self.parts(new));
-        let parts = old
-            .iter()
-            .zip(new)
-            .map(|(o, n)| self.s.widen(*o, n, &steps))
+        let parts = (old.iter().zip(new).zip(proofs))
+            .map(|((o, n), proof)| {
+                let wide = self.s.widen(*o, n, &steps);
+                if wide != self.s.join(*o, n) {
+                    *proof = BoundProof::Widened;
+                }
+                wide
+            })
             .collect();
         self.state(parts)
     }

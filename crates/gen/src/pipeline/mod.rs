@@ -31,10 +31,14 @@
 //! `warpspec-tlc-value`, tracks TLC heap history, emits raw Rust text, or retries through a
 //! feedback side channel
 
+mod admission;
 pub mod analysis;
 pub mod control;
 pub mod core_ir;
+mod input_key;
 pub mod lower;
+mod options;
+mod package;
 #[cfg(feature = "fixtures")]
 pub mod passes;
 pub mod schema;
@@ -47,8 +51,8 @@ pub use survey::{GpuRefusal, Survey};
 pub use types::{
     Bounds, CompileOptions, CompilePlan, CompileRequest, CompileTarget, CompiledArtifact,
     CompiledPackage, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, DeclineReason, EffectGrant,
-    EffectSummary, FaultSite, FaultSiteId, LayoutPlan, ModelPurpose, ProbePlatform, SiteCause,
-    Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarLayout, VarRepr, Width,
+    EffectSummary, FaultSite, FaultSiteId, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform,
+    SiteCause, Sort, StateSchema, SuccessorSink, TempId, Trap, TrapReason, VarRepr, Width,
 };
 
 use std::rc::Rc;

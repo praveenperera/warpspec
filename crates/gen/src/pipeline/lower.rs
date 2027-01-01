@@ -149,7 +149,7 @@ pub(super) fn lower_under(
     let package = CompiledPackage::new(
         core.layout().input().identity.clone(),
         artifact,
-        super::types::CompiledFor {
+        super::package::CompiledFor {
             made_strings: core
                 .layout()
                 .input()
@@ -564,8 +564,8 @@ fn check_schema(schema: &StateSchema, tree: &Tree) -> Result<(), LowerError> {
     let mut spans: Vec<(u64, u64, &str)> = Vec::with_capacity(schema.vars.len());
     let bits = schema.state_words.saturating_mul(64);
     for v in &schema.vars {
-        let at = u64::from(v.bit_offset.bits());
-        let end = at + u64::from(v.bit_width.bits());
+        let at = u64::from(v.bit_offset().bits());
+        let end = at + u64::from(v.bit_width().bits());
         if end > bits {
             return Err(LowerError::Internal(format!(
                 "the layout places {} at bits {at}..{end}, past the state's {bits}",

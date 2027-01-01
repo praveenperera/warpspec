@@ -40,6 +40,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod emission;
+mod term;
 mod unread;
 mod verify;
 pub(crate) mod visit;
@@ -56,11 +57,12 @@ use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegiste
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{CanonValue, Node};
 
+use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
-use super::types::DeclineReason;
-pub use super::types::{
-    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId, SetExpr,
-    SetOp, SetSource, SiteCause, Sort, TempId, Trap,
+pub use super::schema::Sort;
+pub use term::{
+    ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
+    SetExpr, SetOp, SetSource, SiteCause, TempId, Trap,
 };
 pub use verify::{CoreVerifyError, VerifiedCore, VerifiedProgram, verify_core, verify_program};
 

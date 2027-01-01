@@ -60,9 +60,11 @@ use warpspec_sema::startup::{
 };
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{
-    AdmissionError, CanonValue, Decline, Node, OpError, OpErrorClass, Read, Reader, Tree,
+    AdmissionError, CanonValue, Decline as ValueDecline, Node, OpError, OpErrorClass, Read, Reader,
+    Tree,
 };
 
+use super::admission::{Admission, Decline, Guard, PathTrap, order_sensitive};
 use super::analysis::{
     self, Capture, FrozenVars, ProgramFacts, Scoped, SearchPlan, ShapeId, Shapes, kept_domain,
 };
@@ -87,6 +89,11 @@ const MAX_UNFOLD: u32 = 256;
 
 /// How many members a set known at compile time may have for the specializer to list
 const MAX_UNROLL: usize = 4096;
+
+/// The most members of a narrowed mask an action tests one by one. A loop walks every word of the
+/// mask's universe and looks each member up, so a few tests cost less, while each one copies the
+/// rest of the action
+const MAX_NARROWED: usize = 4;
 
 /// How many contexts a quantifier over sets known at compile time may have to be unrolled, which
 /// lets each member simplify its own copy: from the most, which runs fastest, to the fewest, for
@@ -458,72 +465,14 @@ pub(crate) enum Halt {
     Fails(Fails),
     /// The compiler does not know TLC's answer from here: a trap on a path a run takes only
     /// under a condition, otherwise the whole check is declined
-    Decline(Doubt),
+    Decline(Decline),
     /// The control stopped the compilation
     Halted(control::Halt),
 }
 
-/// Why the compiler does not know TLC's answer past a point
-#[derive(Debug)]
-pub(crate) struct Doubt {
-    /// The reason a trap there gives, none where the decline is about the whole check
-    trap: Option<(TrapReason, Option<ExprId>)>,
-    reason: DeclineReason,
-}
-
-impl Doubt {
-    fn failed_guard(trap: TrapReason, label: &str, expr: Option<ExprId>) -> Self {
-        let why = label.to_owned();
-        let reason = match trap {
-            TrapReason::Capacity
-            | TrapReason::OutsideUniverse
-            | TrapReason::IntervalRoom
-            | TrapReason::RecursionDepth => DeclineReason::LayoutLimit { var: None, why },
-            TrapReason::MixedKinds | TrapReason::SetOrder => DeclineReason::IdentitySensitive {
-                op: None,
-                expr,
-                why,
-            },
-            TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
-                DeclineReason::UnsupportedFeature { why }
-            }
-        };
-        Self {
-            trap: Some((trap, expr)),
-            reason,
-        }
-    }
-
-    /// Whether deferring this decision could change which operand error comes first
-    fn needs_order(&self) -> bool {
-        self.trap
-            .is_some_and(|(reason, _)| Self::order_sensitive(reason))
-    }
-
-    fn order_sensitive(reason: TrapReason) -> bool {
-        matches!(
-            reason,
-            TrapReason::Unsupported
-                | TrapReason::UnsupportedBuiltin
-                | TrapReason::SetOrder
-                | TrapReason::MixedKinds
-        )
-    }
-
-    pub fn new(trap: TrapReason, reason: DeclineReason) -> Self {
-        Doubt {
-            trap: Some((trap, reason.expr())),
-            reason,
-        }
-    }
-}
-
 impl From<DeclineReason> for Halt {
     fn from(reason: DeclineReason) -> Self {
-        Halt::Decline(Doubt {
-            trap: reason.trap_reason().map(|trap| (trap, reason.expr())),
-            reason,
-        })
+        Halt::Decline(reason.into())
     }
 }
 
@@ -759,6 +708,7 @@ struct Changes {
     arguments: Vec<env::ArgumentChange>,
     registers: Vec<(StartupRegister, Option<RegisterValue>)>,
     held: Vec<(TempId, Option<ShapeId>)>,
+    narrowed: Vec<TempId>,
     branches: Vec<ExprId>,
 }
 
@@ -768,6 +718,7 @@ struct SpecMark {
     outer: Option<usize>,
     registers: usize,
     held: usize,
+    narrowed: usize,
     branches: usize,
     joined: u32,
     init_reads: bool,
@@ -809,6 +760,9 @@ pub(crate) struct Spec<'a> {
     vars: Vec<ShapeId>,
     /// The shape of each temporary that has one
     held: HashMap<TempId, ShapeId>,
+    /// The only members each temporary may have, in TLC's order, where a filter with an answer
+    /// known for every member left [`MAX_NARROWED`] or fewer of a mask's
+    narrowed: HashMap<TempId, Rc<[CanonValue]>>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
     /// Unprimed source while specializing a right operand.
@@ -1124,6 +1078,7 @@ impl<'a> Spec<'a> {
             shapes: Shapes::new(&input.startup.tree),
             vars: Vec::new(),
             held: HashMap::new(),
+            narrowed: HashMap::new(),
             fixed: HashMap::new(),
             intermediate: None,
             frames: env::FrameAlloc::default(),
@@ -1282,18 +1237,18 @@ impl<'a> Spec<'a> {
         let first = self.b.sites().len();
         let mut result = f(self);
         self.order = outer;
-        // some operations install conditional traps directly, without returning a Doubt
+        // some operations install conditional traps directly, without returning a decline
         if matches!(result, Ok(_) | Err(Halt::Fails(_))) && self.b.sites()[first..].iter().any(|site| {
-            matches!(site.cause, SiteCause::Trap { reason, .. } if Doubt::order_sensitive(reason))
+            matches!(site.cause, SiteCause::Trap { reason, .. } if order_sensitive(reason))
         }) {
             result = unsupported("a Java operand with an unresolved evaluation order");
         }
-        if let Err(Halt::Decline(doubt)) = &mut result
-            && doubt.needs_order()
-        {
-            doubt.trap = None;
-        }
-        result
+        result.map_err(|halt| match halt {
+            Halt::Decline(decline) if decline.needs_order() => {
+                Halt::Decline(decline.for_whole_check())
+            }
+            halt @ (Halt::Fails(_) | Halt::Decline(_) | Halt::Halted(_)) => halt,
+        })
     }
 
     /// Runs `f` as the body of a loop over members known only at run time
@@ -1390,6 +1345,7 @@ impl<'a> Spec<'a> {
             outer,
             registers: log.registers.len(),
             held: log.held.len(),
+            narrowed: log.narrowed.len(),
             branches: log.branches.len(),
             joined: self.joined,
             init_reads: self.init_reads,
@@ -1425,6 +1381,9 @@ impl<'a> Spec<'a> {
             } else {
                 self.held.remove(&t);
             }
+        }
+        for t in log.narrowed.drain(mark.narrowed..) {
+            self.narrowed.remove(&t);
         }
         for id in log.branches.drain(mark.branches..) {
             self.branching.remove(&id);
@@ -1771,35 +1730,48 @@ impl<'a> Spec<'a> {
 
     // checks, faults and declines
 
-    /// The regions a path that stopped ends with. Doubt on a path a run takes only under a
+    /// The regions a path that stopped ends with. A decline on a path a run takes only under a
     /// condition is a trap there; anywhere else it goes on to decline the check
     fn closed(&mut self, h: Halt) -> R<Fails> {
         match h {
             Halt::Fails(f) => Ok(f),
-            Halt::Decline(doubt)
-                if self.order == OperandOrder::BeforeCall && doubt.needs_order() =>
-            {
-                Err(Halt::Decline(doubt))
+            Halt::Decline(decline) => {
+                let ordered = self.order == OperandOrder::BeforeCall && decline.needs_order();
+                if ordered || self.guards == 0 {
+                    return Err(Halt::Decline(decline));
+                }
+                let trap = decline.into_trap().map_err(Halt::Decline)?;
+                Ok(Fails::Raise(self.path_trap(trap)))
             }
-            Halt::Decline(Doubt {
-                trap: Some((reason, expr)),
-                reason: why,
-            }) if self.guards > 0 => {
-                let label = match why {
-                    DeclineReason::UnsupportedFeature { why }
-                    | DeclineReason::LayoutLimit { why, .. }
-                    | DeclineReason::IdentitySensitive { why, .. } => why,
-                    other => other.to_string(),
-                };
-                Ok(Fails::Raise(self.trap(reason, label, expr)))
-            }
-            h @ (Halt::Decline(_) | Halt::Halted(_)) => Err(h),
+            h @ Halt::Halted(_) => Err(h),
         }
     }
 
     fn trap(&mut self, reason: TrapReason, label: String, expr: Option<ExprId>) -> FaultSiteId {
+        self.path_trap(PathTrap {
+            reason,
+            label,
+            expr,
+        })
+    }
+
+    fn path_trap(&mut self, trap: PathTrap) -> FaultSiteId {
+        let PathTrap {
+            reason,
+            label,
+            expr,
+        } = trap;
         let stage = self.stage;
         self.b.site(SiteCause::Trap { reason, stage }, label, expr)
+    }
+
+    /// The value of `admission` once the check it owes is written here
+    fn admitted<T>(&mut self, admission: Admission<T>) -> R<T> {
+        let (value, guard) = admission.resolve().map_err(Halt::Decline)?;
+        if let Some(Guard { condition, site }) = guard {
+            self.b.check(condition, site);
+        }
+        Ok(value)
     }
 
     /// Stops the run without an answer where `ok` does not hold
@@ -1810,15 +1782,14 @@ impl<'a> Spec<'a> {
         label: &str,
         expr: Option<ExprId>,
     ) -> R<()> {
-        match static_bool(&ok) {
-            Some(true) => Ok(()),
-            Some(false) => Err(Halt::Decline(Doubt::failed_guard(reason, label, expr))),
-            None => {
-                let site = self.trap(reason, label.into(), expr);
-                self.b.check(ok, site);
-                Ok(())
-            }
-        }
+        let known = static_bool(&ok);
+        let trap = PathTrap {
+            reason,
+            label: label.into(),
+            expr,
+        };
+        let admission = Admission::when(ok, known, (), trap, |trap| self.path_trap(trap));
+        self.admitted(admission)
     }
 
     /// Runs `f` with its errors reported as `raising` says
@@ -1937,7 +1908,7 @@ impl<'a> Spec<'a> {
 /// A walk that stopped a whole root
 fn refused(h: Halt) -> ControlledError {
     match h {
-        Halt::Decline(doubt) => doubt.reason.into(),
+        Halt::Decline(doubt) => doubt.into_reason().into(),
         Halt::Halted(h) => ControlledError::Halted(h),
         // a root closes every path that fails into its regions
         Halt::Fails(_) => DeclineReason::InitialEvaluation.into(),
@@ -1957,7 +1928,7 @@ pub(crate) fn static_bool(v: &CoreVal) -> Option<bool> {
 
 /// A canonical-value decline as the compiler's: TLC's answer depends on how its heap holds the
 /// value, so the check runs in the interpreter
-fn decline(d: Decline, expr: Option<ExprId>) -> DeclineReason {
+fn decline(d: ValueDecline, expr: Option<ExprId>) -> DeclineReason {
     DeclineReason::IdentitySensitive {
         op: None,
         expr,
@@ -2070,23 +2041,6 @@ mod tests {
     use super::*;
     use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, schema};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
-
-    #[test]
-    fn failed_guards_preserve_their_cause_and_site() {
-        let node = Expr::new(ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)));
-        let at = Some(node.id());
-        let mixed = Doubt::failed_guard(TrapReason::MixedKinds, "unlike keys", at);
-        assert_eq!(mixed.trap, Some((TrapReason::MixedKinds, at)));
-        assert!(mixed.needs_order());
-        assert!(matches!(mixed.reason,
-            DeclineReason::IdentitySensitive { expr, why, .. } if expr == at && why == "unlike keys"
-        ));
-        let capacity = Doubt::failed_guard(TrapReason::IntervalRoom, "interval length", at);
-        assert_eq!(capacity.trap, Some((TrapReason::IntervalRoom, at)));
-        assert!(matches!(capacity.reason,
-            DeclineReason::LayoutLimit { why, .. } if why == "interval length"
-        ));
-    }
 
     #[test]
     fn a_discarded_outer_trial_undoes_inner_register_reads_and_writes() {

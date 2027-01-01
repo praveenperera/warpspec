@@ -1238,13 +1238,13 @@ CHECK_DEADLOCK FALSE
             };
             assert_eq!(values.len(), 4, "{name} order {order:?} enum cardinality");
             assert_eq!(
-                schema.vars[0].bit_width.bits(),
+                schema.vars[0].bit_width().bits(),
                 2,
                 "{name} order {order:?} bit width"
             );
             let layout = (
                 schema.state_words,
-                schema.vars[0].bit_width.bits(),
+                schema.vars[0].bit_width().bits(),
                 values.len(),
                 format!("{:?}", schema.vars[0].repr),
             );
@@ -1310,7 +1310,7 @@ Next ==
             .find(|v| v.name == "msgs")
             .expect("msgs variable");
         assert_eq!(
-            msgs.bit_width.bits(),
+            msgs.bit_width().bits(),
             12,
             "LateTag msgs widened unrelated tags: {msgs:#?}"
         );
@@ -1612,7 +1612,7 @@ fn finite_scalar_and_fold_atoms_stay_packed_and_gpu_eligible() {
             let schema = &compiled.plan().schema;
             assert!(!schema.uses_intern, "ScalarPc20 must not intern");
             let pc = schema.vars.iter().find(|v| v.name == "pc").unwrap();
-            assert_eq!(pc.bit_width.bits(), 5, "ScalarPc20 pc width: {pc:#?}");
+            assert_eq!(pc.bit_width().bits(), 5, "ScalarPc20 pc width: {pc:#?}");
             assert!(
                 matches!(&pc.repr, VarRepr::Enum { values, .. } if values.len() == 21),
                 "ScalarPc20 expected 21-value Enum, got {:?}",
@@ -1646,7 +1646,7 @@ fn finite_scalar_and_fold_atoms_stay_packed_and_gpu_eligible() {
             assert!(!schema.uses_intern, "ProcPc20 must not intern");
             assert_eq!(schema.state_words, 1, "ProcPc20 state_words: {schema:#?}");
             let pc = schema.vars.iter().find(|v| v.name == "pc").unwrap();
-            assert_eq!(pc.bit_width.bits(), 40, "ProcPc20 pc width: {pc:#?}");
+            assert_eq!(pc.bit_width().bits(), 40, "ProcPc20 pc width: {pc:#?}");
         });
         proc_case.with_input(gpu, |input| {
             let compiled = compile(input, Default::default()).expect("ProcPc20 GPU compiles");
@@ -1671,7 +1671,7 @@ fn finite_scalar_and_fold_atoms_stay_packed_and_gpu_eligible() {
             let schema = &compiled.plan().schema;
             assert!(!schema.uses_intern, "ViewPc20 must not intern");
             let pc = schema.vars.iter().find(|v| v.name == "pc").unwrap();
-            assert_eq!(pc.bit_width.bits(), 5, "ViewPc20 pc width: {pc:#?}");
+            assert_eq!(pc.bit_width().bits(), 5, "ViewPc20 pc width: {pc:#?}");
         });
         view_case.with_input(gpu, |input| {
             let compiled = compile(input, Default::default()).expect("ViewPc20 GPU compiles");
@@ -1701,7 +1701,11 @@ Next ==
             let schema = &compiled.plan().schema;
             assert!(!schema.uses_intern, "LateBool20 must not intern");
             let flag = schema.vars.iter().find(|v| v.name == "flag").unwrap();
-            assert_eq!(flag.bit_width.bits(), 1, "LateBool20 flag width: {flag:#?}");
+            assert_eq!(
+                flag.bit_width().bits(),
+                1,
+                "LateBool20 flag width: {flag:#?}"
+            );
         });
         bool_case.with_input(gpu, |input| {
             let compiled = compile(input, Default::default()).expect("LateBool20 GPU compiles");
@@ -1731,7 +1735,7 @@ Next ==
         let fold_schema = &fold_compiled.package.plan().schema;
         assert!(!fold_schema.uses_intern, "FoldLabels6 must not intern");
         let st = fold_schema.vars.iter().find(|v| v.name == "st").unwrap();
-        assert_eq!(st.bit_width.bits(), 3, "FoldLabels6 st width: {st:#?}");
+        assert_eq!(st.bit_width().bits(), 3, "FoldLabels6 st width: {st:#?}");
         fold_case.with_input(gpu, |input| {
             let compiled = compile(input, Default::default()).expect("FoldLabels6 GPU compiles");
             assert!(!compiled.plan().schema.uses_intern);

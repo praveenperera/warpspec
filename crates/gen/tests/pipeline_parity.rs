@@ -1328,10 +1328,7 @@ fn regression_specs() {
             "InternLoopEffects",
             Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
         ),
-        (
-            "InternLazyProduct",
-            Answer::Stops(End::Pass, (2, 2, 2), Some(TrapReason::MixedKinds)),
-        ),
+        ("InternLazyProduct", Answer::Compiles(End::Pass, (2, 2, 2))),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),
         ("FamilyCut", Answer::Compiles(violated("Safe"), (1, 2, 1))),

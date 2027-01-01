@@ -1,8 +1,6 @@
 //! The operators a resolved program's search reaches
 
-use std::collections::BTreeSet;
-
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, VarId};
+use warpspec_sema::hir::{self, BuiltinId, Expr, ExprKind, OpId, VarId};
 use warpspec_sema::plan::StartupStep;
 use warpspec_sema::startup::CompilerInput;
 
@@ -19,17 +17,6 @@ pub(crate) struct CallGraph<'p> {
 pub(crate) fn kept(input: &CompilerInput<'_>, id: OpId) -> bool {
     input.program.ops[id].params.is_empty()
         && matches!(input.startup.memos.get(id.index()), Some(Some(Ok(_))))
-}
-
-/// Every operator `e` calls or passes, at any depth of its own text
-pub(crate) fn refs(e: &Expr, out: &mut BTreeSet<OpId>) {
-    match &e.kind {
-        ExprKind::Call(id, _) | ExprKind::OpRef(id) => {
-            out.insert(*id);
-        }
-        _ => {}
-    }
-    e.each_child(&mut |c| refs(c, out));
 }
 
 /// A constant union can be walked as written if its only consumer binds a fresh
@@ -123,20 +110,10 @@ pub(crate) fn private_union<'a>(input: &'a CompilerInput<'_>, source: &Expr) -> 
 }
 
 impl<'p> CallGraph<'p> {
-    /// The call graph of `input`'s program, reached from the expressions its search evaluates
+    /// What a search of `roots` evaluates, where a value startup kept is read and never computed
     pub fn new(input: &CompilerInput<'_>, roots: Vec<&'p Expr>) -> Self {
-        let ops = &input.program.ops;
-        let mut reachable = vec![false; ops.len()];
-        let mut work = BTreeSet::new();
-        for e in &roots {
-            refs(e, &mut work);
-        }
-        while let Some(id) = work.pop_first() {
-            // a kept value is read, never computed again
-            if !std::mem::replace(&mut reachable[id.index()], true) && !kept(input, id) {
-                refs(&ops[id].body, &mut work);
-            }
-        }
+        let ops = input.program.ops.as_slice();
+        let reachable = hir::reachable(ops, roots.iter().copied(), |id| !kept(input, id));
         Self { roots, reachable }
     }
 }

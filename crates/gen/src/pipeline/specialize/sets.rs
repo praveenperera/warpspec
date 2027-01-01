@@ -21,6 +21,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{Entry, Startup};
@@ -38,8 +39,8 @@ use super::folds::Values;
 use super::value::{Demand, comparable, mixed};
 use super::varying::varies;
 use super::{
-    Halt, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts, static_bool,
-    static_int, too_large, unsupported,
+    Halt, MAX_NARROWED, MAX_UNROLL, R, Raising, Spec, St, Trial, members, model_member, sorts,
+    static_bool, static_int, too_large, unsupported,
 };
 use crate::pipeline::analysis::{
     Application, ExceptUpdate, FuncKind, LazyForm, OperatorCall, Origin, SetClass, SetForm, Shape,
@@ -48,7 +49,8 @@ use crate::pipeline::analysis::{
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Bound as PlanBound, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End,
-    FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, stmts_need_runtime,
+    FoldPlan, FoldSource, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, TempId,
+    stmts_need_runtime,
 };
 use crate::pipeline::types::{DeclineReason, INT_SET, TrapReason};
 use warpspec_lir::budget::{NODE_LIMIT, NodeBudget};
@@ -1548,8 +1550,37 @@ impl<'a> Spec<'a> {
             };
             let shape = self.shapes.set(elem, card);
             self.holds(*t, shape);
+            self.narrows(*t, kept);
         }
         Ok(set)
+    }
+
+    /// Records that `t` has no member outside `kept`, where those are few enough to test
+    fn narrows(&mut self, t: TempId, kept: Vec<CanonValue>) {
+        if kept.len() > MAX_NARROWED || self.narrowed.contains_key(&t) {
+            return;
+        }
+        let Some(kept) = self.shapes.sorted(kept) else {
+            return;
+        };
+        self.narrowed.insert(t, kept.into());
+        if let Some(log) = &mut self.changes {
+            log.narrowed.push(t);
+        }
+    }
+
+    /// The only members `set` may have, where a filter narrowed it to few enough that a test of
+    /// each replaces a loop over them
+    pub(super) fn narrowed_members(&mut self, set: &CoreVal) -> Option<Rc<[CanonValue]>> {
+        let CoreVal::Dynamic(t, _) = set else {
+            return None;
+        };
+        let members = self.narrowed.get(t)?.clone();
+        if members.len() > self.unroll {
+            return None;
+        }
+        self.unrolled = self.unrolled.max(members.len());
+        Some(members)
     }
 
     /// A quantifier over a bitmask set as one test of its bits, where its body has a constant

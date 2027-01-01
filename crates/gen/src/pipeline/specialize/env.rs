@@ -9,6 +9,7 @@ use std::rc::Rc;
 use warpspec_abi::FaultStage;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
+use super::super::admission::Decline;
 use super::super::analysis::ExceptUpdate;
 use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
@@ -177,12 +178,11 @@ impl<'a> LazyArgument<'a> {
     }
 
     pub(super) fn uncertain<T>() -> super::R<T> {
-        Err(super::Halt::Decline(super::Doubt {
-            trap: None,
-            reason: super::DeclineReason::UnsupportedFeature {
+        Err(super::Halt::Decline(Decline::check(
+            super::DeclineReason::UnsupportedFeature {
                 why: "an action argument evaluated as a value on only some paths".into(),
             },
-        }))
+        )))
     }
 }
 
