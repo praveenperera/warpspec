@@ -183,8 +183,7 @@ struct LiveSink {
             return;
         }
         ulong fp;
-        if (!fingerprint(t, fp)) {
-            err |= ERR_ENCODING;
+        if (!ws_key(t, fp, err)) {
             return;
         }
         ulong slot;
@@ -305,8 +304,7 @@ kernel void lv_seed(
         State s = ws_load(states + ulong(tid) * WS_W);
         ulong at = 3ul * ulong(tid);
         ulong fp;
-        if (!fingerprint(s, fp)) {
-            sink.err |= ERR_ENCODING;
+        if (!ws_key(s, fp, sink.err)) {
             init_err[at] = 0;
             init_err[at + 1ul] = 0;
             init_err[at + 2ul] = WS_INV_TRAPPED;

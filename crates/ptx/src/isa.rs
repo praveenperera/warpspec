@@ -501,8 +501,6 @@ impl Body {
         Sym::Local(self.locals.len() as u32 - 1)
     }
 
-    // ---- conveniences that allocate their result
-
     pub fn imm(&mut self, class: Class, v: u64) -> Reg {
         let d = self.reg(class);
         self.push(Inst::Mov { d, a: Src::Imm(v) });

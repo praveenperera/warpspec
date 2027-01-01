@@ -12,6 +12,7 @@ use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 pub use warpspec_gpu::trace::MAX_RUN;
 
 use crate::Model;
+use crate::bfs::bytes_of;
 use crate::runtime::{Arg, Buffer, Gpu, Kernel};
 
 /// msl/trace.metal's `TrArgs`
@@ -19,11 +20,6 @@ use crate::runtime::{Arg, Buffer, Gpu, Kernel};
 #[derive(Clone, Copy)]
 struct TrArgs {
     n: u64,
-}
-
-fn bytes_of<T: Copy>(v: &T) -> &[u8] {
-    // SAFETY: T is plain data passed by value to a kernel
-    unsafe { std::slice::from_raw_parts((v as *const T).cast(), size_of::<T>()) }
 }
 
 fn run(gpu: &Gpu, k: &Kernel, args: &[Arg], n: usize) -> Result<f64> {
