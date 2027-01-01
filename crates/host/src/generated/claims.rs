@@ -63,7 +63,7 @@ impl WithModel for ClaimSearch<'_> {
     fn run<P: Spec>(self) -> Self::Out {
         use crate::search::{Discoveries, RouteRefusal};
         use crate::{HostExit, Registers, SeenStates};
-        use warpspec_abi::wire::claim::{ExitClaim, Progress, SearchExit, Stop};
+        use warpspec_abi::wire::claim::{BfsExit, ExitClaim, Progress, SearchExit, Stop};
         let request = self.request;
         let meta = P::meta();
         if request.words.get() != P::words() as u64 || self.model != meta.name {
@@ -85,30 +85,38 @@ impl WithModel for ClaimSearch<'_> {
             SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
             | SearchExit::Continue(_) | SearchExit::Simulate(_) => false,
         };
-        let outcome = if !conclusive_stop && let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
-            seen.walk_fault = None;
-            why.into_stop(Progress::Unavailable)
-        } else {
-            outcome
+        // the states of an answer and of a fork name values by handle, so the arena goes with them
+        let carries_arena = match &outcome {
+            SearchExit::Stopped(stop) => matches!(stop.reason, Stop::Fork { .. }),
+            SearchExit::Bfs(BfsExit::Paused(_)) => false,
+            SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
+            | SearchExit::Continue(_) | SearchExit::Simulate(_) => true,
+        };
+        let arena = match meta.intern {
+            Some(h) if carries_arena => h.checkpoint().map(Some),
+            Some(h) if !conclusive_stop => (h.unanswered)().map_or(Ok(None), Err),
+            Some(_) | None => Ok(None),
+        };
+        let (outcome, arena) = match arena {
+            Ok(arena) => (outcome, arena),
+            Err(why) => {
+                seen.walk_fault = None;
+                (why.into_stop(Progress::Unavailable), None)
+            }
         };
         let mut claim = ExitClaim::new(request.clone(), outcome)?;
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
-        if let SearchExit::Stopped(stop) = claim.outcome() {
-            let arena = match stop.reason {
-                Stop::Fork { .. } => meta.intern.map(|h| (h.export)()),
-                Stop::Capacity { .. } | Stop::Encoding { .. } | Stop::Refusal { .. }
-                | Stop::Internal { .. } | Stop::Unsettled { .. } => None,
-            };
+        if matches!(claim.outcome(), SearchExit::Stopped(_)) {
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
-        if matches!(claim.outcome(), SearchExit::Bfs(warpspec_abi::wire::claim::BfsExit::Paused(_))) {
+        if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
-                .with_state(None, checkpoint));
+                .with_state(arena, checkpoint));
         }
         let registers = if meta.runtime.is_some() {
             Registers::Recorded {
@@ -126,7 +134,6 @@ impl WithModel for ClaimSearch<'_> {
         } else {
             SeenStates::Verify {}
         };
-        let arena = meta.intern.map(|h| (h.export)());
         Ok(HostExit::admit(claim, registers, states)?
             .with_state(arena, checkpoint)
             .with_index(index)

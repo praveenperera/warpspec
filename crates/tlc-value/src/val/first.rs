@@ -23,6 +23,7 @@ pub(super) fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>
     }
     match v {
         Value::Set(xs) => Ok(xs.first().cloned()),
+        Value::Lazy(l) if l.converted() => Ok(v.members_for_enum(budget)?.first().cloned()),
         Value::Lazy(l) => match &**l {
             Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
             Lazy::Perms(base) => Ok(Some(Value::fun(
@@ -52,10 +53,7 @@ pub(super) fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>
             }
             // a full listing would run the predicate past its first hit
             Lazy::Filter(_) => Err(Fault::maybe_eval("first member of a lazy filter")),
-            Lazy::Cup(a, b, listed) => {
-                if listed.known() {
-                    return Ok(v.members(budget)?.first().cloned());
-                }
+            Lazy::Cup(a, b, _) => {
                 if !walkable(a) || !walkable(b) {
                     return Err(Fault::eval(format!(
                         "Attempted to enumerate the non-enumerable set {v}"

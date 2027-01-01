@@ -129,7 +129,7 @@ impl<'p> Elements<'p> {
                 .map(|members| Self::Members { members, at: 0 })
         };
         let Value::Lazy(l) = set else { return whole() };
-        if !value::any_lazy_filter(set, &mut |_| true) {
+        if l.converted() || !value::any_lazy_filter(set, &mut |_| true) {
             return whole();
         }
         match &**l {

@@ -157,6 +157,9 @@ impl Members {
         machine: Option<&Machine<'_>>,
     ) -> Walked<Self> {
         if let Value::Lazy(l) = set {
+            if l.converted() {
+                return Ok(Self::Listed(set.members_for_enum(budget)?));
+            }
             match &**l {
                 Lazy::Interval(a, z) => {
                     let len = if z < a {
@@ -244,10 +247,7 @@ impl Members {
                         return Ok(Self::RecSet { fields, sets, len });
                     }
                 }
-                Lazy::Cup(a, b, listed) => {
-                    if listed.known() {
-                        return Ok(Self::Listed(set.members(budget)?));
-                    }
+                Lazy::Cup(a, b, _) => {
                     let ma = Self::walk_in(a, budget, fresh_unions, machine)?;
                     let mb = Self::walk_in(b, budget, fresh_unions, machine)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
@@ -279,10 +279,7 @@ impl Members {
                             return Err(WalkFault::UnionOrder(value::union_walk_refused(set)));
                         }
                     }
-                    Lazy::Cup(a, b, listed) => {
-                        if listed.known() {
-                            return Ok(Self::Listed(xs.clone()));
-                        }
+                    Lazy::Cup(a, b, _) => {
                         let ma = Self::walk_in(a, budget, false, machine)?;
                         let mb = Self::walk_in(b, budget, false, machine)?;
                         if !Self::same_walk(&[ma, mb], xs, budget)? {

@@ -101,6 +101,70 @@ S == {E \in SUBSET (1..20) : \A e \in E : e > x}";
     assert_eq!(counts(&report), (2, 1, 1));
 }
 
+/// TLC lists `UNION` and `\cup` into one vector that keeps every repeat a walk meets, and
+/// -maxSetSize bounds the vector rather than the set
+#[test]
+fn a_flattened_union_is_bounded_by_the_entries_it_walks() {
+    let body = r"EXTENDS Naturals, FiniteSets
+VARIABLE s
+Init == s = 1..2
+Next == s' = s
+C == (SUBSET s) \cup (SUBSET s)
+T == {{5},{6},{7}}";
+    for workers in [1, 2] {
+        let opts = Options {
+            max_set_size: 10,
+            workers,
+            ..Options::default()
+        };
+        for inv in [
+            r"Cardinality(UNION {((SUBSET s) \cup (SUBSET s)), {{5},{6},{7}}}) = 7",
+            r"Cardinality(UNION {C, T}) = 7",
+            r"LET t == <<C>> IN Cardinality(t[1] \cup T) = 7",
+            r"Cardinality(C) = 4 /\ Cardinality(C \cup T) = 7",
+            r"LET r == [a |-> C, b |-> T] IN Cardinality(r.a \cup r.b) = 7",
+            r"LET t == <<{y \in C : TRUE}>> IN Cardinality(UNION {t[1], T}) = 7",
+        ] {
+            let report = run(
+                &format!("{body}\nInv == {inv}"),
+                "INVARIANT Inv\n",
+                &opts,
+                &[],
+            );
+            assert!(
+                matches!(
+                    report.verdict,
+                    Verdict::InvariantError {
+                        message: CheckError::Raised(TlcError::Method(ref why)),
+                        at: InvariantErrorAt::Initial(_),
+                        ..
+                    } if why == "Attempted to construct a set with too many elements (>10)."
+                ),
+                "{inv}: {:?}",
+                report.verdict
+            );
+            assert_eq!(counts(&report), (1, 1, 1), "{inv}");
+            let trace = report.trace.unwrap().json;
+            assert_eq!(trace["trace"][0]["vars"]["s"], serde_json::json!([1, 2]));
+        }
+        for inv in [
+            r"Cardinality(UNION {T, C}) = 7",
+            r"LET c == C IN Cardinality(c) = 4 /\ Cardinality(c \cup T) = 7",
+            r"LET t == <<C \cup (SUBSET s)>> IN {1} \in UNION {t[1]}",
+            r#"[(({1} \X ((SUBSET s) \cup {"a"})) \ {}) -> {}] = {}"#,
+        ] {
+            let report = run(
+                &format!("{body}\nInv == {inv}"),
+                "INVARIANT Inv\n",
+                &opts,
+                &[],
+            );
+            assert_eq!(report.verdict, Verdict::Passed, "{inv}");
+            assert_eq!(counts(&report), (2, 1, 1), "{inv}");
+        }
+    }
+}
+
 #[test]
 fn a_recursive_function_checks_each_tuple_component_in_order() {
     let report = run(

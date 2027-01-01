@@ -368,7 +368,8 @@ impl ArenaUnanswered {
 /// checkpoint saves the arena with the states and restores it before the model first runs
 #[derive(Clone, Copy)]
 pub struct InternHooks {
-    /// The arena's snapshot, which preserves every handle
+    /// The arena's bytes as they are, which preserve every handle. Only
+    /// [`InternHooks::checkpoint`] reads them, as an operation can fail while they are copied
     pub export: fn() -> Vec<u8>,
     /// Restores a snapshot, which fails once the model has used its arena
     pub install: fn(&[u8]) -> Result<(), String>,
@@ -376,6 +377,18 @@ pub struct InternHooks {
     /// The compiled code sees only that the operation failed and raises it as an error, so
     /// a run that met one has no verdict of its own
     pub unanswered: fn() -> Option<ArenaUnanswered>,
+}
+
+impl InternHooks {
+    /// The arena's snapshot, refused where the arena left an operation unanswered by the time
+    /// it was copied, as a value may then be missing from it
+    pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, ArenaUnanswered> {
+        let bytes = (self.export)();
+        match (self.unanswered)() {
+            Some(why) => Err(why),
+            None => Ok(bytes),
+        }
+    }
 }
 
 /// The code a model runs, as a checkpoint identifies it

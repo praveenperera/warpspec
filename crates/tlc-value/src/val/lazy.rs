@@ -45,7 +45,7 @@ struct LazyObject {
 #[derive(Clone)]
 enum ListingState {
     None,
-    Union(Listed),
+    Converted(Listed),
     Permutations(Listed),
     Literal(Rc<OnceCell<Items<Value>>>),
     ModelUnion {
@@ -81,7 +81,15 @@ impl LazySet {
             _ => SetSource::Expression,
         };
         let listing = match set {
-            Lazy::Union(_) => ListingState::Union(Listed::default()),
+            Lazy::Union(_)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Unreduced(_, _, Origin::Cap(..) | Origin::Diff(..)) => {
+                ListingState::Converted(Listed::default())
+            }
             Lazy::Perms(_) => ListingState::Permutations(Listed::default()),
             Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => {
                 ListingState::Literal(Rc::default())
@@ -154,25 +162,35 @@ impl LazySet {
         Rc::ptr_eq(&a.0, &b.0)
     }
 
-    /// Whether listing one union builds the other, even through a new source
+    /// Whether listing one set converts the other, even through a new source
     pub fn shares_listing(&self, other: &Self) -> bool {
-        matches!((self.union_listing(),other.union_listing()), (Some(a),Some(b)) if Rc::ptr_eq(&a.0,&b.0))
+        matches!((self.conversion(), other.conversion()), (Some(a), Some(b)) if Rc::ptr_eq(&a.0, &b.0))
     }
 
-    /// Restore a union with the listing state of the original object
-    pub fn union(s: Value, listed: Listed) -> Self {
-        Self::with_source(
-            Lazy::Union(s),
-            SetSource::Expression,
-            ListingState::Union(listed),
-        )
-    }
-
-    /// Shared listing marker of a union or binary union
-    pub fn union_listing(&self) -> Option<&Listed> {
+    /// Whether TLC has replaced the set by its sorted listing in place (`convertAndCache`),
+    /// shared by every alias of the object. Until then TLC walks the set it was built from,
+    /// repeats included. A held set answers for the set TLC holds, and a set TLC never
+    /// converts, or sizes without a walk, has none
+    pub fn conversion(&self) -> Option<&Listed> {
         match (&**self, &self.0.listing) {
-            (Lazy::Cup(_, _, listed), _) | (_, ListingState::Union(listed)) => Some(listed),
+            (Lazy::Held(_, Value::Lazy(held)), _) => held.conversion(),
+            (Lazy::Held(..), _) => None,
+            (Lazy::Cup(_, _, listed), _)
+            | (Lazy::Unreduced(_, _, Origin::Filter(_, listed)), _)
+            | (_, ListingState::Converted(listed)) => Some(listed),
             _ => None,
+        }
+    }
+
+    /// Whether TLC is known to have converted the set ([`LazySet::conversion`])
+    pub fn converted(&self) -> bool {
+        self.conversion().is_some_and(Listed::known)
+    }
+
+    /// Records that TLC has converted the set in place, for every alias of the object
+    pub fn mark_converted(&self) {
+        if let Some(listed) = self.conversion() {
+            listed.set();
         }
     }
 
@@ -382,11 +400,6 @@ pub enum Origin {
 pub struct Listed(Rc<Cell<bool>>);
 
 impl Listed {
-    /// Creates a [`Listed`] cell with an explicit initial state
-    pub fn of(known: bool) -> Self {
-        Self(Rc::new(Cell::new(known)))
-    }
-
     /// Whether TLC is known to have listed the filter or union in place
     pub fn known(&self) -> bool {
         self.0.get()
@@ -453,12 +466,10 @@ impl Value {
     }
 }
 
-/// Marks a union as converted and cached in place after TLC calls
-/// `convertAndCache` (equality, ordering, sizing, or fingerprinting)
-pub(crate) fn mark_union_listed(v: &Value) {
-    if let Value::Lazy(l) = v
-        && let Some(listed) = l.union_listing()
-    {
-        listed.set();
+/// Marks a set as converted in place where TLC calls `convertAndCache` on it, as the receiver
+/// of an equality or a comparison, to size it or to fingerprint it
+pub(crate) fn mark_converted(v: &Value) {
+    if let Value::Lazy(l) = v {
+        l.mark_converted();
     }
 }

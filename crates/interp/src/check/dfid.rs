@@ -7,7 +7,7 @@ use warpspec_abi::wire::claim;
 use crate::action::{Sink, Succ, generation_result};
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::Machine;
+use crate::eval::{Machine, SearchClosures};
 use crate::memory::BudgetedVec;
 use crate::par::ParPool;
 use crate::value::Value;
@@ -128,7 +128,9 @@ impl<E: Evidence> Search<'_, '_, E> {
         for &id in initial.iter() {
             require(walk.discover() == id as usize)?;
         }
+        let mut closures = SearchClosures::of(self.m);
         loop {
+            self.collect_closures(&mut closures)?;
             let walk = self.dfid.as_mut().ok_or_else(mismatch)?;
             let before = walk.iteration();
             let Some((id, ())) = walk.next(&roots) else {

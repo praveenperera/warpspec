@@ -996,11 +996,13 @@ impl Session {
         // boundary no thread interns
         let arena = match self.intern {
             Some(h) => {
-                let bytes = (h.export)();
-                if let Some(why) = (h.unanswered)() {
-                    let _ = fs::remove_dir_all(&tmp);
-                    return Ok(Some(why));
-                }
+                let bytes = match h.checkpoint() {
+                    Ok(bytes) => bytes,
+                    Err(why) => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Ok(Some(why));
+                    }
+                };
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
                 f.sync_all()?;

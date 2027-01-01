@@ -260,6 +260,18 @@ impl<T> PendingFunction<T> {
         self.conversion.get().map(Conversion::graph)
     }
 
+    /// The graph every later use reads, where TLC is known to have built the function. An
+    /// empty graph has lost how many parameters the function took, which a conversion to a
+    /// tuple still asks
+    pub(crate) fn built(&self) -> Option<&Value> {
+        match self.conversion.get()? {
+            Conversion::WholeOnly(_) => None,
+            Conversion::Indexed(Value::Seq(xs, _)) if xs.is_empty() => None,
+            Conversion::Indexed(_) if self.built_by_order() => None,
+            Conversion::Indexed(graph) => Some(graph),
+        }
+    }
+
     pub(crate) fn converted(&self, conversion: Conversion) -> R<()> {
         self.conversion
             .set(conversion)

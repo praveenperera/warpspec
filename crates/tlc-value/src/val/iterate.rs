@@ -11,7 +11,7 @@ use super::classify::{is_empty, is_unlisted, set_enum_items, tlc_enumerable};
 use super::convert::{fun_sorted, normalized};
 use super::first::first_element_of;
 use super::items::{Items, no_values};
-use super::lazy::{Lazy, LazySet, Listed, Origin, Walk};
+use super::lazy::{Lazy, LazySet, Origin, Walk};
 use super::member::{member, walkable};
 use super::size::{tlc_is_empty, tlc_size};
 use super::{Dom, RecordForm, Value};
@@ -30,6 +30,9 @@ pub(super) fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
     let Value::Lazy(l) = v else {
         return Ok(());
     };
+    if l.converted() {
+        return Ok(());
+    }
     match &**l {
         Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
         Lazy::Perms(base) => base.members(budget).map(drop),
@@ -41,10 +44,7 @@ pub(super) fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
             let base = budget.lazy_eval()?.filter_base(*id)?;
             check_enumerator_init(&base, budget)
         }
-        Lazy::Cup(a, b, listed) => {
-            if listed.known() {
-                return Ok(());
-            }
+        Lazy::Cup(a, b, _) => {
             if !walkable(a) || !walkable(b) {
                 return Err(Fault::eval(format!(
                     "Attempted to enumerate the non-enumerable set {v}"
@@ -343,6 +343,7 @@ pub(super) fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
     }
     match v {
         Value::Set(xs) => Ok(!xs.is_empty()),
+        Value::Lazy(l) if l.converted() => Ok(!v.members_for_enum(budget)?.is_empty()),
         Value::Lazy(l) => match &**l {
             Lazy::Any => Err(Fault::eval("cannot enumerate ANY")),
             Lazy::Perms(base) => {
@@ -374,10 +375,7 @@ pub(super) fn has_element_after_init(v: &Value, budget: Budget<'_>) -> R<bool> {
                 check_enumerator_init(&base, budget)?;
                 Ok(!budget.lazy_eval()?.filter_is_empty(*id)?)
             }
-            Lazy::Cup(a, b, listed) => {
-                if listed.known() {
-                    return Ok(!v.members(budget)?.is_empty());
-                }
+            Lazy::Cup(a, b, _) => {
                 if !walkable(a) || !walkable(b) {
                     return Err(Fault::eval(format!(
                         "Attempted to enumerate the non-enumerable set {v}"
@@ -461,7 +459,7 @@ pub(super) fn union_walk(
             // `SetCupValue$Enumerator` checks both operands can be enumerated in its
             // constructor, then walks `a` before `b` without eagerly advancing `b`, until
             // something converts the union in place and it walks that sorted listing
-            Lazy::Cup(a, b, listed) if !listed.known() => {
+            Lazy::Cup(a, b, _) if !l.converted() => {
                 check_enumerator_init(a, budget)?;
                 check_enumerator_init(b, budget)?;
                 if union_walk(a, what, budget, hit)? {
@@ -469,7 +467,7 @@ pub(super) fn union_walk(
                 }
                 return union_walk(b, what, budget, hit);
             }
-            Lazy::Union(inner) if !l.union_listing().is_some_and(Listed::known) => {
+            Lazy::Union(inner) if !l.converted() => {
                 check_enumerator_init(inner, budget)?;
                 return union_walk(inner, what, budget, &|m| {
                     if !walkable(m) {
@@ -513,7 +511,7 @@ pub(super) fn union_walk(
     }
     let sorted = walks_sorted(sets);
     let (mut held, mut fault) = (false, None);
-    let ms = match union_outer_members(sets, budget) {
+    let ms = match walk(sets, budget) {
         Ok(ms) => ms,
         // TLC steps an odometer member by member, so a hit can come before an error that its
         // constructor does not raise
@@ -546,26 +544,14 @@ pub(super) fn union_walk(
     }
 }
 
-pub(super) fn union_outer_members(sets: &Value, budget: Budget<'_>) -> R<Items<Value>> {
-    walk(sets, Parts::Listed, budget)
-}
-
-/// How a walk meets a part TLC walks with an enumerator of its own (a product's or record
-/// set's factor, a function set's range, a held set or a powerset's base)
-#[derive(Clone, Copy)]
-pub(super) enum Parts {
-    /// By the part's sorted listing, which holds none of the repeats its own walk meets
-    Listed,
-    /// By the part's own walk, as `toSetEnum` meets it
-    Walked,
-}
-
-/// The entries TLC's `elements()` of `sets` meets, in its order, with each part `parts` says
-pub(super) fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Value>> {
+/// The entries TLC's `elements()` of `sets` meets, in its order and repeats included, each
+/// part TLC walks with an enumerator of its own (a product's or record set's factor, a
+/// function set's range, the set a held set stands for) walked the same way
+pub(super) fn walk(sets: &Value, budget: Budget<'_>) -> R<Items<Value>> {
     let Value::Lazy(l) = sets else {
         return sets.members_for_enum(budget);
     };
-    if l.union_listing().is_some_and(Listed::known) {
+    if l.converted() {
         return sets.members_for_enum(budget);
     }
     match &**l {
@@ -576,8 +562,8 @@ pub(super) fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Va
                     "Attempted to enumerate {sets}, whose sides are not both enumerable"
                 )));
             }
-            let ma = walk(a, parts, budget)?;
-            let mb = walk(b, parts, budget)?;
+            let ma = walk(a, budget)?;
+            let mb = walk(b, budget)?;
             let total = (ma.len() as u64).saturating_add(mb.len() as u64);
             if total > LIST_LIMIT {
                 return Err(Fault::unsupported(format!(
@@ -597,7 +583,7 @@ pub(super) fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Va
                     "Attempted to enumerate the non-enumerable set {sets}"
                 )));
             }
-            let outer = walk(inner, parts, budget)?;
+            let outer = walk(inner, budget)?;
             let mut out = Vec::new();
             for m in outer.iter() {
                 budget.tick()?;
@@ -606,7 +592,7 @@ pub(super) fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Va
                         "Attempted to enumerate {sets}, but member {m} is non-enumerable"
                     )));
                 }
-                let mm = walk(m, parts, budget)?;
+                let mm = walk(m, budget)?;
                 let total = (out.len() as u64).saturating_add(mm.len() as u64);
                 if total > LIST_LIMIT {
                     return Err(Fault::unsupported(format!(
@@ -633,26 +619,15 @@ pub(super) fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Va
         | Lazy::Held(..)
         | Lazy::Subset(_)
         | Lazy::Cap(..)
-        | Lazy::Diff(..)
-            if matches!(parts, Parts::Walked) =>
-        {
-            walk_parts(sets, l, budget)
-        }
+        | Lazy::Diff(..) => walk_parts(sets, l, budget),
         Lazy::Any
         | Lazy::Perms(_)
         | Lazy::Interval(..)
         | Lazy::Nat
         | Lazy::Int
         | Lazy::Strings
-        | Lazy::Subset(_)
-        | Lazy::FunSet(..)
-        | Lazy::RecSet(_)
-        | Lazy::Product(_)
         | Lazy::Seq(_)
-        | Lazy::Cap(..)
-        | Lazy::Diff(..)
         | Lazy::Unreduced(..)
-        | Lazy::Held(..)
         | Lazy::FailedFilter(..) => sets.members_for_enum(budget),
     }
 }
@@ -663,7 +638,7 @@ pub(super) fn walk(sets: &Value, parts: Parts, budget: Budget<'_>) -> R<Items<Va
 /// per key, a powerset over its normalized base, the set a held set stands for, and an
 /// intersection's or difference's walked operand with each entry the other keeps
 fn walk_parts(sets: &Value, l: &Lazy, budget: Budget<'_>) -> R<Items<Value>> {
-    let walked = |s: &Value| walk(s, Parts::Walked, budget);
+    let walked = |s: &Value| walk(s, budget);
     match l {
         Lazy::RecSet(fs) => {
             // TLC's SetOfRcdsValue sorts field names by UniqueString token rank before walking
@@ -832,9 +807,8 @@ pub(super) fn walks_sorted(v: &Value) -> bool {
             | Lazy::Unreduced(_, Walk::Sorted, _)
             // written out of order, and still normalized before it is walked
             | Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => true,
-            Lazy::Cup(..) | Lazy::Union(_) => l.union_listing().is_some_and(Listed::known),
             Lazy::Held(_, held) => walks_sorted(held),
-            _ => false,
+            _ => l.converted(),
         },
         _ => false,
     }

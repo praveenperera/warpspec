@@ -227,7 +227,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let (expected, label) =
                             partial.ok_or_else(|| recovery("a missing partial successor"))?;
                         if values == expected {
-                            if label.name != act.name || label.args != act.label().args {
+                            if label.name != act.name || label.args != act.args {
                                 return Err(recovery(
                                     "another action that builds the partial successor",
                                 ));
@@ -270,7 +270,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     };
                     let named = label
                         .as_ref()
-                        .is_some_and(|l| l.name == act.name && l.args == act.label().args);
+                        .is_some_and(|l| l.name == act.name && l.args == act.args);
                     if !same_state {
                         *problem = Some("an earlier successor that fingerprints alike");
                         return Ok(false);

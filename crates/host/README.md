@@ -41,6 +41,8 @@ workspace, so run Cargo with `--manifest-path crates/host/Cargo.toml`.
 | Whether a trap is an encoding limit, a refusal or unsettled | `RowStop::trap` in `crates/host/src/search/row.rs` |
 | A failed build's stop from its fault and site | `build_stop` in `crates/host/src/search/row.rs` |
 | The one ordered loop | `crates/host/src/search/ordered.rs` |
+| Which expanded states leave memory, packed or paged | `Discovered::drop_before` in `crates/host/src/search/frontier.rs` |
+| The arena bytes a checkpoint or claim carries | `InternHooks::checkpoint` in `crates/host/src/generated/model.rs` |
 | A stop's exit claim and its evidence | `crates/host/src/search/evidence.rs` |
 | Which worker's claim on a state wins | `crates/host/src/search/claims.rs` |
 | Worker start, dispatch and completion | `crates/host/src/search/pool.rs` |

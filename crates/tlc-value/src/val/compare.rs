@@ -92,7 +92,7 @@ fn comparison_receiver(a: &Value, b: &Value, budget: Budget<'_>) -> R<Option<Val
                 )));
             }
             let out = materialize(l, budget)?;
-            budget.cache_union(a);
+            budget.convert(a);
             Ok(Some(out))
         }
         Lazy::Nat
@@ -221,7 +221,7 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
             let (x, y) = (a.to_set_enum(budget)?, b.to_set_enum(budget)?);
             // TLC dispatches `a.compareTo(b)` on `a`, calling `convertAndCache()` only on `a`
             // and `toSetEnum()` (which does not cache) on `b`
-            budget.cache_union(a);
+            budget.convert(a);
             // a listed operand is the set its caller holds, which compares as TLC sorts it
             received_cmp(&Value::Set(x), &Value::Set(y), budget)
         }
@@ -495,7 +495,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
             let (x, y) = (a.to_set_enum(budget)?, b.to_set_enum(budget)?);
             // TLC dispatches `a.equals(b)` on `a`, calling `convertAndCache()` only on `a`
             // and `toSetEnum()` (which does not cache) on `b`
-            budget.cache_union(a);
+            budget.convert(a);
             Ok(eq(&Value::Set(x), &Value::Set(y), budget)?)
         }
     }

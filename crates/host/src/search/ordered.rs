@@ -297,7 +297,7 @@ impl<P: Spec> Search<'_, P> {
             if boundary {
                 self.seen.states.start_level(!keep_all);
                 if !keep_all {
-                    self.seen.states.drop_before(index);
+                    self.seen.states.drop_before(index)?;
                 }
                 self.seen.tally.widest = self.seen.tally.widest.max(cursor.level.width.get());
                 if let Some(exit) = self.save(cursor, index)? {

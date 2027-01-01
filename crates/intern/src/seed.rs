@@ -287,11 +287,6 @@ impl Model {
         }
     }
 
-    /// The arena's contents as they are, checked only by whoever installs them
-    pub fn export(&self) -> Vec<u8> {
-        self.get().export_arena().to_bytes()
-    }
-
     /// What the run's arena holds, or none where no arena is published or its seed failed
     pub fn occupancy(&self) -> Option<RunOccupancy> {
         let run = self.run.get()?;
