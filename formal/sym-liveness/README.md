@@ -29,3 +29,22 @@ Run from this directory with Lean 4.37.1. The last command checks edge coverage,
   lean -DwarningAsError=true --run Check.lean
 )
 ```
+
+## Orbits without process names
+
+[Orbit.lean](lean/Orbit.lean) treats symmetry without the annotations. It needs only `Init`, and
+`lean -DwarningAsError=true lean/Orbit.lean` checks it alone.
+
+- `lift_fair_lasso`: a fair cycle in the quotient lifts to a fair cycle in the full graph that repeats
+  it a positive number of times. Every permutation must preserve the observations on each edge. Those
+  cover the acceptance sets, the enabled actions and the actions taken.
+- `one_lap_fails`: one lap is not enough. A bit flip needs two.
+- `representative_iff`: checking a predicate on representatives alone is right exactly when it is
+  constant on each reachable orbit. `asymmetric_miss` gives an invariant whose violation a
+  representative hides.
+- `Compact.key_iff`, `Finished.keys`, `Finished.exact`, `Finished.distinct_orbits`: a completed search
+  keeps each reachable orbit once. This assumes that the full fingerprint has no collisions and that
+  normalizing a state's key gives the key of its representative.
+
+None of this covers VIEW, a search that stopped early or a real hash. WarpSpec does not use the
+reduction for a temporal verdict.
