@@ -5146,6 +5146,47 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
     assert_eq!(unsupported(run("apart", "vars == <<y, x>>", "")), refused);
 }
 
+/// TLC walks `SUBSET S` member by member however large `S` is, and drops the error of a
+/// startup definition that passes -maxSetSize
+#[test]
+fn a_subset_of_more_than_63_members_is_walked_as_tlc_walks_it() {
+    let run = |name: &str, inv: &str| {
+        run_texts(
+            &format!("wide_subset_{name}"),
+            &format!(
+                "---- MODULE M ----\nEXTENDS FiniteSets, Naturals, Bags\nVARIABLE v\n\
+                 B == (1..8) \\X (1..20)\nBig == SubBag(SetToBag(B))\nInit == v = 0\n\
+                 Next == v' = (v + 1) % 3\nInv == {inv}\n====\n"
+            ),
+            &[],
+            "INIT Init NEXT Next INVARIANT Inv",
+            &Options {
+                max_set_size: 2000,
+                ..Options::default()
+            },
+        )
+    };
+    let pair = r"Cardinality(S) = 2 /\ <<8, 7>> \in S /\ <<8, 8>> \in S";
+    for (name, inv) in [
+        ("unused", "v < 5".to_string()),
+        ("exists", format!(r"\E S \in SUBSET B : {pair}")),
+        (
+            "choose",
+            r"(CHOOSE S \in SUBSET B : Cardinality(S) = 2 /\ <<2, 3>> \in S) = {<<1, 1>>, <<2, 3>>}"
+                .to_string(),
+        ),
+    ] {
+        assert_eq!(counts(run(name, &inv)), (3, 4), "{name}");
+    }
+    let listed = run("listed", r"B \in {S : S \in SUBSET B}").expect("checks");
+    assert!(
+        matches!(&listed.verdict, Verdict::InvariantError { at: InvariantErrorAt::Initial(_), message, .. }
+            if message.contains("too many elements (>2000)")),
+        "{:?}",
+        listed.verdict
+    );
+}
+
 /// TLC compares variables by name as it levels a definition, so `n` bound in `Parts` makes each
 /// union state-level: every test of it builds its parts again
 #[test]
