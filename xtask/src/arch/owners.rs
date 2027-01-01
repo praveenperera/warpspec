@@ -108,6 +108,7 @@ pub(super) fn scope_sources(root: &Path, rule: &SingleOwner, found: &mut Found) 
 pub(super) fn shown(pattern: Pattern) -> String {
     match pattern {
         Pattern::Enum(name) => format!("enum {name}"),
+        Pattern::Struct(name) => format!("struct {name}"),
         Pattern::Function(name) => format!("fn {name}"),
         Pattern::Ident(name) => format!("`{name}`"),
         Pattern::Path(a, b) => format!("`{a}::{b}`"),
@@ -126,20 +127,18 @@ pub(super) fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
     let ident_is = |i: usize, name: &str| ident_at(toks, i).filter(|(s, _)| *s == name);
     let one_of =
         |i: usize, names: &[&str]| ident_at(toks, i).is_some_and(|(s, _)| names.contains(&s));
-    match pattern {
-        Pattern::Enum(name) | Pattern::Function(name) => (0..toks.len())
+    let defined = |keyword: &str, name: &str| {
+        (0..toks.len())
             .filter_map(|i| {
-                ident_is(
-                    i,
-                    if matches!(pattern, Pattern::Enum(_)) {
-                        "enum"
-                    } else {
-                        "fn"
-                    },
-                )?;
+                ident_is(i, keyword)?;
                 ident_is(i + 1, name).map(|(_, line)| line)
             })
-            .collect(),
+            .collect()
+    };
+    match pattern {
+        Pattern::Enum(name) => defined("enum", name),
+        Pattern::Struct(name) => defined("struct", name),
+        Pattern::Function(name) => defined("fn", name),
         Pattern::Path(a, b) => path_pairs(toks, a, b),
         Pattern::Ident(name) => (0..toks.len())
             .filter_map(|i| ident_is(i, name).map(|(_, line)| line))

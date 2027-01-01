@@ -23,6 +23,12 @@
 //!   order, settling kept states, calling the finalizers, reaching the host, or starting a
 //!   compiled CPU model's search and reading its runner's answer, matched by token shape in
 //!   the production code of the crates a rule reads, so a second owner fails
+//! - decisions ([`DECISION_SURFACES`](rules::DECISION_SURFACES)): a `match` on a type that decides an answer, a fallback,
+//!   a trap class, a row end or a completion grade names every variant, so a new variant has
+//!   to choose. The rule covers a listed module and every submodule it is split into, under
+//!   any import name. Each type names the file that defines it, so a renamed type fails
+//! - cited paths: an owner a rule names exists, and so does every source path `AGENTS.md`,
+//!   `docs/architecture.md`, `README.md` and the crate READMEs cite
 //! - test binaries ([`TEST_BINARIES`](rules::TEST_BINARIES)): an integration test takes the binary it runs from
 //!   `env!("CARGO_BIN_EXE_..")`, which Cargo builds first. A test that looks for one at run
 //!   time ([`OptionalBinary`](rules::OptionalBinary)) passes without checking anything when it finds none, or checks a

@@ -9,9 +9,9 @@ use super::citations::navigation;
 use super::deps::{DepKind, WorkspaceDeps};
 use super::report::{ArchReport, Found, Location, RuleKind};
 use super::rules::{
-    BACKEND_CRATES, BUILD_DECODERS, COMPLETION_DECISIONS, FORBIDDEN_EDGES, HEAP_LATTICES, Legacy,
-    OptionalBinary, Pattern, REACHABLE_CRATES, REPORT_DECISIONS, RETIRED_MODULES, SINGLE_OWNERS,
-    SLOT_FUNCTIONS, Scope, SingleOwner, TEST_HELPERS, TestHelper,
+    BACKEND_CRATES, BUILD_DECODERS, DECISION_SURFACES, EXEMPT_FUNCTIONS, FORBIDDEN_EDGES,
+    HEAP_LATTICES, Legacy, OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES,
+    SINGLE_OWNERS, SLOT_FUNCTIONS, Scope, SingleOwner, TEST_HELPERS, TestHelper,
 };
 use crate::util;
 
@@ -77,8 +77,13 @@ impl Fixture {
             "See [the CLI](docs/cli.md) and target/release/warpspec.",
         );
         f.write("docs/cli.md", "");
+        f.write("docs/architecture.md", "See `src/dispatch.rs`.");
         f.write("xtask/src/lib.rs", "pub mod completion; pub mod bench;");
-        f.write("xtask/src/completion.rs", "pub enum Completion {}");
+        f.write(
+            "xtask/src/completion.rs",
+            "pub enum BuildReceipt {}\npub enum Capture {}\npub enum Cause {}\n\
+             pub enum Change {}\npub enum Completion {}\n",
+        );
         f.write("xtask/src/bench.rs", "pub fn bench() {}");
         f.write(
             "crates/gen/src/lib.rs",
@@ -236,7 +241,8 @@ impl Fixture {
         );
         f.write(
             "crates/interp/src/diag.rs",
-            "pub fn dump(p: &str) { std::fs::write(p, \"\").unwrap() }\n",
+            "pub enum ContinueKind {}\npub struct ContinueFailure;\n\
+             pub fn dump(p: &str) { std::fs::write(p, \"\").unwrap() }\n",
         );
         f.write("crates/interp/src/eval/levels.rs", "pub fn enter() {}\n");
         f.write(
@@ -253,7 +259,7 @@ impl Fixture {
         );
         f.write(
             "src/main.rs",
-            "mod dispatch;\nmod interp;\nmod report;\nmod runner;\nfn main() {}\n",
+            "mod cache;\nmod dispatch;\nmod interp;\nmod report;\nmod runner;\nmod tier0;\nfn main() {}\n",
         );
         f.write(
             "src/runner.rs",
@@ -277,7 +283,60 @@ impl Fixture {
             fn successors(m: &M) { m.traced.walk(1) }
             "#,
         );
-        f.write("src/report.rs", "pub mod transcript;\n");
+        f.write(
+            "src/report.rs",
+            "mod answer;\nmod draft;\nmod fallback;\npub mod transcript;\n",
+        );
+        f.write(
+            "src/report/answer.rs",
+            "pub fn settled_message(v: &Verdict) -> u8 { match v { Verdict::Passed => 0, _ => 1 } }\n",
+        );
+        f.write("src/report/draft.rs", "pub fn close_stop() {}\n");
+        f.write("src/report/fallback.rs", "pub enum FallbackKind {}\n");
+        f.write("src/cache.rs", "mod lease;\n");
+        f.write("src/cache/lease.rs", "pub struct ArtifactLease;\n");
+        f.write("src/tier0.rs", "pub struct Race;\n");
+        f.write("crates/trace/src/lib.rs", "pub mod row;\n");
+        f.write("crates/trace/src/row.rs", "pub enum RowEnd {}\n");
+        f.write(
+            "crates/host/src/lib.rs",
+            "pub mod search;\npub mod storage;\n",
+        );
+        f.write("crates/host/src/search.rs", "mod row;\n");
+        f.write("crates/abi/src/kani_proofs.rs", "");
+        f.write("crates/host/src/search/row.rs", "pub enum RowStop {}\n");
+        f.write(
+            "crates/host/src/storage.rs",
+            "pub struct ResolvedStorage;\n",
+        );
+        f.write(
+            "crates/abi/src/fault.rs",
+            "pub enum TrapClass {}\npub enum TrapReason {}\n",
+        );
+        f.write("crates/abi/src/packed.rs", "pub struct Packed;\n");
+        f.write(
+            "crates/abi/src/wire/stop.rs",
+            "pub enum StopDisposition {}\npub enum StopTag {}\n",
+        );
+        f.write("crates/abi/src/effect_gate.rs", "pub struct EffectGate;\n");
+        f.write(
+            "crates/interp/src/startup/checks.rs",
+            "pub struct ResolvedChecks;\n",
+        );
+        f.write(
+            "crates/interp/src/check/verdict.rs",
+            "pub enum Verdict {}\n",
+        );
+        f.write("crates/interp/src/check/stop.rs", "pub enum Stop {}\n");
+        for module in DECISION_SURFACES.iter().flat_map(|s| s.modules) {
+            if let Some(name) = module.strip_prefix("crates/interp/src/check/") {
+                let file = format!("{module}.rs");
+                if !f.root().join(&file).is_file() {
+                    f.write(&file, "");
+                }
+                f.append("crates/interp/src/check.rs", &format!("mod {name};"));
+            }
+        }
         f.write(
             "src/report/transcript.rs",
             r#"
@@ -312,7 +371,14 @@ impl Fixture {
             "crates/abi/src/trace_recovery.rs",
             "pub enum BuildOutcome {}",
         );
-        f.write("src/dispatch.rs", "pub fn run() {}\n");
+        f.write(
+            "src/dispatch.rs",
+            "mod policy;\nuse warpspec_abi::wire::claim::Stop as ClaimStop;\npub fn run() {}\n",
+        );
+        f.write(
+            "src/dispatch/policy.rs",
+            "pub enum Policy {}\npub fn claim_decline() {}\n",
+        );
         f.write(
             "tests/check.rs",
             r#"
@@ -1492,37 +1558,193 @@ fn navigation_rejects_a_retired_path_and_a_missing_owner() {
     );
 }
 
-#[test]
-fn decisions_reject_wildcards_only_at_the_matching_boundary() {
-    let f = Fixture::clean();
-    f.append("xtask/src/bench.rs", r#"
-        use ContinueKind as K;
-        fn good(c: Completion) {
-            match c { Completion::Fallback(_) => match x { 1 => (), _ => () }, Completion::TimedOut => () }
-        }
-    "#);
-    assert!(f.check(&clean_deps()).is_clean());
-    for name in COMPLETION_DECISIONS
-        .iter()
-        .copied()
-        .chain(REPORT_DECISIONS.iter().copied())
-        .chain(["K"])
-    {
-        let f = Fixture::clean();
-        let file = if COMPLETION_DECISIONS.contains(&name) {
-            "xtask/src/bench.rs"
-        } else {
-            "src/report/transcript.rs"
-        };
-        f.append(file, &format!("use ContinueKind as K; fn bad(x: {name}) {{ match x {{ {name}::A => (), _ => () }} }}"));
-        assert_eq!(f.kinds(), only(RuleKind::WildcardDecision), "{name}");
+/// A match on `name` that takes the variants it does not name
+fn catch_all(name: &str) -> String {
+    format!("fn bad(x: {name}) {{ match x {{ {name}::A => (), _ => () }} }}")
+}
+
+/// A production file of the clean fixture in the decision module `module`
+fn decision_file(module: &str) -> String {
+    match module {
+        "src" => "src/interp.rs".into(),
+        "crates" => "crates/intern/src/arena.rs".into(),
+        "xtask/src" => "xtask/src/bench.rs".into(),
+        "crates/host/src" => "crates/host/src/search.rs".into(),
+        _ if module.ends_with("/src") => format!("{module}/run.rs"),
+        _ => format!("{module}.rs"),
     }
-    f.write(
-        "src/report/answer.rs",
-        "fn outcome(v: Verdict) { match v { Verdict::Passed => (), _ => () } }",
+}
+
+#[test]
+fn every_decision_rejects_a_catch_all_in_each_module_it_covers() {
+    for surface in DECISION_SURFACES {
+        for module in surface.modules {
+            for decision in surface.decisions {
+                let file = decision_file(module);
+                let f = Fixture::clean();
+                f.append(&file, &catch_all(decision.name));
+                let report = f.check(&clean_deps());
+                assert_eq!(
+                    report.kinds(),
+                    only(RuleKind::WildcardDecision),
+                    "{} in {file}: {report}",
+                    decision.name
+                );
+                assert_eq!(
+                    report.violations()[0].at,
+                    Location::Path(file.clone().into())
+                );
+
+                // a module that is split keeps its rule in every part
+                let f = Fixture::clean();
+                f.append(&file, "mod part;");
+                f.write(
+                    &format!("{}/part.rs", file.trim_end_matches(".rs")),
+                    &catch_all(decision.name),
+                );
+                assert_eq!(
+                    f.kinds(),
+                    only(RuleKind::WildcardDecision),
+                    "{} in a part of {file}",
+                    decision.name
+                );
+
+                // and a test may take the rest
+                let f = Fixture::clean();
+                f.append(
+                    &file,
+                    &format!("#[cfg(test)]\nmod probe {{ {} }}", catch_all(decision.name)),
+                );
+                let report = f.check(&clean_deps());
+                assert!(report.is_clean(), "{} in a test: {report}", decision.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_decision_match_binds_only_its_own_surface_and_boundary() {
+    for (file, code) in [
+        // the inner match reads another value
+        (
+            "xtask/src/bench.rs",
+            "fn good(c: Completion) { match c { Completion::Fallback(_) => match x { 1 => (), _ => () }, \
+             Completion::TimedOut => () } }"
+                .to_owned(),
+        ),
+        // another crate's type of the same name
+        ("crates/intern/src/arena.rs", catch_all("Verdict")),
+        ("src/interp.rs", catch_all("Stop")),
+        ("src/runner.rs", catch_all("Cause")),
+    ] {
+        let f = Fixture::clean();
+        f.append(file, &code);
+        let report = f.check(&clean_deps());
+        assert!(report.is_clean(), "{file}: {report}");
+    }
+    let f = Fixture::clean();
+    f.append(
+        "src/report/transcript.rs",
+        &format!("use ContinueKind as K;\n{}", catch_all("K")),
     );
-    f.append("src/report.rs", "mod answer;");
     assert_eq!(f.kinds(), only(RuleKind::WildcardDecision));
+}
+
+#[test]
+fn trap_and_row_outcomes_may_not_fall_through() {
+    for (file, code) in [
+        (
+            "src/dispatch/policy.rs",
+            "fn f(r: TrapReason) -> u8 { match r.class() { TrapClass::Encoding => 1, _ => 2 } }",
+        ),
+        (
+            "crates/intern/src/arena.rs",
+            "fn f(r: TrapReason) -> u8 { match r { TrapReason::Capacity | TrapReason::SetOrder => 1, other => g(other) } }",
+        ),
+        (
+            "crates/host/src/search.rs",
+            "fn f(e: Option<warpspec_trace::row::RowEnd>) { match e { Some(row::RowEnd::Complete { .. }) => (), _ => () } }",
+        ),
+        (
+            "src/dispatch/policy.rs",
+            "fn f(k: FallbackKind) -> u8 { match k { FallbackKind::Routed(_) => 1, _ => 2 } }",
+        ),
+        (
+            "src/dispatch/policy.rs",
+            "fn f(s: Stop) -> u8 { match s { Stop::Limit(_) => 1, stop => drop(stop) } }",
+        ),
+    ] {
+        let f = Fixture::clean();
+        f.append(file, code);
+        assert_eq!(f.kinds(), only(RuleKind::WildcardDecision), "{code}");
+    }
+}
+
+#[test]
+fn only_a_named_function_may_take_the_rest() {
+    for exempt in EXEMPT_FUNCTIONS {
+        let f = Fixture::clean();
+        f.append(
+            exempt.file,
+            "fn outcome(v: Verdict) { match v { Verdict::Passed => (), _ => () } }",
+        );
+        let report = f.check(&clean_deps());
+        let [violation] = report.violations() else {
+            panic!("{report}");
+        };
+        assert_eq!(violation.rule, RuleKind::WildcardDecision);
+        assert_eq!(violation.lines, [3]);
+
+        let f = Fixture::clean();
+        f.write(exempt.file, "pub fn renamed() {}\n");
+        let report = f.navigate();
+        let [violation] = report.violations() else {
+            panic!("{report}");
+        };
+        assert_eq!(violation.at, Location::Path(exempt.file.into()));
+        assert!(violation.reason.contains(exempt.function), "{report}");
+    }
+}
+
+#[test]
+fn a_decision_that_moved_fails() {
+    for surface in DECISION_SURFACES {
+        for decision in surface.decisions {
+            let f = Fixture::clean();
+            // a mention is no definition
+            f.write(
+                decision.named_in,
+                &format!("// enum {0}\nfn f(x: {0}) {{}}\n", decision.name),
+            );
+            let report = f.navigate();
+            assert!(
+                report.violations().iter().any(|v| {
+                    v.rule == RuleKind::MissingSource
+                        && v.at == Location::Path(decision.named_in.into())
+                }),
+                "{}: {report}",
+                decision.name
+            );
+        }
+        for module in surface.modules.iter().filter(|m| m.contains('/')) {
+            let f = Fixture::clean();
+            let (file, dir) = (format!("{module}.rs"), f.root().join(module));
+            if f.root().join(&file).is_file() {
+                fs::remove_file(f.root().join(&file)).unwrap();
+            }
+            if dir.is_dir() {
+                fs::remove_dir_all(dir).unwrap();
+            }
+            let report = f.navigate();
+            assert!(
+                report
+                    .violations()
+                    .iter()
+                    .any(|v| v.at == Location::Path(file.clone().into())),
+                "{module}: {report}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1572,6 +1794,41 @@ fn readmes_cite_live_sources_from_the_checkout_or_the_crate() {
     }
     let f = Fixture::clean();
     fs::remove_file(f.root().join("README.md")).unwrap();
+    assert_eq!(f.navigate().kinds(), only(RuleKind::MissingSource));
+}
+
+#[test]
+fn the_architecture_guide_cites_live_sources() {
+    let doc = "docs/architecture.md";
+    let f = Fixture::clean();
+    f.write("crates/gen/tests/e2e.rs", "");
+    f.write("specs/regress/ViewTwo.tla", "");
+    f.write("specs/regress/ViewTwo.cfg", "");
+    f.write(
+        doc,
+        "`src/dispatch.rs`, `crates/gen/src`, `tests/e2e.rs`, `specs/regress/ViewTwo`, \
+         `specs/regress/View*.cfg`, `xtask/target/trace-driver/`, `gen/other/thing`.",
+    );
+    assert!(f.navigate().is_clean(), "{}", f.navigate());
+    for path in [
+        "crates/gen/src/gone.rs",
+        "src/gone.rs",
+        "tests/gone.rs",
+        "specs/regress/Gone",
+        "specs/regress/Gone*.cfg",
+        "docs/gone.md",
+    ] {
+        let f = Fixture::clean();
+        f.write(doc, &format!("first line\nsee `{path}`."));
+        let report = f.navigate();
+        let [violation] = report.violations() else {
+            panic!("{path}: {report}");
+        };
+        assert_eq!(violation.at, Location::Path(doc.into()), "{path}");
+        assert_eq!(violation.lines, [2], "{path}");
+    }
+    let f = Fixture::clean();
+    fs::remove_file(f.root().join(doc)).unwrap();
     assert_eq!(f.navigate().kinds(), only(RuleKind::MissingSource));
 }
 
@@ -1627,6 +1884,7 @@ fn a_decision_match_may_not_take_the_rest_however_it_is_spelled() {
 fn doing(pattern: Pattern) -> String {
     let body = match pattern {
         Pattern::Enum(name) => format!("enum {name} {{ Same }}"),
+        Pattern::Struct(name) => format!("struct {name};"),
         Pattern::Function(name) => format!("fn {name}() {{}}"),
         Pattern::Ident(name) => format!("let _ = {name};"),
         Pattern::Path(a, b) => format!("let _ = {a}::{b};"),
@@ -1820,7 +2078,7 @@ fn unreached_fns(abi: &str, cli: &str) -> Vec<String> {
         "pub mod rules;\npub use rules::*;\n",
     );
     f.write("crates/abi/src/rules.rs", abi);
-    f.write("src/dispatch.rs", cli);
+    f.write("src/interp.rs", cli);
     let report = f.check(&clean_deps());
     let mut named: Vec<String> = Vec::new();
     for v in &report.violations {
@@ -1938,7 +2196,7 @@ fn each_stale_test_helper_fails() {
 
         let f = Fixture::clean();
         f.write(
-            "src/dispatch.rs",
+            "src/interp.rs",
             &format!("pub fn run() {{ {}(); }}\n", helper.function),
         );
         assert_eq!(f.kinds(), stale, "{} reached", helper.function);
