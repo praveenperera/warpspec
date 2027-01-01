@@ -46,7 +46,7 @@ pub struct Unfold<N, K> {
     /// Whether the body's level is determined solely by [`Self::key`] (and argument levels
     /// when [`Self::by_args`] holds), so a walk may keep it across re-entries: true for a
     /// module definition (frame id `0`) and for a lazy parameter argument or `LET` definition
-    /// keyed per lexical frame `(body_ptr, frame_id)` in [`AstHost`], and false when the body
+    /// keyed per lexical frame `(body_ptr, frame_id)` in [`AstHost`](super::AstHost), and false when the body
     /// captures an unkeyed scope or higher-order operator parameters
     pub memo: bool,
     /// Under [`LevelSemantics::SanyLexical`], whether the body reads its parameters only

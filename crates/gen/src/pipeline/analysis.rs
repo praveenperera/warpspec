@@ -5,7 +5,7 @@
 //!
 //! - [`ProgramFacts`] hold of every run: what the syntax says of effects, set forms,
 //!   recursion and variables no step changes. Every later pass may rely on them
-//! - [`LayoutHints`] are guesses of what each variable holds, taken by running the program
+//! - `LayoutHints` are guesses of what each variable holds, taken by running the program
 //!   over shapes. Only the pass that lays out the state reads them, by consuming the
 //!   [`PipelineFacts`] that hold them, and every store checks its value against the layout,
 //!   so a wrong guess stops a run without an answer
@@ -630,7 +630,7 @@ impl LayoutHints<'_> {
 }
 
 /// The facts of a check with the hints its layout is chosen from. The hints leave only by
-/// [`Self::into_parts`], which the layout pass calls, so no pass after it can read one
+/// `into_parts`, which the layout pass calls, so no pass after it can read one
 pub struct PipelineFacts<'i, 's> {
     program: ProgramFacts<'i, 's>,
     hints: LayoutHints<'i>,

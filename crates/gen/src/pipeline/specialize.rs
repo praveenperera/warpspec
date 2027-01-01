@@ -28,7 +28,7 @@
 //! path a run takes only where a condition known at run time holds, it is a trap instead: that
 //! path stops the run without an answer and the rest of the check compiles
 //!
-//! The walk knows of the state only what the layout says it stores ([`stored`])
+//! The walk knows of the state only what the layout says it stores (`stored`)
 
 mod action;
 mod apply;

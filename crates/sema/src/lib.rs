@@ -12,7 +12,7 @@
 //! - [`overrides`]: Java operator identities, effects and binding precedence
 //! - [`shadow`]: what each loaded module is: built in, a changed copy, bound by TLC's Java or
 //!   refused (`ModuleResolutions`, `Loaded`, `same_module_text`).
-//! - [`cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
+//! - [`mod@cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
 //! - [`scopes`]: SANY lexical scope resolution across `EXTENDS`, `LOCAL`, and bare `INSTANCE`
 //!   copies.
 //! - [`liveness`]: TLC property classification, specification assumptions and setup order.
@@ -64,18 +64,14 @@ pub use binding::{
     Binding, InitialBindings, LoadedModules, LookupSite, Meaning, PlanError, PlanRefusal,
     Resolution, Source, SpecProcessor,
 };
-pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
-pub use jvm::{
-    CDOT_PROPERTY, JvmProfile, JvmProperties, JvmPropertyError, OVERRIDES_PROPERTY,
-    is_jvm_owned_property,
-};
+pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_names};
+pub use jvm::{JvmProfile, JvmProperties, JvmPropertyError, OVERRIDES_PROPERTY};
 pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
 pub use order::{Atom, Interner, MadeAt, NameRanks, TlcNameOrder, model_type};
 pub use scopes::{DeclId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
-    JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS, TLC_TRACE_MODULE,
+    JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, TLC_TRACE_MODULE,
     check_user_module_overrides, is_te_spec_file, same_module_text, shadowed_tlc_trace,
-    user_module_override,
 };
 pub use startup::{
     CanonStartup, CheckerOptions, CompilerInput, IntegerPolicy, StartupOutput, StartupRegister,
