@@ -160,3 +160,43 @@ Next == UNCHANGED <<a,b>>",
         assert_eq!(e.size, NODE_LIMIT.get() + 1);
     });
 }
+
+#[test]
+fn a_large_initial_filter_quantifies_over_each_known_member() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Graphs",
+            r"EXTENDS Naturals, FiniteSets
+VARIABLES edges, n
+Init == /\ edges \in {E \in SUBSET (SUBSET (1..4)) : \A e \in E : Cardinality(e) = 2}
+        /\ n = 0
+Next == n < Cardinality(edges) /\ n' = n + 1 /\ UNCHANGED edges
+Inv == n <= 6",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        // 64 graphs on four nodes among the 65,536 sets of node sets
+        check(case, 64, 256, 256, 7);
+    });
+}
+
+#[test]
+fn a_large_initial_filter_with_too_much_work_is_declined() {
+    on_checker_stack(|| {
+        let case = Case::new(
+            "Triples",
+            r"EXTENDS Naturals, FiniteSets
+VARIABLE edges
+Init == edges \in {E \in SUBSET (SUBSET (1..4)) :
+                     \A a, b, c \in E : Cardinality(a \cup b \cup c) <= 4}
+Next == UNCHANGED edges",
+            "INIT Init\nNEXT Next\n",
+        );
+        let Err(ControlledError::Lower(LowerError::Declined(DeclineReason::UnsupportedFeature {
+            why,
+        }))) = case.compile_under(&Unbounded)
+        else {
+            panic!("expected the filter's work to stop the compiler")
+        };
+        assert_eq!(why, "a large initial filter with too much work");
+    });
+}
