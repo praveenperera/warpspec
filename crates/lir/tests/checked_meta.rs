@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::ir::{Int, Liveness, Module, Table, Ty};
 use warpspec_lir::meta::{self, Atom, Literal};
-use warpspec_lir::verify::MODULE;
+use warpspec_lir::verify::{MODULE, MetaFault};
 use warpspec_lir::{
     Dialect, GpuModule, VerifyError, lower_cpu_module, lower_module, verify, verify_probe, wire,
 };
@@ -40,8 +40,17 @@ fn check(lits: &[u64], succ: &[u64]) -> Table {
     list([list([Table::Str("P".into()), list([node]), accept])])
 }
 
-/// Each corruption, with the item and a part of the reason verification gives
-fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static str)> {
+fn tables_fault(reason: &str) -> VerifyError {
+    MetaFault::Liveness {
+        reason: format!("the liveness tables are inconsistent: {reason}"),
+    }
+    .into()
+}
+
+/// What is corrupted, how, and the error that refuses it
+type Corruption = (&'static str, fn(&mut Module), VerifyError);
+
+fn corruptions() -> Vec<Corruption> {
     vec![
         (
             "part of an initial row",
@@ -49,14 +58,15 @@ fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static s
                 m.meta.words = 2;
                 m.meta.init = vec![0; 3];
             },
-            MODULE,
-            "3 words, not whole states of 2",
+            MetaFault::PartialInitialState { held: 3, words: 2 }.into(),
         ),
         (
             "no state words under slots",
             |m| m.meta.words = 0,
-            MODULE,
-            "slot functions over states of no words",
+            VerifyError::Malformed {
+                item: MODULE.into(),
+                reason: "slot functions over states of no words".into(),
+            },
         ),
         (
             "no state words under initial rows",
@@ -67,26 +77,28 @@ fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static s
                 m.meta.tlc_action_ids.clear();
                 m.meta.words = 0;
             },
-            MODULE,
-            "meta.init holds 1 words for states of no words",
+            MetaFault::PartialInitialState { held: 1, words: 0 }.into(),
         ),
         (
             "an action short",
             |m| m.meta.tlc_action_ids.clear(),
-            MODULE,
-            "one ordered TLC action index per slot",
+            VerifyError::Malformed {
+                item: MODULE.into(),
+                reason: "expected one ordered TLC action index per slot".into(),
+            },
         ),
         (
             "an action past the slots",
             |m| m.meta.tlc_action_ids.push(1),
-            MODULE,
-            "one ordered TLC action index per slot",
+            VerifyError::Malformed {
+                item: MODULE.into(),
+                reason: "expected one ordered TLC action index per slot".into(),
+            },
         ),
         (
             "a slot of no action",
             |m| m.meta.tlc_action_ids = vec![warpspec_abi::NO_SLOT],
-            MODULE,
-            "a slot of no action",
+            MetaFault::SlotWithoutAction.into(),
         ),
         (
             "more slots than the mask has bits",
@@ -95,8 +107,11 @@ fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static s
                 slots.value = warpspec_lir::ir::ConstVal::Int(65);
                 m.meta.tlc_action_ids = vec![0; 65];
             },
-            MODULE,
-            "slot mask does not cover the action map",
+            MetaFault::UnmaskedSlots {
+                slots: 65,
+                mask_words: 1,
+            }
+            .into(),
         ),
         (
             "a cursor without its width",
@@ -105,14 +120,15 @@ fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static s
                 done.name = "cursor_done".into();
                 m.funcs.push(done);
             },
-            MODULE,
-            "cursor_done but no FAM",
+            VerifyError::Malformed {
+                item: MODULE.into(),
+                reason: "the model has cursor_done but no FAM".into(),
+            },
         ),
         (
             "flags that share a bit",
             |m| m.meta.inv_overflow = m.meta.inv_eval_error,
-            MODULE,
-            "invariant code flags share a bit",
+            MetaFault::SharedInvariantFlags.into(),
         ),
         (
             "an invariant code that reaches a flag",
@@ -121,38 +137,37 @@ fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static s
                 m.meta.inv_overflow = 4;
                 m.meta.invariant_names = vec!["A".into(), "B".into()];
             },
-            MODULE,
-            "2 invariants, whose codes reach the flags 0x6",
+            MetaFault::InvariantCodeReachesFlag {
+                invariants: 2,
+                flags: 6,
+            }
+            .into(),
         ),
         (
             "a dense key wider than its word",
             |m| m.meta.dense_key_bits = 65,
-            MODULE,
-            "a dense key of 65 bits in states of 1 words",
+            MetaFault::DenseKey { bits: 65, words: 1 }.into(),
         ),
         (
             "an atom without a name",
             |m| {
                 tables(m).insert("atom_names".into(), list([]));
             },
-            MODULE,
-            "0 atom names for 1 state and 1 step atoms",
+            tables_fault("0 atom names for 1 state and 1 step atoms"),
         ),
         (
             "a literal of no state atom",
             |m| {
                 tables(m).insert("checks".into(), check(&[1 << 2 | 1], &[0]));
             },
-            MODULE,
-            "P names state atom 1 of 1",
+            tables_fault("P names state atom 1 of 1"),
         ),
         (
             "a successor of no node",
             |m| {
                 tables(m).insert("checks".into(), check(&[1], &[1]));
             },
-            MODULE,
-            "P names node 1 of 1",
+            tables_fault("P names node 1 of 1"),
         ),
         (
             "an atom that returns a word",
@@ -163,28 +178,19 @@ fn corruptions() -> Vec<(&'static str, fn(&mut Module), &'static str, &'static s
                 let p = live.funcs[1].params[2].local.0 as usize;
                 live.funcs[1].locals[p].ty = Ty::Int(Int::U32);
             },
-            "live_step",
-            "not the signature the liveness runners call",
+            MetaFault::AtomSignature { entry: "live_step" }.into(),
         ),
     ]
 }
 
 #[test]
 fn corrupt_metadata_is_refused_before_any_backend() {
-    for (what, corrupt, item, why) in corruptions() {
+    for (what, corrupt, want) in corruptions() {
         let mut m = live();
         corrupt(&mut m);
         let text = wire::to_string(&m, "src").unwrap();
-        for err in [
-            verify(m.clone()).unwrap_err(),
-            verify_probe(m.clone()).unwrap_err(),
-        ] {
-            let VerifyError::Malformed { item: at, reason } = err else {
-                panic!("{what}: {err}");
-            };
-            assert_eq!(at, item, "{what}: {reason}");
-            assert!(reason.contains(why), "{what}: {reason}");
-        }
+        assert_eq!(verify(m.clone()).unwrap_err(), want, "{what}");
+        assert_eq!(verify_probe(m).unwrap_err(), want, "{what}");
         assert!(wire::from_str(&text, "src").is_err(), "{what}");
     }
 }

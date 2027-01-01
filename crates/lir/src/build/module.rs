@@ -667,7 +667,7 @@ impl LiveBuilder<'_> {
     }
 }
 
-pub(super) fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
+fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
     Node::Block(b).try_visit(Walk::All, &mut |node| {
         if let Node::Expr(e) = node
             && let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind

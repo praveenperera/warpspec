@@ -570,7 +570,7 @@ impl<T: IrType> From<TypedVal<T>> for StagedVal {
     }
 }
 
-/// Compile-time typed local variable handle, bound to the [`FnBuilder`] that created it.
+/// Compile-time typed local variable handle, bound to the [`FnBuilder`](super::FnBuilder) that created it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedLocal<T: IrType> {
     pub(super) fn_id: u64,
@@ -618,7 +618,7 @@ impl<T: IrType> TypedLocal<T> {
     }
 }
 
-/// Compile-time typed assignable place handle, bound to the [`FnBuilder`] that created it.
+/// Compile-time typed assignable place handle, bound to the [`FnBuilder`](super::FnBuilder) that created it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedPlace<T: IrType> {
     fn_id: u64,

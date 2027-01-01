@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::marker::PhantomData;
 
+use super::enclosing::Frame;
 use super::error::{BuildError, BuildResult};
 use super::flow::block_diverges;
 use super::function::FnState;
@@ -147,7 +148,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         }
         let ty = place.ty.clone();
         let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
-        self.state.ref_aliases.insert(local.0, place.place.clone());
+        self.state.alias(local, place.place.clone());
         self.push(Stmt::LetRef {
             local,
             place: place.place,
@@ -391,15 +392,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         &mut self,
         body: impl FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     ) -> BuildResult<Block> {
-        let mut stmts = Vec::new();
-        self.state.push_scope()?;
-        let res = body(&mut BlockBuilder {
-            state: self.state,
-            stmts: &mut stmts,
-        });
-        self.state.pop_scope();
-        res?;
-        Ok(Block { stmts })
+        self.state.nested(Frame::Plain, body)
     }
 
     /// Emits `while cond { body }`.
@@ -416,22 +409,10 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 found: cond.expr.ty,
             });
         }
-        let mut body_stmts = Vec::new();
-        self.state.loop_depth += 1;
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut body_stmts,
-            };
-            body_fn(&mut bb)
-        };
-        self.state.pop_scope();
-        self.state.loop_depth -= 1;
-        res?;
+        let body = self.state.nested(Frame::Loop, body_fn)?;
         self.push(Stmt::While {
             cond: cond.expr,
-            body: Block { stmts: body_stmts },
+            body,
         })?;
         Ok(())
     }
@@ -441,23 +422,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     where
         F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
-        let mut body_stmts = Vec::new();
-        self.state.loop_depth += 1;
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut body_stmts,
-            };
-            body_fn(&mut bb)
-        };
-        self.state.pop_scope();
-        self.state.loop_depth -= 1;
-        res?;
-        self.push(Stmt::Loop {
-            body: Block { stmts: body_stmts },
-        })?;
-        Ok(())
+        let body = self.state.nested(Frame::Loop, body_fn)?;
+        self.push(Stmt::Loop { body })
     }
 
     /// Structured half-open range loop `for var in start..end` over any integer type `T`.
@@ -482,37 +448,21 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
 
     /// Emits `break;` (leaves the innermost loop without crossing a labeled block or switch).
     pub fn break_loop(&mut self) -> BuildResult<()> {
-        let min_label = self.state.active_labels.last().map_or(0, |&(_, d)| d);
-        let min_switch = self.state.switch_loop_depths.last().copied().unwrap_or(0);
-        let min_depth = min_label.max(min_switch);
-        if self.state.loop_depth <= min_depth {
-            return Err(BuildError::ControlFlowCrossing(
-                "break outside a loop, leaving a switch arm, or crossing a labeled block",
-            ));
-        }
+        self.state.enclosing().check_break()?;
         self.push(Stmt::Break)?;
         Ok(())
     }
 
     /// Emits `continue;` (continues the innermost loop without crossing a labeled block).
     pub fn continue_loop(&mut self) -> BuildResult<()> {
-        let min_depth = self.state.active_labels.last().map_or(0, |&(_, d)| d);
-        if self.state.loop_depth <= min_depth {
-            return Err(BuildError::ControlFlowCrossing(
-                "continue outside a loop or crossing a labeled block",
-            ));
-        }
+        self.state.enclosing().check_continue()?;
         self.push(Stmt::Continue)?;
         Ok(())
     }
 
     /// Emits `return;` for a `Ty::Unit` function.
     pub fn ret_unit(&mut self) -> BuildResult<()> {
-        if !self.state.active_labels.is_empty() {
-            return Err(BuildError::ControlFlowCrossing(
-                "return cannot cross a labeled block",
-            ));
-        }
+        self.state.enclosing().check_return()?;
         if !self.state.ret.is_unit() {
             return Err(BuildError::TypeMismatch {
                 context: "return",
@@ -526,11 +476,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
 
     /// Emits `return val;`, checking `val.ty()` against the function's return type.
     pub fn ret(&mut self, val: impl Into<StagedVal>) -> BuildResult<()> {
-        if !self.state.active_labels.is_empty() {
-            return Err(BuildError::ControlFlowCrossing(
-                "return cannot cross a labeled block",
-            ));
-        }
+        self.state.enclosing().check_return()?;
         let val = val.into();
         self.state.check_expr(&val.expr, val.owner)?;
         if val.expr.ty != self.state.ret {
@@ -549,19 +495,8 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     where
         F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
     {
-        let mut stmts = Vec::new();
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut stmts,
-            };
-            body_fn(&mut bb)
-        };
-        self.state.pop_scope();
-        res?;
-        self.push(Stmt::Block(Block { stmts }))?;
-        Ok(())
+        let body = self.nested(body_fn)?;
+        self.push(Stmt::Block(body))
     }
 
     /// Emits a labeled statement block `'l: { ... }` exited via [`Self::exit_unit`].
@@ -574,36 +509,26 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             fn_id: self.state.fn_id,
             label,
         };
-        let mut stmts = Vec::new();
-        let depth = self.state.loop_depth;
-        self.state.active_labels.push((label, depth));
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut stmts,
-            };
-            body_fn(&mut bb, handle)
-        };
-        self.state.pop_scope();
-        self.state.active_labels.pop();
-        res?;
-        self.push(Stmt::Labeled {
-            label,
-            body: Block { stmts },
-        })?;
+        let body = self
+            .state
+            .nested(Frame::Labeled(label), |b| body_fn(b, handle))?;
+        self.push(Stmt::Labeled { label, body })?;
         Ok(())
+    }
+
+    /// The label `handle` names, when an exit here may reach it, with the type it takes
+    fn exit_target(&self, handle: LabelHandle) -> BuildResult<(Label, Option<&Ty>)> {
+        let label = handle.label;
+        if handle.fn_id != self.state.fn_id {
+            return Err(BuildError::InvalidLabel(label));
+        }
+        Ok((label, self.state.exit_ty(label)?))
     }
 
     /// Emits `break 'label;` to exit the innermost labeled statement block.
     pub fn exit_unit(&mut self, handle: LabelHandle) -> BuildResult<()> {
-        let label = handle.label;
-        if handle.fn_id != self.state.fn_id
-            || self.state.active_labels.last().map(|&(l, _)| l) != Some(label)
-        {
-            return Err(BuildError::InvalidLabel(label));
-        }
-        if let Some(Some(expected)) = self.state.label_tys.get(label.0 as usize) {
+        let (label, expected) = self.exit_target(handle)?;
+        if let Some(expected) = expected {
             return Err(BuildError::TypeMismatch {
                 context: "exit from value block",
                 expected: format!("{expected:?}"),
@@ -620,17 +545,13 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         handle: LabelHandle,
         value: impl Into<StagedVal>,
     ) -> BuildResult<()> {
-        let label = handle.label;
-        if handle.fn_id != self.state.fn_id
-            || self.state.active_labels.last().map(|&(l, _)| l) != Some(label)
-        {
-            return Err(BuildError::InvalidLabel(label));
-        }
+        let (label, expected) = self.exit_target(handle)?;
+        let expected = expected.cloned();
         let value = value.into();
         self.state.check_expr(&value.expr, value.owner)?;
-        match self.state.label_tys.get(label.0 as usize) {
-            Some(Some(expected)) => {
-                if &value.expr.ty != expected {
+        match expected {
+            Some(expected) => {
+                if value.expr.ty != expected {
                     return Err(BuildError::TypeMismatch {
                         context: "exit value",
                         expected: format!("{expected:?}"),
@@ -638,14 +559,13 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                     });
                 }
             }
-            Some(None) => {
+            None => {
                 return Err(BuildError::TypeMismatch {
                     context: "exit from statement block",
                     expected: "no value (use exit_unit)".into(),
                     found: value.expr.ty,
                 });
             }
-            None => return Err(BuildError::InvalidLabel(label)),
         }
         self.push(Stmt::Exit {
             label,
@@ -666,21 +586,9 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             fn_id: self.state.fn_id,
             label,
         };
-        let mut stmts = Vec::new();
-        let depth = self.state.loop_depth;
-        self.state.active_labels.push((label, depth));
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut stmts,
-            };
-            body_fn(&mut bb, handle)
-        };
-        self.state.pop_scope();
-        self.state.active_labels.pop();
-        res?;
-        let body = Block { stmts };
+        let body = self
+            .state
+            .nested(Frame::Labeled(label), |b| body_fn(b, handle))?;
         if !block_diverges(&body) {
             return Err(BuildError::ControlFlowCrossing(
                 "value block can reach its end without exiting via exit_val",

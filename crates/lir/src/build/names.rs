@@ -160,7 +160,7 @@ pub(super) fn sanitize_local_hint(hint: &str) -> String {
 
 /// Words that a C-family backend reserves or uses for its own names, which a local may not
 /// keep; the IR's local names are safe in C, C++, CUDA and MSL alike
-pub(super) const RESERVED: &[&str] = &[
+const RESERVED: &[&str] = &[
     "auto",
     "break",
     "case",

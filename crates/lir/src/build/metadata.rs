@@ -117,9 +117,9 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
     Ok(())
 }
 
-pub(super) const SITE_COUNT: &str = "FAULT_SITE_COUNT";
+const SITE_COUNT: &str = "FAULT_SITE_COUNT";
 
-pub(super) const ACTION_IDS: &str = "SLOT_ACTION_IDS";
+const ACTION_IDS: &str = "SLOT_ACTION_IDS";
 
 pub(crate) fn declares_runner(consts: &[Const]) -> bool {
     consts

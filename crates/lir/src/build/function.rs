@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
 use super::block::BlockBuilder;
+use super::enclosing::{Enclosing, Frame};
 use super::error::{BuildError, BuildResult};
 use super::flow::block_diverges;
 use super::module::FuncSig;
@@ -28,46 +29,65 @@ pub(super) struct FnState<'m> {
     params: Vec<Param>,
     pub(super) sink: bool,
     pub(super) ret: Ty,
-    pub(super) locals: Vec<LocalDecl>,
+    locals: Vec<LocalDecl>,
     /// Lexical scope ID in which each local slot was declared.
     local_scopes: Vec<u64>,
     used_names: HashSet<String>,
     suffixes: HashMap<String, u64>,
-    /// Next unique lexical scope ID within this function (`0` is the function top-level scope).
-    next_scope_id: u64,
-    /// Stack of currently active lexical scope IDs, innermost last.
-    active_scopes: Vec<u64>,
+    enclosing: Enclosing,
     labels: u32,
     /// Expected exit value type for each label (`None` for statement blocks, `Some(ty)` for
     /// expression blocks).
-    pub(super) label_tys: Vec<Option<Ty>>,
-    /// Stack of enclosing labeled blocks (`(label, loop_depth_at_entry)`), innermost last.
-    pub(super) active_labels: Vec<(Label, u32)>,
-    /// Loop depths when entering each enclosing `switch` arm (a bare `break` cannot leave a switch).
-    pub(super) switch_loop_depths: Vec<u32>,
-    /// Nesting depth of enclosing loops (`while` / `loop`).
-    pub(super) loop_depth: u32,
+    label_tys: Vec<Option<Ty>>,
     /// Set once [`FnBuilder::body`] is entered; prevents adding new parameters after body/self-calls.
     body_started: bool,
     /// Targets of `Stmt::LetRef` locals (`local.0 -> place`), used for call-argument borrow checks.
-    pub(super) ref_aliases: HashMap<u32, Place>,
+    ref_aliases: HashMap<u32, Place>,
     const_tys: &'m HashMap<String, Ty>,
     func_sigs: &'m HashMap<String, FuncSig>,
 }
 
 impl<'m> FnState<'m> {
-    pub(super) fn push_scope(&mut self) -> BuildResult<u64> {
-        let id = self.next_scope_id;
-        self.next_scope_id = self
-            .next_scope_id
-            .checked_add(1)
-            .ok_or(BuildError::CapacityOverflow("lexical scope IDs exhausted"))?;
-        self.active_scopes.push(id);
-        Ok(id)
+    /// The block `body` builds inside `frame`, which is left however `body` ends
+    pub(super) fn nested(
+        &mut self,
+        frame: Frame,
+        body: impl FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    ) -> BuildResult<Block> {
+        let mut stmts = Vec::new();
+        self.enclosing.enter(frame)?;
+        let built = body(&mut BlockBuilder {
+            state: self,
+            stmts: &mut stmts,
+        });
+        self.enclosing.leave();
+        built?;
+        Ok(Block { stmts })
     }
 
-    pub(super) fn pop_scope(&mut self) {
-        self.active_scopes.pop();
+    /// The blocks around the statement being built
+    pub(super) fn enclosing(&self) -> &Enclosing {
+        &self.enclosing
+    }
+
+    /// The value type an exit to `label` gives, none for a statement block
+    pub(super) fn exit_ty(&self, label: Label) -> BuildResult<Option<&Ty>> {
+        if self.enclosing.innermost_label() != Some(label) {
+            return Err(BuildError::InvalidLabel(label));
+        }
+        self.label_tys
+            .get(label.0 as usize)
+            .map(Option::as_ref)
+            .ok_or(BuildError::InvalidLabel(label))
+    }
+
+    pub(super) fn local_ty(&self, local: Local) -> &Ty {
+        &self.locals[local.0 as usize].ty
+    }
+
+    /// Records that the reference `local` names `place`, for the borrow check of a call
+    pub(super) fn alias(&mut self, local: Local, place: Place) {
+        self.ref_aliases.insert(local.0, place);
     }
 
     pub(super) fn check_local_in_scope(&self, local: Local) -> BuildResult<()> {
@@ -75,7 +95,7 @@ impl<'m> FnState<'m> {
         let Some(&scope_id) = self.local_scopes.get(idx) else {
             return Err(BuildError::ForeignLocal(format!("local {}", local.0)));
         };
-        if !self.active_scopes.contains(&scope_id) {
+        if !self.enclosing.sees(scope_id) {
             let name = self
                 .locals
                 .get(idx)
@@ -187,7 +207,7 @@ impl<'m> FnState<'m> {
                 }
             }
         };
-        let scope = *self.active_scopes.last().unwrap_or(&0);
+        let scope = self.enclosing.scope();
         self.locals.push(LocalDecl {
             name: name.clone(),
             ty,
@@ -351,13 +371,9 @@ impl<'m> FnBuilder<'m> {
                 local_scopes: Vec::new(),
                 used_names: HashSet::new(),
                 suffixes: HashMap::new(),
-                next_scope_id: 1,
-                active_scopes: vec![0],
+                enclosing: Enclosing::new(),
                 labels: 0,
                 label_tys: Vec::new(),
-                active_labels: Vec::new(),
-                switch_loop_depths: Vec::new(),
-                loop_depth: 0,
                 body_started: false,
                 ref_aliases: HashMap::new(),
                 const_tys,

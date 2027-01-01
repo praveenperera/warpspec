@@ -44,7 +44,7 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         }
     }
     if shape.mask_words != (m.meta.tlc_action_ids.len() as u64).div_ceil(64) {
-        return Err(err("slot mask does not cover the action map".into()));
+        return Err(err("more mask words than the action map fills".into()));
     }
     if m.meta.inv_eval_error != warpspec_abi::INV_EVAL_ERROR
         || m.meta.inv_overflow != warpspec_abi::INV_OVERFLOW

@@ -4,7 +4,7 @@
 //! written or read through an index not known when compiling. Cranelift and the direct PTX
 //! emitter keep every other local in registers, one per scalar leaf
 //!
-//! [`arith`] owns what the checked integer operations trap on and compute
+//! `analysis/arith.rs` owns what the checked integer operations trap on and compute
 
 #![deny(clippy::struct_excessive_bools, clippy::too_many_lines)]
 

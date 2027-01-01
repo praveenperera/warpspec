@@ -11,7 +11,7 @@
 //! - **Dynamic-shape typed handles** ([`StagedVal`], [`StagedLocal`], [`StagedPlace`],
 //!   [`StagedArg`]) for values whose array length, tuple arity, or integer width is chosen at
 //!   generation time (such as `[u64; W]` states, sparse sets, and packed records), validated
-//!   against [`Ty`] on every construction step.
+//!   against [`Ty`](crate::ir::Ty) on every construction step.
 //!
 //! Every packed ABI constant and bit-field helper reads its layout from `warpspec_abi`, and
 //! every builder index check saturates or returns [`BuildError`] instead of silently wrapping.
@@ -20,7 +20,7 @@
 //! comes from surrounding Rust text:
 //!
 //! - Value-producing control flow: [`BlockBuilder::switch_val`] (a `match` as a value, any
-//!   [`Ty`] including wide arrays and tuples), [`BlockBuilder::if_val`] (only the branch taken
+//!   [`Ty`](crate::ir::Ty) including wide arrays and tuples), [`BlockBuilder::if_val`] (only the branch taken
 //!   runs), [`BlockBuilder::block_val`] and [`BlockBuilder::loop_val`].
 //! - Effect-only control flow: [`BlockBuilder::switch_unit`] (arms that fall through),
 //!   [`BlockBuilder::guard`] and [`BlockBuilder::unwrap_ok`] (fault and disabled-action
@@ -48,6 +48,7 @@
 //! arithmetic does not look at its operands' values.
 
 mod block;
+mod enclosing;
 mod error;
 mod flow;
 mod function;

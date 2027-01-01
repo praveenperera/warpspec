@@ -10,9 +10,9 @@
 //! cast to the same type) and `if`s and `while`s on a constant, and removes what nothing
 //! reads and cannot panic or act, and code after a jump. Each round also turns comparisons
 //! of bit-fields of fixed words into masked tests and joins the tests of one word under `&`
-//! or `|` into one ([`masks`]), which keeps a step's `UNCHANGED` atoms from holding each
+//! or `|` into one (`opt/masks.rs`), which keeps a step's `UNCHANGED` atoms from holding each
 //! field in a register of its own. [`truth_tables`] turns a boolean of a few small
-//! bit-fields into a lookup ([`table`]). [`optimize`] runs both
+//! bit-fields into a lookup (`opt/table.rs`). [`optimize`] runs both
 //!
 //! A local is single-assignment when one `let` (or its parameter binding) is all that writes
 //! it: no assignment to any place in it, no mutable reference to it and no place argument of

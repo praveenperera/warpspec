@@ -25,7 +25,7 @@ pub(super) fn stmt_diverges(s: &Stmt) -> bool {
 
 /// Ways control can leave a statement and resume in its enclosing block, loop or label
 #[derive(Default)]
-pub(super) struct Flow {
+struct Flow {
     falls_through: bool,
     breaks: bool,
     exits: bool,

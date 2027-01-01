@@ -22,7 +22,7 @@ impl IdOwner {
     }
 }
 
-/// Tracks which [`FnBuilder`] owns embedded locals and which [`ModuleBuilder`] owns embedded
+/// Tracks which [`FnBuilder`](super::FnBuilder) owns embedded locals and which [`ModuleBuilder`](super::ModuleBuilder) owns embedded
 /// `ConstRef` handles in an expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ValOwner {
@@ -62,9 +62,9 @@ impl ValOwner {
     }
 }
 
-pub(super) static NEXT_FN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_FN_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(super) static NEXT_MOD_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MOD_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn alloc_fn_id() -> BuildResult<u64> {
     let id = NEXT_FN_ID.fetch_add(1, Ordering::Relaxed);

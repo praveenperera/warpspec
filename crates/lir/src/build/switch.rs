@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::ops::Bound;
 
 use super::block::{BlockBuilder, LabelHandle};
+use super::enclosing::Frame;
 use super::error::{BuildError, BuildResult};
 use super::flow::{block_diverges, stmt_diverges};
 use super::function::FnState;
 use super::staged::{StagedVal, all_pure, is_pure_path};
-use crate::ir::{Arm, Block, Int, Ty};
+use crate::ir::{Arm, Int, Ty};
 
-/// Builder for the arms of a [`Stmt::Switch`].
+/// Builder for the arms of a [`Stmt::Switch`](crate::ir::Stmt::Switch).
 pub struct SwitchBuilder<'a, 'm> {
     pub(super) state: &'a mut FnState<'m>,
     pub(super) int_ty: Int,
@@ -44,21 +45,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
             }
             checked.push(c);
         }
-        let mut stmts = Vec::new();
-        let depth = self.state.loop_depth;
-        self.state.switch_loop_depths.push(depth);
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut stmts,
-            };
-            body_fn(&mut bb)
-        };
-        self.state.pop_scope();
-        self.state.switch_loop_depths.pop();
-        res?;
-        let body = Block { stmts };
+        let body = self.state.nested(Frame::SwitchArm, body_fn)?;
         if !block_diverges(&body) {
             return Err(BuildError::InvalidSwitch(
                 "switch arm can fall through; every arm must return, exit, or diverge".into(),
@@ -83,21 +70,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
                 "switch has more than one default arm".into(),
             ));
         }
-        let mut stmts = Vec::new();
-        let depth = self.state.loop_depth;
-        self.state.switch_loop_depths.push(depth);
-        self.state.push_scope()?;
-        let res = {
-            let mut bb = BlockBuilder {
-                state: self.state,
-                stmts: &mut stmts,
-            };
-            body_fn(&mut bb)
-        };
-        self.state.pop_scope();
-        self.state.switch_loop_depths.pop();
-        res?;
-        let body = Block { stmts };
+        let body = self.state.nested(Frame::SwitchArm, body_fn)?;
         if !block_diverges(&body) {
             return Err(BuildError::InvalidSwitch(
                 "switch default arm can fall through; every arm must return, exit, or diverge"
@@ -278,7 +251,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         })
     }
 
-    /// The value of a fallible `(value, ok)` result such as a fallible [`ArenaFn`] call's,
+    /// The value of a fallible `(value, ok)` result such as a fallible [`ArenaFn`](crate::ir::ArenaFn) call's,
     /// evaluated once: when `ok` is false `on_fail` runs and must leave, as [`Self::guard`].
     /// Like a guard it is a statement, so `fallible` runs here, before any later statement
     pub fn unwrap_ok<F>(
@@ -505,7 +478,7 @@ impl BlockBuilder<'_, '_> {
 /// Whether no value of `it` lies between `lo` and `hi`, both literals of `it`. A `u128`
 /// literal past `i128::MAX` is held as its bit pattern, so bounds compare by their place in
 /// the type's own order: signed values with the sign bit flipped, `u128` by its bits
-pub(super) fn range_is_empty(it: Int, lo: &Bound<i128>, hi: &Bound<i128>) -> bool {
+fn range_is_empty(it: Int, lo: &Bound<i128>, hi: &Bound<i128>) -> bool {
     let key = |v: i128| {
         let bits = u128::from_ne_bytes(v.to_ne_bytes());
         if it.signed() { bits ^ (1 << 127) } else { bits }

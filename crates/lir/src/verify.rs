@@ -38,7 +38,7 @@ use crate::traced::{self, SlotShape, TraceWalk};
 use crate::walk::Walk;
 
 use checked::Facts;
-pub use checked::{ActionId, CheckedMeta, InvariantId, SlotId};
+pub use checked::{ActionId, CheckedMeta, InvariantId, MetaFault, SlotId};
 
 /// Why a module is not an executable model
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +51,8 @@ pub enum VerifyError {
     /// A module that is no well-formed model: `item` names the function or constant at fault,
     /// or is [`MODULE`] for the module as a whole
     Malformed { item: String, reason: String },
+    /// Metadata that does not describe the module's functions
+    Metadata(MetaFault),
 }
 
 impl fmt::Display for VerifyError {
@@ -63,11 +65,18 @@ impl fmt::Display for VerifyError {
                 "the model was lowered without an INVARIANT or PROPERTY TLC checks, which a verdict needs",
             ),
             VerifyError::Malformed { item, reason } => write!(f, "{item}: {reason}"),
+            VerifyError::Metadata(fault) => write!(f, "{MODULE}: {fault}"),
         }
     }
 }
 
 impl std::error::Error for VerifyError {}
+
+impl From<MetaFault> for VerifyError {
+    fn from(fault: MetaFault) -> Self {
+        Self::Metadata(fault)
+    }
+}
 
 impl From<VerifyError> for Blocker {
     fn from(e: VerifyError) -> Self {
@@ -82,7 +91,7 @@ impl From<VerifyError> for Blocker {
                 "the lowered model leaves out an INVARIANT or PROPERTY that TLC checks",
                 "check it on the CPU, where the interpreter makes every check",
             ),
-            e @ VerifyError::Malformed { .. } => Blocker::new(
+            e @ (VerifyError::Malformed { .. } | VerifyError::Metadata(_)) => Blocker::new(
                 Kind::UnsupportedConstruct,
                 format!("the lowered model does not verify: {e}"),
                 "none in the spec: report it with the spec",

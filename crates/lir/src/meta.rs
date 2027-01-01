@@ -622,7 +622,7 @@ impl ModelMeta {
     }
 
     /// The runner's `checker error: ...` message for a stopped search, worded as the CPU and
-    /// CUDA drivers word it (host/src/main.rs `err_message`), so the CLI ranks it the same way
+    /// CUDA drivers word it (host/src/lib.rs `err_message`), so the CLI ranks it the same way
     pub fn stop_message(&self, stop: &Stop) -> String {
         let inv = self.inv_failure(stop.inv).map_or_else(
             || "invariant violated".to_string(),

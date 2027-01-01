@@ -756,7 +756,7 @@ impl StagedPlace {
             fn_id: self.fn_id,
             local,
             name: self.root_name,
-            ty: b.state.locals[local.0 as usize].ty.clone(),
+            ty: b.state.local_ty(local).clone(),
             shared: self.shared,
         };
         project(b, root.place(), self.place, self.index_owner)
@@ -903,7 +903,7 @@ impl ConstRef {
     }
 }
 
-/// The expression reading a [`TypedPlace`]'s place, which is always its local
+/// The expression reading a [`TypedPlace`](super::TypedPlace)'s place, which is always its local
 pub(super) fn place_read(place: &Place, ty: Ty) -> Expr {
     let local = place.root();
     Expr {
@@ -926,7 +926,7 @@ pub(super) fn lit_int(e: &Expr) -> Option<i128> {
 }
 
 /// Refuses a literal index at or past `len`, which every backend would reject or trap on
-pub(super) fn check_literal_index(idx: &Expr, len: u64) -> BuildResult<()> {
+fn check_literal_index(idx: &Expr, len: u64) -> BuildResult<()> {
     match lit_int(idx) {
         Some(v) if Bounds(len).position(v).is_none() => Err(BuildError::IndexOutOfBounds {
             index: u64::try_from(v).unwrap_or(u64::MAX),
@@ -949,7 +949,7 @@ pub(super) fn is_pure_path(e: &Expr) -> bool {
 }
 
 /// Whether `e` references any function-local slot (used by [`StagedVal::from_expr`]).
-pub(super) fn expr_has_local(e: &Expr) -> bool {
+fn expr_has_local(e: &Expr) -> bool {
     Node::Expr(e).any(Walk::All, |n| match n {
         Node::Place(..) => true,
         Node::Expr(x) => matches!(x.kind, ExprKind::Local(_)),
