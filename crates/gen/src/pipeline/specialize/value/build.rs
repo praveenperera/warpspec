@@ -11,14 +11,14 @@ use super::super::entries::{
 use super::super::env::{Bound, Env};
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
-use super::super::{Fails, Halt, Phase, R, Spec, St, sorts, static_bool, static_int, unsupported};
+use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
 use super::access::SEQ_ROOM;
 use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, FoldSource, SetSource, Sort,
+    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -712,8 +712,8 @@ impl<'a> Spec<'a> {
         let sizes = factors.iter().map(|xs| u64::try_from(xs.len()).ok());
         self.charge_product(choices.iter().zip(sizes), id)?;
         let most = match self.phase {
-            Phase::Init | Phase::InitCheck => INIT_LISTED,
-            Phase::Successor | Phase::State => super::super::MAX_UNROLL,
+            EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
+            EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
         };
         let rows = ops::product_rows(factors, most, what);
         let rows = self.op(rows, id)?;

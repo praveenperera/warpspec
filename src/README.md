@@ -29,8 +29,7 @@ is published, and `src/cache.rs` holds compiled code between checks.
 | Whether the options admit a probe | `Plan::probes` in `src/dispatch/plan.rs` |
 | Who answers after a compiled attempt | `Policy::decide` in `src/dispatch/policy.rs` |
 | What a check does once the compiler declines | `Policy::after_decline` in `src/dispatch/policy.rs` |
-| What a CPU model is compiled for | `CPU_REQUEST` in `src/dispatch.rs` |
-| Whether a module performs an effect | `CompiledEffect` in `crates/lir/src/verify.rs` |
+| What compiled code may do to the world | `COMPILED_EFFECTS` in `src/dispatch.rs` |
 | Whether the CPU takes over from the GPU | `Refusal::settle` in `src/device/eligibility.rs` |
 | When compilation stops for the probe | `Contender` in `src/tier0.rs` |
 | Why a runner's stop ends or hands over the check | `claim_decline` in `src/dispatch/policy.rs` |
@@ -73,11 +72,12 @@ policy, since the interpreter would hide them.
 
 ## Compiled code has no effects
 
-No compiled model, on a CPU or a GPU, prints, writes a register or draws at random. The
-compiler has no way to express such an effect: it declines a spec whose search would make
-one with `DeclineReason::UnsupportedEffect`. Under `auto` the interpreter answers it. Under
-`jit` and `rustc` the check stops. The LIR verifier refuses a module that makes a runtime
-call, or declares one, with `VerifyError::Effect`, so no backend can run one.
+Every CPU and GPU model is compiled with `EffectGrant::Denied`. A model granted
+`Runtime` prints through the runner's own host runtime in `crates/host/src/rt.rs`. That
+writes to stdout as the search runs and never asks the check's gate, so a fallback could
+print a line twice and a stopped report could not hold one back. The compiler
+declines a spec whose search prints, writes a register or draws at random. Under `auto`
+the interpreter answers it. Under `jit` and `rustc` the check stops.
 
 ## The probe and the check
 

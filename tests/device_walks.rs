@@ -33,7 +33,7 @@ use warpspec_abi::wire::claim::{
 };
 use warpspec_abi::{FaultKind, wire::claim::InitialCheck};
 use warpspec_cranelift::{CompiledModel, TracedModel};
-use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, CompiledPackage};
+use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, CompiledPackage, EffectGrant};
 use warpspec_gpu::SearchError;
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, WALK_DONE, WALK_FAILED};
 use warpspec_gpu::sim::{Failed, SimOptions, SimOutcome, Totals, Walk, Walker};
@@ -195,7 +195,7 @@ fn with_case(
             panic!("startup settled the walks")
         };
         let snapshot = ready.snapshot().unwrap().clone();
-        let cpu_target = CompileTarget::Cpu;
+        let cpu_target = CompileTarget::Cpu(EffectGrant::Denied);
         let host_input = snapshot
             .compiler_input(CompileRequest::verdict(cpu_target))
             .unwrap();

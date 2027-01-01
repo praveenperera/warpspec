@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     use std::fs;
     use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
-    use warpspec_interp::{RunConfig, StartupOutcome, Stop, startup};
+    use warpspec_interp::{EffectGrant, RunConfig, StartupOutcome, Stop, startup};
 
     /// The sources a startup of `spec` and `cfg` loads
     fn sources(spec: &Path, cfg: &Path) -> Result<Sources, Stop> {
@@ -238,7 +238,9 @@ mod tests {
                     };
                     let snap = ready.snapshot().unwrap().clone();
                     let input = snap
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                            EffectGrant::Denied,
+                        )))
                         .unwrap();
                     let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                     Ok((
@@ -325,7 +327,9 @@ mod tests {
                             };
                             let snap = ready.snapshot().unwrap().clone();
                             let input = snap
-                                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                                    EffectGrant::Denied,
+                                )))
                                 .unwrap();
                             let buffered =
                                 sources.input_key(&input, CompilePlan::default()).unwrap();

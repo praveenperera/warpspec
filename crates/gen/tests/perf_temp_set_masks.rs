@@ -64,21 +64,25 @@ fn assert_pairs(module: &VerifiedModule, n: usize) {
 }
 
 #[test]
-fn choose_takes_the_first_string_pair_in_tlc_order() {
-    Case::new(
+fn choose_prints_the_first_string_pair_in_tlc_order() {
+    let model = Case::new(
         "Strings",
         r#"
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, TLC
 VARIABLE x
 Init == x = 0
 Pairs == {<<s, x = 0>> : s \in {"z","a"}}
 Chosen == CHOOSE p \in Pairs : TRUE
-Next == x < 2 /\ x' = x+1
-Inv == Cardinality(Pairs) = 2 /\ Chosen = <<"a", x = 0>>
+Next == x < 2 /\ PrintT(Chosen) /\ x' = x+1
+Inv == Cardinality(Pairs) = 2
 "#,
         CFG,
     )
     .compiles(End::Pass, (3, 3, 3));
+    assert_eq!(
+        model.prints().concat(),
+        [r#"<<"a", TRUE>>"#, r#"<<"a", FALSE>>"#]
+    );
 }
 
 #[test]

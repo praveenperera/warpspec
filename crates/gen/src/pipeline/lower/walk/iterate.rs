@@ -17,8 +17,8 @@ use super::action::{Delivery, Measurement};
 use super::{Ctx, Undecided, Walked, u64v};
 use crate::pipeline::core_ir::emission::{Emission, Factor};
 use crate::pipeline::core_ir::{
-    Action, Bound, CoreBinOp, CoreExpr, CoreVal, Domain, Generated, IterPlan, Seek, Stmt, TempId,
-    WitnessPlan,
+    Action, Bound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, Generated, IterPlan, Seek, Stmt,
+    TempId, WitnessPlan,
 };
 use crate::pipeline::types::Sort;
 
@@ -434,17 +434,21 @@ impl<'m> Ctx<'m> {
                 dst: field,
                 sort: Sort::Str,
                 def:
-                    CoreExpr::Binary(CoreBinOp::Apply, CoreVal::Dynamic(row, _), CoreVal::Static(key)),
+                    Def::Expr(CoreExpr::Binary(
+                        CoreBinOp::Apply,
+                        CoreVal::Dynamic(row, _),
+                        CoreVal::Static(key),
+                    )),
             },
             Stmt::Let {
                 dst: test,
                 sort: Sort::Bool,
                 def:
-                    CoreExpr::Binary(
+                    Def::Expr(CoreExpr::Binary(
                         CoreBinOp::Eq,
                         CoreVal::Dynamic(tag, Sort::Str),
                         CoreVal::Static(value),
-                    ),
+                    )),
             },
         ] = stmts
         else {

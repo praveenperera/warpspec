@@ -4,7 +4,7 @@
 //! Skipped with a note where no NVRTC is installed or no device runs the kernels;
 //! lir/tests/cuda_host.rs checks the same walks built for the host everywhere
 
-use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
 use warpspec_cuda::compile::{compile_program, options};
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
@@ -28,7 +28,7 @@ fn compile_file(name: &str, spec: &std::path::Path, cfg: &std::path::Path) -> Mo
     use warpspec_gen::pipeline::compile;
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
-    let request = CompileRequest::verdict(CompileTarget::Cpu);
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let compiled: Result<Model, String> = startup(
         spec,
         cfg,

@@ -1,5 +1,7 @@
 //! How a request searches, decided once before Init
 
+use std::num::NonZeroU64;
+
 use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_abi::{AfterSearch, EffectGate, SpeculativeRun};
 
@@ -30,7 +32,24 @@ pub(crate) enum Route {
     Parallel(Quiet),
     /// One thread admits and checks every row. With `ahead` the workers build rows before it
     /// reaches them
-    Ordered { ahead: Option<Quiet> },
+    Ordered { because: OrderedBecause, ahead: Option<Quiet> },
+}
+
+/// Why one thread has to walk every row in order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderedBecause {
+    /// The claim lists every row: a depth-first one expands a state at several depths
+    DepthFirst { max_set_size: NonZeroU64 },
+    /// The claim lists every row, as each event of a continued search names its own
+    Continue,
+    /// The request asks for the whole state graph
+    Graph,
+    /// Next writes registers, so its rows have one order and no second expansion
+    RegisterWrites,
+    /// Next prints, which the same holds of
+    Prints,
+    /// Next reads what the running search changes
+    RuntimeReads,
 }
 
 /// Why no search of a request can start
@@ -49,19 +68,26 @@ impl RouteRefusal {
 }
 
 impl Route {
-    /// None for random walks, which keep no states, and for a breadth-first search of a model
-    /// with runtime operators, which the LIR verifier admits none of
+    /// None for random walks, which keep no states
     pub(crate) fn of<P: Spec>(request: &Request, storage: &Storage) -> Option<Self> {
         let quiet = Quiet::of::<P>();
-        Some(match request.search {
+        let runtime = P::meta().runtime;
+        let because = match request.search {
             Search::Simulate(_) | Search::Generate(_) => return None,
             // its iterations choose the next state from what the last one found
-            Search::Dfid { .. } => Self::Ordered { ahead: None },
-            // each event of a continued search names its own row, and a graph lists them all
-            Search::Continue => Self::Ordered { ahead: quiet },
-            Search::Bfs if storage.graph => Self::Ordered { ahead: quiet },
-            Search::Bfs => return quiet.map(Self::Parallel),
-        })
+            Search::Dfid { max_set_size, .. } => {
+                return Some(Self::Ordered { because: OrderedBecause::DepthFirst { max_set_size }, ahead: None });
+            }
+            Search::Continue => OrderedBecause::Continue,
+            Search::Bfs if storage.graph => OrderedBecause::Graph,
+            Search::Bfs => match (quiet, runtime) {
+                (Some(quiet), _) => return Some(Self::Parallel(quiet)),
+                (None, Some(rt)) if rt.one_worker => OrderedBecause::RegisterWrites,
+                (None, Some(rt)) if rt.prints => OrderedBecause::Prints,
+                (None, _) => OrderedBecause::RuntimeReads,
+            },
+        };
+        Some(Self::Ordered { because, ahead: quiet })
     }
 
     /// Whether the claim lists every row the search expands. Another search makes the rows its
@@ -69,7 +95,14 @@ impl Route {
     pub(crate) fn lists_rows(self) -> bool {
         match self {
             Self::Parallel(_) => false,
-            Self::Ordered { .. } => true,
+            Self::Ordered { because, .. } => match because {
+                OrderedBecause::DepthFirst { .. }
+                | OrderedBecause::Continue
+                | OrderedBecause::Graph
+                | OrderedBecause::RegisterWrites
+                | OrderedBecause::Prints => true,
+                OrderedBecause::RuntimeReads => false,
+            },
         }
     }
 }

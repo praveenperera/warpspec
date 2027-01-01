@@ -11,10 +11,11 @@ use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
 use super::super::admission::Decline;
 use super::super::analysis::ExceptUpdate;
+use super::super::core_ir::EffectPhase;
 use super::super::types::CoreVal;
 use super::entries::Evaluated;
 use super::value::Demand;
-use super::{Mode, Phase, Raising, Spec, St};
+use super::{Mode, Raising, Spec, St};
 
 /// Unique deterministic identifier of a lexical frame within one [`super::Spec`] run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -447,7 +448,7 @@ pub(super) struct NamedKey {
     pub demand: Demand,
     pub raising: Raising,
     pub stage: FaultStage,
-    pub phase: Phase,
+    pub phase: EffectPhase,
     pub primed: PrimedDeps,
 }
 
@@ -459,7 +460,7 @@ pub(super) struct LookupCtx<'a> {
     pub demand: Demand,
     pub raising: Raising,
     pub stage: FaultStage,
-    pub phase: Phase,
+    pub phase: EffectPhase,
     pub changing: bool,
     pub st: &'a St<'a>,
 }
@@ -515,8 +516,7 @@ mod tests {
         FrameAlloc, FrameId, LookupCtx, Named, NamedKey, PrimedDeps, PrimedReads, push,
         push_untracked, track_env,
     };
-    use crate::pipeline::core_ir::TempId;
-    use crate::pipeline::specialize::Phase;
+    use crate::pipeline::core_ir::{EffectPhase, TempId};
     use crate::pipeline::specialize::value::Demand;
     use crate::pipeline::specialize::{Binding, Mode, Raising, St};
     use crate::pipeline::types::{CoreVal, Sort};
@@ -582,7 +582,7 @@ mod tests {
                 demand: Demand::Value,
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 primed: PrimedDeps::Slots {
                     slots: vec![(0, Some(one)), (1, None)],
                     changing: Some(false),
@@ -597,7 +597,7 @@ mod tests {
             demand: Demand::Value,
             raising: Raising::Entry,
             stage: FaultStage::Next,
-            phase: Phase::Successor,
+            phase: EffectPhase::Successor,
             changing: false,
             st: &st_assigned_and_missing,
         };
@@ -635,7 +635,7 @@ mod tests {
             ..base_ctx
         }));
         assert!(!entry.matches(&LookupCtx {
-            phase: Phase::State,
+            phase: EffectPhase::State,
             ..base_ctx
         }));
         assert!(!entry.matches(&LookupCtx {
@@ -746,7 +746,7 @@ mod tests {
                 demand,
                 raising,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 changing,
                 st,
             }
@@ -762,7 +762,7 @@ mod tests {
                 demand: Demand::Truth("a conjunct"),
                 raising: Raising::Own,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
             result: truth_val.clone().into(),
@@ -805,7 +805,7 @@ mod tests {
                 demand: Demand::Value,
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
             result: one.clone().into(),
@@ -841,7 +841,7 @@ mod tests {
                 demand: Demand::Value,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 primed: PrimedDeps::None,
             },
             result: dynamic_val.into(),
@@ -878,7 +878,7 @@ mod tests {
                 demand: Demand::Value,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 primed: PrimedDeps::Slots {
                     slots: vec![(0, Some(one))],
                     changing: None,
@@ -918,7 +918,7 @@ mod tests {
                 demand: Demand::Value,
                 raising: Raising::Own,
                 stage: FaultStage::Next,
-                phase: Phase::Successor,
+                phase: EffectPhase::Successor,
                 primed: PrimedDeps::Slots {
                     slots: vec![(1, None)],
                     changing: Some(false),

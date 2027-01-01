@@ -2,7 +2,6 @@
 
 use crate::{
     cache::{RunnerDir, Store},
-    dispatch::CPU_REQUEST,
     request::{self, Cpu},
     runner::{Conformance, conform_child, jit::JitRun, rustc},
 };
@@ -11,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 use warpspec_abi::stop::StopKind;
-use warpspec_gen::pipeline::{CompileOptions, CompilePlan, DeclineReason, types::GenerationLimit};
+use warpspec_gen::pipeline::{
+    CompileOptions, CompilePlan, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+    types::GenerationLimit,
+};
 use warpspec_host::conform::{
     Match, MatchOptions,
     observe::{FalsePredicate, RawLog},
@@ -637,9 +639,8 @@ impl Execution {
     ) -> Result<Run> {
         let start = Instant::now();
         let snap = ready.snapshot().map_err(Failure::declined)?;
-        let input = snap
-            .compiler_input(CPU_REQUEST)
-            .map_err(Failure::declined)?;
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let input = snap.compiler_input(request).map_err(Failure::declined)?;
         // both engines buffer the ordered successors before matching the next observation
         let plan = CompilePlan::from(flags);
         let package =

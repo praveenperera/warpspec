@@ -29,6 +29,7 @@ mod action;
 mod binary;
 mod coerce;
 mod construct;
+mod effect;
 mod fail;
 mod iterate;
 mod sets;
@@ -60,7 +61,7 @@ use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, End, FaultSite, FaultSiteId, FoldPlan,
+    Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite, FaultSiteId, FoldPlan,
     FoldSource, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
@@ -69,6 +70,7 @@ use crate::pipeline::types::{DeclineReason, Sort};
 
 pub use action::{Cursor, Role, SinkWalk};
 pub(super) use action::{Delivery, Measurement, Meter};
+pub use effect::write_text;
 pub use fail::{FAULT_SHIFT, PRUNED_PROPERTIES, PrunedChecks, stopped};
 pub(super) use sets::bitmask_less;
 
@@ -237,6 +239,14 @@ impl Lowering<'_> {
             why: why.into(),
         }))
     }
+
+    /// Declines an effect the walk cannot do as TLC does
+    pub fn no_effect<T>(&self, why: impl Into<String>) -> LR<T> {
+        Err(Stop::Decline(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: why.into(),
+        }))
+    }
 }
 
 /// One walk's view of the function it lowers into
@@ -364,6 +374,7 @@ impl<'m> Ctx<'m> {
         match s {
             Stmt::Let { dst, sort, def } => self.definition(b, *dst, sort, def),
             Stmt::Check { cond, site } => self.require(b, cond, *site),
+            Stmt::Effect { effect, site } => self.effect(b, effect, site),
             Stmt::Witness { dst, search } => self.witness(b, *dst, search),
             Stmt::If {
                 cond,
@@ -384,34 +395,34 @@ impl<'m> Ctx<'m> {
         b: &mut BlockBuilder<'_, '_>,
         dst: TempId,
         sort: &Sort,
-        def: &CoreExpr,
+        def: &Def,
     ) -> LR<()> {
         if let Some(col) = self.l.parts.column(dst) {
             let Rep::Fun(_, rep) = Rep::of(sort, self.u())? else {
                 return bug("a projected row without a column type");
             };
-            let cell = if let CoreExpr::Binary(CoreBinOp::Apply, f, k) = def {
-                self.selected_read(b, f, k, &rep, Some(col))?
-            } else if let CoreExpr::Except { value, .. } = def {
-                self.operand_in(b, value, &rep)?
-            } else {
-                return bug("an unknown projected row");
+            let cell = match def {
+                Def::Expr(CoreExpr::Binary(CoreBinOp::Apply, f, k)) => {
+                    self.selected_read(b, f, k, &rep, Some(col))?
+                }
+                Def::Expr(CoreExpr::Except { value, .. }) => self.operand_in(b, value, &rep)?,
+                Def::Expr(_) | Def::ReadRegister { .. } => {
+                    return bug("an unknown projected row");
+                }
             };
             return self.bind(dst, b.let_val("cell", cell)?, *rep);
         }
-        if let CoreExpr::Unary(CoreUnOp::Domain, f) = def
+        if let Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)) = def
             && self.l.tested.contains(&dst)
             && self.tests_keys(f)?
         {
             self.domains.insert(dst, f.clone());
             return Ok(());
         }
-        let member = if let CoreExpr::Val(v) = def {
-            self.member_of(v)
-        } else if let CoreExpr::First(set) = def {
-            self.first(b, set)?
-        } else {
-            None
+        let member = match def {
+            Def::Expr(CoreExpr::Val(v)) => self.member_of(v),
+            Def::Expr(CoreExpr::First(set)) => self.first(b, set)?,
+            Def::Expr(_) | Def::ReadRegister { .. } => None,
         };
         if self.l.parts.stays_packed(dst) {
             return Ok(());
@@ -420,9 +431,12 @@ impl<'m> Ctx<'m> {
             return self.bind_member(b, dst, universe, at);
         }
         let rep = Rep::of(sort, self.u())?;
-        let v = self.expr(b, dst, def, &rep)?;
+        let v = match def {
+            Def::Expr(e) => self.expr(b, dst, e, &rep)?,
+            Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
+        };
         let local = b.let_val(&format!("v{}", dst.0), v)?;
-        if let CoreExpr::Set(set) = def
+        if let Def::Expr(CoreExpr::Set(set)) = def
             && let (SetSource::Listed(xs), Rep::Members(..)) = (&set.source, &rep)
         {
             self.listed.insert(dst, xs.clone().into());

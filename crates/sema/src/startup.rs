@@ -354,17 +354,33 @@ pub enum ModelPurpose {
     VerdictReady,
 }
 
-/// Where a compiled model runs. Neither target performs an effect: a check whose search
-/// prints, draws or touches a TLC register is the interpreter's
+/// Whether a CPU model may call the checker's runtime for TLC's effects
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectGrant {
+    /// The model performs no effect: one the search reaches declines the compile
+    Denied,
+    /// The model calls the checker's runtime for prints, registers and draws
+    Runtime,
+}
+
+/// Where a compiled model runs, which decides what it may do
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompileTarget {
-    /// A CPU backend
-    Cpu,
-    /// A GPU backend, whose states have a fixed width
+    /// A CPU backend, with the effects it is granted
+    Cpu(EffectGrant),
+    /// A GPU backend: fixed-width state and no host effect, ever
     Gpu,
 }
 
 impl CompileTarget {
+    /// The effects the target grants
+    pub const fn effects(self) -> EffectGrant {
+        match self {
+            Self::Cpu(grant) => grant,
+            Self::Gpu => EffectGrant::Denied,
+        }
+    }
+
     /// Whether the target is a GPU's
     pub const fn is_gpu(self) -> bool {
         matches!(self, Self::Gpu)
@@ -380,7 +396,8 @@ pub enum ProbePlatform {
     Gpu,
 }
 
-/// What a compile is asked for: the model's purpose and its target
+/// What a compile is asked for: the model's purpose and its target. A probe is speculative
+/// and runs with no effects, so no request grants one any
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CompileRequest {
     purpose: ModelPurpose,
@@ -388,12 +405,12 @@ pub struct CompileRequest {
 }
 
 impl CompileRequest {
-    /// A probe on `platform`
+    /// A probe on `platform`, granted no effect
     pub const fn probe(platform: ProbePlatform) -> Self {
         Self {
             purpose: ModelPurpose::Probe,
             target: match platform {
-                ProbePlatform::Cpu => CompileTarget::Cpu,
+                ProbePlatform::Cpu => CompileTarget::Cpu(EffectGrant::Denied),
                 ProbePlatform::Gpu => CompileTarget::Gpu,
             },
         }

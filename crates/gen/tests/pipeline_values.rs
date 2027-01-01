@@ -6,7 +6,7 @@ use std::{fs, process::Command};
 
 use pipeline::Fixture;
 use warpspec_cranelift::{CompiledModel, StateBuf};
-use warpspec_gen::pipeline::{CompileRequest, CompileTarget, CompiledPackage};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, CompiledPackage, EffectGrant};
 use warpspec_lir::{
     RunnerSource, emit_runner,
     interp::{Interp, Value},
@@ -25,7 +25,7 @@ fn compile(body: &str, target: CompileTarget) -> CompiledPackage {
     .unwrap()
 }
 
-const CPU: CompileTarget = CompileTarget::Cpu;
+const CPU: CompileTarget = CompileTarget::Cpu(EffectGrant::Denied);
 
 #[test]
 fn nested_sequences_keep_their_own_enums_sets_and_function_keys() {

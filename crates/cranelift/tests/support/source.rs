@@ -7,7 +7,7 @@ use fixture::{CompileError, StartupError};
 use std::path::Path;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    ProbePlatform,
+    EffectGrant, ProbePlatform,
 };
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 use warpspec_lir::{ProbeModule, VerifiedModule};
@@ -29,7 +29,8 @@ impl std::fmt::Display for Failure {
 }
 
 /// A CPU search that must keep all active checks
-pub const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
+pub const VERDICT: CompileRequest =
+    CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
 
 /// Compile the original files, never a replacement when startup or lowering declines
 pub fn compile(

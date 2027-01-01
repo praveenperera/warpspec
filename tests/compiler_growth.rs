@@ -11,13 +11,15 @@ use warpspec_gen::pipeline::core_ir::{VerifiedCore, verify_core};
 use warpspec_gen::pipeline::lower::{lower, lower_raw};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::specialize::specialize;
-use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledArtifact};
+use warpspec_gen::pipeline::{
+    CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
+};
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
 };
 use warpspec_lir::{Dialect, GpuModule, emit, emit_rust, opt::node_counts};
 
-const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
 fn frozen(body: &str, checks: &str) -> Arc<StartupSnapshot> {
     let dir = tempfile::tempdir().unwrap();
@@ -57,6 +59,7 @@ enum Chain {
     Membership,
     Index,
     Structural,
+    Print,
     Except,
     Sequence,
     Universal,
@@ -89,6 +92,7 @@ fn spec(kind: Chain, n: usize) -> String {
                 r"/\ ([a |-> <<x,{j}>>,b |-> {{x}}] = [a |-> <<x + 0,{j}>>,b |-> {{0}}]) "
             )
             .unwrap(),
+            Chain::Print => write!(guard, r"/\ PrintT(x = {j}) ").unwrap(),
             Chain::Except => {
                 init = "<<0,1>>".into();
                 val = format!("[{val} EXCEPT ![1] = 0, ![2] = 1]");
@@ -126,6 +130,7 @@ fn generated_chains_stay_small_through_emission() {
                 Chain::Membership,
                 Chain::Index,
                 Chain::Structural,
+                Chain::Print,
                 Chain::Except,
                 Chain::Sequence,
                 Chain::Universal,
@@ -169,18 +174,21 @@ fn generated_chains_stay_small_through_emission() {
                     previous = Some(sizes);
                     assert_eq!(raw.meta.init_generated, 1);
                     assert_eq!(opt.meta.init, raw.meta.init);
+                    assert_eq!(opt.meta.runtime, matches!(kind, Chain::Print));
                     assert_eq!(opt.pruned_trace.is_some(), matches!(kind, Chain::Decode));
                     let rust = emit_rust(opt).unwrap();
                     assert!((1..=30000 + 6000 * n).contains(&rust.len()));
-                    ModelImage::compile(opt, false).unwrap();
-                    let gpu = GpuModule::try_from(opt.clone()).unwrap();
-                    for dialect in [Dialect::Msl, Dialect::Cuda] {
-                        let code = emit(&gpu, dialect).unwrap();
-                        assert!((1..=30000 + 6000 * n).contains(&code.len()));
+                    ModelImage::compile(opt, opt.meta.runtime).unwrap();
+                    if !opt.meta.runtime {
+                        let gpu = GpuModule::try_from(opt.clone()).unwrap();
+                        for dialect in [Dialect::Msl, Dialect::Cuda] {
+                            let code = emit(&gpu, dialect).unwrap();
+                            assert!((1..=30000 + 6000 * n).contains(&code.len()));
+                        }
+                        let ptx = warpspec_ptx::emit(&gpu, warpspec_ptx::Target::new(80).unwrap())
+                            .unwrap();
+                        assert!((1..=160000 + 30000 * n).contains(&ptx.len()));
                     }
-                    let ptx =
-                        warpspec_ptx::emit(&gpu, warpspec_ptx::Target::new(80).unwrap()).unwrap();
-                    assert!((1..=160000 + 30000 * n).contains(&ptx.len()));
                 }
             }
         })

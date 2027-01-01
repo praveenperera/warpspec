@@ -1,7 +1,7 @@
 //! Compile the original spec and configuration, including any imported modules
 
 use std::path::Path;
-use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget, EffectGrant};
 use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 use warpspec_lir::VerifiedModule;
 
@@ -63,7 +63,7 @@ pub fn compile(name: &str) -> VerifiedModule {
             };
             let snapshot = ready.snapshot().unwrap_or_else(|e| panic!("{name}: {e}"));
             // request effect-free verdict LIR; lower_module checks Metal eligibility separately
-            let request = CompileRequest::verdict(CompileTarget::Cpu);
+            let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
             let input = snapshot
                 .compiler_input(request)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));

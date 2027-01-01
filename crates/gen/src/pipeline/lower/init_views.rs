@@ -7,7 +7,7 @@ use warpspec_lir::ir::{Int, Pass};
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
-use super::super::core_ir::CoreProgram;
+use super::super::core_ir::{CoreProgram, invariant_needs_runtime};
 use super::super::types::{DeclineReason, LayoutPlan};
 use super::entry::invariants_fn;
 use super::rep::Universes;
@@ -127,6 +127,7 @@ pub(in crate::pipeline) fn initial_views(
             init.at.truncate(i);
             init.words.truncate(i * init.state_words);
             init.pruned.retain(|p| p.at < at);
+            init.start.retain(|(e, _)| e.place() <= u64::from(at));
             break;
         }
     }
@@ -182,6 +183,14 @@ pub(in crate::pipeline) fn initial_pruned(
 ) -> Result<Vec<FailingInit>, ControlledError> {
     if init.pruned.is_empty() {
         return Ok(Vec::new());
+    }
+    // this evaluator has no runtime at the pruned occurrence's position in Init
+    if program.invariants.iter().any(invariant_needs_runtime) {
+        return Err(DeclineReason::UnsupportedEffect {
+            op: None,
+            why: "a runtime invariant on a pruned initial state".into(),
+        }
+        .into());
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     l.declare(&mut out)?;

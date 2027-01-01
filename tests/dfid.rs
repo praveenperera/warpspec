@@ -635,7 +635,7 @@ fn ordered_runner_deepens_until_the_ring_closes_or_an_invariant_fails() {
     use warpspec_abi::wire::claim::{
         Completion, DfidExit, ExpansionFault, Request, Search, SearchExit, Visit,
     };
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
     let spec = "---- MODULE Ring ----
 EXTENDS Naturals
@@ -663,7 +663,7 @@ Inv == x < 2
                 .unwrap();
         let package = fixture
             .compile(
-                CompileRequest::verdict(CompileTarget::Cpu),
+                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
                 Default::default(),
             )
             .unwrap();
@@ -747,7 +747,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             Completion, DfidExit, ExpansionFault, Request, Search, SearchExit, Stop, Visit,
         },
     };
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
     use warpspec_host::SeenStates;
 
     for (name, depth, generated, distinct, path, deadlock) in [
@@ -766,7 +766,7 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
         let package = pipeline::Fixture::load(name, &read("tla"), &cfg)
             .unwrap()
             .compile(
-                CompileRequest::verdict(CompileTarget::Cpu),
+                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
                 Default::default(),
             )
             .unwrap();

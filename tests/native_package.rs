@@ -29,7 +29,7 @@ use runner::native::{Admitted, Checks, NativeError};
 use settled::{Settled, p_kept, p_pruned, ring_passes};
 use warpspec_abi::wire::claim::{self, Request, Search, SearchExit, WalkRequest};
 use warpspec_gen::pipeline::{
-    self as compiler, CompileRequest, CompileTarget, CompiledPackage, ProbePlatform,
+    self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
 };
 use warpspec_host::Registers;
 use warpspec_host::generated::ModelCode;
@@ -43,7 +43,7 @@ use warpspec_interp::{
     startup,
 };
 
-const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
+const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
 /// A three-state ring: TLC generates 4 states, 3 distinct, to depth 3 under `Inv`, fails
 /// `Moved` on the initial `x = 0`, and fails `P`'s `[](x < 2)` at `x = 2`, kept or, under
