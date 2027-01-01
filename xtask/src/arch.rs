@@ -425,6 +425,8 @@ pub enum Scope {
 /// A token shape a [`SingleOwner`] rule looks for in production code
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pattern {
+    /// A decision type definition, excluding imports and variant uses
+    Enum(&'static str),
     /// A function or method definition, excluding calls
     Function(&'static str),
     /// The identifier, as code rather than a literal or comment
@@ -474,6 +476,18 @@ pub struct SingleOwner {
 
 /// The jobs one module owns
 pub const SINGLE_OWNERS: &[SingleOwner] = &[
+    SingleOwner {
+        job: "completion",
+        scope: Scope::Crate("xtask"),
+        owners: &["xtask/src/completion.rs"],
+        patterns: &[
+            Pattern::Enum("Completion"),
+            Pattern::Enum("Cause"),
+            Pattern::Function("coverage"),
+            Pattern::Function("compare_completion"),
+        ],
+        why: "compare forced search receipts through bench::cli::completion",
+    },
     SingleOwner {
         job: "ordered-event",
         scope: Scope::Workspace,
@@ -756,6 +770,8 @@ pub const TEST_HELPERS: &[TestHelper] = &[
 /// Which rule a violation breaks, with the rule's subject
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleKind {
+    /// A catch-all arm could silently accept a new decision variant
+    WildcardDecision,
     /// A workspace package has no dependency policy
     UnclassifiedLayer,
     /// A direct normal or build dependency is absent from the layer policy
@@ -833,6 +849,7 @@ impl RuleKind {
     /// A short stable name for the report
     pub fn slug(&self) -> &'static str {
         match self {
+            RuleKind::WildcardDecision => "wildcard-decision",
             RuleKind::UnclassifiedLayer => "unclassified-layer",
             RuleKind::UnlistedDependency => "unlisted-dependency",
             RuleKind::ForbiddenDependency { .. } => "forbidden-dependency",
@@ -1162,6 +1179,11 @@ impl WorkspaceDeps {
 /// Checks the checkout at `root`, whose dependency graph is `deps`, against every rule
 pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
     let mut found = Found::default();
+    navigation(root, &mut found);
+    check_sources(root, deps, found)
+}
+
+fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchReport {
     check_layers(deps, &mut found);
     check_edges(deps, &mut found);
     check_retired(root, &mut found);
@@ -1174,8 +1196,14 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
 }
 
 pub fn run(root: &Path) -> Result<ExitCode> {
+    let mut paths = Found::default();
+    navigation(root, &mut paths);
+    if !paths.0.is_empty() {
+        eprint!("{}", paths.into_report());
+        return Ok(ExitCode::FAILURE);
+    }
     let deps = WorkspaceDeps::load(root)?;
-    let report = check_workspace(root, &deps);
+    let report = check_sources(root, &deps, paths);
     if report.is_clean() {
         print!("{report}");
         return Ok(ExitCode::SUCCESS);
@@ -1617,7 +1645,8 @@ fn mod_file(attrs: &[Attribute], name: &str, decl_dir: &Path, child_dir: &Path) 
         _ => None,
     });
     if let Some(path) = explicit {
-        return decl_dir.join(path);
+        let path = decl_dir.join(path);
+        return path.canonicalize().unwrap_or(path);
     }
     let flat = child_dir.join(format!("{name}.rs"));
     if flat.is_file() {
@@ -2785,6 +2814,7 @@ fn workspace_sources(root: &Path, job: &str, found: &mut Found) -> Vec<PathBuf> 
 /// What `pattern` looks like, for the report
 fn shown(pattern: Pattern) -> String {
     match pattern {
+        Pattern::Enum(name) => format!("enum {name}"),
         Pattern::Function(name) => format!("fn {name}"),
         Pattern::Ident(name) => format!("`{name}`"),
         Pattern::Path(a, b) => format!("`{a}::{b}`"),
@@ -2812,9 +2842,16 @@ fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
     let one_of =
         |i: usize, names: &[&str]| ident_at(toks, i).is_some_and(|(s, _)| names.contains(&s));
     match pattern {
-        Pattern::Function(name) => (0..toks.len())
+        Pattern::Enum(name) | Pattern::Function(name) => (0..toks.len())
             .filter_map(|i| {
-                ident_is(i, "fn")?;
+                ident_is(
+                    i,
+                    if matches!(pattern, Pattern::Enum(_)) {
+                        "enum"
+                    } else {
+                        "fn"
+                    },
+                )?;
                 ident_is(i + 1, name).map(|(_, line)| line)
             })
             .collect(),
@@ -2883,10 +2920,132 @@ fn pattern_lines(toks: &[Tok], pattern: Pattern) -> Vec<usize> {
     }
 }
 
-fn check_single_owners(root: &Path, found: &mut Found) {
-    let mut tokens: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<Tok>>> = BTreeMap::new();
+const COMPLETION_DECISIONS: &[&str] = &["Completion", "Cause", "Change"];
+const REPORT_DECISIONS: &[&str] = &["Verdict", "ContinueFailure", "ContinueKind"];
+
+/// Register decision surfaces by owner. Host search has a different Cause,
+/// and a replay equality test does not select a verdict or a failure order.
+fn decision_names(path: &Path) -> &'static [&'static str] {
+    if path.starts_with("xtask/src") {
+        COMPLETION_DECISIONS
+    } else if path.starts_with("src/report")
+        || path == Path::new("src/report.rs")
+        || path == Path::new("crates/interp/src/finalize.rs")
+        || path == Path::new("crates/interp/src/check/verdict.rs")
+        || path == Path::new("crates/interp/src/check/failure.rs")
+    {
+        REPORT_DECISIONS
+    } else {
+        &[]
+    }
+}
+
+fn decision_pattern(pat: &syn::Pat, names: &BTreeSet<String>) -> bool {
+    let path = match pat {
+        syn::Pat::Path(p) => &p.path,
+        syn::Pat::Struct(p) => &p.path,
+        syn::Pat::TupleStruct(p) => &p.path,
+        syn::Pat::Or(p) => return p.cases.iter().any(|p| decision_pattern(p, names)),
+        syn::Pat::Tuple(p) => return p.elems.iter().any(|p| decision_pattern(p, names)),
+        syn::Pat::Reference(p) => return decision_pattern(&p.pat, names),
+        syn::Pat::Paren(p) => return decision_pattern(&p.pat, names),
+        syn::Pat::Ident(p) => {
+            return p
+                .subpat
+                .as_ref()
+                .is_some_and(|(_, p)| decision_pattern(p, names));
+        }
+        _ => return false,
+    };
+    path.segments
+        .iter()
+        .rev()
+        .nth(1)
+        .is_some_and(|s| names.contains(&s.ident.to_string()))
+}
+
+fn check_decisions(path: &Path, streams: Vec<TokenStream>, toks: &[Tok], found: &mut Found) {
+    use syn::parse::{ParseStream, Parser};
+    let decisions = decision_names(path);
+    if decisions.is_empty()
+        || !toks
+            .iter()
+            .any(|t| matches!(t, Tok::Ident(name, _) if name == "_"))
+        || !toks
+            .iter()
+            .any(|t| matches!(t, Tok::Ident(name, _) if decisions.contains(&name.as_str())))
+    {
+        return;
+    }
+    fn scan(
+        input: ParseStream<'_>,
+        names: &BTreeSet<String>,
+        lines: &mut Vec<usize>,
+    ) -> syn::Result<()> {
+        while !input.is_empty() {
+            if input.peek(Token![match])
+                && let Ok(expr) = input.fork().parse::<syn::ExprMatch>()
+                && expr
+                    .arms
+                    .iter()
+                    .any(|arm| decision_pattern(&arm.pat, names))
+            {
+                for arm in expr.arms {
+                    if let syn::Pat::Wild(pat) = arm.pat {
+                        lines.push(pat.underscore_token.span.start().line);
+                    }
+                }
+            }
+            if let TokenTree::Group(group) = input.parse::<TokenTree>()? {
+                (|input: ParseStream<'_>| scan(input, names, lines)).parse2(group.stream())?;
+            }
+        }
+        Ok(())
+    }
+    let mut names: BTreeSet<_> = decisions.iter().map(|name| name.to_string()).collect();
+    for window in toks.windows(3) {
+        if let [
+            Tok::Ident(name, _),
+            Tok::Ident(as_kw, _),
+            Tok::Ident(alias, _),
+        ] = window
+            && as_kw == "as"
+            && names.contains(name)
+        {
+            names.insert(alias.clone());
+        }
+    }
+    let mut lines = Vec::new();
+    for ts in streams {
+        if path == Path::new("src/report/answer.rs")
+            && let Ok(Item::Fn(function)) = syn::parse2(ts.clone())
+            && !matches!(
+                function.sig.ident.to_string().as_str(),
+                "outcome"
+                    | "closing_stats"
+                    | "has_counterexample"
+                    | "prepare_trace"
+                    | "prepare_rows"
+            )
+        {
+            continue;
+        }
+        (|input: ParseStream<'_>| scan(input, &names, &mut lines))
+            .parse2(ts)
+            .expect("token tree");
+    }
+    for line in lines {
+        found.at_path(
+            RuleKind::WildcardDecision,
+            path,
+            Some(line),
+            "name each decision variant instead of using a wildcard".into(),
+        );
+    }
+}
+
+fn navigation(root: &Path, found: &mut Found) {
     for rule in SINGLE_OWNERS {
-        let kind = RuleKind::SingleOwner { job: rule.job };
         for owner in rule.owners {
             if !root.join(owner).is_file() {
                 found.at_path(
@@ -2901,15 +3060,51 @@ fn check_single_owners(root: &Path, found: &mut Found) {
                 );
             }
         }
+    }
+    let doc = Path::new("AGENTS.md");
+    let text = match fs::read_to_string(root.join(doc)) {
+        Ok(text) => text,
+        Err(e) => {
+            found.at_path(RuleKind::MissingSource, doc, None, e.to_string());
+            return;
+        }
+    };
+    for (line, text) in text.lines().enumerate() {
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric() && !"/._-".contains(c)) {
+            let path = word.trim_end_matches('.');
+            let cited = path.split_once('/').is_some_and(|(dir, rest)| {
+                !dir.is_empty()
+                    && (root.join(dir).is_dir() || rest.contains('.') || rest.contains('/'))
+            }) || matches!(
+                Path::new(path).extension().and_then(|ext| ext.to_str()),
+                Some("rs" | "md" | "toml" | "json" | "yml" | "yaml" | "py" | "sh" | "tla" | "cfg")
+            );
+            if cited && !root.join(path).exists() {
+                found.at_path(
+                    RuleKind::MissingSource,
+                    doc,
+                    Some(line + 1),
+                    format!("cites missing path {path}"),
+                );
+            }
+        }
+    }
+}
+
+fn check_single_owners(root: &Path, found: &mut Found) {
+    let mut tokens: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<Tok>>> = BTreeMap::new();
+    for rule in SINGLE_OWNERS {
+        let kind = RuleKind::SingleOwner { job: rule.job };
         for src in scope_sources(root, rule, found) {
             if !tokens.contains_key(&src) {
                 let files = production_tokens(root, &src, Omit::Tests, found)
                     .into_iter()
                     .map(|(path, streams)| {
                         let mut toks = Vec::new();
-                        for ts in streams {
-                            flatten(ts, &mut toks, true);
+                        for ts in &streams {
+                            flatten(ts.clone(), &mut toks, true);
                         }
+                        check_decisions(&path, streams, &toks, found);
                         (path, toks)
                     })
                     .collect();
@@ -3707,6 +3902,10 @@ mod tests {
             let f = Fixture {
                 dir: tempfile::tempdir().unwrap(),
             };
+            f.write("AGENTS.md", "See `src/dispatch.rs`.");
+            f.write("xtask/src/lib.rs", "pub mod completion; pub mod bench;");
+            f.write("xtask/src/completion.rs", "pub enum Completion {}");
+            f.write("xtask/src/bench.rs", "pub fn bench() {}");
             f.write(
                 "crates/gen/src/lib.rs",
                 r#"
@@ -5090,9 +5289,67 @@ fn cli_matches_tlc() {
         assert_eq!(f.kinds(), only(RuleKind::BackendSlotWalk { slot: "build" }));
     }
 
+    #[test]
+    fn navigation_rejects_a_retired_path_and_a_missing_owner() {
+        let f = Fixture::clean();
+        f.append("AGENTS.md", "Read `crates/gen/src/emit.rs:10`.");
+        fs::remove_file(f.root().join("xtask/src/completion.rs")).unwrap();
+        let mut found = Found::default();
+        navigation(f.root(), &mut found);
+        let report = found.into_report();
+        assert_eq!(report.kinds(), only(RuleKind::MissingSource));
+        let paths: Vec<_> = report.violations().iter().map(|v| v.at.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                Location::Path("AGENTS.md".into()),
+                Location::Path("xtask/src/completion.rs".into())
+            ]
+        );
+        assert!(
+            report.violations()[0]
+                .reason
+                .contains("crates/gen/src/emit.rs")
+        );
+    }
+
+    #[test]
+    fn decisions_reject_wildcards_only_at_the_matching_boundary() {
+        let f = Fixture::clean();
+        f.append("xtask/src/bench.rs", r#"
+            use ContinueKind as K;
+            fn good(c: Completion) {
+                match c { Completion::Fallback(_) => match x { 1 => (), _ => () }, Completion::TimedOut => () }
+            }
+        "#);
+        assert!(f.check(&clean_deps()).is_clean());
+        for name in COMPLETION_DECISIONS
+            .iter()
+            .copied()
+            .chain(REPORT_DECISIONS.iter().copied())
+            .chain(["K"])
+        {
+            let f = Fixture::clean();
+            let file = if COMPLETION_DECISIONS.contains(&name) {
+                "xtask/src/bench.rs"
+            } else {
+                "src/report/transcript.rs"
+            };
+            f.append(file, &format!("use ContinueKind as K; fn bad(x: {name}) {{ match x {{ {name}::A => (), _ => () }} }}"));
+            assert_eq!(f.kinds(), only(RuleKind::WildcardDecision), "{name}");
+        }
+        f.write(
+            "src/report/answer.rs",
+            "fn outcome(v: Verdict) { match v { Verdict::Passed => (), _ => () } }",
+        );
+        f.append("src/report.rs", "mod answer;");
+        assert_eq!(f.kinds(), only(RuleKind::WildcardDecision));
+    }
+
     /// Code doing what `pattern` matches, which parses as an item
     fn doing(pattern: Pattern) -> String {
         let body = match pattern {
+            Pattern::Enum(name) => format!("enum {name} {{ Same }}"),
             Pattern::Function(name) => format!("fn {name}() {{}}"),
             Pattern::Ident(name) => format!("let _ = {name};"),
             Pattern::Path(a, b) => format!("let _ = {a}::{b};"),
@@ -5111,6 +5368,7 @@ fn cli_matches_tlc() {
             Scope::Workspace => "crates/intern/src/arena.rs",
             Scope::Crate("crates/interp") => "crates/interp/src/check.rs",
             Scope::Crate(".") => "src/interp.rs",
+            Scope::Crate("xtask") => "xtask/src/bench.rs",
             Scope::Crate(other) => panic!("no bystander file in {other}"),
         }
     }

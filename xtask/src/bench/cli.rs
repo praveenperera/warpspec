@@ -31,6 +31,9 @@ use warpspec_abi::wire::{StopDisposition, StopTag};
 use crate::bench::host::{self, IdleGate, LoadSample, RepoRoot, Tag};
 use crate::util;
 
+#[path = "../completion.rs"]
+pub mod completion;
+pub use completion::coverage;
 mod engine;
 mod paired;
 pub use engine::{CpuEngine, EngineClass, EngineTotals, FallbackKind, InterpRole};
@@ -271,6 +274,7 @@ pub struct Exited {
 /// One check that a search engine answered
 #[derive(Clone, Debug)]
 pub struct CliRun {
+    pub layout: Option<(completion::Words, Option<u32>)>,
     pub version: String,
     pub engine: CpuEngine,
     pub threads: NonZeroU32,
@@ -362,6 +366,8 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 #[derive(Deserialize)]
 struct RawReport {
     schema_version: u32,
+    model: Option<String>,
+    compile: Option<completion::Compile>,
     version: String,
     result: RawResult,
     exit_code: i32,
@@ -398,6 +404,7 @@ struct RawReport {
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum RawResult {
+    Built,
     Ok,
     Violation,
     Deadlock,
@@ -448,9 +455,8 @@ fn seconds(value: f64, field: &str) -> Result<Duration> {
     Duration::try_from_secs_f64(value).map_err(|e| eyre!("timings.{field} is {value}: {e}"))
 }
 
-impl CheckReport {
-    /// Parses a finished check, from v0.4.0 or later
-    pub fn parse(process: &Exited) -> Result<Self> {
+impl RawReport {
+    fn parse(process: &Exited) -> Result<Self> {
         let raw: RawReport = serde_json::from_str(process.stdout.trim()).wrap_err_with(|| {
             format!(
                 "not a check report (exit {}): {}",
@@ -469,7 +475,20 @@ impl CheckReport {
             raw.exit_code,
             process.code
         );
+        Ok(raw)
+    }
+}
+
+impl CheckReport {
+    /// Parses a finished check, from v0.4.0 or later
+    pub fn parse(process: &Exited) -> Result<Self> {
+        Self::from_raw(RawReport::parse(process)?, process)
+    }
+
+    fn from_raw(raw: RawReport, process: &Exited) -> Result<Self> {
+        let layout = raw.layout()?;
         let result = match raw.result {
+            RawResult::Built => bail!("build-only report cannot answer a check"),
             RawResult::Ok => Verdict::Ok,
             RawResult::Violation => Verdict::Violation,
             RawResult::Deadlock => Verdict::Deadlock,
@@ -529,6 +548,7 @@ impl CheckReport {
             })?;
 
         Ok(Self::Ran(Box::new(CliRun {
+            layout,
             version: raw.version,
             engine,
             threads: raw
@@ -2782,6 +2802,9 @@ fn print_case(case: &Case, outcome: &Comparison, samples: &[Sample], failures: &
 /// `cargo xtask bench jit-coverage`
 #[derive(Debug, Args)]
 pub struct JitCoverageArgs {
+    /// Gate the reduced completion panel with forced builds, forced searches and automatic runs
+    #[arg(long, conflicts_with_all = ["manifest", "corpus", "cases_file", "filter", "max_slowdown", "fail_on_newly_answered"])]
+    pub completion_diff: bool,
     #[command(flatten)]
     pub baseline: BaselineArgs,
     /// The `warpspec` binary to test [default: this checkout's target/release/warpspec]
@@ -2935,6 +2958,10 @@ fn timing_failures(
 /// What became of one model's engine and answer
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Coverage {
+    Wider {
+        from: completion::Words,
+        to: completion::Words,
+    },
     /// Both binaries ran on the JIT and gave the same answer summary
     Kept,
     /// Only the candidate runs it on the JIT (and matched the baseline's answer when it had one)
@@ -2985,7 +3012,8 @@ impl Coverage {
             Self::AnsweredAfterTimeout => !args.corpus,
             Self::MutualTimeout => true,
             Self::NewlyAnswered { .. } => args.fail_on_newly_answered,
-            Self::AnswerMismatch { .. }
+            Self::Wider { .. }
+            | Self::AnswerMismatch { .. }
             | Self::AnswerLost { .. }
             | Self::Faulted { .. }
             | Self::Lost(_)
@@ -2994,86 +3022,13 @@ impl Coverage {
     }
 }
 
-/// Compares which engine answered and whether both answers agree
-pub fn coverage(round: &Pair<Observed>, exception: Option<&str>) -> Coverage {
-    if let (Some(base_ans), Some(cand_ans)) = (round.baseline.answer(), round.candidate.answer()) {
-        let base_summary = base_ans.summary();
-        let cand_summary = cand_ans.summary();
-        if base_summary != cand_summary {
-            return Coverage::AnswerMismatch {
-                baseline_engine: round.baseline.engine(),
-                baseline: Box::new(base_summary),
-                candidate_engine: round.candidate.engine(),
-                candidate: Box::new(cand_summary),
-            };
-        }
-    }
-
-    match (&round.baseline, &round.candidate) {
-        (Observed::Jit(_), Observed::Jit(_)) => Coverage::Kept,
-        (Observed::Jit(_), other) => {
-            let now = other.engine();
-            match exception {
-                Some(why) if excused(exception, &now) => Coverage::Excused(why.to_owned()),
-                _ => Coverage::Lost(now),
-            }
-        }
-        (Observed::Stopped(stop), cand) => match cand {
-            Observed::Jit(run) => Coverage::NewlyAnswered {
-                was: stop.clone(),
-                engine: EngineOutcome::Ran(CpuEngine::Jit),
-                answer: Box::new(run.answer.summary()),
-            },
-            Observed::OtherEngine { engine, answer } => Coverage::NewlyAnswered {
-                was: stop.clone(),
-                engine: EngineOutcome::Ran(*engine),
-                answer: Box::new(answer.summary()),
-            },
-            Observed::Settled(answer) => Coverage::NewlyAnswered {
-                was: stop.clone(),
-                engine: EngineOutcome::Settled,
-                answer: Box::new(answer.summary()),
-            },
-            Observed::Stopped(_) => Coverage::BothStopped,
-            Observed::TimedOut | Observed::Faulted(_) => Coverage::Faulted {
-                was: stop.clone(),
-                now: cand.engine(),
-            },
-        },
-        (Observed::OtherEngine { .. } | Observed::Settled(_), Observed::Jit(_)) => Coverage::Gained,
-        (Observed::TimedOut, Observed::TimedOut) => Coverage::MutualTimeout,
-        (
-            Observed::TimedOut,
-            Observed::Jit(_) | Observed::OtherEngine { .. } | Observed::Settled(_),
-        ) => Coverage::AnsweredAfterTimeout,
-        (Observed::TimedOut, Observed::Stopped(_) | Observed::Faulted(_)) => {
-            Coverage::Unknown(EngineOutcome::TimedOut)
-        }
-        (Observed::Faulted(why), _) => Coverage::Unknown(EngineOutcome::Faulted(why.clone())),
-        (
-            Observed::OtherEngine { .. } | Observed::Settled(_),
-            Observed::OtherEngine { .. } | Observed::Settled(_),
-        ) => Coverage::OffJit,
-        (
-            base @ (Observed::OtherEngine { .. } | Observed::Settled(_)),
-            cand @ (Observed::Stopped(_) | Observed::TimedOut | Observed::Faulted(_)),
-        ) => {
-            let answer = base
-                .answer()
-                .expect("OtherEngine and Settled always carry an answer");
-            Coverage::AnswerLost {
-                baseline_engine: base.engine(),
-                baseline: Box::new(answer.summary()),
-                now: cand.engine(),
-            }
-        }
-    }
-}
-
 /// Runs a manifest with both binaries and lists engine losses, answer mismatches and newly
 /// answered models
 pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     let root = root.path();
+    if args.completion_diff {
+        return completion::panel(root, args);
+    }
     let CoverageInputs { models, exceptions } = CoverageInputs::load(root, &args)?;
     let baseline = args.baseline.clone().pin()?;
     let candidate = candidate_bin(root, args.candidate.clone())?;
@@ -3140,6 +3095,7 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     );
     let mut failed = 0;
     let mut timings = Vec::new();
+    let mut wider = 0usize;
     for (cfg, round) in &found {
         let exception = exceptions.get(*cfg).map(String::as_str);
         println!(
@@ -3150,6 +3106,10 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
         let outcome = coverage(round, exception);
         failed += usize::from(outcome.is_failure(&args));
         match outcome {
+            Coverage::Wider { from, to } => {
+                wider += 1;
+                println!("WIDER {cfg}: {from} -> {to} words");
+            }
             Coverage::Kept => {
                 let (Observed::Jit(base), Observed::Jit(candidate)) =
                     (&round.baseline, &round.candidate)
@@ -3239,6 +3199,7 @@ pub fn jit_coverage(root: &RepoRoot, args: JitCoverageArgs) -> Result<()> {
     println!("ENGINE_TOTALS baseline: {}", totals(|r| &r.baseline));
     println!("ENGINE_TOTALS candidate: {}", totals(|r| &r.candidate));
     let kept = timings.len();
+    println!("Wider compiled models: {wider}");
     failed += timing_failures(timings, args.min_baseline_s, args.max_slowdown);
     println!(
         "{} models: {kept} kept the JIT, {gained} gained it, {newly_answered} newly answered, {off_jit} agreed off JIT, {both_stopped} both stopped, {excused} allowed off it, {mismatched} mismatched, {answer_lost} answer lost, {faulted} faulted, {lost} lost, {unknown} unknown, {mutual_timeouts} mutual timeouts, {answered_after_timeout} answered after baseline timeout",
