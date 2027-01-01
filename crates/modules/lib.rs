@@ -6,7 +6,7 @@
 )]
 
 //! The TLA+ modules warpspec builds in, so specs that extend CommunityModules, TLC's extra
-//! modules or the TLAPS proof modules check without `--lib`. The generator (`warpspec-gen`)
+//! modules or the TLAPS proof modules check without `--lib`. A check
 //! and `warpspec sany` add them to their search path with [`add_to`], so both find the same
 //! ones
 //!
@@ -102,7 +102,7 @@ pub enum Standard {
     /// SANY's own, as `tla2tools.jar` ships it, so a spec checks as SANY checks it: under
     /// SANY's `Bags`, `Assert` is not in scope
     Sany,
-    /// The copies built in here, which the generator evaluates
+    /// The copies built in here, which a check evaluates
     Generator,
 }
 
