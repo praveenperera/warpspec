@@ -60,8 +60,9 @@ model lacks a passing or a failing configuration. Set `JOBS` to change how many 
 an intended change, `--record` rewrites the receipts.
 
 `cargo test --test protocol_models` checks twelve of the baselines and thirty of the faults with
-WarpSpec. The [Lean workflow](../.github/workflows/lean.yml) checks each proof. Neither runs these
-two scripts, and no workflow runs TLC on the models.
+WarpSpec. The [Lean workflow](../.github/workflows/lean.yml) runs `check-proofs.sh`, requires every
+proof file to be in its audit and replays the symmetry witnesses. No workflow runs
+`check-models.sh`, so run it yourself after changing a model.
 
 WarpSpec 0.4.0's interpreter on one thread gave the same exit code, invariant and counts as TLC on
 every row of the receipts.
@@ -73,8 +74,8 @@ every row of the receipts.
 3. Name the code it follows, its bounds and what it leaves out in the directory's README.
 4. Add a row to the table above.
 
-Keep each Lean file free of imports from another directory, as the workflow checks files one at a
-time.
+Add each new Lean file to `formal/lakefile.toml` and `formal/CheckAxioms.lean`. The workflow fails
+if the audit misses one.
 
 ## Limits
 
