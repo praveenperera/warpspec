@@ -3,9 +3,10 @@
 //! soundness bug the sound verdict, where TLC's known-wrong verdict always fails
 
 use crate::{
-    util::{self, Counts, Evaluation, ManifestModel, Waited},
+    util::{self, Evaluation, ManifestModel, Waited},
     verify::{
         Oracle, Outcome, Source,
+        checked::{Answer, Checked},
         expected::{Agrees, Basis, Expected, Failure, Judgment, Observed},
         sweep::{self, SweepAnswer},
     },
@@ -13,48 +14,35 @@ use crate::{
 use color_eyre::eyre::{Result, ensure, eyre};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
+use warpspec_abi::{StopKind, wire::StopTag};
 
-/// One `warpspec check --json` run: its exit code and report, with TLC's recorded evaluation
-/// error, which pins the exit an evaluation error must have
+/// One fixture's check, with TLC's recorded evaluation error, which pins the kind and exit an
+/// evaluation error must have
 #[derive(Clone, Copy, Debug)]
 struct Reported<'a> {
     evaluation: Option<Evaluation>,
-    code: i32,
-    report: &'a Value,
+    checked: &'a Checked,
 }
 
 impl Agrees<Reported<'_>> for SweepAnswer {
     fn agrees(&self, r: &Reported<'_>) -> bool {
-        agrees(&self.outcome, r.evaluation, r.code, r.report)
-            && self
-                .counts
-                .is_none_or(|c| report_counts(r.report) == Some(c))
+        agrees(&self.outcome, r.evaluation, r.checked)
+            && self.counts.is_none_or(|c| r.checked.counts == Some(c))
     }
 }
 
-/// The totals a report closes with, as TLC's: tier 0's at the failure that stopped the
-/// search, else the search's own
-fn report_counts(v: &Value) -> Option<Counts> {
-    let s = if v["stopped_bfs"].is_object() {
-        &v["stopped_bfs"]
-    } else {
-        &v["stats"]
-    };
-    Some(Counts {
-        distinct: s["distinct"].as_u64()?,
-        generated: s["generated"].as_u64()?,
-        depth: s["depth"].as_u64()?,
-    })
-}
-
 /// What a fixture's check must report: the sweep's expected result for its manifest entry,
-/// where TLC rejecting the cfg is an answer too, since `warpspec check` reports that rejection
-/// as TLC does while the generated sweep checker never sees it
+/// where TLC rejecting the cfg is an answer too, which the sweep has no model to check for
 fn expected(model: &ManifestModel, result: &str) -> Result<Expected<SweepAnswer>> {
     let tlc = Oracle {
         outcome: Outcome::from_result(result, model.counts),
         source: Source::Manifest,
     };
+    ensure!(
+        tlc.outcome != Outcome::Success(None),
+        "{}: a success needs TLC's counts",
+        model.cfg_path
+    );
     Ok(match sweep::expected(&tlc, model)? {
         Expected::Unjudged => Expected::MatchTlc(SweepAnswer {
             outcome: tlc.outcome,
@@ -64,62 +52,25 @@ fn expected(model: &ManifestModel, result: &str) -> Result<Expected<SweepAnswer>
     })
 }
 
-fn agrees(expected: &Outcome, evaluation: Option<Evaluation>, code: i32, v: &Value) -> bool {
-    if let Some(recorded) = evaluation {
-        let (kind, exit) = match recorded {
-            Evaluation::NextEvaluation(exit) => ("next_evaluation", exit),
-            Evaluation::InitEvaluation(exit) => ("init_evaluation", exit),
-        };
-        return matches!(expected, Outcome::EvaluationError(None))
-            && v["result"] == "error"
-            && v["error"]["kind"] == kind
-            && code == exit as i32;
-    }
-    let violation = |exit, kind: Option<&str>, name: Option<&str>| {
-        code == exit
-            && v["result"] == "violation"
-            && v["violation"].is_object()
-            && v["violation"]["kind"] == kind.map_or(Value::Null, Value::from)
-            && name.is_none_or(|n| v["violation"]["property"] == n)
-    };
-    match expected {
-        Outcome::Success(Some(c)) => {
-            code == 0
-                && v["result"] == "ok"
-                && v["stats"]["distinct"] == c.distinct
-                && v["stats"]["generated"] == c.generated
-                && v["stats"]["depth"] == c.depth
+fn agrees(expected: &Outcome, evaluation: Option<Evaluation>, got: &Checked) -> bool {
+    match (expected, evaluation, &got.answer) {
+        (Outcome::EvaluationError(None), Some(recorded), Answer::Evaluation(failure)) => {
+            let (kind, exit) = match recorded {
+                Evaluation::NextEvaluation(exit) => ("next_evaluation", exit),
+                Evaluation::InitEvaluation(exit) => ("init_evaluation", exit),
+            };
+            failure.kind == kind && got.exit == exit as i32
         }
-        Outcome::Deadlock => code == 11 && v["result"] == "deadlock",
-        Outcome::EvaluationError(name) => {
-            let err = &v["error"];
-            v["result"] == "error"
-                && name
-                    .as_ref()
-                    .is_none_or(|n| err["kind"] == "evaluation" && err["invariant"] == *n)
-                && match err["kind"].as_str() {
-                    Some("evaluation") => code == 76,
-                    Some("encoding_overflow")
-                        if err["invariant"].as_str().is_some_and(|s| !s.is_empty()) =>
-                    {
-                        code == 76
-                    }
-                    Some("encoding_overflow" | "view_evaluation") => code == 75,
-                    Some("liveness_evaluation") => code == 255,
-                    _ => false,
-                }
+        (_, Some(_), _) => false,
+        // an error in `Init` or `Next` has no exit of its own, so its fixture must record one
+        (Outcome::EvaluationError(_), None, Answer::Evaluation(failure)) => {
+            matches!(failure.kind.as_str(), "evaluation" | "liveness_evaluation")
+                && expected.given_by(&got.answer)
         }
-        Outcome::SafetyFailure(name) => violation(12, None, name.as_deref()),
-        Outcome::ActionPropertyFailure(name) => violation(13, Some("action"), name.as_deref()),
-        Outcome::InitialPropertyFailure => violation(13, Some("initial"), None),
-        Outcome::LivenessFailure(name) => violation(13, Some("temporal"), name.as_deref()),
-        Outcome::Other(kind) => {
-            kind == "config error"
-                && code == 151
-                && v["result"] == "stopped"
-                && v["error"]["kind"] == "config"
+        (Outcome::Other(kind), None, Answer::Stopped { tag, .. }) => {
+            kind == "config error" && *tag == StopTag::Kind(StopKind::Config)
         }
-        Outcome::Success(None) => false,
+        (_, None, answer) => expected.given_by(answer),
     }
 }
 
@@ -181,11 +132,11 @@ pub(crate) fn run(root: &Path, bin: &Path, flags: &[String]) -> Result<()> {
                 .entry(("cpu".into(), "no gpu_ineligible".into()))
                 .or_insert(0) += 1;
         }
-        let judged = out.status.code().map(|code| {
+        let checked = Checked::of(&out);
+        let judged = checked.as_ref().ok().map(|checked| {
             expected.judge(&Observed::Answer(Reported {
                 evaluation: model.evaluation,
-                code,
-                report: &report,
+                checked,
             }))
         });
         let ok = judged.is_some_and(Judgment::is_verified);
@@ -200,11 +151,12 @@ pub(crate) fn run(root: &Path, bin: &Path, flags: &[String]) -> Result<()> {
                 println!("SOUND {} (TLC's verdict is wrong: {bug})", model.cfg_path);
             }
             other => {
-                let why = match other {
-                    Some(Judgment::Failed(Failure::KnownWrongTlc(bug))) => {
+                let why = match (other, &checked) {
+                    (Some(Judgment::Failed(Failure::KnownWrongTlc(bug))), _) => {
                         format!(" (TLC's known-wrong answer, {bug})")
                     }
-                    _ => String::new(),
+                    (_, Err(why)) => format!(" ({why})"),
+                    (_, Ok(_)) => String::new(),
                 };
                 eprintln!(
                     "MISMATCH {} expected {}{why}, got {} {}",
@@ -244,13 +196,11 @@ mod tests {
     fn verdicts_require_matching_exits_properties_and_counts() {
         let action = Outcome::from_result("action property failure: Step", None);
         let v = json!({"result":"violation","violation":{"kind":"action","property":"Step"}});
-        assert!(agrees(&action, None, 13, &v));
-        assert!(!agrees(&action, None, 12, &v));
+        assert!(agrees(&action, None, &checked(13, &v)));
         assert!(!agrees(
             &Outcome::from_result("action property failure: Next", None),
             None,
-            13,
-            &v
+            &checked(13, &v)
         ));
         let success = Outcome::Success(Some(util::Counts {
             distinct: 1,
@@ -258,28 +208,28 @@ mod tests {
             depth: 1,
         }));
         let v = json!({"result":"ok","stats":{"distinct":1,"generated":2,"depth":1}});
-        assert!(agrees(&success, None, 0, &v));
-        assert!(!agrees(
-            &success,
-            None,
-            0,
-            &json!({"result":"ok","stats":{"distinct":1,"generated":2,"depth":2}})
-        ));
+        assert!(agrees(&success, None, &checked(0, &v)));
+        let deeper = json!({"result":"ok","stats":{"distinct":1,"generated":2,"depth":2}});
+        assert!(!agrees(&success, None, &checked(0, &deeper)));
         let next = Outcome::EvaluationError(None);
         let report = json!({"result":"error","error":{"kind":"next_evaluation"}});
         let recorded = Some(Evaluation::NextEvaluation(util::EvaluationExit::General));
-        assert!(agrees(&next, recorded, 255, &report));
-        assert!(!agrees(&next, recorded, 75, &report));
-        assert!(!agrees(&next, None, 255, &report));
-        assert!(!agrees(&next, None, 75, &report));
+        assert!(agrees(&next, recorded, &checked(255, &report)));
+        assert!(!agrees(&next, recorded, &checked(75, &report)));
+        assert!(!agrees(&next, None, &checked(255, &report)));
+        assert!(!agrees(&next, None, &checked(75, &report)));
         let config = Outcome::from_result("config error", None);
-        assert!(agrees(
-            &config,
-            None,
-            151,
-            &json!({"result":"stopped","error":{"kind":"config"}})
-        ));
-        assert!(!agrees(&config, None, 1, &Value::Null));
+        let rejected = json!({"result":"stopped","error":{"kind":"config"}});
+        assert!(agrees(&config, None, &checked(151, &rejected)));
+        let spec = json!({"result":"stopped","error":{"kind":"spec"}});
+        assert!(!agrees(&config, None, &checked(150, &spec)));
+    }
+
+    /// The answer in `report`, printed by a process that exited `exit`
+    fn checked(exit: i32, report: &Value) -> Checked {
+        let mut report = report.clone();
+        report["exit_code"] = json!(exit);
+        Checked::parse(exit, &report.to_string()).unwrap()
     }
 
     fn fixture(cfg: &str, sound: Option<&str>) -> ManifestModel {
@@ -291,7 +241,7 @@ mod tests {
             result: None,
             evaluation: None,
             untraced: None,
-            counts: Some(Counts {
+            counts: Some(util::Counts {
                 distinct: 2,
                 generated: 5,
                 depth: 2,
@@ -301,11 +251,10 @@ mod tests {
         }
     }
 
-    fn judged(e: &Expected<SweepAnswer>, code: i32, report: &Value) -> Judgment {
+    fn judged(e: &Expected<SweepAnswer>, exit: i32, report: &Value) -> Judgment {
         e.judge(&Observed::Answer(Reported {
             evaluation: None,
-            code,
-            report,
+            checked: &checked(exit, report),
         }))
     }
 
@@ -336,7 +285,8 @@ mod tests {
         let rejected = expected(&fixture("specs/regress/Bad.cfg", None), "config error").unwrap();
         let stop = json!({"result": "stopped", "error": {"kind": "config"}});
         assert!(judged(&rejected, 151, &stop).is_verified());
-        assert!(!judged(&rejected, 1, &stop).is_verified());
+        let usage = json!({"result": "stopped", "error": {"kind": "usage"}});
+        assert!(!judged(&rejected, 1, &usage).is_verified());
     }
 
     #[test]

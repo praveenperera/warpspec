@@ -2,10 +2,14 @@
 
 use std::fs;
 
+use serde_json::json;
+
 use xtask::util::{Catalog, Counts, ManifestModel, load_manifest, py_splitlines, slug, tail_lines};
+use xtask::verify::checked::{Answer, Checked};
+use xtask::verify::conformance::Engine;
 use xtask::verify::expected::Expected;
-use xtask::verify::sweep::{SweepAnswer, expected, expected_unrun, judge};
-use xtask::verify::{Agreement, Got, Oracle, Outcome, Source, parse_run, tlc_log_outcome};
+use xtask::verify::sweep::{Scope, SweepAnswer, expected, judge};
+use xtask::verify::{Oracle, Outcome, Source, tlc_log_outcome};
 
 fn counts(d: u64, g: u64, depth: u64) -> Counts {
     Counts {
@@ -125,151 +129,176 @@ fn outcomes_parse_from_manifest_results_and_expected_columns() {
     );
 }
 
+/// The run whose report is `report`, from a process that exited `exit`
+fn checked(exit: i32, mut report: serde_json::Value) -> Checked {
+    report["exit_code"] = exit.into();
+    Checked::parse(exit, &report.to_string()).unwrap()
+}
+
+fn passed(d: u64, g: u64, depth: u64) -> Checked {
+    checked(
+        0,
+        json!({"result": "ok", "stats": {"distinct": d, "generated": g, "depth": depth}}),
+    )
+}
+
+/// A violation found in a search that counted `c`
+fn violated(exit: i32, kind: Option<&str>, name: &str, c: Counts) -> Checked {
+    checked(
+        exit,
+        json!({
+            "result": "violation",
+            "violation": {"kind": kind, "property": name},
+            "stats": {"distinct": c.distinct, "generated": c.generated, "depth": c.depth},
+        }),
+    )
+}
+
+fn invariant(name: &str) -> Checked {
+    violated(12, None, name, counts(1, 1, 1))
+}
+
+fn evaluation(exit: i32, kind: &str, invariant: Option<&str>) -> Checked {
+    checked(
+        exit,
+        json!({"result": "error", "error": {"kind": kind, "invariant": invariant}}),
+    )
+}
+
 #[test]
-fn evaluation_errors_match_overflows_and_named_invariants() {
+fn evaluation_errors_need_the_named_invariant() {
     let unnamed = Outcome::EvaluationError(None);
-    assert_eq!(
-        unnamed.compare(&Got::Error("encoding overflow".into())),
-        Agreement::OutcomeOnly
-    );
-    assert_eq!(
-        unnamed.compare(&Got::Error("error evaluating invariant Inv".into())),
-        Agreement::OutcomeOnly
-    );
-    assert_eq!(
-        unnamed.compare(&Got::Error("encoding overflow in invariant Inv".into())),
-        Agreement::Disagrees
-    );
-    assert_eq!(
-        unnamed.compare(&Got::Success(counts(1, 1, 1))),
-        Agreement::Disagrees
-    );
+    assert!(!unnamed.is_exact());
+    for run in [
+        evaluation(76, "evaluation", Some("Inv")),
+        evaluation(75, "next_evaluation", None),
+        evaluation(255, "liveness_evaluation", None),
+    ] {
+        assert!(unnamed.given_by(&run.answer), "{run:?}");
+    }
+    assert!(!unnamed.given_by(&passed(1, 1, 1).answer));
+    assert!(!unnamed.given_by(&invariant("Inv").answer));
     let named = Outcome::EvaluationError(Some("Inv".into()));
-    assert_eq!(
-        named.compare(&Got::Error("error evaluating invariant Inv".into())),
-        Agreement::Exact
-    );
-    assert_eq!(
-        named.compare(&Got::Error("error evaluating invariant Other".into())),
-        Agreement::Disagrees
-    );
+    assert!(named.is_exact());
+    assert!(named.given_by(&evaluation(76, "evaluation", Some("Inv")).answer));
+    assert!(!named.given_by(&evaluation(76, "evaluation", Some("Other")).answer));
+    assert!(!named.given_by(&evaluation(75, "next_evaluation", None).answer));
 }
 
 #[test]
 fn safety_failures_need_the_named_invariant_and_nothing_else() {
     let named = Outcome::SafetyFailure(Some("AC1".into()));
-    assert_eq!(
-        named.compare(&Got::Error("invariant violated: AC1".into())),
-        Agreement::Exact
-    );
-    assert_eq!(
-        named.compare(&Got::Error("invariant violated: AC2".into())),
-        Agreement::Disagrees
-    );
+    assert!(named.is_exact());
+    assert!(named.given_by(&invariant("AC1").answer));
+    assert!(!named.given_by(&invariant("AC2").answer));
     let unnamed = Outcome::SafetyFailure(None);
-    assert_eq!(
-        unnamed.compare(&Got::Error("invariant violated: X".into())),
-        Agreement::OutcomeOnly
+    assert!(!unnamed.is_exact());
+    assert!(unnamed.given_by(&invariant("X").answer));
+    // a full table is no verdict
+    let full = checked(
+        1,
+        json!({"result": "stopped", "error": {"kind": "capacity", "message": "table full"}}),
     );
-    // a capacity error beside the violation is no verdict
+    assert!(!unnamed.given_by(&full.answer));
+    let deadlock = checked(11, json!({"result": "deadlock"}));
+    assert!(Outcome::Deadlock.given_by(&deadlock.answer));
+    assert!(!unnamed.given_by(&deadlock.answer));
+}
+
+#[test]
+fn sweep_check_judges_each_answer_against_tlcs() {
+    let verdict = |tlc: Outcome, got: Checked, scope: Scope| {
+        // ordinary TLC parity, which a model without a soundResult expects
+        let want = Expected::MatchTlc(SweepAnswer {
+            outcome: tlc.clone(),
+            counts: None,
+        });
+        judge(&want, &tlc, got, scope).to_string()
+    };
+    let c = counts(5, 9, 3);
+    let success = |c| Outcome::Success(Some(c));
+    assert_eq!(verdict(success(c), passed(5, 9, 3), Scope::Full), "PASS");
     assert_eq!(
-        unnamed.compare(&Got::Error("invariant violated: X, table full".into())),
-        Agreement::Disagrees
+        verdict(success(counts(5, 9, 4)), passed(5, 9, 3), Scope::Full),
+        "FAIL"
     );
     assert_eq!(
-        Outcome::Deadlock.compare(&Got::Error("deadlock".into())),
-        Agreement::OutcomeOnly
+        verdict(Outcome::Success(None), passed(5, 9, 3), Scope::SafetyOnly),
+        "PASS (outcome only) (safety only)"
+    );
+    let live = Outcome::LivenessFailure(Some("Live".into()));
+    assert_eq!(
+        verdict(live.clone(), passed(5, 9, 3), Scope::SafetyOnly),
+        "SAFETY ONLY (TLC: liveness failure: Live)"
+    );
+    assert_eq!(
+        verdict(live.clone(), invariant("Inv"), Scope::SafetyOnly),
+        "FAIL"
+    );
+    let temporal = violated(13, Some("temporal"), "Live", c);
+    assert_eq!(verdict(live.clone(), temporal, Scope::Full), "PASS");
+    let other = violated(13, Some("temporal"), "Other", c);
+    assert_eq!(verdict(live.clone(), other, Scope::Full), "FAIL");
+    let action = violated(13, Some("action"), "Live", c);
+    assert_eq!(verdict(live, action, Scope::Full), "FAIL");
+    assert_eq!(
+        verdict(
+            Outcome::ActionPropertyFailure(Some("NoStep".into())),
+            violated(13, Some("action"), "NoStep", c),
+            Scope::Full
+        ),
+        "PASS"
+    );
+    assert_eq!(
+        verdict(
+            Outcome::InitialPropertyFailure,
+            violated(13, Some("initial"), "Start", c),
+            Scope::Full
+        ),
+        "PASS (outcome only)"
+    );
+    assert_eq!(
+        verdict(
+            Outcome::EvaluationError(None),
+            evaluation(75, "next_evaluation", None),
+            Scope::Full
+        ),
+        "PASS (outcome only)"
+    );
+    assert_eq!(
+        verdict(
+            Outcome::SafetyFailure(Some("AC1".into())),
+            invariant("AC1"),
+            Scope::Full
+        ),
+        "PASS"
     );
 }
 
 #[test]
-fn sweep_check_judges_rows_as_the_python_script_did() {
-    let manifest = |o: Outcome| Oracle {
-        outcome: o,
+fn an_oracle_describes_its_verdict_and_log() {
+    let manifest = |outcome: Outcome| Oracle {
+        outcome,
         source: Source::Manifest,
     };
-    let log = |o: Outcome| Oracle {
-        outcome: o,
+    let log = |outcome: Outcome| Oracle {
+        outcome,
         source: Source::Log("x-w1.log".into()),
     };
-    // ordinary TLC parity, which a model without a soundResult expects
-    let judge = |oracle: &Oracle, got: &Got, safety_only: bool| {
-        let want = Expected::MatchTlc(SweepAnswer {
-            outcome: oracle.outcome.clone(),
-            counts: None,
-        });
-        judge(&want, oracle, got, None, safety_only)
-    };
-    let ok = Got::Success(counts(5, 9, 3));
-    assert_eq!(
-        judge(
-            &manifest(Outcome::Success(Some(counts(5, 9, 3)))),
-            &ok,
-            false
-        ),
-        ("success 5/9/3".into(), "PASS".into())
-    );
-    assert_eq!(
-        judge(&log(Outcome::Success(Some(counts(5, 9, 4)))), &ok, false),
-        ("success 5/9/4 [x-w1.log]".into(), "FAIL".into())
-    );
-    assert_eq!(
-        judge(&manifest(Outcome::Success(None)), &ok, true),
+    for (oracle, text) in [
+        (manifest(Outcome::Success(None)), "success ?/?/?"),
+        (manifest(Outcome::Other(String::new())), "?"),
         (
-            "success ?/?/?".into(),
-            "PASS (outcome only) (safety only)".into()
-        )
-    );
-    assert_eq!(
-        judge(&manifest(Outcome::LivenessFailure(None)), &ok, true),
-        (
-            "liveness failure".into(),
-            "SAFETY ONLY (TLC: liveness failure)".into()
-        )
-    );
-    assert_eq!(
-        judge(
-            &log(Outcome::LivenessFailure(Some("Live".into()))),
-            &Got::Error("liveness violated: Live".into()),
-            false
-        ),
-        ("liveness failure: Live [x-w1.log]".into(), "PASS".into())
-    );
-    assert_eq!(
-        judge(
-            &log(Outcome::ActionPropertyFailure(Some("NoStep".into()))),
-            &Got::Error("action property violated: NoStep".into()),
-            false
+            log(Outcome::Success(Some(counts(1, 2, 3)))),
+            "success 1/2/3 [x-w1.log]",
         ),
         (
-            "action property failure: NoStep [x-w1.log]".into(),
-            "PASS".into()
-        )
-    );
-    assert_eq!(
-        judge(
-            &manifest(Outcome::EvaluationError(None)),
-            &Got::Error("encoding overflow".into()),
-            false
+            log(Outcome::SafetyFailure(Some("AC1".into()))),
+            "safety failure: AC1 [x-w1.log]",
         ),
-        ("evaluation error".into(), "PASS (outcome only)".into())
-    );
-    assert_eq!(
-        judge(
-            &log(Outcome::SafetyFailure(Some("AC1".into()))),
-            &Got::Error("invariant violated: AC1".into()),
-            false
-        ),
-        ("safety failure: AC1 [x-w1.log]".into(), "PASS".into())
-    );
-    assert_eq!(
-        expected_unrun(&manifest(Outcome::Other(String::new()))),
-        "?"
-    );
-    assert_eq!(
-        expected_unrun(&log(Outcome::Success(Some(counts(1, 2, 3))))),
-        "success 1/2/3 [x-w1.log]"
-    );
+    ] {
+        assert_eq!(oracle.described(), text);
+    }
 }
 
 #[test]
@@ -320,30 +349,64 @@ fn tlc_logs_give_the_verdict_or_none() {
 }
 
 #[test]
-fn host_runs_parse_into_counts_or_errors() {
-    let fault = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","reason":"fault","message":"checker error: deadlock"}}"#;
-    assert!(parse_run(false, fault, fault, 120).is_err());
-    assert!(parse_run(false, "", "fault: checker error: deadlock", 120).is_err());
-    assert!(parse_run(false, "", "runner:fault: checker error: deadlock", 120).is_err());
-    let (got, _) = parse_run(
-        true,
-        r#"{"distinct": 3, "generated_all": 8, "depth": 2, "seconds": 0.5}"#,
-        "",
-        120,
-    )
-    .unwrap();
-    assert_eq!(got, Got::Success(counts(3, 8, 2)));
-    let (got, _) = parse_run(
-        false,
-        "",
-        "\x1b[31mError:\x1b[0m checker error: invariant violated: Inv\n",
-        120,
-    )
-    .unwrap();
-    assert_eq!(got, Got::Error("invariant violated: Inv".into()));
-    let (got, _) = parse_run(false, "", "thread main panicked\nat line 4\n", 10).unwrap();
-    assert_eq!(got.to_string(), "crash:  at line 4");
-    assert!(parse_run(true, "not json", "", 120).is_err());
+fn reports_parse_into_answers_or_are_refused() {
+    let pass = json!({"result": "ok", "exit_code": 0, "cpu_backend": "jit",
+        "stats": {"distinct": 3, "generated": 8, "depth": 2}});
+    let run = Checked::parse(0, &pass.to_string()).unwrap();
+    assert_eq!(run.answer, Answer::Success(counts(3, 8, 2)));
+    assert_eq!(run.answer.to_string(), "success 3/8/2");
+    // an answer another engine gave is no evidence about the one asked for
+    run.answered_by(Engine::Jit).unwrap();
+    let err = run.answered_by(Engine::Rustc).unwrap_err().to_string();
+    assert_eq!(err, "rustc was asked for, jit answered");
+
+    // the totals TLC closes with are tier 0's at the failure that stopped the search
+    let stopped_early = json!({"result": "violation", "exit_code": 12,
+        "violation": {"property": "Inv"},
+        "stats": {"distinct": 9, "generated": 9, "depth": 9},
+        "stopped_bfs": {"distinct": 4, "generated": 5, "depth": 2}});
+    let run = Checked::parse(12, &stopped_early.to_string()).unwrap();
+    assert_eq!(run.answer, Answer::Invariant("Inv".into()));
+    assert_eq!(run.counts, Some(counts(4, 5, 2)));
+
+    for (exit, report, why) in [
+        (0, json!("not a report"), "malformed"),
+        (1, pass.clone(), "names exit code 0, the process exited 1"),
+        (
+            0,
+            json!({"result": "ok", "exit_code": 0}),
+            "a pass without its counts",
+        ),
+        (
+            0,
+            json!({"result": "deadlock", "exit_code": 0}),
+            "with exit 0",
+        ),
+        (
+            12,
+            json!({"result": "violation", "exit_code": 12}),
+            "a violation without its property",
+        ),
+        (
+            1,
+            json!({"result": "stopped", "exit_code": 1,
+                "error": {"kind": "runner", "reason": "fault", "message": "bad envelope"}}),
+            "runner fault: bad envelope",
+        ),
+        (
+            1,
+            json!({"result": "stopped", "exit_code": 1, "error": {"kind": "mystery"}}),
+            "unknown stop mystery",
+        ),
+        (
+            0,
+            json!({"result": "paused", "exit_code": 0}),
+            "no verdict of an exhaustive check",
+        ),
+    ] {
+        let err = Checked::parse(exit, &report.to_string()).unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+    }
 }
 
 #[test]
@@ -380,60 +443,53 @@ fn sweep_check_marks_sound_results_and_fails_tlcs_known_wrong_ones() {
     )
     .unwrap();
     let models = load_manifest(dir.path(), &man).unwrap();
-    let verdict = |m: &ManifestModel, got: &Got, summary: Option<Counts>| {
+    let verdict = |m: &ManifestModel, got: &Checked| {
         let oracle = Oracle {
             outcome: Outcome::from_result(m.result.as_deref().unwrap(), m.counts),
             source: Source::Manifest,
         };
         let want = expected(&oracle, m).map_err(|e| e.to_string())?;
-        Ok::<_, String>(judge(&want, &oracle, got, summary, false).1)
+        Ok::<_, String>(judge(&want, &oracle.outcome, got.clone(), Scope::Full).to_string())
     };
-    let violated = Got::Error("liveness violated: Prop".into());
+    let live = |c| violated(13, Some("temporal"), "Prop", c);
     assert_eq!(
-        verdict(&models[0], &violated, Some(counts(2, 5, 2))).unwrap(),
+        verdict(&models[0], &live(counts(2, 5, 2))).unwrap(),
         "SOUND (TLC: success 2/5/2)"
     );
     // the counts of the search are TLC's whatever the verdict
     assert_eq!(
-        verdict(&models[0], &violated, Some(counts(400, 500, 600))).unwrap(),
+        verdict(&models[0], &live(counts(400, 500, 600))).unwrap(),
         "FAIL"
     );
-    assert_eq!(verdict(&models[0], &violated, None).unwrap(), "FAIL");
     // TLC's own verdict is known to be wrong, so it never passes
-    let ok = Got::Success(counts(2, 5, 2));
     assert_eq!(
-        verdict(&models[0], &ok, Some(counts(2, 5, 2))).unwrap(),
+        verdict(&models[0], &passed(2, 5, 2)).unwrap(),
         "FAIL (TLC's known-wrong answer, symmetry_liveness)"
     );
-    let fair = Got::Success(counts(4, 8, 3));
     assert_eq!(
-        verdict(&models[1], &fair, Some(counts(4, 8, 3))).unwrap(),
+        verdict(&models[1], &passed(4, 8, 3)).unwrap(),
         "SOUND (TLC: liveness failure: Prop)"
     );
     assert_eq!(
-        verdict(&models[1], &violated, Some(counts(4, 8, 3))).unwrap(),
+        verdict(&models[1], &live(counts(4, 8, 3))).unwrap(),
         "FAIL (TLC's known-wrong answer, symmetry_liveness)"
     );
-    let off = Got::Success(counts(4, 9, 3));
-    assert_eq!(
-        verdict(&models[1], &off, Some(counts(4, 9, 3))).unwrap(),
-        "FAIL"
-    );
+    assert_eq!(verdict(&models[1], &passed(4, 9, 3)).unwrap(), "FAIL");
     assert!(
-        verdict(&models[2], &violated, None)
+        verdict(&models[2], &live(counts(1, 1, 1)))
             .unwrap_err()
             .contains("soundResult \"fine\" is not a verdict")
     );
     // a sound answer agrees with TLC on its counts, so a soundResult without all three is an error
     assert_eq!(models[3].counts, None);
     assert!(
-        verdict(&models[3], &fair, Some(counts(4, 8, 3)))
+        verdict(&models[3], &passed(4, 8, 3))
             .unwrap_err()
             .contains("SymFairExit.cfg: a soundResult needs the manifest's distinctStates")
     );
     // a soundResult must name a TLC bug docs/tlc-compatibility.md documents
     assert!(
-        verdict(&models[4], &violated, Some(counts(2, 5, 2)))
+        verdict(&models[4], &live(counts(2, 5, 2)))
             .unwrap_err()
             .contains("no TLC soundness bug")
     );

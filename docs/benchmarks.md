@@ -183,7 +183,7 @@ Before v0.3.0 added the interpreter fallback, `cargo xtask gen sweep` ran the ge
 | Refused at generation | 29 |
 | Generation over 120 s | 9 |
 
-`cargo xtask verify sweep-check` generates each model with its liveness properties enabled and checks them on the CPU, falling back to `--skip-liveness` only for models whose temporal properties the generator refuses. A row whose verdict differs from TLC's but matches the manifest's `soundResult`, a verdict TLC gets wrong, is marked `SOUND (TLC: ...)` and does not count as agreeing, and a row that gives TLC's answer there fails as TLC's known-wrong answer (every `soundResult` must name a TLC soundness bug [docs/tlc-compatibility.md](tlc-compatibility.md) documents): under SYMMETRY TLC checks temporal properties over its orbits, which can miss a violation (`specs/regress/SymEdges.tla`) or report one no behavior has (`SymFairExit.tla`, `SymMutexSFStarve.cfg`), and warpspec checks them over every state. Of the 153 generated configurations, 146 run with liveness enabled and 7 fall back to safety only: MCWriteThroughCache, MCLiveWriteThroughCache and AllocatorImplementation (over 16 MB of generated Rust), DijkstraMutex's `LSpec-model` (ENABLED over a model value), glowingRaccoon's `product` (ENABLED over more than 256 candidates), Barrier (its action property stages past 4,000,000 temporaries), and EWD998, whose state graph passed the liveness pass's memory budget when this sweep ran, before the pass spilled to disk ([Liveness past memory](#liveness-past-memory)).
+In that sweep, `verify sweep-check` built the generated models into test runners instead of running `warpspec check`, as it does now. It checked each model's liveness properties, falling back to `--skip-liveness` only for models whose temporal properties the generator refuses. A row whose verdict differs from TLC's but matches the manifest's `soundResult`, a verdict TLC gets wrong, is marked `SOUND (TLC: ...)` and does not count as agreeing, and a row that gives TLC's answer there fails as TLC's known-wrong answer (every `soundResult` must name a TLC soundness bug [docs/tlc-compatibility.md](tlc-compatibility.md) documents): under SYMMETRY TLC checks temporal properties over its orbits, which can miss a violation (`specs/regress/SymEdges.tla`) or report one no behavior has (`SymFairExit.tla`, `SymMutexSFStarve.cfg`), and warpspec checks them over every state. Of the 153 generated configurations, 146 run with liveness enabled and 7 fall back to safety only: MCWriteThroughCache, MCLiveWriteThroughCache and AllocatorImplementation (over 16 MB of generated Rust), DijkstraMutex's `LSpec-model` (ENABLED over a model value), glowingRaccoon's `product` (ENABLED over more than 256 candidates), Barrier (its action property stages past 4,000,000 temporaries), and EWD998, whose state graph passed the liveness pass's memory budget when this sweep ran, before the pass spilled to disk ([Liveness past memory](#liveness-past-memory)).
 
 The 13 violations, with the invariant or property both report: DieHard, MCDieHarder and MCDieHardest (`NotSolved`), MissionariesAndCannibals (`Solution`), FourQueens and QueensPluscal (`NoSolutions`), MCCheckpointCoordinationFailure (`SafetyInvariant`), StaleShrinkV3Cascade and StaleShrinkV6TooShort (`Safety`), ACP_NB_WRONG_TLC (`AC1`), MC_spanning (`TypeOK`), Tower of Hanoi's `Model_1` (`NotSolved`), and SpecificationRefinement's `bad` (action property). EWD998 runs at `--int-bits 8`. All 42 single-worker TLC counterexample traces (`cargo xtask verify traces`, 13 corpus + 29 trace fixtures) match TLC (41 with identical canonical states, plus MissionariesAndCannibals's alternate shortest path re-verified by TLC).
 
@@ -380,9 +380,9 @@ The [CLI benchmark workflow](../.github/workflows/cli-benchmark.yml) builds the 
 
 A manual run compares the full default suite against v0.4.0 with `--threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate`. It also reports JIT coverage without enforcing it.
 
-### Engine microbenchmarks
+### Search time on a hand-checked pair
 
-`cargo xtask bench cpu TAG` and `cargo xtask bench lm-cpu-suite` time hand-written EWD998 and LamportMutex models inside `warpspec-host`. The `cpu` command requires a run name and writes `results/cpu/<TAG>.json`. Both commands look for `~/.cache/tla-gpu/target-host/release/warpspec-host` unless you supply `--host-bin PATH`. No spec is parsed or compiled, so they measure the search engine alone and cannot show a regression in `warpspec check`.
+`cargo xtask bench cli --baseline PATH --case ewd998 --case lamport-mutex` times `warpspec check` on EWD998 and LamportMutex. The report gives the time inside the search apart from the whole command's, so it shows a slower engine and a slower compile separately, and every run must still give the recorded answer.
 
 Release builds are stripped. To use a profiler or read a backtrace, build with symbols:
 
@@ -400,7 +400,7 @@ cargo xtask gen models --check
 
 For the Hanoi trace, verification copies only `MC.tla`, `MC.cfg`, `Hanoi.tla` and `Bits.tla` from the pinned example into a temporary directory. Running the generator directly in the original directory still fails because it contains the local Java override `Bits.class`.
 
-Both sweep commands use the `warpspec` CLI. Set `SWEEP_GEN` to the release binary or pass `--gen-bin PATH` to each command. To collect new TLC logs, install the TLC and CommunityModules jars first.
+Both sweep commands use the `warpspec` CLI: `gen sweep` runs the generator, and `verify sweep-check` runs `warpspec check` as a user would. To collect new TLC logs, install the TLC and CommunityModules jars first.
 
 ```bash
 cargo fetch-corpus
@@ -409,8 +409,22 @@ export SWEEP_GEN="${CARGO_TARGET_DIR:-target}/release/warpspec"
 cargo xtask gen sweep                       # results/gen/sweep.tsv
 cargo xtask tlc examples-oracle             # optional single-worker TLC logs
 cargo xtask verify sweep-check              # results/gen/sweep-check.tsv
+cargo xtask verify traces                   # results/gen/trace-check.tsv
 ```
 
-By default, `verify sweep-check` uses an auto-sized table for models with an oracle. Pass `--auto-ram 1M` (or set `SWEEP_AUTO_RAM=1M`) to limit the table and frontier to 1 MiB before switching to compact storage and spilling to disk. The report goes to `results/gen/sweep-check-autospill.tsv`.
+`verify sweep-check` checks every model with the JIT. Pass `--cpu-backend rustc` for the rustc runner. Each answer must name the engine asked for, so one from another engine fails. Each row ends with one of these verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| `PASS` | The answer, with TLC's counts or the name of the failed check, is TLC's. `(outcome only)` marks a model whose TLC record gives neither |
+| `SOUND` | The sound answer, where TLC's is a documented soundness bug. It does not count as agreeing with TLC |
+| `SAFETY ONLY` | The engine cannot check the model's temporal properties, and the verdict turns on them |
+| `NO ANSWER` | The engine stopped without an answer. A model whose integers outgrow the default encoding runs again with `--int-bits 8` first |
+| `TIMEOUT`, `NO ORACLE` | The check ran past `--timeout`, or TLC never finished the model |
+| `FAIL` | A wrong answer, or no report to read one from. The command exits 1 |
+
+`verify traces` compares each counterexample `warpspec check` prints with TLC's log, state by state. It takes the same `--cpu-backend`, or `--metal` for the traces Metal reconstructs.
+
+By default, `verify sweep-check` uses the storage `warpspec check` picks. Pass `--auto-ram 1M` (or set `SWEEP_AUTO_RAM=1M`) to limit the table and frontier to 1 MiB before switching to compact storage and spilling to disk. The report goes to `results/gen/sweep-check-autospill.tsv`.
 
 For a safety-only run, use `--spill BUCKETS` instead of `--auto-ram`. It forces compact storage with disk spill and writes `results/gen/sweep-check-spill.tsv`.

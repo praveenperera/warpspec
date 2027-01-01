@@ -8,15 +8,15 @@ replaced an environment variable of the old scripts still reads that variable.
 | --- | --- |
 | `scripts/gen_models.sh` | `cargo xtask gen models --check` verifies the built-in model snapshots |
 | `scripts/gen_sweep.py` | `cargo xtask gen sweep` |
-| `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--jobs`, ...) |
+| `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--cpu-backend`, `--jobs`, ...) |
 | `scripts/trace_check.py` | `cargo xtask verify traces` (`TRACE_CFGS`, `TRACE_TSV`) |
 | `scripts/tlc.sh` | `cargo xtask tlc run` |
 | `scripts/tlc_bench.sh` | `cargo xtask tlc bench` |
 | `scripts/tlc_examples_oracle.py` | `cargo xtask tlc examples-oracle` |
 | `scripts/tlc_oracle_missing.sh` | `cargo xtask tlc oracle-missing` |
-| `scripts/cpu_bench.sh` | `cargo xtask bench cpu` (engine microbenchmark) |
+| `scripts/cpu_bench.sh` | Removed: `cargo xtask bench cli --case ewd998` times the real CLI |
 | `scripts/gen_cpu_suite.sh` | Removed: `cargo xtask bench cli` times the real CLI |
-| `scripts/lm_cpu_suite.sh` | `cargo xtask bench lm-cpu-suite` (engine microbenchmark) |
+| `scripts/lm_cpu_suite.sh` | Removed: `cargo xtask bench cli --case lamport-mutex` times the real CLI |
 | `scripts/size_cpu_arm.sh` | Removed: `cargo xtask bench cli --case compact` covers the compact set |
 | `scripts/scan_features.py` | `cargo xtask scan-features examples` |
 

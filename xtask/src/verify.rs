@@ -1,6 +1,7 @@
-//! Checking generated models against TLC: the outcomes TLC and the generated checkers
-//! report, how they are compared, and the `cargo xtask verify` passes built on that
+//! Checking warpspec against TLC: the outcomes TLC reports, the answers `warpspec check`
+//! gives, how they are compared, and the `cargo xtask verify` passes built on that
 
+pub mod checked;
 pub mod conformance;
 pub mod expected;
 pub mod handoff;
@@ -17,16 +18,14 @@ pub mod trace_validate;
 pub mod traces;
 pub mod workflows;
 
-use std::fmt;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use color_eyre::eyre::{Context, Result, bail, eyre};
+use color_eyre::eyre::{Result, bail};
 use regex::Regex;
-use serde_json::Value;
 use warpspec_abi::wire::{StopDisposition, StopTag};
 
-use crate::util::{Counts, last_chars, py_strip, strip_ansi};
+use crate::util::Counts;
 
 /// A tool failure takes precedence over any partial output
 fn check_diagnostic(stderr: &str) -> Result<()> {
@@ -120,49 +119,13 @@ impl Outcome {
         )
     }
 
-    /// How `got` compares with this verdict
-    pub fn compare(&self, got: &Got) -> Agreement {
-        let text = got.to_string();
+    /// [`Outcome::result_text`] with TLC's counts, which are unknown where its record has none
+    pub fn described(&self) -> String {
         match self {
-            Self::Success(Some(c)) => Agreement::exact(*got == Got::Success(*c)),
-            Self::Success(None) => Agreement::outcome(matches!(got, Got::Success(_))),
-            // the invariant TLC names, and no other error, such as a full table
-            Self::SafetyFailure(Some(inv)) => {
-                Agreement::exact(text == format!("invariant violated: {inv}"))
-            }
-            // an Assert or out-of-domain application failed while TLC evaluated this invariant
-            Self::EvaluationError(Some(inv)) => {
-                Agreement::exact(text == format!("error evaluating invariant {inv}"))
-            }
-            // the one error TLC reports and nothing else, so a capacity error is no verdict
-            Self::SafetyFailure(None) => {
-                Agreement::outcome(text.starts_with("invariant violated: ") && !text.contains(", "))
-            }
-            // the generated checker stops on TLC's evaluation errors in an action as on an
-            // encoding overflow, and names the invariant or liveness atom whose evaluation failed
-            Self::EvaluationError(None) => Agreement::outcome(
-                text == "encoding overflow"
-                    || text == "error evaluating the cfg's VIEW on an initial state"
-                    || text.starts_with("error evaluating invariant ")
-                    || text.starts_with("error evaluating liveness atom "),
-            ),
-            Self::Deadlock => Agreement::outcome(text == "deadlock"),
-            Self::LivenessFailure(Some(prop)) => {
-                Agreement::exact(text == format!("liveness violated: {prop}"))
-            }
-            Self::LivenessFailure(None) => {
-                Agreement::outcome(text.starts_with("liveness violated: "))
-            }
-            Self::ActionPropertyFailure(Some(prop)) => {
-                Agreement::exact(text == format!("action property violated: {prop}"))
-            }
-            Self::ActionPropertyFailure(None) => {
-                Agreement::outcome(text.starts_with("action property violated: "))
-            }
-            Self::InitialPropertyFailure => {
-                Agreement::outcome(text.starts_with("initial property violated: "))
-            }
-            Self::Other(s) => Agreement::outcome(text == *s),
+            Self::Success(Some(c)) => format!("success {c}"),
+            Self::Success(None) => "success ?/?/?".into(),
+            Self::Other(s) if s.is_empty() => "?".into(),
+            other => other.result_text(),
         }
     }
 }
@@ -186,131 +149,6 @@ impl expected::Agrees<Outcome> for Outcome {
             _ => false,
         }
     }
-}
-
-/// How a checker run compares with TLC
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Agreement {
-    /// It reports exactly TLC's counts or the invariant TLC names
-    Exact,
-    /// It reports TLC's kind of outcome, which is all TLC's record gives
-    OutcomeOnly,
-    /// It disagrees
-    Disagrees,
-}
-
-impl Agreement {
-    fn exact(ok: bool) -> Self {
-        if ok { Self::Exact } else { Self::Disagrees }
-    }
-
-    fn outcome(ok: bool) -> Self {
-        if ok {
-            Self::OutcomeOnly
-        } else {
-            Self::Disagrees
-        }
-    }
-}
-
-/// What a generated checker run reported
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Got {
-    /// It completed with these counts
-    Success(Counts),
-    /// It stopped with this checker error, or crashed
-    Error(String),
-}
-
-impl fmt::Display for Got {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Success(c) => write!(f, "success {c}"),
-            Self::Error(e) => f.write_str(e),
-        }
-    }
-}
-
-static CHECKER_ERROR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"checker error: (.+)").expect("static regex"));
-
-/// The counts in a host run's JSON summary
-pub fn summary_counts(json: &str) -> Result<(Counts, Value)> {
-    let v: Value = serde_json::from_str(json).wrap_err("the host's summary is not JSON")?;
-    Ok((counts_of(&v)?, v))
-}
-
-/// The counts in a host's parsed JSON summary
-pub fn counts_of(v: &Value) -> Result<Counts> {
-    let field = |k: &str| {
-        v.get(k)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| eyre!("the host's summary has no count {k}"))
-    };
-    Ok(Counts {
-        distinct: field("distinct")?,
-        generated: field("generated_all")?,
-        depth: field("depth")?,
-    })
-}
-
-/// Parses a host run (`gen-cpu-bfs`): its JSON summary (including liveness
-/// and property violations, which exit nonzero), else its checker error, else a crash with
-/// the last `crash_chars` of its output
-pub fn parse_run(
-    success: bool,
-    stdout: &str,
-    both: &str,
-    crash_chars: usize,
-) -> Result<(Got, Option<Value>)> {
-    check_diagnostic(both.strip_prefix(stdout).unwrap_or(both))?;
-    // the liveness pass prints its verdict as JSON even when it exits nonzero
-    let json_line = stdout.lines().rev().find(|l| l.starts_with('{'));
-    if let Some(line) = json_line
-        && let Ok(v) = serde_json::from_str::<Value>(line)
-    {
-        if v["result"] == "stopped" {
-            bail!("the checker stopped without a verdict: {}", v["error"]);
-        }
-        let status = v.get("status").and_then(Value::as_str).unwrap_or("ok");
-        if success && status == "ok" {
-            let (c, v) = summary_counts(line)?;
-            return Ok((Got::Success(c), Some(v)));
-        }
-        if status == "liveness_violated"
-            && let Some(prop) = v.get("property").and_then(Value::as_str)
-        {
-            return Ok((Got::Error(format!("liveness violated: {prop}")), Some(v)));
-        }
-        if status == "property_violated"
-            && let (Some(kind), Some(prop)) = (
-                v.get("kind").and_then(Value::as_str),
-                v.get("property").and_then(Value::as_str),
-            )
-        {
-            return Ok((
-                Got::Error(format!("{kind} property violated: {prop}")),
-                Some(v),
-            ));
-        }
-    }
-
-    if success {
-        let (c, v) = summary_counts(stdout)?;
-        return Ok((Got::Success(c), Some(v)));
-    }
-
-    let text = strip_ansi(both);
-    Ok(match CHECKER_ERROR.captures(&text) {
-        Some(c) => (Got::Error(py_strip(&c[1]).to_string()), None),
-        None => (
-            Got::Error(format!(
-                "crash: {}",
-                last_chars(py_strip(&text), crash_chars).replace('\n', " ")
-            )),
-            None,
-        ),
-    })
 }
 
 static INV_VIOLATED: LazyLock<Regex> =
@@ -487,11 +325,12 @@ impl Oracle {
         })
     }
 
-    /// ` [log name]` for a log, nothing for the manifest
-    pub fn source_suffix(&self) -> String {
+    /// The verdict, with the name of the log it came from
+    pub fn described(&self) -> String {
+        let verdict = self.outcome.described();
         match &self.source {
-            Source::Manifest => String::new(),
-            Source::Log(name) => format!(" [{name}]"),
+            Source::Manifest => verdict,
+            Source::Log(name) => format!("{verdict} [{name}]"),
         }
     }
 }

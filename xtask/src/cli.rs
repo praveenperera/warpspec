@@ -22,7 +22,7 @@ use crate::publish;
 use crate::scan::{self, ScanArgs};
 use crate::tlc::{self, TlcCommand};
 use crate::util;
-use crate::verify::conformance::{self, ConformanceOpts, SuiteTarget};
+use crate::verify::conformance::{self, ConformanceOpts, Engine, SuiteTarget};
 use crate::verify::handoff::{self, AuditFilter, HandoffOpts};
 use crate::verify::pcal_parity;
 use crate::verify::release_record::{
@@ -211,8 +211,8 @@ pub enum VerifyCmd {
     /// Check every corpus model the generator accepts, and the regression fixtures, on the
     /// CPU against TLC; writes results/gen/sweep-check.tsv
     SweepCheck(SweepArgs),
-    /// Compare generated CPU counterexample traces, or with --warpspec Metal ones, against
-    /// single-worker TLC logs; writes results/gen/trace-check.tsv
+    /// Compare the counterexamples `warpspec check` prints on the CPU, or with --metal on
+    /// Metal, against single-worker TLC logs; writes results/gen/trace-check.tsv
     /// (trace-check-metal.tsv)
     Traces(TracesArgs),
     /// Check every counterexample trace and liveness lasso `warpspec check --json` prints
@@ -425,42 +425,40 @@ pub struct SweepArgs {
     /// Check these comma-separated cfg paths instead
     #[arg(long, env = "SWEEP_CFGS", value_delimiter = ',')]
     pub cfgs: Option<Vec<String>>,
-    /// The warpspec CLI binary
-    #[arg(long, env = "SWEEP_GEN")]
-    pub gen_bin: Option<PathBuf>,
-    /// The prefix of the per-slot cargo target directories
-    #[arg(long, env = "SWEEP_TARGET")]
-    pub target: Option<PathBuf>,
-    /// Threads each checker run gets
+    /// The warpspec binary (default: $CARGO_TARGET_DIR/release/warpspec, else
+    /// target/release/warpspec)
+    #[arg(long, env = "WARPSPEC_BIN")]
+    pub warpspec: Option<PathBuf>,
+    /// The engine every model is checked with. A model another engine answers fails, and one
+    /// this engine stops on has no answer
+    #[arg(
+        long,
+        env = "SWEEP_CPU_BACKEND",
+        value_enum,
+        default_value_t = Engine::Jit
+    )]
+    pub cpu_backend: Engine,
+    /// Threads each check gets
     #[arg(long, env = "SWEEP_THREADS", default_value_t = 4)]
     pub threads: u32,
-    /// Models built into one host binary
-    #[arg(long, env = "SWEEP_BATCH", default_value_t = 4)]
-    pub batch: usize,
-    /// Batches built and run at once
+    /// Checks run at once
     #[arg(long, env = "SWEEP_JOBS", default_value_t = 4)]
     pub jobs: usize,
-    /// A checker run's limit in seconds
+    /// One check's limit in seconds, generation and compilation included
     #[arg(long, env = "SWEEP_TIMEOUT", default_value_t = 600)]
     pub timeout: u64,
-    /// A batch build's limit in seconds
-    #[arg(long, env = "SWEEP_BUILD_TIMEOUT", default_value_t = 2400)]
-    pub build_timeout: u64,
-    /// The output file (default results/gen/sweep-check.tsv, or sweep-check-spill.tsv with
-    /// --spill)
+    /// The output file (default results/gen/sweep-check.tsv, sweep-check-spill.tsv with
+    /// --spill, or sweep-check-autospill.tsv with --auto-ram)
     #[arg(long, env = "SWEEP_TSV")]
     pub tsv: Option<PathBuf>,
-    /// Run each liveness model with this `--liveness-engine` instead of the host's default
-    #[arg(long, value_enum, env = "SWEEP_LIVENESS_ENGINE")]
-    pub liveness_engine: Option<sweep::LiveEngine>,
     /// Force the spill tier on every model, safety only: a compact set of this many buckets,
     /// a 2^14-slot level table and 1 MiB of host memory, past which runs and frontier chunks
     /// go to files under model/sweep/spill
     #[arg(long, env = "SWEEP_SPILL", value_name = "BUCKETS")]
     pub spill: Option<u64>,
-    /// Force the auto-sized table to spill partway: the memory each run's table and frontier
-    /// may take (`gen-cpu-bfs --auto-ram`, such as 1M), past which it moves to the compact set
-    /// and spills to files under model/sweep/spill
+    /// Force the auto-sized table to spill partway: the memory each check's table and frontier
+    /// may take (`warpspec check --auto-ram`, such as 1M), past which it moves to the compact
+    /// set and spills to files
     #[arg(
         long,
         env = "SWEEP_AUTO_RAM",
@@ -477,17 +475,22 @@ pub struct TracesArgs {
     #[arg(long, env = "TRACE_CFGS", value_delimiter = ',')]
     pub cfgs: Option<Vec<String>>,
     /// The output file (default results/gen/trace-check.tsv, or trace-check-metal.tsv with
-    /// --warpspec)
+    /// --metal)
     #[arg(long, env = "TRACE_TSV")]
     pub tsv: Option<PathBuf>,
     /// Per-model timeout in seconds
     #[arg(long, default_value_t = 600)]
     pub timeout: u64,
-    /// Trace each cfg with this `warpspec` binary on the Metal backend (`warpspec check
-    /// --gpu --json`), which reconstructs the trace on the GPU, instead of the sweep's CPU
-    /// host binaries
-    #[arg(long, value_name = "WARPSPEC")]
+    /// The warpspec binary (default: $CARGO_TARGET_DIR/release/warpspec, else
+    /// target/release/warpspec)
+    #[arg(long, env = "WARPSPEC_BIN")]
     pub warpspec: Option<PathBuf>,
+    /// The engine that must find each counterexample
+    #[arg(long, value_enum, default_value_t = Engine::Jit)]
+    pub cpu_backend: Engine,
+    /// Find each counterexample on the Metal backend, which reconstructs it on the GPU
+    #[arg(long, conflicts_with = "cpu_backend")]
+    pub metal: bool,
 }
 
 /// `cargo xtask verify validate-traces`
@@ -886,27 +889,25 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         },
         Cmd::Verify(v) => match v {
             VerifyCmd::SweepCheck(a) => {
+                let (storage, tsv) = match (a.spill, a.auto_ram) {
+                    (Some(buckets), _) => (sweep::Storage::Spill(buckets), "sweep-check-spill"),
+                    (None, Some(bytes)) => {
+                        (sweep::Storage::AutoRam(bytes), "sweep-check-autospill")
+                    }
+                    (None, None) => (sweep::Storage::Default, "sweep-check"),
+                };
                 let opts = SweepOpts {
-                    gen_bin: util::absolute(&generator(a.gen_bin)?)?,
-                    target_prefix: a.target.unwrap_or(cache.join("target-host-sweep")),
+                    warpspec: trace_validate::warpspec_bin(&root, a.warpspec)?,
+                    engine: a.cpu_backend,
                     threads: a.threads,
-                    batch: a.batch,
                     jobs: a.jobs,
                     timeout: Duration::from_secs(a.timeout),
-                    build_timeout: Duration::from_secs(a.build_timeout),
-                    tsv: a.tsv.unwrap_or(root.join(if a.spill.is_some() {
-                        "results/gen/sweep-check-spill.tsv"
-                    } else if a.auto_ram.is_some() {
-                        "results/gen/sweep-check-autospill.tsv"
-                    } else {
-                        "results/gen/sweep-check.tsv"
-                    })),
+                    tsv: a.tsv.unwrap_or(root.join(format!("results/gen/{tsv}.tsv"))),
                     cfgs: selected(a.cfgs),
-                    liveness_engine: a.liveness_engine,
-                    spill: a.spill,
-                    auto_ram: a.auto_ram,
+                    storage,
                 };
-                sweep::sweep_check(&root, &opts)?;
+                let rows = sweep::sweep_check(&root, &opts)?;
+                return Ok(code(!rows.iter().any(|r| r.verdict.failed())));
             }
             VerifyCmd::PcalParity(a) => {
                 let opts = pcal_parity::PcalParityOpts {
@@ -971,16 +972,20 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(code(tlc_suite::tlc_suite(&opts)?));
             }
             VerifyCmd::Traces(a) => {
-                let file = if a.warpspec.is_some() {
-                    "results/gen/trace-check-metal.tsv"
+                let (checker, file) = if a.metal {
+                    (traces::Checker::Metal, "results/gen/trace-check-metal.tsv")
                 } else {
-                    "results/gen/trace-check.tsv"
+                    (
+                        traces::Checker::Cpu(a.cpu_backend),
+                        "results/gen/trace-check.tsv",
+                    )
                 };
                 let opts = TraceOpts {
                     cfgs: selected(a.cfgs),
                     tsv: a.tsv.unwrap_or(root.join(file)),
                     timeout: Duration::from_secs(a.timeout),
-                    metal: a.warpspec,
+                    warpspec: trace_validate::warpspec_bin(&root, a.warpspec)?,
+                    checker,
                 };
                 return Ok(code(traces::trace_check(&root, &opts)?));
             }

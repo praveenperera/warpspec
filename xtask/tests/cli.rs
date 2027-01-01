@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use clap::Parser;
 use xtask::cli::{Cli, Cmd, GenCmd, VerifyCmd};
 use xtask::generate::GEN_MODELS;
+use xtask::verify::conformance::Engine;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -23,6 +24,7 @@ fn xtask_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
     cmd.args(args)
         .env_remove("SWEEP_CFGS")
+        .env_remove("WARPSPEC_BIN")
         .envs(envs.iter().copied());
     cmd.output().unwrap()
 }
@@ -47,7 +49,16 @@ fn command_lines_parse_into_typed_options() {
         panic!("not sweep-check")
     };
     assert_eq!(a.cfgs, Some(vec!["a.cfg".to_string(), "b.cfg".to_string()]));
-    assert_eq!((a.jobs, a.batch, a.threads, a.timeout), (2, 4, 4, 600));
+    assert_eq!((a.jobs, a.threads, a.timeout), (2, 4, 600));
+    assert_eq!(a.cpu_backend, Engine::Jit);
+    // storage is one choice, and Metal is no CPU engine
+    for conflict in [
+        ["sweep-check", "--spill", "64", "--auto-ram=1M"],
+        ["traces", "--metal", "--cpu-backend", "jit"],
+    ] {
+        let args = ["xtask", "verify"].into_iter().chain(conflict);
+        assert!(Cli::try_parse_from(args).is_err(), "{conflict:?}");
+    }
 
     let cli = Cli::try_parse_from(["xtask", "gen", "models", "--check"]).unwrap();
     assert!(matches!(

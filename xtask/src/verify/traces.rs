@@ -1,7 +1,6 @@
-//! `cargo xtask verify traces`: compares the counterexample traces of the generated CPU
-//! checker with TLC's for each cfg whose single-worker TLC log prints a counterexample,
-//! using the host binaries `verify sweep-check` built into `model/sweep/`, or with
-//! `--warpspec` those `warpspec check --gpu` reconstructs on the Metal backend
+//! `cargo xtask verify traces`: compares the counterexample `warpspec check` prints with
+//! TLC's for each cfg whose single-worker TLC log prints one, from a compiled CPU engine or
+//! from Metal, which reconstructs the trace on the GPU
 
 mod value;
 
@@ -15,11 +14,13 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, WrapErr};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::util::{self, Catalog, Waited, capture, py_splitlines, py_strip, say, strip_ansi};
+use crate::util::{self, Captured, Catalog, Waited, capture, say};
+use crate::verify::checked::{Answer, Checked, EvaluationFailure, check_command};
+use crate::verify::conformance::Engine;
 use crate::verify::trace_validate::oracle::bare_identifiers;
 
 /// The header of `results/gen/trace-check.tsv`
@@ -58,6 +59,13 @@ const FIXTURE_LOGS: &[(&str, &str)] = &[
     ("GuardedEnumCounter", "guarded_enum_counter"),
 ];
 
+/// What must find each counterexample
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checker {
+    Cpu(Engine),
+    Metal,
+}
+
 /// Options for `cargo xtask verify traces`
 #[derive(Clone, Debug)]
 pub struct TraceOpts {
@@ -67,8 +75,9 @@ pub struct TraceOpts {
     pub tsv: PathBuf,
     /// Per-model timeout
     pub timeout: Duration,
-    /// Trace with this `warpspec` binary's Metal backend instead of the sweep's host binaries
-    pub metal: Option<PathBuf>,
+    /// The `warpspec` binary
+    pub warpspec: PathBuf,
+    pub checker: Checker,
 }
 
 /// One state in a parsed TLC counterexample trace
@@ -130,88 +139,66 @@ fn parse_tlc_violation(text: &str) -> Option<Violation> {
     Some(Violation::Deadlock)
 }
 
-fn parse_our_violation(ours: &Value) -> Option<Violation> {
-    let v = ours.get("violation")?;
-    let name = || Some(v.get("name").and_then(Value::as_str)?.to_string());
-    match v.get("kind").and_then(Value::as_str)? {
-        "invariant" => Some(Violation::Invariant(name()?)),
-        "invariant evaluation error" => Some(Violation::EvalError(name()?)),
-        "deadlock" => Some(Violation::Deadlock),
-        _ => None,
-    }
-}
-
-/// A `warpspec check --json` report in the runner's trace shape: `{"violation": {"kind",
-/// "name"}, "trace"}`
-fn report_as_trace(report: &Value) -> Value {
-    let str_at = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let violation = match report.get("result").and_then(Value::as_str) {
-        Some("deadlock") => serde_json::json!({"kind": "deadlock", "name": null}),
-        Some("violation") => serde_json::json!({
-            "kind": "invariant",
-            "name": report.get("violation").and_then(|v| str_at(v, "property")),
-        }),
-        Some("error") => {
-            let e = report.get("error").unwrap_or(&Value::Null);
-            let kind = match str_at(e, "kind").as_deref() {
-                Some("evaluation") => "invariant evaluation error",
-                _ => "invariant encoding overflow",
-            };
-            serde_json::json!({"kind": kind, "name": str_at(e, "invariant")})
-        }
-        _ => Value::Null,
-    };
-    serde_json::json!({"violation": violation, "trace": report.get("trace").cloned().unwrap_or(Value::Null)})
-}
-
-/// Traces `cfg` with `warpspec check --gpu --skip-liveness --json`, which must run on the
-/// Metal backend
-fn run_metal(
+/// The counterexample `warpspec check` printed for `cfg`, or why there is none to compare
+fn run_check(
     catalog: &Catalog,
-    warpspec: &Path,
+    opts: &TraceOpts,
     cfg: &str,
-    timeout: Duration,
-) -> Result<Result<Value, String>> {
-    let (spec, cfg_file) = match catalog.get(cfg) {
-        Ok(m) => (m.spec.clone(), m.cfg.clone()),
+) -> Result<Result<(Violation, Vec<Value>), String>> {
+    let model = match catalog.get(cfg) {
+        Ok(m) => m,
         Err(e) => return Ok(Err(e.to_string())),
     };
-    let mut cmd = Command::new(warpspec);
+    let mut cmd = check_command(&opts.warpspec);
     // TLC's counterexamples here are safety ones, which a cfg's liveness PROPERTIES leave as
     // they are, and Metal checks safety only
-    cmd.arg("check")
-        .arg(&spec)
-        .arg(&cfg_file)
-        .args(["--gpu", "--skip-liveness", "--json"]);
-    let c = match capture(&mut cmd, Some(timeout))? {
-        Waited::Done(c) => c,
-        Waited::TimedOut => return Ok(Err(format!("over {} s", timeout.as_secs()))),
-    };
-    let report: Value = match serde_json::from_str(c.stdout.trim()) {
-        Ok(v) => v,
-        Err(e) => return Ok(Err(format!("no JSON report ({e})"))),
-    };
-    if report.get("backend").and_then(Value::as_str) != Some("metal") {
-        let why = report
-            .pointer("/error/message")
-            .or_else(|| report.get("notes"))
-            .map(Value::to_string)
-            .unwrap_or_default();
-        return Ok(Err(format!("not checked on Metal: {why}")));
-    }
-    match report.get("result").and_then(Value::as_str) {
-        Some("ok") => Ok(Err("no failure".into())),
-        _ if report.get("trace").is_none_or(Value::is_null) => {
-            let why = report
-                .pointer("/error/message")
-                .filter(|m| !m.is_null())
-                .or_else(|| report.get("notes"))
-                .map(Value::to_string)
-                .unwrap_or_default();
-            Ok(Err(format!("no trace: {why}")))
+    cmd.arg(&model.spec)
+        .arg(&model.cfg)
+        .args(["--skip-liveness", "--json"]);
+    match opts.checker {
+        Checker::Cpu(engine) => {
+            cmd.args(["--cpu", "--threads", "4", "--cpu-backend", engine.label()]);
         }
-        _ => Ok(Ok(report_as_trace(&report))),
+        Checker::Metal => {
+            cmd.arg("--gpu");
+        }
     }
+    let out = match capture(&mut cmd, Some(opts.timeout))? {
+        Waited::Done(out) => out,
+        Waited::TimedOut => return Ok(Err(format!("over {} s", opts.timeout.as_secs()))),
+    };
+    Ok(counterexample(opts.checker, &out).map_err(|e| e.to_string()))
+}
+
+/// The safety failure and trace in a finished check's report, which `checker` must have given
+fn counterexample(checker: Checker, out: &Captured) -> Result<(Violation, Vec<Value>)> {
+    let checked = Checked::of(out)?;
+    let report: Value = serde_json::from_str(out.stdout.trim())?;
+    match checker {
+        Checker::Cpu(engine) => checked.answered_by(engine)?,
+        Checker::Metal => ensure!(
+            report["backend"] == "metal",
+            "not checked on Metal: {} {}",
+            checked.answer,
+            report["notes"]
+        ),
+    }
+    let violation = match checked.answer {
+        Answer::Invariant(name) => Violation::Invariant(name),
+        Answer::Deadlock => Violation::Deadlock,
+        Answer::Evaluation(EvaluationFailure {
+            subject: Some(name),
+            ..
+        }) => Violation::EvalError(name),
+        other @ (Answer::Success(_)
+        | Answer::Property(..)
+        | Answer::Evaluation(_)
+        | Answer::Stopped { .. }) => bail!("no safety failure: {other}"),
+    };
+    let Some(trace) = report["trace"].as_array() else {
+        bail!("no trace: {}", report["notes"]);
+    };
+    Ok((violation, trace.clone()))
 }
 
 fn has_safety_trace(root: &Path, cfg: &str) -> bool {
@@ -321,56 +308,9 @@ fn state_header_body(line: &str) -> Option<&str> {
     (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())).then_some(body.trim_start())
 }
 
-fn hosts(sweep_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    if !sweep_dir.is_dir() {
-        return Ok(out);
-    }
-    for entry in fs::read_dir(sweep_dir)? {
-        let path = entry?.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("host-"))
-        {
-            out.push(path);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-fn run_host(hosts: &[PathBuf], cfg: &str, timeout: Duration) -> Result<Result<Value, String>> {
-    let name = format!("s_{}", util::slug(cfg));
-    for host in hosts {
-        let mut cmd = Command::new(host);
-        cmd.args(["gen-cpu-bfs", "--model", &name, "--threads", "4"]);
-        let c = match capture(&mut cmd, Some(timeout))? {
-            Waited::Done(c) => c,
-            Waited::TimedOut => return Ok(Err(format!("over {} s", timeout.as_secs()))),
-        };
-        if c.stderr.contains("unknown generated model") {
-            continue;
-        }
-        if c.status.success() {
-            return Ok(Err("no failure".into()));
-        }
-        match serde_json::from_str::<Value>(&c.stdout) {
-            Ok(v) => return Ok(Ok(v)),
-            Err(_) => {
-                let err = strip_ansi(&c.stderr);
-                let last = py_splitlines(py_strip(&err)).last().copied().unwrap_or("?");
-                return Ok(Err(format!("no trace: {last}")));
-            }
-        }
-    }
-    Ok(Err("model not built".into()))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StateMatch {
-    /// TLC printed an ALIAS whose fields do not overlap the trace's, as a sweep runner's
-    /// unaliased trace does (`warpspec check` prints the ALIAS's fields as TLC does)
+    /// The two share no variable, as where only one of them printed an ALIAS's fields
     Alias,
     /// Every shared variable matches canonically on every step
     Exact,
@@ -594,48 +534,27 @@ fn verify_alternate_with_tlc(
     res
 }
 
-/// Where traces come from: the sweep's host binaries, or a `warpspec` binary on Metal with
-/// the catalog that finds each cfg's spec
-enum Tracer {
-    Hosts(Vec<PathBuf>),
-    Metal(PathBuf, Box<Catalog>),
-}
-
-fn check_one(root: &Path, tracer: &Tracer, cfg: &str, opts: &TraceOpts) -> Result<String> {
+fn check_one(root: &Path, catalog: &Catalog, cfg: &str, opts: &TraceOpts) -> Result<String> {
     let timeout = opts.timeout;
     let log = log_of(root, cfg);
     let raw = fs::read(&log).wrap_err_with(|| format!("reading TLC log {}", log.display()))?;
     let log_text = String::from_utf8_lossy(&raw);
     let tlc_viol = parse_tlc_violation(&log_text);
     let tlc = parse_tlc_trace(&log_text);
-    let ran = match tracer {
-        Tracer::Metal(w, catalog) => run_metal(catalog, w, cfg, timeout)?,
-        Tracer::Hosts(hosts) => run_host(hosts, cfg, timeout)?,
-    };
-    let ours = match ran {
-        Ok(v) => v,
-        Err(why) => return Ok(format!("{cfg}\t{}\t-\t{why}\tFAIL", tlc.len())),
-    };
-    if let Some(expected) = &tlc_viol {
-        match parse_our_violation(&ours) {
-            Some(got) if &got == expected => {}
-            Some(got) => {
-                return Ok(format!(
-                    "{cfg}\t{}\t-\tviolation {got} where TLC has {expected}\tFAIL",
-                    tlc.len()
-                ));
-            }
-            None => {
-                return Ok(format!(
-                    "{cfg}\t{}\t-\tmissing violation field (TLC has {expected})\tFAIL",
-                    tlc.len()
-                ));
-            }
+    let (got, steps) = match run_check(catalog, opts, cfg)? {
+        Ok(found) => found,
+        Err(why) => {
+            let why = why.replace(['\t', '\n'], " ");
+            return Ok(format!("{cfg}\t{}\t-\t{why}\tFAIL", tlc.len()));
         }
-    }
-    let Some(steps) = ours.get("trace").and_then(Value::as_array) else {
-        return Ok(format!("{cfg}\t{}\t-\tno trace field\tFAIL", tlc.len()));
     };
+    if let Some(expected) = tlc_viol.as_ref().filter(|expected| **expected != got) {
+        return Ok(format!(
+            "{cfg}\t{}\t-\tviolation {got} where TLC has {expected}\tFAIL",
+            tlc.len()
+        ));
+    }
+    let steps = steps.as_slice();
     if steps.len() != tlc.len() {
         return Ok(format!(
             "{cfg}\t{}\t{}\tlength differs\tFAIL",
@@ -707,14 +626,11 @@ pub fn trace_check(root: &Path, opts: &TraceOpts) -> Result<bool> {
         }
     };
 
-    let tracer = match &opts.metal {
-        Some(w) => Tracer::Metal(w.clone(), Box::new(Catalog::load(root)?)),
-        None => Tracer::Hosts(hosts(&root.join("model/sweep"))?),
-    };
+    let catalog = Catalog::load(root)?;
     let mut lines = vec![TRACE_HEADER.to_string()];
     let mut passed = 0usize;
     for cfg in &cfgs {
-        let line = check_one(root, &tracer, cfg, opts)?;
+        let line = check_one(root, &catalog, cfg, opts)?;
         if line.ends_with("\tPASS") {
             passed += 1;
         }

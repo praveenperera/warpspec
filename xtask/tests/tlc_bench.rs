@@ -418,36 +418,6 @@ echo "warning on stderr" >&2
         "Counted.tla\nCompose.tla\nCompose.tla\nSlow.tla\n"
     );
 }
-
-#[test]
-fn bench_cpu_tees_the_host_json() {
-    let sb = Sandbox::new();
-    write_executable(
-        &sb.home()
-            .join(".cache/tla-gpu/target-host/release/warpspec-host"),
-        "#!/usr/bin/env bash\nprintf '{\"cmd\": \"%s\", \"args\": \"%s\"}\\n' \"$1\" \"${*:2}\"\n",
-    );
-    let out = run(sb
-        .xtask(&[
-            "bench",
-            "cpu",
-            "lm-t",
-            "--n",
-            "4",
-            "--max-clock",
-            "5",
-            "--inline",
-        ])
-        .env("CPU_CMD", "lm-cpu-bfs"));
-    assert_success(&out);
-    let json = "{\"cmd\": \"lm-cpu-bfs\", \"args\": \"--n 4 --max-clock 5 --inline\"}\n";
-    assert_eq!(read(&sb.root().join("results/cpu/lm-t.json")), json);
-    let text = stdout(&out);
-    let (uptime, rest) = text.split_once('\n').unwrap();
-    assert!(uptime.contains("load average"), "{uptime}");
-    assert_eq!(rest, json);
-}
-
 /// A small corpus covering EXTENDS through an ancestor directory, nested comments, CRLF line
 /// ends, liveness properties, cfg overrides and an unreadable model
 fn scan_examples_fixture(sb: &Sandbox) -> PathBuf {
