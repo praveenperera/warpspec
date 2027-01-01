@@ -533,8 +533,8 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/tlc-value/src/tlc_ext",
         &["fingerprint", "lazy_fingerprint"],
     ),
-    ("crates/interp/src/java.rs", RECORDS),
-    ("crates/interp/src/java.rs", &["startup_effects"]),
+    ("crates/interp/src/java", RECORDS),
+    ("crates/interp/src/java", &["startup_effects"]),
     ("src/report/dump", &["startup_effects"]),
     ("src/cache", &["continue_invariants", "warm_cache"]),
     ("crates/interp/src/level", &["level_bounds", "tlc_eval"]),
@@ -1082,6 +1082,14 @@ mod tests {
             ("crates/interp/src/par.rs", &["startup"]),
             (
                 "crates/interp/src/java.rs",
+                &["startup_effects", "hostile_text", "trace_validation"],
+            ),
+            (
+                "crates/interp/src/java/values.rs",
+                &["startup_effects", "hostile_text", "trace_validation"],
+            ),
+            (
+                "crates/interp/src/java/tlc_ext.rs",
                 &["startup_effects", "hostile_text", "trace_validation"],
             ),
             ("src/report/dump.rs", &["startup_effects"]),
