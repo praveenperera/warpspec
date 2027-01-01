@@ -28,6 +28,7 @@ use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
 use super::compare::Compared;
 use super::mask::{Universe, UniverseId, words};
 use crate::pipeline::core_ir::Sort;
+use crate::pipeline::schema::{AtomCounts, WORD_MEMBERS};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::DeclineReason;
 
@@ -39,7 +40,7 @@ pub(super) use packed::bit_mask;
 pub use packed::{PackLayout, PackedElem, SeqPack};
 
 /// The most keys a represented function may have, or atoms a one-word set: one mask word
-pub const MAX_UNIVERSE: usize = 64;
+pub const MAX_UNIVERSE: usize = WORD_MEMBERS;
 
 /// Index into [`Universes::packed_seqs`] naming one bit-packed sequence layout
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -234,6 +235,14 @@ impl Universes {
             Kind::Str => &self.strs,
             Kind::Model => &self.models,
             Kind::Symbol => &self.symbols,
+        }
+    }
+
+    /// How many strings and model values a one-word set must have a bit for
+    fn atoms(&self) -> AtomCounts {
+        AtomCounts {
+            strs: self.strs.len(),
+            models: self.models.len(),
         }
     }
 
@@ -460,7 +469,7 @@ impl Rep {
                 let mut cap = u.rooms.set_cap(sort);
                 match Kind::of(e) {
                     Some(Kind::Int) => cap = cap.max(u.domain_seq_cap),
-                    Some(k) if u.values(k).len() <= MAX_UNIVERSE => return Ok(Rep::Set(k)),
+                    Some(k) if u.atoms().fit_word(e) => return Ok(Rep::Set(k)),
                     Some(_) | None => {}
                 }
                 if let Some(at) = u.listed.iter().position(|x| x.sort() == &**e) {

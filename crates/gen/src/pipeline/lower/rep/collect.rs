@@ -18,9 +18,10 @@ use crate::pipeline::core_ir::visit::{Seen, Use};
 use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Domain, SetSource, Sort, TempId,
 };
+use crate::pipeline::schema::{SetForm, Stored, StoredForm, StoredLayout};
 use crate::pipeline::specialize::{Registers, sorts};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{DeclineReason, LayoutPlan, VarRepr};
+use crate::pipeline::types::{DeclineReason, LayoutPlan, LowerError};
 
 impl Universes {
     /// The scalars a represented set or function can hold: every string, model value and
@@ -35,7 +36,7 @@ impl Universes {
         compound: CompoundKeys,
         symmetry: Option<&Group>,
         registers: &Registers,
-    ) -> Result<Self, DeclineReason> {
+    ) -> Result<Self, LowerError> {
         let mut seen: Vec<CanonValue> = Vec::new();
         // a permutation may move a value the layout holds to one the model never names
         seen.extend(symmetry.into_iter().flat_map(Group::atoms).cloned());
@@ -43,24 +44,21 @@ impl Universes {
         let mut rooms = Rooms::default();
         let mut set_members = Vec::new();
         let mut fun_keys = Vec::new();
-        for var in layout
-            .schema
-            .vars
-            .iter()
-            .chain(layout.view.iter().flat_map(|v| &v.vars))
-        {
-            // a value a layout lists (an enumeration's members, a bitset's universe, a
-            // function's keys) may hold sequences and sets the runtime must also represent
-            repr_values(&var.repr, &mut |v| {
-                scalars(v, &mut seen, &mut fields);
-                rooms.constant(v);
-                function_keys(v, &mut fun_keys);
-            });
-            repr_keys(&var.repr, &mut fun_keys);
-            rooms.layout(&var.sort, &var.repr);
-            stored_parts(&var.sort, &var.repr, &mut |sort, part| {
-                if let Stored::Value(v) = part {
-                    held_parts(sort, v, &mut |sort, v| {
+        let stored = layout.stored()?;
+        for slot in stored.slots() {
+            rooms.layout(slot);
+            slot.each_part(&mut |part| {
+                if let StoredForm::Function { keys, .. } = part.form() {
+                    fun_keys.extend_from_slice(keys);
+                }
+                // a value a layout lists may hold sequences and sets the runtime must also
+                // represent
+                let (place, values) = part.listed();
+                for v in values {
+                    scalars(v, &mut seen, &mut fields);
+                    rooms.constant(v);
+                    function_keys(v, &mut fun_keys);
+                    held_parts(place, v, &mut |sort, v| {
                         if let (Sort::Set(elem), Node::Set(xs)) = (sort, v.node()) {
                             set_members.extend(xs.iter().map(|x| ((**elem).clone(), x.clone())));
                         }
@@ -283,7 +281,7 @@ impl Universes {
                 }
             }
         }
-        let bounds = collect_bounds(program, layout, &mut rooms, registers.joined);
+        let bounds = collect_bounds(program, &stored, &mut rooms, registers.joined);
         rooms.propagate_sequences();
         let domain_seq_cap = domain_seq_sorts
             .iter()
@@ -299,14 +297,7 @@ impl Universes {
         for name in program
             .temps
             .iter()
-            .chain(
-                layout
-                    .schema
-                    .vars
-                    .iter()
-                    .chain(layout.view.iter().flat_map(|v| &v.vars))
-                    .map(|v| &v.sort),
-            )
+            .chain(stored.slots().map(Stored::sort))
             .chain(&static_sorts)
             .flat_map(variant_names)
         {
@@ -317,11 +308,7 @@ impl Universes {
                 );
             }
         }
-        let needs_arena = layout
-            .schema
-            .vars
-            .iter()
-            .any(|v| sorts::has_dynamic(&v.sort))
+        let needs_arena = (stored.vars().iter()).any(|v| sorts::has_dynamic(v.sort()))
             || layout.schema.uses_intern
             || layout.view.as_ref().is_some_and(|v| v.uses_intern)
             || computes_whole
@@ -370,16 +357,11 @@ impl Universes {
                 .collect();
             *u.values_mut(k) = canonical(xs, tree)?;
         }
-        if layout
-            .schema
-            .vars
-            .iter()
-            .any(|v| sorts::contains(&v.sort, &Sort::Symbol))
-        {
+        if (stored.vars().iter()).any(|v| sorts::contains(v.sort(), &Sort::Symbol)) {
             // the register conversion keeps model ranks and offsets string ranks
             let symbols: Vec<_> = u.models.iter().chain(&u.strs).cloned().collect();
             if canonical(symbols.clone(), tree)? != symbols {
-                return Err(unsupported("mixed symbols without a common order".into()));
+                return Err(unsupported("mixed symbols without a common order".into()).into());
             }
             index(symbols.len()).map_err(|_| unsupported("too many scalar symbols".into()))?;
             u.symbols = symbols;
@@ -388,14 +370,7 @@ impl Universes {
         for sort in program
             .temps
             .iter()
-            .chain(
-                layout
-                    .schema
-                    .vars
-                    .iter()
-                    .chain(layout.view.iter().flat_map(|v| &v.vars))
-                    .map(|v| &v.sort),
-            )
+            .chain(stored.slots().map(Stored::sort))
             .chain(&constant_functions)
         {
             compound_domains(sort, &mut domains);
@@ -410,7 +385,8 @@ impl Universes {
                     op: None,
                     expr: None,
                     why: "a function on compound keys TLC may compare by receiver".into(),
-                });
+                }
+                .into());
             }
             let keys = fun_keys
                 .iter()
@@ -455,11 +431,11 @@ impl Universes {
                 .reserve_set(&Sort::Set(Box::new(Sort::Int)), u.domain_seq_cap);
         }
         u.rooms.propagate_sets();
-        u.build_seq_packs(program, layout, &static_sorts, symmetry);
+        u.build_seq_packs(program, &stored, &static_sorts, symmetry);
         // set membership tables do not require compound function keys
         constants.append(&mut fun_keys);
         u.list_sets(
-            layout,
+            &stored,
             constants,
             &set_members,
             registers.set_integers.as_ref(),
@@ -473,7 +449,7 @@ impl Universes {
     /// member, in `held`, of a set inside a value the layout lists
     fn list_sets(
         &mut self,
-        layout: &LayoutPlan,
+        layout: &StoredLayout<'_>,
         constants: Vec<CanonValue>,
         held: &[(Sort, CanonValue)],
         integers: Option<&BTreeSet<i32>>,
@@ -485,33 +461,45 @@ impl Universes {
             Inferred,
         }
         let mut domains: Vec<(Sort, Vec<CanonValue>, Domain)> = Vec::new();
-        layout.for_each_stored_bitset(&mut |elem, universe| {
-            let atoms = Kind::of(elem).map(|k| k != Kind::Int && self.values(k).len() > 64);
-            if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) || layout.lists_members(elem) {
-                return;
+        let atoms = self.atoms();
+        let mut stored: Vec<&Sort> = Vec::new();
+        for slot in layout.slots() {
+            slot.each_part(&mut |part| {
+                if let StoredForm::Bits { elem, .. } = part.form()
+                    && !stored.contains(elem)
+                {
+                    stored.push(elem);
+                }
+            });
+        }
+        for elem in stored {
+            match layout.set_form(elem, atoms) {
+                SetForm::Bits(universes) => {
+                    domains.push((elem.clone(), universes.concat(), Domain::Known));
+                }
+                SetForm::Word | SetForm::Integers | SetForm::Unstored | SetForm::Members => {}
             }
-            match domains.iter_mut().find(|(s, ..)| s == elem) {
-                Some((_, held, _)) => held.extend_from_slice(universe),
-                None => domains.push((elem.clone(), universe.to_vec(), Domain::Known)),
+        }
+        if let Some(ints) = integers {
+            match layout.set_form(&Sort::Int, atoms) {
+                SetForm::Integers | SetForm::Unstored => {
+                    let ints = ints.iter().map(|i| tree.int(*i));
+                    domains.push((Sort::Int, ints.collect(), Domain::Known));
+                }
+                SetForm::Word | SetForm::Bits(_) | SetForm::Members => {}
             }
-        });
-        // sets of integers are lists unless every integer any of them may hold is known
-        let allow_ints = layout.view.is_none() && !layout.lists_members(&Sort::Int);
-        if let Some(ints) = integers.filter(|_| allow_ints) {
-            let ints = ints.iter().map(|i| tree.int(*i));
-            domains.push((Sort::Int, ints.collect(), Domain::Known));
         }
         for (elem, info) in bounds {
-            if (elem == Sort::Int && !allow_ints)
-                || layout.lists_members(&elem)
-                || domains.iter().any(|(s, ..)| s == &elem)
-                || Kind::of(&elem)
-                    .is_some_and(|k| k != Kind::Int && self.values(k).len() <= MAX_UNIVERSE)
-            {
+            if domains.iter().any(|(s, ..)| s == &elem) {
                 continue;
             }
-            if let Some(values) = info.finite(&elem, self, tree) {
-                domains.push((elem, values, Domain::Inferred));
+            match layout.set_form(&elem, atoms) {
+                SetForm::Unstored => {
+                    if let Some(values) = info.finite(&elem, self, tree) {
+                        domains.push((elem, values, Domain::Inferred));
+                    }
+                }
+                SetForm::Word | SetForm::Bits(_) | SetForm::Integers | SetForm::Members => {}
             }
         }
         if domains.is_empty() {
@@ -657,28 +645,6 @@ pub(super) fn depth(sort: &Sort) -> usize {
     below + 1
 }
 
-/// Every key a layout's functions may have
-fn repr_keys(r: &VarRepr, out: &mut Vec<CanonValue>) {
-    match r {
-        VarRepr::Function { keys, range }
-        | VarRepr::Map {
-            universe: keys,
-            range,
-        } => {
-            out.extend(keys.iter().cloned());
-            repr_keys(range, out);
-        }
-        VarRepr::Tuple(xs) => xs.iter().for_each(|x| repr_keys(x, out)),
-        VarRepr::Record(fs) => fs.iter().for_each(|(_, x)| repr_keys(x, out)),
-        VarRepr::SparseSet { elem, .. } | VarRepr::Seq { elem, .. } => repr_keys(elem, out),
-        VarRepr::Bool
-        | VarRepr::Int { .. }
-        | VarRepr::Enum { .. }
-        | VarRepr::BitSet { .. }
-        | VarRepr::Interned => {}
-    }
-}
-
 /// Calls `f` on `v`, held in the register form of `sort`, and on every part of it with the
 /// sort whose form [`Rep::konst`] holds that part in. That is the sort at the part's place in
 /// `sort`, which joins every value there and may be wider than the part's own
@@ -720,75 +686,6 @@ pub(super) fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &
             for (k, x) in kvs {
                 held_parts(&sorts::of_value(k), k, f);
                 held_parts(&sorts::of_value(x), x, f);
-            }
-        }
-    }
-}
-
-/// What a layout stores at one place, whose register form must hold all of it
-pub(super) enum Stored<'r> {
-    /// A value the layout lists: an enumeration's, a bit set's possible member or a function's key
-    Value(&'r CanonValue),
-    /// A set of at most this many members
-    Members(u32),
-    /// A sequence of at most `max_len` elements stored as `elem`
-    Elements { max_len: u32, elem: &'r VarRepr },
-}
-
-/// Calls `f` on everything a variable of sort `sort` stored as `repr` holds, with the sort at
-/// its place, for which [`super::super::state::Field::loaded`] requires a register form
-pub(super) fn stored_parts(sort: &Sort, repr: &VarRepr, f: &mut dyn FnMut(&Sort, Stored<'_>)) {
-    match repr {
-        VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => {}
-        VarRepr::Enum { values, .. } => values.iter().for_each(|v| f(sort, Stored::Value(v))),
-        VarRepr::BitSet { universe, .. } => {
-            if let Sort::Set(e) = sort {
-                let members = universe.len().try_into().unwrap_or(u32::MAX);
-                f(sort, Stored::Members(members));
-                universe.iter().for_each(|v| f(e, Stored::Value(v)));
-            }
-        }
-        VarRepr::SparseSet { cap, elem } => {
-            if let Sort::Set(e) = sort {
-                f(sort, Stored::Members(*cap));
-                stored_parts(e, elem, f);
-            }
-        }
-        VarRepr::Seq { max_len, elem, .. } => {
-            if let Sort::Seq(e) = sort {
-                let max_len = *max_len;
-                f(sort, Stored::Elements { max_len, elem });
-                if max_len > 0 && **e != Sort::Bottom {
-                    stored_parts(e, elem, f);
-                }
-            }
-        }
-        VarRepr::Function { keys, range }
-        | VarRepr::Map {
-            universe: keys,
-            range,
-        } => {
-            if let Sort::Function { dom, range: e } = sort {
-                keys.iter().for_each(|k| f(dom, Stored::Value(k)));
-                stored_parts(e, range, f);
-            } else if let Sort::Tuple(xs) = sort {
-                xs.iter().for_each(|x| stored_parts(x, range, f));
-            }
-        }
-        VarRepr::Tuple(rs) => {
-            if let Sort::Tuple(xs) = sort {
-                xs.iter().zip(rs).for_each(|(x, r)| stored_parts(x, r, f));
-            } else if let Sort::Function { range, .. } = sort {
-                rs.iter().for_each(|r| stored_parts(range, r, f));
-            }
-        }
-        VarRepr::Record(rs) => {
-            if let Sort::Record(fs) = sort {
-                for (n, r) in rs {
-                    if let Some(x) = fs.get(n) {
-                        stored_parts(x, r, f);
-                    }
-                }
             }
         }
     }
@@ -845,26 +742,6 @@ pub(super) fn scalars(
             scalars(k, out, fields);
             scalars(x, out, fields);
         }),
-    }
-}
-
-/// Every value a layout representation names
-fn repr_values(r: &VarRepr, add: &mut impl FnMut(&CanonValue)) {
-    match r {
-        VarRepr::Enum { values, .. } => values.iter().for_each(add),
-        VarRepr::BitSet { universe, .. } => universe.iter().for_each(add),
-        VarRepr::Function { keys, range }
-        | VarRepr::Map {
-            universe: keys,
-            range,
-        } => {
-            keys.iter().for_each(&mut *add);
-            repr_values(range, add);
-        }
-        VarRepr::Tuple(xs) => xs.iter().for_each(|x| repr_values(x, add)),
-        VarRepr::Record(fs) => fs.iter().for_each(|(_, x)| repr_values(x, add)),
-        VarRepr::SparseSet { elem, .. } | VarRepr::Seq { elem, .. } => repr_values(elem, add),
-        VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => {}
     }
 }
 

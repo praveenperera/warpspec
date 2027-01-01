@@ -12,10 +12,21 @@ const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 /// Asserts `body` gives exit code `exit`, TLC's distinct, generated and depth `counts`, and
 /// `trace`, each state's variables or none, on every backend and storage mode
 fn assert_tlc(body: &str, exit: i32, counts: (u64, u64, u64), trace: Option<serde_json::Value>) {
+    assert_configured(body, CFG, exit, counts, trace);
+}
+
+/// [`assert_tlc`] under the configuration `cfg`
+fn assert_configured(
+    body: &str,
+    cfg: &str,
+    exit: i32,
+    counts: (u64, u64, u64),
+    trace: Option<serde_json::Value>,
+) {
     let tla =
         format!("---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets\n{body}\n====\n");
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        for (mode, (code, v)) in check_modes(&tla, CFG, &[], backend) {
+        for (mode, (code, v)) in check_modes(&tla, cfg, &[], backend) {
             assert_eq!(code, Some(exit), "{mode}: {v}");
             assert_eq!(stopped_counts(&v), counts, "{mode}: {v}");
             let states = v["trace"]
@@ -140,6 +151,61 @@ Next ==
 Inv == q = {} \/ p # {}",
         0,
         (26, 58, 7),
+        None,
+    );
+}
+
+/// Both variables hold sets of integers, stored as bits in `p` and as members in `q`, whose
+/// integers no fact bounds
+#[test]
+fn a_list_of_integers_beside_bits_of_integers_passes() {
+    assert_tlc(
+        r"VARIABLES p, q
+Init == p = {} /\ q = {}
+Next ==
+  \/ (\E s \in 1..3 : p' = p \cup {s}) /\ UNCHANGED q
+  \/ (\A z \in q : z < 5) /\ q' = {y + 1 : y \in q \cup p} /\ UNCHANGED p
+Inv == \A z \in q : z <= 5",
+        0,
+        (48, 179, 6),
+        None,
+    );
+}
+
+/// The list is inside a record of a sequence, so the form of a set of pairs is decided by a
+/// part of a variable rather than by a variable
+#[test]
+fn a_list_nested_in_another_variable_beside_a_bitset_passes() {
+    assert_tlc(
+        r"VARIABLES p, h
+Init == p = {} /\ h = <<[seen |-> {}]>>
+Next ==
+  \/ (\E s, t \in 1..2 : p' = p \cup {<<s, t>>}) /\ UNCHANGED h
+  \/ /\ \A z \in h[1].seen : z[1] < 3
+     /\ h' = <<[seen |-> {<<1 + y[1], y[2]>> : y \in h[1].seen \cup p}]>>
+     /\ UNCHANGED p
+Inv == \A z \in h[1].seen : z[1] <= 3",
+        0,
+        (100, 437, 6),
+        None,
+    );
+}
+
+/// Sets of Booleans, strings, integers and pairs, each stored as bits and built at run time from
+/// the others
+#[test]
+fn sets_of_every_member_sort_keep_their_members_between_states() {
+    assert_tlc(
+        r#"VARIABLES b, s, i, c
+Init == b = {} /\ s = {} /\ i = {} /\ c = {}
+Next ==
+  /\ \E x \in BOOLEAN : b' = b \cup {x}
+  /\ \E x \in {"u", "v"} : s' = (s \ {x}) \cup {"w"}
+  /\ i' = {k \in 0..3 : Cardinality(b') <= k}
+  /\ c' = {<<x, k>> \in s' \X i' : k > 1}
+Inv == Cardinality(c) <= 2 * Cardinality(i)"#,
+        0,
+        (4, 17, 3),
         None,
     );
 }

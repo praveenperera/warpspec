@@ -2,14 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::CanonValue;
 
 use super::bounds::ValInfo;
 use super::packed::{PackedElem, SeqPack};
 use super::{Kind, PackId, Universes};
 use crate::pipeline::core_ir::{CoreProgram, Sort};
+use crate::pipeline::schema::{Stored, StoredForm, StoredLayout};
 use crate::pipeline::symmetry::Group;
-use crate::pipeline::types::{LayoutPlan, VarRepr};
 
 /// Capacity and storage form of a sequence register
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,54 +76,46 @@ pub(super) enum ElemBounds {
 }
 
 impl ElemBounds {
-    pub(super) fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
-        match (sort, repr) {
-            (Sort::Bool, VarRepr::Bool) => Self::Bool,
-            (Sort::Str | Sort::Model | Sort::Symbol, VarRepr::Enum { values, .. }) => {
-                if values.is_empty() {
-                    Self::Atom(None)
-                } else {
-                    Self::Atom(Some(values.clone()))
-                }
-            }
-            (Sort::Int, VarRepr::Int { min, max, .. }) => Self::Int {
+    pub(super) fn from_stored(stored: &Stored<'_>) -> Self {
+        match stored.form() {
+            StoredForm::Bool => Self::Bool,
+            StoredForm::Int { min, max } => Self::Int {
                 min: *min,
                 max: *max,
             },
-            (Sort::Int, VarRepr::Enum { values, .. }) => {
-                let mut bounds: Option<(i64, i64)> = None;
-                for v in values {
-                    let Node::Int(i) = v.node() else {
-                        return Self::Unsupported;
-                    };
-                    let n = i64::from(i);
-                    bounds = Some(match bounds {
-                        Some((lo, hi)) => (lo.min(n), hi.max(n)),
-                        None => (n, n),
-                    });
+            StoredForm::Listed(values) => match stored.sort() {
+                Sort::Str | Sort::Model | Sort::Symbol => {
+                    Self::Atom((!values.is_empty()).then(|| values.to_vec()))
                 }
-                match bounds {
-                    Some((min, max)) => Self::Int { min, max },
-                    None => Self::Unsupported,
+                Sort::Int => {
+                    let ints = super::ints(values);
+                    match (ints.iter().min(), ints.iter().max()) {
+                        (Some(&min), Some(&max)) => Self::Int { min, max },
+                        (None, _) | (_, None) => Self::Unsupported,
+                    }
                 }
-            }
-            (Sort::Tuple(ss), VarRepr::Tuple(rs)) if ss.len() == rs.len() => Self::Tuple(
-                ss.iter()
-                    .zip(rs)
-                    .map(|(s, r)| Self::from_repr(s, r))
+                Sort::Bottom
+                | Sort::Bool
+                | Sort::Set(_)
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Record(_)
+                | Sort::Variants(_)
+                | Sort::Function { .. }
+                | Sort::Dynamic => Self::Unsupported,
+            },
+            StoredForm::Tuple(parts) => Self::Tuple(parts.iter().map(Self::from_stored).collect()),
+            StoredForm::Record(fields) => Self::Record(
+                (fields.iter())
+                    .map(|(name, field)| ((*name).to_owned(), Self::from_stored(field)))
                     .collect(),
             ),
-            (Sort::Record(fs), VarRepr::Record(rs)) if fs.len() == rs.len() => {
-                let mut map = BTreeMap::new();
-                for (name, s) in fs {
-                    let Some((_, r)) = rs.iter().find(|(n, _)| n == name) else {
-                        return Self::Unsupported;
-                    };
-                    map.insert(name.clone(), Self::from_repr(s, r));
-                }
-                Self::Record(map)
-            }
-            _ => Self::Unsupported,
+            StoredForm::Empty
+            | StoredForm::Handle
+            | StoredForm::Bits { .. }
+            | StoredForm::Members { .. }
+            | StoredForm::Seq { .. }
+            | StoredForm::Function { .. } => Self::Unsupported,
         }
     }
 
@@ -412,7 +404,7 @@ impl Universes {
     pub(super) fn build_seq_packs(
         &mut self,
         program: &CoreProgram,
-        layout: &LayoutPlan,
+        layout: &StoredLayout<'_>,
         static_sorts: &[Sort],
         symmetry: Option<&Group>,
     ) {
@@ -420,14 +412,7 @@ impl Universes {
         for sort in program
             .temps
             .iter()
-            .chain(
-                layout
-                    .schema
-                    .vars
-                    .iter()
-                    .chain(layout.view.iter().flat_map(|v| &v.vars))
-                    .map(|v| &v.sort),
-            )
+            .chain(layout.slots().map(Stored::sort))
             .chain(static_sorts)
             .chain(self.rooms.sequences())
         {

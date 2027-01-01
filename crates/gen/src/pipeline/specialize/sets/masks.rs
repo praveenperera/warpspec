@@ -15,6 +15,7 @@ use super::SetVal;
 use super::binds::TupleWidth;
 use crate::pipeline::analysis::{FuncKind, Shape, ShapeId};
 use crate::pipeline::core_ir::{Collect, CoreVal, SetOp, SetSource, Sort, TempId};
+use crate::pipeline::schema::{AtomCounts, SetForm};
 use crate::pipeline::types::INT_SET;
 
 /// Largest finite element universe probed to precompute a constant bitmask for a filter or
@@ -383,45 +384,39 @@ impl<'a> Spec<'a> {
         self.subseteq(left.clone(), allowed, id).map(Some)
     }
 
-    /// Whether a set of `sort` lowers to a bitmask (`Rep::Set` or `Rep::Mask`) rather than a
-    /// capacity-bounded member array, reading the shared layout rules owned by `LayoutPlan`
+    /// Whether a set of `sort` is expected to lower to bits (`Rep::Set` or `Rep::Mask`) rather
+    /// than its members, as [`StoredLayout::set_form`](crate::pipeline::schema::StoredLayout)
+    /// decides for both passes. It only says which operations are cheap, and any form is right
     pub(in crate::pipeline::specialize) fn is_bitmask_set(&mut self, sort: &Sort) -> bool {
         let Sort::Set(elem) = sort else {
             return false;
         };
-        if sorts::has_dynamic(elem) {
+        // lowering reports a layout whose storage disagrees with its sorts
+        let Ok(layout) = self.layout.stored() else {
             return false;
+        };
+        match layout.set_form(elem, self.atoms()) {
+            SetForm::Word | SetForm::Bits(_) => true,
+            SetForm::Integers => self.int_sets_bounded(),
+            SetForm::Unstored | SetForm::Members => false,
         }
-        match &**elem {
-            Sort::Bool => true,
-            Sort::Str => self.input.names.len() <= 64 || self.layout.stores_only_bitsets(elem),
-            Sort::Model => {
-                let models_fit = self.models.as_ref().is_some_and(|m| match m.node() {
-                    Node::Set(xs) => xs.len() <= 64,
-                    Node::Bool(_)
-                    | Node::Int(_)
-                    | Node::Str(_)
-                    | Node::Model(_)
-                    | Node::Seq(_)
-                    | Node::Rec(_)
-                    | Node::Fun(_) => false,
-                });
-                models_fit || self.layout.stores_only_bitsets(elem)
-            }
-            Sort::Int => {
-                self.layout.view.is_none()
-                    && self.layout.stores_only_bitsets(elem)
-                    && self.int_sets_bounded()
-            }
-            Sort::Bottom
-            | Sort::Set(_)
-            | Sort::Seq(_)
-            | Sort::Tuple(_)
-            | Sort::Record(_)
-            | Sort::Variants(_)
-            | Sort::Function { .. }
-            | Sort::Symbol
-            | Sort::Dynamic => self.layout.stores_only_bitsets(elem),
+    }
+
+    /// The strings and model values lowering can meet, or more
+    fn atoms(&self) -> AtomCounts {
+        let models = self.models.as_ref().and_then(|models| match models.node() {
+            Node::Set(xs) => Some(xs.len()),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Seq(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        });
+        AtomCounts {
+            strs: self.input.names.len(),
+            models: models.unwrap_or(usize::MAX),
         }
     }
 

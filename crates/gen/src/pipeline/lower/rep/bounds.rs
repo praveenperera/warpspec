@@ -7,8 +7,9 @@ use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
 
 use super::{Kind, MAX_UNIVERSE, Universes};
 use crate::pipeline::core_ir::Sort;
+use crate::pipeline::schema::{Stored, StoredForm};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::{INT_SET, VarRepr};
+use crate::pipeline::types::INT_SET;
 
 /// Sound abstract value bounds used to size temporary sequence capacities and element ranges
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,103 +35,36 @@ pub(super) enum ValInfo {
 }
 
 impl ValInfo {
-    pub(super) fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
-        match repr {
-            VarRepr::Bool => Self::Bool,
-            VarRepr::Int { min, max, .. } => Self::Int {
+    /// What holds of every value the layout stores at a place
+    pub(super) fn from_stored(stored: &Stored<'_>) -> Self {
+        let listed = |sort: &Sort, values: &[CanonValue]| {
+            (values.iter()).fold(Self::Bottom, |acc, v| {
+                acc.join(&Self::from_const_as(sort, v))
+            })
+        };
+        match stored.form() {
+            StoredForm::Empty => Self::Bottom,
+            StoredForm::Handle => Self::Unknown,
+            StoredForm::Bool => Self::Bool,
+            StoredForm::Int { min, max } => Self::Int {
                 min: *min,
                 max: *max,
             },
-            VarRepr::Enum { values, .. } => {
-                if values.is_empty() {
-                    Self::Unknown
-                } else {
-                    values.iter().fold(Self::Bottom, |acc, v| {
-                        acc.join(&Self::from_const_as(sort, v))
-                    })
-                }
-            }
-            VarRepr::BitSet { universe, .. } => {
-                let elem_sort = sorts::elem(sort);
-                let elem = universe.iter().fold(Self::Bottom, |acc, v| {
-                    acc.join(&Self::from_const_as(&elem_sort, v))
-                });
-                Self::Set(Box::new(elem))
-            }
-            VarRepr::SparseSet { elem, .. } => {
-                Self::Set(Box::new(Self::from_repr(&sorts::elem(sort), elem)))
-            }
-            VarRepr::Seq { max_len, elem, .. } => {
-                let elem_sort = sorts::apply(sort);
-                let elem_info = if *max_len == 0 || elem_sort == Sort::Bottom {
-                    Self::Bottom
-                } else {
-                    Self::from_repr(&elem_sort, elem)
-                };
-                Self::Seq {
-                    max_len: Some(*max_len),
-                    elem: Box::new(elem_info),
-                }
-            }
-            VarRepr::Tuple(rs) => match sort {
-                Sort::Tuple(ts) if ts.len() == rs.len() => Self::Tuple(
-                    ts.iter()
-                        .zip(rs)
-                        .map(|(t, r)| Self::from_repr(t, r))
-                        .collect(),
-                ),
-                Sort::Bottom
-                | Sort::Bool
-                | Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. }
-                | Sort::Dynamic => {
-                    let elem = sorts::apply(sort);
-                    Self::Tuple(rs.iter().map(|r| Self::from_repr(&elem, r)).collect())
-                }
+            StoredForm::Listed([]) => Self::Unknown,
+            StoredForm::Listed(values) => listed(stored.sort(), values),
+            StoredForm::Bits { elem, universe } => Self::Set(Box::new(listed(elem, universe))),
+            StoredForm::Members { elem, .. } => Self::Set(Box::new(Self::from_stored(elem))),
+            StoredForm::Seq { max_len, elem } => Self::Seq {
+                max_len: Some(*max_len),
+                elem: Box::new(Self::from_stored(elem)),
             },
-            VarRepr::Record(rs) => match sort {
-                Sort::Record(fs) => {
-                    let mut map = BTreeMap::new();
-                    for (name, r) in rs {
-                        let v = fs
-                            .get(name)
-                            .map_or(Self::Unknown, |s| Self::from_repr(s, r));
-                        map.insert(name.clone(), v);
-                    }
-                    Self::Record(map)
-                }
-                Sort::Bottom
-                | Sort::Bool
-                | Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. }
-                | Sort::Dynamic => {
-                    let elem = sorts::apply(sort);
-                    let mut map = BTreeMap::new();
-                    for (name, r) in rs {
-                        map.insert(name.clone(), Self::from_repr(&elem, r));
-                    }
-                    Self::Record(map)
-                }
-            },
-            VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => {
-                Self::Fun(Box::new(Self::from_repr(&sorts::apply(sort), range)))
-            }
-            VarRepr::Interned => Self::Unknown,
+            StoredForm::Tuple(parts) => Self::Tuple(parts.iter().map(Self::from_stored).collect()),
+            StoredForm::Record(fields) => Self::Record(
+                (fields.iter())
+                    .map(|(name, field)| ((*name).to_owned(), Self::from_stored(field)))
+                    .collect(),
+            ),
+            StoredForm::Function { range, .. } => Self::Fun(Box::new(Self::from_stored(range))),
         }
     }
 

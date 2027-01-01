@@ -12,6 +12,7 @@ use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, Tree};
 
 use super::sort::{Bounds, Sort, VarRepr, Width};
+use super::stored::WORD_MEMBERS;
 use crate::pipeline::admission::{DeclineReason, EncodingLimit};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::options::{CompileOptions, LimitSource};
@@ -22,7 +23,7 @@ pub const OPEN_LEN: u32 = u32::MAX;
 
 /// Integers a set may draw from for it to be a bitset. A wider range is held as its members,
 /// since arithmetic makes integers no layout lists
-const INT_SET_LIMIT: i128 = WORD_BITS as i128;
+const INT_SET_LIMIT: i128 = WORD_MEMBERS as i128;
 
 /// Bits in a state word, which no packed leaf crosses
 pub(super) const WORD_BITS: u64 = 64;
@@ -380,6 +381,7 @@ fn int_repr(
 /// enough to keep one bit each
 fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> {
     match (sort, elem) {
+        (Sort::Bool, _) => Some(vec![tree.bool(false), tree.bool(true)]),
         (_, Bounds::FiniteDomain(vs)) if vs.len() <= MAX_SET_BITS => Some(vs.clone()),
         (
             Sort::Int,
