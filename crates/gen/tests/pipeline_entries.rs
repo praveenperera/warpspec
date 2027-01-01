@@ -268,3 +268,46 @@ fn effect_scan_bounds_unused_arguments_of_a_lazy_filter() {
         "expected decline on effectful non-empty lazy filter, got {result:?}"
     );
 }
+
+#[test]
+fn a_trap_has_a_known_place_only_where_every_trap_of_its_code_is_one_check() {
+    use warpspec_abi::TrapReason;
+    use warpspec_gen::pipeline::compile;
+    use warpspec_lir::ir::TrapPlace;
+    const WIDTH: &str = "integer exceeds the canonical width";
+    let place = |next: &str, reason: TrapReason| {
+        let body = format!("VARIABLE s\nInit == x = 0 /\\ s = {{1}}\nNext == {next}");
+        let snap = frozen(&body, "");
+        let input = snap.compiler_input(VERDICT).unwrap();
+        let package = compile(&input, CompileOptions::default()).unwrap();
+        let places = &package.lir().unwrap().meta.trap_places;
+        let fitting: Vec<TrapPlace> = (places.iter())
+            .filter(|p| p.fault().trap_reason() == Some(reason))
+            .map(|p| p.place().clone())
+            .collect();
+        assert_eq!(fitting.len(), 1, "{next}: {places:?}");
+        fitting[0].clone()
+    };
+    let over = |domain: &str| {
+        format!(
+            r"\E y \in {domain} : x' = (IF x = 1 THEN x + 2147483647 ELSE y) /\ s' = s \cup {{2}}"
+        )
+    };
+    assert_eq!(
+        place(&over("{1, 2}"), TrapReason::Capacity),
+        TrapPlace::Known(WIDTH.into())
+    );
+    // the number of successors depends on the state, so a full batch stops a run too
+    assert_eq!(
+        place(&over("s"), TrapReason::Capacity),
+        TrapPlace::Possible(vec![WIDTH.into()])
+    );
+    let several = r"x < 6 /\ x' = x + 1 /\ s' = s \cup {x} /\ (IF x < 5 THEN x < 4 \/ x ^ x = 1 ELSE \E f \in [s -> s] : f[1] = 1)";
+    assert_eq!(
+        place(several, TrapReason::Unsupported),
+        TrapPlace::Possible(vec![
+            "an exponent of values known only at run time".into(),
+            "a set of functions over a set known only at run time".into(),
+        ])
+    );
+}

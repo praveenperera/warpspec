@@ -30,7 +30,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
+pub(crate) use stop::{
+    OverflowEnd, OverflowPath, fork_overflow, invariant_overflow, overflow, usage,
+};
 use transcript::OrderedTranscript;
 use warpspec_abi::{
     finalization::CheckKind,

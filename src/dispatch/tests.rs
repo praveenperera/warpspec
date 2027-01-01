@@ -116,6 +116,10 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
     .unwrap();
 }
 
+fn unlisted(reason: warpspec_abi::TrapReason, stage: Option<TrapStage>) -> LocatedTrap {
+    LocatedTrap::of(&[], reason, stage)
+}
+
 #[test]
 fn internal_failures_cannot_enter_the_retry_policy() {
     assert!(matches!(
@@ -127,7 +131,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             message: "missing walk".to_owned().try_into().unwrap(),
         };
         assert!(
-            matches!(claim_decline(engine, &internal, &mut report::Output::default()), Err(Stop::Fault(m)) if m == "missing walk")
+            matches!(claim_decline(engine, &internal, unlisted, &mut report::Output::default()), Err(Stop::Fault(m)) if m == "missing walk")
         );
         let unsupported = ClaimStop::Refusal {
             trap: None,
@@ -135,7 +139,12 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             reason: "no temporal support".to_owned().try_into().unwrap(),
         };
         assert!(matches!(
-            claim_decline(engine, &unsupported, &mut report::Output::default()),
+            claim_decline(
+                engine,
+                &unsupported,
+                unlisted,
+                &mut report::Output::default()
+            ),
             Ok(Fallback {
                 kind: FallbackKind::Unsupported,
                 ..
@@ -150,11 +159,11 @@ fn internal_failures_cannot_enter_the_retry_policy() {
                 .unwrap(),
         };
         assert!(matches!(
-            claim_decline(engine, &unsettled, &mut report::Output::default()),
+            claim_decline(engine, &unsettled, unlisted, &mut report::Output::default()),
             Ok(Fallback { kind: FallbackKind::Unsettled, why: ref m }) if m == "the value core declined an operation: probe"
         ));
         assert!(matches!(
-            claim_decline(engine, &unsettled, &mut report::Output::default()).unwrap().into_forced(),
+            claim_decline(engine, &unsettled, unlisted, &mut report::Output::default()).unwrap().into_forced(),
             Err(Stop::MaybeEval(ref m)) if m == "the value core declined an operation: probe"
         ));
         let encoding = ClaimStop::Encoding {
@@ -163,11 +172,11 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             reason: None,
         };
         assert!(matches!(
-            claim_decline(engine, &encoding, &mut report::Output::default()),
+            claim_decline(engine, &encoding, unlisted, &mut report::Output::default()),
             Ok(Fallback { why: ref message, kind: FallbackKind::Encoding(None) }) if message == &format!("a value left the {} runner's encoding", engine.name())
         ));
         assert!(matches!(
-            claim_decline(engine, &encoding, &mut report::Output::default())
+            claim_decline(engine, &encoding, unlisted, &mut report::Output::default())
                 .unwrap()
                 .into_forced(),
             Ok(report::Completion::RunnerEncoding { reason: None, .. })
@@ -178,14 +187,19 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             reason: Some(warpspec_abi::TrapReason::Capacity),
         };
         assert!(matches!(
-            claim_decline(engine, &typed_encoding, &mut report::Output::default()),
+            claim_decline(engine, &typed_encoding, unlisted, &mut report::Output::default()),
             Ok(Fallback { why: ref message, kind: FallbackKind::Trapped(warpspec_abi::TrapReason::Capacity, None) })
                 if message.contains(warpspec_abi::TrapReason::Capacity.description())
         ));
         assert!(matches!(
-            claim_decline(engine, &typed_encoding, &mut report::Output::default())
-                .unwrap()
-                .into_forced(),
+            claim_decline(
+                engine,
+                &typed_encoding,
+                unlisted,
+                &mut report::Output::default()
+            )
+            .unwrap()
+            .into_forced(),
             Ok(report::Completion::RunnerEncoding {
                 reason: Some(warpspec_abi::TrapReason::Capacity),
                 ..
@@ -195,7 +209,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             limit: warpspec_abi::CapacityKind::TableFull,
         };
         assert!(matches!(
-            claim_decline(engine, &capacity, &mut report::Output::default()),
+            claim_decline(engine, &capacity, unlisted, &mut report::Output::default()),
             Err(Stop::Limit(_))
         ));
     }
@@ -774,7 +788,8 @@ fn every_trap_stage_survives_the_runner_wire() {
             let decoded = serde_json::from_slice(&encoded).unwrap();
             for engine in [Engine::Jit, Engine::Rustc] {
                 let fallback =
-                    claim_decline(engine, &decoded, &mut report::Output::default()).unwrap();
+                    claim_decline(engine, &decoded, unlisted, &mut report::Output::default())
+                        .unwrap();
                 assert_eq!(fallback.kind, FallbackKind::Trapped(reason, stage));
                 let forced = fallback.into_forced();
                 match reason.class() {
@@ -833,7 +848,7 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
                         .unwrap();
                     let package = pipeline::compile(&input, Default::default()).unwrap();
                     output.generated(&package, std::time::Duration::ZERO);
-                    let fallback = claim_decline(Engine::Jit, &stop, &mut output)?;
+                    let fallback = claim_decline(Engine::Jit, &stop, unlisted, &mut output)?;
                     policy.decline(ready, fallback, &mut race, &mut output)
                 },
             );

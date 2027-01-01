@@ -4,10 +4,10 @@
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
 use super::{COMPILE_DEADLINE_REASON, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu};
+use crate::{progress, report, request::Cpu, trap::LocatedTrap};
 use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
-use warpspec_abi::TrapClass;
+use warpspec_abi::{TrapClass, TrapReason};
 use warpspec_gen::pipeline::{
     DeclineReason,
     lower::LowerError,
@@ -340,8 +340,12 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 pub(super) fn claim_decline(
     engine: Engine,
     reason: &ClaimStop,
+    located: impl Fn(TrapReason, Option<TrapStage>) -> LocatedTrap,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
+    let place = |trap: Option<TrapReason>, stage: Option<TrapStage>| {
+        trap.map_or_else(String::new, |r| located(r, stage).place().to_string())
+    };
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
         ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
@@ -353,7 +357,12 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsupported, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            format!("the {} runner stopped: {}", engine.name(), reason.as_str()),
+            format!(
+                "the {} runner stopped: {}{}",
+                engine.name(),
+                reason.as_str(),
+                place(*trap, *stage)
+            ),
         ),
         ClaimStop::Unsettled {
             reason,
@@ -363,7 +372,7 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsettled, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            reason.as_str().into(),
+            format!("{}{}", reason.as_str(), place(*trap, *stage)),
         ),
         ClaimStop::Fork { .. } => (
             FallbackKind::Encoding(Some(TrapStage::Next)),
@@ -373,8 +382,9 @@ pub(super) fn claim_decline(
             FallbackKind::encoding(*reason, *stage),
             match reason {
                 Some(trap) => format!(
-                    "a value left the {} runner's encoding ({trap})",
-                    engine.name()
+                    "a value left the {} runner's encoding ({})",
+                    engine.name(),
+                    located(*trap, *stage)
                 ),
                 None => format!("a value left the {} runner's encoding", engine.name()),
             },

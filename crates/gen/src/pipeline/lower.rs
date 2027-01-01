@@ -45,6 +45,8 @@ mod view;
 mod walk;
 mod weight;
 
+use std::cell::RefCell;
+
 use entry::{batch_fits, fingerprints, invariants_fn, mix, slot_fn, slot_parts, successors_fn};
 use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
@@ -54,7 +56,7 @@ use runtime::{RuntimePlan, rt_start, runtime_plan};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
-use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
+use warpspec_lir::ir::{InitReplay, Int, Pass, TrapPlaces, Ty};
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::Tree;
 
@@ -338,6 +340,7 @@ fn build_raw(
         fields: &fields,
         var_reps: &var_reps,
         sites: &program.sites,
+        unsited: RefCell::default(),
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
@@ -384,6 +387,7 @@ fn build_raw(
         &decoder,
         m.intern.as_ref(),
     ));
+    m.meta.trap_places = TrapPlaces::of(&m.meta.sites, &l.unsited.take());
     // the one-word fingerprint below is a bijection of the packed state itself
     let plan = core.layout().plan();
     if !request.target().is_gpu()

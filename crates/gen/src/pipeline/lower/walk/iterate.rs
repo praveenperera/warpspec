@@ -1,6 +1,6 @@
 //! Loops over the members of a domain, each with what it binds
 
-use warpspec_abi::{BuildOutcome, FaultKind};
+use warpspec_abi::BuildOutcome;
 use warpspec_lir::build::abi::pack_build;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedLocal, StagedVal, TypedLocal, TypedVal,
@@ -400,9 +400,7 @@ impl<'m> Ctx<'m> {
                 k.hold(self.complete(b, repeat.state))?;
                 k.hold(self.emit_charged(b, BuildOutcome::Built))
             })?;
-            b.if_then(wide.into_val(), |b| {
-                k.hold(self.fail_kind(b, FaultKind::EncodingLimit))
-            })
+            b.if_then(wide.into_val(), |b| k.hold(self.fail(b, None)))
         })
     }
 

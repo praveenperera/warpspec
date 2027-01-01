@@ -1159,6 +1159,78 @@ pub struct FaultSite {
     pub expr: Option<std::num::NonZeroU64>,
 }
 
+/// Where the model stops a run with one trap's fault code
+///
+/// The code gives the trap's reason and stage but not its place, so the lowering works the place
+/// out from every trap it emitted ([`TrapPlaces::of`])
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrapPlaces {
+    #[serde(with = "fault_code")]
+    fault: warpspec_abi::FaultKind,
+    place: TrapPlace,
+}
+
+/// What a model can say of the place a trap stopped a run at
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrapPlace {
+    /// Every trap with the code is this check
+    Known(String),
+    /// The trap is one of these checks, or one the model emitted without a site. Empty where
+    /// it emitted no other
+    Possible(Vec<String>),
+}
+
+impl TrapPlaces {
+    /// The places of every trap of a model that records `sites` and emitted the traps in
+    /// `unsited` with no site of their own. Statements that share one function keep each of
+    /// their sites, so a trap there is known only where one check stands for all of them
+    pub fn of(sites: &[FaultSite], unsited: &[warpspec_abi::FaultKind]) -> Vec<Self> {
+        let mut traps: Vec<(warpspec_abi::FaultKind, Vec<String>)> = Vec::new();
+        for (fault, label) in (sites.iter().map(|s| (s.fault, Some(&s.label))))
+            .chain(unsited.iter().map(|fault| (*fault, None)))
+            .filter(|(fault, _)| fault.trap_reason().is_some())
+        {
+            let at = traps
+                .iter()
+                .position(|(f, _)| *f == fault)
+                .unwrap_or_else(|| {
+                    traps.push((fault, Vec::new()));
+                    traps.len() - 1
+                });
+            let labels = &mut traps[at].1;
+            if let Some(label) = label
+                && !labels.contains(label)
+            {
+                labels.push(label.clone());
+            }
+        }
+        traps
+            .into_iter()
+            .map(|(fault, mut labels)| {
+                let place = match labels.pop() {
+                    Some(only) if labels.is_empty() && !unsited.contains(&fault) => {
+                        TrapPlace::Known(only)
+                    }
+                    last => {
+                        labels.extend(last);
+                        TrapPlace::Possible(labels)
+                    }
+                };
+                Self { fault, place }
+            })
+            .collect()
+    }
+
+    /// The reason and stage of the trap
+    pub fn fault(&self) -> warpspec_abi::FaultKind {
+        self.fault
+    }
+
+    pub fn place(&self) -> &TrapPlace {
+        &self.place
+    }
+}
+
 mod fault_code {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
     use warpspec_abi::FaultKind;
@@ -1244,6 +1316,9 @@ pub struct Meta {
     /// Fault sites in Core order, including checks optimized away
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites: Vec<FaultSite>,
+    /// Where each trap the code emits can have stopped a run
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trap_places: Vec<TrapPlaces>,
     /// Ordered TLC action index per executable slot
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlc_action_ids: Vec<u32>,

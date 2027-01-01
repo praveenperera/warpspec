@@ -19,6 +19,7 @@ pub(crate) use runner::proc;
 mod sany;
 mod sany_xml;
 mod tlc;
+mod trap;
 mod upgrade;
 
 use request::Cmd;

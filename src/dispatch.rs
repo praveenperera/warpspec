@@ -26,10 +26,12 @@ use crate::{
         storage::Storage,
     },
     tlc::tool::UserOutput,
+    trap::LocatedTrap,
 };
 use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
+use warpspec_abi::TrapReason;
 use warpspec_abi::wire::claim::{
-    ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
+    ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop, TrapStage,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
@@ -59,7 +61,6 @@ use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, took_over};
 use report::{Fallback, FallbackKind, Route};
-use warpspec_abi::wire::claim::TrapStage;
 
 pub(crate) fn check(r: Request) -> ExitCode {
     let output = report::Output::new(&r);
@@ -453,6 +454,15 @@ impl ExecModel {
                 .map_or(InitReplay::LiveRegisters, |m| m.meta.init_replay),
             Self::Cached(c) => c.init_replay,
         }
+    }
+
+    /// The trap of `reason` a run of this model stopped at in `stage`
+    fn trap(&self, reason: TrapReason, stage: Option<TrapStage>) -> LocatedTrap {
+        let places = match self {
+            Self::Compiled(p) => p.lir().map_or(&[][..], |m| &m.meta.trap_places),
+            Self::Cached(c) => &c.trap_places,
+        };
+        LocatedTrap::of(places, reason, stage)
     }
 
     fn uses_intern(&self) -> bool {

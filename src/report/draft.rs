@@ -190,11 +190,11 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
                 }
                 OverflowCause::Invariant {
                     name,
-                    reason,
+                    trap,
                     stats,
                 } => {
                     out["error"]["invariant"] = json!(name);
-                    out["error"]["cause"] = trap_cause(*reason);
+                    out["error"]["cause"] = trap_cause(trap.as_ref().map(|trap| trap.reason));
                     out["compiled_bfs"] = totals::at_stop(stats);
                 }
             }

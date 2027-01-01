@@ -5,7 +5,7 @@
 use super::render::Unread;
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
-use crate::runner::rustc::NoCargo;
+use crate::{runner::rustc::NoCargo, trap::LocatedTrap};
 use std::process::ExitCode;
 use warpspec_abi::{
     stop::StopKind,
@@ -304,7 +304,7 @@ pub(crate) struct Overflow {
 pub(super) enum OverflowCause {
     Invariant {
         name: String,
-        reason: Option<warpspec_abi::TrapReason>,
+        trap: Option<LocatedTrap>,
         stats: Box<warpspec_interp::Stats>,
     },
     Fork,
@@ -359,7 +359,7 @@ pub(crate) enum OverflowEnd<'a> {
 pub(crate) fn overflow(
     package: &warpspec_gen::pipeline::CompiledPackage,
     which: &warpspec_abi::wire::claim::Check,
-    reason: Option<warpspec_abi::TrapReason>,
+    trap: Option<LocatedTrap>,
     path: OverflowPath<'_>,
     mut stats: warpspec_interp::Stats,
 ) -> Result<super::Completion, Stop> {
@@ -405,21 +405,26 @@ pub(crate) fn overflow(
     Ok(super::Completion::Overflow(Overflow {
         cause: OverflowCause::Invariant {
             name,
-            reason,
+            trap,
             stats: Box::new(stats),
         },
         path: rendered,
     }))
 }
 
+/// Says that the invariant `name` left the compiled encoding at `trap`, where the run gave one
+pub(crate) fn invariant_overflow(name: &str, trap: Option<&LocatedTrap>) -> String {
+    match trap {
+        Some(trap) => format!("Encoding overflow evaluating invariant {name} ({trap})"),
+        None => format!("Encoding overflow evaluating invariant {name}"),
+    }
+}
+
 impl Overflow {
     pub(super) fn publish(&self, output: &Output, startup: &[Vec<String>]) -> ExitCode {
         let message = match &self.cause {
             OverflowCause::Fork => "Successor multiplicity exceeds the compiled encoding".into(),
-            OverflowCause::Invariant { name, reason, .. } => match reason {
-                Some(trap) => format!("Encoding overflow evaluating invariant {name} ({trap})"),
-                None => format!("Encoding overflow evaluating invariant {name}"),
-            },
+            OverflowCause::Invariant { name, trap, .. } => invariant_overflow(name, trap.as_ref()),
         };
         let tag = StopTag::Kind(StopKind::EncodingOverflow);
         let cause = StopCause::Overflow(self);
@@ -465,7 +470,11 @@ mod tests {
                 Ok(Completion::Overflow(Overflow {
                     cause: OverflowCause::Invariant {
                         name: "Inv".into(),
-                        reason: Some(warpspec_abi::TrapReason::Capacity),
+                        trap: Some(LocatedTrap::of(
+                            &[],
+                            warpspec_abi::TrapReason::Capacity,
+                            None,
+                        )),
                         stats: Default::default(),
                     },
                     path: warpspec_trace::Rendered {
@@ -554,7 +563,7 @@ mod tests {
             let run = Ok(Completion::Overflow(Overflow {
                 cause: OverflowCause::Invariant {
                     name: "Inv".into(),
-                    reason: None,
+                    trap: None,
                     stats: Default::default(),
                 },
                 path: warpspec_trace::Rendered {

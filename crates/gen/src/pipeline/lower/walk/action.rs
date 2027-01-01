@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use warpspec_abi::{BuildOutcome, FaultCause, FaultKind, FaultStage};
+use warpspec_abi::BuildOutcome;
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedLocal, StagedVal, TypedLocal, TypedVal,
@@ -244,7 +244,7 @@ impl<'m> Ctx<'m> {
                 // An incomplete successor counts as generated. Its site tells the host
                 // that this encoding fault is TLC's unassigned-variable error.
                 self.count_generated(b)?;
-                self.fail_at(b, FaultKind::EncodingLimit, warpspec_abi::INCOMPLETE_SITE)
+                self.fail_incomplete(b)
             }
             Action::Generate(Generated::Complete { state, judge }) => {
                 self.complete(b, state)?;
@@ -420,19 +420,6 @@ impl<'m> Ctx<'m> {
                 carry(|k| b.if_else(c, |b| k.hold(x.judge(b, then)), |b| k.hold(y.judge(b, els))))
             }
         }
-    }
-
-    pub(in crate::pipeline::lower) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        if let Delivery::Measure(meter) = self.delivery()?.0 {
-            return Ok(b.ret(meter.measured(Measurement::Full))?);
-        }
-        self.fail_kind(
-            b,
-            FaultKind::new(
-                FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
-                FaultStage::Next,
-            ),
-        )
     }
 
     pub(super) fn charge(

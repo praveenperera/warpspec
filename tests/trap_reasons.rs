@@ -179,6 +179,37 @@ fn non_encoding_traps_do_not_claim_encoding_overflow_on_jit_or_rustc() {
     }
 }
 
+#[test]
+fn a_stop_names_its_check_only_where_the_model_has_no_other_for_it() {
+    let dir = TempDir::new().unwrap();
+    const CHECK: &str = "integer exceeds the canonical width";
+    let capacity = TrapReason::Capacity.description();
+    let (tla, cfg) = write_case(
+        &dir,
+        "TrapPlace",
+        "EXTENDS Integers\n\
+         VARIABLES x, s\n\
+         Init == x = 1 /\\ s = {1}\n\
+         Next == \\E y \\in s : x' = (IF x = 1 THEN x + 2147483647 ELSE y) /\\ s' = s \\cup {2}",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["jit", "rustc"] {
+        // a search that goes on after a violation keeps each state's successors in a batch, and
+        // a full batch stops the run too, which is no check of the spec
+        for (extra, place) in [
+            (&[][..], format!("{capacity}: {CHECK}")),
+            (&["--continue"], format!("{capacity}, possibly {CHECK}")),
+        ] {
+            let out = run_check(&tla, &cfg, backend, extra);
+            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {out:?}");
+            let v = json(&out);
+            assert_eq!(v["result"], "stopped", "{backend} {extra:?}: {v}");
+            let msg = v["error"]["message"].as_str().unwrap();
+            assert!(msg.contains(&place), "{backend} {extra:?}: {msg}");
+        }
+    }
+}
+
 fn run_check_cached(
     tla: &str,
     cfg: &str,

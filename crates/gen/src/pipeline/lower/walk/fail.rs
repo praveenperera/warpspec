@@ -1,6 +1,6 @@
 //! Where a run stops: each check, the site it reports and the code it returns
 
-use warpspec_abi::{FaultCause, FaultKind, FaultStage};
+use warpspec_abi::{FaultCause, FaultKind, FaultStage, TrapReason};
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
@@ -134,8 +134,24 @@ impl<'m> Ctx<'m> {
         self.fail_kind(b, kind)
     }
 
-    /// Stops the walk with `kind`
-    pub(super) fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
+    /// Stops the walk on a successor that leaves a variable unassigned
+    pub(super) fn fail_incomplete(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
+        self.fail_at(b, kind, warpspec_abi::INCOMPLETE_SITE)
+    }
+
+    /// Stops the walk where a batch of successors has no room left, a trap no site records
+    pub(in crate::pipeline::lower) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        if let Delivery::Measure(meter) = self.delivery()?.0 {
+            return Ok(b.ret(meter.measured(Measurement::Full))?);
+        }
+        let kind = FaultKind::new(FaultCause::Trap(TrapReason::Capacity), FaultStage::Next);
+        self.l.unsited.borrow_mut().push(kind);
+        self.fail_kind(b, kind)
+    }
+
+    /// Stops the walk with `kind`, a site's or one its caller records
+    fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
         // the overflow site `build` leaves names no generator site table, which this model
         // has none of: a non-TLC stop names no site, and a TLC error is told apart only
         // by whether it was raised before the successor was generated (0) or on it
@@ -149,7 +165,7 @@ impl<'m> Ctx<'m> {
         self.fail_at(b, kind, at)
     }
 
-    pub(super) fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
+    fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
         match &self.role {
             Role::Slot(_) => {
                 let (delivery, t) = self.delivery()?;

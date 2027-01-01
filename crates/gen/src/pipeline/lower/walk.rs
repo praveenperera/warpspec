@@ -85,6 +85,8 @@ pub struct Lowering<'m> {
     pub fields: &'m [Field],
     pub var_reps: &'m [Rep],
     pub sites: &'m [FaultSite],
+    /// The traps emitted so far that belong to none of the sites
+    pub unsited: RefCell<Vec<FaultKind>>,
     /// The startup store the universes' values live in, whose name table the lowering only
     /// reads
     pub tree: &'m Tree,
