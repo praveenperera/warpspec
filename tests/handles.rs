@@ -5,8 +5,7 @@ use std::{fs, path::Path, process::Command, sync::Arc};
 use serde_json::Value as Json;
 use warpspec_cranelift::Arena;
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant, compile,
-    lower::LowerError,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, compile, lower::LowerError,
 };
 use warpspec_interp::{Limits, Options, PackedModel, RunConfig, StartupOutcome, startup};
 use warpspec_lir::{
@@ -217,9 +216,7 @@ fn lir_checks_order_after_resolving_each_nested_member_and_declines_devices() {
         matches!(compile(&gpu,CompileOptions::default()),Err(LowerError::Declined(DeclineReason::InternedHandle {variable: Some((_,name))})) if name=="bag")
     );
     let input = snap
-        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-            EffectGrant::Denied,
-        )))
+        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
         .unwrap();
     let mut package = compile(&input, CompileOptions::default()).unwrap();
     let m = package.lir().unwrap();

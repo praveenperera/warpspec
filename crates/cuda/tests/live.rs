@@ -7,7 +7,7 @@
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
 
-use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -144,7 +144,7 @@ fn verdict(name: &str) -> warpspec_lir::VerifiedModule {
         _ => panic!("unknown liveness model: {name}"),
     }
     .unwrap_or_else(|e| panic!("{name}: {e}"));
-    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let request = CompileRequest::verdict(CompileTarget::Cpu);
     let package = fixture
         .compile(request, Default::default())
         .unwrap_or_else(|e| panic!("{name}: {e}"));

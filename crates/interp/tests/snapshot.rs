@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use warpspec_interp::{
-    CapturedInputs, CompileDecline, CompileRequest, CompileTarget, EffectGrant, FinalReport,
-    Limits, NoEffects, Options, Postconditions, PrintPhase, ProbePlatform, Recorded, RunConfig,
-    RunGrant, StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
+    CapturedInputs, CompileDecline, CompileRequest, CompileTarget, FinalReport, Limits, NoEffects,
+    Options, Postconditions, PrintPhase, ProbePlatform, Recorded, RunConfig, RunGrant,
+    StartupOutcome, StartupReport, StartupSnapshot, Stop, Verdict, startup,
 };
 
 const SPEC: &str = r#"---- MODULE Snap ----
@@ -494,9 +494,7 @@ Post == TLCGet(1) = 42 /\ TLCGet("distinct") = 10000 /\ TLCGet("stats").generate
         };
         let snap = ready.snapshot().unwrap().clone();
         let input = snap
-            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                EffectGrant::Runtime,
-            )))
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
             .unwrap();
         let bound = ready.bind_input(&input).unwrap();
         assert!(ready.prove_unused::<warpspec_interp::Registers>().is_none());
@@ -578,14 +576,9 @@ fn the_compiler_input_carries_the_active_checks_and_the_split_actions() {
             };
             let snap = ready.snapshot().expect("snapshot").clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                 .expect("compiler input");
-            assert_eq!(
-                input.request,
-                CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime))
-            );
+            assert_eq!(input.request, CompileRequest::verdict(CompileTarget::Cpu));
             let checks = &input.checks;
             let names = |cs: &[warpspec_sema::startup::ActiveCheck<'_>]| {
                 cs.iter()
@@ -702,7 +695,7 @@ Bounded == \A k \in {2} : [](x <= k)"#;
     let report = with_ready("targets", body, cfg, |ready| {
         let snap = ready.snapshot().unwrap();
         let probe = CompileRequest::probe(ProbePlatform::Gpu);
-        let verdict = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let verdict = CompileRequest::verdict(CompileTarget::Cpu);
         let a = snap.compiler_input(probe).unwrap();
         let b = snap.compiler_input(verdict).unwrap();
         let foreign = other.compiler_input(probe).unwrap();
@@ -995,9 +988,7 @@ fn exact_runtime_witness_bypasses_the_limit() {
                 };
                 let snapshot = ready.snapshot().unwrap().clone();
                 let input = snapshot
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Denied,
-                    )))
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                     .unwrap();
                 let bound = ready.bind_input(&input).unwrap();
                 let candidate = |x| Candidate {
@@ -1102,16 +1093,12 @@ fn wire_pass_requires_complete_seen_states() {
             |ready| {
                 let snapshot = ready.snapshot().unwrap().clone();
                 let input = snapshot
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Runtime,
-                    )))
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                     .unwrap();
                 let bound = ready.bind_input(&input).unwrap();
                 // a second projection's values live in a store of their own
                 let other = snapshot
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Runtime,
-                    )))
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                     .unwrap();
                 let row = vec![input.startup.tree.int(0)];
                 let seen = match change {
@@ -1197,9 +1184,7 @@ fn finish_summary(
             };
             let snap = ready.snapshot().unwrap().clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                 .unwrap();
             let bound = ready.bind_input(&input).unwrap();
             let claim = ExitClaim::new(

@@ -881,7 +881,7 @@ fn non_boolean_init_keeps_prints_in_check_reports() {
                     assert_unsupported(
                         out.status.code(),
                         &json(&out),
-                        "unsupported effect: the compilation is granted no effects",
+                        "unsupported effect: compiled code performs no print, register or random effect",
                         &[],
                     );
                 } else {

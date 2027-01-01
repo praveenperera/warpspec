@@ -6,7 +6,7 @@ use std::rc::Rc;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal, TypedVal,
 };
-use warpspec_lir::ir::{HostFn, Int, Pass, Ty};
+use warpspec_lir::ir::{Int, Pass, Ty};
 
 use super::super::core_ir::CoreProgram;
 use super::super::core_ir::emission::{Batch, ExecutableSlot, Prefix, Storage};
@@ -130,7 +130,6 @@ pub(in crate::pipeline) fn slot_fn(
                 let want = b.let_val("want", it.get().index(StagedVal::u64(0))?)?;
                 let at = b.let_val("at", StagedVal::u64(0))?;
                 let meter = match batch {
-                    Batch::Inline(storage) => Some(Meter::new(b, storage)?),
                     Batch::Measure(..) | Batch::Unchecked => None,
                 };
                 let delivery = Delivery::Build(Rc::new(Cursor {
@@ -371,15 +370,11 @@ pub(in crate::pipeline) fn successors_fn(
     slots: &[ExecutableSlot<'_>],
     words: u64,
     pruned: Option<EdgeChecks>,
-    runtime: bool,
     batch: Batch,
 ) -> LR<()> {
     const CHUNK: usize = 8;
     let storage = batch.search_storage();
     let begin = |b: &mut BlockBuilder<'_, '_>| -> BuildResult<Option<Meter>> {
-        if runtime {
-            b.host_stmt(HostFn::ExpandBegin, vec![])?;
-        }
         storage.map(|s| Meter::new(b, s)).transpose()
     };
     let chunked = l.codecs.pass() == Pass::Value && slots.len() > CHUNK;

@@ -114,7 +114,7 @@ pub use run::{
 pub use simulate::{SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
 pub use snapshot::{
     CanonStartup, CheckerOptions, CompileDecline, CompileRequest, CompileTarget, CompilerInput,
-    EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
+    ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use warpspec_sema::hir::IdSpace;
 pub use warpspec_sema::plan::{ConfigError, ConfigFault};

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::visit::{Seen, Visit};
-use super::{Block, CoreExpr, CoreVal, Def, End, SetSource, Stmt, TempId, each_operand};
+use super::{Block, CoreExpr, CoreVal, End, SetSource, Stmt, TempId, each_operand};
 
 /// Drops each binding in `b` nothing reads that `total` says always gives a value
 pub(super) fn drop_unread(b: &mut Block, total: &dyn Fn(TempId) -> bool) {
@@ -54,11 +54,7 @@ impl Sweep<'_> {
         let mut kept = Vec::with_capacity(stmts.len());
         while let Some(mut s) = stmts.pop() {
             match &mut s {
-                Stmt::Let {
-                    dst,
-                    def: Def::Expr(expr),
-                    ..
-                } => {
+                Stmt::Let { dst, def: expr, .. } => {
                     let unread = self.reads.0.get(dst).is_none_or(|n| *n == 0);
                     if unread && (self.total)(*dst) {
                         each_operand(expr, &mut |v| self.reads.drop(v));
@@ -75,13 +71,7 @@ impl Sweep<'_> {
                     self.block(then);
                 }
                 Stmt::Fold { body, .. } => self.block(body),
-                Stmt::Let {
-                    def: Def::ReadRegister { .. },
-                    ..
-                }
-                | Stmt::Check { .. }
-                | Stmt::Effect { .. }
-                | Stmt::Witness { .. } => {}
+                Stmt::Check { .. } | Stmt::Witness { .. } => {}
             }
             kept.push(s);
         }

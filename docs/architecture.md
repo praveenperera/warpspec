@@ -736,7 +736,7 @@ The compiled runners refuse TLC's counters (`TLCGet("distinct")`, `"generated"`,
 Every runtime operator keeps the model off the GPU. The compiler declines it with a `cpu_only_builtin` blocker ([When a check cannot use the GPU](#when-a-check-cannot-use-the-gpu)), so the default backend checks on the CPU with a note and `--gpu` stops with the reason and a separate hint:
 
 ```
-unsupported: unsupported effect: a GPU target performs no print, register or random effect
+unsupported: unsupported effect: compiled code performs no print, register or random effect
 hint: run with --cpu
 ```
 

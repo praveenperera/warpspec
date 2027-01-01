@@ -12,9 +12,8 @@
 //!    [`policy::Policy::after_decline`] may also have it check the initial states alone
 //!
 //! Beside them tier 0's probe ([`tier0::Race`]) runs the interpreter with no effects while the
-//! check's own machine ([`CheckEffects`]) keeps them. A compiled search is denied every effect
-//! ([`COMPILED_EFFECTS`]), so a spec that prints as it searches is declined by the compiler and
-//! its probe is refused: the interpreter answers it under `auto`, and `jit` stops with no answer
+//! check's own machine ([`CheckEffects`]) keeps them. Compiled code has no effects, so a spec
+//! that prints as it searches is declined by the compiler and its probe is refused: the interpreter answers it under `auto`, and `jit` stops with no answer
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
     progress, report,
@@ -32,7 +31,7 @@ use warpspec_abi::wire::claim::{
     ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
 };
 use warpspec_gen::pipeline::{
-    self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage,
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
@@ -243,17 +242,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     output.show(run, startup_prints, &effects)
 }
 
-/// What compiled code may do to the world in this command: nothing. A granted model prints
-/// through the runner's own host runtime, which writes to stdout as it searches and never asks
-/// the check's gate ([`CheckEffects`]). Its prints would stand beside an interpreter run that
-/// takes the check over, and a stopped report could not withhold them. So a spec whose search
-/// prints, writes registers or draws is declined before it has any effect, and the interpreter
-/// answers it where it may
-pub(crate) const COMPILED_EFFECTS: EffectGrant = EffectGrant::Denied;
-
-/// What every CPU search is compiled for: a verdict
-pub(crate) const CPU_REQUEST: CompileRequest =
-    CompileRequest::verdict(CompileTarget::Cpu(COMPILED_EFFECTS));
+/// What every CPU search is compiled for: a verdict. Compiled code has no effect to grant, so a
+/// spec whose search prints, draws or touches a TLC register is declined before it runs, and the
+/// interpreter answers it where it may, through the check's own effects ([`CheckEffects`])
+pub(crate) const CPU_REQUEST: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Engine {

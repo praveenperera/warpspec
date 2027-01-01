@@ -4,12 +4,10 @@
 mod pipeline;
 
 use pipeline::Fixture;
-use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, CompiledPackage, EffectGrant, types::TrapReason,
-};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget, CompiledPackage, types::TrapReason};
 
 const STACK_BYTES: usize = 1536 * 1024;
-const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 fn on_compiler_stack(test: fn()) {
     std::thread::Builder::new()

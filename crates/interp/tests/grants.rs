@@ -437,34 +437,6 @@ Next == x' = x /\ PrintT(x)"#,
 }
 
 #[test]
-fn a_snapshot_cannot_upgrade_an_effect_free_machine() {
-    use warpspec_interp::{
-        CompileDecline, CompileRequest, CompileTarget, EffectGrant, ProbePlatform,
-    };
-
-    let dir = Dir::spec(
-        "no_upgrade",
-        "Init == x = 0\nNext == x' = x",
-        "INIT Init NEXT Next",
-    );
-    startup(&dir.tla(), &dir.cfg(), config(NoEffects), |outcome| {
-        let StartupOutcome::Ready(ready) = outcome else {
-            panic!("expected search")
-        };
-        let snapshot = ready.snapshot().unwrap();
-        let runtime = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
-        assert_eq!(
-            snapshot.compiler_input(runtime).err(),
-            Some(CompileDecline::RuntimeEffectsDenied)
-        );
-        let probe = CompileRequest::probe(ProbePlatform::Cpu);
-        assert_eq!(snapshot.compiler_input(probe).unwrap().request, probe);
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
 fn a_startup_clock_definition_records_one_replayable_sample() {
     use warpspec_interp::{DrawCall, ReplayError};
 

@@ -85,8 +85,7 @@ impl<'a> Spec<'a> {
                 return unsupported("EXCEPT on a multi-bound lazy function");
             };
             if self.facts.effects.at(b.set.id()).any() {
-                self.require_effects()?;
-                return unsupported("repeating an effectful lazy domain for EXCEPT");
+                return self.no_effect();
             }
             if b.tuple || !c.fresh_at(f, env) {
                 return unsupported("EXCEPT without a fresh, repeatable lazy function domain");

@@ -1,7 +1,7 @@
 //! The whole host ABI a verdict model declares when it carries the runner's tables: its entry
 //! points, the order of its checks and the initial states a witness is rebuilt from
 
-use super::{MODULE, RT_START, VerifyError, malformed};
+use super::{MODULE, VerifyError, malformed};
 use crate::ir::{
     Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Module, Pass, Place, Stmt, Ty,
 };
@@ -225,9 +225,6 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         .func("invariant_failed")
         .ok_or_else(|| malformed("invariant_failed")("missing dispatcher".into()))?;
     check_invariant_failed_dispatch(failed, m.meta.invariant_names.len())?;
-    if m.meta.runtime {
-        entry(RT_START, &m.funcs, &[], false, &word)?;
-    }
     if m.meta.pruned_lowered {
         match &m.pruned_trace {
             Some(Ok(trace)) => {
@@ -240,8 +237,6 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
                     &Ty::Unit,
                 )?;
             }
-            // rebuilding a pruned successor in a runtime model would repeat its effects
-            Some(Err(why)) if m.meta.runtime && !why.is_empty() => {}
             Some(Err(_)) | None => return Err(err("missing pruned decoder".into())),
         }
     } else if m.pruned_trace.is_some() || !m.meta.init_pruned.is_empty() {

@@ -1326,7 +1326,6 @@ mod compiled {
     };
     use warpspec_interp::{
         CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, CompilerInput,
-        EffectGrant,
     };
 
     fn run(
@@ -1365,9 +1364,7 @@ mod compiled {
                 };
                 let snapshot = ready.snapshot().unwrap().clone();
                 let input = snapshot
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Runtime,
-                    )))
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                     .unwrap();
                 let bound = ready.bind_input(&input).unwrap();
                 let claim = ExitClaim::new(ready.claim_request(&bound)?, make(&input)).unwrap();

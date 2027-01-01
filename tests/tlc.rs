@@ -5123,7 +5123,7 @@ fn dfid_starts_each_level_before_its_prints() {
                 let text = stdout(&out);
                 assert_eq!(out.status.code(), Some(1), "{args:?} on {backend}: {text}");
                 assert!(
-                    text.contains("unsupported effect: the compilation is granted no effects"),
+                    text.contains("unsupported effect: compiled code performs no print, register or random effect"),
                     "{args:?} on {backend}: {text}"
                 );
                 assert!(shown(&text).is_empty(), "{args:?} on {backend}: {text}");

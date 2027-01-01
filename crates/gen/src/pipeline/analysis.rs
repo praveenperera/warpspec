@@ -58,7 +58,7 @@ use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
-    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, EffectGrant, ModelPurpose, Sort,
+    BitOp, Bounds, CompileOptions, CompilePlan, DeclineReason, ModelPurpose, Sort,
 };
 
 impl Sort {
@@ -906,19 +906,18 @@ fn admission(
     Ok(())
 }
 
-/// Declines effects the target cannot perform
+/// Why a check with an effect is no compiled model's
+pub(super) const NO_EFFECT: &str = "compiled code performs no print, register or random effect";
+
+/// Declines a search that reaches an effect, naming the first definition that has one
 fn effects(program: &ProgramFacts<'_, '_>) -> Result<(), DeclineReason> {
-    let target = program.input.request.target();
-    let why = match (target.is_gpu(), target.effects()) {
-        _ if !program.effects.reached().any() => return Ok(()),
-        (true, _) => "a GPU target performs no print, register or random effect",
-        (false, EffectGrant::Denied) => "the compilation is granted no effects",
-        (false, EffectGrant::Runtime) => return Ok(()),
-    };
+    if !program.effects.reached().any() {
+        return Ok(());
+    }
     let ops = &program.input.program.ops;
     Err(DeclineReason::UnsupportedEffect {
         op: (ops.iter().map(|(id, _)| id)).find(|id| program.effects.op(*id).any()),
-        why: why.into(),
+        why: NO_EFFECT.into(),
     })
 }
 

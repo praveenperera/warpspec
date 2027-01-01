@@ -26,14 +26,14 @@ use warpspec_abi::wire::claim::{
     SuccessorCheck, WalkRequest,
 };
 use warpspec_gen::pipeline::{
-    self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
+    self as compiler, CompileRequest, CompileTarget, CompiledPackage, ProbePlatform,
 };
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
     CompiledRegisters, CompiledSeenStates, Limits, Options, RunConfig, StartupOutcome, startup,
 };
 
-const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 /// The cut ring: TLC promotes `PROPERTY P` to an invariant, which fails at `x = 2`; the
 /// CONSTRAINT and the ACTION_CONSTRAINT each discard that successor, on which TLC still

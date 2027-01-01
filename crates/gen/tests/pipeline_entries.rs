@@ -6,16 +6,14 @@ use warpspec_gen::pipeline::core_ir::{VerifiedCore, verify_core};
 use warpspec_gen::pipeline::lower::{LowerError, lower_raw};
 use warpspec_gen::pipeline::passes::{analyze, lower, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, EffectGrant,
-};
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledArtifact};
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
 };
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::Int;
 use warpspec_lir::traced::{Event, TraceWalk};
-const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 fn frozen(body: &str, checks: &str) -> Arc<StartupSnapshot> {
     let dir = tempfile::tempdir().unwrap();

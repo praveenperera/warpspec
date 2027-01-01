@@ -6,11 +6,11 @@ use pipeline::Fixture;
 use warpspec_cranelift::{CompiledModel, StateBuf};
 use warpspec_gen::pipeline::core_ir::{
     Action, Block, Bound, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal,
-    CoreVerifyError, Def, Domain, End, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, TempId,
+    CoreVerifyError, Domain, End, IterPlan, SetExpr, SetOp, SetSource, Sort, Stmt, TempId,
     verify_program,
 };
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, DeclineReason, EffectGrant, VarRepr, lower::LowerError,
+    CompileRequest, CompileTarget, DeclineReason, VarRepr, lower::LowerError,
 };
 use warpspec_interp::{InvariantErrorAt, Limits, Options, Report, Stop, Verdict};
 use warpspec_lir::{
@@ -20,7 +20,7 @@ use warpspec_lir::{
 use warpspec_trace::Val;
 use warpspec_value::canon::{NameTable, Tree};
 
-const CPU: CompileTarget = CompileTarget::Cpu(EffectGrant::Denied);
+const CPU: CompileTarget = CompileTarget::Cpu;
 
 fn module(body: &str) -> String {
     format!("---- MODULE Sparse ----\nEXTENDS Naturals, FiniteSets\nVARIABLE s\n{body}\n====\n")
@@ -220,7 +220,7 @@ fn program(sort: Sort, expr: CoreExpr) -> CoreProgram {
             stmts: vec![Stmt::Let {
                 dst: TempId(0),
                 sort: sort.clone(),
-                def: Def::Expr(expr),
+                def: expr,
             }],
             end: End::Yield(CoreVal::Dynamic(TempId(0), sort)),
         }),
@@ -240,10 +240,7 @@ fn listed_operands_keep_repetitions_until_the_set_is_built() {
     let sort = Sort::Set(Box::new(Sort::Int));
     let listed = SetSource::Listed(items.clone());
     let verified = verify_program(program(sort.clone(), producer(3, listed.clone()))).unwrap();
-    let Stmt::Let {
-        def: Def::Expr(e), ..
-    } = &verified.program().view.as_ref().unwrap().stmts[0]
-    else {
+    let Stmt::Let { def: e, .. } = &verified.program().view.as_ref().unwrap().stmts[0] else {
         panic!("missing producer")
     };
     let mut operands = vec![];

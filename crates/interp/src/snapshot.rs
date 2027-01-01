@@ -57,8 +57,8 @@ use warpspec_abi::effect_gate::EffectCount;
 use warpspec_sema::hir::OpId;
 use warpspec_sema::jvm::EnumerableRandom;
 pub use warpspec_sema::startup::{
-    CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
-    ProbePlatform, StartupOutput, StartupRegister,
+    CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, ProbePlatform,
+    StartupOutput, StartupRegister,
 };
 use warpspec_sema::startup::{
     CompilerView, ConstantForm, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
@@ -96,8 +96,6 @@ pub enum CompileDecline {
     DetachedEval,
     /// An ASSUME stopped the queue before the first dequeue
     QueueStopped,
-    /// A compiled continuation requested effects the original machine cannot perform
-    RuntimeEffectsDenied,
     /// Startup could not split Next into its actions
     ActionSplit,
     /// An active check or action names an expression the frozen program does not hold
@@ -128,7 +126,6 @@ impl std::fmt::Display for CompileDecline {
                  argument for a constant although it reads the state or the run"
             }
             Self::QueueStopped => "startup stopped the search queue before the first dequeue",
-            Self::RuntimeEffectsDenied => "an effect-free startup cannot grant runtime effects",
             Self::ActionSplit => "startup could not split Next into its actions",
             Self::UnresolvedCheck => {
                 "a check, temporal atom or action names an expression the frozen program does not hold"
@@ -626,7 +623,6 @@ pub struct StartupSnapshot {
     output: Arc<StartupOutput>,
     inputs: CapturedInputs,
     draw_position: EffectCount,
-    runtime_grant: EffectGrant,
     permutations: Vec<FrozenPermutation>,
     under_symmetry: Option<UnderSymmetry>,
 }
@@ -749,7 +745,6 @@ impl StartupSnapshot {
             output,
             inputs: m.authority.captured_inputs(),
             draw_position: m.draw_position(),
-            runtime_grant: m.authority.runtime_grant(),
             permutations,
             under_symmetry: started.under_symmetry.clone(),
         })
@@ -797,11 +792,6 @@ unsafe impl StartupSource for StartupSnapshot {
     type Decline = CompileDecline;
 
     fn project(&self, request: CompileRequest) -> Result<CompilerView<'_>, CompileDecline> {
-        if self.runtime_grant == EffectGrant::Denied
-            && request.target().effects() == EffectGrant::Runtime
-        {
-            return Err(CompileDecline::RuntimeEffectsDenied);
-        }
         let (exprs, let_groups) = program_nodes(&self.program);
         let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {
             self.checks.project(&self.program, &exprs, admit)

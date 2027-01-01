@@ -17,5 +17,5 @@ pub use super::schema::{
     Width,
 };
 pub use warpspec_sema::startup::{
-    CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform, StartupIdentity,
+    CompileRequest, CompileTarget, ModelPurpose, ProbePlatform, StartupIdentity,
 };

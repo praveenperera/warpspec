@@ -206,7 +206,7 @@ fn ordered_runner_keeps_counts_and_capacity_stops_across_storage_modes() {
         search_counts::ClosingTotals,
         wire::claim::{Request, Search, SearchExit, Stop},
     };
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
 
     let fixture = pipeline::Fixture::load(
         "Ring",
@@ -221,7 +221,7 @@ Next == x' = (x + 1) % 3
     .unwrap();
     let package = fixture
         .compile(
-            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
+            CompileRequest::verdict(CompileTarget::Cpu),
             Default::default(),
         )
         .unwrap();
@@ -288,7 +288,7 @@ fn ordered_runner_keeps_the_first_parent_when_workers_find_two_failures() {
         search_counts::ClosingTotals,
         wire::claim::{BfsExit, ExpansionFault, Request, Search, SearchExit, Stop},
     };
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
     let fixture = pipeline::Fixture::load(
         "Branch",
         r"---- MODULE Branch ----
@@ -303,7 +303,7 @@ Inv == x < 3
     .unwrap();
     let package = fixture
         .compile(
-            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
+            CompileRequest::verdict(CompileTarget::Cpu),
             Default::default(),
         )
         .unwrap();

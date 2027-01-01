@@ -97,7 +97,7 @@
           "description": "Stable route, compiler decline or trap identifier when recorded.",
           "enum": [null, "graph", "continue", "tlc_runtime", "behavior_files", "stateless", "interpreter",
             "deadline", "table_full", "frontier_full", "compact_set_full", "frontier_overflow", "candidate_overflow",
-            "intern_order", "opaque_value", "shared_union_in_register", "cache_filled", "detached_eval", "queue_stopped", "runtime_effects_denied", "action_split", "unresolved_check", "permutation",
+            "intern_order", "opaque_value", "shared_union_in_register", "cache_filled", "detached_eval", "queue_stopped", "action_split", "unresolved_check", "permutation",
             "expansion", "budget", "initial_evaluation", "integer_width", "state_arithmetic", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
             "unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin"]
         },

@@ -5,13 +5,13 @@ mod pipeline;
 use pipeline::{CompileError, Fixture};
 use warpspec_cranelift::{CompiledModel, StateBuf, bfs};
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
+    CompileRequest, CompileTarget, CompiledPackage,
     lower::LowerError,
     types::{DeclineReason, VarRepr},
 };
 use warpspec_trace::{Val, layout::DecodeError};
 
-const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
 
 fn compile(

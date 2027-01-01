@@ -14,12 +14,8 @@
 //! forms `rep` gives each sort, and state variables in the bits their layout gives
 //! (`state`). The PROPERTIES lower into the module's liveness functions and tables (`live`).
 //! A VIEW keys each state the search keeps through its own packed key, and a
-//! SYMMETRY keys each by its least image (`symmetry`), which a VIEW is evaluated on. Print,
-//! PrintT and integer registers call the checker's runtime: Next's effects where the walk
-//! meets them, each by the number Core gave it, so the runtime does it once per state
-//! expanded, and Init's again through `rt_start`, each at its place in Init's order. What
-//! these forms cannot hold is declined, for the
-//! interpreter to check; a broken invariant of the lowering, a plan that breaks the layout
+//! SYMMETRY keys each by its least image (`symmetry`), which a VIEW is evaluated on. What
+//! these forms cannot hold is declined, for the interpreter to check; a broken invariant of the lowering, a plan that breaks the layout
 //! contract or a module the builder refuses is a defect ([`LowerError::Internal`]), never a
 //! decline
 
@@ -37,7 +33,6 @@ mod mask;
 mod parts;
 mod regions;
 pub(crate) mod rep;
-mod runtime;
 mod state;
 mod stop;
 mod symmetry;
@@ -50,7 +45,6 @@ use finish::{Repeats, check_schema, gpu_admitted, optimized, verified};
 use init_views::{
     FailingInit, PrunedChecks, initial_evidence, initial_pruned, initial_views, view_key,
 };
-use runtime::{RuntimePlan, rt_start, runtime_plan};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
@@ -351,15 +345,6 @@ fn build_raw(
     if l.view.is_some() {
         initial_views(budget, &l, input, &mut init, words)?;
     }
-    if init.writes_registers()
-        && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
-    {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "Init sets a register a POSTCONDITION or ALIAS may read".into(),
-        }
-        .into());
-    }
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     // TLC checks the invariants and the initial-state and `[][A]_v` PROPERTIES on a state
     // before a CONSTRAINT drops it
@@ -369,7 +354,6 @@ fn build_raw(
             l.init_properties().next().is_some() || l.action_properties().next().is_some()
         });
     let unchecked = !checks || !any_pruned;
-    let rt = runtime_plan(program, input, &init, core.verified().effect_cuts())?;
     let pruned = if unchecked {
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
@@ -379,7 +363,7 @@ fn build_raw(
     } else {
         PrunedChecks::Dropped
     };
-    let (mut m, decoder) = module(budget, &l, core, &init, rt.as_ref(), &pruned)?;
+    let (mut m, decoder) = module(budget, &l, core, &init, &pruned)?;
     m.meta.layout = Some(warpspec_lir::ir::LayoutId::for_model(
         &decoder,
         m.intern.as_ref(),
@@ -492,7 +476,6 @@ fn module(
     l: &Lowering<'_>,
     core: &VerifiedCore<'_, '_>,
     init: &init::InitStates,
-    rt: Option<&RuntimePlan>,
     pruned: &PrunedChecks,
 ) -> LR<(warpspec_lir::ir::Module, warpspec_trace::Layout)> {
     let input = core.layout().input();
@@ -509,7 +492,6 @@ fn module(
             layout.schema.state_words,
             core.layout().program().compilation.successor_sink,
             input.config.expansion,
-            rt.is_none(),
             l.u.has_arena(),
         )
     };
@@ -578,12 +560,6 @@ fn module(
             InitReplay::Independent
         };
         meta.symmetry = layout.has_symmetry;
-        if let Some(rt) = rt {
-            meta.runtime = true;
-            meta.one_worker = rt.one_worker;
-            meta.prints = rt.prints;
-            meta.recovery = Some(rt.recovery.clone());
-        }
         if checking {
             meta.pruned_lowered = true;
             meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
@@ -601,11 +577,6 @@ fn module(
     out.add_bool_const("INV_ONE_CODE", false)?;
     out.add_bool_const("VIEW", input.plan.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;
-    if let Some(rt) = rt {
-        out.add_bool_const("RT_ONE_WORKER", rt.one_worker)?;
-        out.add_bool_const("RT_PRINTS", rt.prints)?;
-        rt_start(&mut out, rt)?;
-    }
 
     if let Some(group) = l.symmetry {
         symmetry::canon(&mut out, l, group, words)?;
@@ -641,7 +612,7 @@ fn module(
     if let Batch::Measure(storage, _) = batch {
         batch_fits(&mut out, l, &actions, &parts, words, storage)?;
     }
-    let seek = rt.is_none() && !l.u.has_arena() && !input.request.target().is_gpu();
+    let seek = !l.u.has_arena() && !input.request.target().is_gpu();
     slot_fn(&mut out, l, &actions, &parts, words, batch, seek)?;
     if let PrunedChecks::Kept { init: failing } = pruned {
         let vals = failing
@@ -652,7 +623,7 @@ fn module(
                 || bug("a failing pruned initial state past the pruned ones"),
                 Ok,
             )?;
-        let trace = decode::pruned_trace(&mut out, l, words, rt.is_some(), &vals)?;
+        let trace = decode::pruned_trace(&mut out, l, words, &vals)?;
         out.set_pruned_trace(trace);
         edge_checks.declare(&mut out, words)?;
         out.func("pruned", U32, false, |f| {
@@ -683,7 +654,7 @@ fn module(
         })?;
     }
     let sink = checking.then_some(edge_checks);
-    successors_fn(&mut out, l, &actions, words, sink, rt.is_some(), batch)?;
+    successors_fn(&mut out, l, &actions, words, sink, batch)?;
     fingerprints(&mut out, l, words, layout)?;
     if let Some(program) = &program.live {
         let schedule = temporal_plan(input).map(|p| p.schedule);
@@ -705,7 +676,7 @@ mod tests {
     use warpspec_lir::verify;
 
     use crate::pipeline::control::{PollState, Unbounded};
-    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
+    use crate::pipeline::types::{CompileRequest, CompileTarget};
     use crate::pipeline::{analysis, core_ir, schema, specialize};
 
     fn with_core(name: &str, tla: &str, test: impl FnOnce(&VerifiedCore<'_, '_>, Polling<'_>)) {
@@ -735,9 +706,7 @@ mod tests {
         )
         .unwrap();
         let input = snapshot
-            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                EffectGrant::Denied,
-            )))
+            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
             .unwrap();
         let state = PollState::default();
         let control = Polling::new(&Unbounded, &state);
