@@ -178,7 +178,7 @@ fn a_failing_constant_level_substitution_fails_only_where_it_is_used() {
             assert_unsupported(
                 code,
                 &v,
-                "unsupported effect: compiled code performs no print, register or random effect",
+                "unsupported effect: the compilation is granted no effects",
                 &["\"bad\"", "\"bad\""],
             );
             continue;
@@ -491,7 +491,7 @@ fn a_replaced_use_invokes_the_written_body_at_each_use() {
                     assert_unsupported(
                         code,
                         &v,
-                        "unsupported effect: compiled code performs no print, register or random effect",
+                        "unsupported effect: the compilation is granted no effects",
                         &startup,
                     );
                     continue;

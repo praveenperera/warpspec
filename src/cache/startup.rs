@@ -8,10 +8,10 @@ use super::{
     key::{self, Key},
     lease::{Published, SharedLayout},
     lookup::{WarmLookup, load_warm_jit},
+    meta::cached_request,
     model::WarmJit,
     policy, resolve,
 };
-use crate::dispatch::CPU_REQUEST;
 use crate::{install::Pinned, request::Cache};
 use color_eyre::eyre::Result;
 use serde::{Deserialize, Serialize};
@@ -164,7 +164,7 @@ pub(crate) fn load_warm_startup(
         id: StartupId::fresh(),
         name: warm.name.clone(),
     };
-    let WarmLookup::Hit(jit) = load_warm_jit(&layout, &code_key, startup, CPU_REQUEST, flags)
+    let WarmLookup::Hit(jit) = load_warm_jit(&layout, &code_key, startup, cached_request(), flags)
     else {
         return None;
     };

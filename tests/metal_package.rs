@@ -265,7 +265,7 @@ mod metal {
         BfsExit, EngineStop, ExitClaim, Progress, SearchExit, Stop as ClaimStop,
     };
     use warpspec_cachefile::CacheDir;
-    use warpspec_gen::pipeline::ProbePlatform;
+    use warpspec_gen::pipeline::{EffectGrant, ProbePlatform};
     use warpspec_interp::{
         CompiledRegisters, CompiledSeenStates, FinalReport, Limits, Options as InterpOptions,
         RunConfig, StartupOutcome, Verdict, startup,
@@ -558,7 +558,7 @@ Inv == x \\in {0, 1}
             "Ring",
             RING,
             RING_PASS,
-            CompileRequest::verdict(CompileTarget::Cpu),
+            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime)),
         );
         assert_eq!(
             cpu.runnable_gpu(Dialect::Msl).unwrap_err().kind,

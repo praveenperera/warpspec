@@ -20,7 +20,7 @@ use steps::{
 };
 use warpspec_abi::{FAULT_ASSERT, FAULT_EVAL, FaultCause, FaultStage, GENERATED_SITE, RaisedKind};
 use warpspec_lir::VerifiedModule;
-use warpspec_lir::ir::{BinOp, Expr, ExprKind, SinkCall, Stmt, Ty};
+use warpspec_lir::ir::{BinOp, Expr, ExprKind, HostFn, SinkCall, Stmt, Ty};
 
 const BRANCHES: Model = Model {
     name: "Branches",
@@ -108,14 +108,14 @@ Next == Both \/ One",
     ..Model::EMPTY
 };
 
-const GUARDED: Model = Model {
-    name: "Guarded",
-    extends: "Naturals",
+const PRINTS: Model = Model {
+    name: "Prints",
+    extends: "Naturals, TLC",
     variables: &["x"],
-    body: r"Init == x = 0
-Up == x < 3 /\ x' = x + 1
-Back == x > 1 /\ x' = 0
-Next == Up \/ Back",
+    body: r#"Init == x = 0 /\ PrintT("init")
+Up == PrintT(<<"up", x>>) /\ x < 3 /\ x' = x + 1 /\ PrintT(<<"to", x'>>)
+Back == x > 1 /\ PrintT(<<"back", x>>) /\ x' = 0
+Next == Up \/ Back"#,
     ..Model::EMPTY
 };
 
@@ -289,12 +289,13 @@ fn models() -> Vec<Expected> {
             },
         ),
         row(
-            GUARDED,
+            PRINTS,
             End::Pass,
             (4, 6, 4),
             Tally {
                 states: 4,
                 kept: 5,
+                prints: 10,
                 ..none
             },
         ),
@@ -389,7 +390,7 @@ fn failures<T: Sync>(items: &[T], check: impl Fn(&T) -> Vec<String> + Sync) -> V
     failed.into_inner().expect("no poisoned list")
 }
 
-/// Every engine gives the interpreter's successors, checks and errors from every
+/// Every engine gives the interpreter's successors, checks, errors and prints from every
 /// state, and the models together meet each kind of path
 #[test]
 fn every_engine_steps_as_the_interpreter_does() {
@@ -437,6 +438,7 @@ fn every_engine_steps_as_the_interpreter_does() {
         violated,
         check_raised,
         faults,
+        prints,
         withheld,
     } = met;
     for (path, count) in [
@@ -449,6 +451,7 @@ fn every_engine_steps_as_the_interpreter_does() {
         ("invariant violations", violated),
         ("invariant errors", check_raised),
         ("successor errors", faults),
+        ("prints", prints),
         ("encoding stops", withheld),
     ] {
         assert!(count > 0, "no model meets {path}: {met:?}");
@@ -477,11 +480,13 @@ enum Planted {
     WrongInvariant,
     /// An invariant that reads one variable from another's bits
     WrongSlotRead,
+    /// A print switched off
+    LostPrint,
     /// A VIEW key that reads one variable from another's bits
     WrongKey,
 }
 
-const PLANTED: [Planted; 11] = [
+const PLANTED: [Planted; 12] = [
     Planted::NarrowMask,
     Planted::NarrowRange,
     Planted::MissingGuard,
@@ -492,6 +497,7 @@ const PLANTED: [Planted; 11] = [
     Planted::StaleWrite,
     Planted::WrongInvariant,
     Planted::WrongSlotRead,
+    Planted::LostPrint,
     Planted::WrongKey,
 ];
 
@@ -539,7 +545,7 @@ impl Planted {
             | Self::StaleWrite
             | Self::WrongInvariant
             | Self::WrongSlotRead => VIOLATION,
-            Self::MissingGuard => GUARDED,
+            Self::MissingGuard | Self::LostPrint => PRINTS,
             Self::WrongFault | Self::WrongFaultSite => NEXT_RAISES,
             Self::WrongKey => VIEWED,
         }
@@ -630,6 +636,16 @@ impl Planted {
                 false
             }),
             Self::WrongSlotRead => plant(raw, apart, 1, |n| operand(n, BinOp::Shr, 3, 0)),
+            Self::LostPrint => plant(raw, searches, 1, |node| {
+                if let Node::Expr(e) = node
+                    && let ExprKind::Host(HostFn::PrBegin, args) = &mut e.kind
+                    && is_int(&args[1], 2)
+                {
+                    args[0].kind = ExprKind::Bool(false);
+                    return true;
+                }
+                false
+            }),
             Self::WrongKey => plant(
                 raw,
                 |name| name.starts_with("fingerprint"),
@@ -730,6 +746,15 @@ impl Planted {
                 StepDiff::InvariantMismatch {
                     expected: Check::Violated("Apart".into()),
                     found: Check::Holds,
+                },
+            ),
+            Self::LostPrint => (
+                at(0, &["0"]),
+                None,
+                StepDiff::PrintMismatch {
+                    ordinal: 1,
+                    expected: Some(vec![r#"<<"to", 1>>"#.into()]),
+                    found: None,
                 },
             ),
             Self::WrongKey => (

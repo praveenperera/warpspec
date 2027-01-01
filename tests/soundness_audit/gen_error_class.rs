@@ -52,7 +52,7 @@ impl Decline {
     /// What the refusal says
     fn message(self) -> String {
         match self {
-            Self::Effects => "compiled code performs no print, register or random effect".to_string(),
+            Self::Effects => "the compilation is granted no effects".to_string(),
             Self::Transcript => {
                 "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".to_string()
             }

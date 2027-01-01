@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use harness::{AUTO_COLD, json, repo, target, warpspec};
 use pipeline::Fixture;
-use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, VarRepr};
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant, VarRepr};
 
 /// How a representation's payload `v` starts, steps and is measured, and how the compiled
 /// layout must store it, which shows the model really holds `v` that way
@@ -734,7 +734,7 @@ fn matrix(rep: &Rep, backend: &str) {
 
 /// The compiled layout stores `v` the way `rep` says
 fn assert_layout(rep: &Rep, what: &str) {
-    let request = CompileRequest::verdict(CompileTarget::Cpu);
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let package = Fixture::load("X", &module(rep), &Model::Pass.cfg(rep))
         .unwrap_or_else(|e| panic!("{what}: {e}"))
         .compile(request, CompileOptions::default())

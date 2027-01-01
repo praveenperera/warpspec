@@ -484,17 +484,14 @@ fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
 fn a_model_that_writes_registers_is_never_searched_out_of_order() {
     // one state's 1,024 successors, and a level's last state's 4,096: a compiled search moves
     // them to a table or a spill tier that checks them later than Next made them, where the
-    // registers have changed, so it declines the model
+    // registers have changed, so it is granted no effects and declines the model
     for (spec, want) in [
         ("tests/specs/RegisterFan.tla", (1_025, 2_049, 2)),
         ("tests/specs/LevelEndFan.tla", (4_099, 8_196, 3)),
     ] {
         declined_then_answered(
             spec,
-            (
-                "generation",
-                "compiled code performs no print, register or random effect",
-            ),
+            ("generation", "the compilation is granted no effects"),
             0,
             want,
         );
@@ -15186,7 +15183,7 @@ mod runtime_builtins {
             stdout(&human)
         );
         assert_eq!(human.status.code(), Some(1), "{err}");
-        let why = "unsupported effect: compiled code performs no print, register or random effect";
+        let why = "unsupported effect: a GPU target performs no print, register or random effect";
         for want in [why, "run with --cpu"] {
             assert!(err.contains(want), "{want}: {err}");
         }

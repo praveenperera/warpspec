@@ -31,6 +31,7 @@ use warpspec_abi::effect_gate::{
     SpeculativeRun,
 };
 use warpspec_abi::{DeniedEffect, ProbeLedger, SpeculativeLedger};
+use warpspec_sema::startup::EffectGrant;
 
 use crate::host::{HostReads, HostServices, OutputPermit};
 use crate::java::EffectObserver;
@@ -156,6 +157,14 @@ impl<'a> Environment<'a> {
 }
 
 impl<'run> Authority<'run> {
+    /// The most a compiled continuation may request from this machine
+    pub(crate) fn runtime_grant(&self) -> EffectGrant {
+        match self {
+            Self::NoEffects(_) => EffectGrant::Denied,
+            Self::Recorded { .. } | Self::Live { .. } => EffectGrant::Runtime,
+        }
+    }
+
     /// Where a parallel search worker this machine starts reports what it refuses: a worker
     /// reaches no host, and a probe's worker disqualifies the probe's own candidate
     pub(crate) fn worker_denials(&self) -> Denials {

@@ -164,8 +164,8 @@ Inv == PrintT(110 + x) /\ x # 1
 ";
 
 /// TLC prints 110 and 111 and stops on Inv at x = 1 (exit 12): with no effect in Init the
-/// search runs the invariant's prints in TLC's order. A compiled search asked for by name
-/// performs no effect, so it declines
+/// search runs the invariant's prints in TLC's order. A compiled search asked for by name is
+/// granted no effects, so it declines
 #[test]
 fn an_invariant_that_prints_runs_when_init_prints_nothing() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -319,7 +319,7 @@ fn init_effects_with_a_failing_initial_tableau_atom_print_both_passes() {
                     Decline::Effects.assert(&at, code, &v);
                     continue;
                 }
-                // a spill budget needs a compiled search, which performs no effects
+                // a spill budget needs a compiled search, which grants no effects
                 if !extra.is_empty() {
                     assert_report(&at, code, v, &Tlc::Unsupported);
                     continue;
@@ -1107,7 +1107,7 @@ Prop == []<>(x = 5)
 /// TLC (2026.11.28, `-workers 1`): 3 states generated, 2 distinct states, depth 2, and
 /// `"init_probe"` printed once. Legacy TypeOK non-tuple sequence probing runs `Init`
 /// speculatively and must not leak or duplicate `Init` effects into the checked run. A compiled
-/// search asked for by name performs no effect, so it declines and prints nothing
+/// search asked for by name is granted no effects, so it declines and prints nothing
 #[test]
 fn typeok_non_tuple_sequence_probe_keeps_init_prints_once() {
     let dir = tempfile::tempdir().expect("temp dir");

@@ -89,7 +89,7 @@ pub struct Source {
 /// The model file of `package`, emitted for `request`, or why it cannot run standalone
 pub fn prepare(package: &CompiledPackage, request: &Request) -> Result<Source, Refused> {
     let target = package.request().target();
-    if target.is_gpu() {
+    if !matches!(target, CompileTarget::Cpu(_)) {
         return Err(Refused::Target(target));
     }
     if package.request().purpose() != ModelPurpose::VerdictReady {

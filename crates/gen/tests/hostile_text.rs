@@ -6,7 +6,7 @@
 #[path = "support/parity.rs"]
 mod parity;
 
-use parity::{Case, Compiled, Decline, End, rustc_agrees};
+use parity::{Case, Compiled, End, rustc_agrees};
 use warpspec_lir::rust_emit::{RunnerSource, emit_runner};
 use warpspec_trace::Val;
 
@@ -229,11 +229,38 @@ fn control_lines_in_strings_stay_in_their_print() {
     );
     let m = startup.compiles(End::Pass, (3, 3, 3));
     assert_eq!(m.package.layout().slot_names(), ["Next"]);
-    inert(&m.rust(), "GhostAction");
+    // startup made the print, so the search has none of its own
+    assert!(!m.lir().meta.prints);
 
-    spec("StepPrint", "", &format!("/\\ PrintT(\"{hostile}\")")).declines(
-        End::Pass,
-        (3, 3, 3),
-        Decline::Effect,
-    );
+    let m =
+        spec("StepPrint", "", &format!("/\\ PrintT(\"{hostile}\")")).compiles(End::Pass, (3, 3, 3));
+    let line = [format!("\"{hostile}\"")];
+    assert_eq!(m.prints(), [line.clone(), line]);
+    assert_eq!(m.package.layout().slot_names(), ["Next"]);
+    inert(&m.rust(), "GhostAction");
+}
+
+/// The model's typed metadata says what the runner needs, never the text of its code
+#[test]
+fn model_metadata_owns_the_runtime() {
+    for (name, step, runtime, prints, one_worker) in [
+        ("HookNone", "TRUE", false, false, false),
+        ("HookPrint", "PrintT(x)", true, true, false),
+        ("HookSet", "TLCSet(1, x)", true, false, true),
+    ] {
+        let m = Case::new(
+            name,
+            &format!(
+                "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1 /\\ {step}"
+            ),
+            SEARCH,
+        )
+        .compiles(End::Pass, (2, 2, 2));
+        let meta = &m.lir().meta;
+        assert_eq!(
+            (meta.runtime, meta.prints, meta.one_worker),
+            (runtime, prints, one_worker),
+            "{name}"
+        );
+    }
 }
