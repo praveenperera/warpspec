@@ -4,12 +4,10 @@ The [composite action](../action.yml) installs a release of `warpspec` on `PATH`
 
 The examples pin the action to `v0.4.0`. Use paths from your own checkout.
 
-On Linux x64, check the release assets before pinning a version. The action looks for `warpspec-<tag>-x86_64-unknown-linux-gnu.sha256`. The current [release workflow](../.github/workflows/release.yml) uploads `.tar.gz.sha256` for that target. If only the latter exists, a fresh install with an explicit tag fails. Use a release with the expected checksum file or a different supported runner.
-
 ```yaml
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: praveenperera/warpspec@v0.4.0

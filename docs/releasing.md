@@ -121,8 +121,6 @@ gh release download "$tag" -p 'warpspec-*' -D "$dist"
 cat "$dist"/warpspec-*.sha256 > "$dist/SHA256SUMS.txt"
 ```
 
-Check the checksum filenames as well as the hashes. The Linux x64 job uploads `.tar.gz.sha256`, while the [GitHub Action](github-action.md) requests `.sha256` without `.tar.gz`. The record verifier checks either filename when present. The action and `install.sh` both need the shorter name for a fresh install.
-
 Smoke-test one downloaded archive on a machine without Cargo. Record its
 SHA-256 and queue job ID in `$inputs/cargo_less_smoke.json`. Assemble the
 evidence on the clean candidate checkout with the other queued results.

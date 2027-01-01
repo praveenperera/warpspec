@@ -60,19 +60,19 @@ Each module ports one or two of pcal.trans's classes and keeps their control flo
 
 | Module | pcal.trans |
 | --- | --- |
-| `trans.rs` | `trans.performTranslation`, `PCalTLAGenerator`, the checksum line and the `.cfg` |
-| `char_reader.rs` | `PcalCharReader` |
-| `tokenize.rs`, `builtin_symbols.rs` | `Tokenize`, `PcalBuiltInSymbols` and the parts of tla2tex's symbol tables they use |
-| `parse.rs` | `ParseAlgorithm`: parsing, macro expansion, label checking and added labels |
-| `symtab.rs` | `PcalSymTab`: declarations and the renaming that keeps names apart |
-| `fix_ids.rs` | `PcalFixIDs` |
-| `translate.rs` | `PcalTranslate.Explode` |
-| `tlagen.rs` | `PcalTLAGen`: the TLA+ text |
-| `expr.rs`, `token.rs`, `ast.rs` | `TLAExpr`, `TLAToken`, `Region`, `PCalLocation`, `AST` |
+| `crates/pcal/src/trans.rs` | `trans.performTranslation`, `PCalTLAGenerator`, the checksum line and the `.cfg` |
+| `crates/pcal/src/char_reader.rs` | `PcalCharReader` |
+| `crates/pcal/src/tokenize.rs`, `crates/pcal/src/builtin_symbols.rs` | `Tokenize`, `PcalBuiltInSymbols` and the parts of tla2tex's symbol tables they use |
+| `crates/pcal/src/parse.rs` | `ParseAlgorithm`: parsing, macro expansion, label checking and added labels |
+| `crates/pcal/src/symtab.rs` | `PcalSymTab`: declarations and the renaming that keeps names apart |
+| `crates/pcal/src/fix_ids.rs` | `PcalFixIDs` |
+| `crates/pcal/src/translate.rs` | `PcalTranslate.Explode` |
+| `crates/pcal/src/tlagen.rs` | `PcalTLAGen`: the TLA+ text |
+| `crates/pcal/src/expr.rs`, `crates/pcal/src/token.rs`, `crates/pcal/src/ast.rs` | `TLAExpr`, `TLAToken`, `Region`, `PCalLocation`, `AST` |
 
 pcal.trans keeps its state in static fields; the port keeps it in a context value per stage, so one process can translate many modules. Its untyped vectors become typed fields; statement sequences stay `Vec<Stmt>` because pcal.trans changes what a sequence holds as parsing proceeds. pcal.trans shares expressions and AST nodes by reference. Inside one expression the port does too: a line's anchor, the token it lines up under, is a shared token, so widening an earlier line moves the later ones as in pcal.trans. Across nodes it copies, and each stage reproduces the in-place updates pcal.trans makes visible elsewhere, such as the symbol table seeing renamed declarations.
 
-The `chksum(pcal)` in the `BEGIN TRANSLATION` line is the CRC-32 of pcal.trans's `AST.toString()` after translation, so `ast.rs` prints the AST exactly as that method does, including its indentation stack. `chksum(tla)` is the CRC-32 of the translation's lines joined. A line with no checksums gets none, and one with `\in STRING` keeps it, as with pcal.trans. The Toolbox's TLA+-to-PlusCal source mapping (`TLAtoPCalMapping`) is not ported, since it never changes the text.
+The `chksum(pcal)` in the `BEGIN TRANSLATION` line is the CRC-32 of pcal.trans's `AST.toString()` after translation, so `crates/pcal/src/ast.rs` prints the AST exactly as that method does, including its indentation stack. `chksum(tla)` is the CRC-32 of the translation's lines joined. A line with no checksums gets none, and one with `\in STRING` keeps it, as with pcal.trans. The Toolbox's TLA+-to-PlusCal source mapping (`TLAtoPCalMapping`) is not ported, since it never changes the text.
 
 ## Parity with pcal.trans
 
