@@ -10,12 +10,14 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::board::Claim;
+use super::crew::Seat;
 use super::pool::{
-    Carried, ExpandJob, INIT_WINDOW_BYTES, InitJob, InvJob, Job, Judging, PanicGuard, Shared,
-    WORKER_STACK, WorkerInit, mark_init,
+    Carried, ExpandJob, INIT_WINDOW_BYTES, InitJob, InvJob, Job, Judging, WORKER_STACK, WorkerInit,
 };
 use super::results::{
     ActionId, InitMember, InvResult, ParentResult, SendBroken, SendFault, SuccEntry, Successors,
+    WalkEnd,
 };
 use super::wire::{
     decode_state, encodable, encode_key_with_refs, encode_state, encode_succ_state, encode_value,
@@ -36,21 +38,13 @@ use crate::value::{self, Atom, Cutoff, Value};
 /// member to the coordinator, so a window's states stay within a bounded footprint
 const INIT_MEMBER_BYTES: usize = 32 << 20;
 
-pub(super) fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
-    let mut guard = PanicGuard {
-        shared: &shared,
-        armed: true,
-    };
+/// Sets a worker up and runs the jobs of its crew. Returning before [`Seat::ready`] drops the
+/// seat, which fails the pool's start
+pub(super) fn worker_main(mut seat: Seat<Job>, init: &WorkerInit) {
     // the worker's program shares the coordinator's frozen one, with an interner that starts
     // where the coordinator's stood and the coordinator's cfg constants
-    let instance = Program::instance(Arc::clone(&init.program), &init.store);
-    let prog = match instance {
-        Ok(p) => p,
-        Err(_) => {
-            mark_init(&shared, true);
-            guard.armed = false;
-            return;
-        }
+    let Ok(prog) = Program::instance(Arc::clone(&init.program), &init.store) else {
+        return;
     };
     let cutoff = Cutoff {
         deadline: Cell::new(init.deadline),
@@ -74,8 +68,6 @@ pub(super) fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     let base_ranked = atoms.len();
 
     if init.store.thaw(&m).is_err() {
-        mark_init(&shared, true);
-        guard.armed = false;
         return;
     }
     let Ok(Installed {
@@ -84,8 +76,6 @@ pub(super) fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         reads,
     }) = init.handoff.plan.install(&m)
     else {
-        mark_init(&shared, true);
-        guard.armed = false;
         return;
     };
     m.scope_predicate_closures(&props);
@@ -107,41 +97,18 @@ pub(super) fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         carried,
         reader: reader.as_ref(),
     };
-    mark_init(&shared, false);
+    seat.ready();
 
-    let mut local_epoch = 0u64;
     let mut idle = CompletedBatch::before_any();
     let mut buf = vec![None; prog.hir.vars.len()];
-
-    loop {
-        let job = {
-            let mut st = shared.mu.lock().expect("pool mutex");
-            while st.epoch == local_epoch && !st.shutdown {
-                st = shared.cv_workers.wait(st).expect("pool mutex");
-            }
-            if st.shutdown {
-                guard.armed = false;
-                return;
-            }
-            local_epoch = st.epoch;
-            st.job.clone()
+    while let Some(turn) = seat.next() {
+        let (took, done) = match turn.job() {
+            Job::Expand(job) => run_expand_job(w, &mut buf, job, idle),
+            Job::CheckInvs(job) => run_inv_job(w, job, idle),
+            Job::Init(job) => run_init_job(w, job, idle),
         };
-
-        if let Some(job) = job {
-            let (took, done) = match job.as_ref() {
-                Job::Expand(ej) => run_expand_job(w, &mut buf, ej, idle),
-                Job::CheckInvs(ij) => run_inv_job(w, ij, idle),
-                Job::Init(ij) => run_init_job(w, ij, idle),
-            };
-            idle = done;
-            drop(job);
-            let mut st = shared.mu.lock().expect("pool mutex");
-            st.participants += usize::from(took);
-            st.remaining = st.remaining.saturating_sub(1);
-            if st.remaining == 0 {
-                shared.cv_done.notify_one();
-            }
-        }
+        idle = done;
+        turn.done(took);
     }
 }
 
@@ -206,28 +173,25 @@ fn run_expand_job(
     mut done: CompletedBatch,
 ) -> (bool, CompletedBatch) {
     let mut took = false;
-    let n = job.parents.ranges.len();
-    let chunk = if n < 64 { 4 } else { 8 };
-    loop {
-        let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
-        if start >= n {
-            return (took, done);
-        }
+    let chunk = if job.board.len() < 64 { 4 } else { 8 };
+    while let Some(claimed) = job.board.batch(chunk) {
         let (batch, collected) = w.open(done);
         let ended = match collected {
-            Ok(()) => expand_batch(w, buf, job, start..(start + chunk).min(n), &mut took),
+            Ok(()) => expand_batch(w, buf, job, claimed, &mut took),
             Err(f) => {
-                took = true;
-                let out = job.take_room(start);
-                job.stop_at(start, ParentResult::stopped(out, fault_to_send(w.m, f)));
+                if let Some((claim, out)) = job.board.claim(claimed.start) {
+                    took = true;
+                    claim.give_last(ParentResult::stopped(out, fault_to_send(w.m, f)));
+                }
                 true
             }
         };
         done = batch.complete();
         if ended {
-            return (took, done);
+            break;
         }
     }
+    (took, done)
 }
 
 /// Expands the parents `claimed`, and says whether the job ends there for this worker
@@ -240,15 +204,11 @@ fn expand_batch(
 ) -> bool {
     let Worker { m, prog, .. } = w;
     for idx in claimed {
-        if idx > job.earliest_stop.load(Ordering::Relaxed) {
+        let Some((claim, out)) = job.board.claim(idx) else {
             return true;
-        }
-        if m.past_deadline() || m.limits.memory.stopped().is_some() {
-            let fault = match m.limits.memory.stopped() {
-                Some(why) => SendFault::Memory(why),
-                None => SendFault::Limit,
-            };
-            job.stop_at(idx, ParentResult::stopped(job.take_room(idx), fault));
+        };
+        if let Some(fault) = past_limits(m) {
+            claim.give_last(ParentResult::stopped(out, fault));
             return true;
         }
         *took = true;
@@ -258,18 +218,26 @@ fn expand_batch(
             &job.parents.buf[job.parents.ranges[idx].clone()],
             job.depth,
             job.judging,
-            job.take_room(idx),
+            out,
         );
-        // Only update `earliest_stop` on unskippable stops (not on an un-deduplicated
-        // `Kept` invariant failure, which may turn out to be a `Seen` duplicate whose
-        // domain-form difference does not fail on the kept state).
+        // only an unskippable stop ends the job (not an un-deduplicated `Kept` invariant
+        // failure, which may turn out to be a `Seen` duplicate whose domain-form difference
+        // does not fail on the kept state)
         if pr.hand_back || pr.stops(prog, job.judging.checks()) {
-            job.stop_at(idx, pr);
+            claim.give_last(pr);
         } else {
-            job.finish(idx, pr);
+            claim.give(pr);
         }
     }
     false
+}
+
+/// Why no worker may start another parent, if a limit of the run has passed
+fn past_limits(m: &Machine<'_>) -> Option<SendFault> {
+    match m.limits.memory.stopped() {
+        Some(why) => Some(SendFault::Memory(why)),
+        None => m.past_deadline().then_some(SendFault::Limit),
+    }
 }
 
 fn expand_one_parent(
@@ -307,13 +275,7 @@ fn expand_one_parent(
     // use. Under VIEW, if any state variable holds an unreduced `Origin::Filter`, fall back to
     // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
     if prog.plan.view.is_some() && s.iter().any(value_holds_filter) {
-        return ParentResult {
-            out,
-            count: 0,
-            next_error: None,
-            fault: None,
-            hand_back: true,
-        };
+        return ParentResult::handed_back(out);
     }
     if prog.plan.view.is_none() {
         s.iter().for_each(value::fingerprinted);
@@ -505,21 +467,10 @@ fn expand_one_parent(
     };
     fresh |= prog.interner.ranked() > base_ranked;
 
-    match res {
+    let end = match res {
         Ok(extra) => {
             count += extra;
-            ParentResult {
-                out: Successors {
-                    buf: wbuf,
-                    entries,
-                    composed,
-                    ahead,
-                },
-                count,
-                next_error: None,
-                fault: None,
-                hand_back: fresh,
-            }
+            WalkEnd::Whole
         }
         Err(f) => {
             count += f.extra_generated;
@@ -527,52 +478,38 @@ fn expand_one_parent(
                 count += 1;
             }
             if f.fault.is_refusal() {
-                return ParentResult {
-                    out: Successors {
-                        buf: wbuf,
-                        entries,
-                        composed,
-                        ahead,
-                    },
-                    count,
-                    next_error: None,
-                    fault: Some(fault_to_send(m, f.fault)),
-                    hand_back: fresh,
-                };
-            }
-            let (message, cause) =
-                CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)
-                    .expect("refusals returned above");
-            let partial = f.partial.map(|p| {
-                let vars = p.vars.iter().map(|v| {
-                    v.as_ref().map(|v| {
-                        let st = wbuf.len();
-                        encode_value(&mut wbuf, v, base_ranked, &mut fresh);
-                        st..wbuf.len()
-                    })
+                WalkEnd::Refused(fault_to_send(m, f.fault))
+            } else {
+                let (message, cause) =
+                    CheckError::generation(f.fault, f.partial.is_some(), f.in_compose)
+                        .expect("refusals are sent above");
+                let partial = f.partial.map(|p| {
+                    let vars = p.vars.iter().map(|v| {
+                        v.as_ref().map(|v| {
+                            let st = wbuf.len();
+                            encode_value(&mut wbuf, v, base_ranked, &mut fresh);
+                            st..wbuf.len()
+                        })
+                    });
+                    (vars.collect(), ActionId::of(p.label.split))
                 });
-                (vars.collect(), ActionId::of(p.label.split))
-            });
-            ParentResult {
-                out: Successors {
-                    buf: wbuf,
-                    entries,
-                    composed,
-                    ahead,
-                },
-                count,
-                next_error: Some(SendBroken {
+                WalkEnd::Broken(SendBroken {
                     in_compose: f.in_compose,
                     action: f.split.map(ActionId::of),
                     message,
                     cause,
                     partial,
-                }),
-                fault: None,
-                hand_back: fresh,
+                })
             }
         }
-    }
+    };
+    let out = Successors {
+        buf: wbuf,
+        entries,
+        composed,
+        ahead,
+    };
+    ParentResult::walked(out, count, end, fresh)
 }
 
 /// The states one worker finds of the member of Init's first choice it is walking
@@ -604,23 +541,23 @@ struct Claims<'j, 'm, 'p> {
     walk: &'j RefCell<MemberWalk>,
     took: bool,
     /// The member being walked
-    at: Option<usize>,
+    at: Option<Claim<'j, (), InitMember>>,
 }
 
 impl Claims<'_, '_, '_> {
-    /// Claims the next member, unless the window ends before it
+    /// Claims the next member, unless the window ends before it. Its place in the window
     fn claim(&mut self) -> Option<usize> {
-        let idx = self.job.cursor.fetch_add(1, Ordering::Relaxed);
-        let within = idx < self.job.results.len() && idx <= self.job.last.load(Ordering::Relaxed);
-        self.took |= within;
-        self.at = within.then_some(idx);
-        self.walk.borrow_mut().at = idx;
-        self.at
+        let at = self.job.board.batch(1)?.start;
+        let (claim, ()) = self.job.board.claim(at)?;
+        self.took = true;
+        self.walk.borrow_mut().at = at;
+        self.at = Some(claim);
+        Some(at)
     }
 
     /// Records what the member being walked came to, `whole` when its walk met no error
     fn settle(&mut self, whole: bool) {
-        let Some(idx) = self.at.take() else {
+        let Some(claim) = self.at.take() else {
             return;
         };
         let walk = self.walk.take();
@@ -630,22 +567,18 @@ impl Claims<'_, '_, '_> {
         } else {
             walk.left
         };
-        let result = match left {
-            None => InitMember::States {
+        if left.is_some() {
+            // the states this worker drops leave the window's budget to the others
+            self.job.bytes.fetch_sub(walk.charged, Ordering::Relaxed);
+        }
+        match left {
+            None => claim.give(InitMember::States {
                 buf: walk.buf,
                 states: walk.states,
-            },
-            Some(left) => {
-                // the states this worker drops leave the window's budget to the others
-                self.job.bytes.fetch_sub(walk.charged, Ordering::Relaxed);
-                self.job.last.fetch_min(idx, Ordering::Relaxed);
-                match left {
-                    Left::GiveUp => InitMember::GiveUp,
-                    Left::Deferred => InitMember::Deferred,
-                }
-            }
-        };
-        *self.job.results[idx].lock().expect("init result slot") = Some(result);
+            }),
+            Some(Left::GiveUp) => claim.give_last(InitMember::GiveUp),
+            Some(Left::Deferred) => claim.give_last(InitMember::Deferred),
+        }
     }
 }
 
@@ -723,7 +656,7 @@ fn keep_init_state(
         ..
     } = w;
     // an earlier member's failure or deferral leaves this one to a later window, if any
-    if walk.at > job.last.load(Ordering::Relaxed) {
+    if !job.board.wants(walk.at) {
         return Some(Left::Deferred);
     }
     let vals: Vec<Value> = t.iter().cloned().collect();
@@ -764,45 +697,43 @@ fn run_inv_job(
     mut done: CompletedBatch,
 ) -> (bool, CompletedBatch) {
     let mut took = false;
-    let n = job.states.ranges.len();
-    let chunk = if n < 64 { 8 } else { 16 };
-    loop {
-        let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
-        if start >= n {
-            return (took, done);
-        }
+    let chunk = if job.board.len() < 64 { 8 } else { 16 };
+    while let Some(claimed) = job.board.batch(chunk) {
         let (batch, collected) = w.open(done);
         let ended = match collected {
-            Ok(()) => judge_batch(w, job, start..(start + chunk).min(n), &mut took),
+            Ok(()) => judge_batch(w, job, claimed, &mut took),
             Err(f) => {
-                took = true;
-                job.fail_at(start, InvResult::Fault(fault_to_send(w.m, f)));
+                if let Some((claim, ())) = job.board.claim(claimed.start) {
+                    took = true;
+                    claim.give_last(InvResult::Fault(fault_to_send(w.m, f)));
+                }
                 true
             }
         };
         done = batch.complete();
         if ended {
-            return (took, done);
+            break;
         }
     }
+    (took, done)
 }
 
 /// Checks the invariants on the states `claimed`, and says whether the job ends there for this
 /// worker
 fn judge_batch(w: Worker<'_, '_>, job: &InvJob, claimed: Range<usize>, took: &mut bool) -> bool {
     for idx in claimed {
-        if idx > job.earliest_fail.load(Ordering::Relaxed) {
+        let Some((claim, ())) = job.board.claim(idx) else {
             return true;
-        }
+        };
         *took = true;
         match judge_state(
             w,
             &job.states.buf[job.states.ranges[idx].clone()],
             job.depth,
         ) {
-            passed @ InvResult::Ok(None) => job.finish(idx, passed),
+            passed @ InvResult::Ok(None) => claim.give(passed),
             failed @ (InvResult::Ok(Some(_)) | InvResult::InternedFresh | InvResult::Fault(_)) => {
-                job.fail_at(idx, failed);
+                claim.give_last(failed);
             }
         }
     }

@@ -133,16 +133,41 @@ pub(crate) struct ParentResult {
     pub hand_back: bool,
 }
 
+/// How a worker's walk of one parent's successors ended
+pub(super) enum WalkEnd {
+    Whole,
+    /// TLC would report this error
+    Broken(SendBroken),
+    /// The worker has no answer for the rest of the walk
+    Refused(SendFault),
+}
+
 impl ParentResult {
-    /// A parent `fault` stopped before its first successor
-    pub(super) fn stopped(out: Successors, fault: SendFault) -> Self {
+    /// A parent whose walk generated `count` successors and ended as `end`. With `hand_back`
+    /// the coordinator reads none of it and expands the parent itself
+    pub(super) fn walked(out: Successors, count: u64, end: WalkEnd, hand_back: bool) -> Self {
+        let (next_error, fault) = match end {
+            WalkEnd::Whole => (None, None),
+            WalkEnd::Broken(error) => (Some(error), None),
+            WalkEnd::Refused(fault) => (None, Some(fault)),
+        };
         ParentResult {
             out,
-            count: 0,
-            next_error: None,
-            fault: Some(fault),
-            hand_back: false,
+            count,
+            next_error,
+            fault,
+            hand_back,
         }
+    }
+
+    /// A parent `fault` stopped before its first successor
+    pub(super) fn stopped(out: Successors, fault: SendFault) -> Self {
+        Self::walked(out, 0, WalkEnd::Refused(fault), false)
+    }
+
+    /// A parent the worker left whole for the coordinator
+    pub(super) fn handed_back(out: Successors) -> Self {
+        Self::walked(out, 0, WalkEnd::Whole, true)
     }
 
     /// Whether the search stops at this parent, so it reaches no later one

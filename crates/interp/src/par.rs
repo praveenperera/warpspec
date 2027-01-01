@@ -11,7 +11,14 @@
 //! deduplication. Unchanged variables preserve coordinator `Pool` `Rc` sharing, seen duplicates
 //! are never deserialized, and work is dispatched in bounded windows (`WINDOW`) so peak RSS
 //! stays near single-thread levels while scaling cleanly across CPU cores.
+//!
+//! - `crew` owns the threads: their start, the job they share, and how either side ends it
+//! - `board` owns a job's results: one per item, and none missing
+//! - `pool` gives the jobs and reads their results back, `worker` does them
+//! - `results` is what a worker may hand over, `wire` how states are written
 
+mod board;
+mod crew;
 mod pool;
 mod results;
 mod wire;
