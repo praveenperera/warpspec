@@ -304,6 +304,11 @@ fn an_abandoned_staged_image_is_never_used_and_is_reclaimed() {
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
 }
 
+/// The file a `cache status` entry names. Compared as a path, since Windows takes either separator
+fn entry_path(entry: &Value) -> &Path {
+    Path::new(entry["path"].as_str().expect("a path"))
+}
+
 #[test]
 fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     let dir = tempfile::tempdir().unwrap();
@@ -362,7 +367,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 4);
     for file in &owned {
-        assert!(entries.iter().any(|e| e["path"] == file.to_str().unwrap()
+        assert!(entries.iter().any(|e| entry_path(e) == file.as_path()
             && e["bytes"] == fs::metadata(file).unwrap().len()
             && e["area"] == "code"
             && e["old"] == false));
@@ -409,7 +414,7 @@ fn cuda_code_is_counted_pruned_and_cleaned_only_with_ownership_headers() {
     let entries = status["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 8);
     for (file, old) in &legacy_owned {
-        assert!(entries.iter().any(|e| e["path"] == file.to_str().unwrap()
+        assert!(entries.iter().any(|e| entry_path(e) == file.as_path()
             && e["bytes"] == fs::metadata(file).unwrap().len()
             && e["area"] == "code"
             && e["old"] == *old));
