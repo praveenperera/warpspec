@@ -173,9 +173,6 @@ fn layout(names: &[String], vars: Vec<(Sort, VarRepr)>, view: Option<StateSchema
         schema: schema(names, vars),
         view,
         has_symmetry: false,
-        has_constraints: false,
-        has_action_constraints: false,
-        has_pruned_checks: false,
         has_liveness: false,
     }
 }

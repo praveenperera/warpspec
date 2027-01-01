@@ -222,8 +222,6 @@ fn a_guarded_or_constrained_integer_packs_into_its_range() {
         panic!("{:?}", var(&counter, "x").repr);
     };
     assert!(max >= 10, "{max}");
-    assert!(counter.has_constraints && counter.has_pruned_checks);
-    assert!(!counter.has_action_constraints);
 }
 
 #[test]

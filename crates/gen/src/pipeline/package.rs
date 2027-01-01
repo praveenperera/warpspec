@@ -312,9 +312,6 @@ mod tests {
             schema: StateSchema::of(Vec::new()),
             view: None,
             has_symmetry: false,
-            has_constraints: false,
-            has_action_constraints: false,
-            has_pruned_checks: false,
             has_liveness: false,
         };
         let decoder = super::Layout::new(1, vec![], vec!["Step".into()], vec![]).unwrap();
