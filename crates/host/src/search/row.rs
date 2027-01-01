@@ -8,7 +8,7 @@ use warpspec_abi::packed::{InvFailureKind, decode_inv_code};
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
-    Occurrence, Predicate, SuccessorCheck, Visit,
+    Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Visit,
 };
 use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classify_site};
 
@@ -97,8 +97,7 @@ pub(crate) fn violations<P: Spec>(
                     None => Predicate::EncodingOverflow { reason: None },
                     Some(trap) => match trap.class() {
                         TrapClass::Encoding => Predicate::EncodingOverflow { reason: Some(trap) },
-                        TrapClass::Unsupported => return Err(RowStop::Refusal(trap.description())),
-                        TrapClass::Unsettled => return Err(RowStop::Unsettled(trap.description())),
+                        TrapClass::Unsupported | TrapClass::Unsettled => return Err(RowStop::invariant_trap(trap)),
                     },
                 },
                 // the code of a raised invariant keeps no exception class
@@ -146,6 +145,15 @@ pub(crate) enum EncodingOrigin {
     Property,
 }
 
+impl From<TrapStage> for EncodingOrigin {
+    fn from(stage: TrapStage) -> Self {
+        match stage {
+            TrapStage::Property => Self::Property,
+            TrapStage::Next | TrapStage::Constraint | TrapStage::ActionConstraint | TrapStage::Invariant => Self::Next,
+        }
+    }
+}
+
 /// What stops a claim's expansion row at an ordered build
 pub(crate) enum RowStop {
     Storage(IndexStop),
@@ -154,7 +162,7 @@ pub(crate) enum RowStop {
     /// A value outside the state encoding, at its site and stage
     Encoding {
         site: std::num::NonZeroU64,
-        origin: EncodingOrigin,
+        stage: TrapStage,
         reason: Option<TrapReason>,
     },
     /// A new kept successor whose invariant left the encoding in a continued search, which
@@ -164,31 +172,30 @@ pub(crate) enum RowStop {
     Damaged(&'static str),
     /// Evidence the claim cannot carry, or an unsupported compiled construct
     Refusal(&'static str),
-    /// A compiled trap whose TLC answer depends on implementation-specific order or charge
-    Unsettled(&'static str),
+    Trap(Stop),
 }
 
 impl RowStop {
-    pub(crate) fn encoding(
-        site: u64,
-        origin: EncodingOrigin,
-        reason: Option<TrapReason>,
-    ) -> Self {
-        std::num::NonZeroU64::new(site).map_or(
-            Self::Damaged("invalid encoding site"),
-            |site| Self::Encoding { site, origin, reason },
-        )
+    pub(crate) fn encoding(site: u64, origin: EncodingOrigin, reason: Option<TrapReason>) -> Self {
+        let stage = match origin {
+            EncodingOrigin::Next => TrapStage::Next,
+            EncodingOrigin::Property => TrapStage::Property,
+        };
+        Self::trap(site, stage, reason)
     }
 
-    /// Maps an encoding limit or typed compiled trap to the matching [`RowStop`]
-    pub(crate) fn trap(site: u64, origin: EncodingOrigin, reason: Option<TrapReason>) -> Self {
-        match reason {
-            None => Self::encoding(site, origin, None),
-            Some(r) => match r.class() {
-                TrapClass::Encoding => Self::encoding(site, origin, Some(r)),
-                TrapClass::Unsupported => Self::Refusal(r.description()),
-                TrapClass::Unsettled => Self::Unsettled(r.description()),
-            },
+    fn invariant_trap(trap: TrapReason) -> Self {
+        Self::trap(warpspec_abi::NO_SITE, TrapStage::Invariant, Some(trap))
+    }
+
+    fn trap(site: u64, stage: TrapStage, reason: Option<TrapReason>) -> Self {
+        let Some(site) = std::num::NonZeroU64::new(site) else {
+            return Self::Damaged("invalid encoding site");
+        };
+        if reason.is_none_or(TrapReason::is_encoding_limit) {
+            Self::Encoding { site, stage, reason }
+        } else {
+            Self::Trap(Stop::from_trap_at(site, reason, Some(stage)))
         }
     }
 }
@@ -197,7 +204,7 @@ fn claim_fault(fault: PredicateFault) -> Result<ClaimFault, RowStop> {
     match fault {
         PredicateFault::Raised(Some(raised)) if raised != RaisedKind::Unknown => Ok(ClaimFault { site: 0, raised }),
         PredicateFault::Raised(_) => Err(RowStop::Refusal("missing property fault evidence")),
-        PredicateFault::Trap(reason) => Err(RowStop::trap(warpspec_abi::NO_SITE, EncodingOrigin::Property, reason)),
+        PredicateFault::Trap(reason) => Err(RowStop::trap(warpspec_abi::NO_SITE, TrapStage::Property, reason)),
     }
 }
 
@@ -287,8 +294,7 @@ pub(crate) fn pruned_failure<P: Spec>(mode: CheckMode, code: u32) -> RowStop {
     let predicate = match decoded.kind {
         InvFailureKind::Overflow => match decoded.trap {
             Some(trap) => match trap.class() {
-                TrapClass::Unsupported => return RowStop::Refusal(trap.description()),
-                TrapClass::Unsettled => return RowStop::Unsettled(trap.description()),
+                TrapClass::Unsupported | TrapClass::Unsettled => return RowStop::invariant_trap(trap),
                 TrapClass::Encoding if mode == CheckMode::Continue => {
                     return RowStop::Refusal("missing continued pruned invariant evidence");
                 }
@@ -324,7 +330,12 @@ pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> Row
     match (kind.raised(), classified) {
         (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
         (None, SiteRef::Table(_) | SiteRef::None) => {
-            RowStop::trap(site, EncodingOrigin::Next, kind.trap_reason())
+            let stage = match kind.stage() {
+                warpspec_abi::FaultStage::Next => TrapStage::Next,
+                warpspec_abi::FaultStage::Constraint => TrapStage::Constraint,
+                warpspec_abi::FaultStage::ActionConstraint => TrapStage::ActionConstraint,
+            };
+            RowStop::trap(site, stage, kind.trap_reason())
         }
         (
             None,

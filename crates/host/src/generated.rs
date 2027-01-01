@@ -3086,6 +3086,7 @@ pub(crate) fn claim_refusal(
     use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop};
     SearchExit::Stopped(EngineStop {
         reason: Stop::Refusal {
+            trap: None, stage: None,
             reason: why.into().try_into().expect("nonempty refusal"),
         },
         progress,
@@ -3099,6 +3100,7 @@ pub(crate) fn claim_unsettled(
     use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop};
     SearchExit::Stopped(EngineStop {
         reason: Stop::Unsettled {
+            trap: None, stage: None,
             reason: why.into().try_into().expect("nonempty unsettled reason"),
         },
         progress,

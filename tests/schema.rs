@@ -789,6 +789,230 @@ fn write_model(dir: &std::path::Path, name: &str, body: &str, cfg: &str) -> [Str
     [spec.clone(), spec.with_extension("cfg")].map(|path| path.to_str().unwrap().to_owned())
 }
 
+#[test]
+fn cold_and_cached_traps_retain_the_placed_state_on_both_paths() {
+    use warpspec_abi::TrapReason;
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let make = |name, body| write_model(dir.path(), name, body, cfg);
+    let order = make(
+        "Ordered",
+        r"EXTENDS Integers
+VARIABLES n, x, y
+S(m) == SUBSET {1, m}
+Init == n \in {2, 3} /\ y = 0 /\ x = {}
+Next == y = 0 /\ y' = 1 /\ n' = n /\ x' \in (IF n = 2 THEN S(n) \cup S(n) ELSE S(n))",
+    );
+    let builtin = make(
+        "Builtin",
+        r"EXTENDS SequencesExt, Naturals
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\ Contains(<<x>>, x) /\ x' = 1",
+    );
+    let depth = make(
+        "Depth",
+        r"EXTENDS Integers
+VARIABLE x
+RECURSIVE Down(_)
+Down(n) == IF n = 0 \/ n = -40 THEN 0 ELSE Down(n - 1)
+Init == x = 0
+Next == x < 3 /\ x' = x + 1 + Down(x - 2)",
+    );
+    let interval = write_model(
+        dir.path(),
+        "Interval",
+        r"EXTENDS Integers, FiniteSets
+VARIABLES x, y
+Init == x = 0 /\ y = 1
+Next == x < 14 /\ x' = x + 1 /\ y' = (y * 7) % 100003
+Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
+        &format!("{cfg}INVARIANT Inv\n"),
+    );
+    let mixed = [
+        "specs/regress/InternLazyProduct.tla".into(),
+        "specs/regress/InternLazyProduct.cfg".into(),
+    ];
+    let cache = dir.path().join("cache");
+    for ([spec, cfg], trap, stage, bits, counts) in [
+        (order, TrapReason::SetOrder, "next", 5, (10, 14, 2)),
+        (
+            builtin,
+            TrapReason::UnsupportedBuiltin,
+            "next",
+            1,
+            (2, 2, 2),
+        ),
+        (depth, TrapReason::RecursionDepth, "next", 2, (4, 4, 4)),
+        (
+            interval,
+            TrapReason::IntervalRoom,
+            "invariant",
+            21,
+            (15, 15, 15),
+        ),
+        (mixed, TrapReason::MixedKinds, "invariant", 33, (2, 2, 2)),
+    ] {
+        let run = |backend, exit, result| {
+            let args = [
+                spec.as_str(),
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--cache-dir",
+                cache.to_str().unwrap(),
+            ];
+            let out = warpspec(&[&["check"][..], &args, &["--json"]].concat())
+                .output()
+                .unwrap();
+            validated(&v, &args, exit, result, out)
+        };
+        let forced = run("jit", 1, "stopped");
+        assert_closed_stop(&forced, 0);
+        assert_eq!(forced["cpu_backend"], "jit");
+        assert!(forced["model"].is_string());
+        let compiled = &forced["compile"];
+        assert_eq!(compiled["outcome"], "trapped", "{forced:#}");
+        assert_eq!(compiled["reason"], trap.as_wire());
+        assert_eq!(compiled["stage"], stage);
+        assert_eq!(compiled["state"]["words"], 1);
+        assert_eq!(compiled["state"]["bits"], bits);
+        assert_eq!(compiled["state"]["actions"], 1);
+        let auto = run("auto", 0, "ok");
+        assert_eq!(auto["cpu_backend"], "interp");
+        assert_eq!(auto["tier0"]["fallback_trap"], trap.as_wire());
+        assert_eq!(&auto["compile"], compiled);
+        assert!(auto["model"].is_null());
+        assert_eq!(harness::counts(&auto), counts);
+        if trap.is_encoding_limit() {
+            let walk = |backend, code, result| {
+                check(
+                    &v,
+                    &[
+                        &spec,
+                        &cfg,
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--simulate",
+                        "--traces",
+                        "1",
+                        "--seed",
+                        "1",
+                        "--depth",
+                        "16",
+                    ],
+                    code,
+                    result,
+                )
+            };
+            let stopped = walk("jit", 1, "stopped");
+            assert_closed_stop(&stopped, 0);
+            assert_eq!(&stopped["compile"], compiled);
+            let answered = walk("auto", 0, "ok");
+            assert_eq!(&answered["compile"], compiled);
+            assert_eq!(answered["tier0"]["fallback_trap"], trap.as_wire());
+            assert_eq!(answered["simulation"]["traces_completed"], 1);
+            assert_eq!(answered["simulation"]["states_generated"], counts.1);
+        }
+    }
+}
+
+#[test]
+fn build_only_and_search_name_the_same_compiler_decline() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let [spec, cfg] = write_model(
+        dir.path(),
+        "WideInt",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 2147483648\nNext == x' = x",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let args = [spec.as_str(), cfg.as_str(), "--cpu", "--cpu-backend", "jit"];
+    let search = check(&v, &args, 1, "stopped");
+    let built = check(&v, &[&args[..], &["--build-only"]].concat(), 1, "stopped");
+    for stopped in [&built, &search] {
+        assert_closed_stop(stopped, 0);
+        assert_eq!(stopped["error"]["kind"], "generation");
+        assert_eq!(
+            stopped["compile"],
+            serde_json::json!({
+                "outcome":"declined", "reason":"integer_width", "stage":null, "state":null
+            })
+        );
+    }
+    let auto = check(
+        &v,
+        &[&spec, &cfg, "--cpu", "--cpu-backend", "auto"],
+        0,
+        "ok",
+    );
+    assert_eq!(auto["compile"], built["compile"]);
+    assert_eq!(auto["cpu_backend"], "interp");
+    assert_eq!(harness::counts(&auto), (1, 2, 1));
+}
+
+#[test]
+fn compile_limits_and_search_capacity_have_distinct_evidence() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let [spec, cfg] = write_model(
+        dir.path(),
+        "Count",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 100 /\\ x' = x + 1",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let cache = dir.path().join("cache");
+    let run = |extra: &[&str], exit, result| {
+        let args = [
+            &[
+                spec.as_str(),
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--cache-dir",
+                cache.to_str().unwrap(),
+            ][..],
+            extra,
+        ]
+        .concat();
+        let out = warpspec(&[&["check"][..], &args, &["--json"]].concat())
+            .output()
+            .unwrap();
+        validated(&v, &args, exit, result, out)
+    };
+    let budget = run(&["--max-temps", "1"], 1, "stopped");
+    assert_closed_stop(&budget, 0);
+    assert_eq!(budget["compile"]["outcome"], "limit");
+    assert_eq!(budget["compile"]["reason"], "budget");
+    assert!(budget["compile"]["state"].is_null());
+    let cold = run(&[], 0, "ok");
+    let warm = run(&[], 0, "ok");
+    assert_eq!(harness::counts(&cold), (101, 101, 101));
+    assert_eq!(harness::counts(&warm), (101, 101, 101));
+    assert_eq!(cold["cache"]["hit"], false);
+    assert_eq!(warm["cache"]["hit"], true);
+    assert_eq!(cold["compile"], warm["compile"]);
+    assert_eq!(
+        cold["compile"]["state"],
+        serde_json::json!({
+            "words":1, "bits":7, "actions":1, "variables":[{"name":"x", "bits":7}]
+        })
+    );
+    let capacity = run(&["--slots", "2"], 1, "stopped");
+    assert_closed_stop(&capacity, 0);
+    assert_eq!(capacity["compile"]["outcome"], "limit");
+    assert_eq!(capacity["compile"]["reason"], "table_full");
+    assert_eq!(capacity["compile"]["state"], warm["compile"]["state"]);
+}
+
 /// `tier0.fallback_kind` classes each takeover by the interpreter, and no other report has one
 #[test]
 fn a_takeover_names_its_kind_and_no_other_check_does() {
@@ -832,8 +1056,8 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
     let set_size = &["--max-set-size", "16"][..];
     for (model, extra, distinct, kind, trap) in [
         (&encoding, &[][..], 2, "encoding", Some("capacity")),
-        (&unsupported, &[], 7, "unsupported", None),
-        (&unsettled, set_size, 7, "unsettled", None),
+        (&unsupported, &[], 7, "unsupported", Some("unsupported")),
+        (&unsettled, set_size, 7, "unsettled", Some("set_charge")),
         (&simple, &graph, 4, "declined", None),
     ] {
         let report = check(model, "auto", extra, off, 0, "ok");
@@ -842,6 +1066,33 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         let tier0 = &report["tier0"];
         assert_eq!(tier0["outcome"], "fallback", "{report:#}");
         assert_eq!(tier0["fallback_kind"], kind, "{report:#}");
+        let compile = &report["compile"];
+        if let Some(reason) = trap {
+            assert_eq!(compile["outcome"], "trapped", "{report:#}");
+            assert_eq!(compile["reason"], reason, "{report:#}");
+            assert_eq!(compile["stage"], "next", "{report:#}");
+            let state = &compile["state"];
+            assert!(state["words"].as_u64().unwrap() >= 1);
+            assert_eq!(state["actions"], 1, "{report:#}");
+            let bits: u64 = state["variables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["bits"].as_u64().unwrap())
+                .sum();
+            assert!(bits > 0);
+            assert_eq!(state["bits"], bits);
+            assert!(report["model"].is_null());
+            let forced = check(model, "jit", extra, off, 1, "stopped");
+            assert_closed_stop(&forced, 0);
+            assert!(forced["trace"].is_null());
+            assert!(forced["tier0"].is_null());
+            assert_eq!(&forced["compile"], compile);
+        } else {
+            assert_eq!(compile["outcome"], "routed");
+            assert_eq!(compile["reason"], "graph");
+            assert!(compile["state"].is_null());
+        }
         let trap = trap.map(Value::from);
         assert_eq!(tier0.get("fallback_trap"), trap.as_ref(), "{report:#}");
         assert!(tier0["reason"].is_string(), "{report:#}");
@@ -857,6 +1108,9 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         let compiled = check(&simple, backend, &[], off, 0, "ok");
         assert_eq!(compiled["cpu_backend"], "jit", "{compiled:#}");
         assert_eq!(harness::counts(&compiled), (4, 4, 4));
+        assert_eq!(compiled["compile"]["outcome"], "compiled");
+        assert_eq!(compiled["compile"]["state"]["words"], 1);
+        assert_eq!(compiled["compile"]["state"]["variables"][0]["name"], "x");
         assert!(compiled["tier0"].is_null(), "{compiled:#}");
     }
 
@@ -944,6 +1198,13 @@ fn the_schema_lists_every_fallback_trap() {
     let tier0 = &schema()["properties"]["tier0"]["properties"];
     let traps = warpspec_abi::TrapReason::ALL.map(|trap| trap.as_wire());
     assert_eq!(tier0["fallback_trap"]["enum"], serde_json::json!(traps));
+    let schema = schema();
+    let reasons = schema["properties"]["compile"]["properties"]["reason"]["enum"]
+        .as_array()
+        .unwrap();
+    for trap in traps {
+        assert!(reasons.iter().any(|r| r == trap), "{trap}");
+    }
 }
 
 /// A continued search stops on a deadlock after a Next error. The postcondition TLC runs there

@@ -188,6 +188,7 @@ fn envelope<'a>(
         "timings":{"generate_s":0,"build_s":0,"run_s":0,"search_s":0,
         "total_s":output.request.as_ref().map_or(0.,|r|r.started.elapsed().as_secs_f64())}
     });
+    out["compile"] = output.compile_summary();
     if result != "stopped" {
         if let Some(tier0) = output.tier0(None) {
             out["tier0"] = tier0;
@@ -379,18 +380,69 @@ mod tests {
         assert!(report["tier0"]["fallback_kind"].is_null(), "{report}");
     }
 
+    #[test]
+    fn a_stop_after_speculation_keeps_the_trap_but_no_answer() {
+        use warpspec_abi::{TrapReason, wire::claim::TrapStage};
+        for trap in TrapReason::ALL {
+            let mut output = Output::default();
+            output.adopt_at(
+                Path::Fallback(Fallback::new(
+                    FallbackKind::Trapped(trap, Some(TrapStage::Property)),
+                    "refused operation".into(),
+                )),
+                Instant::now(),
+            );
+            let answer = answered(&output, &AnswerKind::Passed, 0, []);
+            assert_eq!(answer["tier0"]["fallback_trap"], trap.as_wire());
+            let stop = StopNotice {
+                tag: StopTag::Reason(StopDisposition::Fault),
+                message: "finalizer failed",
+                hint: None,
+                cause: StopCause::Other,
+            };
+            let stopped = close_stop(&output, &StopTranscript::new(&[], StopExtras::None, stop));
+            assert_eq!(stopped["result"], "stopped");
+            assert_eq!(
+                stopped["compile"],
+                json!({
+                    "outcome":"trapped", "reason":trap.as_wire(), "stage":"property", "state":null
+                })
+            );
+            for field in [
+                "stats",
+                "violation",
+                "violations",
+                "trace",
+                "lasso_trace",
+                "simulation",
+                "checkpoint",
+                "speculative",
+                "verdict",
+            ] {
+                assert!(stopped[field].is_null(), "{field}: {stopped}");
+            }
+            assert_eq!(stopped["prints"], json!([]));
+            assert_ne!(stopped["tier0"]["outcome"], "checked");
+            assert!(stopped["tier0"]["fallback_trap"].is_null());
+        }
+    }
+
     /// The class of a takeover is part of the interpreter's answer, so a check that stops after
     /// one names none, whichever class it was
     #[test]
     fn only_an_answered_takeover_names_its_class() {
         use warpspec_abi::TrapReason;
         for (kind, wire, trap) in [
-            (FallbackKind::Declined, "declined", None),
+            (
+                FallbackKind::Declined(crate::report::Decline::Runner),
+                "declined",
+                None,
+            ),
             (FallbackKind::Unsupported, "unsupported", None),
             (FallbackKind::Unsettled, "unsettled", None),
             (FallbackKind::Encoding(None), "encoding", None),
             (
-                FallbackKind::Encoding(Some(TrapReason::Capacity)),
+                FallbackKind::Trapped(TrapReason::Capacity, None),
                 "encoding",
                 Some("capacity"),
             ),

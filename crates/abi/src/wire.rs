@@ -1847,6 +1847,17 @@ pub mod claim {
         },
     }
 
+    /// The model operation that raised a compiled trap
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TrapStage {
+        Next,
+        Constraint,
+        ActionConstraint,
+        Property,
+        Invariant,
+    }
+
     /// Why the engine stopped without a TLC answer
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1862,33 +1873,64 @@ pub mod claim {
             /// Specific encoding-limit trap reason when a typed compiler trap stopped the run
             #[serde(default, skip_serializing_if = "Option::is_none")]
             reason: Option<TrapReason>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            stage: Option<TrapStage>,
         },
         /// A successor's multiplicity exceeded the encoding while expanding the last state
         Fork { path: Path },
         /// The engine failed
         Internal { message: NonEmpty },
         /// The engine cannot establish the result
-        Refusal { reason: NonEmpty },
+        Refusal {
+            reason: NonEmpty,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            trap: Option<TrapReason>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            stage: Option<TrapStage>,
+        },
         /// The value core declined an operation during search, leaving no proven verdict
-        Unsettled { reason: NonEmpty },
+        Unsettled {
+            reason: NonEmpty,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            trap: Option<TrapReason>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            stage: Option<TrapStage>,
+        },
     }
 
     impl Stop {
         /// Classifies a non-TLC build stop (`EncodingLimit` or typed [`TrapReason`]) into its
         /// corresponding claim stop variant using the single-owner [`TrapReason::class`] rule
         pub fn from_trap(site: NonZeroU64, reason: Option<TrapReason>) -> Self {
+            Self::from_trap_at(site, reason, None)
+        }
+
+        pub fn from_trap_at(
+            site: NonZeroU64,
+            reason: Option<TrapReason>,
+            stage: Option<TrapStage>,
+        ) -> Self {
             match reason {
-                None => Self::Encoding { site, reason: None },
+                None => Self::Encoding {
+                    site,
+                    reason: None,
+                    stage,
+                },
                 Some(trap) => match trap.class() {
                     TrapClass::Encoding => Self::Encoding {
                         site,
                         reason: Some(trap),
+                        stage,
                     },
                     TrapClass::Unsupported => Self::Refusal {
                         reason: NonEmpty(String::from(trap.description())),
+                        trap: Some(trap),
+                        stage,
                     },
                     TrapClass::Unsettled => Self::Unsettled {
                         reason: NonEmpty(String::from(trap.description())),
+                        trap: Some(trap),
+                        stage,
                     },
                 },
             }
@@ -4547,12 +4589,30 @@ pub mod claim {
                                 && depth <= at.distinct.saturating_sub(at.queue),
                         )?;
                     }
-                    if let Stop::Encoding { site, reason } = s.reason {
-                        require(matches!(
-                            classify_site(site.get()),
-                            SiteRef::Table(_) | SiteRef::Fork | SiteRef::Truncated | SiteRef::None
-                        ))?;
-                        require(reason.is_none_or(TrapReason::is_encoding_limit))?;
+                    match &s.reason {
+                        Stop::Refusal { trap, stage, .. } => {
+                            require(match trap {
+                                Some(trap) => trap.class() == TrapClass::Unsupported,
+                                None => stage.is_none(),
+                            })?;
+                        }
+                        Stop::Unsettled { trap, stage, .. } => {
+                            require(match trap {
+                                Some(trap) => trap.class() == TrapClass::Unsettled,
+                                None => stage.is_none(),
+                            })?;
+                        }
+                        Stop::Capacity { .. } | Stop::Internal { .. } | Stop::Fork { .. } => {}
+                        Stop::Encoding { site, reason, .. } => {
+                            require(matches!(
+                                classify_site(site.get()),
+                                SiteRef::Table(_)
+                                    | SiteRef::Fork
+                                    | SiteRef::Truncated
+                                    | SiteRef::None
+                            ))?;
+                            require(reason.is_none_or(TrapReason::is_encoding_limit))?;
+                        }
                     }
                     let bfs = matches!(self.mode, CheckMode::Bfs | CheckMode::Continue);
                     counts(match s.progress {
@@ -4888,6 +4948,8 @@ pub mod claim {
             };
             let outcome = SearchExit::Stopped(EngineStop {
                 reason: Stop::Unsettled {
+                    trap: None,
+                    stage: None,
                     reason: NonEmpty::try_from(String::from(
                         "the value core declined an operation: cannot test membership",
                     ))
@@ -4934,14 +4996,24 @@ pub mod claim {
                 let stop = Stop::from_trap(site, reason);
                 match reason.map(TrapReason::class) {
                     None | Some(TrapClass::Encoding) => {
-                        assert_eq!(stop, Stop::Encoding { site, reason });
+                        assert_eq!(
+                            stop,
+                            Stop::Encoding {
+                                site,
+                                reason,
+                                stage: None
+                            }
+                        );
                     }
                     Some(TrapClass::Unsupported) => {
-                        assert!(matches!(stop, Stop::Refusal { .. }), "{reason:?}: {stop:?}");
+                        assert!(
+                            matches!(stop, Stop::Refusal { trap, .. } if trap == reason),
+                            "{reason:?}: {stop:?}"
+                        );
                     }
                     Some(TrapClass::Unsettled) => {
                         assert!(
-                            matches!(stop, Stop::Unsettled { .. }),
+                            matches!(stop, Stop::Unsettled { trap, .. } if trap == reason),
                             "{reason:?}: {stop:?}"
                         );
                     }
@@ -4955,6 +5027,33 @@ pub mod claim {
                 let decoded = ExitClaim::decode(&encoded, &request).unwrap();
                 assert_eq!(decoded.outcome(), &outcome);
             }
+            let text = NonEmpty::try_from(String::from("runner stopped")).unwrap();
+            for reason in [
+                Stop::Refusal {
+                    reason: text.clone(),
+                    trap: Some(TrapReason::SetCharge),
+                    stage: None,
+                },
+                Stop::Unsettled {
+                    reason: text.clone(),
+                    trap: Some(TrapReason::MixedKinds),
+                    stage: Some(TrapStage::Next),
+                },
+                Stop::Refusal {
+                    reason: text,
+                    trap: None,
+                    stage: Some(TrapStage::Property),
+                },
+            ] {
+                let bad = SearchExit::Stopped(EngineStop {
+                    reason,
+                    progress: Progress::Unavailable,
+                });
+                assert!(matches!(
+                    ExitClaim::new(request.clone(), bad),
+                    Err(ClaimError::Evidence)
+                ));
+            }
             for non_encoding in [
                 TrapReason::Unsupported,
                 TrapReason::SetOrder,
@@ -4964,6 +5063,7 @@ pub mod claim {
                 let bad = SearchExit::Stopped(EngineStop {
                     reason: Stop::Encoding {
                         site,
+                        stage: None,
                         reason: Some(non_encoding),
                     },
                     progress: Progress::Unavailable,

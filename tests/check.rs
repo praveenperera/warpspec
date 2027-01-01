@@ -176,8 +176,9 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         // TLC 2026.11.28: 20,001 states generated, 20,001 distinct, depth 2
         assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
         assert_eq!(counts(&v), (20_001, 20_001, 2), "{extra:?}: {v}");
-        let words = v["model"].as_str().and_then(|m| m.split(' ').next());
-        let words: u64 = words.expect("the state's words").parse().expect("a count");
+        let words = v["compile"]["state"]["words"]
+            .as_u64()
+            .expect("the state width");
         assert!(words >= 384, "a state of 3 KiB: {v}");
         (v, peak)
     };

@@ -174,14 +174,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         progress: &mut dyn FnMut(Progress),
         past_init: Fault,
     ) -> R<(Verdict, Option<Trace>)> {
-        let result = self.initial_then(progress, |_, _, _, _| Err(past_init))?;
+        self.initial_only(progress)?.ok_or(past_init)
+    }
+
+    pub(super) fn initial_only(
+        &mut self,
+        progress: &mut dyn FnMut(Progress),
+    ) -> R<Option<(Verdict, Option<Trace>)>> {
+        let Some(result) = self.initial_then(progress, |_, _, _, _| Ok(None))? else {
+            return Ok(None);
+        };
         self.stats
             .close_depth(if matches!(result.0, Verdict::Violated { .. }) {
                 0
             } else {
                 self.depth()
             });
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Whether the check deepens iteratively, on its own or in the claim it replays, so that TLC
@@ -190,7 +199,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.dfid.is_some() || self.evidence.deepened()
     }
 
-    pub(super) fn initial_then(
+    pub(super) fn initial_then<T: From<(Verdict, Option<Trace>)>>(
         &mut self,
         progress: &mut dyn FnMut(Progress),
         expand: impl FnOnce(
@@ -198,8 +207,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             &mut dyn FnMut(Progress),
             BudgetedVec<u32>,
             Option<ParPool>,
-        ) -> R<(Verdict, Option<Trace>)>,
-    ) -> R<(Verdict, Option<Trace>)> {
+        ) -> R<T>,
+    ) -> R<T> {
         let mut found: Option<Failure> = None;
         let mut level: BudgetedVec<u32> = BudgetedVec::new();
 
@@ -248,7 +257,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             );
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
-                return self.failed_generation(f.fault, &mut level);
+                return self.failed_generation(f.fault, &mut level).map(T::from);
             }
             let all = all.states();
             self.stats.generated(all.len() as u64);
@@ -388,18 +397,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             Some(t),
                             self.take_display(),
                         );
-                        return Ok((Verdict::Continued(cont.finish()), None));
+                        return Ok(T::from((Verdict::Continued(cont.finish()), None)));
                     }
-                    return Ok((
+                    return Ok(T::from((
                         Verdict::InitError {
                             message: CheckError::Incomplete(message),
                             at: InitStep::Incomplete,
                         },
                         Some(t),
-                    ));
+                    )));
                 }
                 fault if fault.is_tlc_error() => {
-                    return self.failed_generation(fault, &mut level);
+                    return self.failed_generation(fault, &mut level).map(T::from);
                 }
                 u => return Err(u),
             },
@@ -407,7 +416,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         if let Some((cause, claimed)) = replay_check {
             E::initial_check(self, claimed)?;
             let result = self.initial_error(cause, &mut level)?;
-            return self.initial_result(result);
+            return self.initial_result(result).map(T::from);
         }
         if let Some(message) = unprintable {
             if self.cont.is_some() {
@@ -416,20 +425,22 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                      {message}"
                 )));
             }
-            return Ok((
+            return Ok(T::from((
                 Verdict::InitError {
                     message: CheckError::Unprintable(message),
                     at: InitStep::Unprintable,
                 },
                 None,
-            ));
+            )));
         }
         if let Some(error) = live_init_err {
             E::initial_atom(self, &error)?;
-            return self.initial_error(InitReplay::Live(error), &mut level);
+            return self
+                .initial_error(InitReplay::Live(error), &mut level)
+                .map(T::from);
         }
         if let Some(f) = found {
-            return self.failed(f);
+            return self.failed(f).map(T::from);
         }
         self.end_of_level()?;
         self.stats.finish_init();
