@@ -305,7 +305,7 @@ impl<T: Clone> Kept<T> {
 }
 
 impl<'p> Memo<'p> {
-    pub(super) fn definition(from: LetFrom, d: &LetDef) -> Self {
+    pub(crate) fn definition(from: LetFrom, d: &LetDef) -> Self {
         let retention = if from.in_tlc_context() {
             Retention::Shared
         } else if d.memo {

@@ -161,7 +161,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
             Failure::Next(b) => self.path(&At::Kept(b.from)),
             Failure::Invariant(_, at, _)
-            | Failure::Property(_, _, at)
+            | Failure::Property(_, at)
             | Failure::InitPropertyError { at, .. }
             | Failure::ActionPropertyError { at, .. } => self.path(at),
         };

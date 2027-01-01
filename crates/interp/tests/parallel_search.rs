@@ -144,3 +144,56 @@ Small == \A S \in SUBSET (0..7) : 7 \in S => x < 40";
         assert_eq!(states[40]["vars"], serde_json::json!({"x": 40, "y": 0}));
     }
 }
+
+/// A hundred counters to 30 under one temporal property
+fn counters(property: &str) -> String {
+    format!(
+        r"EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y \in 0..99
+Next == x < 30 /\ x' = x + 1 /\ y' = y
+Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(Next)
+Inv == LET g == [i \in Nat |-> i + x + 50] IN g[2] = x + 52
+Late == {property}"
+    )
+}
+
+/// Workers take over the values a property's scope captured, and a closure captured there
+/// leaves the whole search to one thread. Each worker's temporal atoms make closures of their
+/// own on every state
+#[test]
+fn what_a_temporal_scope_captured_decides_who_searches_and_not_the_answer() {
+    let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Late\n";
+    let value = |last: u32| {
+        format!(r"[](\A n \in {{3}} : <>(LET f == [i \in Nat |-> i + n] IN f[x] = {last}))")
+    };
+    let closure =
+        |last: u32| format!(r"[](\A f \in {{[i \in Nat |-> i + 3]}} : <>(f[x] = {last}))");
+    let mut lassos = Vec::new();
+    for (name, late, crosses) in [
+        ("Value", &value as &dyn Fn(u32) -> String, true),
+        ("Closure", &closure, false),
+    ] {
+        for workers in [1, 4] {
+            let holds = search(name, &counters(&late(33)), cfg, workers);
+            assert_eq!(holds.verdict, Verdict::Passed, "{name} on {workers}");
+            assert_eq!(counts(&holds), (3100, 3100, 31), "{name} on {workers}");
+            assert_eq!(
+                matches!(holds.stats.dispatch, Some(Dispatch::Parallel { .. })),
+                crosses && workers > 1,
+                "{name} on {workers}: {:?}",
+                holds.stats.dispatch
+            );
+
+            let fails = search(name, &counters(&late(34)), cfg, workers);
+            assert_eq!(counts(&fails), (3100, 3100, 31), "{name} on {workers}");
+            let Verdict::LivenessViolated { property, lasso } = fails.verdict else {
+                panic!("{name} on {workers}: {:?}", fails.verdict);
+            };
+            assert_eq!(property, "Late");
+            assert_eq!((lasso.stem, lasso.cycle), (30, 1), "{name} on {workers}");
+            lassos.push(lasso.json);
+        }
+    }
+    assert!(lassos.iter().all(|lasso| *lasso == lassos[0]));
+}

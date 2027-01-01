@@ -121,7 +121,7 @@ use crate::reach;
 use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
-use crate::startup::{Begun, Started, run_startup};
+use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::{Cutoff, Value};
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
@@ -483,11 +483,11 @@ fn begin<'run, C: RunGrant, T>(
             depth: plan.options.depth,
             completed: None,
         }));
-    let begun = if walk.is_some() {
-        crate::simulate::begin(&m, &mut notes)
-    } else {
-        run_startup(&m, &mut notes)
+    let mode = match walk {
+        Some(_) => StartupMode::RandomWalk,
+        None => StartupMode::Search,
     };
+    let begun = run_startup(&m, mode, &mut notes);
     let started = match settle_result(&m, &limits, begun)? {
         Begun::Settled {
             verdict,
@@ -1415,7 +1415,8 @@ mod tests {
             eval::stack_for(None),
         );
         let mut notes = prog.notes.clone();
-        let Begun::Searching(started) = run_startup(&m, &mut notes).unwrap() else {
+        let Begun::Searching(started) = run_startup(&m, StartupMode::Search, &mut notes).unwrap()
+        else {
             panic!("expected a search");
         };
         m.enter_stage(Stage::Search);

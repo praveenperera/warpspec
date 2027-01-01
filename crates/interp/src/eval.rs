@@ -42,7 +42,7 @@ use state::{
 };
 
 pub(crate) use call::{ActionApplication, undefined_java_operand};
-pub(crate) use closures::Handle;
+pub(crate) use closures::{ClosureRoots, CompletedBatch, Handle, OpenBatch, TemporalRoots};
 pub(crate) use context::{Control, Ctx, St};
 pub use effects::{Deferral, Effects};
 pub(crate) use elements::Elements;

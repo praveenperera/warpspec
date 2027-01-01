@@ -586,6 +586,7 @@ pub struct StartupSnapshot {
 }
 
 /// The model names a group member moves, by rank in the frozen store
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FrozenPermutation(Vec<(usize, usize)>);
 
 impl FrozenPermutation {
@@ -605,11 +606,13 @@ impl FrozenPermutation {
         Ok(Self(pairs))
     }
 
-    /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store
-    pub(crate) fn thaw(&self, atoms: &[Atom]) -> Vec<(Atom, Atom)> {
-        self.0
-            .iter()
-            .map(|&(from, to)| (atoms[from].clone(), atoms[to].clone()))
+    /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store, or
+    /// none where it has no such rank
+    pub(crate) fn thaw(&self, atoms: &[Atom]) -> Option<Vec<(Atom, Atom)>> {
+        let atom = |rank: usize| atoms.get(rank).cloned();
+        let moves = self.0.iter();
+        moves
+            .map(|&(from, to)| Some((atom(from)?, atom(to)?)))
             .collect()
     }
 
@@ -756,7 +759,7 @@ unsafe impl StartupSource for StartupSnapshot {
         }
         let (exprs, let_groups) = program_nodes(&self.program);
         let (startup, thawed) = self.store.canonicalize(self.program.integers, |admit| {
-            self.checks.thaw(&self.program, &exprs, admit)
+            self.checks.project(&self.program, &exprs, admit)
         });
         let (checks, actions, temporal) = thawed?;
         let permutations = self
@@ -794,7 +797,7 @@ mod tests {
     use crate::eval::{Ctx, Machine, RootEntry, St, stack_for};
     use crate::load::{LoadMode, Options, Program, load};
     use crate::reach::Reached;
-    use crate::startup::run_startup;
+    use crate::startup::{StartupMode, run_startup};
     use crate::value::{Cutoff, Value};
     use crate::{Recorded, capability};
 
@@ -868,7 +871,7 @@ mod tests {
         let cfg = "CONSTANT C <- D\nINIT Init\nNEXT Next\n";
         let prog = program("root", &[("Z.tla", z), ("M.tla", m), ("M.cfg", cfg)], &opts);
         let m = machine(&prog);
-        run_startup(&m, &mut Vec::new()).expect("startup");
+        run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
         let store = FrozenSemanticStore::freeze(&m, Holding::All).expect("a snapshot");
         let thawed = Program::instance(Arc::clone(prog.frozen()), &store).expect("a program");
         let t = machine(&thawed);
@@ -901,7 +904,7 @@ mod tests {
             &opts,
         );
         let m = machine(&prog);
-        run_startup(&m, &mut Vec::new()).expect("startup");
+        run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
         assert!(matches!(
             FrozenSemanticStore::freeze(&m, Holding::All),
             Err(CompileDecline::OpaqueValue)

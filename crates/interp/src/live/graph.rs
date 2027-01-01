@@ -33,6 +33,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Deferral, Env, Frame, Machine, Memo, St};
 use crate::list::List;
 use crate::memory::BudgetedVec;
+use crate::startup::ReadAtoms;
 use crate::uses::{ExecutionPlan, Repeats};
 use crate::value::{self, Value};
 use warpspec_abi::RaisedKind;
@@ -1542,10 +1543,14 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// The atoms another machine may read ahead of [`Self::expanded_schedule`], where the graph
-    /// answers what an expansion repeats
-    pub(crate) fn read_plan(&self) -> Option<ReadPlan> {
-        self.recorded.is_some().then(|| ReadPlan::of(&self.plan))
+    /// The atoms another machine may read ahead of [`Self::expanded_schedule`] and which of
+    /// them each expansion reads, where the graph answers what an expansion repeats
+    pub(crate) fn reads(&self) -> Option<(ReadPlan, ReadAtoms<'_, 'p>)> {
+        let atoms = ReadAtoms {
+            state: &self.plan.state,
+            step: &self.plan.step,
+        };
+        (self.recorded.is_some()).then(|| (ReadPlan::of(&self.plan), atoms))
     }
 
     /// Takes what a worker read of the state expanded next, giving back the room of the last
@@ -1960,9 +1965,9 @@ mod tests {
 
     use super::*;
     use crate::eval::stack_for;
-    use crate::live::resolve_props;
     use crate::load::{LoadMode, Options, Program, load};
     use crate::memory::{Gate, MemoryLimit};
+    use crate::startup::prepare;
 
     /// Module `name` loaded from files only `tag` writes
     fn loaded(tag: &str, name: &str, spec: &str, cfg: &str) -> Program {
@@ -2047,7 +2052,9 @@ mod tests {
                 Default::default(),
                 stack_for(None),
             );
-            let props = resolve_props(&m).unwrap_or_else(|_| panic!("{stated}: the props resolve"));
+            let props = prepare(&m)
+                .unwrap_or_else(|_| panic!("{stated}: the props resolve"))
+                .props;
             let plan = Plan::new(&m, &props.temporal)
                 .unwrap_or_else(|_| panic!("{stated}: the plan"))
                 .expect("a temporal property");
@@ -2082,7 +2089,9 @@ mod tests {
             stack_for(None),
         );
         m.limits.memory = gate.into();
-        let props = resolve_props(&m).unwrap_or_else(|_| panic!("the grid's props resolve"));
+        let props = prepare(&m)
+            .unwrap_or_else(|_| panic!("the grid's props resolve"))
+            .props;
         let plan = Plan::new(&m, &props.temporal)
             .unwrap_or_else(|_| panic!("the grid's plan"))
             .expect("a temporal property");

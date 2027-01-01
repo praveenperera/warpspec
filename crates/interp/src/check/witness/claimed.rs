@@ -10,16 +10,17 @@ use crate::eval::{Effects, Machine};
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::{AtomFault, Expansion, Plan};
+use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
-use crate::check::failure::Failure;
+use crate::check::failure::{FailedPart, Failure};
 use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
 use crate::check::report::{InitCount, Stats};
 use crate::check::search::{Explored, Search};
-use crate::check::verdict::{NextCause, PropertyKind, Pruner, Raised, Verdict};
+use crate::check::verdict::{NextCause, Pruner, Raised, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
 use crate::check::witness::{
     ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
@@ -334,7 +335,7 @@ impl Evidence for Claimed {
         Ok(())
     }
 
-    fn violation(&mut self, index: usize, name: &str) -> R<ContinueStep> {
+    fn violation(&mut self, index: Ordinal<Invariant>, name: &str) -> R<ContinueStep> {
         self.0.violation(index, name)?;
         Ok(ContinueStep(()))
     }
@@ -576,9 +577,9 @@ impl WireReplay {
                 .into_fault());
             }
         };
-        let check = |which: &claim::Check, k: usize, name: &str| {
-            which.index as usize == k && which.name.as_str() == name
-        };
+        let invariant = |which: &claim::Check, k| s.props.invariants.names(k, which);
+        let initial_part = |which: &claim::Check, k| s.props.init_props.names(k, which);
+        let action_part = |which: &claim::Check, k| s.props.action_props.names(k, which);
         let predicate = |p: &claim::Predicate, raised: Option<Raised>| match (p, raised) {
             (claim::Predicate::Violated {}, None) => true,
             (claim::Predicate::Raised { fault }, Some(r)) => {
@@ -608,7 +609,7 @@ impl WireReplay {
                     ..
                 })),
             ) => {
-                check(which, *k, &s.props.invariants[*k].name)
+                invariant(which, *k)
                     && predicate(
                         p,
                         match breach {
@@ -622,10 +623,9 @@ impl WireReplay {
                 Failure::Invariant(k, _, Breach::Error { raised, .. }),
                 _,
                 Some(X::Check(S::Unclassified { which, .. })),
-            ) => check(which, *k, &s.props.invariants[*k].name) && raised.claimed().is_some(),
+            ) => invariant(which, *k) && raised.claimed().is_some(),
             (
-                Failure::Property(PropertyKind::Initial, k, _)
-                | Failure::InitPropertyError { k, .. },
+                Failure::Property(FailedPart::Initial(k), _) | Failure::InitPropertyError { k, .. },
                 Some(InitFault::Check(I::Property {
                     which,
                     predicate: p,
@@ -633,7 +633,7 @@ impl WireReplay {
                 })),
                 _,
             ) => {
-                check(which, *k, &s.props.init_props[*k].name)
+                initial_part(which, *k)
                     && predicate(
                         p,
                         if let Failure::InitPropertyError { raised, .. } = f {
@@ -644,7 +644,7 @@ impl WireReplay {
                     )
             }
             (
-                Failure::Property(PropertyKind::Action, k, _)
+                Failure::Property(FailedPart::Action(k), _)
                 | Failure::ActionPropertyError { k, .. },
                 _,
                 Some(X::Check(S::ActionProperty {
@@ -653,7 +653,7 @@ impl WireReplay {
                     ..
                 })),
             ) => {
-                check(which, *k, &s.props.action_props[*k].name)
+                action_part(which, *k)
                     && predicate(
                         p,
                         if let Failure::ActionPropertyError { raised, .. } = f {
@@ -887,17 +887,14 @@ fn describe_failure(s: &Search<'_, '_, Claimed>, f: &Failure) -> String {
             s.props.invariants[*k].name,
             raised.claimed()
         ),
-        Failure::Property(PropertyKind::Initial, k, _) => format!(
+        Failure::Property(FailedPart::Initial(k), _) => format!(
             "initial property #{k} {} (violated)",
             s.props.init_props[*k].name
         ),
-        Failure::Property(PropertyKind::Action, k, _) => format!(
+        Failure::Property(FailedPart::Action(k), _) => format!(
             "action property #{k} {} (violated)",
             s.props.action_props[*k].name
         ),
-        Failure::Property(PropertyKind::SafetyTemporal, k, _) => {
-            format!("safety-temporal property #{k} (violated)")
-        }
         Failure::InitPropertyError { k, raised, .. } => format!(
             "initial property #{k} {} (raised {:?})",
             s.props.init_props[*k].name,

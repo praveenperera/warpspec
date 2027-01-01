@@ -26,6 +26,11 @@ impl<'p> Frame<'p> {
             activation: None,
         }
     }
+
+    /// Whether the frame evaluates an entry of a recursive function being built
+    pub(crate) fn in_function_entry(&self) -> bool {
+        self.activation.is_some()
+    }
 }
 
 /// What a local name is bound to

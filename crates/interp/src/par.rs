@@ -22,16 +22,18 @@ use warpspec_tlc_value::RecordForm;
 
 use crate::action::{Act, FannedState, Sink, Succ, Window, WindowEnd, enumerate_counting};
 use crate::check::{Breach, CheckError, Checks, InModel, Limits, NextCause, Permutations};
-use crate::constraints::ActiveConstraints;
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Machine, St, Stage};
+use crate::eval::{ClosureRoots, CompletedBatch, Machine, OpenBatch, St, Stage, TemporalRoots};
 use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::{ReadAhead, ReadPlan, Reader, Recorder, StepRow};
 use crate::load::{FrozenProgram, Program, PropPart};
 use crate::reach::{Reached, roots_reach, searched_exprs};
-use crate::snapshot::{FrozenPermutation, FrozenSemanticStore, Holding};
+use crate::snapshot::{FrozenSemanticStore, Holding};
+use crate::startup::{
+    ActionPart, Installed, Invariant, Ordinal, ResolvedChecks, TransportRefusal, WorkerPlan,
+};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
     holds_unsorted,
@@ -1331,17 +1333,17 @@ pub(crate) enum SuccEntry {
         derived_key: Option<Range<usize>>,
         hash: u64,
         action: ActionId,
-        inv_breach: Option<(usize, Breach)>,
+        inv_breach: Option<(Ordinal<Invariant>, Breach)>,
         /// Result of action-property evaluation; stored as `Result` so an action-property
         /// error never preempts an invariant breach on the same newly discovered successor.
-        act_prop: Result<Option<(usize, Breach)>, SendFault>,
+        act_prop: Result<Option<(Ordinal<ActionPart>, Breach)>, SendFault>,
         ahead: StepRow,
     },
     Pruned {
         state: Range<usize>,
         action: ActionId,
-        inv_breach: Option<(usize, Breach)>,
-        act_prop: Result<Option<(usize, Breach)>, SendFault>,
+        inv_breach: Option<(Ordinal<Invariant>, Breach)>,
+        act_prop: Result<Option<(Ordinal<ActionPart>, Breach)>, SendFault>,
     },
     ConstraintBroken {
         action: ActionId,
@@ -1461,7 +1463,7 @@ struct Spare {
 
 #[derive(Clone, Debug)]
 pub(crate) enum InvResult {
-    Ok(Option<(usize, Breach)>),
+    Ok(Option<(Ordinal<Invariant>, Breach)>),
     Fault(SendFault),
     InternedFresh,
 }
@@ -1481,18 +1483,37 @@ pub(crate) enum Carried {
 }
 
 impl Carried {
-    pub(crate) fn of(live: Option<&Recorder<'_>>) -> Self {
-        match live {
-            Some(g) => Self::Settled(g.read_plan().map(Arc::new)),
-            None => Self::Any,
-        }
-    }
-
     fn takes<'v>(&self, state: impl IntoIterator<Item = &'v Value>) -> bool {
         match self {
             Self::Any => true,
             Self::Settled(_) => crate::live::settled(state),
         }
+    }
+}
+
+/// Everything a pool's workers start from besides what startup's evaluation left
+pub(crate) struct Handoff {
+    /// What startup resolved, which no worker resolves again
+    plan: WorkerPlan,
+    carried: Carried,
+}
+
+impl Handoff {
+    /// What the workers of a search of `checks` take over, whose graph, if it records one, is
+    /// `live`, or why they cannot, which leaves the search to one thread
+    pub(crate) fn of(
+        m: &Machine<'_>,
+        checks: &ResolvedChecks<'_>,
+        perms: &Permutations,
+        live: Option<&Recorder<'_>>,
+    ) -> Result<Self, TransportRefusal> {
+        let reads = live.and_then(Recorder::reads);
+        let plan = WorkerPlan::freeze(m, checks, perms, reads.as_ref().map(|(_, atoms)| *atoms))?;
+        let carried = match live {
+            Some(_) => Carried::Settled(reads.map(|(plan, _)| Arc::new(plan))),
+            None => Carried::Any,
+        };
+        Ok(Self { plan, carried })
     }
 }
 
@@ -1503,13 +1524,9 @@ struct WorkerInit {
     /// values it kept, its model values and whether IOUtils read its environment, which each
     /// worker then holds through the interned names it starts from rather than reads again
     store: FrozenSemanticStore,
-    /// The group startup resolved from the SYMMETRY, which no worker evaluates again
-    permutations: Vec<FrozenPermutation>,
-    /// The constraints startup kept, which no worker decides again
-    constraints: Arc<ActiveConstraints>,
+    handoff: Handoff,
     limits: Limits,
     deadline: Option<Instant>,
-    carried: Carried,
     /// Where each worker reports an effect it refuses: the coordinator's own probe, if any
     denials: crate::capability::Denials,
 }
@@ -1602,12 +1619,44 @@ struct ExpandJob {
     results: Vec<Mutex<Parent>>,
 }
 
+impl ExpandJob {
+    /// The room the last window left for the successors of parent `idx`
+    fn take_room(&self, idx: usize) -> Successors {
+        match &mut *self.results[idx].lock().expect("result slot") {
+            Parent::Waiting(out) => std::mem::take(out),
+            Parent::Expanded(_) => unreachable!("one worker expands a parent"),
+        }
+    }
+
+    fn finish(&self, idx: usize, result: ParentResult) {
+        *self.results[idx].lock().expect("result slot") = Parent::Expanded(result);
+    }
+
+    /// Records a result no worker looks past
+    fn stop_at(&self, idx: usize, result: ParentResult) {
+        self.earliest_stop.fetch_min(idx, Ordering::Relaxed);
+        self.finish(idx, result);
+    }
+}
+
 struct InvJob {
     states: Encoded,
     depth: u64,
     cursor: AtomicUsize,
     earliest_fail: AtomicUsize,
     results: Vec<Mutex<Option<InvResult>>>,
+}
+
+impl InvJob {
+    fn finish(&self, idx: usize, result: InvResult) {
+        *self.results[idx].lock().expect("inv result slot") = Some(result);
+    }
+
+    /// Records a result no worker looks past
+    fn fail_at(&self, idx: usize, result: InvResult) {
+        self.earliest_fail.fetch_min(idx, Ordering::Relaxed);
+        self.finish(idx, result);
+    }
 }
 
 struct PoolState {
@@ -1662,10 +1711,9 @@ impl ParPool {
     pub(crate) fn new(
         m: &Machine<'_>,
         prog: &Program,
-        perms: &Permutations,
+        handoff: Handoff,
         limits: &Limits,
         deadline: Option<Instant>,
-        carried: Carried,
     ) -> Option<Self> {
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 || !prog.interner.can_snapshot_order() {
@@ -1685,11 +1733,6 @@ impl ParPool {
         // worker
         let store =
             FrozenSemanticStore::freeze(m, Holding::Reached(&Reached::by_search(m))).ok()?;
-        let permutations = perms
-            .moves()
-            .map(|p| FrozenPermutation::freeze(&p, store.names()))
-            .collect::<Result<_, _>>()
-            .ok()?;
         let base_atoms: Vec<Atom> = store
             .names()
             .iter()
@@ -1700,11 +1743,9 @@ impl ParPool {
         let init = Arc::new(WorkerInit {
             program: Arc::clone(prog.frozen()),
             store,
-            permutations,
-            constraints: Arc::clone(m.constraints()),
+            handoff,
             limits: limits.clone(),
             deadline,
-            carried,
             denials: m.authority.worker_denials(),
         });
         let shared = Arc::new(Shared {
@@ -2023,20 +2064,23 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         guard.armed = false;
         return;
     }
-    let perms = Permutations::thawed(init.permutations.iter().map(|p| p.thaw(&atoms)));
-    m.activate_constraints(Arc::clone(&init.constraints));
-    let props = match crate::live::resolve_props(&m) {
-        Ok(p) => p,
-        Err(_) => {
-            mark_init(&shared, true);
-            guard.armed = false;
-            return;
-        }
+    let Ok(Installed {
+        checks: props,
+        perms,
+        reads,
+    }) = init.handoff.plan.install(&m)
+    else {
+        mark_init(&shared, true);
+        guard.armed = false;
+        return;
     };
     m.scope_predicate_closures(&props);
-    let reader = match &init.carried {
-        Carried::Settled(Some(plan)) => Reader::new(&m, &props.temporal, plan),
-        Carried::Settled(None) | Carried::Any => None,
+    let carried = &init.handoff.carried;
+    let reader = match (carried, reads) {
+        (Carried::Settled(Some(plan)), Some((state, step))) => {
+            Some(Reader::new(Arc::clone(plan), state, step))
+        }
+        (Carried::Settled(_) | Carried::Any, _) => None,
     };
     m.enter_stage(Stage::Search);
     let w = Worker {
@@ -2046,12 +2090,13 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         perms: &perms,
         atoms: &atoms,
         base_ranked,
-        carried: &init.carried,
+        carried,
         reader: reader.as_ref(),
     };
     mark_init(&shared, false);
 
     let mut local_epoch = 0u64;
+    let mut idle = CompletedBatch::before_any();
     let mut buf = vec![None; prog.hir.vars.len()];
 
     loop {
@@ -2069,11 +2114,12 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         };
 
         if let Some(job) = job {
-            let took = match job.as_ref() {
-                Job::Expand(ej) => run_expand_job(w, &mut buf, ej),
-                Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
-                Job::Init(ij) => run_init_job(w, ij),
+            let (took, done) = match job.as_ref() {
+                Job::Expand(ej) => run_expand_job(w, &mut buf, ej, idle),
+                Job::CheckInvs(ij) => run_inv_job(w, ij, idle),
+                Job::Init(ij) => run_init_job(w, ij, idle),
             };
+            idle = done;
             drop(job);
             let mut st = shared.mu.lock().expect("pool mutex");
             st.participants += usize::from(took);
@@ -2157,10 +2203,10 @@ fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
 
 fn eval_invariants<'a>(
     m: &Machine<'a>,
-    props: &crate::live::ResolvedProps<'a>,
+    props: &ResolvedChecks<'a>,
     t: St<'_>,
     level: u64,
-) -> R<Option<(usize, Breach)>> {
+) -> R<Option<(Ordinal<Invariant>, Breach)>> {
     let _level = m.at_level(level);
     crate::check::first_invariant(m, props, t)
 }
@@ -2170,7 +2216,7 @@ fn eval_invariants<'a>(
 struct Worker<'w, 'p> {
     m: &'w Machine<'p>,
     prog: &'p Program,
-    props: &'w crate::live::ResolvedProps<'p>,
+    props: &'w ResolvedChecks<'p>,
     perms: &'w Permutations,
     atoms: &'w [Atom],
     base_ranked: usize,
@@ -2178,69 +2224,93 @@ struct Worker<'w, 'p> {
     reader: Option<&'w Reader<'p>>,
 }
 
-fn run_expand_job(w: Worker<'_, '_>, buf: &mut Vec<Option<Value>>, job: &ExpandJob) -> bool {
-    let Worker { m, prog, .. } = w;
+impl<'p> Worker<'_, 'p> {
+    /// Opens the next batch, over what this worker keeps closures in between batches
+    fn open(&self, done: CompletedBatch) -> (OpenBatch, R<()>) {
+        let roots = ClosureRoots {
+            states: &[],
+            checks: self.props,
+            temporal: self
+                .reader
+                .map_or(TemporalRoots::Unread, TemporalRoots::Reader),
+        };
+        self.m.open_batch(done, roots)
+    }
+}
+
+/// Expands the parents of `job` this worker claims, a batch at a time. Whether it took any,
+/// and the boundary its last batch left it at
+fn run_expand_job(
+    w: Worker<'_, '_>,
+    buf: &mut Vec<Option<Value>>,
+    job: &ExpandJob,
+    mut done: CompletedBatch,
+) -> (bool, CompletedBatch) {
     let mut took = false;
     let n = job.parents.ranges.len();
     let chunk = if n < 64 { 4 } else { 8 };
-    let write_to = |idx: usize| match &mut *job.results[idx].lock().expect("result slot") {
-        Parent::Waiting(out) => std::mem::take(out),
-        Parent::Expanded(_) => unreachable!("one worker expands a parent"),
-    };
-    let finish = |idx: usize, result| {
-        *job.results[idx].lock().expect("result slot") = Parent::Expanded(result);
-    };
     loop {
         let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
         if start >= n {
-            break;
+            return (took, done);
         }
-        let end = (start + chunk).min(n);
-        // Parent results contain only wire values. A temporal reader can additionally
-        // hold translated atom environments outside the machine and resolved properties.
-        if w.reader.is_none()
-            && let Err(f) = m.reclaim_worker_closures(w.props)
-        {
-            job.earliest_stop.fetch_min(start, Ordering::Relaxed);
-            finish(
-                start,
-                ParentResult::stopped(write_to(start), fault_to_send(m, f)),
-            );
-            return true;
-        }
-        for idx in start..end {
-            if idx > job.earliest_stop.load(Ordering::Relaxed) {
-                return took;
+        let (batch, collected) = w.open(done);
+        let ended = match collected {
+            Ok(()) => expand_batch(w, buf, job, start..(start + chunk).min(n), &mut took),
+            Err(f) => {
+                took = true;
+                let out = job.take_room(start);
+                job.stop_at(start, ParentResult::stopped(out, fault_to_send(w.m, f)));
+                true
             }
-            if m.past_deadline() || m.limits.memory.stopped().is_some() {
-                job.earliest_stop.fetch_min(idx, Ordering::Relaxed);
-                let fault = if let Some(why) = m.limits.memory.stopped() {
-                    SendFault::Memory(why)
-                } else {
-                    SendFault::Limit
-                };
-                finish(idx, ParentResult::stopped(write_to(idx), fault));
-                return took;
-            }
-            took = true;
-            let pr = expand_one_parent(
-                w,
-                buf,
-                &job.parents.buf[job.parents.ranges[idx].clone()],
-                job.depth,
-                job.judging,
-                write_to(idx),
-            );
-            // Only update `earliest_stop` on unskippable stops (not on an un-deduplicated
-            // `Kept` invariant failure, which may turn out to be a `Seen` duplicate whose
-            // domain-form difference does not fail on the kept state).
-            if pr.hand_back || pr.stops(prog, job.judging.checks()) {
-                job.earliest_stop.fetch_min(idx, Ordering::Relaxed);
-            }
-            finish(idx, pr);
+        };
+        done = batch.complete();
+        if ended {
+            return (took, done);
         }
     }
-    took
+}
+
+/// Expands the parents `claimed`, and says whether the job ends there for this worker
+fn expand_batch(
+    w: Worker<'_, '_>,
+    buf: &mut Vec<Option<Value>>,
+    job: &ExpandJob,
+    claimed: Range<usize>,
+    took: &mut bool,
+) -> bool {
+    let Worker { m, prog, .. } = w;
+    for idx in claimed {
+        if idx > job.earliest_stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        if m.past_deadline() || m.limits.memory.stopped().is_some() {
+            let fault = match m.limits.memory.stopped() {
+                Some(why) => SendFault::Memory(why),
+                None => SendFault::Limit,
+            };
+            job.stop_at(idx, ParentResult::stopped(job.take_room(idx), fault));
+            return true;
+        }
+        *took = true;
+        let pr = expand_one_parent(
+            w,
+            buf,
+            &job.parents.buf[job.parents.ranges[idx].clone()],
+            job.depth,
+            job.judging,
+            job.take_room(idx),
+        );
+        // Only update `earliest_stop` on unskippable stops (not on an un-deduplicated
+        // `Kept` invariant failure, which may turn out to be a `Seen` duplicate whose
+        // domain-form difference does not fail on the kept state).
+        if pr.hand_back || pr.stops(prog, job.judging.checks()) {
+            job.stop_at(idx, pr);
+        } else {
+            job.finish(idx, pr);
+        }
+    }
+    false
 }
 
 fn expand_one_parent(
@@ -2641,8 +2711,10 @@ impl crate::action::MemberFeed for Claims<'_, '_, '_> {
 
 /// Walks Init once as the coordinator's walk would, giving its first choice each member of
 /// the window this worker claims and keeping the initial states each one gives
-fn run_init_job(w: Worker<'_, '_>, job: &InitJob) -> bool {
+fn run_init_job(w: Worker<'_, '_>, job: &InitJob, done: CompletedBatch) -> (bool, CompletedBatch) {
     let Worker { m, prog, atoms, .. } = w;
+    // the walk holds the members it claims on its stack, so the whole job is one batch
+    let (batch, collected) = w.open(done);
     let walk = RefCell::new(MemberWalk::default());
     let mut claims = Claims {
         m,
@@ -2653,7 +2725,8 @@ fn run_init_job(w: Worker<'_, '_>, job: &InitJob) -> bool {
         took: false,
         at: None,
     };
-    let walked = prog.plan.init.as_ref().is_some_and(|init| {
+    let init = prog.plan.init.as_ref().filter(|_| collected.is_ok());
+    let walked = init.is_some_and(|init| {
         let mut next = vec![None; prog.hir.vars.len()];
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
             let mut walk = walk.borrow_mut();
@@ -2671,7 +2744,7 @@ fn run_init_job(w: Worker<'_, '_>, job: &InitJob) -> bool {
         claims.claim();
     }
     claims.settle(walked);
-    claims.took
+    (claims.took, batch.complete())
 }
 
 /// Keeps `t`, an initial state of the member `walk` is at, or says why the walk leaves the
@@ -2731,72 +2804,77 @@ fn encodable(v: &Value) -> bool {
     !value_holds_filter(v) && !v.has_opaque_lazy() && !v.needs_fingerprint_norm()
 }
 
-fn run_inv_job<'a>(
-    m: &Machine<'a>,
-    prog: &'a Program,
-    props: &crate::live::ResolvedProps<'a>,
-    atoms: &[Atom],
-    base_ranked: usize,
+/// Checks the invariants on the states of `job` this worker claims, a batch at a time
+fn run_inv_job(
+    w: Worker<'_, '_>,
     job: &InvJob,
-) -> bool {
+    mut done: CompletedBatch,
+) -> (bool, CompletedBatch) {
     let mut took = false;
     let n = job.states.ranges.len();
     let chunk = if n < 64 { 8 } else { 16 };
     loop {
         let start = job.cursor.fetch_add(chunk, Ordering::Relaxed);
         if start >= n {
-            break;
+            return (took, done);
         }
-        let end = (start + chunk).min(n);
-        for idx in start..end {
-            if idx > job.earliest_fail.load(Ordering::Relaxed) {
-                return took;
+        let (batch, collected) = w.open(done);
+        let ended = match collected {
+            Ok(()) => judge_batch(w, job, start..(start + chunk).min(n), &mut took),
+            Err(f) => {
+                took = true;
+                job.fail_at(start, InvResult::Fault(fault_to_send(w.m, f)));
+                true
             }
-            took = true;
-            let wire = &job.states.buf[job.states.ranges[idx].clone()];
-            let res = match decode_state(
-                wire,
-                None,
-                prog.hir.vars.len(),
-                atoms,
-                &prog.interner,
-                m.budget(),
-            ) {
-                Ok(s) => {
-                    if prog.plan.view.is_none() {
-                        s.iter().for_each(value::fingerprinted);
-                    }
-                    match eval_invariants(m, props, St::Full(&s), job.depth) {
-                        Ok(breach) => {
-                            if prog.interner.ranked() > base_ranked {
-                                job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                                InvResult::InternedFresh
-                            } else {
-                                if breach.is_some() {
-                                    job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                                }
-                                InvResult::Ok(breach)
-                            }
-                        }
-                        Err(f) => {
-                            job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                            if prog.interner.ranked() > base_ranked {
-                                InvResult::InternedFresh
-                            } else {
-                                InvResult::Fault(fault_to_send(m, f))
-                            }
-                        }
-                    }
-                }
-                Err(f) => {
-                    job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                    InvResult::Fault(fault_to_send(m, f))
-                }
-            };
-            *job.results[idx].lock().expect("inv result slot") = Some(res);
+        };
+        done = batch.complete();
+        if ended {
+            return (took, done);
         }
     }
-    took
+}
+
+/// Checks the invariants on the states `claimed`, and says whether the job ends there for this
+/// worker
+fn judge_batch(w: Worker<'_, '_>, job: &InvJob, claimed: Range<usize>, took: &mut bool) -> bool {
+    for idx in claimed {
+        if idx > job.earliest_fail.load(Ordering::Relaxed) {
+            return true;
+        }
+        *took = true;
+        match judge_state(
+            w,
+            &job.states.buf[job.states.ranges[idx].clone()],
+            job.depth,
+        ) {
+            passed @ InvResult::Ok(None) => job.finish(idx, passed),
+            failed @ (InvResult::Ok(Some(_)) | InvResult::InternedFresh | InvResult::Fault(_)) => {
+                job.fail_at(idx, failed);
+            }
+        }
+    }
+    false
+}
+
+/// The invariants on the state `wire` holds, at depth `depth`
+fn judge_state(w: Worker<'_, '_>, wire: &[u8], depth: u64) -> InvResult {
+    let Worker { m, prog, .. } = w;
+    let vars = prog.hir.vars.len();
+    let s = match decode_state(wire, None, vars, w.atoms, &prog.interner, m.budget()) {
+        Ok(s) => s,
+        Err(f) => return InvResult::Fault(fault_to_send(m, f)),
+    };
+    if prog.plan.view.is_none() {
+        s.iter().for_each(value::fingerprinted);
+    }
+    let judged = eval_invariants(m, w.props, St::Full(&s), depth);
+    if prog.interner.ranked() > w.base_ranked {
+        return InvResult::InternedFresh;
+    }
+    match judged {
+        Ok(breach) => InvResult::Ok(breach),
+        Err(f) => InvResult::Fault(fault_to_send(m, f)),
+    }
 }
 
 fn finish_init(shared: &Shared, handles: Vec<JoinHandle<()>>) -> Option<Vec<JoinHandle<()>>> {
@@ -3136,7 +3214,7 @@ mod tests {
     #[test]
     fn workers_keep_the_coordinators_invariant_indices() {
         use crate::load::{LoadMode, Options, load};
-        use crate::startup::{Begun, run_startup};
+        use crate::startup::{Begun, StartupMode, run_startup};
 
         let dir = tempfile::tempdir().unwrap();
         let spec = dir.path().join("M.tla");
@@ -3172,7 +3250,9 @@ Zero == x = 0
             Default::default(),
             crate::eval::stack_for(None),
         );
-        let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).unwrap() else {
+        let Begun::Searching(started) =
+            run_startup(&m, StartupMode::Search, &mut Vec::new()).unwrap()
+        else {
             panic!("expected a search");
         };
         assert!(!matches!(
@@ -3191,10 +3271,9 @@ Zero == x = 0
         let pool = ParPool::new(
             &m,
             &prog,
-            &started.perms,
+            Handoff::of(&m, &started.props, &started.perms, None).unwrap(),
             &Limits::default(),
             None,
-            Carried::Any,
         )
         .unwrap();
         assert_eq!(pool.handles.len(), 4);
@@ -3207,19 +3286,22 @@ Zero == x = 0
                 &mut false,
             ));
         }
-        assert!(matches!(
-            pool.check_invs(states, 2).unwrap().as_slice(),
-            [
-                Some(InvResult::Ok(None)),
-                Some(InvResult::Ok(Some((1, Breach::False))))
-            ]
-        ));
+        let results = pool.check_invs(states, 2).unwrap();
+        let [
+            Some(InvResult::Ok(None)),
+            Some(InvResult::Ok(Some((failed, Breach::False)))),
+        ] = results.as_slice()
+        else {
+            panic!("{results:?}");
+        };
+        assert_eq!(started.props.invariants[*failed].name, "Zero");
+        assert_eq!(failed.number(), 1);
     }
 
     #[test]
     fn init_workers_keep_the_initial_state_level_for_enabled() {
         use crate::load::{LoadMode, Options, load};
-        use crate::startup::{Begun, run_startup};
+        use crate::startup::{Begun, StartupMode, run_startup};
 
         let dir = std::env::temp_dir().join(format!("warpspec_init_level_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3248,16 +3330,17 @@ Next == UNCHANGED x
             Default::default(),
             crate::eval::stack_for(None),
         );
-        let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).unwrap() else {
+        let Begun::Searching(started) =
+            run_startup(&m, StartupMode::Search, &mut Vec::new()).unwrap()
+        else {
             panic!("expected a search");
         };
         let pool = ParPool::new(
             &m,
             &prog,
-            &started.perms,
+            Handoff::of(&m, &started.props, &started.perms, None).unwrap(),
             &Limits::default(),
             None,
-            Carried::Any,
         )
         .unwrap();
         assert_eq!(pool.handles.len(), 4);
@@ -3275,7 +3358,7 @@ Next == UNCHANGED x
     #[test]
     fn the_pool_starts_under_every_symmetry_startup_accepts() {
         use crate::load::{LoadMode, Options, load};
-        use crate::startup::{Begun, run_startup};
+        use crate::startup::{Begun, StartupMode, run_startup};
 
         let dir =
             std::env::temp_dir().join(format!("warpspec_pool_symmetry_{}", std::process::id()));
@@ -3314,7 +3397,8 @@ Next == UNCHANGED x
                 Default::default(),
                 crate::eval::stack_for(None),
             );
-            let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).expect("startup")
+            let Begun::Searching(started) =
+                run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup")
             else {
                 panic!("{sy} {extra}: expected a search");
             };
@@ -3322,10 +3406,9 @@ Next == UNCHANGED x
             let pool = ParPool::new(
                 &m,
                 &prog,
-                &started.perms,
+                Handoff::of(&m, &started.props, &started.perms, None).unwrap(),
                 &Limits::default(),
                 None,
-                Carried::Any,
             );
             assert_eq!(pool.map(|p| p.handles.len()), Some(2), "{sy} {extra}");
         }

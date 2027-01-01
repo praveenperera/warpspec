@@ -22,21 +22,19 @@ use crate::action::{
     Act, Label, NextFault, Sink, Succ, action_states, enumerate_init, enumerate_named,
 };
 use crate::check::{
-    CheckError, Cursor, InitStep, InitTotals, InitialAction, InvariantErrorAt, Limits, NextCause,
-    PropertyKind, Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches,
-    stop_without_verdict,
+    CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, PropertyKind,
+    Pruner, Replay, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Draws, Machine, St, Stage};
-use crate::live::{self, Plan, Recorder};
+use crate::eval::{ClosureRoots, Ctx, Draws, Machine, St, Stage, TemporalRoots};
+use crate::live::{self, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::render::show_state;
-use crate::startup::{Prepared, StartupFail, check_assumptions, prepare};
 use crate::value::Value;
 
 /// Options for tier-0 random-walk simulation.
@@ -89,7 +87,10 @@ pub struct SimReport {
 }
 
 use crate::list::List;
-use crate::startup::{Begun, Started};
+use crate::startup::{
+    ActionPart, Begun, InitialPart, Invariant, Ordinal, ResolvedChecks, Started, StartupMode,
+    run_startup,
+};
 use warpspec_abi::walk::Rng;
 
 /// How a behavior chooses its next state
@@ -181,68 +182,6 @@ impl Walked {
     }
 }
 
-pub(crate) fn begin<'p>(m: &Machine<'p>, notes: &mut Vec<String>) -> Result<Begun<'p>, Stop> {
-    let prog = m.prog;
-    m.output
-        .messages
-        .borrow_mut()
-        .modules
-        .clone_from(&prog.modules);
-    let settled = |e: StartupFail| {
-        Ok(Begun::Settled {
-            verdict: e.into_verdict()?,
-            under_symmetry: None,
-        })
-    };
-    let Prepared { init, props, perms } = match prepare(m) {
-        Ok(p) => p,
-        Err(e) => return settled(e),
-    };
-    if prog.possible {
-        return Err(Stop::Unsupported("the cfg's _POSSIBLE".into()));
-    }
-    notes.extend(props.notes.iter().cloned());
-    let plan = match Plan::build(m, &props.temporal) {
-        Ok(plan) => plan,
-        Err(e) => return settled(e.into()),
-    };
-    m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
-    m.search.diameter.set(Some(0));
-    m.output.prints.enter(PrintPhase::Assumptions);
-    if let Some((message, error)) = check_assumptions(m)? {
-        return Ok(Begun::Settled {
-            verdict: Verdict::Assumption { message, error },
-            under_symmetry: None,
-        });
-    }
-    let Some(init) = init.filter(|_| !prog.hir.vars.is_empty()) else {
-        // the exhaustive search passes with zero states, but TLC's simulator stops here (exit 255)
-        return Err(Stop::Unsupported(
-            "a spec with no variables has no initial state, so a random walk has no behavior"
-                .into(),
-        ));
-    };
-    // TLC's simulator keeps each state's action, so its traces name where the spec writes it
-    m.output.messages.borrow_mut().initial_action =
-        prog.last_init.as_ref().map(|init| InitialAction {
-            name: init.name.clone(),
-            at: init.loc.location(),
-        });
-    if let Some(actions) = m.actions.get() {
-        m.name_actions(actions);
-    }
-    crate::finalize::admit_view(m)?;
-    let exec = crate::uses::ExecutionPlan::new(m, &props);
-    Ok(Begun::Searching(Box::new(Started {
-        init,
-        props,
-        plan,
-        exec,
-        under_symmetry: None,
-        perms,
-    })))
-}
-
 /// Runs random-walk simulation on `prog`.
 pub(crate) fn run<'p>(
     prog: &'p Program,
@@ -286,7 +225,7 @@ fn run_inner<'a>(
     start: Instant,
 ) -> Result<SimResult, Stop> {
     let mut notes = prog.notes.clone();
-    let (verdict, stats, trace) = match begin(m, &mut notes)? {
+    let (verdict, stats, trace) = match run_startup(m, StartupMode::RandomWalk, &mut notes)? {
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
         Begun::Searching(started) => {
             let mut files = Vec::new();
@@ -663,8 +602,14 @@ fn walk<'a>(
     let workers = u64::from(sim.workers.max(1));
 
     for trace_id in trace_range {
-        m.reclaim_closures(init_states.as_slice(), &props)
-            .map_err(stop_without_verdict)?;
+        let roots = ClosureRoots {
+            states: init_states.as_slice(),
+            checks: &props,
+            temporal: temporal
+                .as_ref()
+                .map_or(TemporalRoots::Unread, TemporalRoots::Plan),
+        };
+        m.reclaim_closures(roots).map_err(stop_without_verdict)?;
         if m.expired() {
             return Err(Stop::Limit("simulation time limit reached".into()));
         }
@@ -1240,18 +1185,18 @@ enum PropBreach {
 }
 
 /// Why a simulated state's checks stopped the walk
-enum SimFail<P = PropBreach> {
+enum SimFail<K = ActionPart, P = PropBreach> {
     /// The CONSTRAINT or ACTION_CONSTRAINT raised an error
     Constraint(Pruner, Fault),
-    /// The invariant at this index is false or raised an error
-    Invariant(usize, SimBreach),
+    /// This invariant is false or raised an error
+    Invariant(Ordinal<Invariant>, SimBreach),
     /// An initial or action property is false or raised an error
-    Property(usize, P),
+    Property(Ordinal<K>, P),
     /// The interpreter cannot decide the check, which stops the simulation
     Fault(Fault),
 }
 
-impl<P> SimFail<P> {
+impl<K, P> SimFail<K, P> {
     /// A constraint's error, or the fault that stops the simulation when the interpreter
     /// cannot evaluate it
     fn constraint(by: Pruner, f: Fault) -> Self {
@@ -1265,12 +1210,12 @@ impl<P> SimFail<P> {
 /// An initial state's checks, which [`walk_init`] runs in the simulator's order
 struct SimInit<'a, 'm> {
     m: &'a Machine<'m>,
-    props: &'a crate::live::ResolvedProps<'m>,
+    props: &'a ResolvedChecks<'m>,
     state: &'a [Value],
 }
 
 impl InitChecks for SimInit<'_, '_> {
-    type Fail = SimFail<crate::check::Breach>;
+    type Fail = SimFail<InitialPart, crate::check::Breach>;
 
     fn constraint(&mut self) -> Result<bool, Self::Fail> {
         check_constraint(self.m, self.state, 1).map_err(|(by, f)| SimFail::constraint(by, f))
@@ -1305,7 +1250,7 @@ impl InitChecks for SimInit<'_, '_> {
 /// the level of the state `cur` the step leaves
 struct SimStep<'a, 'm> {
     m: &'a Machine<'m>,
-    props: &'a crate::live::ResolvedProps<'m>,
+    props: &'a ResolvedChecks<'m>,
     cur: &'a [Value],
     next: &'a [Value],
     level: u64,
@@ -1349,7 +1294,7 @@ impl SuccChecks for SimStep<'_, '_> {
 /// failing successor of action `act` last
 fn step_failure(
     m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+    props: &ResolvedChecks<'_>,
     act: &crate::action::Act,
     fail: SimFail,
     path: &[(Vec<Value>, Option<Label>)],
@@ -1521,12 +1466,12 @@ fn check_action_constraint(
 
 fn check_invariants<'a>(
     m: &Machine<'a>,
-    props: &crate::live::ResolvedProps<'a>,
+    props: &ResolvedChecks<'a>,
     state: &[Value],
     level: u64,
-) -> Result<Option<(usize, SimBreach)>, Fault> {
+) -> Result<Option<(Ordinal<Invariant>, SimBreach)>, Fault> {
     let _level = m.at_level(level);
-    for (idx, inv) in props.invariants.iter().enumerate() {
+    for (idx, inv) in props.invariants.ordered() {
         match m.invariant(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(Some((idx, SimBreach::False))),
@@ -1547,14 +1492,14 @@ fn check_invariants<'a>(
 
 fn check_action_props<'a>(
     m: &Machine<'a>,
-    props: &crate::live::ResolvedProps<'a>,
+    props: &ResolvedChecks<'a>,
     cur: &[Value],
     next: &[Value],
     level: u64,
-) -> Result<Option<(usize, PropBreach)>, Fault> {
+) -> Result<Option<(Ordinal<ActionPart>, PropBreach)>, Fault> {
     let _level = m.at_level(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
-    for (idx, prop) in props.action_props.iter().enumerate() {
+    for (idx, prop) in props.action_props.ordered() {
         match m.eval(prop.expr, &prop.env, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(Some((idx, PropBreach::False))),
@@ -1811,8 +1756,8 @@ impl Evidence {
                 && !started
                     .props
                     .invariants
-                    .get(which.index as usize)
-                    .is_some_and(|inv| inv.name == which.name.as_str())
+                    .ordered()
+                    .any(|(k, _)| started.props.invariants.names(k, which))
             {
                 return Err(invalid());
             }
@@ -1951,5 +1896,43 @@ mod tests {
                 "{size} slots for a constant, a property and at most two closures per state"
             );
         }
+    }
+
+    /// A temporal atom's quantifier binds a function no check's own scope holds, and every
+    /// behavior evaluates it
+    #[test]
+    fn simulated_behaviors_share_what_a_temporal_atom_captured() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/AtomClosures");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Simulate { seed: None },
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Default::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let sim = SimOptions {
+            startup_seed: 1,
+            traces: 64,
+            depth: 6,
+            seed: 1,
+            replay: None,
+            refuse_draws: false,
+            file: None,
+            workers: 1,
+            per_worker: None,
+        };
+        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        assert_eq!(report.verdict, Verdict::Passed);
+        assert_eq!(report.stats.traces_completed, 64);
+        // one initial state, then three steps in each behavior
+        assert_eq!(report.stats.states_generated, 193);
+        assert_eq!(report.stats.temporal_checks, 1);
     }
 }

@@ -1245,8 +1245,6 @@ mod tests {
         super::super::formula::Plan {
             state: Vec::new(),
             step: Vec::new(),
-            state_order: Vec::new(),
-            step_order: Vec::new(),
             used_step: Vec::new(),
             fair: Vec::new(),
             checks: Vec::new(),

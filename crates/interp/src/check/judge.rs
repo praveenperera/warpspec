@@ -6,7 +6,7 @@ use crate::constraints::Asked;
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
-use crate::live::ResolvedProps;
+use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks};
 use crate::value::Value;
 
 use crate::check::search::Search;
@@ -36,20 +36,20 @@ impl Breach {
 
 pub(crate) fn first_invariant<'p>(
     m: &Machine<'p>,
-    props: &ResolvedProps<'p>,
+    props: &ResolvedChecks<'p>,
     t: St<'_>,
-) -> R<Option<(usize, Breach)>> {
+) -> R<Option<(Ordinal<Invariant>, Breach)>> {
     scan_invariants(m, props, t, |_| Ok(false))
 }
 
 pub(super) fn scan_invariants<'p>(
     m: &Machine<'p>,
-    props: &ResolvedProps<'p>,
+    props: &ResolvedChecks<'p>,
     t: St<'_>,
     mut pass_over: impl FnMut(&str) -> R<bool>,
-) -> R<Option<(usize, Breach)>> {
+) -> R<Option<(Ordinal<Invariant>, Breach)>> {
     let cx = Ctx::succ(None, t);
-    for (k, inv) in props.invariants.iter().enumerate() {
+    for (k, inv) in props.invariants.ordered() {
         let breach = match m.invariant(inv.expr, &inv.env, &cx) {
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) if pass_over(&inv.name)? => continue,
@@ -103,12 +103,16 @@ impl Checks {
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
     /// it fails to evaluate
-    pub(super) fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
+    pub(super) fn invariants(
+        &self,
+        t: St<'_>,
+        level: u64,
+    ) -> R<Option<(Ordinal<Invariant>, Breach)>> {
         let _level = self.m.at_level(level);
         first_invariant(self.m, self.props, t)
     }
 
-    pub(super) fn init_properties(&self, t: St<'_>) -> R<Option<(usize, Breach)>> {
+    pub(super) fn init_properties(&self, t: St<'_>) -> R<Option<(Ordinal<InitialPart>, Breach)>> {
         self.m.init_properties(self.props, t)
     }
 
@@ -117,7 +121,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         s: &[Value],
         t: St<'_>,
         level: u64,
-    ) -> R<Option<(usize, Breach)>> {
+    ) -> R<Option<(Ordinal<ActionPart>, Breach)>> {
         self.m.action_properties(self.props, s, t, level)
     }
 
@@ -143,12 +147,12 @@ impl<'p> Machine<'p> {
     /// invariant's does and closes with the totals of the same second pass over Init
     pub(crate) fn init_properties(
         &self,
-        props: &ResolvedProps<'p>,
+        props: &ResolvedChecks<'p>,
         t: St<'_>,
-    ) -> R<Option<(usize, Breach)>> {
+    ) -> R<Option<(Ordinal<InitialPart>, Breach)>> {
         let _level = self.at_level(1);
         let cx = Ctx::succ(None, t);
-        for (k, p) in props.init_props.iter().enumerate() {
+        for (k, p) in props.init_props.ordered() {
             let breach = match self.eval(p.expr, &p.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
@@ -171,14 +175,14 @@ impl<'p> Machine<'p> {
     /// `level`, `s`'s, with why when it fails to evaluate
     pub(crate) fn action_properties(
         &self,
-        props: &ResolvedProps<'p>,
+        props: &ResolvedChecks<'p>,
         s: &[Value],
         t: St<'_>,
         level: u64,
-    ) -> R<Option<(usize, Breach)>> {
+    ) -> R<Option<(Ordinal<ActionPart>, Breach)>> {
         let (parts, cx) = (&props.action_props, Ctx::succ(Some(s), t));
         let _level = self.at_level(level);
-        for (k, prop) in parts.iter().enumerate() {
+        for (k, prop) in parts.ordered() {
             let breach = match self.eval(prop.expr, &prop.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
