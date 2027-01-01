@@ -210,7 +210,10 @@ fn corrupt_files_are_refused() {
         ("/meta/init", serde_json::json!([])),
         ("/meta/init/0", "0".into()),
         ("/meta/tlc_action_ids/0", (1u64 << 32).into()),
-        ("/meta/dropped_checks", true.into()),
+        (
+            "/meta/checks",
+            serde_json::json!({ "Incomplete": { "Configured": "NotNeeded" } }),
+        ),
         ("/live/Lowered/state_atoms", 2.into()),
         ("/live/Lowered/funcs/0/ret", "Bool".into()),
     ];

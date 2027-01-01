@@ -872,7 +872,7 @@ macro_rules! searchable {
             }
 
             fn init_pruned(&self) -> &[u32] {
-                &self.loaded.meta.init_pruned
+                (self.loaded.meta.checks.pruned_codes()).map_or(&[], |codes| &codes.init)
             }
 
             fn init_at(&self) -> &[u32] {

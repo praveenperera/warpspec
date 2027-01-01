@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use warpspec_abi::walk::StepRule;
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::{GpuModule, ProbeModule, VerifiedModule, verify};
 use warpspec_ptx::{Target, emit, emit_simulation, emit_skipping_pruned_checks};
 
@@ -256,7 +257,7 @@ fn kernels_with_recursive_calls_and_large_locals_assemble() {
     let Some(ptxas) = ptxas() else { return };
     let dir = scratch("ptxas-calls");
     let mut model = warpspec_gen::fixtures::width(1).into_module();
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     outlined::build(&mut m).unwrap();
     spill::build(&mut m).unwrap();
     let u = Ty::Int(Int::U64);

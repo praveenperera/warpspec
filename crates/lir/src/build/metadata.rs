@@ -47,10 +47,15 @@ pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
     }
 }
 
+fn is_code(ty: &Ty, value: &ConstVal, want: u32) -> bool {
+    *ty == Ty::Int(Int::U32) && *value == ConstVal::Int(want.into())
+}
+
 /// Validates that any explicit module constant mirroring a [`Meta`] field agrees with `meta`.
 ///
 /// Returns `Err((const_name, const_ty))` on the first mismatch.
 pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), (String, Ty)> {
+    let codes = meta.checks.pruned_codes();
     for c in consts {
         let mismatch = match (c.name.as_str(), &c.value) {
             ("W", ConstVal::Int(v)) if meta.words > 0 => {
@@ -94,16 +99,14 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
                 c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.dense_key_bits)
             }
             ("DENSE_KEY_BITS", _) => true,
-            ("HAS_PRUNED_CHECKS", ConstVal::Bool(b)) => *b != meta.pruned_checks,
+            ("HAS_PRUNED_CHECKS", ConstVal::Bool(b)) => *b != meta.checks.needs_pruned_checks(),
             ("HAS_PRUNED_CHECKS", _) => true,
-            ("PRUNED_PROPERTY", ConstVal::Int(v)) if meta.pruned_lowered => {
-                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.pruned_property)
+            ("PRUNED_PROPERTY", value) => {
+                codes.is_some_and(|codes| !is_code(&c.ty, value, codes.property))
             }
-            ("PRUNED_PROPERTY", _) if meta.pruned_lowered => true,
-            ("PRUNED_TRUNCATED", ConstVal::Int(v)) if meta.pruned_lowered => {
-                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.pruned_truncated)
+            ("PRUNED_TRUNCATED", value) => {
+                codes.is_some_and(|codes| !is_code(&c.ty, value, codes.truncated))
             }
-            ("PRUNED_TRUNCATED", _) if meta.pruned_lowered => true,
             ("RT_ONE_WORKER", ConstVal::Bool(b)) => *b != meta.one_worker,
             ("RT_ONE_WORKER", _) => true,
             ("RT_PRINTS", ConstVal::Bool(b)) => *b != meta.prints,

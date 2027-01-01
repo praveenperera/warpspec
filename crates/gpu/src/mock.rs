@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use warpspec_lir::meta::{ModelMeta, Pruned};
+use warpspec_lir::meta::{CheckCoverage, ModelMeta};
 
 use crate::bfs::PlainConfig;
 
@@ -57,7 +57,7 @@ fn plain_cfg(slots: u64, max_slots: u64) -> PlainConfig {
 
 pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
     ModelMeta {
-        dropped_checks: false,
+        checks: CheckCoverage::UNPRUNED,
         name: "MockModel".into(),
         words: 1,
         init_generated: init.len() as u64,
@@ -70,7 +70,6 @@ pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         runtime: None,
         uses_intern: false,
         invariant_failed: false,
-        pruned: Pruned::None,
         init_at: Vec::new(),
         tlc_action_ids: Vec::new(),
         cursor_words: 1,

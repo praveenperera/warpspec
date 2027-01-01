@@ -10,7 +10,7 @@ use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledPackage, DeclineReason, ProbePlatform,
 };
-use warpspec_lir::meta::{ChecksRefusal, InitEmission, Pruned, check_model_checks};
+use warpspec_lir::meta::{CheckCoverage, ChecksRefusal, InitEmission, check_model_checks};
 use warpspec_lir::{Dialect, RunnableGpu};
 
 const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
@@ -133,8 +133,7 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
     assert_eq!(m.meta.init_generated, 1);
     assert_eq!(m.meta.invariant_names, ["P"]);
     assert_eq!(m.meta.tlc_action_ids, [0]);
-    assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
-    assert!(!m.meta.dropped_checks && !m.meta.runtime);
+    assert!(m.meta.checks.verdict().is_ok() && !m.meta.runtime);
     // `(x + 1) % 3` on `x \in 0..2` cannot overflow 64-bit arithmetic and divides by a
     // positive literal, so neither partial operation needs a dead fault site
     assert!(m.meta.sites.is_empty(), "{:?}", m.meta.sites);
@@ -142,8 +141,8 @@ fn a_cut_ring_with_a_promoted_property_emits_every_dialect_with_its_pruned_check
         let run = emitted(&pkg, "Cut", dialect);
         // the successor the CONSTRAINT discards is rebuilt and checked, never dropped
         assert!(run.code().contains("m_pruned("), "{dialect:?}");
-        let Pruned::Checked(codes) = &run.meta().pruned else {
-            panic!("{dialect:?}: pruned checks {:?}", run.meta().pruned)
+        let Some(codes) = run.meta().checks.pruned_codes() else {
+            panic!("{dialect:?}: pruned checks {:?}", run.meta().checks)
         };
         assert_eq!(codes.property, warpspec_abi::PRUNED_PROPERTY);
         assert_eq!(codes.truncated, warpspec_abi::PRUNED_TRUNCATED);
@@ -166,11 +165,12 @@ fn a_scalar_counter_emits_every_dialect_without_pruned_checks() {
     let m = pkg.lir().unwrap();
     assert_eq!((m.meta.words, m.meta.init_generated), (1, 1));
     assert_eq!(m.meta.invariant_names, ["Bound"]);
-    assert!(!m.meta.check_deadlock && !m.meta.pruned_checks);
+    assert!(!m.meta.check_deadlock);
+    assert_eq!(m.meta.checks, CheckCoverage::UNPRUNED);
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let run = emitted(&pkg, "Counter", dialect);
         assert!(!run.code().contains("m_pruned("), "{dialect:?}");
-        assert_eq!(run.meta().pruned, Pruned::None);
+        assert_eq!(run.meta().checks, CheckCoverage::UNPRUNED);
     }
     ptx(&pkg, 80);
     // the CPU compile of the same check is the same module, sealed for no GPU

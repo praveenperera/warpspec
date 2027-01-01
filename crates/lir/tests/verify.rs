@@ -7,12 +7,13 @@
 pub mod fixtures;
 
 use fixtures::{module, probe};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::ir::{
     Arg, Block, Expr, ExprKind, Func, HostFn, Int, Label, Module, Place, Stmt, Ty,
 };
-use warpspec_lir::meta::{ModelMeta, Pruned};
+use warpspec_lir::meta::{MissingChecks, ModelMeta};
 use warpspec_lir::traced::TraceWalk;
 use warpspec_lir::verify::MODULE;
 use warpspec_lir::{GpuModule, VerifyError, verify, verify_probe};
@@ -24,11 +25,7 @@ fn verification_writes_the_trace_walks_and_takes_them_out_again() {
     assert!(shape.family && shape.pruned, "{shape:?}");
     // the metadata's cursor is the verified shape's, as the walks report it
     let meta = ModelMeta::new("pruned_family", &m, None);
-    assert!(
-        matches!(meta.pruned, Pruned::Checked(_)),
-        "{:?}",
-        meta.pruned
-    );
+    assert!(meta.checks.pruned_codes().is_some(), "{:?}", meta.checks);
     assert_eq!(meta.cursor_words as u64, shape.famw);
     for walk in TraceWalk::ALL {
         let f = m.func(walk.name()).expect("the walk");
@@ -45,7 +42,7 @@ fn verification_writes_the_trace_walks_and_takes_them_out_again() {
     assert!(m.origin().is_some() && again.origin().is_none());
     // a raw module never names a function as the verifier names a walk
     let mut taken = m.into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     b.func(TraceWalk::Full.name(), Ty::Int(Int::U32), false, |f| {
         f.body().ret(V::u32(0))
     })
@@ -60,7 +57,10 @@ fn verification_writes_the_trace_walks_and_takes_them_out_again() {
 #[test]
 fn a_verdict_module_keeps_its_pruned_checks() {
     let dropped = probe("trace_pruned");
-    assert!(dropped.meta.pruned_checks && !dropped.meta.pruned_lowered);
+    assert_eq!(
+        dropped.meta.checks,
+        CheckCoverage::Incomplete(MissingChecks::Pruned)
+    );
     // the probe's walks report no pruned successor, as its lowering has no `pruned`
     assert!(!dropped.shape().expect("slot functions").pruned);
     assert_eq!(
@@ -77,7 +77,7 @@ fn a_verdict_module_keeps_its_pruned_checks() {
 #[test]
 fn control_flow_a_c_backend_cannot_express_is_refused() {
     let base = || {
-        let mut b = ModuleBuilder::new();
+        let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         b.func("f", Ty::Unit, false, |f| f.body().ret_unit())
             .unwrap();
         b.finish().unwrap()
@@ -157,7 +157,7 @@ fn a_gpu_module_calls_no_cpu_only_function() {
 fn check_gpu(m: warpspec_lir::VerifiedModule) {
     let gpu = GpuModule::try_from(m).expect("a GPU module");
     assert!(gpu.func(TraceWalk::Full.name()).is_some());
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     b.func("visit", Ty::Unit, false, |f| {
         let mut b = f.body();
         b.host_stmt(HostFn::VisitInt, vec![V::i64(1)])?;
@@ -240,7 +240,7 @@ fn check_trace_protocol(verified: warpspec_lir::VerifiedModule) {
 fn slot_protocols_are_checked_on_direct_ir() {
     use warpspec_lir::ir::Pass;
 
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     b.set_init(1, vec![0], 1);
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let count = Ty::Int(Int::U32);

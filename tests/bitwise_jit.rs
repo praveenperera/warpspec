@@ -102,7 +102,7 @@ Inv == (x & 3) = x /\ Not(x) = x \div 2 /\ shiftR(-1, x) = IF x = 0 THEN -1 ELSE
         let run = package.runnable_gpu(dialect).unwrap();
         assert_eq!(run.dialect(), dialect);
         assert_eq!(run.meta().invariant_names, ["Inv"]);
-        assert!(!run.meta().dropped_checks && !run.code().is_empty());
+        assert!(run.meta().checks.verdict().is_ok() && !run.code().is_empty());
     }
     let target = warpspec_ptx::Target::new(80).unwrap();
     let gpu = package.gpu_module().unwrap();

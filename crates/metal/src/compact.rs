@@ -203,7 +203,7 @@ mod tests {
     fn raw_model() -> Model {
         Model::raw_for_test(
             ModelMeta {
-                dropped_checks: false,
+                checks: warpspec_lir::CheckCoverage::UNPRUNED,
                 name: "golden".into(),
                 words: 1,
                 init: vec![0],
@@ -216,7 +216,6 @@ mod tests {
                 runtime: None,
                 uses_intern: false,
                 invariant_failed: false,
-                pruned: Default::default(),
                 init_at: Vec::new(),
                 tlc_action_ids: Vec::new(),
                 cursor_words: 1,
@@ -245,7 +244,9 @@ mod tests {
     #[test]
     fn a_model_that_left_out_a_check_never_reaches_the_compact_search() {
         let mut m = raw_model();
-        m.meta_mut_for_test().dropped_checks = true;
+        m.meta_mut_for_test().checks = warpspec_lir::CheckCoverage::Incomplete(
+            warpspec_lir::MissingChecks::Configured(warpspec_lir::PrunedChecks::NotNeeded),
+        );
         let opts = Options {
             buckets: 1000,
             level_slots_log2: MIN_SLOTS_LOG2,

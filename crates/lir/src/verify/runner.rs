@@ -51,19 +51,21 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
     {
         return Err(err("invariant flags disagree with the runner ABI".into()));
     }
-    if m.meta.pruned_lowered
-        && (m.meta.pruned_property != warpspec_abi::PRUNED_PROPERTY
-            || m.meta.pruned_truncated != warpspec_abi::PRUNED_TRUNCATED)
-    {
+    let pruned = m.meta.checks.pruned_codes();
+    let init_pruned: &[u32] = pruned.map_or(&[], |codes| &codes.init);
+    if pruned.is_some_and(|codes| {
+        codes.property != warpspec_abi::PRUNED_PROPERTY
+            || codes.truncated != warpspec_abi::PRUNED_TRUNCATED
+    }) {
         return Err(err("pruned flags disagree with the runner ABI".into()));
     }
     let kept = usize::try_from(m.meta.init.len() as u64 / shape.words)
         .map_err(|_| err("initial state count overflow".into()))?;
     let initial = (kept as u64)
-        .checked_add(m.meta.init_pruned.len() as u64)
+        .checked_add(init_pruned.len() as u64)
         .ok_or_else(|| err("initial state count overflow".into()))?;
     if initial > m.meta.init_generated
-        || ((!m.meta.init_at.is_empty() || !m.meta.init_pruned.is_empty())
+        || ((!m.meta.init_at.is_empty() || !init_pruned.is_empty())
             && m.meta.init_at.len() as u64 != initial)
         || m.meta
             .init_at
@@ -144,12 +146,12 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             return Err(err("incomplete initial states".into()));
         }
     }
-    if !m.meta.init_pruned.is_empty() {
+    if !init_pruned.is_empty() {
         let positions = (!m.meta.init_at.is_empty()).then_some(m.meta.init_at.as_slice());
         crate::meta::InitEvidence::parse(
             kept,
             positions,
-            &m.meta.init_pruned,
+            init_pruned,
             warpspec_abi::PrunedCodes::CANONICAL,
             m.meta.invariant_names.len(),
         )
@@ -225,7 +227,7 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
         .func("invariant_failed")
         .ok_or_else(|| malformed("invariant_failed")("missing dispatcher".into()))?;
     check_invariant_failed_dispatch(failed, m.meta.invariant_names.len())?;
-    if m.meta.pruned_lowered {
+    if pruned.is_some() {
         match &m.pruned_trace {
             Some(Ok(trace)) => {
                 let cursor = (Pass::Ref, Ty::Array(Box::new(word.clone()), shape.famw));
@@ -239,7 +241,7 @@ pub(super) fn check(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
             }
             Some(Err(_)) | None => return Err(err("missing pruned decoder".into())),
         }
-    } else if m.pruned_trace.is_some() || !m.meta.init_pruned.is_empty() {
+    } else if m.pruned_trace.is_some() {
         return Err(err("pruned decoding metadata without pruned checks".into()));
     }
     Ok(())

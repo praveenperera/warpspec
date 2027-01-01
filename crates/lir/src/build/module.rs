@@ -13,6 +13,7 @@ use super::names::{is_non_live_model_hook, is_reserved_meta_item, is_valid_ident
 use super::owner::alloc_mod_id;
 use super::staged::ConstRef;
 use crate::budget::NodeBudget;
+use crate::coverage::CheckCoverage;
 use crate::ir::{
     Block, Const, ConstVal, ExprKind, Func, Int, Intern, Live, Liveness, Meta, Module, Pass,
     PrunedTrace, SinkCall, Table, Ty,
@@ -64,18 +65,12 @@ impl Clone for ModuleBuilder {
     }
 }
 
-impl Default for ModuleBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ModuleBuilder {
     /// Continue an expansion that has already charged earlier compiler work
-    pub fn with_budget(budget: NodeBudget) -> Self {
+    pub fn with_budget(budget: NodeBudget, checks: CheckCoverage) -> Self {
         Self {
             budget,
-            ..Self::new()
+            ..Self::new(checks)
         }
     }
 
@@ -84,14 +79,8 @@ impl ModuleBuilder {
         self.budget
     }
 
-    /// Creates an empty module builder with default [`Meta`] (using `warpspec_abi`'s standard
-    /// invariant code flags).
-    pub fn new() -> Self {
-        let meta = Meta {
-            inv_eval_error: warpspec_abi::INV_EVAL_ERROR,
-            inv_overflow: warpspec_abi::INV_OVERFLOW,
-            ..Meta::default()
-        };
+    /// An empty module, which the caller says holds `checks` and nothing else
+    pub fn new(checks: CheckCoverage) -> Self {
         Self {
             mod_id: alloc_mod_id(),
             budget: NodeBudget::default(),
@@ -101,7 +90,7 @@ impl ModuleBuilder {
             func_sigs: HashMap::new(),
             defined_funcs: HashSet::new(),
             live_funcs: HashSet::new(),
-            meta,
+            meta: Meta::empty(checks),
             live: Liveness::Off,
             pruned_trace: None,
             intern: None,
@@ -494,26 +483,16 @@ impl ModuleBuilder {
         if let Err((name, ty)) = validate_meta_consts(&self.consts, &self.meta) {
             return Err(BuildError::InvalidConstVal { name, ty });
         }
-        if self.meta.pruned_lowered && !self.meta.pruned_checks {
-            return Err(BuildError::InvalidMeta(
-                "meta.pruned_lowered is true while meta.pruned_checks is false".into(),
-            ));
-        }
         let any_pruned_slot = self.funcs.iter().any(|f| {
             f.name == "pruned"
                 || f.name
                     .strip_prefix("pruned_")
                     .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
         });
-        if (!self.meta.init_pruned.is_empty()
-            || self.meta.pruned_property != 0
-            || self.meta.pruned_truncated != 0
-            || any_pruned_slot
-            || self.funcs.iter().any(func_has_sink_pruned))
-            && (!self.meta.pruned_checks || !self.meta.pruned_lowered)
-        {
+        let codes = self.meta.checks.pruned_codes();
+        if codes.is_none() && (any_pruned_slot || self.funcs.iter().any(func_has_sink_pruned)) {
             return Err(BuildError::InvalidMeta(
-                "meta sets init_pruned/pruned_property/pruned_truncated or contains pruned/pruned_<k>/sink.pruned(...) without pruned_checks && pruned_lowered"
+                "the module contains pruned/pruned_<k>/sink.pruned(...) without lowered checks on pruned states"
                     .into(),
             ));
         }
@@ -549,10 +528,10 @@ impl ModuleBuilder {
         meta::InitEvidence::parse(
             m.init.len() / (m.words as usize).max(1),
             (!m.init_at.is_empty()).then_some(&m.init_at),
-            &m.init_pruned,
+            codes.map_or(&[], |codes| &codes.init),
             warpspec_abi::PrunedCodes {
-                property: m.pruned_property,
-                truncated: m.pruned_truncated,
+                property: codes.map_or(warpspec_abi::PRUNED_PROPERTY, |codes| codes.property),
+                truncated: codes.map_or(warpspec_abi::PRUNED_TRUNCATED, |codes| codes.truncated),
                 eval_error: m.inv_eval_error,
                 overflow: m.inv_overflow,
             },

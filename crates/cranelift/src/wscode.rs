@@ -29,6 +29,7 @@
 //! A probe's body has no liveness part: it ends after the model image
 
 use std::{collections::BTreeMap, num::NonZeroU64};
+use warpspec_lir::MissingChecks;
 use warpspec_lir::ir::{Intern, Meta};
 
 use crate::image::{Image, Reader, put_bytes, put_len, put_u32};
@@ -138,13 +139,16 @@ impl Artifact {
 
     fn parse(mut r: Reader<'_>) -> Result<Self, String> {
         let parts = parts(&mut r)?;
-        // a verdict keeps the checks TLC makes on pruned states, as verification required of
-        // the module the image was compiled from
-        if parts.meta.pruned_checks && !parts.meta.pruned_lowered {
-            return Err("a verdict image without the checks on pruned states".into());
-        }
-        if parts.meta.dropped_checks {
-            return Err("a verdict image without a check TLC makes".into());
+        // a verdict keeps every check, as verification required of the module the image was
+        // compiled from
+        match parts.meta.checks.verdict() {
+            Ok(_) => {}
+            Err(MissingChecks::Pruned | MissingChecks::ConfiguredAndPruned) => {
+                return Err("a verdict image without the checks on pruned states".into());
+            }
+            Err(MissingChecks::Configured(_)) => {
+                return Err("a verdict image without a check TLC makes".into());
+            }
         }
         let model = ModelImage::from_parts(parts);
         let live = if flag(&mut r)? {
@@ -383,6 +387,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use warpspec_gen::fixtures::width;
+    use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks};
 
     use super::{Artifact, ImageParts, ImagePurpose, ModelImage, ProbeArtifact, body, frame};
 
@@ -400,15 +405,15 @@ mod tests {
     fn a_missing_check_policy_is_not_a_verdict_even_with_a_valid_checksum() {
         rejects_bad_meta(|meta| {
             assert_eq!(
-                meta.as_object_mut().unwrap().remove("dropped_checks"),
-                Some(false.into())
+                meta.as_object_mut().unwrap().remove("checks"),
+                Some(serde_json::json!({ "Complete": "NotNeeded" }))
             );
         });
     }
 
     #[test]
     fn a_misspelled_metadata_field_is_refused_even_with_a_valid_checksum() {
-        rejects_bad_meta(|meta| meta["droped_checks"] = true.into());
+        rejects_bad_meta(|meta| meta["cheks"] = true.into());
     }
 
     fn rejects_bad_meta(change: impl FnOnce(&mut serde_json::Value)) {
@@ -432,14 +437,14 @@ mod tests {
             .expect("compile")
             .parts()
             .clone();
-        assert!(!intact.meta.runtime && !intact.meta.pruned_checks);
+        assert!(!intact.meta.runtime && intact.meta.checks == CheckCoverage::UNPRUNED);
         let mut unpruned = intact.clone();
-        unpruned.meta.pruned_checks = true;
-        unpruned.meta.pruned_lowered = false;
+        unpruned.meta.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
         let mut effects = intact.clone();
         effects.meta.runtime = true;
         let mut dropped = intact.clone();
-        dropped.meta.dropped_checks = true;
+        dropped.meta.checks =
+            CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
         // SAFETY: each file holds this build's encoding of an image it compiled, its metadata
         // changed; none is loaded
         unsafe {
@@ -476,7 +481,7 @@ mod tests {
         use warpspec_lir::ir::{Int, Liveness, Pass, Ty};
 
         let build = |delta: u64| {
-            let mut m = ModuleBuilder::new();
+            let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
             m.set_init(1, vec![0], 1);
             let word = Ty::Int(Int::U64);
             let count = Ty::Int(Int::U32);

@@ -2,6 +2,7 @@
 //! zero. Init's key is [`COLLIDING_KEY`], a mix of state 1's words, so a kernel that looked up
 //! any such stand-in for the missing key would take state 1 for a repeat and pass
 
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::{BuildResult, ModuleBuilder, StagedVal as V, TypedVal, abi};
 use warpspec_lir::ir::{Int, Module, Pass, Ty};
 
@@ -16,7 +17,7 @@ fn state() -> Ty {
 }
 
 fn hooks() -> BuildResult<ModuleBuilder> {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.set_init(1, vec![0], 1);
     m.set_check_deadlock(false);
     m.add_abi_model_consts()?;
@@ -75,7 +76,7 @@ pub fn module(live: bool) -> Module {
 
 fn atoms() -> BuildResult<warpspec_lir::ir::Liveness> {
     use warpspec_lir::ir::{Live, Liveness, Table};
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     for (name, other) in [("live_state", None), ("live_step", Some("t"))] {
         m.func(name, U32, false, |f| {
             f.param("s", state(), Pass::Ref)?;

@@ -12,7 +12,7 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_lir::gpu::{EntryPoint, IntegerLimit, Kind, PrunedCoverage, Reducer};
 use warpspec_lir::ir::{Const, ConstVal, Int, Intern, Liveness, Ty};
-use warpspec_lir::meta::{ChecksRefusal, Pruned};
+use warpspec_lir::meta::{CheckCoverage, ChecksRefusal, MissingChecks};
 use warpspec_lir::{Dialect, GpuModule, emit, lower_module, verify};
 
 const GPU: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
@@ -68,7 +68,7 @@ fn both_compilers_bind_the_same_search_and_trace_functions() {
                     PrunedCoverage::NotRequired
                 }
             );
-            assert_eq!(runnable.meta().pruned.codes().is_some(), pruned);
+            assert_eq!(runnable.meta().checks.pruned_codes().is_some(), pruned);
             assert_eq!(runnable.code(), emit(&module, dialect).unwrap());
         }
     }
@@ -254,7 +254,10 @@ fn a_probe_that_omits_pruned_checks_stays_a_probe() {
         let probe =
             warpspec_lir::lower_module_skipping_pruned_checks(module.clone(), "Ring", dialect)
                 .unwrap();
-        assert_eq!(probe.meta().pruned, Pruned::Skipped);
+        assert_eq!(
+            probe.meta().checks,
+            CheckCoverage::Incomplete(MissingChecks::Pruned)
+        );
         assert_eq!(probe.capabilities().pruned, PrunedCoverage::Skipped);
         assert_eq!(
             pkg.runnable_gpu(dialect).unwrap_err().kind,

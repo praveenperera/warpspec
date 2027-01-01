@@ -5,6 +5,7 @@
 //! must trap in a child process of this test binary
 
 use std::process::{Command, ExitStatus};
+use warpspec_lir::CheckCoverage;
 
 use warpspec_cranelift::compile_functions;
 
@@ -85,7 +86,7 @@ fn traps() -> warpspec_lir::VerifiedModule {
         build::{ModuleBuilder, StagedVal as V},
         ir::{Int, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let ty = Ty::Int(Int::U64);
     for name in NAMES {
         m.func(name, ty.clone(), false, |f| {

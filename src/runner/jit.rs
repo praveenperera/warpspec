@@ -858,8 +858,8 @@ impl Tables {
                 reason: format!("a {m}-word state layout for {}-word states", meta.words),
             }));
         }
-        let pruned = match &meta.pruned {
-            warpspec_lir::meta::Pruned::Checked(codes) => {
+        let pruned = match meta.checks.verdict() {
+            Ok(warpspec_lir::PrunedChecks::Lowered(codes)) => {
                 let init_codes = h.u32s(&codes.init);
                 h.one(ModelPruned {
                     init_codes,
@@ -868,12 +868,12 @@ impl Tables {
                     decode_init_var: Some(decode_init_pruned_var),
                 })
             }
-            warpspec_lir::meta::Pruned::None => std::ptr::null(),
-            // the lowering refuses it, as a verdict search over it would pass a pruned violation
-            warpspec_lir::meta::Pruned::Skipped => {
+            Ok(warpspec_lir::PrunedChecks::NotNeeded) => std::ptr::null(),
+            // a verdict image holds every check, so its metadata names none missing
+            Err(_) => {
                 return Err(JitError::Lowering(Blocker::construct(
                     "Cranelift",
-                    "the module skips the checks TLC makes on pruned states",
+                    "the module left out a check TLC makes",
                 )));
             }
         };

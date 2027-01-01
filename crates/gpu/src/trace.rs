@@ -1348,7 +1348,7 @@ mod tests {
     fn unpruned_family_sizes_every_record_for_its_whole_cursor() {
         let mut meta = base_meta(vec![0], vec!["Inv"]);
         meta.cursor_words = 3;
-        assert!(meta.pruned.is_none());
+        assert_eq!(meta.checks, warpspec_lir::CheckCoverage::UNPRUNED);
         let kernel = Kernel {
             fam: 3,
             script: |_| vec![(0, 1, TracedBuild::Kept, 0), (0, 2, TracedBuild::Kept, 0)],

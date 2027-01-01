@@ -1673,7 +1673,7 @@ Inv == x = 1",
         .compiled
         .expect("startup gives snapshot")
         .expect("compiles with arena sink");
-    assert_eq!(model.lir().meta.init_pruned, vec![1]);
+    assert_eq!(model.lir().meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(model.lir().meta.init_at, vec![1, 0]);
     assert_eq!(
         model.found().stop,

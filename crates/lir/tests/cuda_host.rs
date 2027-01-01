@@ -18,7 +18,7 @@ use warpspec_abi::walk::StepRule;
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_interp::{NextCause, Verdict};
 use warpspec_lir::gpu::{EntryPoint, PrunedCoverage, step_rule_source};
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::{CheckCoverage, MissingChecks};
 use warpspec_lir::{Dialect, ModelMeta};
 
 fn root() -> PathBuf {
@@ -39,8 +39,8 @@ fn driver(meta: &ModelMeta) -> String {
     }
     // Init's pruned states' failed checks, one 0 after them as C++ has no empty array
     let pruned: Vec<u32> = meta
-        .pruned
-        .codes()
+        .checks
+        .pruned_codes()
         .map_or_else(Vec::new, |c| c.init.clone());
     let pruned_words: Vec<String> = pruned.iter().chain([&0]).map(|c| format!("{c}u")).collect();
     format!(
@@ -93,8 +93,8 @@ fn sim_tu(
     let words = meta.words as u64;
     let init: Vec<String> = meta.init.iter().map(|w| format!("{w}ull")).collect();
     let pruned = meta
-        .pruned
-        .codes()
+        .checks
+        .pruned_codes()
         .map_or_else(Vec::new, |c| c.init.clone());
     let pruned_words: Vec<String> = pruned.iter().chain(&[0]).map(|c| format!("{c}u")).collect();
     let (head, driver) = match d {
@@ -328,7 +328,7 @@ fn pruned_states_fail_their_checks_on_the_host() {
     for dialect in [Dialect::Cuda, Dialect::Msl] {
         let search = |name: &str| {
             let low = gpu(name, dialect).unwrap_or_else(|b| panic!("{b}"));
-            assert!(low.meta().pruned.codes().is_some(), "{name}");
+            assert!(low.meta().checks.pruned_codes().is_some(), "{name}");
             let (tu, flags): (String, &[&str]) = match dialect {
                 Dialect::Cuda => (cuda_tu(low.code(), low.meta()), &[]),
                 Dialect::Msl => (msl_tu(low.code(), low.meta()), &["-fsigned-char"]),
@@ -349,7 +349,10 @@ fn pruned_states_fail_their_checks_on_the_host() {
         );
         // the same models with those checks left out pass
         let low = gpu_probe("trace_pruned", dialect).expect("lowers");
-        assert_eq!(low.meta().pruned, Pruned::Skipped);
+        assert_eq!(
+            low.meta().checks,
+            CheckCoverage::Incomplete(MissingChecks::Pruned)
+        );
         assert_eq!(low.capabilities().pruned, PrunedCoverage::Skipped);
     }
 }

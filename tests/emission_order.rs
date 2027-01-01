@@ -22,6 +22,7 @@ use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
 use warpspec_lir::ir::{Int, Pass, Ty};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
+use warpspec_lir::{CheckCoverage, PrunedChecks, PrunedCodes};
 use warpspec_lir::{VerifiedModule, verify};
 
 /// Slots that make one successor several times over, at once and with another between, some of
@@ -162,17 +163,15 @@ struct Met {
 /// Synthetic model whose builds pack `copies > 1` for both kept and pruned successors,
 /// exercising multiplicity expansion on the JIT and LIR interpreter walks
 fn copies_module() -> VerifiedModule {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::Complete(PrunedChecks::Lowered(
+        PrunedCodes::canonical(Vec::new()),
+    )));
     let u = Ty::Int(Int::U64);
     let state = Ty::Array(Box::new(u.clone()), 1);
     let k = Ty::Int(Int::U32);
     m.set_init(1, vec![0], 1)
         .set_invariants(vec!["Small".into()], true);
     m.meta_mut().tlc_action_ids = vec![0, 1];
-    m.meta_mut().pruned_checks = true;
-    m.meta_mut().pruned_lowered = true;
-    m.meta_mut().pruned_property = warpspec_abi::PRUNED_PROPERTY;
-    m.meta_mut().pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
     m.add_abi_model_consts().unwrap();
     for (name, n) in [("W", 1), ("SLOTS", 2), ("MASK_WORDS", 1)] {
         m.add_u64_const(name, n).unwrap();

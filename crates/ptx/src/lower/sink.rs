@@ -66,8 +66,7 @@ pub(crate) enum TraceArgs {
 }
 
 /// The codes that tell apart the failures of the checks on a pruned successor, as the
-/// lowering that kept those checks records them ([`Meta::pruned_truncated`],
-/// [`Meta::pruned_property`]): a sequence its slot cut short, a PROPERTY conjunct, else an
+/// lowering that kept those checks records them ([`warpspec_lir::PrunedCodes`]): a sequence its slot cut short, a PROPERTY conjunct, else an
 /// invariant code as `invariants_hold` gives it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PrunedCodes {
@@ -79,9 +78,11 @@ pub(crate) struct PrunedCodes {
 
 impl PrunedCodes {
     pub fn of(meta: &Meta) -> Self {
+        let (truncated, property) =
+            (meta.checks.pruned_codes()).map_or((0, 0), |codes| (codes.truncated, codes.property));
         PrunedCodes {
-            truncated: meta.pruned_truncated,
-            property: meta.pruned_property,
+            truncated,
+            property,
         }
     }
 

@@ -13,7 +13,7 @@ use crate::{
 use warpspec_cachefile::Replace;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, SuccessorSink};
 use warpspec_interp::PackedModel;
-use warpspec_lir::meta::Pruned;
+use warpspec_lir::{CheckCoverage, PrunedChecks};
 
 fn trim(root: &Path, max_bytes: u64) -> eviction::Trimmed {
     let layout = ExclusiveLayout::try_hold(root).unwrap();
@@ -509,7 +509,8 @@ Inv == x # 1
             let good_meta = std::fs::read(&meta_path).unwrap();
             // a valid checksum does not prove the two files describe the same Init
             let mut altered = JitMeta::decode(key2.key(), &good_meta).unwrap();
-            let Pruned::Checked(codes) = &mut altered.meta.pruned else {
+            let CheckCoverage::Complete(PrunedChecks::Lowered(codes)) = &mut altered.meta.checks
+            else {
                 panic!("missing pruned checks");
             };
             assert_eq!(codes.init, [1]);

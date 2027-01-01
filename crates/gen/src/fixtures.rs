@@ -1,4 +1,5 @@
 //! Synthetic LIR models for backend tests
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::{VerifiedModule, verify};
 
 /// Construct a model with a runtime word index for each enabled slot
@@ -7,7 +8,7 @@ pub fn width(w: u64) -> VerifiedModule {
         build::{ModuleBuilder, StagedVal as V, TypedVal},
         ir::{Int, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let u = Ty::Int(Int::U64);
     let state = Ty::Array(Box::new(u.clone()), w);
     let k = Ty::Int(Int::U32);

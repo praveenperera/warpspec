@@ -82,7 +82,7 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
     let mut ir = package.lir().unwrap().clone().into_module();
     assert_eq!(ir.meta.init_generated, 2);
     assert_eq!(ir.meta.init_at, [0, 1]);
-    assert_eq!(ir.meta.init_pruned, [1]);
+    assert_eq!(ir.meta.checks.pruned_codes().unwrap().init, [1]);
     ir.meta.init.clear();
     ir.meta.init_generated = 1;
     ir.meta.init_at = vec![0];

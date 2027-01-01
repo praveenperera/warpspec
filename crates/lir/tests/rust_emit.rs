@@ -15,6 +15,7 @@ use warpspec_lir::build::{ModuleBuilder, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
 use warpspec_lir::traced::{Event, TraceWalk};
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 use warpspec_lir::{
     ProbeModule, RunnerSource, RustOptions, VerifiedModule, emit_runner, emit_rust, emit_rust_with,
     verify, verify_probe,
@@ -97,7 +98,7 @@ fn compile_and_run_bin(src_path: &Path, exe_path: &Path, extra_args: &[&str]) ->
 
 #[test]
 fn diverging_statements_end_non_unit_functions_and_value_blocks() {
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let word = Ty::Int(Int::U32);
     m.func("choose", word.clone(), false, |f| {
         let x = f.param("x", word.clone(), Pass::Value)?;
@@ -189,7 +190,7 @@ fn only_reachable_pruned_calls_require_pruned_metadata() {
     use warpspec_lir::build::BuildError;
 
     let build = |both_return| {
-        let mut m = ModuleBuilder::new();
+        let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         m.set_init(1, vec![0], 1);
         m.func("visit", Ty::Int(Int::U32), true, |f| {
             let cond = f.param("cond", Ty::Bool, Pass::Value)?;
@@ -213,7 +214,7 @@ fn only_reachable_pruned_calls_require_pruned_metadata() {
     };
     assert!(matches!(build(false), Err(BuildError::InvalidMeta(_))));
     let module = verified(build(true).unwrap());
-    assert!(!module.meta.pruned_checks);
+    assert_eq!(module.meta.checks, CheckCoverage::UNPRUNED);
     let code = emit_rust(&module).unwrap();
     let dir = scratch("dead-pruned");
     let src = dir.join("lib.rs");
@@ -238,12 +239,12 @@ fn every_checked_in_model_emits_warning_free_rust() {
                 let dir = &dir;
                 s.spawn(move || -> Option<String> {
                     let m = match fixtures::try_probe(name) {
-                        Ok(m) if m.meta.pruned_checks => {
+                        Ok(m) if m.meta.checks.needs_pruned_checks() => {
                             // A verdict module never skips pruned-state checks, so a pruned
                             // invariant failure can never silently become a pass.
                             if verify(m.into_module()).is_ok() {
                                 return Some(format!(
-                                    "{name}: verify must refuse pruned_checks=true, pruned_lowered=false"
+                                    "{name}: verify must refuse a module without its pruned checks"
                                 ));
                             }
                             fixtures::try_module(name).map(Into::into)
@@ -601,7 +602,7 @@ fn main() {{
 
 #[test]
 fn emitted_rust_host_arena_visitor_and_features() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("exercise_ext", Ty::Int(Int::I64), false, |fb| {
         let x = fb.param_typed::<i64>("x", Pass::Value)?;
         let mut b = fb.body();
@@ -676,7 +677,7 @@ fn main() {{
 
 #[test]
 fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1)
         .set_check_deadlock(false)
         .set_invariants(
@@ -815,7 +816,7 @@ fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing() {
     let row_ty = Ty::Array(Box::new(t13.clone()), 1);
     let mat_ty = Ty::Array(Box::new(row_ty.clone()), 2);
 
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("bump", Ty::Int(Int::U32), false, |fb| {
         let x = fb.param_typed::<u32>("x", Pass::RefMut)?;
         let mut b = fb.body();
@@ -1017,7 +1018,7 @@ fn main() {{
     assert_eq!(got, want);
 
     // wire decoding preserves the distinction between top-level and live helpers
-    let mut rt_mb = ModuleBuilder::new();
+    let mut rt_mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     rt_mb.set_init(1, vec![0], 1).set_check_deadlock(false);
     rt_mb.add_u64_const("W", 1).unwrap();
     rt_mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
@@ -1190,7 +1191,7 @@ fn main() {{
     );
 
     // Overlapping array mutable borrows rejected cleanly; disjoint tuple borrows accepted & compile.
-    let mut mb_borrow = ModuleBuilder::new();
+    let mut mb_borrow = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_borrow
         .func("swap2", Ty::Unit, false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1266,7 +1267,7 @@ fn main() {{
     });
     assert!(refused(raw_borrow_mod.clone()));
 
-    let mut mb_tup_split = ModuleBuilder::new();
+    let mut mb_tup_split = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_tup_split
         .func("swap2", Ty::Unit, false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1306,7 +1307,7 @@ fn main() {{
     // Dynamic-index array-of-tuples disjoint field borrows (`&mut a[i].0, &mut a[j].1`) are
     // valid Rust and must be accepted, whereas mutable-then-snapshot (`f(&mut x, &{ x })`)
     // causes E0503 in rustc and must be rejected cleanly.
-    let mut mb_arr_tup = ModuleBuilder::new();
+    let mut mb_arr_tup = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_arr_tup
         .func("swap2", Ty::Unit, false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1350,7 +1351,7 @@ fn main() {{
     compile_lib(&arr_tup_rs, &arr_tup_rlib, &["-C", "overflow-checks=on"])
         .expect("dynamic array-of-tuple compiles");
 
-    let mut mb_mut_then_snap = ModuleBuilder::new();
+    let mut mb_mut_then_snap = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_mut_then_snap
         .func("mut_then_ref", Ty::Int(Int::U32), false, |fb| {
             let dst = fb.param_typed::<u32>("dst", Pass::RefMut)?;
@@ -1377,7 +1378,7 @@ fn main() {{
 
     // Shared borrow first, then mutable borrow inside a later place argument's index expression
     // (`f(&x, &mut a[bump(&mut x)])`) causes E0502 in rustc and must be rejected cleanly.
-    let mut mb_idx_mut = ModuleBuilder::new();
+    let mut mb_idx_mut = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_idx_mut
         .func("bump_idx", Ty::Int(Int::U64), false, |fb| {
             let x = fb.param_typed::<u64>("x", Pass::RefMut)?;
@@ -1415,7 +1416,7 @@ fn main() {{
     );
 
     // Alias-aware borrow check: `let r = &mut x; take(&x, &mut a[bump(&mut *r)])` must also be rejected.
-    let mut mb_alias_mut = ModuleBuilder::new();
+    let mut mb_alias_mut = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_alias_mut
         .func("bump_idx", Ty::Int(Int::U64), false, |fb| {
             let x = fb.param_typed::<u64>("x", Pass::RefMut)?;
@@ -1456,7 +1457,7 @@ fn main() {{
     // Parameter named `ON` in `live_state`, outer `const state: u64` shadowed by `live::state`,
     // top-level fn `ON()` shadowed by `live::ON`, `live::slot_of` alongside `emit_abi_helpers`,
     // and `camelCase` function name all emit warning-free Rust under `-D warnings`.
-    let mut mb_live_param = ModuleBuilder::new();
+    let mut mb_live_param = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_live_param
         .set_init(1, vec![0], 1)
         .set_check_deadlock(false);
@@ -1533,7 +1534,7 @@ fn main() {{
     assert!(refused(raw_bare_live.clone()));
 
     // both the builder and emitter reserve these names for the model ABI
-    let mut mb_slot = ModuleBuilder::new();
+    let mut mb_slot = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_slot.set_init(1, vec![0], 1).set_check_deadlock(false);
     assert!(
         mb_slot
@@ -1562,7 +1563,7 @@ fn main() {{
     assert!(refused(raw_slot_mod.clone()));
 
     // Alias parent borrow conflict: `let r = &mut x; swap2(&mut x.0, &mut r.1)` must be rejected.
-    let mut mb_parent_alias = ModuleBuilder::new();
+    let mut mb_parent_alias = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_parent_alias
         .func("swap2", Ty::Unit, false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1597,7 +1598,7 @@ fn main() {{
 
     // Nested disjoint reborrow: `let r = &mut x; let a = &mut r.0; swap2(&mut *a, &mut r.1)`
     // IS valid Rust and must be accepted and compile cleanly.
-    let mut mb_nested_reborrow = ModuleBuilder::new();
+    let mut mb_nested_reborrow = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_nested_reborrow
         .func("swap2", Ty::Unit, false, |fb| {
             let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
@@ -1638,7 +1639,7 @@ fn main() {{
 
     // 3b. `PrunedTrace` with `VisitHandle` requires `fn handle(&mut self, h: u32);` (no default
     //     no-op) and updates `features.widest_int` from `PrunedTrace::funcs`.
-    let mut handle_mb = ModuleBuilder::new();
+    let mut handle_mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     handle_mb
         .func("pruned_var", Ty::Unit, false, |fb| {
             let wide = fb.param_typed::<u128>("wide", Pass::Value)?;
@@ -1695,7 +1696,10 @@ fn emitted_rust_pruned_round_trip() {
     let dir = scratch("pruned-round-trip");
     // only a probe may omit checks on discarded states
     let pruned_skipped = probe("trace_pruned");
-    assert!(pruned_skipped.meta.pruned_checks && !pruned_skipped.meta.pruned_lowered);
+    assert_eq!(
+        pruned_skipped.meta.checks,
+        CheckCoverage::Incomplete(MissingChecks::Pruned)
+    );
     assert_eq!(
         verify(pruned_skipped.clone().into_module()).unwrap_err(),
         warpspec_lir::VerifyError::DroppedPrunedChecks
@@ -1735,8 +1739,13 @@ fn emitted_rust_pruned_round_trip() {
         .unwrap();
         let d_orig = warpspec_lir::pruned::Decoder::new(&orig).expect("orig decoder");
         let d_rt = warpspec_lir::pruned::Decoder::new(&rt).expect("rt decoder");
-        assert_eq!(orig.meta.init_pruned, rt.meta.init_pruned, "{name}");
-        for j in 0..orig.meta.init_pruned.len() {
+        assert_eq!(orig.meta.checks, rt.meta.checks, "{name}");
+        for j in 0..orig
+            .meta
+            .checks
+            .pruned_codes()
+            .map_or(0, |codes| codes.init.len())
+        {
             assert_eq!(
                 d_orig.init_var(j, 0),
                 d_rt.init_var(j, 0),
@@ -1841,12 +1850,10 @@ fn interp_walk(it: &Interp, walk: TraceWalk, s: &[u64], stop: bool) -> (String, 
 /// (21n³ + 17n² + 17n + 12 for a common bound n), far beyond the default budget.
 fn wide_fork_boundary() -> VerifiedModule {
     let mut m = warpspec_gen::fixtures::width(1).into_module();
-    m.meta.pruned_checks = true;
-    m.meta.pruned_lowered = true;
-    m.meta.pruned_property = warpspec_abi::PRUNED_PROPERTY;
-    m.meta.pruned_truncated = warpspec_abi::PRUNED_TRUNCATED;
+    m.meta.checks =
+        CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(Vec::new())));
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(m.meta.checks.clone());
     *b.meta_mut() = m.meta.clone();
     b.func("enabled", state.clone(), false, |f| {
         let s = f.param("s", state.clone(), Pass::Ref)?;
@@ -1925,7 +1932,7 @@ fn wide_fork_boundary() -> VerifiedModule {
 fn saturating_trace_count() -> VerifiedModule {
     let mut m = warpspec_gen::fixtures::width(5).into_module();
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 5);
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     *b.meta_mut() = m.meta.clone();
     b.func("build", Ty::Int(Int::U32), false, |f| {
         f.param("s", state.clone(), Pass::Ref)?;
@@ -2273,7 +2280,7 @@ fn a_sink_without_pruned_checks_keeps_the_wide_fork_overflow() {
     let dir = scratch("wide_fork_unpruned");
     let m = wide_fork_boundary();
     assert!(
-        m.meta.pruned_checks,
+        m.meta.checks.pruned_codes().is_some(),
         "WideFork checks the state Small prunes"
     );
     let it = Interp::new(&m).expect("interp");
@@ -2635,17 +2642,21 @@ fn runner_rejects_incomplete_models_before_execution() {
     pruned_err.pruned_trace = Some(Err("omitted".into()));
     assert!(verify(pruned_err).is_err());
     let mut bad_flag = pruned.clone();
-    bad_flag.meta.pruned_truncated = 0;
+    let mut codes = pruned.meta.checks.pruned_codes().unwrap().clone();
+    codes.truncated = 0;
+    bad_flag.meta.checks = CheckCoverage::Complete(PrunedChecks::Lowered(codes));
     assert!(verify(bad_flag).is_err());
     let mut bad_init_pruned = pruned.clone();
-    bad_init_pruned.meta.init_pruned.push(99);
+    bad_init_pruned.meta.checks =
+        CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(vec![99])));
     bad_init_pruned.meta.init_at = vec![0, 1];
     bad_init_pruned.meta.init_generated = 2;
     assert!(verify(bad_init_pruned).is_err());
     assert!(pruned.pruned_trace.take().is_some());
     assert!(verify(pruned).is_err());
     let mut dropped = original;
-    dropped.meta.dropped_checks = true;
+    dropped.meta.checks =
+        CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
     assert_eq!(
         verify(dropped.clone()).unwrap_err(),
         warpspec_lir::VerifyError::DroppedChecks
@@ -2713,7 +2724,7 @@ fn invalid_handles_reject_the_whole_rustc_trace_value() {
         vec![],
     )
     .unwrap();
-    let mut decoder = ModuleBuilder::new();
+    let mut decoder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let words = |n| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
     decoder
         .func("pruned_var", Ty::Unit, false, |f| {

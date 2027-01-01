@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use warpspec_lir::meta::{ChecksRefusal, Pruned};
+use warpspec_lir::meta::{CheckCoverage, ChecksRefusal, MissingChecks, PrunedChecks};
 use warpspec_store::cset;
 use warpspec_store::spill::Config as SpillConfig;
 
@@ -97,11 +97,8 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
         PRUNED_TRUNCATED | 1,
         PRUNED_PROPERTY | PRUNED_TRUNCATED | 1,
     ] {
-        meta.pruned = Pruned::Checked(PrunedCodes {
-            init: vec![1, code],
-            property: PRUNED_PROPERTY,
-            truncated: PRUNED_TRUNCATED,
-        });
+        meta.checks =
+            CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(vec![1, code])));
         assert_eq!(
             crate::init_pruned_stats(&meta),
             Err(InitError::Code {
@@ -123,7 +120,7 @@ fn invalid_pruned_seed_is_never_an_invariant_stop() {
 fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
     let mut meta = base_meta(vec![1], vec!["Safe"]);
     assert!(crate::checks_pruned(&meta).is_ok());
-    meta.dropped_checks = true;
+    meta.checks = CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
     match crate::checks_pruned(&meta) {
         Err(SearchError::Checks(ChecksRefusal::DroppedChecks)) => {}
         other => panic!("expected a refusal to load, got {other:?}"),
@@ -135,7 +132,7 @@ fn a_model_that_left_out_a_check_is_refused_before_a_verdict_search() {
 #[test]
 fn every_shared_search_refuses_a_model_that_left_out_a_check() {
     let mut meta = base_meta(vec![0], vec![]);
-    meta.dropped_checks = true;
+    meta.checks = CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
     let dev = MockBfsModel {
         succ: |s| vec![s],
         fp: |s| s + 1,
@@ -252,9 +249,9 @@ impl crate::trace::TraceDevice for UntouchedTraceDev {
 #[test]
 fn shared_tracer_refuses_models_with_incomplete_checks() {
     let mut dropped = base_meta(vec![0], vec![]);
-    dropped.dropped_checks = true;
+    dropped.checks = CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
     let mut skipped = base_meta(vec![0], vec![]);
-    skipped.pruned = Pruned::Skipped;
+    skipped.checks = CheckCoverage::Incomplete(MissingChecks::Pruned);
     for (meta, expected) in [
         (
             dropped,

@@ -1087,7 +1087,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
 fn init_view_stop(m: &VerifiedModule, jit: &CompiledModel) -> Option<Counts> {
     let kept = || m.meta.init.chunks_exact(m.meta.words as usize);
     if !m.meta.view_init_error()
-        || !m.meta.init_pruned.is_empty()
+        || (m.meta.checks.pruned_codes()).is_some_and(|codes| !codes.init.is_empty())
         || kept().any(|s| jit.invariants_hold(s) != 0)
     {
         return None;

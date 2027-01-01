@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 
 use harness::{compile_and_run_rust, scratch};
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::state::{self, Leaf};
 use warpspec_lir::build::words::{Carrier, mask};
 use warpspec_lir::build::{
@@ -50,7 +51,7 @@ fn u32v(v: u32) -> StagedVal {
 /// A module of plain functions with the one-word model hooks the C-family emitters need
 /// beside them
 fn function_module() -> BuildResult<ModuleBuilder> {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0], 1);
     mb.add_u64_const("W", 1)?;
     let st = words_ty(1);
@@ -583,7 +584,7 @@ fn ref_bfs() -> (u64, u64, u64, HashSet<Wide>) {
 fn build_wide_model(lay: &WideLayout) -> BuildResult<Module> {
     let w = lay.w;
     let st = words_ty(w);
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     let init = lay.encode((0, 0, 0, 0, false));
     mb.set_init(w, init, 1)
         .set_check_deadlock(true)
@@ -1610,7 +1611,7 @@ fn refused<F>(f: F) -> BuildError
 where
     F: FnOnce(&mut BlockBuilder<'_, '_>, &StagedLocal, &StagedLocal) -> BuildResult<()>,
 {
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("probe", Ty::Unit, false, |fb| {
         let s = fb.param("s", words_ty(12), Pass::RefMut)?;
         let k = fb.param("k", Ty::Int(Int::U32), Pass::Value)?;
@@ -1849,7 +1850,7 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
         }),
         BuildError::InvalidSwitch(_)
     ));
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("wide_open", Ty::Bool, false, |fb| {
         let x = fb.param("x", Ty::Int(Int::U128), Pass::Value)?;
         let mut b = fb.body();
@@ -1866,7 +1867,7 @@ fn builder_refuses_bad_literals_layouts_and_control_flow() {
         BuildError::TypeMismatch { .. }
     ));
     // a fallible arena call unwraps to its handle once its flag is checked
-    let mut mb = ModuleBuilder::new();
+    let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.func("arena_int", Ty::Int(Int::U32), false, |fb| {
         let v = fb.param("v", Ty::Int(Int::I64), Pass::Value)?;
         let mut b = fb.body();

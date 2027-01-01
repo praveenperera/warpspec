@@ -4,11 +4,12 @@ use warpspec_cuda::{Model, Program, StepRule, compile_direct, compile_direct_pro
 use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::ir::{Int, Live, Liveness as IrLiveness, Pass, Table, Ty};
+use warpspec_lir::{CheckCoverage, PrunedChecks, PrunedCodes};
 use warpspec_lir::{GpuModule, VerdictReady};
 
 fn minimal_lowered_liveness(hooks: &[&str]) -> IrLiveness {
     let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-    let mut atoms = ModuleBuilder::new();
+    let mut atoms = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     for &name in hooks {
         atoms
             .func(name, Ty::Int(Int::U32), false, |f| {
@@ -63,9 +64,11 @@ fn minimal_gpu_module_with(
 ) -> GpuModule<VerdictReady> {
     let mut module = warpspec_gen::fixtures::width(1).into_module();
     if pruned_checks {
+        module.meta.checks =
+            CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(Vec::new())));
         let st = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
         let cursor = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
-        let mut mb = ModuleBuilder::new();
+        let mut mb = ModuleBuilder::new(module.meta.checks.clone());
         mb.func("pruned", Ty::Int(Int::U32), false, |fb| {
             let _s = fb.param("s", st, Pass::Ref)?;
             let _k = fb.param("k", Ty::Int(Int::U32), Pass::Value)?;
@@ -73,13 +76,9 @@ fn minimal_gpu_module_with(
             fb.body().ret(StagedVal::u32(0))
         })
         .expect("pruned");
-        mb.meta_mut().pruned_checks = true;
-        mb.meta_mut().pruned_lowered = true;
         module.funcs.extend(mb.finish().expect("pruned fn").funcs);
     }
     module.live = liveness;
-    module.meta.pruned_checks = pruned_checks;
-    module.meta.pruned_lowered = pruned_checks;
     module.meta.symmetry = symmetry;
     module.meta.view = view;
     let verified = warpspec_lir::verify::verify(module).expect("verified");
@@ -146,8 +145,7 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
     let err = warpspec_ptx::emit_live(&off, target).expect_err("liveness off refused");
     assert_eq!(
         err,
-        ChecksRefusal::MissingLiveness("the model has no lowered liveness pass".into())
-            .into_blocker(warpspec_ptx::BACKEND)
+        ChecksRefusal::NoLiveness.into_blocker(warpspec_ptx::BACKEND)
     );
 
     let unsupported = minimal_gpu_module_with(
@@ -160,7 +158,8 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
         warpspec_ptx::emit_live(&unsupported, target).expect_err("unsupported liveness refused");
     assert_eq!(
         err,
-        ChecksRefusal::MissingLiveness("missing atoms".into()).into_blocker(warpspec_ptx::BACKEND)
+        ChecksRefusal::UnsupportedLiveness("missing atoms".into())
+            .into_blocker(warpspec_ptx::BACKEND)
     );
 
     for hooks in [&["live_step"][..], &["live_state"][..]] {
@@ -171,7 +170,7 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
             .expect_err("missing liveness hook refused by emit_live");
         assert_eq!(
             ptx_err,
-            ChecksRefusal::MissingLiveness(msg.into()).into_blocker(warpspec_ptx::BACKEND)
+            ChecksRefusal::UnsupportedLiveness(msg.into()).into_blocker(warpspec_ptx::BACKEND)
         );
         let lower_err = warpspec_lir::lower_module(
             incomplete.into_verified(),
@@ -181,7 +180,7 @@ fn ptx_emit_live_uses_single_checks_refusal_owner() {
         .expect_err("missing liveness hook refused by lower_module");
         assert_eq!(
             lower_err,
-            ChecksRefusal::MissingLiveness(msg.into()).into_blocker("CUDA")
+            ChecksRefusal::UnsupportedLiveness(msg.into()).into_blocker("CUDA")
         );
     }
 

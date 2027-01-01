@@ -1,6 +1,7 @@
 //! GPU admission binds the source, its host tables and the purpose of the input
 
 use warpspec_gen::fixtures::width;
+use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 use warpspec_lir::{
     Dialect, GpuModule, Lowered, Probe, RustOptions, VerifyError,
     build::{BuildError, ModuleBuilder, StagedVal},
@@ -30,7 +31,7 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
     }
 
     let build = |end| {
-        let mut m = ModuleBuilder::new();
+        let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         m.set_init(1, vec![0], 1);
         let state = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
         m.func("invariants_hold", Ty::Int(Int::U32), false, |f| {
@@ -101,7 +102,7 @@ fn dead_pruned_calls_need_no_checks_in_either_gpu_dialect() {
     };
     for end in [End::If, End::Loop, End::Switch, End::Labeled] {
         let raw = build(end).unwrap();
-        assert!(!raw.meta.pruned_checks);
+        assert_eq!(raw.meta.checks, CheckCoverage::UNPRUNED);
         let m = verify(raw).unwrap();
         let rust = emit_rust_with(&m, &opts).unwrap();
         assert_eq!(rust.features.widest_int, 64);
@@ -182,7 +183,7 @@ fn purpose_survives_emission_even_when_the_code_is_identical() {
 #[test]
 fn refused_checks_cannot_be_recovered_by_changing_purpose() {
     let mut raw = width(1).into_module();
-    raw.meta.dropped_checks = true;
+    raw.meta.checks = CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded));
     assert_eq!(verify(raw.clone()).unwrap_err(), VerifyError::DroppedChecks);
     let probe = verify_probe(raw).unwrap();
     for target in TARGETS {
@@ -207,7 +208,7 @@ fn refused_checks_cannot_be_recovered_by_changing_purpose() {
 #[test]
 fn gpu_calls_cannot_reach_cpu_services() {
     for kind in [Kind::CpuOnlyBuiltin, Kind::InternedHandle] {
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
         let mut raw = width(1).into_module();
         let ty = if kind == Kind::CpuOnlyBuiltin {
             builder
@@ -301,9 +302,9 @@ fn liveness_tables_alone_are_not_a_pass() {
 #[test]
 fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check() {
     let mut pruned_live = fixtures::live_increment().into_module();
-    let mut extra = ModuleBuilder::new();
-    extra.meta_mut().pruned_checks = true;
-    extra.meta_mut().pruned_lowered = true;
+    pruned_live.meta.checks =
+        CheckCoverage::Complete(PrunedChecks::Lowered(PrunedCodes::canonical(Vec::new())));
+    let mut extra = ModuleBuilder::new(pruned_live.meta.checks.clone());
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), pruned_live.meta.words);
     let cursor = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     extra
@@ -315,8 +316,6 @@ fn liveness_with_pruned_checks_or_symmetry_is_refused_by_single_admission_check(
         })
         .unwrap();
     pruned_live.funcs.extend(extra.finish().unwrap().funcs);
-    pruned_live.meta.pruned_checks = true;
-    pruned_live.meta.pruned_lowered = true;
     let verified = verify(pruned_live).unwrap();
     for target in TARGETS {
         let err = lower_module(verified.clone(), "pruned_live", target).unwrap_err();

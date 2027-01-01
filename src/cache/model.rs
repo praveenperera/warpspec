@@ -8,7 +8,7 @@ use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
 use warpspec_interp::PackedModel;
 use warpspec_lir::{
     ir::{InitReplay, InitStop, Intern, LayoutId},
-    meta::{Liveness, ModelMeta, Pruned},
+    meta::{Liveness, ModelMeta},
 };
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
@@ -126,23 +126,14 @@ fn is_consistent(meta: &JitMeta, startup: &StartupIdentity) -> bool {
         && (!meta.layout.uses_intern() || meta.intern.is_some())
         && model.inv_eval_error == warpspec_abi::INV_EVAL_ERROR
         && model.inv_overflow == warpspec_abi::INV_OVERFLOW
-        && !model.dropped_checks
-        && !matches!(model.pruned, Pruned::Skipped)
+        && model.checks.verdict().is_ok()
         && model.runtime.is_none()
 }
 
 /// Whether `meta` and the metadata `artifact` carries describe the same model
 fn is_same_model(meta: &JitMeta, artifact: &Artifact) -> bool {
     let (model, image) = (&meta.meta, artifact.model.meta());
-    let codes = model.pruned.codes();
-    let same_pruned_checks = image.pruned_checks == codes.is_some()
-        && codes.is_none_or(|codes| {
-            image.pruned_lowered
-                && image.init_pruned == codes.init
-                && image.pruned_property == codes.property
-                && image.pruned_truncated == codes.truncated
-        });
-    same_pruned_checks
+    image.checks == model.checks
         && image.words as usize == model.words
         && image.check_deadlock == model.check_deadlock
         && image.view == model.view

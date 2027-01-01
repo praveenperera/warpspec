@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::coverage::CheckCoverage;
 use crate::walk::{Node, Walk};
 
 /// An integer type
@@ -1156,6 +1157,7 @@ pub struct FaultSite {
     /// Description attached to the check
     pub label: String,
     /// Source expression identity, when the check has one
+    #[serde(deserialize_with = "Option::deserialize")]
     pub expr: Option<std::num::NonZeroU64>,
 }
 
@@ -1174,17 +1176,16 @@ mod fault_code {
 }
 
 /// What verifying a witness needs when it runs the initial predicate again
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitReplay {
     /// The initial walk is independent of TLC registers
     Independent,
     /// The verifier cannot defer register reads, or independence is unproven
-    #[default]
     LiveRegisters,
 }
 
 /// What the host needs besides the code
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
     /// u64 words per state
@@ -1202,59 +1203,32 @@ pub struct Meta {
     pub symmetry: bool,
     /// Whether the cfg's VIEW fingerprints the states (`fingerprint` hashes the view), so one
     /// fingerprint can stand for several states
-    #[serde(default)]
     pub view: bool,
     /// Initial occurrences the search must replay without consulting the fingerprint table
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// The first error after the initial states already generated
+    #[serde(deserialize_with = "Option::deserialize")]
     pub init_stop: Option<InitStop>,
     /// A compiled pass needs no replay, but a witness must repeat Init
-    #[serde(default)]
     pub init_replay: InitReplay,
     /// Whether `invariants_hold` fails with one code only (the generated model's
     /// `INV_ONE_CODE`), so the lowest code a level reports is the first TLC meets
-    #[serde(default)]
     pub inv_one_code: bool,
     /// Used bits of the one packed word that is each state's own key (the generated model's
     /// `DENSE_KEY_BITS`): its fingerprint mixes the word as it is, so a dense bitmap over the
     /// word holds what a fingerprint table would. 0 for every other model
-    #[serde(default)]
     pub dense_key_bits: u32,
-    /// Whether the lowering left out an INVARIANT or PROPERTY TLC checks, as only a probe's may:
-    /// no verdict comes from the module
-    pub dropped_checks: bool,
-    /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
-    /// A verdict backend must retain these checks
-    pub pruned_checks: bool,
-    /// Whether the module contains those checks: the
-    /// slots' `pruned_<k>`, their [`SinkCall::Pruned`] calls and `init_pruned`
-    #[serde(default)]
-    pub pruned_lowered: bool,
-    /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code
-    /// each as `Sink::pruned` takes it, when the lowering kept the checks
-    #[serde(default)]
-    pub init_pruned: Vec<u32>,
-    /// The place in Init's order of each of `init`'s states, then of each `init_pruned` entry:
-    /// how many initial states Init generated before its state. Empty when they are the
-    /// kept states' own indices with none pruned, and for a model from a generator before it,
-    /// whose kept states come first
-    #[serde(default)]
+    /// Which of the checks TLC makes the code holds
+    pub checks: CheckCoverage,
+    /// The place in Init's order of each of `init`'s states, then of each failing pruned
+    /// state ([`PrunedCodes::init`](crate::coverage::PrunedCodes::init)): how many initial
+    /// states Init generated before its state. Empty when the places are the entries' own
+    /// indices
     pub init_at: Vec<u32>,
     /// Fault sites in Core order, including checks optimized away
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites: Vec<FaultSite>,
     /// Ordered TLC action index per executable slot
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlc_action_ids: Vec<u32>,
-    /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
-    /// property rather than an invariant, when the lowering kept the checks
-    #[serde(default)]
-    pub pruned_property: u32,
-    /// The code of a pruned successor whose sequence its slot cut short, when the lowering
-    /// kept the checks
-    #[serde(default)]
-    pub pruned_truncated: u32,
     /// Whether the model calls the checker's runtime ([`HostFn`]), with `rt_start` replaying
     /// what Init printed and set
     pub runtime: bool,
@@ -1263,18 +1237,16 @@ pub struct Meta {
     pub one_worker: bool,
     /// Whether the search prints with Print or PrintT, so one worker checks in TLC's order;
     /// Init's prints alone, which `rt_start` replays, leave it false
-    #[serde(default)]
     pub prints: bool,
     /// Effects evaluated again when TLC recovers a behavior
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub recovery: Option<RecoveryEffects>,
     /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
-    #[serde(default)]
     pub optimized: bool,
     /// The state layout a counterexample trace decodes this module's states by, for a verdict
     /// module lowered with one: the Rust runner pairs the module with that layout only
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub layout: Option<LayoutId>,
 }
 
@@ -1304,6 +1276,38 @@ impl LayoutId {
 }
 
 impl Meta {
+    /// The metadata of a module with no states, properties or reductions, holding `checks`.
+    /// Everything but `checks` says the module has nothing of the kind, so a lowering sets each
+    /// one it has
+    pub fn empty(checks: CheckCoverage) -> Self {
+        Self {
+            words: 0,
+            init: Vec::new(),
+            init_generated: 0,
+            check_deadlock: false,
+            invariant_names: Vec::new(),
+            inv_eval_error: warpspec_abi::INV_EVAL_ERROR,
+            inv_overflow: warpspec_abi::INV_OVERFLOW,
+            symmetry: false,
+            view: false,
+            unkeyed_init: Vec::new(),
+            init_stop: None,
+            init_replay: InitReplay::LiveRegisters,
+            inv_one_code: false,
+            dense_key_bits: 0,
+            checks,
+            init_at: Vec::new(),
+            sites: Vec::new(),
+            tlc_action_ids: Vec::new(),
+            runtime: false,
+            one_worker: false,
+            prints: false,
+            recovery: None,
+            optimized: false,
+            layout: None,
+        }
+    }
+
     /// Whether the initial VIEW stops the search
     pub fn view_init_error(&self) -> bool {
         self.init_stop == Some(InitStop::View)
@@ -1315,7 +1319,7 @@ impl Meta {
         !self.view
             && !self.init.is_empty()
             && self.init_stop.is_none()
-            && self.init_pruned.is_empty()
+            && (self.checks.pruned_codes()).is_none_or(|codes| codes.init.is_empty())
             && self.init_generated.checked_mul(self.words) == Some(self.init.len() as u64)
     }
 }
@@ -1399,7 +1403,7 @@ pub struct Module {
     /// still writes the safety search
     pub live: Liveness,
     /// How a counterexample trace prints a state CONSTRAINT or ACTION_CONSTRAINT prunes, for a
-    /// module lowered with those checks ([`Meta::pruned_lowered`]): the decoders, or why they
+    /// module lowered with those checks: the decoders, or why they
     /// are outside the subset, which leaves the search's checks intact
     pub pruned_trace: Option<Result<PrunedTrace, String>>,
     /// The interned-value arena the code's [`ExprKind::Arena`] calls reach, for a model whose
@@ -1467,7 +1471,7 @@ pub struct PrunedTrace {
     /// The strings the visitor calls name, by index
     pub strings: Vec<String>,
     /// `init_pruned_var`: the visitor calls that decode variable `i` of the initial state at
-    /// index `j` of [`Meta::init_pruned`], by `(j, i)`
+    /// index `j` of [`PrunedCodes::init`](crate::coverage::PrunedCodes::init), by `(j, i)`
     pub init: Vec<((usize, usize), Vec<VisitOp>)>,
 }
 

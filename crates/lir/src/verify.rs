@@ -1064,7 +1064,7 @@ mod tests {
     #[test]
     fn a_module_that_performs_an_effect_is_refused() {
         let module = |call: Option<HostFn>| {
-            let mut b = ModuleBuilder::new();
+            let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
             b.func("step", Ty::Unit, false, |func| {
                 let mut body = func.body();
                 if let Some(call) = call {
@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn executable_slots_require_an_ordered_action_map() {
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
         builder.add_u64_const("SLOTS", 2).unwrap();
         builder
             .func("instruction", Ty::Unit, false, |f| f.body().ret_unit())

@@ -415,8 +415,8 @@ fn interp_search(m: &Module) -> Found {
         .enumerate()
         .map(|(i, s)| (place(i), Ok(*s)))
         .chain(
-            m.meta
-                .init_pruned
+            (m.meta.checks.pruned_codes())
+                .map_or(&[][..], |codes| &codes.init)
                 .iter()
                 .enumerate()
                 .map(|(j, &code)| (place(kept.len() + j), Err(code))),
@@ -1111,7 +1111,7 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     let Some(Ok(CompiledArtifact::Verdict(m))) = &verdict.compiled else {
         panic!("a verdict module");
     };
-    assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
+    assert!(m.meta.checks.pruned_codes().is_some());
     assert!(m.func("pruned").is_some());
     assert_eq!(both(&verdict).stop.as_deref(), Some("pruned 1"));
 
@@ -1119,7 +1119,10 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(p.meta.pruned_checks && !p.meta.pruned_lowered);
+    assert_eq!(
+        p.meta.checks,
+        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Pruned)
+    );
     assert!(p.func("pruned").is_none());
     let cp = CompiledProbe::compile(p).expect("Cranelift compiles the probe");
     let c = bfs::count(&cp);
@@ -1647,7 +1650,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
     // two of Init's six states are pruned: generated, never kept, and placed in Init's order
     assert_eq!(m.meta.init_generated, 6);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3]);
-    assert!(m.meta.init_pruned.is_empty());
+    assert!(m.meta.checks.pruned_codes().unwrap().init.is_empty());
     assert_eq!(
         both(&ran),
         Found {
@@ -1670,7 +1673,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
         Verdict::Violated { invariant } if invariant == "Inv"
     ));
     let m = verdict(&ran);
-    assert_eq!(m.meta.init_pruned, vec![1]);
+    assert_eq!(m.meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
     assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
     // the counterexample ends at the pruned x = 5, which the decoder gives
@@ -3269,7 +3272,7 @@ fn a_promoted_property_stays_in_the_compiled_invariants() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(!p.meta.dropped_checks);
+    assert!(p.meta.checks.verdict().is_ok());
     let ran = run(
         "watched_verdict",
         WATCHED,
@@ -3299,9 +3302,12 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(p.meta.dropped_checks);
+    assert!(matches!(
+        p.meta.checks,
+        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Configured(_))
+    ));
     // the metadata a GPU search reads keeps the mark, which its search refuses
-    assert!(ModelMeta::new("Watched", p, None).dropped_checks);
+    assert_eq!(ModelMeta::new("Watched", p, None).checks, p.meta.checks);
     assert_eq!(
         warpspec_lir::verify(p.clone().into_module()).err(),
         Some(warpspec_lir::VerifyError::DroppedChecks)

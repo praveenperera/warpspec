@@ -37,7 +37,7 @@ fn pruned_checks_fold_into_the_search() {
     );
     assert!(crate::emit_skipping_pruned_checks(&gpu(&dropped), target).is_ok());
 
-    assert!(m.meta.pruned_lowered && crate::emit(&gpu(&m), target).is_ok());
+    assert!(m.meta.checks.pruned_codes().is_some() && crate::emit(&gpu(&m), target).is_ok());
     let p = ptx(&m);
     let levels = ptx_search(&m, &p, 400, 0, u64::MAX);
     let (st, _) = levels.last().and_then(Clone::clone).expect("a last level");
@@ -51,7 +51,7 @@ fn pruned_checks_fold_into_the_search() {
     );
 
     let mut compared = 0;
-    for (name, m, _) in trace_models().filter(|(_, m, _)| m.meta.pruned_lowered) {
+    for (name, m, _) in trace_models().filter(|(_, m, _)| m.meta.checks.pruned_codes().is_some()) {
         let it = Interp::new(&m).expect("an interpreter");
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
@@ -111,7 +111,7 @@ fn interp_traced<P: Purpose>(m: &Verified<P>, it: &Interp, s: &[u64]) -> Option<
         site: NO_SITE,
         pruned: Vec::new(),
     };
-    let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
+    let (trunc, prop) = super::pruned_flags(&m.meta);
     let (generated, builds) = interp_builds(it, s)?;
     let mut sink_overflow = false;
     let mut stopped = None;
@@ -468,7 +468,7 @@ fn agrees_with_successors(
     if got_gen != want_gen {
         return Err(format!("generated {want_gen} vs {got_gen}"));
     }
-    let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
+    let (trunc, prop) = super::pruned_flags(&m.meta);
     let mut inv: Vec<u32> = rec
         .pruned
         .iter()
@@ -803,7 +803,7 @@ fn cardinality_faults_distinguish_argument_and_size_errors() {
     // verify PTX trace kernels distinguish ModuleError vs EvalError identically to interp
     let cases = [FaultKind::ModuleError, FaultKind::EvalError];
     let mut raw = warpspec_gen::fixtures::width(2).into_module();
-    let mut b = warpspec_lir::build::ModuleBuilder::new();
+    let mut b = warpspec_lir::build::ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     let state_ty = warpspec_lir::ir::Ty::Array(Box::new(warpspec_lir::ir::Ty::Int(Int::U64)), 2);
     let u32t = warpspec_lir::ir::Ty::Int(Int::U32);
     b.func("build", u32t.clone(), false, |f| {
@@ -1013,10 +1013,9 @@ fn wide_fork_module(outcome: BuildOutcome, inv_code: u32, pruned_code: u32) -> V
     let mut m = warpspec_gen::fixtures::width(1).into_module();
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let u32t = Ty::Int(Int::U32);
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     if outcome == BuildOutcome::Constrained {
-        m.meta.pruned_checks = true;
-        m.meta.pruned_lowered = true;
+        m.meta.checks = super::lowered_pruned_checks();
         *b.meta_mut() = m.meta.clone();
         b.func("pruned", u32t.clone(), false, |f| {
             f.param("s", state_ty.clone(), Pass::Ref)?;
@@ -1138,12 +1137,11 @@ fn packed_slots(slots: &[(BuildOutcome, u32)]) -> VerifiedModule {
     };
     let w = slots.len() as u64;
     let mut m = warpspec_gen::fixtures::width(w).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), w);
     let u32t = Ty::Int(Int::U32);
     if slots.iter().any(|&(o, _)| o == BuildOutcome::Constrained) {
-        m.meta.pruned_checks = true;
-        m.meta.pruned_lowered = true;
+        m.meta.checks = super::lowered_pruned_checks();
         *b.meta_mut() = m.meta.clone();
         b.func("pruned", u32t.clone(), false, |f| {
             f.param("s", state_ty.clone(), Pass::Ref)?;
@@ -1256,7 +1254,7 @@ fn trap_reason_fault_codes_round_trip_between_interp_and_ptx() {
     }
     let w = cases.len() as u64;
     let mut m = warpspec_gen::fixtures::width(w).into_module();
-    let mut b = ModuleBuilder::new();
+    let mut b = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), w);
     let u32t = Ty::Int(Int::U32);
     b.func("build", u32t.clone(), false, |f| {
@@ -1525,7 +1523,7 @@ fn trace_kernels_name_a_composition_error_and_an_incomplete_successor() {
     // verify PTX trace kernels preserve COMPOSED_SITE and INCOMPLETE_SITE identically to interp
     let sites = [COMPOSED_SITE, INCOMPLETE_SITE];
     let mut raw = warpspec_gen::fixtures::width(2).into_module();
-    let mut b = warpspec_lir::build::ModuleBuilder::new();
+    let mut b = warpspec_lir::build::ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
     let state_ty = warpspec_lir::ir::Ty::Array(Box::new(warpspec_lir::ir::Ty::Int(Int::U64)), 2);
     let u32t = warpspec_lir::ir::Ty::Int(Int::U32);
     b.func("build", u32t.clone(), false, |f| {
@@ -1638,7 +1636,7 @@ fn no_site_oracle_tracks_post_generation_constraint_traps_without_view() {
         let mut raw = warpspec_gen::fixtures::width(1).into_module();
         let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
         let u32t = Ty::Int(Int::U32);
-        let mut b = ModuleBuilder::new();
+        let mut b = ModuleBuilder::new(warpspec_lir::CheckCoverage::UNPRUNED);
         b.func("build", u32t.clone(), false, |f| {
             f.param("s", state_ty.clone(), Pass::Ref)?;
             let t = f.param("t", state_ty.clone(), Pass::RefMut)?;
@@ -1831,8 +1829,8 @@ fn interp_step(
         if rule == StepRule::Successor && n != 1 {
             return (encoding, 0);
         }
-        let unanswered = (m.meta.pruned_truncated != 0 && code == m.meta.pruned_truncated)
-            || code & m.meta.pruned_property != 0;
+        let (trunc, prop) = super::pruned_flags(&m.meta);
+        let unanswered = (trunc != 0 && code == trunc) || code & prop != 0;
         let err = match code {
             0 => 0,
             _ if !kept && unanswered => ERR_ENCODING,

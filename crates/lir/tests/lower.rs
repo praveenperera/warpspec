@@ -11,7 +11,7 @@ use std::process::Command;
 use fixtures::{gpu, gpu_module, gpu_probe, gpu_probe_module, module};
 use warpspec_gen::pipeline::DeclineReason;
 use warpspec_lir::gpu::Kind;
-use warpspec_lir::meta::{ChecksRefusal, Pruned};
+use warpspec_lir::meta::{CheckCoverage, ChecksRefusal};
 use warpspec_lir::{Dialect, GpuModule, Purpose, Verified, emit};
 
 /// `m` as the GPU emitters take it
@@ -101,11 +101,11 @@ fn pruned_state_checks_lower_for_the_gpu() {
         ("trace_pruned_init", &[1][..]),
         ("lm_c6", &[][..]),
     ] {
-        assert!(module(name).meta.pruned_checks);
+        assert!(module(name).meta.checks.pruned_codes().is_some());
         for d in [Dialect::Msl, Dialect::Cuda] {
             let low = gpu(name, d).expect(name);
-            let Pruned::Checked(codes) = &low.meta().pruned else {
-                panic!("{name} {d:?}: {:?}", low.meta().pruned)
+            let Some(codes) = low.meta().checks.pruned_codes() else {
+                panic!("{name} {d:?}: {:?}", low.meta().checks)
             };
             assert_eq!(codes.init, init, "{name} {d:?}");
             assert_eq!((codes.property, low.meta().cursor_words), (1 << 28, 1));
@@ -116,9 +116,9 @@ fn pruned_state_checks_lower_for_the_gpu() {
         }
     }
     // without a constraint nothing is pruned, and the model lowers as before
-    assert!(!module("trace_diehard").meta.pruned_checks);
+    assert_eq!(module("trace_diehard").meta.checks, CheckCoverage::UNPRUNED);
     let low = gpu("trace_diehard", Dialect::Cuda).expect("lowers");
-    assert_eq!(low.meta().pruned, Pruned::None);
+    assert_eq!(low.meta().checks, CheckCoverage::UNPRUNED);
 
     // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
     // stays off both
@@ -235,7 +235,7 @@ fn every_model_round_trips_through_the_wire_format() {
             let text = warpspec_lir::wire::to_string(&m, &src).unwrap();
             // a reader takes a verdict module, so a probe that left out its pruned checks
             // never reads back
-            let dropped = m.meta.pruned_checks && !m.meta.pruned_lowered;
+            let dropped = m.meta.checks.verdict().is_err();
             match warpspec_lir::wire::from_str(&text, &src) {
                 Err(_) if dropped => refused += 1,
                 Ok(_) if dropped => {

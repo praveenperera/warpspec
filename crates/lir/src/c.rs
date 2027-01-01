@@ -40,7 +40,7 @@ mod module;
 pub use dialect::Dialect;
 
 use crate::gpu::{self, Blocker, Capabilities, IntegerLimit, PrunedCoverage, Reducer};
-use crate::meta::{ModelMeta, Pruned};
+use crate::meta::{CheckCoverage, MissingChecks, ModelMeta, PrunedChecks};
 use crate::verify::{GpuModule, Purpose};
 use module::{FINGERPRINT, emit_text, entry_points};
 
@@ -67,16 +67,22 @@ pub(crate) fn emit_model<P: Purpose>(
     let entries = entry_points(m).map_err(|why| Blocker::construct(d.backend(), why))?;
     let (code, emits_pruned) =
         emit_text(m, d, &entries).map_err(|why| Blocker::construct(d.backend(), why))?;
-    let pruned = match (
-        &meta.pruned,
-        m.shape().is_some_and(|s| s.pruned),
-        emits_pruned,
-    ) {
-        (Pruned::None, false, false) => PrunedCoverage::NotRequired,
-        (Pruned::Skipped, false, false) => PrunedCoverage::Skipped,
+    let compiled = m.shape().is_some_and(|s| s.pruned);
+    let pruned = match &meta.checks {
         // initialization can prune states even when every successor is kept
-        (Pruned::Checked(_), true, _) => PrunedCoverage::Checked,
-        _ => return Err(Blocker::pruned_checks(d.backend())),
+        CheckCoverage::Complete(PrunedChecks::Lowered(_)) if compiled => PrunedCoverage::Checked,
+        CheckCoverage::Complete(PrunedChecks::NotNeeded) if !compiled && !emits_pruned => {
+            PrunedCoverage::NotRequired
+        }
+        CheckCoverage::Incomplete(MissingChecks::Pruned) if !compiled && !emits_pruned => {
+            PrunedCoverage::Skipped
+        }
+        CheckCoverage::Complete(PrunedChecks::NotNeeded | PrunedChecks::Lowered(_))
+        | CheckCoverage::Incomplete(
+            MissingChecks::Pruned
+            | MissingChecks::Configured(_)
+            | MissingChecks::ConfiguredAndPruned,
+        ) => return Err(Blocker::pruned_checks(d.backend())),
     };
     let capabilities = Capabilities {
         entries,

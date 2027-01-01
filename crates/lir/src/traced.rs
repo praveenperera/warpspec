@@ -263,8 +263,7 @@ impl SlotShape {
             }
         }
         let pruned = TraceSlots::from_model(
-            m.meta.pruned_checks,
-            m.meta.pruned_lowered,
+            m.meta.checks.pruned_codes().is_some(),
             m.func("pruned").is_some(),
         )
         .map_err(|e| module(e.into()))?

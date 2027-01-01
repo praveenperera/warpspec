@@ -465,7 +465,7 @@ impl TracedModel {
         // only a pruned code asked for runs `pruned`
         let which = match pruned_code {
             Some(_) if self.shape.pruned => TraceWalk::Full,
-            _ => TraceWalk::Builds,
+            Some(_) | None => TraceWalk::Builds,
         };
         let mut found = None;
         self.walk(which, s, &mut |ev| {

@@ -541,7 +541,7 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         let m = meta(&pkg);
         let lowered = &pkg.lir().unwrap().meta;
         assert_eq!(lowered.init_at, [1, 3, 2]);
-        assert_eq!(lowered.init_pruned, [1]);
+        assert_eq!(lowered.checks.pruned_codes().unwrap().init, [1]);
         if !target.is_gpu() {
             use warpspec_abi::wire::claim::UnkeyedInit;
             assert_eq!(

@@ -369,10 +369,7 @@ fn init_stmts(stmts: &[Stmt], p: &mut Temps) -> Step {
             } => {
                 p.insert(*dst, value(p, v)?);
             }
-            Stmt::Let { .. }
-            | Stmt::If { .. }
-            | Stmt::Fold { .. }
-            | Stmt::Witness { .. } => {
+            Stmt::Let { .. } | Stmt::If { .. } | Stmt::Fold { .. } | Stmt::Witness { .. } => {
                 return Err(dynamic_init());
             }
             Stmt::Check { cond, site } => {

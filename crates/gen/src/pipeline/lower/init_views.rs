@@ -4,6 +4,7 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Pass};
+use warpspec_lir::{CheckCoverage, MissingChecks};
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
@@ -17,6 +18,10 @@ use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role, ViewKey, ViewShape};
 use super::{
     U32, arena, check_arena_sink, init, intern_spec, live, symmetry, unsupported, words_ty,
 };
+
+/// These modules answer one question at compile time and are never a runner's, so no verdict may
+/// come from them
+const SCRATCH: CheckCoverage = CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned);
 
 /// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
 /// schema gives it, or none without a VIEW
@@ -73,7 +78,7 @@ pub(in crate::pipeline) fn initial_views(
     init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), ControlledError> {
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
     l.declare(&mut out)?;
     if let Some(group) = l.symmetry {
         symmetry::canon(&mut out, l, group, words)?;
@@ -183,7 +188,7 @@ pub(in crate::pipeline) fn initial_pruned(
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
     l.declare(&mut out)?;
     invariants_fn(&mut out, l, program, words)?;
     let properties = program.live.iter().flat_map(|l| l.init_properties());

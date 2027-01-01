@@ -116,7 +116,8 @@ impl From<ChecksRefusal> for Metadata {
             ChecksRefusal::Init(e) => Self::Init(e),
             ChecksRefusal::SkippedPruned
             | ChecksRefusal::DroppedChecks
-            | ChecksRefusal::MissingLiveness(_)
+            | ChecksRefusal::NoLiveness
+            | ChecksRefusal::UnsupportedLiveness(_)
             | ChecksRefusal::PrunedLiveness
             | ChecksRefusal::SymmetryLiveness
             | ChecksRefusal::ViewLiveness

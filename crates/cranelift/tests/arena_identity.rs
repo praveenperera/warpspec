@@ -6,6 +6,7 @@ use warpspec_intern::gm::{FAILED, SeedOp, encode_seed, seed_op};
 use warpspec_intern::{
     ArenaConfig, Handle, InternArena, ResourceStop, RestoreError, RtError, Unanswered,
 };
+use warpspec_lir::CheckCoverage;
 use warpspec_lir::build::{ModuleBuilder, StagedVal as V};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, Pass, Ty};
@@ -48,7 +49,7 @@ fn compile(i: Intern, config: ArenaConfig) -> CompiledModel {
         arena: Some(Arena::with_config(&i, config)),
         runtime: None,
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.set_init(1, vec![0], 1).set_intern(i);
     let word = Ty::Int(Int::U64);
     for (name, ret) in [

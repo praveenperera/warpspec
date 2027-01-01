@@ -132,16 +132,13 @@ impl BuildOutcome {
 }
 
 impl TraceSlots {
-    /// Parse the lowered interface before a trace adapter emits or executes a walk
-    pub const fn from_model(
-        checks: bool,
-        lowered: bool,
-        callback: bool,
-    ) -> Result<Self, &'static str> {
-        match (checks && lowered, callback) {
+    /// Parse the lowered interface before a trace adapter emits or executes a walk: whether the
+    /// module has its checks on pruned states, and the callback that makes them
+    pub const fn from_model(checked: bool, callback: bool) -> Result<Self, &'static str> {
+        match (checked, callback) {
+            (true, true) => Ok(Self::WithPruned),
             (true, false) => Err("trace recovery needs the missing pruned successor callback"),
-            (_, true) if lowered => Ok(Self::WithPruned),
-            _ => Ok(Self::Kept),
+            (false, true | false) => Ok(Self::Kept),
         }
     }
 
@@ -1906,14 +1903,11 @@ mod tests {
     #[test]
     fn a_lowered_check_needs_its_callback() {
         assert_eq!(
-            TraceSlots::from_model(true, true, true),
+            TraceSlots::from_model(true, true),
             Ok(TraceSlots::WithPruned)
         );
-        assert!(TraceSlots::from_model(true, true, false).is_err());
-        assert_eq!(
-            TraceSlots::from_model(false, false, false),
-            Ok(TraceSlots::Kept)
-        );
+        assert!(TraceSlots::from_model(true, false).is_err());
+        assert_eq!(TraceSlots::from_model(false, false), Ok(TraceSlots::Kept));
     }
 
     #[test]

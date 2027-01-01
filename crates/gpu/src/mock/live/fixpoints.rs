@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use warpspec_lir::meta::{Check, Fair, InitItem, LiveMeta, ModelMeta, Node, Pruned};
+use warpspec_lir::meta::{
+    Check, CheckCoverage, Fair, InitItem, LiveMeta, MissingChecks, ModelMeta, Node, PrunedChecks,
+};
 
 use super::super::base_meta;
 use super::MockLiveModel;
@@ -131,11 +133,11 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     // a model without a check TLC makes never reaches the recording
     for unchecked in [
         ModelMeta {
-            dropped_checks: true,
+            checks: CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded)),
             ..meta.clone()
         },
         ModelMeta {
-            pruned: Pruned::Skipped,
+            checks: CheckCoverage::Incomplete(MissingChecks::Pruned),
             ..meta.clone()
         },
     ] {

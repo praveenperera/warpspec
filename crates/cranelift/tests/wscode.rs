@@ -18,6 +18,7 @@ use source::module;
 use warpspec_cranelift::bfs::{Counts, ProbeCounts, ProbeEnd};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{ModelImage, StateBuf};
+use warpspec_lir::CheckCoverage;
 
 #[test]
 fn a_loaded_file_searches_as_the_compiled_model() {
@@ -122,7 +123,7 @@ fn private_recursion_keeps_the_arena_and_sink_after_loading() {
         build::{ModuleBuilder, StagedArg as A, StagedVal as V},
         ir::{ArenaFn, Int, Pass, Ty},
     };
-    let mut m = ModuleBuilder::new();
+    let mut m = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     m.set_init(1, vec![0], 1).set_intern(Default::default());
     let word = Ty::Int(Int::U64);
     let count = Ty::Int(Int::U32);

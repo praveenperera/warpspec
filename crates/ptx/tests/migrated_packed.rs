@@ -18,7 +18,7 @@ fn pruned_action_properties_cannot_use_the_invariant_only_trace() {
             ChecksRefusal::PrunedLiveness
         )))
     ));
-    assert!(!policies.probe.unwrap().meta.pruned_lowered);
+    assert!(policies.probe.unwrap().meta.checks.pruned_codes().is_none());
 }
 
 #[test]
@@ -26,7 +26,7 @@ fn packed_walk_emits_search_and_simulation_kernels() {
     let (m, probe) = packed::pair(5, 3);
     assert_eq!(m.meta.words, 1);
     assert_eq!(m.meta.init, [0]);
-    assert!(m.meta.pruned_lowered && !probe.meta.pruned_lowered);
+    assert!(m.meta.checks.pruned_codes().is_some() && probe.meta.checks.pruned_codes().is_none());
     let gpu = GpuModule::try_from(m).unwrap();
     let target = Target::new(89).unwrap();
     let search = emit(&gpu, target).unwrap();
