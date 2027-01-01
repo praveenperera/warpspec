@@ -69,12 +69,20 @@ impl Guard {
                 let i = division.int;
                 let t = d.int(i)?;
                 let ty = Ty::Int(i);
-                let mut bad = d.equal(&ty, "b", &d.lit(i, 0)?);
-                if division.can_overflow() {
-                    let minus_one = d.equal(&ty, "b", &d.lit(i, -1)?);
-                    let min = d.equal(&ty, "a", &d.lit(i, i.min())?);
-                    bad = format!("{bad} || ({minus_one} && {min})");
-                }
+                let bad = division
+                    .trap_tests()
+                    .map(|test| {
+                        let divisor = d.equal(&ty, "b", &d.lit(i, test.divisor)?);
+                        Ok(match test.dividend {
+                            Some(x) => {
+                                let dividend = d.equal(&ty, "a", &d.lit(i, x)?);
+                                format!("({divisor} && {dividend})")
+                            }
+                            None => divisor,
+                        })
+                    })
+                    .collect::<R<Vec<_>>>()?
+                    .join(" || ");
                 let value = match division.op {
                     DivisionOp::Div => "a / b",
                     DivisionOp::Rem => "a % b",

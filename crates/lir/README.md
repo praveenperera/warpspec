@@ -54,7 +54,7 @@ Each rule below has one owner. Read it there and do not restate it in a backend:
 
 | Rule | Owner | Tests |
 | --- | --- | --- |
-| Which operation traps, what proves it cannot, and the value otherwise | `src/analysis/arith.rs`: `Division`, `Shift`, `Bounds`, `may_trap` | `tests/trap_parity.rs`, `tests/support/trap_cases.rs` |
+| Which operation traps, what proves it cannot, and the value otherwise | `src/analysis/arith.rs`: `Division`, `Shift`, `Bounds`, `may_trap` | `src/analysis/arith/vectors.rs`, `tests/trap_parity.rs`, `tests/support/trap_cases.rs` |
 | The order and kinds of trace events | `src/traced.rs`: `walks`, `Event`, `SlotShape` | `tests/trace_walks.rs` |
 | What metadata may refer to | `src/verify/checked.rs`: `CheckedMeta`, `MetaFault` | `tests/checked_meta.rs` |
 | The runner's entry points and check order | `src/verify/runner.rs` | `tests/verify.rs` |
@@ -63,11 +63,16 @@ Each rule below has one owner. Read it there and do not restate it in a backend:
 | Visiting every statement, expression and place | `src/walk.rs`: `Walk`, `Node` | unit tests in `src/walk.rs` |
 | What a GPU entry point needs | `src/gpu.rs`: `Capabilities` | `tests/gpu_contract.rs` |
 
-For example, `Division::of_binary` decides whether `/` needs a check. `interp`
-computes with `Division::apply`, `c` calls the helper from `guard.rs` unless
-`Division::proven_by` holds, `rust_emit` then calls Rust's own panicking operator,
-and `opt` keeps any expression for which `may_trap` is true. Cranelift and PTX emit their own trap
-instructions, and `trap_cases.rs` holds every backend to the same answers.
+For example, `Division::of_binary` decides whether `/` is a division, and
+`Division::trap_tests` lists the operands it traps on. `interp` and Cranelift's
+128-bit helper compute with `Division::apply`. Cranelift, PTX and the helpers in
+`guard.rs` emit one check for each of those tests, except where Cranelift's own
+instruction traps (`instruction_traps` in `crates/cranelift/src/lower.rs`). `c`
+skips the helper when `Division::proven_by` holds, `rust_emit` calls Rust's own
+panicking operator unless it does, and `opt` keeps any expression for which
+`may_trap` is true. `src/analysis/arith/vectors.rs` compares the rules with the
+proven results in `formal/vectors/lir-arithmetic.json`, and `trap_cases.rs` holds
+every backend to the same answers.
 
 ## Walking a module
 
@@ -158,6 +163,8 @@ module. It does not recover code from source text.
 Run `cargo test --locked -p warpspec-lir` for builder, interpreter, optimizer,
 wire and emitter checks. The differential tests compare typed programs with
 independent native Rust functions and host builds of both GPU dialects.
+`tests/diff_fuzz/traces.rs` compares the trace walks' events and order across the
+interpreter, the optimizer, generated Rust and both dialects.
 `tests/support/trap_cases.rs` is the catalog of calls that must trap, beside
 neighbors that must not, which the tests of every backend run.
 

@@ -11,6 +11,8 @@
 
 use std::collections::BTreeSet;
 
+use warpspec_lir::analysis::{Division, DivisionOp};
+
 use crate::isa::{Body, Carry, Class, Cmp, Function, Inst, It, Kind, Op1, Op2, PLogic, Reg, Src};
 
 /// A 128-bit integer's halves, each a 64-bit register
@@ -227,10 +229,14 @@ pub(crate) fn shr(b: &mut Body, signed: bool, x: Wide, n: Src) -> Wide {
     }
 }
 
-/// Whether `x` is zero
-fn is_zero(b: &mut Body, x: Wide) -> Reg {
-    let or = b.op2(Op2::Or, It::U64, x.lo, x.hi);
-    b.setp(Cmp::Eq, It::U64, or, 0u64)
+/// Whether `x` holds the bits of `v`
+fn equals(b: &mut Body, x: Wide, v: i128) -> Reg {
+    if v == 0 {
+        let or = b.op2(Op2::Or, It::U64, x.lo, x.hi);
+        return b.setp(Cmp::Eq, It::U64, or, 0u64);
+    }
+    let v = imm(b, v as u128);
+    cmp(b, Cmp::Eq, false, x, v)
 }
 
 /// `x c y`, a predicate, ordered as signed or unsigned 128-bit values
@@ -312,51 +318,53 @@ pub(crate) fn ctz(b: &mut Body, x: Wide) -> Reg {
     b.selp(It::U32, h, l, z)
 }
 
-/// Division or remainder, truncating or Euclidean, of 128-bit values; a zero divisor and
-/// `MIN / -1` trap where Rust panics. The quotient and remainder come from a helper function,
-/// added to `helpers` for the module to write
+/// `x` by `y`, trapping on what [`Division::trap_tests`] gives. The quotient and remainder come
+/// from a helper function, added to `helpers` for the module to write
 pub(crate) fn divide(
     b: &mut Body,
     helpers: &mut BTreeSet<Helper>,
-    signed: bool,
-    rem: bool,
-    euclid: bool,
+    division: Division,
     x: Wide,
     y: Wide,
 ) -> Wide {
-    let zero = is_zero(b, y);
-    b.push(Inst::TrapIf { p: zero });
+    for test in division.trap_tests() {
+        let dividend = test.dividend.map(|dividend| equals(b, x, dividend));
+        let divisor = equals(b, y, test.divisor);
+        let p = match dividend {
+            Some(dividend) => b.plogic(PLogic::And, dividend, divisor),
+            None => divisor,
+        };
+        b.push(Inst::TrapIf { p });
+    }
+    let signed = division.int.signed();
     helpers.insert(Helper::DivmodU128);
     let f = if signed {
-        let min = imm(b, 1u128 << 127);
-        let at_min = cmp(b, Cmp::Eq, false, x, min);
-        let m1 = imm(b, u128::MAX);
-        let by_m1 = cmp(b, Cmp::Eq, false, y, m1);
-        let ov = b.plogic(PLogic::And, at_min, by_m1);
-        b.push(Inst::TrapIf { p: ov });
         helpers.insert(Helper::DivmodI128);
         Helper::DivmodI128
     } else {
         Helper::DivmodU128
     };
     let (q, r) = call_divmod(b, f, x, y);
-    if !(signed && euclid) {
-        return if rem { r } else { q };
-    }
-    let neg_r = negative(b, r);
-    if rem {
-        // r < 0: r + |y|, which wraps for |MIN| as Rust's does
-        let ay = abs(b, y);
-        let fixed = add(b, r, ay);
-        select(b, neg_r, fixed, r)
-    } else {
-        // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
-        let yneg = negative(b, y);
-        let one = imm(b, 1);
-        let minus_one = imm(b, u128::MAX);
-        let correction = select(b, yneg, one, minus_one);
-        let adj = add(b, q, correction);
-        select(b, neg_r, adj, q)
+    match (division.op, signed) {
+        (DivisionOp::Div, _) | (DivisionOp::DivEuclid, false) => q,
+        (DivisionOp::Rem, _) | (DivisionOp::RemEuclid, false) => r,
+        (DivisionOp::DivEuclid, true) => {
+            // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
+            let neg_r = negative(b, r);
+            let yneg = negative(b, y);
+            let one = imm(b, 1);
+            let minus_one = imm(b, u128::MAX);
+            let correction = select(b, yneg, one, minus_one);
+            let adj = add(b, q, correction);
+            select(b, neg_r, adj, q)
+        }
+        (DivisionOp::RemEuclid, true) => {
+            // r < 0: r + |y|, which wraps for |MIN| as Rust's does
+            let neg_r = negative(b, r);
+            let ay = abs(b, y);
+            let fixed = add(b, r, ay);
+            select(b, neg_r, fixed, r)
+        }
     }
 }
 

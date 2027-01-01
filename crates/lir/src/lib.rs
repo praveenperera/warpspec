@@ -22,6 +22,7 @@ pub mod verify;
 mod walk;
 pub mod wire;
 
+pub use analysis::Division;
 pub use c::{Dialect, emit};
 pub use cpu::{CpuLowered, lower_cpu_module};
 pub use gpu::Blocker;

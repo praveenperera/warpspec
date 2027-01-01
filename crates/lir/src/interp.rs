@@ -1263,13 +1263,7 @@ fn compare(a: &Value, b: &Value) -> R<std::cmp::Ordering> {
 
 impl From<Trap> for Error {
     fn from(trap: Trap) -> Self {
-        Self::Panic(
-            match trap {
-                Trap::DivideByZero => "attempt to divide by zero",
-                Trap::DivideOverflow => "attempt to divide with overflow",
-            }
-            .into(),
-        )
+        Self::Panic(trap.to_string())
     }
 }
 
