@@ -6,9 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use warpspec_sema::binding::{LookupSite, Meaning, Source};
-use warpspec_sema::evaluation::{Constructor, DefinitionSlot};
-use warpspec_sema::hir::{BuiltinId, ConstId, Expr, ExprId, ExprKind, OpDef, OpId};
-use warpspec_sema::overrides::BagCheck;
+use warpspec_sema::evaluation::DefinitionSlot;
+use warpspec_sema::hir::{ConstId, Expr, ExprId, OpDef, OpId};
 use warpspec_sema::plan::{
     CfgOp, ConfigError, ConfigFault, ConstantSubstitution, DefinitionSite, Destination, ModuleWalk,
     StartupError, StartupPlan, StartupStep, SubstituteFailure,
@@ -18,115 +17,21 @@ use warpspec_sema::resolve::AppliedParameters;
 use warpspec_syntax::cfg::Config;
 use warpspec_syntax::lower::Ast;
 
-use super::super::effects::{
-    is_draw_bi, op_effects, op_makes_strings, op_repeat_shows, op_unevaluated, ops_reaching,
-    ops_reaching_expr,
-};
 use super::super::possible::{POSSIBLE_MODULE, PossibleChecks, ProgramCheck};
 use super::super::program::{InitSource, PropPart, SpecConstant, SpecEntry};
 use super::super::{L, Loader, Options, locations, unsupported, view};
 use super::checks::Checked;
 use super::index::Substitution;
+use super::placement::{Again, Placement, Recomputed, StartupFacts};
 use crate::constraints::WrittenConstraints;
 use crate::eval::CachePlan;
-use crate::reach::Reached;
-use crate::value::holds_unsorted;
-
-/// A bound that needs no early evaluation, including a named enumeration or interval
-fn listed_bound<'a>(mut set: &'a Expr, ops: &'a [OpDef]) -> bool {
-    for _ in 0..=ops.len() {
-        let ExprKind::Call(id, args) = &set.kind else {
-            return Constructor::listed_bound(set);
-        };
-        let op = &ops[id.index()];
-        if !args.is_empty() || op.recursive || op.rec_fn {
-            return false;
-        }
-        set = &op.body;
-    }
-    false
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum FunctionUse {
-    #[default]
-    Unseen,
-    KeysOnly,
-    Escapes,
-}
-
-impl FunctionUse {
-    fn record(e: &Expr, uses: &mut [Self]) {
-        match &e.kind {
-            ExprKind::App(target, keys)
-                if let ExprKind::Call(id, args) = &target.kind
-                    && args.is_empty() =>
-            {
-                if uses[id.index()] == Self::Unseen {
-                    uses[id.index()] = Self::KeysOnly;
-                }
-                for key in keys {
-                    Self::record(key, uses);
-                }
-            }
-            _ => {
-                if let ExprKind::Call(id, _) | ExprKind::OpRef(id) = e.kind {
-                    uses[id.index()] = Self::Escapes;
-                }
-                e.each_child(&mut |child| Self::record(child, uses));
-            }
-        }
-    }
-}
-
-/// Definitions that can create or observe a shared lambda before search
-fn shared_functions(ops: &[OpDef], uses: &[FunctionUse]) -> Vec<bool> {
-    // for Make(S) == [x \in S |-> ...], classify the actual S at each call
-    let mut parameters = HashMap::new();
-    let mut constructors = HashSet::new();
-    for (index, op) in ops.iter().enumerate() {
-        if uses[index] == FunctionUse::KeysOnly
-            && op.constant
-            && !op.startup_reads_state
-            && op.params.is_empty()
-            && matches!(op.body.kind, ExprKind::FuncCons(..))
-        {
-            // Application alone needs the bound and entry, not a shared graph.
-            // Keep walking both: nested functions may escape as return values.
-            constructors.insert(op.body.id());
-        }
-        // the Java method lists its result, so the source constructor never makes a lambda
-        if let ExprKind::Builtin(BuiltinId::BagMethod(BagCheck::Set), args) = &op.body.kind {
-            constructors.insert(args.last().expect("Bags source body").id());
-        }
-        if let ExprKind::FuncCons(binds, _) = &op.body.kind
-            && let [bind] = binds.as_slice()
-            && let ExprKind::Local(slot) = bind.set.kind
-            && slot.depth == 0
-            && op.params.get(slot.idx as usize) == Some(&0)
-        {
-            constructors.insert(op.body.id());
-            parameters.insert(OpId::from_index(index), slot.idx as usize);
-        }
-    }
-    // the walk still visits constructor bodies and every actual, including nested lambdas
-    ops_reaching_expr(ops, |e| match &e.kind {
-        ExprKind::FuncCons(binds, _) => {
-            !constructors.contains(&e.id()) && binds.iter().any(|b| !listed_bound(&b.set, ops))
-        }
-        ExprKind::Call(id, args) => parameters
-            .get(id)
-            .is_some_and(|&index| args.get(index).is_none_or(|set| !listed_bound(set, ops))),
-        ExprKind::OpRef(id) => parameters.contains_key(id),
-        _ => false,
-    })
-}
+use crate::reach::ActiveCode;
 
 struct StartupDefinitions<'a> {
     orig_index: &'a HashMap<String, OpId>,
     ops: &'a [OpDef],
     copies: &'a [Substitution],
-    uses: &'a [FunctionUse],
+    facts: &'a StartupFacts,
 }
 
 /// What TLC's startup computes in a definition's place ([`Loader::startup_target`])
@@ -229,7 +134,7 @@ impl<'a> Checked<'a> {
             notes,
         } = self;
 
-        let checked: Vec<&Expr> = init
+        let checks: Vec<&Expr> = init
             .iter()
             .chain(&next)
             .chain(&view)
@@ -241,78 +146,40 @@ impl<'a> Checked<'a> {
             .chain(constraints.state.lowered())
             .chain(constraints.action.lowered())
             .collect();
-        let named: Vec<OpId> = copies
+        let roots: Vec<OpId> = copies
             .iter()
             .map(|copy| copy.of)
             .chain(finalizer_roots.iter().copied())
-            .chain(command_checks.iter().filter_map(ProgramCheck::op))
-            .chain(possible_checks.iter().map(|possible| possible.check))
-            .chain(alias.iter().chain(&postconditions).filter_map(CfgOp::op))
             .collect();
-        // a definition that reads the state runs only where a check uses it, so one no check
-        // reaches never sees a function another definition builds
-        let runs_at_startup = |op: &&OpDef| {
-            op.constant
-                || op.recursive
-                || op.rec_fn
-                || op.startup_reads_state
-                || op.startup.keeps_value()
-                || op.startup.keeps_domain()
-        };
-        let reached = Reached::by_bodies(
-            &ops,
-            ops.iter()
-                .filter(runs_at_startup)
-                .map(|op| &op.body)
-                .chain(named.iter().map(|id| &ops[id.index()].body))
-                .chain(checked.iter().copied()),
+        let facts = StartupFacts::of(
+            &ActiveCode::of(&ops, checks, &roots),
+            &loader.const_table,
+            &loader.interner,
+            opts.seed.is_some(),
         );
-        let mut uses = vec![FunctionUse::Unseen; ops.len()];
-        for (index, op) in ops.iter().enumerate() {
-            if runs_at_startup(&op)
-                || reached.holds(index)
-                || named.iter().any(|id| id.index() == index)
-            {
-                FunctionUse::record(&op.body, &mut uses);
-            }
-        }
-        for e in checked {
-            FunctionUse::record(e, &mut uses);
-        }
-        for id in named {
-            uses[id.index()] = FunctionUse::Escapes;
-        }
         let walk = fields.ordered(ops.len(), alias.iter().chain(&postconditions));
         let startup = loader.startup(
             StartupDefinitions {
                 orig_index: &orig_index,
                 ops: &ops,
                 copies: &copies,
-                uses: &uses,
+                facts: &facts,
             },
             walk,
-            &assumes,
             opts.seed.is_some(),
         )?;
         // TLC keeps the value of a definition reaching an effect only from the step of startup
         // that computes it, so one startup never computes is computed at each use instead of
         // holding the value its first use after startup gives
-        let effects = op_effects(&ops);
-        for (id, op) in ops.iter_mut().enumerate() {
-            if op.startup.keeps_value()
-                && effects[id]
-                && !startup.storage.is_eager(OpId::from_index(id))
-            {
+        for (i, op) in ops.iter_mut().enumerate() {
+            let id = OpId::from_index(i);
+            if op.startup.keeps_value() && facts.has_effect(id) && !startup.storage.is_eager(id) {
                 op.startup = warpspec_sema::evaluation::Startup::PerUse;
             }
         }
         // TLC computes a cfg substitution's definition once for it, then each definition
         // of each module in its own order, so a write happens once more, or in another
         // order, than the root module's order tier 0 follows
-        let writes = ops_reaching(
-            &ops,
-            |bi| matches!(bi, BuiltinId::Java(j) if j.id().changes_files()),
-        );
         if let Some(root) = loader.modules.last() {
             for step in &startup.steps {
                 let id = match step {
@@ -321,7 +188,7 @@ impl<'a> Checked<'a> {
                     _ => continue,
                 };
                 let (om, on) = &loader.origins[id.index()];
-                if writes[id.index()] && *om != root.name {
+                if facts.writes_file(id) && *om != root.name {
                     return Err(unsupported(format!(
                         "{om}!{on}, a definition of another module than the root that writes a file at startup, which TLC computes in an order the interpreter does not reproduce"
                     )));
@@ -339,7 +206,7 @@ impl<'a> Checked<'a> {
         scoped.sort_unstable_by_key(|(id, _)| id.index());
         for (replaced, meaning) in scoped {
             let by = match meaning {
-                Meaning::Written(w) => loader.invocation(w),
+                Meaning::Written(w) => Some(loader.written_ops[&w].ordinary),
                 Meaning::Native(java) => loader.native_definition_named(java),
                 Meaning::Own(_)
                 | Meaning::Value(_)
@@ -347,26 +214,30 @@ impl<'a> Checked<'a> {
                 | Meaning::Variable(_)
                 | Meaning::Absent => None,
             };
-            if let Some(id) = by
-                && writes[id.index()]
-            {
-                let (m, x) = &loader.origins[replaced.index()];
-                let by = &loader.defs[id.index()].name;
-                return Err(unsupported(format!(
-                    "the cfg's {x} <-[{m}] {by}, where {by} writes a file, which TLC computes at startup in the replaced body's place as well as for the definition"
-                )));
+            let Some(id) = by else { continue };
+            match facts.recomputed(id, Again::ReplacedDefinition) {
+                Recomputed::Never | Recomputed::Silently | Recomputed::Visibly => {}
+                Recomputed::WritesFile => {
+                    let (m, x) = &loader.origins[replaced.index()];
+                    let by = &loader.defs[id.index()].name;
+                    return Err(unsupported(format!(
+                        "the cfg's {x} <-[{m}] {by}, where {by} writes a file, which TLC computes at startup in the replaced body's place as well as for the definition"
+                    )));
+                }
             }
         }
         if let Some(n) = &cfg.symmetry
-            && loader
-                .index
-                .get(&n.name)
-                .is_some_and(|&id| writes[id.index()])
+            && let Some(&id) = loader.index.get(&n.name)
         {
-            return Err(unsupported(format!(
-                "the SYMMETRY {}, which writes a file, and which TLC computes again for the symmetry after startup",
-                n.name
-            )));
+            match facts.recomputed(id, Again::Symmetry) {
+                Recomputed::Never | Recomputed::Silently | Recomputed::Visibly => {}
+                Recomputed::WritesFile => {
+                    return Err(unsupported(format!(
+                        "the SYMMETRY {}, which writes a file, and which TLC computes again for the symmetry after startup",
+                        n.name
+                    )));
+                }
+            }
         }
 
         Ok(Scheduled {
@@ -436,57 +307,35 @@ impl Loader<'_> {
     /// table of names, which neither the spec nor the cfg sets, so two of a module's that
     /// print, set a register or make a string are refused, as their order shows. It computes
     /// one for a constant an extended module declares again for each module extending it, so
-    /// one that shows when computed again there is refused too ([`op_repeat_shows`]): one
-    /// that only reads files a spec that never changes one (`assumes` being its ASSUMEs)
-    /// reads gives the same value each time, and tier 0 computes it once
+    /// one that shows when computed again there is refused too ([`StartupFacts::recomputed`]):
+    /// one that only reads files nothing that runs may change gives the same value each time, and
+    /// tier 0 computes it once
     fn startup(
         &self,
         definitions: StartupDefinitions<'_>,
         mut walk: ModuleWalk,
-        assumes: &[(String, Expr)],
         seeded: bool,
     ) -> L<StartupPlan> {
         let StartupDefinitions {
             orig_index,
             ops,
             copies,
-            uses,
+            facts,
         } = definitions;
-        let effects = op_effects(ops);
-        let makes_strings = op_makes_strings(ops, &self.interner);
-        let repeat_shows = op_repeat_shows(ops, assumes, seeded, &makes_strings);
-        let shows = |id: OpId| effects[id.index()] || makes_strings[id.index()];
-        // a definition that draws is computed in its place too, as the search refuses a draw
-        let draws = ops_reaching(ops, is_draw_bi);
-        // a constant can retain a lambda or observe it before another definition converts
-        // it. Settle both in declaration order, before a worker can copy a pending fold
-        let functions = shared_functions(ops, uses);
-        // a cfg value TLC has yet to sort is sorted by the first definition to read its
-        // order, used or not
-        let unsorted: Vec<bool> = self.const_table.iter().map(holds_unsorted).collect();
-        let sorts = ops_reaching_expr(
-            ops,
-            |e| matches!(e.kind, ExprKind::Const(c) if unsorted[c.index()]),
-        );
-        // a LET INSTANCE includes unused operator bodies. Run the definition at its
-        // scheduled site and refuse only if evaluation actually reaches one
-        let unevaluated = op_unevaluated(ops);
         let mut at = 0usize;
         // a replaced definition another module wrote runs its replacement once more at
         // startup, in that module's place, which the interpreter does not follow
-        if let Some((name, module, by)) = self
-            .plan
-            .replaced_outside_root()
-            .map(|(n, m, w)| (n, m, self.written_ops[&w].ordinary))
-            .find(|&(_, _, by)| {
-                let startup = ops[by.index()].startup;
-                repeat_shows[by.index()] && (startup.keeps_value() || startup.keeps_domain())
-            })
-        {
-            return Err(unsupported(format!(
-                "the cfg replaces {name}, which {module} defines, by {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, and which TLC computes once more at startup for {module}",
-                ops[by.index()].name
-            )));
+        for (name, module, w) in self.plan.replaced_outside_root() {
+            let by = self.written_ops[&w].ordinary;
+            match facts.recomputed(by, Again::ReplacedDefinition) {
+                Recomputed::Never | Recomputed::Silently => {}
+                Recomputed::Visibly | Recomputed::WritesFile => {
+                    return Err(unsupported(format!(
+                        "the cfg replaces {name}, which {module} defines, by {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, and which TLC computes once more at startup for {module}",
+                        ops[by.index()].name
+                    )));
+                }
+            }
         }
         let root = self.modules.len().saturating_sub(1);
         let mut visits: Vec<_> = self.modules.iter().enumerate().collect();
@@ -530,7 +379,7 @@ impl Loader<'_> {
             let subs: Vec<&Substitution> = copies.iter().filter(|c| c.module == m.name).collect();
             if let [a, b, ..] = subs
                 .iter()
-                .filter(|c| shows(c.of))
+                .filter(|c| facts.order_shows(c.of))
                 .collect::<Vec<_>>()
                 .as_slice()
             {
@@ -551,11 +400,16 @@ impl Loader<'_> {
                 if arity != 0 {
                     continue;
                 }
-                if mi != root && repeat_shows[c.of.index()] {
-                    return Err(unsupported(format!(
-                        "the cfg substitutes {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, for the constant {} of the extended module {}, which TLC computes again for each module extending it",
-                        c.by, c.constant, m.name
-                    )));
+                if mi != root {
+                    match facts.recomputed(c.of, Again::SubstitutedConstant) {
+                        Recomputed::Never | Recomputed::Silently => {}
+                        Recomputed::Visibly | Recomputed::WritesFile => {
+                            return Err(unsupported(format!(
+                                "the cfg substitutes {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, for the constant {} of the extended module {}, which TLC computes again for each module extending it",
+                                c.by, c.constant, m.name
+                            )));
+                        }
+                    }
                 }
                 walk.substitute(ConstantSubstitution {
                     at,
@@ -604,7 +458,7 @@ impl Loader<'_> {
                     | StartupTarget::Own
                     | StartupTarget::Invoked(_) => None,
                 };
-                if let Some(e) = replaced_by.filter(|&e| shows(e)) {
+                if let Some(e) = replaced_by.filter(|&e| facts.order_shows(e)) {
                     return Err(unsupported(format!(
                         "the cfg replaces {} by a definition that prints, sets TLC's registers or makes strings ({}), which TLC computes anew at each use of {} while it keeps its first value",
                         d.name,
@@ -612,11 +466,7 @@ impl Loader<'_> {
                         d.name
                     )));
                 }
-                if let Some(e) = effective.filter(|&e| {
-                    ops[e.index()].startup.keeps_value() || ops[e.index()].startup.keeps_domain()
-                }) {
-                    let needs_evaluation =
-                        !self.standard.library.contains(&m.name) && unevaluated[e.index()];
+                if let Some(e) = effective.filter(|&e| facts.computed(e)) {
                     let destination = if self
                         .root_definition(&ops[e.index()].name)
                         .is_some_and(|(id, _)| id == e)
@@ -625,6 +475,11 @@ impl Loader<'_> {
                     } else {
                         Destination::Declaration
                     };
+                    let in_place = match facts.placement(e, self.standard.library.contains(&m.name))
+                    {
+                        Placement::InPlace(_) => true,
+                        Placement::Deferrable => false,
+                    };
                     walk.define(
                         DefinitionSite {
                             at,
@@ -632,11 +487,7 @@ impl Loader<'_> {
                             destination,
                             slot: DefinitionSlot::of(OpId::from_index(id), e),
                         },
-                        shows(e)
-                            || draws[e.index()]
-                            || needs_evaluation
-                            || functions[e.index()]
-                            || sorts[e.index()],
+                        in_place,
                     );
                 }
                 at += 1;

@@ -5,12 +5,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use warpspec_sema::binding::{Binding, DeclSource};
-use warpspec_sema::hir::{BuiltinId, Expr, JavaNative, Ops};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, Ops};
 use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::Ast;
 
-use super::super::effects::{expr_reaches, is_random_subset, ops_reaching};
+use super::super::effects::is_random_subset;
 use super::super::options::{FinalizerOwner, Options};
 use super::super::possible::ProgramCheck;
 use super::super::program::{
@@ -20,6 +20,7 @@ use super::super::{L, Loader, bindings, sites, unsupported};
 use super::schedule::Scheduled;
 use crate::constraints::WrittenConstraints;
 use crate::eval::OpCache;
+use crate::reach::roots_reach;
 use crate::tlc_eval::ContextUse;
 use crate::value::Atom;
 
@@ -304,17 +305,19 @@ impl Scheduled<'_> {
                 .chain(&fairness)
         };
         let uses_trace = search_roots().any(|e| uses.expr(e).any_of(crate::uses::Uses::TRACE));
-        let uses_pick_successor = {
-            let leaf = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor));
-            let hit = ops_reaching(&ops, leaf);
-            search_roots().any(|e| expr_reaches(e, &hit, leaf))
-                // the ALIAS and POSTCONDITIONs read the fingerprint set the search left
-                || finalizer_roots.iter().any(|op| hit[op.index()])
+        let reaches = |roots: &mut dyn Iterator<Item = &Expr>, leaf: fn(&BuiltinId) -> bool| {
+            roots_reach(
+                &ops,
+                roots,
+                |e| matches!(&e.kind, ExprKind::Builtin(bi, _) if leaf(bi)),
+            )
         };
-        let uses_random_search = next.as_ref().is_some_and(|e| {
-            let hit = ops_reaching(&ops, is_random_subset);
-            expr_reaches(e, &hit, is_random_subset)
-        });
+        // the ALIAS and POSTCONDITIONs read the fingerprint set the search left
+        let uses_pick_successor = reaches(
+            &mut search_roots().chain(finalizer_roots.iter().map(|op| &ops[op.index()].body)),
+            |bi| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor)),
+        );
+        let uses_random_search = reaches(&mut next.iter(), is_random_subset);
         let on_full = match runtime || view.is_some() || symmetry.is_some() {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,
