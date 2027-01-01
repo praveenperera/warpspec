@@ -29,7 +29,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. A documented TLC soundness bug (`soundResult` in the manifest) must report its sound verdict and TLC's counts; TLC's known-wrong verdict fails. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
-| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, and ownership of slot walks and ordered event decoding. The rules live in `xtask/src/arch/rules.rs`. |
+| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, single owners of a job, wildcard arms in decision matches, and the source paths cited in `AGENTS.md`, `README.md` and `crates/*/README.md`. The rules live in `xtask/src/arch/rules.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
@@ -42,6 +42,68 @@ Run these commands from the checkout root.
 For a failure in `Next` or `Init`, add the observed TLC exit to the model in `specs/regress/manifest.json`. For example, `"evaluation": {"kind": "next_evaluation", "exit": 255}` records a general error in `Next`. The sweep reports a mismatch if the entry is absent or the kind or exit differs.
 
 Both PlusCal commands use a JDK and read `TLA2TOOLS_JAR` or `tools/tla2tools.jar`.
+
+## Where each decision lives
+
+Each entry point gathers evidence, and one owner decides what it means. Change a rule in
+its owner, never in the command that runs it.
+
+| Command | Use | Decides in | Tested in |
+| --- | --- | --- | --- |
+| `cargo xtask check-arch` | Crate layers, single owners, wildcard arms and cited paths | tables in `xtask/src/arch/rules.rs`, one check module per rule family beside it | `xtask/src/arch/tests.rs` |
+| `cargo xtask select-audit` | Pick the `soundness_audit` modules a diff affects | `RULES` in `xtask/src/audit.rs` | the same file |
+| `python3 scripts/ci_tests.py fast-local` (`just fast-check`) | Quick checks while editing | `scripts/ci_tests.py`, which calls `check-arch` and `select-audit` | `scripts/test_ci_tests.py` |
+| `cargo xtask bench jit-coverage --completion-diff` | Release panel, two binaries | `xtask/src/completion.rs` | `xtask/src/completion/tests.rs`, `xtask/tests/completion_gate.rs` |
+| `cargo xtask sentinel` | Small reviewed models, one binary against fixed limits | `xtask/src/completion.rs`. `xtask/src/sentinel/probe.rs` checks only continued traces, postconditions and interpreter scaling | `xtask/tests/completion_gate.rs`, `xtask/src/sentinel.rs` |
+| `cargo xtask continuous-check` | Commits to `master`, rotating models against the previous binary | `xtask/src/completion.rs`. `xtask/src/continuous/compare.rs` names the subsystem and screens time, memory and growth | `xtask/tests/completion_gate.rs`, `xtask/src/continuous/compare.rs` |
+| `cargo xtask bench cli` | Speed and memory against v0.4.0 | `xtask/src/bench/cli.rs` | `xtask/tests/bench_cli.rs` |
+| `cargo xtask fuzz diff` | Random and adversarial specs against TLC | `xtask/src/fuzz/diff.rs`, with the cases in `xtask/src/fuzz/templates.rs` | `xtask/tests/fuzz_diff.rs`, `xtask/tests/fuzz_soundness_templates.rs` |
+| `cargo xtask verify` | Oracles, traces, suites and release records | one module per task in `xtask/src/verify` | beside each module |
+
+### Completion evidence
+
+A completion loss hides behind a correct answer: the interpreter takes over and the verdict
+still matches. `xtask/src/completion.rs` is the only place that decides whether that happened.
+
+1. `Probe::capture` runs one `Mode` of a model. Its result is a `Capture`, which keeps a
+   timeout or a crash as evidence instead of an error.
+2. `Receipts::parse` decodes the forced build, the forced search and the cold automatic
+   search together. A report that is missing or contradicts itself does not parse.
+3. A grader returns a `Change`. `compare_completion` and `compare_expected` compare two
+   binaries, `compare_limit` holds one to a word limit, `compare_search` checks a diagnostic
+   or interpreter search and `compare_dispatch` checks which engine the automatic search
+   reached.
+4. Only `Change::holds` passes a change by itself. `Ledger::accepts` passes a reviewed loss
+   in `specs/completion/accepted-losses.toml` until its release expires, in the panel only.
+
+| Evidence | Change |
+| --- | --- |
+| The forced JIT falls back or declines where it compiled before | `Lost` |
+| The packed state needs more words | `Wider` |
+| Either search answers differently, or contradicts the reviewed or TLC answer | `AnswerChanged` |
+| A process times out, crashes or reports something contradictory, or a binary has no row | `Undecided` |
+
+`Undecided` always fails and no ledger entry can cover it.
+
+`Mode::Auto` is the automatic search as users get it, where a fast interpreter may win the
+tier 0 race. `Mode::Diagnostic` turns the race off. Only the first is completion evidence.
+
+### Following a rule change
+
+To change a completion rule, edit the grader, then `xtask/src/completion/tests.rs`. Extend
+the `Fault` table in `xtask/tests/completion_gate.rs` for a new way to fail. It runs all three
+commands on a fake checker with that fault and requires the same `Change` from each. If the
+report format changes, `xtask/src/completion/wire.rs` is the only decoder.
+
+To change an architecture rule, edit its table in `xtask/src/arch/rules.rs`. The tests read
+the same tables, so a new `SINGLE_OWNERS` entry is checked for a second owner, a missing
+owner file and test-only code without further edits, unless it reads a crate that
+`bystander` in the tests has no file for. A new decision type goes in
+`COMPLETION_DECISIONS` or `REPORT_DECISIONS`, after which every match on it must name its
+variants.
+
+To change what a code path selects, edit `RULES` in `xtask/src/audit.rs` and add the path to
+the table in its tests. `Area::select` in `xtask/src/sentinel.rs` does the same for models.
 
 ## Checking a change before handoff
 
