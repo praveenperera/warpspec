@@ -2842,13 +2842,15 @@ fn fixture_boundary_mask_high_bits() {
         (r[0].slot, r[0].copy, r[0].inv, r[0].outcome),
         (0, 0, 0, TracedBuild::Kept.as_wire())
     );
+    // the 65 pairs of `r` start the state, `a` fills the rest of their second word, and `b`
+    // takes the third. `c` holds its integers as a list, so `p` and `q` take the last two
     let high = 1u64 << 63;
     for (state, removed) in [(&m.meta.init, 0), (&r[0].state, 1)] {
-        let pair = [(high >> removed) - 1, u64::MAX >> removed];
-        assert_eq!(&state[..2], &pair);
+        let [narrow, whole] = [(high >> removed) - 1, u64::MAX >> removed];
         assert_eq!(
-            &state[state.len() - 4..],
-            &[pair[0], pair[1], u64::MAX, 1 - removed]
+            &state[..3],
+            &[u64::MAX, (narrow << 1) | (1 - removed), whole]
         );
+        assert_eq!(&state[state.len() - 2..], &[narrow, whole]);
     }
 }
