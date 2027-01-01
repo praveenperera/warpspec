@@ -506,7 +506,7 @@ impl<'p> Machine<'p> {
                 actions::Thrown::Eval(f) => SplitFailure::Startup(f.message().to_string()),
             },
             actions::SplitError::Refused(actions::Refusal::Host(f)) => SplitFailure::Refused(f),
-            _ => SplitFailure::Refused(Fault::unsupported(format!(
+            actions::SplitError::Refused(_) => SplitFailure::Refused(Fault::unsupported(format!(
                 "splitting Next into TLC actions: {e:?}"
             ))),
         })?;

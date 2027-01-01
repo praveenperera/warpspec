@@ -17,6 +17,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef, OpDef, OpId};
 use crate::error::R;
 use crate::eval::{Binding, CacheKey, Ctx, Env, Frame, LetFrom, Machine, push, reentered};
 use crate::level::{self, Level, LevelSemantics, Outer, Scoped};
+use crate::reach::{least, mentions};
 use crate::value::{self, Budget, Value};
 
 /// What a definition's body needs to know of TLC's `Context` where the definition is used
@@ -80,7 +81,7 @@ impl<'p> Detached<'p> {
         wrapped: impl Fn(OpId) -> bool,
     ) -> Option<Self> {
         let calls = |e: &Expr| {
-            mentions(e, &mut |e| {
+            mentions(e, |e| {
                 matches!(e.kind, ExprKind::Builtin(BuiltinId::TlcEval, _))
             })
         };
@@ -88,7 +89,7 @@ impl<'p> Detached<'p> {
             return None;
         }
         let reads = least(ops.len(), |i, reads| {
-            mentions(&ops[i].body, &mut |e| reads_run(e, reads))
+            mentions(&ops[i].body, |e| reads_run(e, reads))
         });
         let mut detached = Self {
             ops,
@@ -163,32 +164,6 @@ impl<'p> Detached<'p> {
             || reads_run(at.expr(), &self.reads)
             || at.children().iter().any(|c| self.reads(c))
     }
-}
-
-/// The least answers for `n` definitions that `holds` agrees with, given what it says of the
-/// others. Definitions that use each other get theirs together: one asked for alone would
-/// depend on which of them the walk met first
-fn least(n: usize, holds: impl Fn(usize, &[bool]) -> bool) -> Vec<bool> {
-    let mut known = vec![false; n];
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if !known[i] && holds(i, &known) {
-                known[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            return known;
-        }
-    }
-}
-
-/// Whether `found` holds of `e` or an expression in it
-fn mentions(e: &Expr, found: &mut dyn FnMut(&Expr) -> bool) -> bool {
-    let mut hit = found(e);
-    e.each_child(&mut |c| hit = hit || mentions(c, found));
-    hit
 }
 
 /// Whether `e` itself reads a variable, or does or sees more than a value, where `reads` says
