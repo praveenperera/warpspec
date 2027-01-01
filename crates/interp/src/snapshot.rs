@@ -233,13 +233,60 @@ pub(crate) enum Holding<'a> {
     Compiled(&'a Reached),
 }
 
-impl Holding<'_> {
-    fn withholds(self, op: usize, value: &Value) -> bool {
-        match self {
-            Self::All => false,
-            Self::Reached(reached) => !reached.holds(op) && value.has_opaque_lazy(),
-            Self::Compiled(reached) => !reached.holds(op),
+/// What a store does with values startup kept
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Custody {
+    /// Holds a copy
+    Copied,
+    /// Marks them absent, as no reader of the store uses their definition
+    Withheld,
+    /// Cannot be made ([`CompileDecline::OpaqueValue`]): a reader uses the values, and one is a
+    /// closure of this machine. Even a converted lambda stays one, as a graph alone loses the
+    /// distinction between its stored keys and the domain in the compiler's definition
+    Declined,
+}
+
+impl Custody {
+    /// Values some reader of the store uses
+    fn read<'v>(values: impl IntoIterator<Item = &'v Value>) -> Self {
+        match values.into_iter().any(Value::has_opaque_lazy) {
+            true => Self::Declined,
+            false => Self::Copied,
         }
+    }
+}
+
+impl Holding<'_> {
+    /// The custody of `values`, kept for the definition `op`
+    fn custody(self, op: usize, values: &[Value]) -> Custody {
+        match self {
+            Self::Reached(reached) if !reached.holds(op) => match Custody::read(values) {
+                Custody::Copied => Custody::Copied,
+                Custody::Withheld | Custody::Declined => Custody::Withheld,
+            },
+            Self::Compiled(reached) if !reached.holds(op) => Custody::Withheld,
+            Self::All | Self::Reached(_) | Self::Compiled(_) => Custody::read(values),
+        }
+    }
+
+    /// What the store holds of what startup kept for the definition `op`, `copy` making the copy
+    fn store<T, U>(
+        self,
+        op: usize,
+        kept: &Fold<T>,
+        values: impl FnOnce(&T) -> &[Value],
+        copy: impl FnOnce(&T) -> U,
+    ) -> Result<Fold<U>, CompileDecline> {
+        Ok(match kept {
+            Fold::Pending => Fold::Pending,
+            Fold::Unfolded => Fold::Unfolded,
+            Fold::Withheld => Fold::Withheld,
+            Fold::Folded(kept) => match self.custody(op, values(kept)) {
+                Custody::Copied => Fold::Folded(copy(kept)),
+                Custody::Withheld => Fold::Withheld,
+                Custody::Declined => return Err(CompileDecline::OpaqueValue),
+            },
+        })
     }
 }
 
@@ -271,82 +318,80 @@ impl FrozenSemanticStore {
         };
         let mut fresh = false;
         let mut buf = Vec::new();
-        let mut encode = |buf: &mut Vec<u8>, v: &Value| -> Result<Range<usize>, CompileDecline> {
-            // even a converted lambda stays opaque: a graph alone loses the distinction
-            // between its stored keys and the original domain in the compiler's definition
-            if v.has_opaque_lazy() {
-                return Err(CompileDecline::OpaqueValue);
-            }
+        let mut encode = |buf: &mut Vec<u8>, v: &Value| -> Range<usize> {
             let s = buf.len();
             encode_value(buf, v, base_ranked, &mut fresh);
-            Ok(s..buf.len())
+            s..buf.len()
+        };
+        // every reader of the store may read a cfg value or a register
+        let transferable = |v: &Value| match Custody::read([v]) {
+            Custody::Copied => Ok(()),
+            Custody::Withheld | Custody::Declined => Err(CompileDecline::OpaqueValue),
         };
         let cfg = prog
             .consts
             .iter()
-            .map(|v| encode(&mut buf, v))
+            .map(|v| transferable(v).map(|()| encode(&mut buf, v)))
             .collect::<Result<_, _>>()?;
         let mut shared_cups = Vec::new();
         let mut memos = Vec::with_capacity(prog.caches.len());
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
-            let withheld = |v: &Value| holding.withholds(idx, v);
-            memos.push(match &*op.memo.borrow() {
-                Fold::Folded(v) if withheld(v) => Fold::Withheld,
-                memo => memo.try_map(|v| {
-                    let hits = shared_in(v);
-                    if !hits.is_empty() {
-                        shared_cups.push(SharedCups {
-                            root: CupRoot::Memo(idx),
-                            hits,
-                        });
-                    }
-                    encode(&mut buf, v)
-                })?,
-            });
+            let memo = op.memo.borrow();
+            memos.push(holding.store(idx, &memo, std::slice::from_ref, |v| {
+                let hits = shared_in(v);
+                if !hits.is_empty() {
+                    shared_cups.push(SharedCups {
+                        root: CupRoot::Memo(idx),
+                        hits,
+                    });
+                }
+                encode(&mut buf, v)
+            })?);
             roots.push(match &*op.root.borrow() {
                 RootEntry::Withheld => FrozenRoot::Withheld,
                 RootEntry::Definition => FrozenRoot::Definition,
                 RootEntry::Function => FrozenRoot::Function,
-                RootEntry::Value(v) if withheld(v) => FrozenRoot::Withheld,
-                RootEntry::Value(v) => {
-                    let range = encode(&mut buf, v)?;
-                    match memos.last() {
-                        Some(Fold::Folded(memo)) if buf[memo.clone()] == buf[range.clone()] => {
-                            buf.truncate(range.start);
-                            FrozenRoot::Declared
-                        }
-                        _ => {
-                            let hits = shared_in(v);
-                            if !hits.is_empty() {
-                                shared_cups.push(SharedCups {
-                                    root: CupRoot::Entry(idx),
-                                    hits,
-                                });
+                RootEntry::Value(v) => match holding.custody(idx, std::slice::from_ref(v)) {
+                    Custody::Withheld => FrozenRoot::Withheld,
+                    Custody::Declined => return Err(CompileDecline::OpaqueValue),
+                    Custody::Copied => {
+                        let range = encode(&mut buf, v);
+                        match memos.last() {
+                            Some(Fold::Folded(memo)) if buf[memo.clone()] == buf[range.clone()] => {
+                                buf.truncate(range.start);
+                                FrozenRoot::Declared
                             }
-                            FrozenRoot::Value(range)
+                            _ => {
+                                let hits = shared_in(v);
+                                if !hits.is_empty() {
+                                    shared_cups.push(SharedCups {
+                                        root: CupRoot::Entry(idx),
+                                        hits,
+                                    });
+                                }
+                                FrozenRoot::Value(range)
+                            }
                         }
                     }
+                },
+            });
+            let rec_dom = op.rec_dom.borrow();
+            rec_doms.push(holding.store(idx, &rec_dom, Vec::as_slice, |sets| {
+                let mut ranges = Vec::with_capacity(sets.len());
+                for (bound, v) in sets.iter().enumerate() {
+                    let hits = shared_in(v);
+                    if !hits.is_empty() {
+                        shared_cups.push(SharedCups {
+                            root: CupRoot::RecDom { op: idx, bound },
+                            hits,
+                        });
+                    }
+                    ranges.push(encode(&mut buf, v));
                 }
-            });
-            rec_doms.push(match &*op.rec_dom.borrow() {
-                Fold::Folded(sets) if sets.iter().any(withheld) => Fold::Withheld,
-                domain => domain.try_map(|sets| {
-                    let mut ranges = Vec::with_capacity(sets.len());
-                    for (bound, v) in sets.iter().enumerate() {
-                        let hits = shared_in(v);
-                        if !hits.is_empty() {
-                            shared_cups.push(SharedCups {
-                                root: CupRoot::RecDom { op: idx, bound },
-                                hits,
-                            });
-                        }
-                        ranges.push(encode(&mut buf, v)?);
-                    }
-                    Ok(ranges)
-                })?,
-            });
+                ranges
+            })?);
         }
         let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -365,7 +410,8 @@ impl FrozenSemanticStore {
             if !shared_in(v).is_empty() {
                 return Err(CompileDecline::SharedUnionInRegister);
             }
-            registers.push((k, encode(&mut buf, v)?));
+            transferable(v)?;
+            registers.push((k, encode(&mut buf, v)));
         }
         let had_effects = m.output.prints.len() != 0
             || !m.output.pending_writes.borrow().is_empty()
@@ -664,8 +710,7 @@ impl StartupSnapshot {
         if reaches_detached_eval(m) {
             return Err(CompileDecline::DetachedEval);
         }
-        let reached = crate::finalize::Finalizers::resolved_roots(prog)
-            .map(|roots| Reached::from(prog, searched_exprs(m).chain(roots)));
+        let reached = Reached::by_check(m);
         let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
         let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;

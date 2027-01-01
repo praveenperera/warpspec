@@ -316,6 +316,13 @@ impl Reached {
         Self::from(m.prog, searched_exprs(m))
     }
 
+    /// The definitions the search and the finalizers can use, none where the cfg names a
+    /// finalizer that no definition computes
+    pub(crate) fn by_check(m: &Machine<'_>) -> Option<Self> {
+        let finalizers = crate::finalize::Finalizers::resolved_roots(m.prog)?;
+        Some(Self::from(m.prog, searched_exprs(m).chain(finalizers)))
+    }
+
     pub(crate) fn holds(&self, op: usize) -> bool {
         self.0[op]
     }
