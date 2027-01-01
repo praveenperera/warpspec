@@ -10,10 +10,12 @@
 //! and the rustc runner share the check, and tier 0 checks the same graph of views on its own,
 //! so each case holds on the interpreter, both compiled backends and a cold default check
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 
 use crate::harness::{AUTO_COLD, counts, json, repo, run};
-use crate::support::arg;
+use crate::support::{arg, write_spec};
 
 /// Every CPU backend that checks liveness under a VIEW, tier 0 alone and through a cold default
 /// check among them
@@ -465,6 +467,100 @@ fn unbounded_sequences_under_a_view_require_concrete_closure() {
         for field in ["stats", "violation", "trace", "lasso_trace"] {
             assert!(v[field].is_null(), "{at}: {v}");
         }
+    }
+}
+
+/// Appends to length 200, so `<>[](Len(log) = 200)` holds: TLC `-workers 1` without the VIEW
+/// exits 0 with 202 states generated, 201 distinct, depth 201. `VIEW Len(log) % 2` leaves two
+/// views, and TLC then exits 13 with a false lasso, `<<>>`, `<<TRUE>>` and back, 3 generated,
+/// 2 distinct, depth 2, though no step shortens the log. A walk that still grows after 64
+/// trips is no cycle, so the check must refuse it.
+///
+/// A log that empties after length 127 returns to its first state on the 64th trip, so there
+/// the property fails and tier 0's lasso holds all 128 states: TLC exits 13 without the VIEW
+/// too, 129 generated, 128 distinct, depth 128. The compiled backends report no lasso through
+/// a state other than the one its view stands for, so they do not answer that spec
+#[test]
+fn a_walk_that_outgrows_the_replay_is_no_lasso() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let module = |name: &str, last: u32, then: &str| {
+        format!(
+            r"---- MODULE {name} ----
+EXTENDS Naturals, Sequences
+VARIABLE log
+Init == log = <<>>
+Next == log' = IF Len(log) < {last} THEN Append(log, TRUE) ELSE {then}
+Spec == Init /\ [][Next]_log /\ WF_log(Next)
+V == Len(log) % 2
+P == <>[](Len(log) = 200)
+====
+"
+        )
+    };
+    let viewed = "SPECIFICATION Spec\nVIEW V\nPROPERTY P\n";
+    let spec =
+        |name: &str, last, then, cfg| write_spec(dir.path(), name, &module(name, last, then), cfg);
+    let capped = spec("Capped", 200, "log", viewed);
+    let plain = spec(
+        "CappedPlain",
+        200,
+        "log",
+        "SPECIFICATION Spec\nPROPERTY P\n",
+    );
+    let ring = spec("Ring", 127, "<<>>", viewed);
+    let check = |(tla, cfg): &(PathBuf, PathBuf), backend: &str, extra: &[&str]| {
+        let mut args = vec!["check", arg(tla), arg(cfg), "--cpu", "--threads", "1"];
+        args.extend(["--cpu-backend", backend, "--json"]);
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
+    for backend in BACKENDS {
+        let (code, v) = check(&plain, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (201, 202, 201), "{backend}: {v}");
+
+        for mode in modes_with(dir.path(), backend, &["--no-trace"]) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("{backend} {mode:?}");
+            let (code, v) = check(&capped, backend, &mode);
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("64 trips"), "{at}: {v}");
+            for field in ["stats", "stopped_bfs", "violation", "trace", "lasso_trace"] {
+                assert!(v[field].is_null(), "{at}: {v}");
+            }
+        }
+    }
+    for (backend, mode) in [
+        ("interp", &[][..]),
+        ("interp", &["--no-trace"]),
+        (AUTO_COLD, &[]),
+    ] {
+        let at = format!("{backend} {mode:?}");
+        let (code, v) = check(&ring, backend, mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_tier0(backend, mode, &v, &at);
+        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        assert_eq!(
+            v["violation"]["lasso"],
+            serde_json::json!({"stem": 0, "cycle": 128}),
+            "{at}: {v}"
+        );
+        if mode.contains(&"--no-trace") {
+            assert!(v["lasso_trace"].is_null(), "{at}: {v}");
+            continue;
+        }
+        let lengths = v["lasso_trace"]["cycle"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a cycle: {at}: {v}"))
+            .iter()
+            .map(|s| s["vars"]["log"].as_array().expect("a sequence").len());
+        assert!(lengths.eq(0..128), "{at}: {v}");
+        assert_eq!(v["lasso_trace"]["back_to"]["state"], 1, "{at}: {v}");
     }
 }
 
