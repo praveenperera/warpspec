@@ -21,6 +21,7 @@ use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
 use warpspec_store::cset;
 use warpspec_store::dense::{AtomicBitmap, Insert};
 use warpspec_store::spill::{Config, Faults, Misses};
+use warpspec_trace::row::{Event, Kept, RowEnd};
 use warpspec_trace::twopass::{Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets};
 use warpspec_trace::{Build, Candidate, Expand, OrderedEnd, Row, reconstruct_ordered};
 
@@ -741,20 +742,64 @@ fn first_event_is_in_parent_and_build_order_even_with_discarded_states() {
     }
 }
 
+fn kept(slot: u32, code: u32) -> Event<'static> {
+    Event::Kept {
+        slot,
+        kid: Kept {
+            state: &[10],
+            key: 10,
+            code,
+        },
+    }
+}
+
+fn complete(dead: bool) -> RowEnd {
+    RowEnd::Complete {
+        dead,
+        overflow: None,
+    }
+}
+
 #[test]
 fn count_and_emit_agree_for_duplicate_and_pruned_rows() {
     let mut tracer = Tracer::new(Replay::Complete, &model(), 8).unwrap();
-    let e = tracer.expand(&[5, 4, 6, 1]).unwrap();
-    assert_eq!(
-        (e.done, e.dead, e.kids.len()),
-        (4, Some(3), COPIES as usize + 1)
-    );
-    assert_eq!(&e.parents[COPIES as usize - 1..], &[0, 1]);
-    assert_eq!(e.pruned.len(), 1);
-    assert_eq!(
-        (e.pruned[0].parent, e.pruned[0].slot, e.pruned[0].code),
-        (1, 1, 1)
-    );
+    let parents = [5, 4, 6, 1];
+    let mut batch = tracer
+        .expand(&parents)
+        .unwrap()
+        .rows(1, parents.len())
+        .unwrap();
+
+    let mut row = batch.next_row().unwrap();
+    assert_eq!(row.parent(), 0);
+    let mut copies = 0;
+    for event in row.events() {
+        assert_eq!(event, kept(0, 0));
+        copies += 1;
+    }
+    assert_eq!(copies, COPIES);
+    assert_eq!(row.finish(), Ok(complete(false)));
+
+    let mut row = batch.next_row().unwrap();
+    assert_eq!(row.parent(), 1);
+    {
+        let mut events = row.events();
+        let Some(Event::Pruned(pruned)) = events.next() else {
+            panic!("the pruned successor comes first")
+        };
+        assert_eq!((pruned.parent, pruned.slot, pruned.code), (1, 1, 1));
+        assert_eq!(events.next(), Some(kept(2, 1)));
+        assert_eq!(events.next(), None);
+    }
+    assert_eq!(row.finish(), Ok(complete(false)));
+
+    for (parent, dead) in [(2, false), (3, true)] {
+        let mut row = batch.next_row().unwrap();
+        assert_eq!(row.parent(), parent);
+        assert_eq!(row.events().count(), 0);
+        assert_eq!(row.finish(), Ok(complete(dead)));
+    }
+    assert!(batch.next_row().is_none());
     assert_eq!(tracer.recovery_counts().unwrap().maximum, COPIES);
 }
 
