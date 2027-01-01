@@ -591,7 +591,8 @@ NextNoWitness == (ENABLED [x = 1 /\ x' = 1]_(1 \div x)) /\ x' = 1
 ";
 
 /// TLC passes `NextWitness` (exit 0, 3 generated, 2 distinct) and stops with an evaluation
-/// error on `NextNoWitness` (`next_evaluation`, exit 255) where `A` has no witness at `x = 0`
+/// error on `NextNoWitness` (`next_evaluation`, exit 255, 1 generated, 1 distinct) where `A`
+/// has no witness at `x = 0`
 #[test]
 fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -623,12 +624,9 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("NextWitness {b} {extra:?}: {v}");
-            // `[A]_v` is no action the compiled ENABLED searches yet
-            if !left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
-                assert_eq!(out.status.code(), Some(0), "{at}");
-                assert_eq!(v["result"], "ok", "{at}");
-                assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
-            }
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
 
             let (spec, conf) = write_spec(
                 dir.path(),
@@ -649,13 +647,16 @@ fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("NextNoWitness {b} {extra:?}: {v}");
-            if left_to_interpreter(&at, (b, extra), true, out.status.code(), &v) {
-                continue;
-            }
             // `1 \div 0` is TLC's standard-module error, its exit 255 (TLC 2026.11.28)
             assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            let stopped = stop_totals(&v);
+            assert_eq!(
+                (&stopped["distinct"], &stopped["generated"]),
+                (&1.into(), &1.into()),
+                "{at}"
+            );
         }
     }
 }

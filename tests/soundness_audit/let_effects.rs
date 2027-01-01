@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::gen_error_class::{Answer, Decline, assert_every_run_declined};
-use crate::harness::AUTO_COLD;
+use crate::harness::{AUTO_COLD, assert_probe_outrun};
 use crate::support::{Tlc, assert_promoted, assert_report, assert_tlc, check_fixture};
 
 /// x = 0, then x = `then`
@@ -52,7 +52,17 @@ fn tier0_caches_a_let_only_where_tlc_reads_it_as_an_expression() {
             } else if *module == "LetAssume" {
                 assert_eq!(v["cpu_backend"], "jit", "{module}: {v}");
                 if backend == AUTO_COLD {
-                    assert_eq!(v["tier0"]["outcome"], "declined", "{module}: {v}");
+                    // the probe stops at the register write, unless the JIT is ready first
+                    if v["tier0"]["outcome"] == "declined" {
+                        assert!(v["speculative"].is_null(), "{module}: {v}");
+                        assert_eq!(
+                            v["tier0"]["reason"],
+                            "the check needs what a probe may not do: Denied(RegisterWrite)",
+                            "{module}: {v}"
+                        );
+                    } else {
+                        assert_probe_outrun(&v, module);
+                    }
                 }
             } else {
                 assert_eq!(v["cpu_backend"], "interp", "{module}: {v}");
