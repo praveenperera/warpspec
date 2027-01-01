@@ -8,7 +8,7 @@ use serde_json::{Value, json as value};
 
 use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::gen_error_class::EVERY_BACKEND;
-use crate::harness::{AUTO_COLD, counts, json, run, stdout};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// 2000 initial states fanning to 8000 more, far past the 4096 slots the default table
@@ -515,6 +515,7 @@ Inv == x = 0
 fn a_mid_level_spill_checks_each_waiting_state_once() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
     let tla = |name: &str, inv: &str| {
         format!(
             "---- MODULE {name} ----
@@ -533,42 +534,33 @@ Inv == {inv}
     let quiet = tla("MidSpill", "x # 501");
     let printing = tla("DuplicatePrint", "PrintT(<<\"inv\", x>>)");
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
-    let _ = std::fs::remove_dir_all(&spill);
-    std::fs::create_dir_all(&spill).expect("spill dir");
-    // the runner alone, as tier 0 has no memory budget to spill past, on the hashed table: a
-    // one-word model's dense bitmap would fit this budget beside the packed frontier
+    // on the hashed table, as a one-word model's dense bitmap would fit this budget beside
+    // the packed frontier
     let (tla_file, conf) = write_spec(dir.path(), "MidSpill", &quiet, cfg);
-    let out = crate::support::run_bfs_files(
-        &tla_file,
-        &conf,
-        &[
+    for backend in ["jit", "rustc"] {
+        let out = crate::harness::warpspec(&[
+            "check",
+            arg(&tla_file),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
             "--threads",
             "2",
             "--auto-ram",
             "4096",
-            "--auto-spill-dir",
-            arg(&spill),
             "--no-dense-bitmap",
-        ],
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
-    let text = stdout(&out);
-    let summary: Value = text
-        .lines()
-        .last()
-        .and_then(|l| serde_json::from_str(l).ok())
-        .unwrap_or_else(|| panic!("summary JSON: {text}"));
-    assert_eq!(summary["extra"]["index"]["kind"], "spill", "{summary}");
-    assert_eq!(
-        (
-            summary["distinct"].as_u64(),
-            summary["generated_all"].as_u64(),
-            summary["depth"].as_u64()
-        ),
-        (Some(501), Some(1001), Some(2)),
-        "{summary}"
-    );
+            "--json",
+        ])
+        .env("TMPDIR", &spill)
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "ok", "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill", "{v}");
+        assert_eq!(counts(&v), (501, 1001, 2), "{v}");
+    }
 
     let (tla_file, conf) = write_spec(dir.path(), "DuplicatePrint", &printing, cfg);
     assert_compiled_declines(&tla_file, &conf);

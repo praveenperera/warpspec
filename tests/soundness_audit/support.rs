@@ -1060,29 +1060,6 @@ pub fn stopped_counts(v: &Value) -> (u64, u64, u64) {
     (n("distinct"), n("generated"), n("depth"))
 }
 
-/// What the runner `--build-only` builds for the rustc backend gives for `gen-cpu-bfs` with
-/// `extra`: the search alone, whose summary says why it stopped where a `check` report drops
-/// it. The JIT runs in the checker's own process and has no runner
-pub fn run_bfs_files(spec: &Path, conf: &Path, extra: &[&str]) -> std::process::Output {
-    let (code, v) = check(spec, conf, "rustc", &["--build-only".to_owned()]);
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["result"], "built", "{v}");
-    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
-    let bfs = |model: &str, extra: &[&str]| {
-        std::process::Command::new(&runner)
-            .args(["gen-cpu-bfs", "--model", model])
-            .args(extra)
-            .output()
-            .expect("run the runner")
-    };
-    // the runner lists its one model's name when asked for one it does not have
-    let unknown = bfs("?", &[]);
-    let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
-    let (_, names) = said.split_once("; have ").expect(&said);
-    let model = names.split(['\u{1b}', '\n']).next().expect("a model");
-    bfs(model.trim(), extra)
-}
-
 /// How one check ends
 #[derive(Clone, Copy, Debug)]
 pub enum Ends {
