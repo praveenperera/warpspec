@@ -318,11 +318,16 @@ fn assert_inv_error_at_two(report: warpspec_interp::Report) {
 /// Neither target can assume TLC normalized the lazy domain before the EXCEPT
 #[test]
 fn normalized_fn_declines_before_either_target() {
-    use warpspec_interp::{CompileDecline, Limits, Options, Verdict, check};
+    use warpspec_interp::{
+        CompileDecline, Limits, OpaqueHolder, Options, Verdict, WholeReader, check,
+    };
 
     assert_eq!(
         fixtures::startup_decline("normalized_fn"),
-        CompileDecline::OpaqueValue
+        CompileDecline::OpaqueValue(OpaqueHolder::Definition {
+            name: "G".into(),
+            reader: Some(WholeReader::Definition("Inv".into())),
+        })
     );
 
     // with one worker TLC fails Inv at v = 1 (exit 76, 2 generated, 2 distinct,

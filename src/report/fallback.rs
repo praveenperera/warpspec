@@ -53,7 +53,7 @@ impl From<&CompileDecline> for Decline {
     fn from(reason: &CompileDecline) -> Self {
         match reason {
             CompileDecline::InternOrder => Self::InternOrder,
-            CompileDecline::OpaqueValue => Self::OpaqueValue,
+            CompileDecline::OpaqueValue(_) => Self::OpaqueValue,
             CompileDecline::SharedUnionInRegister => Self::SharedUnionInRegister,
             CompileDecline::CacheFilled => Self::CacheFilled,
             CompileDecline::DetachedEval => Self::DetachedEval,

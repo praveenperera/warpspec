@@ -12,7 +12,7 @@ use super::super::effects::{
     ops_reaching, ops_reaching_expr,
 };
 use super::sharing::{Sharing, SharingPlan};
-use crate::reach::{ActiveCode, computed_at_startup};
+use crate::reach::{ActiveCode, Reader, computed_at_startup};
 use crate::value::{Interner, Value, holds_unsorted};
 
 /// A computation of a definition by TLC's startup beyond the one in the definition's own place
@@ -147,6 +147,11 @@ impl StartupFacts {
             (true, false, true) => Recomputed::Visibly,
             (true, false, false) => Recomputed::Silently,
         }
+    }
+
+    /// What reads the definition's value whole ([`SharingPlan::whole_reader`])
+    pub(super) fn whole_reader(&self, id: OpId) -> Option<Reader> {
+        self.sharing.whole_reader(id)
     }
 
     /// When startup computes the definition, whose module is one of TLC's `library` or not. TLC

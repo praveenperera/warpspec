@@ -246,16 +246,37 @@ impl<'p> ActiveCode<'p> {
 
     /// The checks, then the body of each definition that runs
     pub(crate) fn bodies(&self) -> impl Iterator<Item = &'p Expr> {
-        let ran = self
-            .ops
-            .iter()
-            .zip(&self.activity)
-            .filter_map(|(op, activity)| match activity {
-                Activity::Used | Activity::Root => Some(&op.body),
-                Activity::Unread => None,
-            });
-        self.checks.iter().copied().chain(ran)
+        self.readers().map(|(_, body)| body)
     }
+
+    /// [`Self::bodies`], each with what it is the body of
+    pub(crate) fn readers(&self) -> impl Iterator<Item = (Reader, &'p Expr)> {
+        let ran =
+            self.ops
+                .iter()
+                .zip(&self.activity)
+                .enumerate()
+                .filter_map(|(i, (op, activity))| match activity {
+                    Activity::Used | Activity::Root => {
+                        Some((Reader::Definition(OpId::from_index(i)), &op.body))
+                    }
+                    Activity::Unread => None,
+                });
+        self.checks
+            .iter()
+            .map(|check| (Reader::Check, *check))
+            .chain(ran)
+    }
+}
+
+/// What reads a definition
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// TLC itself, for a finalizer or a constant the cfg replaces ([`Activity::Root`])
+    Tlc,
+    /// Init, Next or a check the cfg names
+    Check,
+    Definition(OpId),
 }
 
 /// Definitions by id
