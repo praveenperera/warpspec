@@ -31,7 +31,7 @@ that the code follows it. Each directory's README gives its bounds and assumptio
 | Rule | Proof | Owner in the code | Tests |
 | --- | --- | --- | --- |
 | A packed `build` result keeps its outcome and count, and a zero count stops | [packed-abi](packed-abi/) | `crates/abi/src/packed.rs` | `crates/abi/src/kani_proofs.rs` |
-| Every backend gives one value or one trap for LIR integer operations | [lir-trap-parity](lir-trap-parity/) | `crates/lir/src/interp.rs`, `crates/lir/src/analysis.rs` | `crates/lir/tests/trap_parity.rs` |
+| Every backend gives one value or one trap for LIR integer operations | [lir-trap-parity](lir-trap-parity/) | `crates/lir/src/interp.rs`, `crates/lir/src/analysis.rs` | `crates/lir/tests/trap_parity.rs`, `crates/cranelift/tests/trap_parity.rs`, `crates/ptx/src/tests/trap_parity.rs` |
 | A translated PROPERTY keeps its meaning, its atoms keep their numbers and its name is TLC's | [temporal-attribution](temporal-attribution/) | `crates/tableau/src/tf.rs`, `crates/tableau/src/gba.rs`, `crates/tableau/src/frontend.rs` | `crates/interp/tests/temporal_schedule.rs` |
 | A packed state decodes to the value written, and checked integers stop or fault | [state-layout](state-layout/) | `crates/trace/src/layout/reader.rs`, `crates/sema/src/startup.rs` | `crates/trace/proofs/layout.rs`, `crates/sema/proofs/integer.rs` |
 | A replayed trace is a real counterexample | [safety-replay](safety-replay/) | `crates/interp/src/check/witness/claimed.rs` | `tests/claim_decode_and_view_replay.rs` |

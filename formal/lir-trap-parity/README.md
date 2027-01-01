@@ -33,7 +33,10 @@ check: `index_in_bounds` with `index_below`, and `safe_divisor`.
 | Cranelift | `index_src`, `divide` in [lower.rs](../../crates/cranelift/src/lower.rs) | `native_index`, `cranelift_refines` |
 | PTX | `index_value`, `divide` in [lower.rs](../../crates/ptx/src/lower.rs) | `native_index`, `guarded_refines` |
 
-[trap_parity.rs](../../crates/lir/tests/trap_parity.rs) runs the same cases on the backends.
+One list of [cases](../../crates/lir/tests/support/trap_cases.rs) runs on every backend, in the tests
+for [the interpreter, Rust, CUDA and MSL](../../crates/lir/tests/trap_parity.rs),
+[Cranelift](../../crates/cranelift/tests/trap_parity.rs) and
+[PTX](../../crates/ptx/src/tests/trap_parity.rs).
 
 ## What is proved
 
