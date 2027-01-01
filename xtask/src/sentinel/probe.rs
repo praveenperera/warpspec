@@ -266,7 +266,10 @@ impl Model {
                     },
                 )?;
                 let receipts = receipts?;
-                let route = receipts.automatic().route;
+                let route = receipts
+                    .automatic()
+                    .ok_or_else(|| eyre!("the checker refused the model"))?
+                    .route;
                 require(
                     compare_dispatch(Route::Engine(CpuEngine::Jit), route),
                     || format!("automatic selection left the JIT for {route}"),

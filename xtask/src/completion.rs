@@ -174,6 +174,8 @@ pub enum Completion {
     Interpreted,
     /// Startup answered before any engine ran
     Settled,
+    /// The checker refused the model before any engine ran, whatever the backend
+    Refused,
     TimedOut,
 }
 
@@ -302,7 +304,8 @@ impl fmt::Display for SearchReceipt {
 pub struct Receipts {
     build: BuildReceipt,
     run: RunReceipt,
-    auto: SearchReceipt,
+    /// The cold automatic search, `None` only for a model the checker refuses
+    auto: Option<SearchReceipt>,
     version: Release,
 }
 
@@ -311,8 +314,8 @@ impl Receipts {
         &self.run.completion
     }
 
-    pub fn automatic(&self) -> &SearchReceipt {
-        &self.auto
+    pub fn automatic(&self) -> Option<&SearchReceipt> {
+        self.auto.as_ref()
     }
 
     fn admission(&self) -> Option<Admission> {
@@ -335,23 +338,27 @@ impl Receipts {
             Completion::Settled => {
                 matches!(self.build, BuildReceipt::Settled).then_some(Admission::Off)
             }
+            Completion::Refused => {
+                matches!(self.build, BuildReceipt::Refused).then_some(Admission::Off)
+            }
             Completion::TimedOut => None,
         }
     }
 
-    /// Whether the forced and the automatic search both give an answer `accepts` takes
+    /// Whether `accepts` takes every answer the forced and the automatic search gave
     fn answers(&self, accepts: impl Fn(&Answer) -> bool) -> bool {
-        accepts(&self.auto.answer) && self.run.answer.as_ref().is_none_or(accepts)
+        let auto = self.auto.as_ref().map(|search| &search.answer);
+        auto.into_iter().chain(&self.run.answer).all(accepts)
     }
 }
 
 impl fmt::Display for Receipts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:?}, {:?}, auto={}",
-            self.build, self.run.completion, self.auto
-        )
+        write!(f, "{:?}, {:?}, auto=", self.build, self.run.completion)?;
+        match &self.auto {
+            Some(search) => search.fmt(f),
+            None => f.write_str("refused"),
+        }
     }
 }
 
@@ -465,13 +472,21 @@ fn compare_receipts(
     let (Some(from), Some(to)) = (a.admission(), b.admission()) else {
         return Change::Undecided;
     };
-    if ![a, b]
-        .iter()
-        .all(|r| r.answers(|answer| agree(&a.auto.answer, answer)))
-    {
-        return Change::AnswerChanged;
+    match (&a.auto, &b.auto) {
+        (Some(_), None) => Change::Lost,
+        (None, Some(_)) => Change::Gained,
+        (None, None) => from.change(to),
+        (Some(reference), Some(_)) => {
+            if [a, b]
+                .iter()
+                .all(|r| r.answers(|answer| agree(&reference.answer, answer)))
+            {
+                from.change(to)
+            } else {
+                Change::AnswerChanged
+            }
+        }
     }
-    from.change(to)
 }
 
 /// Missing, incomplete and contradictory evidence cannot establish parity
@@ -491,7 +506,9 @@ pub fn compare_expected(
             compare_receipts(baseline, candidate, |a, b| expected.agree(a, b))
         }
         Reference::Unrecorded => match candidate {
-            Some(r) if r.admission().is_some() && expected.settles() => Change::Same,
+            Some(r) if r.admission().is_some() && r.auto.is_some() && expected.settles() => {
+                Change::Same
+            }
             Some(_) | None => Change::Undecided,
         },
     };
@@ -513,6 +530,9 @@ pub fn compare_expected(
 
 /// Requires the JIT to compile a model into at most `words` and give the reviewed answer
 pub fn compare_limit(words: Words, expected: &Expected, candidate: Option<&Receipts>) -> Change {
+    if candidate.is_some_and(|r| r.completion() == &Completion::Refused) {
+        return Change::Lost;
+    }
     match compare_expected(Reference::Unrecorded, expected, candidate) {
         Change::Same => candidate
             .and_then(Receipts::admission)
@@ -736,6 +756,7 @@ impl Ledger {
                 Completion::Compiled { .. }
                 | Completion::Interpreted
                 | Completion::Settled
+                | Completion::Refused
                 | Completion::TimedOut => return false,
             },
         };
@@ -813,11 +834,7 @@ pub(super) fn panel(root: &Path, args: JitCoverageArgs) -> Result<()> {
             flags: &[],
         }) {
             Ok(r) => {
-                println!(
-                    "{name} {label} {r} wall={:.6}s rss={}B",
-                    r.auto.wall.as_secs_f64(),
-                    r.auto.peak_rss.0
-                );
+                println!("{name} {label} {r}");
                 Some(r)
             }
             Err(e) => {
@@ -827,13 +844,16 @@ pub(super) fn panel(root: &Path, args: JitCoverageArgs) -> Result<()> {
         };
         let a = run(&baseline.bin, "baseline");
         let b = run(&candidate, "candidate");
-        if let (Some(a), Some(b)) = (&a, &b) {
+        let automatic = |r: &Option<Receipts>| r.as_ref().and_then(|r| r.auto.clone());
+        if let (Some(a), Some(b)) = (automatic(&a), automatic(&b)) {
             println!(
-                "{name} auto {} -> {} wall={:+.6}s rss={:+}B",
-                a.auto.route,
-                b.auto.route,
-                b.auto.wall.as_secs_f64() - a.auto.wall.as_secs_f64(),
-                i128::from(b.auto.peak_rss.0) - i128::from(a.auto.peak_rss.0)
+                "{name} auto {} -> {} wall={:.6}s{:+.6}s rss={}B{:+}B",
+                a.route,
+                b.route,
+                a.wall.as_secs_f64(),
+                b.wall.as_secs_f64() - a.wall.as_secs_f64(),
+                a.peak_rss.0,
+                i128::from(b.peak_rss.0) - i128::from(a.peak_rss.0)
             );
         }
         let (change, passes) = grade(&ledger, name, &case.expected(), a.as_ref(), b.as_ref());

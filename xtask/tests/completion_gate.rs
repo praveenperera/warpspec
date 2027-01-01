@@ -37,7 +37,11 @@ backend='"jit"'
 [ "$engine" = interp ] && backend='"interp"'
 compile='{"outcome":"compiled","state":{"words":'$words',"actions":1}}'
 stats='{"generated":'$generated',"distinct":'$distinct',"depth":'$distinct'}'
-if [ "$fault" = fallback ]; then
+if [ "$fault" = refused ]; then
+    result=stopped code=1 backend=null stats=null build=
+    compile='{"outcome":"not_attempted","reason":null,"state":null}'
+    error='{"kind":"generation","reason":"unsupported","message":"refused"}'
+elif [ "$fault" = fallback ]; then
     if [ "$engine" = jit ]; then
         result=stopped code=1 backend=null stats=null build=
         compile='{"outcome":"declined","reason":"tuple_key","state":null}'
@@ -62,6 +66,7 @@ exit $code
 enum Fault {
     None,
     Fallback,
+    Refused,
     Timeout,
     Missing,
     Answer,
@@ -69,8 +74,9 @@ enum Fault {
 }
 
 impl Fault {
-    const BAD: [Self; 5] = [
+    const BAD: [Self; 6] = [
         Self::Fallback,
+        Self::Refused,
         Self::Timeout,
         Self::Missing,
         Self::Answer,
@@ -81,7 +87,7 @@ impl Fault {
     fn change(self) -> (&'static str, Value) {
         match self {
             Self::None => ("Same", json!("same")),
-            Self::Fallback => ("Lost", json!("lost")),
+            Self::Fallback | Self::Refused => ("Lost", json!("lost")),
             Self::Timeout | Self::Missing => ("Undecided", json!("undecided")),
             Self::Answer => ("AnswerChanged", json!("answer_changed")),
             Self::Wider => (

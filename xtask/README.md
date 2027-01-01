@@ -78,7 +78,7 @@ still matches. `xtask/src/completion.rs` is the only place that decides whether 
 
 | Evidence | Change |
 | --- | --- |
-| The forced JIT falls back or declines where it compiled before | `Lost` |
+| The forced JIT falls back, stops or declines where it compiled before, or the checker refuses the whole model | `Lost` |
 | The packed state needs more words | `Wider` |
 | Either search answers differently, or contradicts the reviewed or TLC answer | `AnswerChanged` |
 | A process times out, crashes or reports something contradictory, or a binary has no row | `Undecided` |

@@ -98,9 +98,13 @@ pub fn admission(
             findings.push(Owner::Gen.finding(Mode::Jit, "state_words", format!("{from} -> {to}")));
         }
         Change::AnswerChanged => {
-            let owner = candidate.as_ref().map_or(Owner::Dispatch, |r| {
-                Owner::of_answer(&case.oracle, r.automatic().route)
-            });
+            let owner = candidate
+                .as_ref()
+                .ok()
+                .and_then(Receipts::automatic)
+                .map_or(Owner::Dispatch, |search| {
+                    Owner::of_answer(&case.oracle, search.route)
+                });
             findings.push(owner.finding(
                 Mode::Auto,
                 "answer",
@@ -114,18 +118,22 @@ pub fn admission(
                     Completion::Compiled { .. }
                     | Completion::Fallback(_)
                     | Completion::Interpreted
-                    | Completion::Settled,
+                    | Completion::Settled
+                    | Completion::Refused,
                 )
                 | Err(_) => (Mode::Auto, Owner::Dispatch),
             };
             findings.push(owner.finding(mode, "evidence", delta));
         }
     }
-    if let (Some(Ok(old)), Ok(new)) = (baseline, candidate) {
-        let (from, to) = (old.automatic().route, new.automatic().route);
-        if !compare_dispatch(from, to).holds() {
-            findings.push(Owner::Dispatch.finding(Mode::Auto, "engine", format!("{from} -> {to}")));
-        }
+    let route = |evidence: &Evidence<Receipts>| {
+        let search = evidence.as_ref().ok().and_then(Receipts::automatic)?;
+        Some(search.route)
+    };
+    if let (Some(from), Some(to)) = (baseline.as_ref().and_then(route), route(candidate))
+        && !compare_dispatch(from, to).holds()
+    {
+        findings.push(Owner::Dispatch.finding(Mode::Auto, "engine", format!("{from} -> {to}")));
     }
     (change, findings)
 }

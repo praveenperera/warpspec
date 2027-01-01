@@ -62,8 +62,8 @@ build. Use native executables to keep launcher overhead out of the measurements.
 | `wall_exponent`, `rss_growth` | a scaling curve bends |
 
 An interpreter that wins the tier 0 race raises no `engine` alert, since the forced search
-decides admission. A model whose forced JIT stops for an accepted reason in both binaries
-grades as the same. Missing evidence never does.
+decides admission. A model whose forced JIT stops with a typed reason in both binaries, or
+that both refuse to check at all, grades as the same. Missing evidence never does.
 
 Use `--baseline continuous.json` to reuse a previous report's candidate processes instead
 of running a second binary. The report keeps each process's output, so saved evidence is

@@ -135,6 +135,15 @@ fn refusal(typed: Option<Outcome>, version: Release, stop: &Stop, build: bool) -
     }
 }
 
+/// Whether the checker turned the model away with a typed reason before any engine ran
+fn refuses(typed: Option<Outcome>, stop: &Stop) -> bool {
+    matches!(typed, Some(Outcome::NotAttempted))
+        && matches!(
+            stop.tag,
+            StopTag::Declined | StopTag::Reason(StopDisposition::Unsupported)
+        )
+}
+
 fn build_receipt(raw: RawReport, process: &Exited, version: Release) -> Result<BuildReceipt> {
     let typed = raw.compile.as_ref().map(|c| c.outcome);
     if raw.result == RawResult::Built {
@@ -154,7 +163,7 @@ fn build_receipt(raw: RawReport, process: &Exited, version: Release) -> Result<B
         CheckReport::Settled(_) => return Ok(BuildReceipt::Settled),
         CheckReport::Ran(_) => bail!("a build-only process searched"),
     };
-    if matches!(typed, Some(Outcome::NotAttempted)) && stop.tag == StopTag::Declined {
+    if refuses(typed, &stop) {
         return Ok(BuildReceipt::Refused);
     }
     match refusal(typed, version, &stop, true)? {
@@ -185,6 +194,7 @@ fn run_receipt(raw: RawReport, process: &Exited, version: Release) -> Result<Run
             (completion, Some(run.answer))
         }
         CheckReport::Settled(answer) => (Completion::Settled, Some(answer)),
+        CheckReport::Stopped(stop) if refuses(typed, &stop) => (Completion::Refused, None),
         CheckReport::Stopped(stop) => {
             let cause = match stop.tag {
                 StopTag::Reason(StopDisposition::Unsupported | StopDisposition::Unsettled)
@@ -241,11 +251,11 @@ impl SearchReceipt {
     /// Decodes a search that must have answered
     pub fn parse(capture: &Capture) -> Result<Self> {
         let process = capture.exited()?;
-        Self::from_raw(RawReport::parse(process)?, process)
+        Self::from_report(CheckReport::parse(process)?, process)
     }
 
-    fn from_raw(raw: RawReport, process: &Exited) -> Result<Self> {
-        let (route, answer, search) = match CheckReport::from_raw(raw, process)? {
+    fn from_report(report: CheckReport, process: &Exited) -> Result<Self> {
+        let (route, answer, search) = match report {
             CheckReport::Ran(run) => {
                 ensure!(run.threads.get() == 1, "unexpected worker count");
                 (Route::Engine(run.engine), run.answer, run.search)
@@ -263,6 +273,23 @@ impl SearchReceipt {
     }
 }
 
+/// The automatic search's answer, or `None` where it refuses a model the build refused too
+fn automatic(
+    raw: RawReport,
+    process: &Exited,
+    build: &BuildReceipt,
+) -> Result<Option<SearchReceipt>> {
+    let typed = raw.compile.as_ref().map(|c| c.outcome);
+    match CheckReport::from_raw(raw, process)? {
+        CheckReport::Stopped(stop)
+            if matches!(build, BuildReceipt::Refused) && refuses(typed, &stop) =>
+        {
+            Ok(None)
+        }
+        report => SearchReceipt::from_report(report, process).map(Some),
+    }
+}
+
 impl BuildReceipt {
     /// Decodes a forced build alone, for its cost and its state's width
     pub fn parse(capture: &Capture) -> Result<(Self, Option<Words>)> {
@@ -277,7 +304,8 @@ impl BuildReceipt {
 impl Receipts {
     /// Decodes the forced build, forced search and automatic search once. A failed parse is
     /// missing evidence and must be graded as `None`. A forced search that ran out of time
-    /// is evidence of that, and never of a loss or a match
+    /// is evidence of that, and never of a loss or a match. Only a model all three processes
+    /// refuse may go without an automatic answer
     pub fn parse(build: &Capture, run: &Capture, auto: &Capture) -> Result<Self> {
         let build = build.exited().wrap_err("forced build")?;
         let auto = auto.exited().wrap_err("automatic search")?;
@@ -286,6 +314,7 @@ impl Receipts {
         ensure!(b.version == a.version, "mixed report versions");
         let version = Release::try_from(b.version.clone()).map_err(|e| eyre!(e))?;
         let build = build_receipt(b, build, version).wrap_err("forced build")?;
+        let auto = automatic(a, auto, &build).wrap_err("automatic search")?;
         let run = match run {
             Capture::TimedOut => RunReceipt {
                 completion: Completion::TimedOut,
@@ -294,8 +323,11 @@ impl Receipts {
             Capture::Exited(_) | Capture::Faulted { .. } => {
                 let process = run.exited().wrap_err("forced search")?;
                 let r = RawReport::parse(process).wrap_err("forced search")?;
-                ensure!(r.version == a.version, "mixed report versions");
-                if matches!(build, BuildReceipt::Refused) {
+                ensure!(
+                    Release::try_from(r.version.clone()) == Ok(version),
+                    "mixed report versions"
+                );
+                if matches!(build, BuildReceipt::Refused) && auto.is_some() {
                     ensure!(
                         matches!(
                             r.compile.as_ref().map(|c| c.outcome),
@@ -307,7 +339,10 @@ impl Receipts {
                 run_receipt(r, process, version).wrap_err("forced search")?
             }
         };
-        let auto = SearchReceipt::from_raw(a, auto).wrap_err("automatic search")?;
+        ensure!(
+            auto.is_some() || matches!(run.completion, Completion::Refused),
+            "only the automatic search refused the model"
+        );
         Ok(Self {
             build,
             run,

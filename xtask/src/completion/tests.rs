@@ -150,6 +150,56 @@ fn a_runner_stop_with_only_a_class_is_a_loss_and_not_missing_evidence() {
 }
 
 #[test]
+fn a_model_every_process_refuses_matches_only_another_refusal() {
+    let refused = |kind: &str| {
+        let mut r = refusal(false);
+        r["compile"] = json!({"outcome":"not_attempted","reason":null,"state":null});
+        r["error"] = json!({"kind":kind,"reason":"unsupported","message":"opaque"});
+        r
+    };
+    let whole = || {
+        parse(
+            refused("runner"),
+            refused("generation"),
+            refused("generation"),
+        )
+    };
+    let model = whole();
+    assert_eq!(model.completion(), &Completion::Refused);
+    assert!(model.automatic().is_none());
+    assert_eq!(
+        compare_completion(Some(&whole()), Some(&model)),
+        Change::Same
+    );
+    rejected(&model, Change::Lost);
+    let gained = |expected: &Expected| {
+        compare_expected(
+            Reference::Measured(Some(&model)),
+            expected,
+            Some(&compiled(1)),
+        )
+    };
+    assert_eq!(gained(&success()), Change::Gained);
+    assert_eq!(gained(&Expected::Safety), Change::AnswerChanged);
+    // no answer is no evidence for the oracle, while a limit requires a compiled state
+    assert_eq!(
+        compare_expected(Reference::Unrecorded, &success(), Some(&model)),
+        Change::Undecided
+    );
+    assert_eq!(
+        compare_limit(Words::MIN, &success(), Some(&model)),
+        Change::Lost
+    );
+    for (build, run, auto) in [
+        (build(), check(1), refused("generation")),
+        (refused("runner"), refusal(false), refused("generation")),
+        (refused("runner"), refused("generation"), automatic()),
+    ] {
+        assert!(Receipts::parse(&process(&build), &process(&run), &process(&auto)).is_err());
+    }
+}
+
+#[test]
 fn forced_decline_is_lost_even_if_the_automatic_answer_matches() {
     let r = parse(refusal(true), refusal(false), automatic());
     assert_eq!(
@@ -293,9 +343,10 @@ fn wrong_reason_case_or_expired_exception_cannot_cover_a_trap() {
 fn automatic_engine_is_independent_and_answer_changes_take_precedence() {
     let a = compiled(1);
     let b = parse(build(), check(1), check(1));
-    assert_eq!(a.auto.peak_rss, Bytes(4096));
-    assert_eq!(a.auto.wall, Duration::from_millis(12));
-    assert_ne!(a.auto.route, b.auto.route);
+    let (old, new) = (a.automatic().unwrap(), b.automatic().unwrap());
+    assert_eq!(old.peak_rss, Bytes(4096));
+    assert_eq!(old.wall, Duration::from_millis(12));
+    assert_ne!(old.route, new.route);
     assert_eq!(compare_completion(Some(&a), Some(&b)), Change::Same);
     let mut wrong = automatic();
     wrong["stats"]["generated"] = json!(4);
@@ -387,7 +438,7 @@ fn settled() -> Receipts {
 fn startup_answers_match_each_other_and_lose_to_a_compiled_model() {
     let r = settled();
     assert_eq!(r.completion(), &Completion::Settled);
-    assert_eq!(r.automatic().route, Route::Startup);
+    assert_eq!(r.automatic().unwrap().route, Route::Startup);
     assert_eq!(compare_completion(Some(&r), Some(&r)), Change::Same);
     rejected(&r, Change::Lost);
 }
