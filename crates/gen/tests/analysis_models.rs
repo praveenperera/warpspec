@@ -174,7 +174,7 @@ fn a_run_that_reaches_a_trap_stops_without_an_answer() {
                    Inv == x < 5 \\/ Cardinality(SUBSET s) > 1";
     Case::new("ReachCharge", subsets, cfg)
         .max_set_size(16)
-        .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::SetCharge));
+        .compiles(End::Pass, (7, 7, 7));
     let tuples = "EXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y \\in {<<1>>, <<1, 2>>}\n\
                   Next == x' = 1 - x /\\ UNCHANGED y\nInv == x = 0 \\/ y \\notin {{1}}";
     Case::new("ReachMixed", tuples, cfg).compiles(invariant_error("Inv"), (3, 3, 2));

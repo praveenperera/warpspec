@@ -240,18 +240,7 @@ impl Spec<'_> {
     /// `SUBSET v` of a set held whole
     pub(super) fn whole_power(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         self.no_more_than(&v, POWER_ROOM, id)?;
-        self.lists(Some(1 << POWER_ROOM), id)?;
         self.on_arena(ArenaOp::Power, [v], id)
-    }
-
-    /// `UNION v` of a set held whole
-    pub(super) fn whole_union(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        let sets = self.listed_most(&v, id)?;
-        let all = self.on_arena(ArenaOp::Flatten, [v], id)?;
-        let each = self.listed_most(&all, id)?;
-        let listed = sets.zip(each).and_then(|(n, m)| n.checked_mul(m));
-        self.lists(listed.map(|n| n.max(self.entries)), id)?;
-        Ok(all)
     }
 
     /// Whether the value `x` held whole is a model value, which TLC finds in no set of

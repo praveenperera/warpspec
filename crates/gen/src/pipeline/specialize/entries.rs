@@ -9,10 +9,32 @@ use warpspec_value::entries::{self, Allocation};
 use super::env::{Callable, Env};
 use super::sets::SetVal;
 use super::value::{Demand, all_static, comparable};
-use super::{R, Spec, St, sorts, static_bool, static_int};
+use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
 use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
+
+/// Largest single lazy listing available to a later enumeration.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LazyListings(u64);
+
+impl LazyListings {
+    pub(super) fn bound(self) -> RawEntries {
+        RawEntries::Bounded(self.0)
+    }
+
+    pub(super) fn including(self, distinct: u64) -> u64 {
+        if distinct == 0 {
+            0
+        } else {
+            self.0.max(distinct)
+        }
+    }
+
+    pub(super) fn join(&mut self, other: Self) {
+        self.0 = self.0.max(other.0);
+    }
+}
 
 /// The canonical value and what a Reducible operation can copy before normalization.
 #[derive(Clone)]
@@ -278,6 +300,14 @@ fn copy_entries<T, E>(
 }
 
 impl<'a> Spec<'a> {
+    pub(super) fn lists_lazy(&mut self, n: Option<u64>, id: Option<ExprId>) -> R<()> {
+        self.lists(n, id)?;
+        if let Some(n) = n {
+            self.entries.join(LazyListings(n));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_listed(&mut self, n: u64, id: Option<ExprId>) -> R<()> {
         if n <= self.vector_limit() {
             return Ok(());
@@ -366,16 +396,18 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> Evaluated {
-        if !matches!(sorts::of(&key.value), Sort::Set(_)) {
+        if !matches!(sorts::of(&key.value), Sort::Set(_) | Sort::Dynamic) {
             return key;
         }
         // Domain membership can normalize a set key before its body runs.
         let key = self.with_entry_facts(key, expr, env, st);
-        let bound = key.upper(self);
-        if key.few_repeats() {
-            return Evaluated::new(key.value, RawEntries::FewRepeats(bound));
-        }
-        Evaluated::bounded(key.value, bound)
+        let bound = key.upper(self).or_else(|| self.kept_entries(expr, env, st));
+        let raw = if key.few_repeats() {
+            RawEntries::FewRepeats(bound)
+        } else {
+            bound.map_or(RawEntries::Unknown, RawEntries::Bounded)
+        };
+        Evaluated { raw, ..key }
     }
 
     /// What the syntax of `expr` tells of the repeats in each set its value holds
@@ -393,12 +425,70 @@ impl<'a> Spec<'a> {
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
         let v = self.evaluated(expr, env, st, Demand::Value)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
-        if matches!(v.raw, RawEntries::Unknown)
-            && let Some(bound) = self.kept_entries(expr, env, st)
-        {
-            v.raw = RawEntries::Bounded(bound);
+        if matches!(v.raw, RawEntries::Unknown) {
+            let bound = match &expr.kind {
+                ExprKind::Local(slot)
+                    if matches!(sorts::of(&v.value), Sort::Set(_))
+                        && self.form_scope(st).mapped_set(self.input, *slot, env) =>
+                {
+                    Some(self.vector_limit())
+                }
+                ExprKind::Field(..) if !self.facts.effects.at(expr.id()).any() => {
+                    match self.trial(|s| s.field_entries(expr, env, st)) {
+                        Ok(n) => n,
+                        Err(h @ Halt::Halted(_)) => return Err(h),
+                        Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                    }
+                }
+                _ => self.kept_entries(expr, env, st),
+            };
+            if let Some(n) = bound {
+                v.raw = RawEntries::Bounded(n);
+            }
         }
         Ok(v)
+    }
+
+    /// Follow projections through pure record constructors. A trial can supply a static
+    /// bound, but none of the temporaries it emits can escape into the caller.
+    fn field_entries(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Option<u64>> {
+        let mut fields = Vec::new();
+        let (mut current, mut scope) = (expr, env.clone());
+        for _ in 0..super::MAX_UNFOLD {
+            self.charge(1)?;
+            let Some(resolved) = self.unwrap_set_tracked(st, current, &scope) else {
+                return Ok(None);
+            };
+            (current, scope) = resolved;
+            match &current.kind {
+                ExprKind::Field(source, name) => {
+                    fields.push(*name);
+                    current = source;
+                }
+                ExprKind::Record(values) => {
+                    let Some((_, value)) = fields
+                        .pop()
+                        .and_then(|field| values.iter().find(|(name, _)| *name == field))
+                    else {
+                        return Ok(None);
+                    };
+                    current = value;
+                    if fields.is_empty() {
+                        let value = self.operand(current, &scope, st)?;
+                        return Ok(value.upper(self));
+                    }
+                }
+                ExprKind::Call(op, args) if !args.is_empty() => {
+                    let def = &self.input.program.ops[*op];
+                    if def.recursive || def.rec_fn || def.rec_dom_owner.is_some() {
+                        return Ok(None);
+                    }
+                    (current, scope) = self.call_frame(&Callable::Global(*op), args, &scope)?;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// The most entries of the set combination startup kept for the definition `expr` names

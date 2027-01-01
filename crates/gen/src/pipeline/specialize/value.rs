@@ -619,6 +619,9 @@ impl<'a> Spec<'a> {
             Mode::View if self.input.plan.symmetry.is_some() => {
                 unsupported("an ENABLED in a VIEW under SYMMETRY")
             }
+            Mode::Next if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() => {
+                self.enabled(a, None, env)
+            }
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env),
             Mode::Init
             | Mode::Next
@@ -3349,7 +3352,7 @@ impl<'a> Spec<'a> {
         let id = Some(body.id());
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
         let base = self.entries;
-        let mut total = Some(0u64);
+        let mut largest = base;
         for ctx in self.contexts(statics)? {
             let benv = self.raising(raising, |s| s.bind_walked(binds, &ctx, width, env, id))?;
             let key = match <[CanonValue; 1]>::try_from(ctx) {
@@ -3358,14 +3361,12 @@ impl<'a> Spec<'a> {
                 Err(ks) => self.op(self.tree.seq(ks), id)?,
             };
             // Sibling keys do not receive one another's results as operands.
-            // Preserve all their entries for later consumers of the function.
             self.entries = base;
             let v = self.raising(raising, |s| s.value(body, &benv, st))?;
-            total = total.and_then(|n| n.checked_add(self.entries - base));
+            largest.join(self.entries);
             keyed.push((key, v));
         }
-        self.entries = base;
-        self.lists(total, id)?;
+        self.entries = largest;
         self.make_function(keyed, id)
     }
 

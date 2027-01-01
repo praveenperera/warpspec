@@ -610,19 +610,19 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..3",
             format!(r"Cardinality({p} \cup {{{{1}},{{2}},{{3}}}}) = 8"),
             true,
-            Built::Declines(Some(19)),
+            Built::Declines(Some(11)),
         ),
         (
             "1..10",
             r"Cardinality({1 : i \in s} \cup {2}) = 2".to_string(),
             true,
-            Built::Declines(Some(20)),
+            Built::Declines(Some(11)),
         ),
         (
             "1..10",
             r"Cardinality({2} \cup {1 : i \in s}) = 2".to_string(),
             false,
-            Built::Declines(Some(20)),
+            Built::Compiles,
         ),
         // fingerprinting keeps the interval, so its union with itself is built at once and
         // copies its 8 entries
@@ -654,7 +654,7 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..2",
             format!(r"Cardinality(({p} \cup {p}) \cap {p}) = 4"),
             false,
-            Built::Declines(Some(16)),
+            Built::Compiles,
         ),
         (
             "1..3",
@@ -666,45 +666,55 @@ fn set_builds_charge_the_entries_tlc_adds_before_normalizing() {
             "1..2",
             format!(r"Cardinality(UNION {{{p} \cup {p}, {{}}}}) = 4"),
             false,
-            Built::Declines(Some(16)),
+            Built::Compiles,
         ),
         // UNION walks both members' entries, 6 and 6, though they share 5
         (
             "{}",
             r"Cardinality(UNION ({1..6} \cup {2..7})) = 7".to_string(),
             true,
-            Built::Declines(Some(14)),
+            Built::Declines(Some(12)),
         ),
         (
             "1..10",
             r"Cardinality({1 : i \in s} \cap {1,2}) = 1".to_string(),
             false,
-            Built::Declines(Some(20)),
+            Built::Compiles,
         ),
         // an empty receiver hands back the map itself, its 10 entries and all
         (
             "{}",
             r"Cardinality((s \cup {1 : i \in 1..10}) \cup {2}) = 2".to_string(),
             true,
-            Built::Declines(Some(20)),
+            Built::Declines(Some(11)),
         ),
         // an eager cap keeps each of its receiver's 10 entries it admits
         (
             "{}",
             r"Cardinality(({1 : i \in 1..10} \cap {1}) \cup {2}) = 2".to_string(),
             true,
-            Built::Declines(Some(20)),
+            Built::Declines(Some(11)),
         ),
     ];
     let mut wrong = Vec::new();
     for (init, inv, tlc_raises, want) in cases {
         let body = format!("Init == s = {init}\nNext == s' = s\nInv == {inv}");
+        let reference = reference_check(&body, &bounded_options()).unwrap();
+        let counts = &reference.stats;
+        assert_eq!(
+            (counts.distinct, counts.generated, counts.depth),
+            (1, if tlc_raises { 1 } else { 2 }, 1),
+            "{body}"
+        );
         if tlc_raises {
-            let reference = reference_verdict(&body, &bounded_options());
-            assert!(initial_error(&reference), "{body}: {reference:?}");
+            assert!(
+                initial_error(&reference.verdict),
+                "{body}: {:?}",
+                reference.verdict
+            );
         } else {
-            let reference = reference_verdict(&body, &bounded_options());
-            assert_eq!(reference, Verdict::Passed, "{body}");
+            assert_eq!(reference.verdict, Verdict::Passed, "{body}");
+            assert!(reference.trace.is_none(), "{body}");
         }
         let f = Fixture::load_with(
             "Sparse",

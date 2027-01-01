@@ -20,7 +20,7 @@ use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
 use super::bags::Combine;
-use super::entries::{Evaluated, Repeats};
+use super::entries::{Evaluated, RawEntries, Repeats};
 use super::env::{Bound, Env};
 use super::lexical::StateRead;
 use super::sets::TupleWidth;
@@ -260,15 +260,20 @@ impl<'a> Spec<'a> {
             B::Subset => match arg(0) {
                 CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
                 v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    let most = self.most(&v).and_then(|n| 1u64.checked_shl(n));
-                    self.lists(most, id)?;
+                    if self.most(&v).is_none_or(|n| n >= 31) {
+                        return unsupported(
+                            "a powerset whose size may exceed a signed 32-bit count",
+                        );
+                    }
                     let sort = Sort::Set(Box::new(sorts::of(&v)));
                     self.produce(SetSource::Power(v), sort, id)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
                 CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
             },
-            B::BigUnion => self.big_union(arg(0), id).map(|(v, _)| v),
+            B::BigUnion => self
+                .big_union(arg(0), &args[0], env, st, id)
+                .map(|v| v.value),
             B::Domain => self.domain(arg(0), id),
             B::Cardinality => match arg(0) {
                 CoreVal::Static(s) => {
@@ -864,8 +869,18 @@ impl<'a> Spec<'a> {
                 return self.fail(FaultCause::EvalError, site.label.clone(), site.expr);
             }
         }
-        // a constant TLC may keep is normalized, which drops its repeats
-        result.map(|v| v.converted(read == StateRead::Visible))
+        let mut converted = result?.converted(read == StateRead::Visible);
+        // Two lazy operands always build a SetCupValue. Its conversion appends
+        // at most the entries counted by the union, even if TLC normalizes it.
+        if matches!(converted.raw, RawEntries::Unknown)
+            && let ExprKind::Builtin(BuiltinId::Union, args) = &operand.kind
+            && args
+                .iter()
+                .all(|a| self.form(st, a, env).reduces() == Some(false))
+        {
+            converted.raw = self.entries.bound();
+        }
+        Ok(converted)
     }
 
     /// DOMAIN reads an unbuilt constructor's bound without forcing any entry
@@ -959,24 +974,66 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let v = self.union_operand(sets, env, st)?;
-        let enumerated = self.form_scope(st).enumerated(self.input, sets, env);
-        let (value, listed) = self.big_union(v, id)?;
-        // TLC normalizes an enumerated set before it walks it, and a lazy one repeats members
-        Ok(Evaluated::bounded(value, listed.filter(|_| enumerated)).reducible(enumerated))
+        self.big_union(v, sets, env, st, id)
     }
 
-    /// `UNION v`, with the most entries TLC lists for it where it normalized `v` and each set
-    /// in it
-    fn big_union(&mut self, v: CoreVal, id: Option<ExprId>) -> R<(CoreVal, Option<u64>)> {
-        match v {
+    /// A lazy UNION can repeat both entire component sets and members within each one.
+    fn big_union(
+        &mut self,
+        v: CoreVal,
+        sets: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let enumerated = self.form_scope(st).enumerated(self.input, sets, env);
+        let distinct = enumerated || self.enumerates_distinct(st, sets, env);
+        let listed_parts = enumerated || self.computed(st, sets, env);
+        let previous = self.entries;
+        let inner = |n| {
+            if listed_parts {
+                n
+            } else {
+                previous.including(n)
+            }
+        };
+        let product = |(n, m)| {
+            let outer = if distinct { n } else { previous.including(n) };
+            outer.checked_mul(inner(m))
+        };
+        let charge = |s: &mut Self, listed| {
+            if enumerated {
+                s.lists(listed, id)
+            } else {
+                s.lists_lazy(listed, id)
+            }
+        };
+        let (value, listed) = match v {
             CoreVal::Static(s) => {
-                let listed = members(&s).and_then(|sets| {
-                    sets.iter()
-                        .try_fold(0u64, |n, x| Some(n + members(x)?.len() as u64))
-                });
-                self.lists(listed.map(|n| n.max(self.entries)), id)?;
+                let listed = if let Node::Set(parts) = s.node() {
+                    let mut sizes = parts.iter().map(|part| match part.node() {
+                        Node::Set(xs) => Some(xs.len() as u64),
+                        Node::Bool(_)
+                        | Node::Int(_)
+                        | Node::Str(_)
+                        | Node::Model(_)
+                        | Node::Seq(_)
+                        | Node::Rec(_)
+                        | Node::Fun(_) => None,
+                    });
+                    if distinct {
+                        sizes.try_fold(0u64, |sum, n| sum.checked_add(inner(n?)))
+                    } else {
+                        sizes
+                            .try_fold(0u64, |max, n| Some(max.max(n?)))
+                            .and_then(|largest| product((parts.len() as u64, largest)))
+                    }
+                } else {
+                    None
+                };
+                charge(self, listed)?;
                 let r = ops::big_union::<_, OpError>(self.tree, &s);
-                Ok((CoreVal::Static(self.op(r, id)?), listed))
+                (CoreVal::Static(self.op(r, id)?), listed)
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_))
                 if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
@@ -985,14 +1042,24 @@ impl<'a> Spec<'a> {
                 let member = self.shapes.elem(shape);
                 let listed = (self.capacity(shape))
                     .zip(self.capacity(member))
-                    .and_then(|(n, m)| u64::from(n).checked_mul(u64::from(m)));
-                self.lists(listed.map(|n| n.max(self.entries)), id)?;
+                    .and_then(|(n, m)| product((u64::from(n), u64::from(m))));
+                charge(self, listed)?;
                 let sort = sorts::elem(&sorts::of(&v));
-                Ok((self.produce(SetSource::Flatten(v), sort, id)?, listed))
+                (self.produce(SetSource::Flatten(v), sort, id)?, listed)
             }
-            v @ CoreVal::Dynamic(_, Sort::Dynamic) => Ok((self.whole_union(v, id)?, None)),
-            CoreVal::Dynamic(..) => unsupported("UNION of a value other than a set of sets"),
-        }
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => {
+                let outer = self.listed_most(&v, id)?;
+                let all = self.on_arena(ArenaOp::Flatten, [v], id)?;
+                let each = self.listed_most(&all, id)?;
+                let listed = outer.zip(each).and_then(product);
+                charge(self, listed)?;
+                (all, listed)
+            }
+            CoreVal::Dynamic(..) => {
+                return unsupported("UNION of a value other than a set of sets");
+            }
+        };
+        Ok(Evaluated::bounded(value, listed.filter(|_| enumerated)).reducible(enumerated))
     }
 
     /// Bind the Java operands exactly once, including arguments the body never reads
@@ -1768,7 +1835,6 @@ impl<'a> Spec<'a> {
         if width > 16 {
             return super::too_large("SUBSET of a set", Some(width), id);
         }
-        self.lists(Some(1u64 << width), id)?;
         self.op(ops::subset::<_, OpError>(self.tree, set), id)
     }
 
@@ -1815,6 +1881,7 @@ impl<'a> Spec<'a> {
         &mut self,
         op: SetOp,
         [a, b]: [&CoreVal; 2],
+        reduces: [bool; 2],
         listing: Listing,
         id: Option<ExprId>,
     ) -> R<()> {
@@ -1823,11 +1890,24 @@ impl<'a> Spec<'a> {
             Listing::Counted => {}
         }
         let (n, m) = (self.listed_most(a, id)?, self.listed_most(b, id)?);
+        let [n, m] = std::array::from_fn(|i| {
+            [n, m][i].map(|size| {
+                if reduces[i] {
+                    size
+                } else {
+                    self.entries.including(size)
+                }
+            })
+        });
         let listed = match op {
             SetOp::Union => n.zip(m).and_then(|(n, m)| n.checked_add(m)),
             SetOp::Intersect | SetOp::Difference => n,
         };
-        self.lists(listed.map(|n| n.max(self.entries)), id)
+        if reduces == [true, true] {
+            self.lists(listed, id)
+        } else {
+            self.lists_lazy(listed, id)
+        }
     }
 
     fn combined(
@@ -1856,7 +1936,7 @@ impl<'a> Spec<'a> {
             SetOp::Union | SetOp::Intersect | SetOp::Difference => {}
         }
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
-            self.count_operands(op, [&a, &b], listing, id)?;
+            self.count_operands(op, [&a, &b], reduces, listing, id)?;
             let r = match op {
                 SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
                 SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
@@ -1873,7 +1953,7 @@ impl<'a> Spec<'a> {
         {
             let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
             let combine = |s: &mut Self| {
-                s.count_operands(op, [&a, &b], listing, id)?;
+                s.count_operands(op, [&a, &b], reduces, listing, id)?;
                 s.on_arena(ArenaOp::Combine(op), [a.clone(), b.clone()], id)
             };
             let a_empty = match reduces[0] {
@@ -1917,7 +1997,7 @@ impl<'a> Spec<'a> {
                 ),
             );
         }
-        self.count_operands(op, [&a, &b], listing, id)?;
+        self.count_operands(op, [&a, &b], reduces, listing, id)?;
         self.produce(SetSource::Combine(op, a, b), sort, id)
     }
 

@@ -2529,10 +2529,9 @@ fn a_powerset_test_walks_an_unbuilt_union_in_tlcs_raw_order() {
 #[test]
 fn tlceval_converts_as_tlc_does_where_it_caches() {
     let size_limit =
-        Decline::Generation("set size: building 16 entries may pass TLC's limit of 10");
-    let enabled = Decline::Generation(
-        "unsupported feature: an ENABLED outside a predicate over a stored state",
-    );
+        Decline::Generation("set size: building 11 entries may pass TLC's limit of 10");
+    let unknown_size =
+        Decline::Generation("set size: no bound proves a set build stays within TLC's limit of 10");
     let init_error = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
     let boolean_trace = [json!({"x":"FALSE","y":"2"})];
     let set_trace = [json!({"x":"{}","y":"2"})];
@@ -2569,7 +2568,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
              {[a |-> {7}], [a |-> {8}], [a |-> {9}]}"
                 .into(),
             set_error,
-            Some(size_limit),
+            Some(unknown_size),
         ),
         (
             "ProductRepeat",
@@ -2578,7 +2577,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
              {<<{7}, 1>>, <<{8}, 1>>, <<{9}, 1>>}"
                 .into(),
             set_error,
-            Some(size_limit),
+            Some(unknown_size),
         ),
         (
             "FunSetRepeat",
@@ -2587,7 +2586,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
              {[i \\in {1} |-> {7}], [i \\in {1} |-> {8}], [i \\in {1} |-> {9}]}"
                 .into(),
             set_error,
-            Some(size_limit),
+            Some(unknown_size),
         ),
         (
             "RecSetDistinct",
@@ -2606,7 +2605,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
              [a |-> {14}]}"
                 .into(),
             set_error,
-            Some(Decline::Generation("set size: building 20 entries may pass TLC's limit of 10")),
+            Some(unknown_size),
         ),
         (
             "NestedRecSetDistinct",
@@ -2616,7 +2615,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
              [a |-> {14}]}"
                 .into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Generation("set size: no bound proves a set build stays within TLC's limit of 10")),
+            Some(unknown_size),
         ),
         (
             "LetConst",
@@ -2667,21 +2666,21 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = {}".into(),
             format!("x' = {{}} /\\ ENABLED (LET k == 2 IN x' = TLCEval({union}) \\cup {three})"),
             set_error,
-            Some(enabled),
+            Some(size_limit),
         ),
         (
             "EnabledNoLet",
             "x = {}".into(),
             format!("x' = {{}} /\\ ENABLED (x' = TLCEval({union}) \\cup {three})"),
             Answer::passed((1, 2, 1)),
-            Some(enabled),
+            Some(size_limit),
         ),
         (
             "CachedRepeat",
             "x = TLCEval({1, 1, 1, 1, 1, 1, 1, 1, 1, 1}) \\cup {2}".into(),
             "UNCHANGED x".into(),
             Answer::passed((1, 2, 1)),
-            Some(Decline::Generation("set size: building 13 entries may pass TLC's limit of 10")),
+            Some(size_limit),
         ),
         (
             "CachedMixed",
