@@ -310,15 +310,36 @@ Next == x[1][{{}}] /\ UNCHANGED x"
     holds("Held", &body, QUIET, (1, 2, 1));
 }
 
-/// A constructor an action applies there steps once for each way its body holds
+/// A constructor an action applies there steps once for each way its body holds. TLC constructs
+/// a `LET` function again at each use, so no other use in the action builds the one it applies
 #[test]
 fn an_action_walks_the_body_of_a_constructor_it_applies() {
+    for (name, guard, expected) in [
+        ("Walked", "F[{}]", (1, 3, 1)),
+        ("Compared", r"F = F /\ F[{}]", (1, 3, 1)),
+        ("ReadFirst", r"F[{}] = TRUE /\ F[{}]", (1, 3, 1)),
+        ("WalkedTwice", r"F[{}] /\ F[{1}]", (1, 5, 1)),
+    ] {
+        let body = format!(
+            r"VARIABLE x
+Init == x = 0
+Next == LET F == {UNBUILT} IN {guard} /\ UNCHANGED x"
+        );
+        holds(name, &body, QUIET, expected);
+    }
+}
+
+/// An operator that receives a constructor may apply one TLC has built, so only the interpreter
+/// follows its steps
+#[test]
+fn only_the_interpreter_walks_a_constructor_an_operator_receives() {
     let body = format!(
         r"VARIABLE x
+Op(g) == g[{{}}]
 Init == x = 0
-Next == LET F == {UNBUILT} IN F[{{}}] /\ UNCHANGED x"
+Next == LET F == {UNBUILT} IN Op(F) /\ UNCHANGED x"
     );
-    interpreted("Walked", &body, QUIET, (1, 3, 1));
+    interpreted("Passed", &body, QUIET, (1, 3, 1));
 }
 
 /// Applying an unbuilt function for its value takes one step
