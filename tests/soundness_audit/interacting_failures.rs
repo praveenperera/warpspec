@@ -2261,21 +2261,18 @@ fn an_initial_check_error_names_its_state_only_where_tlc_does() {
     }
 }
 
-/// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised
+/// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised. The
+/// compiled backends leave it to the interpreter
 #[test]
 fn a_depth_first_constraint_error_names_its_initial_state() {
-    for (expr, compiles) in [
-        ("1 \\div x = 1", true),
-        ("{Nat, STRING} = {}", false),
-        ("{1, \"a\"} = {}", false),
-    ] {
+    for expr in ["1 \\div x = 1", "{Nat, STRING} = {}", "{1, \"a\"} = {}"] {
         let case = InitialCheckError {
             what: "depth first",
             check: "CONSTRAINT",
             expr,
             names_state: true,
             totals: [0, 2, 0],
-            compiles,
+            compiles: false,
         };
         let (tla, cfg) = case.model();
         for backend in ["interp", "jit", "rustc", AUTO_COLD] {
@@ -2294,7 +2291,7 @@ fn a_depth_first_constraint_error_names_its_initial_state() {
             ]);
             let v = parse(&out);
             let at = format!("{expr} on {backend}: {v}");
-            if matches!(backend, "jit" | "rustc") && !case.compiles {
+            if matches!(backend, "jit" | "rustc") {
                 assert_eq!(out.status.code(), Some(1), "{at}");
                 assert_eq!(v["result"], "stopped", "{at}");
                 assert!(v["trace"].is_null(), "{at}");
