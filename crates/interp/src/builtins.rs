@@ -209,7 +209,7 @@ impl<'p> Machine<'p> {
             // EvaluatingValue.eval wraps every throwable from the Java override
             BuiltinId::TlcEval => self
                 .tlc_eval(&args[0], env, cx)
-                .map_err(|fault| self.caught_eval(fault)),
+                .map_err(|fault| self.leaves_method(fault.wrapped())),
             BuiltinId::TlcGet => self.tlc_get(self.tlc_get_key(args, env, cx)?, cx),
             BuiltinId::TlcSet => {
                 let (key, v) = both()?;

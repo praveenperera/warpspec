@@ -660,18 +660,33 @@ pub const fn recovery_requirements(
         PrunedTwinRisk::Absent
     };
     // `setErrState` latches the first error unless the search continues
-    let passes = match (mode, failure) {
-        (CheckMode::Continue, TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(_))) => {
-            RecoveryPasses::Twice(SecondTrace::RaisedAgain)
-        }
-        (CheckMode::Continue, TraceFailure::EvalError(EvalErrorSite::SuccessorUnassigned(_))) => {
-            RecoveryPasses::Twice(SecondTrace::UnassignedAgain)
-        }
-        (
-            CheckMode::Continue,
-            TraceFailure::EvalError(EvalErrorSite::Expansion(_, DeadlockAfterError::Reported)),
-        ) => RecoveryPasses::Twice(SecondTrace::Deadlock),
-        _ => RecoveryPasses::Once,
+    let passes = match mode {
+        CheckMode::Continue => match failure {
+            TraceFailure::EvalError(EvalErrorSite::SuccessorCheck(_)) => {
+                RecoveryPasses::Twice(SecondTrace::RaisedAgain)
+            }
+            TraceFailure::EvalError(EvalErrorSite::SuccessorUnassigned(_)) => {
+                RecoveryPasses::Twice(SecondTrace::UnassignedAgain)
+            }
+            TraceFailure::EvalError(EvalErrorSite::Expansion(_, DeadlockAfterError::Reported)) => {
+                RecoveryPasses::Twice(SecondTrace::Deadlock)
+            }
+            TraceFailure::EvalError(
+                EvalErrorSite::Expansion(_, DeadlockAfterError::NotReported)
+                | EvalErrorSite::InitialState
+                | EvalErrorSite::SuccessorConstraint(_),
+            )
+            | TraceFailure::Deadlock(_)
+            | TraceFailure::Invariant(_)
+            | TraceFailure::InitialProperty
+            | TraceFailure::ActionProperty(_)
+            | TraceFailure::Liveness => RecoveryPasses::Once,
+        },
+        CheckMode::Bfs
+        | CheckMode::Dfid
+        | CheckMode::Simulate
+        | CheckMode::Generate
+        | CheckMode::Conform => RecoveryPasses::Once,
     };
     RecoveryRequirements {
         shape,
@@ -762,18 +777,32 @@ impl RecoveryPlan {
     /// directly to printTrace, while deadlocks still go through doNextSetErr
     const fn worker_walk(&self, pruned: bool) -> Option<CounterexampleRecovery> {
         use CounterexampleRecovery::{HeldParent, KeptSuccessor};
-        match (self.context.mode, self.context.failure) {
-            (
-                CheckMode::Bfs,
-                TraceFailure::Invariant(InvariantSite::Successor(_))
-                | TraceFailure::ActionProperty(_),
-            ) => Some(if pruned { HeldParent } else { KeptSuccessor }),
-            (
-                CheckMode::Bfs | CheckMode::Continue,
-                TraceFailure::Deadlock(_)
-                | TraceFailure::EvalError(EvalErrorSite::Expansion(_, DeadlockAfterError::Reported)),
-            ) => Some(HeldParent),
-            _ => None,
+        let (from_bfs, from_continue) = match self.context.failure {
+            TraceFailure::Invariant(InvariantSite::Successor(_))
+            | TraceFailure::ActionProperty(_) => {
+                (Some(if pruned { HeldParent } else { KeptSuccessor }), None)
+            }
+            TraceFailure::Deadlock(_)
+            | TraceFailure::EvalError(EvalErrorSite::Expansion(_, DeadlockAfterError::Reported)) => {
+                (Some(HeldParent), Some(HeldParent))
+            }
+            TraceFailure::Invariant(InvariantSite::InitialState)
+            | TraceFailure::InitialProperty
+            | TraceFailure::EvalError(
+                EvalErrorSite::Expansion(_, DeadlockAfterError::NotReported)
+                | EvalErrorSite::InitialState
+                | EvalErrorSite::SuccessorConstraint(_)
+                | EvalErrorSite::SuccessorUnassigned(_)
+                | EvalErrorSite::SuccessorCheck(_),
+            )
+            | TraceFailure::Liveness => (None, None),
+        };
+        match self.context.mode {
+            CheckMode::Bfs => from_bfs,
+            CheckMode::Continue => from_continue,
+            CheckMode::Dfid | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => {
+                None
+            }
         }
     }
 

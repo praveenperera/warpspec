@@ -2,8 +2,6 @@
 
 use std::rc::Rc;
 
-use warpspec_abi::RaisedKind;
-
 use crate::DiagnosticStack;
 use crate::action::{Act, NextFault, Sink, Succ, enumerate_init};
 use crate::diagnostic::{DiagnosticPass, EvaluationDiagnostic, Thrown};
@@ -24,8 +22,8 @@ use crate::check::report::{PrintPhase, Trace};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
-    InvariantErrorAt, PropertyKind, Raised, Verdict,
+    CheckError, CheckRaised, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
+    InvariantErrorAt, PropertyKind, StateAttachment, Verdict,
 };
 use crate::check::witness::{Evidence, WitnessMismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -47,7 +45,7 @@ pub(in crate::check) enum InitReplay {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Replayed {
     /// The pass raises it as this kind
-    Known(Raised),
+    Known(CheckRaised),
     /// An operation on a value whose source the interpreter does not track, which TLC raises
     /// as a `FingerprintException` (going past it) only when the pass built that value
     UnknownSource,
@@ -59,16 +57,20 @@ enum Replayed {
 /// state), and an error raised outside any value's source, the evaluator's own included, is
 /// raised where it is, keeping its own kind. A core error the replay did not place is of unknown
 /// source
-fn replayed(raised: Raised, thrown: Option<Thrown>) -> Replayed {
+fn replayed(raised: CheckRaised, thrown: Option<Thrown>) -> Replayed {
     match (raised, thrown) {
         // the pass tests the value for a Boolean itself, past any operation on a value
-        (Raised::NotBoolean | Raised::Runtime, _) => Replayed::Known(raised),
-        (Raised::Sourced, _) | (_, Some(Thrown::Fingerprint)) => Replayed::Known(Raised::Sourced),
-        (_, Some(Thrown::UnknownSource)) | (Raised::Tlc, None) => Replayed::UnknownSource,
-        (Raised::Tlc | Raised::Undefined, Some(Thrown::Nested)) => Replayed::Known(Raised::Runtime),
-        (Raised::Undefined, None)
+        (CheckRaised::NotBoolean | CheckRaised::Runtime, _) => Replayed::Known(raised),
+        (CheckRaised::Sourced, _) | (_, Some(Thrown::Fingerprint)) => {
+            Replayed::Known(CheckRaised::Sourced)
+        }
+        (_, Some(Thrown::UnknownSource)) | (CheckRaised::Tlc, None) => Replayed::UnknownSource,
+        (CheckRaised::Tlc | CheckRaised::Undefined, Some(Thrown::Nested)) => {
+            Replayed::Known(CheckRaised::Runtime)
+        }
+        (CheckRaised::Undefined, None)
         | (
-            Raised::Method | Raised::Module | Raised::Overflow | Raised::Assert,
+            CheckRaised::Method | CheckRaised::Module | CheckRaised::Overflow | CheckRaised::Assert,
             Some(Thrown::Nested) | None,
         ) => Replayed::Known(raised),
     }
@@ -77,23 +79,23 @@ fn replayed(raised: Raised, thrown: Option<Thrown>) -> Replayed {
 /// The error that stops the second pass checking an initial state, or that it goes past
 enum Pass2 {
     Unprintable(String),
-    InitError(CheckError, Raised),
+    InitError(CheckError, CheckRaised),
     AtomError {
         atom: String,
         message: CheckError,
-        raised: Raised,
+        raised: CheckRaised,
     },
     InvError {
         k: Ordinal<Invariant>,
         state: List<Value>,
         pruned: bool,
         message: CheckError,
-        raised: Raised,
+        raised: CheckRaised,
     },
     InitPropError {
         k: Ordinal<InitialPart>,
         message: CheckError,
-        raised: Raised,
+        raised: CheckRaised,
     },
 }
 
@@ -113,6 +115,8 @@ struct SecondPass {
     reported: Option<(InitReported, List<Value>)>,
     /// Whether the source of an error the pass went past is unknown
     unknown_source: bool,
+    /// The class the evaluation raised the error with, which a value's source may have replaced
+    repeated: Option<CheckRaised>,
 }
 
 impl SecondPass {
@@ -126,18 +130,20 @@ impl SecondPass {
             placed: None,
             reported: None,
             unknown_source: false,
+            repeated: None,
         }
     }
 
     /// [`replayed`] in this pass, which goes past an error of unknown source as if it were a
     /// `FingerprintException`, noting it so the pass can tell afterwards whether the source
     /// changed TLC's answer
-    fn replayed(&mut self, m: &Machine<'_>, raised: Raised) -> Raised {
+    fn replayed(&mut self, m: &Machine<'_>, raised: CheckRaised) -> CheckRaised {
+        self.repeated = Some(raised);
         match replayed(raised, m.thrown()) {
             Replayed::Known(r) => r,
             Replayed::UnknownSource => {
                 self.unknown_source = true;
-                Raised::Sourced
+                CheckRaised::Sourced
             }
         }
     }
@@ -149,7 +155,7 @@ impl SecondPass {
     }
 
     /// Stops the pass at `stop`, or goes past it where TLC does on an error of kind `raised`
-    fn raise(&mut self, raised: Raised, stop: Pass2) -> bool {
+    fn raise(&mut self, raised: CheckRaised, stop: Pass2) -> bool {
         self.stop = Some(stop);
         if raised.counts_past() {
             self.past = Some(self.generated);
@@ -159,7 +165,7 @@ impl SecondPass {
 
     /// Raises an error checking whether an initial state is in the model
     fn init_error(&mut self, m: &Machine<'_>, f: Fault) -> R<bool> {
-        let Some(raised) = Raised::of(&f) else {
+        let Some(raised) = CheckRaised::of(&f) else {
             return Err(f);
         };
         let raised = self.replayed(m, raised);
@@ -254,7 +260,7 @@ impl SecondPass {
                 | Pass2::AtomError { raised, .. }
                 | Pass2::InvError { raised, .. }
                 | Pass2::InitPropError { raised, .. },
-            ) => *raised = Raised::Runtime,
+            ) => *raised = CheckRaised::Runtime,
             Some(Pass2::Unprintable(_)) | None => {}
         }
         Ok(())
@@ -284,7 +290,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         })
     }
 
-    /// CallStackTool repeats Init with the registers and seen states of the first pass
     /// CallStackTool repeats Init with the registers and seen states of the first pass
     /// It forces initial checks even on repeats but adds only new states to LiveCheck
     pub(in crate::check) fn replay_init(
@@ -331,6 +336,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     return Err(Fault::unsupported(
                         "printing a stored function changes the initial check on replay",
                     ));
+                }
+                if let Some(raised) = pass.repeated {
+                    E::initial_class(self, raised)?;
                 }
                 let expected = if batch { prior_level } else { self.stats.queue };
                 self.settle_check(&mut pass, context, level.len() as u64 == expected)?;
@@ -464,7 +472,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Ok(InModel::Kept) => true,
             Ok(InModel::Pruned) => false,
             Ok(InModel::NotBoolean(_, why)) => {
-                return Ok(pass.stop_at(Pass2::InitError(why, Raised::NotBoolean)));
+                return Ok(pass.stop_at(Pass2::InitError(why, CheckRaised::NotBoolean)));
             }
             Err(f) => return pass.init_error(self.m, f),
         };
@@ -476,7 +484,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             let derived = match self.derived_key(State::Built(t), 1) {
                 Ok(d) => d,
-                Err(f) if Raised::of(&f).is_some() && t.iter().any(value::holds_unlisted_union) => {
+                Err(f)
+                    if CheckRaised::of(&f).is_some()
+                        && t.iter().any(value::holds_unlisted_union) =>
+                {
                     return Ok(pass.stop_at(Pass2::Unprintable(f.to_string())));
                 }
                 Err(f) => {
@@ -485,7 +496,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         && self.prog.plan.symmetry.is_none()
                         && self.m.unlisted_variable(t, &f)
                     {
-                        let raised = Raised::Sourced;
+                        let raised = CheckRaised::Sourced;
                         let stop = Pass2::InitError(CheckError::raised(f)?, raised);
                         return Ok(pass.raise(raised, stop));
                     }
@@ -507,7 +518,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     if let Some((atom, error)) = failed {
                         let message = CheckError::raised(error.fault().clone())?;
                         let raised =
-                            Raised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
+                            CheckRaised::of(error.fault()).ok_or_else(|| error.fault().clone())?;
                         // an error of unknown source keeps its kind, whose totals are then unknown
                         let raised = match replayed(raised, self.m.thrown()) {
                             Replayed::Known(placed) => placed,
@@ -794,23 +805,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         InitAtomError { state, atom, error }: InitAtomError,
         reported: Option<(InitReported, List<Value>)>,
     ) -> R<(Verdict, Option<Trace>)> {
-        // doInit retains errState for runtime and fingerprint errors, but an EvalException
-        // escapes before the functor can return its state to the model checker
-        let core = Raised::of(&error.to_fault()).and_then(Raised::kind) == Some(RaisedKind::Core);
+        let attachment = CheckRaised::of(&error.to_fault())
+            .map(|raised| StateAttachment::of(self.init_batch(), raised))
+            .ok_or_else(|| error.to_fault())?;
         // the second pass prints the state it found failing a check, past the error's own
-        let shown = match &reported {
-            Some((check, state)) => Some((
+        let shown = match (&reported, attachment) {
+            (Some((check, state)), _) => Some((
                 state.clone(),
                 match check {
                     InitReported::Invariant(name) => Head::Violated(name),
                     InitReported::Property(name) => Head::Property(PropertyKind::Initial, name),
                 },
             )),
-            None if core => Some((
+            (None, StateAttachment::Named) => Some((
                 self.nodes[state as usize].state.clone(),
                 Head::InitTemporal(&atom),
             )),
-            None => None,
+            (None, StateAttachment::Alone) => None,
         };
         let trace = shown
             .map(|(state, head)| self.render(&[(state, None, false, None)], head))

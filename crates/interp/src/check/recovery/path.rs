@@ -17,7 +17,7 @@ use crate::check::failure::{At, recovery};
 use crate::check::recovery::Step;
 use crate::check::recovery::{PrintedPrefix, RecoveryNotes, recovered_fault};
 use crate::check::search::Search;
-use crate::check::verdict::Raised;
+use crate::check::verdict::CheckRaised;
 use crate::check::witness::Evidence;
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -314,7 +314,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 // TLC builds the entire matching action before it compares successors
                 Err(f) if final_action && problem.is_none() => {
-                    let Some(kind) = Raised::of(&f.fault).and_then(Raised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
                         return Err(recovered_fault(f.fault));
                     };
                     notes.raised = TlcError::of(&f.fault);

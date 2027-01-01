@@ -372,7 +372,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     E::finish(&s, &verdict).map_err(stop)?;
     let unreduced = match s.unrecorded.take() {
         Some(Unrecorded::Symmetry(plan)) => Some(*plan),
-        _ => None,
+        Some(Unrecorded::Claimed(_)) | None => None,
     };
     let stats = std::mem::take(&mut s.stats);
     drop(s);

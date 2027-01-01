@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use warpspec_abi::trace_recovery::{self as tr, TraceFailure};
 use warpspec_sema::startup::UnderSymmetry;
 
@@ -15,7 +15,7 @@ use crate::eval::{Draws, Machine};
 use crate::finalize::Finalized;
 use crate::value::Value;
 
-use crate::check::verdict::{InitDiagnostic, Verdict};
+use crate::check::verdict::{InitDiagnostic, NamedState, Verdict};
 
 /// What a search counted where it stopped, as TLC's closing totals count it: for a failure,
 /// up to and with the state that failed
@@ -69,6 +69,26 @@ pub struct Trace {
 }
 
 impl Trace {
+    /// The initial state `state` TLC names with `error`, raised asking whether it is in the model
+    pub(super) fn at_initial_state(error: &str, state: &NamedState) -> Self {
+        Self {
+            recovery: None,
+            text: format!(
+                "Error: {error}\nWhile working on the initial state:\n{}",
+                state.text
+            ),
+            json: json!({
+                "trace": [{
+                    "action": "Initial predicate",
+                    "state": 1,
+                    "tla": state.tla,
+                    "vars": state.vars,
+                }],
+                "violation": {"kind": "init evaluation", "name": null},
+            }),
+        }
+    }
+
     /// The failure that led to this BFS trace, before any alias changed its rows
     pub fn failure(&self) -> Option<TraceFailure> {
         self.recovery
