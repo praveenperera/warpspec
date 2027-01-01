@@ -4,7 +4,7 @@
 use warpspec_intern::gm::FAILED;
 use warpspec_lir::build::{BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg};
 use warpspec_lir::build::{StagedLocal, StagedVal};
-use warpspec_lir::ir::Ty;
+use warpspec_lir::ir::{ExprKind, Ty};
 
 use super::Repeats;
 use super::edge::{EdgeStates, Side};
@@ -248,6 +248,11 @@ pub fn eq(
     y: &StagedVal,
     u: &Universes,
 ) -> BuildResult<StagedVal> {
+    if let Rep::Variants(rows) = rep
+        && let Some(row) = built_row(x).or_else(|| built_row(y))
+    {
+        return eq_row(b, rows, row, x, y, u);
+    }
     let shared = match CompareCost::of(rep, &u.compared) {
         CompareCost::OneValue | CompareCost::SmallFlat => return x.clone().eq(y.clone()),
         CompareCost::SharedCall(form) => Some(same(form)),
@@ -261,6 +266,43 @@ pub fn eq(
         return Ok(equal);
     }
     eq_parts(b, rep, &x, &y, u)
+}
+
+/// The row of the variant `x` builds, none where only a run knows it
+fn built_row(x: &StagedVal) -> Option<usize> {
+    let ExprKind::Tuple(parts) = &x.as_expr().kind else {
+        return None;
+    };
+    match parts.first()?.kind {
+        ExprKind::Int(tag) => usize::try_from(tag).ok(),
+        _ => None,
+    }
+}
+
+/// [`eq`] of two variants, one of them built in `row`. The payloads of the other rows are zero
+/// in both wherever the rows match, so only that of `row` is read
+fn eq_row(
+    b: &mut BlockBuilder<'_, '_>,
+    rows: &[Rep],
+    row: usize,
+    x: &StagedVal,
+    y: &StagedVal,
+    u: &Universes,
+) -> BuildResult<StagedVal> {
+    let x = b.share("left", x.clone())?;
+    let y = b.share("right", y.clone())?;
+    let same = b.let_val("same", x.clone().field(0)?.eq(y.clone().field(0)?)?)?;
+    let Some(payload) = rows.get(row) else {
+        return Err(BuildError::InvalidLayout(format!(
+            "a variant built in row {row}"
+        )));
+    };
+    let at = index(row + 1)?;
+    b.if_then(same.get(), |b| {
+        let equal = eq(b, payload, &x.field(at)?, &y.field(at)?, u)?;
+        b.assign_local(&same, equal)
+    })?;
+    Ok(same.get())
 }
 
 /// What an equality test of two values of one form costs, cheapest first, which decides the
@@ -609,5 +651,77 @@ impl Lowering<'_> {
             })
         })?;
         Ok(less.get())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use warpspec_cranelift::CompiledModel;
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::Int;
+
+    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
+    use crate::pipeline::{CompileOptions, compile};
+
+    /// A record compared with one built in the step is equal only on the same fields holding the
+    /// same values, whichever side is built
+    #[test]
+    fn a_built_variant_equals_only_its_own_fields_and_values() {
+        let tla = r#"---- MODULE BuiltVariant ----
+EXTENDS Naturals
+VARIABLES m, n
+Init == /\ m \in {[tag |-> "a", x |-> i] : i \in 0..1}
+                 \cup {[tag |-> "b", x |-> i, y |-> j] : i \in 0..1, j \in 0..1}
+                 \cup {[tag |-> "c", x |-> i, z |-> j] : i \in 0..1, j \in 0..1}
+        /\ n \in 0..1
+Next == UNCHANGED <<m, n>>
+Short == (m = [tag |-> "a", x |-> n]) <=> (m.tag = "a" /\ m.x = n)
+Long == ([tag |-> "b", x |-> n, y |-> 1 - n] = m) <=> (m.tag = "b" /\ m.x = n /\ m.y = 1 - n)
+Never == m # [tag |-> "c", x |-> n, z |-> n]
+====
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = (
+            dir.path().join("BuiltVariant.tla"),
+            dir.path().join("M.cfg"),
+        );
+        fs::write(&spec, tla).unwrap();
+        fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANTS Short Long Never\n").unwrap();
+        let snapshot = startup(
+            &spec,
+            &cfg,
+            RunConfig::recorded(Options::default(), Limits::default()),
+            |outcome| match outcome {
+                StartupOutcome::Ready(ready) => Ok(ready.snapshot().unwrap().clone()),
+                StartupOutcome::Settled(_) => panic!("unexpected settled startup"),
+            },
+        )
+        .unwrap();
+        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let input = snapshot.compiler_input(request).unwrap();
+        let package = compile(&input, CompileOptions::default()).unwrap();
+        let module = package.lir().unwrap();
+        let jit = CompiledModel::compile(module).unwrap();
+        let lir = Interp::new(module).unwrap();
+        let states: Vec<_> = module
+            .meta
+            .init
+            .chunks(module.meta.words as usize)
+            .collect();
+        assert_eq!(states.len(), 20);
+        let mut failed = [0; 3];
+        for s in states {
+            for (code, failed) in (1u32..).zip(&mut failed) {
+                let words = s.iter().map(|&w| Value::int(Int::U64, w.into())).collect();
+                let args = &mut [Value::Array(words), Value::int(Int::U32, code.into())];
+                let found = lir.call("invariant_failed", args, None).unwrap().bits();
+                assert_eq!(found, jit.invariant_failed(s, code).map(u128::from));
+                *failed += u32::from(found != Some(0));
+            }
+        }
+        assert_eq!(failed, [0, 0, 2]);
     }
 }
