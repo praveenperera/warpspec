@@ -1,6 +1,9 @@
+//! Checks rotating CPU models and scaling curves against a previous binary, run as
+//! `cargo xtask continuous-check`. [`crate::bench::cli::completion`] runs and grades each
+//! model; this module plans the rows, reuses saved evidence and reports
+
 mod compare;
 mod panel;
-mod probe;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -10,18 +13,20 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use clap::{Args, CommandFactory, FromArgMatches};
+use clap::Args;
 use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use xtask::cli::Cli;
 
-use compare::{Finding, Growth, Owner};
+use crate::bench::cli::completion::{BuildReceipt, Capture, Change, Mode, Receipts, SearchReceipt};
+use compare::{Evidence, Finding, Growth, Owner};
 use panel::{Case, Plan, Pool};
-use probe::{Mode, Outcome, Sample};
 
-#[derive(Args)]
-struct Options {
+/// The version of saved reports and cached evidence
+const SCHEMA: u32 = 2;
+
+#[derive(Debug, Args)]
+pub struct Options {
     #[arg(long, default_value = "target/release/warpspec")]
     bin: PathBuf,
     #[arg(long, conflicts_with = "baseline_bin")]
@@ -50,21 +55,10 @@ struct Options {
     github_annotations: bool,
 }
 
-pub fn dispatch() -> Result<ExitCode> {
-    let command = clap::Command::new("continuous-check")
-        .about("Check rotating CPU models and scaling curves");
-    let mut matches = Cli::command()
-        .subcommand(Options::augment_args(command))
-        .get_matches();
-    if let Some(args) = matches.subcommand_matches("continuous-check") {
-        let opts = Options::from_arg_matches(args)?;
-        std::env::set_current_dir(xtask::util::repo_root(
-            matches.get_one::<PathBuf>("root").map(PathBuf::as_path),
-        )?)?;
-        monitor(opts)
-    } else {
-        xtask::cli::run(Cli::from_arg_matches_mut(&mut matches)?)
-    }
+/// Runs the monitor from the checkout, so relative paths mean the same from any directory
+pub fn run(root: &Path, opts: Options) -> Result<ExitCode> {
+    std::env::set_current_dir(root)?;
+    monitor(opts)
 }
 
 fn hash(path: &Path) -> Result<String> {
@@ -86,7 +80,7 @@ struct Reference {
 }
 #[derive(Deserialize)]
 struct Recorded {
-    candidate: Sample,
+    candidate: Capture,
 }
 
 enum Source {
@@ -96,18 +90,23 @@ enum Source {
 }
 
 impl Source {
+    /// Whether another binary's evidence is required, run now or saved earlier
+    fn is_binary(&self) -> bool {
+        match self {
+            Self::Oracle => false,
+            Self::Binary(_) | Self::File(_) => true,
+        }
+    }
+
     fn load(opts: &Options) -> Result<(Self, String)> {
         if let Some(path) = &opts.baseline_bin {
             return Ok((Self::Binary(path.clone()), hash(path)?));
         }
         if let Some(path) = &opts.baseline {
             let file: Baseline = serde_json::from_slice(&fs::read(path)?)?;
-            ensure!(file.schema_version == 1, "unsupported baseline schema");
+            ensure!(file.schema_version == SCHEMA, "unsupported baseline schema");
             let mut index = BTreeMap::new();
             for row in file.rows {
-                for (mode, probe) in &row.probes {
-                    probe.candidate.check(*mode)?;
-                }
                 ensure!(
                     index.insert(row.id.clone(), row).is_none(),
                     "duplicate baseline case"
@@ -121,8 +120,8 @@ impl Source {
 
 #[derive(Serialize, Deserialize)]
 struct Pair {
-    baseline: Option<Sample>,
-    candidate: Sample,
+    baseline: Option<Capture>,
+    candidate: Capture,
 }
 
 #[derive(Serialize)]
@@ -134,7 +133,6 @@ struct Measurement {
 
 #[derive(Serialize)]
 struct Alert {
-    mode: Mode,
     #[serde(flatten)]
     finding: Finding,
     repro: String,
@@ -146,18 +144,20 @@ struct Row<'a> {
     case: &'a Case,
     closure_sha256: String,
     probes: BTreeMap<Mode, Measurement>,
+    /// The completion grade, absent for a row that could not be measured whole
+    completion: Option<Change>,
     alerts: Vec<Alert>,
     elapsed_ms: f64,
     complete: bool,
 }
 
 impl Row<'_> {
-    fn alert(&mut self, mode: Mode, finding: Finding, opts: &Options) {
-        let alert = Alert {
-            mode,
-            finding,
-            repro: mode.repro(self.case, &opts.bin),
-        };
+    fn alert(&mut self, finding: Finding, opts: &Options) {
+        let repro = self
+            .case
+            .probe(&opts.bin, Duration::from_secs(opts.timeout_secs.get()))
+            .repro(finding.mode);
+        let alert = Alert { finding, repro };
         let message = format!(
             "{} {}",
             self.case.id,
@@ -176,22 +176,80 @@ impl Row<'_> {
         self.alerts.push(alert);
     }
 
-    fn sample(&self, mode: Mode) -> Option<&Sample> {
+    fn sample(&self, mode: Mode) -> Option<&Capture> {
         self.probes.get(&mode).map(|m| &m.pair.candidate)
     }
 
-    fn needs_jit(&self) -> bool {
-        self.probes.get(&Mode::Build).is_some_and(|m| {
-            matches!(m.pair.candidate.outcome, Outcome::Built { .. })
-                || matches!(
-                    m.pair.baseline,
-                    Some(Sample {
-                        outcome: Outcome::Built { .. },
-                        ..
-                    })
-                )
-        })
+    /// The captures of one side of the row, decoded together
+    fn receipts<'a>(
+        &'a self,
+        side: impl Fn(&'a Pair) -> Option<&'a Capture>,
+    ) -> Evidence<Receipts> {
+        let capture = |mode| {
+            self.probes
+                .get(&mode)
+                .and_then(|m| side(&m.pair))
+                .ok_or_else(|| format!("no {mode:?} sample of these inputs"))
+        };
+        Receipts::parse(
+            capture(Mode::Build)?,
+            capture(Mode::Jit)?,
+            capture(Mode::Auto)?,
+        )
+        .map_err(|e| format!("{e:#}"))
     }
+
+    /// Grades every process the row ran, once all have run
+    fn grade(&mut self, source: &Source, opts: &Options) {
+        let (change, mut findings) = compare::admission(
+            self.case,
+            &source
+                .is_binary()
+                .then(|| self.receipts(|pair| pair.baseline.as_ref())),
+            &self.receipts(|pair| Some(&pair.candidate)),
+        );
+        self.completion = Some(change);
+        if let Some(Measurement { pair, .. }) = self.probes.get(&Mode::Interp) {
+            let parse =
+                |capture: &Capture| SearchReceipt::parse(capture).map_err(|e| format!("{e:#}"));
+            let baseline = source.is_binary().then(|| {
+                pair.baseline
+                    .as_ref()
+                    .ok_or_else(|| "no sample of these inputs".to_string())
+                    .and_then(parse)
+            });
+            findings.extend(compare::interpreter(
+                self.case,
+                &baseline,
+                &parse(&pair.candidate),
+            ));
+        }
+        for (mode, Measurement { pair, .. }) in &self.probes {
+            if let Some(baseline) = &pair.baseline {
+                findings.extend(compare::costs(*mode, baseline, &pair.candidate));
+            }
+        }
+        for finding in findings {
+            self.alert(finding, opts);
+        }
+    }
+}
+
+/// A process in a few words, for the summary table
+fn described(mode: Mode, capture: &Capture) -> String {
+    let text = match mode {
+        Mode::Build => BuildReceipt::parse(capture).map(|(build, words)| match words {
+            Some(words) => format!("{build:?}, {words} words"),
+            None => format!("{build:?}"),
+        }),
+        Mode::Jit | Mode::Auto | Mode::Diagnostic | Mode::Interp => {
+            SearchReceipt::parse(capture).map(|search| search.to_string())
+        }
+    };
+    let text = text.unwrap_or_else(|e| format!("{e:#}"));
+    crate::util::first_chars(&text, 160)
+        .replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
 }
 
 #[derive(Serialize)]
@@ -233,29 +291,20 @@ impl Report<'_> {
             for (mode, m) in &row.probes {
                 let old = m.pair.baseline.as_ref();
                 let new = &m.pair.candidate;
-                let label = match &new.outcome {
-                    Outcome::Built { state_words, slots } => {
-                        format!("{state_words} words / {slots} slots")
-                    }
-                    Outcome::Declined { .. } => "declined".into(),
-                    Outcome::Answer {
-                        engine, verdict, ..
-                    } => format!(
-                        "{verdict:?} {}",
-                        engine.map_or("startup".into(), |e| format!("{e:?}"))
+                let cost = |c: &Capture| match c.exited() {
+                    Ok(p) => (
+                        format!("{:.1}", p.wall.as_secs_f64() * 1000.),
+                        (p.peak_rss.0 / 1024).to_string(),
                     ),
-                    Outcome::Fault { .. } => "fault".into(),
-                    Outcome::Timeout => "timeout".into(),
+                    Err(_) => ("–".into(), "–".into()),
                 };
-                let rss = |s: &Sample| s.peak_kib.map_or("–".into(), |k| k.to_string());
+                let (wall, rss) = cost(new);
+                let (old_wall, old_rss) = old.map_or(("–".into(), "–".into()), cost);
                 writeln!(
                     text,
-                    "| {} | {mode:?} | {label} | {} → {:.1} | {} → {} | {} |",
+                    "| {} | {mode:?} | {} | {old_wall} → {wall} | {old_rss} → {rss} | {} |",
                     row.case.id,
-                    old.map_or("–".into(), |s| format!("{:.1}", s.wall_ms)),
-                    new.wall_ms,
-                    old.map_or("–".into(), rss),
-                    rss(new),
+                    described(*mode, new),
                     m.reused
                 )
                 .unwrap();
@@ -270,7 +319,7 @@ impl Report<'_> {
                 writeln!(
                     text,
                     "\n- {} {:?} · {} · {}",
-                    row.case.id, a.mode, a.finding.metric, a.finding.delta
+                    row.case.id, a.finding.mode, a.finding.metric, a.finding.delta
                 )
                 .unwrap();
             }
@@ -294,89 +343,76 @@ impl Session<'_> {
         self.budget.saturating_sub(self.start.elapsed())
     }
 
-    fn measure(&self, row: &mut Row<'_>, mode: Mode) -> Result<Option<Measurement>> {
-        let key =
-            serde_json::to_vec(&(1, &self.binary, &row.closure_sha256, mode, &self.baseline))?;
+    /// Runs or reuses one mode on both sides, or nothing once the budget is spent
+    fn measure(&self, row: &Row<'_>, mode: Mode) -> Result<Option<Measurement>> {
+        let key = serde_json::to_vec(&(
+            SCHEMA,
+            &self.binary,
+            &row.closure_sha256,
+            mode,
+            &self.baseline,
+        ))?;
         let path = self
             .opts
             .cache_dir
             .as_ref()
             .map(|dir| dir.join(format!("{:x}.json", Sha256::digest(key))));
-        let cached = match &path {
-            Some(p) if p.exists() => Some(serde_json::from_slice::<Pair>(&fs::read(p)?)?),
-            _ => None,
-        };
-        let reused = cached.is_some();
-        let pair = if let Some(pair) = cached {
-            pair.candidate.check(mode)?;
-            if let Some(reference) = &pair.baseline {
-                reference.check(mode)?;
-            }
+        if let Some(path) = path.as_ref().filter(|p| p.exists()) {
+            let pair: Pair = serde_json::from_slice(&fs::read(path)?)?;
             ensure!(
-                matches!(self.source, Source::Oracle) == pair.baseline.is_none(),
+                self.source.is_binary() == pair.baseline.is_some(),
                 "wrong cache reference"
             );
-            pair
-        } else {
-            let case = row.case;
-            let run = |bin: &Path| -> Result<Option<Sample>> {
-                let left = self.remaining();
-                if left.is_zero() {
-                    return Ok(None);
-                }
-                let sample = probe::run(case, mode, bin, left.min(self.timeout))?;
-                Ok(
-                    (left >= self.timeout || !matches!(sample.outcome, Outcome::Timeout))
-                        .then_some(sample),
-                )
-            };
-            let baseline = match &self.source {
-                Source::Oracle => None,
-                Source::Binary(bin) => {
-                    let Some(sample) = run(bin)? else {
-                        return Ok(None);
-                    };
-                    Some(sample)
-                }
-                Source::File(index) => {
-                    let reference = index
-                        .get(&row.case.id)
-                        .filter(|r| r.closure_sha256 == row.closure_sha256)
-                        .and_then(|r| r.probes.get(&mode));
-                    if reference.is_none() {
-                        row.alert(
-                            mode,
-                            Owner::Dispatch
-                                .finding("baseline", "missing mode or changed inputs".into()),
-                            self.opts,
-                        );
-                    }
-                    reference.map(|r| r.candidate.clone())
-                }
-            };
-            let Some(candidate) = run(&self.opts.bin)? else {
-                return Ok(None);
-            };
-            Pair {
-                baseline,
-                candidate,
+            return Ok(Some(Measurement { pair, reused: true }));
+        }
+        let run = |bin: &Path| -> Option<Capture> {
+            let left = self.remaining();
+            if left.is_zero() {
+                return None;
             }
+            let capture = row.case.probe(bin, left.min(self.timeout)).capture(mode);
+            // a limit the budget shortened says nothing about the model
+            (left >= self.timeout || !matches!(capture, Capture::TimedOut)).then_some(capture)
         };
-        let findings = compare::compare(row.case, mode, &pair.candidate, pair.baseline.as_ref());
-        if !reused
-            && findings.is_empty()
-            && let Some(path) = path
-            && (matches!(self.source, Source::Oracle)
-                || pair.baseline.as_ref().is_some_and(|s| {
-                    !matches!(s.outcome, Outcome::Fault { .. } | Outcome::Timeout)
-                }))
+        let baseline = match &self.source {
+            Source::Oracle => None,
+            Source::Binary(bin) => match run(bin) {
+                Some(capture) => Some(capture),
+                None => return Ok(None),
+            },
+            Source::File(index) => index
+                .get(&row.case.id)
+                .filter(|r| r.closure_sha256 == row.closure_sha256)
+                .and_then(|r| r.probes.get(&mode))
+                .map(|r| r.candidate.clone()),
+        };
+        let Some(candidate) = run(&self.opts.bin) else {
+            return Ok(None);
+        };
+        let pair = Pair {
+            baseline,
+            candidate,
+        };
+        if let Some(path) = path
+            && self.reusable(mode, &pair)
         {
             fs::write(path, serde_json::to_vec(&pair)?)?;
         }
-        for finding in findings {
-            row.alert(mode, finding, self.opts);
-        }
-        Ok(Some(Measurement { pair, reused }))
+        Ok(Some(Measurement {
+            pair,
+            reused: false,
+        }))
+    }
+
+    /// Whether running the pair again could only repeat it. Grades are computed from the saved
+    /// evidence every time, so a saved failure still fails
+    fn reusable(&self, mode: Mode, pair: &Pair) -> bool {
+        let finished = |capture: &Capture| capture.exited().is_ok();
+        finished(&pair.candidate)
+            && match &pair.baseline {
+                Some(old) => finished(old) && compare::costs(mode, old, &pair.candidate).is_empty(),
+                None => !self.source.is_binary(),
+            }
     }
 }
 
@@ -397,7 +433,7 @@ fn monitor(opts: Options) -> Result<ExitCode> {
         fs::create_dir_all(dir)?
     }
     let mut report = Report {
-        schema_version: 1,
+        schema_version: SCHEMA,
         binary_sha256: session.binary.clone(),
         baseline_sha256: session.baseline.clone(),
         rotation_seed: &opts.rotation_seed,
@@ -425,6 +461,7 @@ fn monitor(opts: Options) -> Result<ExitCode> {
             case,
             closure_sha256: String::new(),
             probes: BTreeMap::new(),
+            completion: None,
             alerts: vec![],
             elapsed_ms: 0.,
             complete: true,
@@ -432,34 +469,26 @@ fn monitor(opts: Options) -> Result<ExitCode> {
         match case.closure() {
             Err(e) => {
                 row.alert(
-                    Mode::Build,
-                    Owner::Dispatch.finding("input", format!("{e:#}")),
+                    Owner::Dispatch.finding(Mode::Build, "input", format!("{e:#}")),
                     &opts,
                 );
                 row.complete = false;
             }
             Ok(closure) => {
                 row.closure_sha256 = closure;
-                for mode in [Mode::Build, Mode::Auto, Mode::Jit, Mode::Interp] {
-                    if (mode == Mode::Jit && !row.needs_jit())
-                        || (mode == Mode::Interp
-                            && !matches!(case.pool, Pool::Anchor | Pool::Scaling(..)))
-                    {
+                let interpreted = matches!(case.pool, Pool::Anchor | Pool::Scaling(..));
+                for mode in [Mode::Build, Mode::Jit, Mode::Auto, Mode::Interp] {
+                    if mode == Mode::Interp && !interpreted {
                         continue;
                     }
-                    match session.measure(&mut row, mode) {
+                    match session.measure(&row, mode) {
                         Ok(Some(m)) => {
                             if m.reused {
                                 report.reused += 1
                             } else {
                                 report.executed += 1
                             }
-                            if matches!(
-                                m.pair.candidate.outcome,
-                                Outcome::Timeout | Outcome::Fault { .. }
-                            ) {
-                                row.complete = false;
-                            }
+                            row.complete &= m.pair.candidate.exited().is_ok();
                             row.probes.insert(mode, m);
                         }
                         Ok(None) => {
@@ -469,13 +498,15 @@ fn monitor(opts: Options) -> Result<ExitCode> {
                         }
                         Err(e) => {
                             row.alert(
-                                mode,
-                                Owner::Dispatch.finding("probe", format!("{e:#}")),
+                                Owner::Dispatch.finding(mode, "probe", format!("{e:#}")),
                                 &opts,
                             );
                             row.complete = false;
                         }
                     }
+                }
+                if report.budget_deferred.last() != Some(&case.id.as_str()) {
+                    row.grade(&session.source, &opts);
                 }
             }
         }
@@ -485,7 +516,7 @@ fn monitor(opts: Options) -> Result<ExitCode> {
         {
             report.growth.push(growth);
             for finding in findings {
-                row.alert(Mode::Interp, finding, &opts);
+                row.alert(finding, &opts);
             }
         }
         report.completed += usize::from(row.complete);

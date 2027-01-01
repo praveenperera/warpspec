@@ -2,13 +2,13 @@ use super::*;
 use crate::bench::cli::Exited;
 use serde_json::{Value, json};
 
-fn process(report: &Value) -> Exited {
-    Exited {
+fn process(report: &Value) -> Capture {
+    Capture::Exited(Exited {
         code: serde_json::from_value(report["exit_code"].clone()).unwrap(),
         stdout: report.to_string(),
         wall: Duration::from_millis(12),
         peak_rss: Bytes(4096),
-    }
+    })
 }
 
 fn check(words: u32) -> Value {
@@ -103,8 +103,8 @@ fn typed_refusals_use_the_reported_reason_and_require_a_matching_stop() {
     let error =
         Receipts::parse(&process(&build()), &process(&r), &process(&automatic())).unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "compile outcome disagrees with forced stop"
+        format!("{error:#}"),
+        "forced search: compile outcome disagrees with forced stop"
     );
     r["error"] = json!({"kind":"capacity","message":"opaque"});
     let limited = parse(build(), r, automatic());
@@ -144,11 +144,7 @@ fn a_build_alone_cannot_answer_a_search() {
         &process(&automatic()),
     )
     .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("build-only report cannot answer")
-    );
+    assert!(format!("{error:#}").contains("build-only report cannot answer"));
 }
 
 #[test]
@@ -180,18 +176,35 @@ fn missing_case_is_undecided() {
 }
 
 #[test]
-fn both_timed_out_cannot_pass() {
-    let mut r = compiled(1);
-    r.run.completion = Completion::TimedOut;
-    let change = compare_completion(Some(&r), Some(&r));
-    assert_eq!(change, Change::Undecided);
-    assert!(!empty().accepts("model", change, Some(&r)));
+fn a_timeout_cannot_pass_on_either_side() {
+    let late = || {
+        Receipts::parse(
+            &process(&build()),
+            &Capture::TimedOut,
+            &process(&automatic()),
+        )
+        .unwrap()
+    };
+    let r = late();
+    assert_eq!(r.completion(), &Completion::TimedOut);
+    rejected(&r, Change::Undecided);
+    for (a, b) in [(late(), late()), (late(), compiled(1))] {
+        let change = compare_completion(Some(&a), Some(&b));
+        assert_eq!(change, Change::Undecided);
+        assert!(!empty().accepts("model", change, Some(&b)));
+    }
+    let error =
+        Receipts::parse(&process(&build()), &process(&check(1)), &Capture::TimedOut).unwrap_err();
+    assert_eq!(format!("{error:#}"), "automatic search: timed out");
 }
 
 #[test]
 fn truncated_json_is_missing_evidence() {
     let mut run = process(&check(1));
-    run.stdout.pop();
+    let Capture::Exited(exited) = &mut run else {
+        panic!("a finished process")
+    };
+    exited.stdout.pop();
     let r = Receipts::parse(&process(&build()), &run, &process(&automatic()));
     assert!(
         r.as_ref()
@@ -245,7 +258,7 @@ fn automatic_engine_is_independent_and_answer_changes_take_precedence() {
     let b = parse(build(), check(1), check(1));
     assert_eq!(a.auto.peak_rss, Bytes(4096));
     assert_eq!(a.auto.wall, Duration::from_millis(12));
-    assert_ne!(a.auto.engine, b.auto.engine);
+    assert_ne!(a.auto.route, b.auto.route);
     assert_eq!(compare_completion(Some(&a), Some(&b)), Change::Same);
     let mut wrong = automatic();
     wrong["stats"]["generated"] = json!(4);
@@ -322,5 +335,187 @@ fn unknown_decline_and_contradictory_build_fail_closed() {
         &process(&automatic()),
     )
     .unwrap_err();
-    assert_eq!(error.to_string(), "unknown legacy decline");
+    assert_eq!(format!("{error:#}"), "forced build: unknown legacy decline");
+}
+
+fn settled() -> Receipts {
+    let mut r = check(1);
+    r["cpu_backend"] = Value::Null;
+    r["threads"] = Value::Null;
+    r["compile"] = Value::Null;
+    parse(r.clone(), r.clone(), r)
+}
+
+#[test]
+fn startup_answers_match_each_other_and_lose_to_a_compiled_model() {
+    let r = settled();
+    assert_eq!(r.completion(), &Completion::Settled);
+    assert_eq!(r.automatic().route, Route::Startup);
+    assert_eq!(compare_completion(Some(&r), Some(&r)), Change::Same);
+    rejected(&r, Change::Lost);
+}
+
+fn success() -> Expected {
+    Expected::Success(SearchTotals {
+        distinct: 2,
+        generated: 3,
+        depth: 2,
+    })
+}
+
+/// A model the baseline compiles into one word, which `candidate` runs as the panel's row
+fn row(candidate: Option<&Receipts>) -> (Change, bool) {
+    grade(&empty(), "model", &success(), Some(&compiled(1)), candidate)
+}
+
+#[test]
+fn known_bad_candidates_fail_their_panel_row() {
+    assert_eq!(row(Some(&compiled(1))), (Change::Same, true));
+    // the automatic answer is right in both, which is how a silent fallback passes a check
+    // that reads only the answer
+    let fallback = parse(refusal(true), refusal(false), automatic());
+    assert_eq!(row(Some(&fallback)), (Change::Lost, false));
+    assert_eq!(row(Some(&trap())), (Change::Lost, false));
+    let late = Receipts::parse(
+        &process(&build()),
+        &Capture::TimedOut,
+        &process(&automatic()),
+    );
+    assert_eq!(row(late.ok().as_ref()), (Change::Undecided, false));
+    assert_eq!(row(None), (Change::Undecided, false));
+    let mut wrong = automatic();
+    wrong["stats"]["distinct"] = json!(1);
+    let wrong = parse(build(), check(1), wrong);
+    assert_eq!(row(Some(&wrong)), (Change::AnswerChanged, false));
+}
+
+#[test]
+fn a_wrong_answer_both_binaries_give_fails() {
+    let mut r = check(1);
+    r["stats"]["distinct"] = json!(1);
+    let same = || parse(build(), r.clone(), r.clone());
+    let (a, b) = (same(), same());
+    assert_eq!(compare_completion(Some(&a), Some(&b)), Change::Same);
+    assert_eq!(
+        compare_expected(Reference::Measured(Some(&a)), &success(), Some(&b)),
+        Change::AnswerChanged
+    );
+}
+
+#[test]
+fn an_answer_with_nothing_to_check_it_is_undecided() {
+    let r = compiled(1);
+    let alone = |expected: &Expected| compare_expected(Reference::Unrecorded, expected, Some(&r));
+    assert_eq!(alone(&success()), Change::Same);
+    assert_eq!(alone(&Expected::Safety), Change::AnswerChanged);
+    assert_eq!(alone(&Expected::Timeout), Change::Undecided);
+    assert_eq!(
+        compare_expected(
+            Reference::Measured(Some(&compiled(1))),
+            &Expected::Timeout,
+            Some(&r)
+        ),
+        Change::Same
+    );
+}
+
+#[test]
+fn only_a_variable_success_may_change_its_counts() {
+    let mut r = check(1);
+    r["stats"]["generated"] = json!(9);
+    let b = parse(build(), r.clone(), r);
+    let a = compiled(1);
+    let against = |expected| compare_expected(Reference::Measured(Some(&a)), expected, Some(&b));
+    assert_eq!(against(&Expected::VariableSuccess), Change::Same);
+    assert_eq!(against(&Expected::Timeout), Change::AnswerChanged);
+}
+
+#[test]
+fn a_reviewed_limit_needs_a_compiled_state_within_it() {
+    let one = Words::MIN;
+    let limit = |r: &Receipts| compare_limit(one, &success(), Some(r));
+    assert_eq!(limit(&compiled(1)), Change::Same);
+    let to = Words::new(2).unwrap();
+    assert_eq!(limit(&compiled(2)), Change::Wider { from: one, to });
+    assert_eq!(limit(&trap()), Change::Lost);
+    assert_eq!(limit(&settled()), Change::Lost);
+    assert_eq!(compare_limit(one, &success(), None), Change::Undecided);
+}
+
+fn search(report: &Value) -> SearchReceipt {
+    SearchReceipt::parse(&process(report)).unwrap()
+}
+
+#[test]
+fn a_diagnostic_search_needs_the_named_engine_and_the_answer() {
+    let on = |engine, r: &SearchReceipt| {
+        compare_search(engine, Reference::Unrecorded, &success(), Some(r))
+    };
+    let jit = search(&check(1));
+    assert_eq!(on(Required::Jit, &jit), Change::Same);
+    assert_eq!(on(Required::Interp, &jit), Change::Lost);
+    let raced = search(&automatic());
+    assert_eq!(on(Required::Jit, &raced), Change::Lost);
+    assert_eq!(on(Required::Interp, &raced), Change::Lost);
+    let mut wrong = check(1);
+    wrong["stats"]["depth"] = json!(1);
+    assert_eq!(on(Required::Jit, &search(&wrong)), Change::AnswerChanged);
+    let missing: Option<&SearchReceipt> = None;
+    assert_eq!(
+        compare_search(
+            Required::Jit,
+            Reference::Measured(missing),
+            &success(),
+            Some(&jit)
+        ),
+        Change::Undecided
+    );
+}
+
+#[test]
+fn a_race_winner_is_no_dispatch_loss_but_a_takeover_is() {
+    let jit = search(&check(1)).route;
+    let mut report = check(1);
+    report["cpu_backend"] = json!("interp");
+    report["tier0"] = json!({"outcome":"fallback","fallback_kind":"declined"});
+    let takeover = search(&report).route;
+    assert_eq!(
+        compare_dispatch(jit, search(&automatic()).route),
+        Change::Same
+    );
+    assert_eq!(compare_dispatch(jit, takeover), Change::Lost);
+    assert_eq!(compare_dispatch(jit, Route::Startup), Change::Lost);
+    assert_eq!(compare_dispatch(takeover, jit), Change::Gained);
+    assert_eq!(compare_dispatch(takeover, takeover), Change::Same);
+}
+
+#[test]
+fn the_cold_default_keeps_the_race_the_diagnostic_run_turns_off() {
+    let probe = Probe {
+        bin: Path::new("/bin/warpspec"),
+        spec: Path::new("/m/It's.tla"),
+        cfg: Path::new("/m/M.cfg"),
+        limit: Duration::from_secs(1),
+        flags: &["--continue"],
+    };
+    let tier0 = |mode| {
+        probe
+            .command(mode)
+            .get_envs()
+            .find(|(name, _)| *name == "WARPSPEC_TIER0")
+            .and_then(|(_, value)| value.map(|v| v.to_owned()))
+    };
+    assert_eq!(tier0(Mode::Auto), None);
+    assert_eq!(tier0(Mode::Diagnostic), Some("off".into()));
+    assert_eq!(
+        probe.repro(Mode::Diagnostic),
+        "WARPSPEC_TIER0=off WARPSPEC_NO_GPU=1 '/bin/warpspec' 'check' '/m/It'\\''s.tla' \
+         '/m/M.cfg' '--json' '--cpu' '--cpu-backend' 'auto' '--threads' '1' '--continue' \
+         '--no-cache'"
+    );
+    assert!(
+        probe
+            .repro(Mode::Build)
+            .ends_with("'--build-only' '--cache-dir' \"$(mktemp -d)\"")
+    );
 }

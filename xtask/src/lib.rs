@@ -12,6 +12,7 @@ mod audit;
 mod audit_shards;
 pub mod bench;
 pub mod cli;
+mod continuous;
 pub mod fuzz;
 // `gen` is a reserved word in edition 2024
 #[path = "gen.rs"]

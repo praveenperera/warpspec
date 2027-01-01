@@ -2,24 +2,52 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Continuous check reference measurements",
   "type": "object",
-  "required": ["schema_version", "rows"],
+  "required": [
+    "schema_version",
+    "rows"
+  ],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {
+      "const": 2
+    },
     "rows": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "closure_sha256", "probes"],
+        "required": [
+          "id",
+          "closure_sha256",
+          "probes"
+        ],
         "properties": {
-          "id": {"type": "string", "minLength": 1},
-          "closure_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "closure_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
           "probes": {
             "type": "object",
-            "propertyNames": {"enum": ["build", "auto", "jit", "interp"]},
+            "propertyNames": {
+              "enum": [
+                "build",
+                "auto",
+                "jit",
+                "interp"
+              ]
+            },
             "additionalProperties": {
               "type": "object",
-              "required": ["candidate"],
-              "properties": {"candidate": {"$ref": "#/$defs/sample"}}
+              "required": [
+                "candidate"
+              ],
+              "properties": {
+                "candidate": {
+                  "$ref": "#/$defs/capture"
+                }
+              }
             }
           }
         }
@@ -27,51 +55,74 @@
     }
   },
   "$defs": {
-    "counts": {
+    "capture": {
       "type": "object",
-      "required": ["generated", "distinct", "depth"],
-      "properties": {
-        "generated": {"type": "integer", "minimum": 0},
-        "distinct": {"type": "integer", "minimum": 0},
-        "depth": {"type": "integer", "minimum": 0}
-      }
-    },
-    "sample": {
-      "type": "object",
-      "required": ["outcome", "wall_ms", "peak_kib"],
-      "properties": {
-        "wall_ms": {"type": "number", "minimum": 0},
-        "peak_kib": {"type": ["integer", "null"], "minimum": 0}
-      },
+      "required": [
+        "outcome"
+      ],
       "oneOf": [
         {
-          "required": ["state_words", "slots"],
+          "required": [
+            "code",
+            "stdout",
+            "wall",
+            "peak_rss"
+          ],
           "properties": {
-            "outcome": {"const": "built"},
-            "state_words": {"type": "integer", "minimum": 0},
-            "slots": {"type": "integer", "minimum": 0}
+            "outcome": {
+              "const": "exited"
+            },
+            "code": {
+              "type": "integer"
+            },
+            "stdout": {
+              "type": "string",
+              "description": "The checker's JSON report"
+            },
+            "wall": {
+              "type": "object",
+              "required": [
+                "secs",
+                "nanos"
+              ],
+              "properties": {
+                "secs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "nanos": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "peak_rss": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Bytes"
+            }
           }
         },
         {
-          "required": ["reason"],
-          "properties": {"outcome": {"const": "declined"}, "reason": {"type": "string"}}
-        },
-        {
-          "required": ["verdict", "exit_code", "counts", "engine", "search_ms"],
           "properties": {
-            "outcome": {"const": "answer"},
-            "verdict": {"enum": ["ok", "violation", "deadlock", "error"]},
-            "exit_code": {"type": "integer"},
-            "counts": {"oneOf": [{"$ref": "#/$defs/counts"}, {"type": "null"}]},
-            "engine": {"enum": ["jit", "interp", "rustc", null]},
-            "search_ms": {"type": "number", "minimum": 0}
+            "outcome": {
+              "const": "timed_out"
+            }
           }
         },
         {
-          "required": ["detail"],
-          "properties": {"outcome": {"const": "fault"}, "detail": {"type": "string"}}
-        },
-        {"properties": {"outcome": {"const": "timeout"}}}
+          "required": [
+            "detail"
+          ],
+          "properties": {
+            "outcome": {
+              "const": "faulted"
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        }
       ]
     }
   }

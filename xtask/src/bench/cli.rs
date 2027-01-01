@@ -259,11 +259,11 @@ impl Answer {
 }
 
 /// Resident memory in bytes
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct Bytes(pub u64);
 
 /// A finished process, measured from outside
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Exited {
     pub code: i32,
     pub stdout: String,

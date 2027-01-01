@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::Options;
+use crate::bench::cli::SearchTotals;
+use crate::bench::cli::completion::{Expected, Probe};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,24 +48,7 @@ struct Holdouts {
 struct Holdout {
     spec: PathBuf,
     cfg: PathBuf,
-    oracle: Oracle,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct Counts {
-    pub generated: u64,
-    pub distinct: u64,
-    pub depth: u64,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Oracle {
-    Success(Counts),
-    VariableSuccess,
-    Safety,
-    Liveness,
-    Timeout,
+    oracle: Expected,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,16 +74,27 @@ pub struct Case {
     pub pool: Pool,
     pub spec: PathBuf,
     pub cfg: PathBuf,
-    pub oracle: Oracle,
+    pub oracle: Expected,
 }
 
 impl Case {
+    /// How to run the case. Traces stay out, since a changed tie break is no regression
+    pub fn probe<'a>(&'a self, bin: &'a Path, limit: Duration) -> Probe<'a> {
+        Probe {
+            bin,
+            spec: &self.spec,
+            cfg: &self.cfg,
+            limit,
+            flags: &["--no-trace"],
+        }
+    }
+
     pub fn closure(&self) -> Result<String> {
         let mut digest = Sha256::new();
         digest.update(serde_json::to_vec(&(
             &self.id,
             self.spec.file_name(),
-            self.oracle,
+            &self.oracle,
         ))?);
         let dir = self
             .spec
@@ -138,15 +135,15 @@ fn examples(rotation: &Rotation, root: &Path) -> Result<BTreeMap<String, Case>> 
             bail!("bad oracle row {line}")
         };
         let value = match (*result, *d, *g, *h) {
-            ("success", d, g, h) => Oracle::Success(Counts {
+            ("success", d, g, h) => Expected::Success(SearchTotals {
                 generated: g.parse()?,
                 distinct: d.parse()?,
                 depth: h.parse()?,
             }),
-            ("safety failure", "", "", "") => Oracle::Safety,
-            ("liveness failure", "", "", "") => Oracle::Liveness,
-            ("variable success", "", "", "") => Oracle::VariableSuccess,
-            ("timeout", "", "", "") => Oracle::Timeout,
+            ("safety failure", "", "", "") => Expected::Safety,
+            ("liveness failure", "", "", "") => Expected::Liveness,
+            ("variable success", "", "", "") => Expected::VariableSuccess,
+            ("timeout", "", "", "") => Expected::Timeout,
             _ => bail!("bad oracle result {line}"),
         };
         ensure!(
@@ -279,7 +276,7 @@ pub fn plan(opts: &Options) -> Result<Plan> {
                 spec: format!("specs/continuous/scaling/{family:?}.tla").into(),
                 cfg: Path::new("specs/continuous").join(&id),
                 id,
-                oracle: Oracle::Success(Counts {
+                oracle: Expected::Success(SearchTotals {
                     generated: distinct + 1,
                     distinct,
                     depth: distinct,

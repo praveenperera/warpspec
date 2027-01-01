@@ -1,6 +1,6 @@
 # Continuous CPU monitoring
 
-Run from a WarpSpec checkout on Linux with GNU time and the Examples revision in
+Run from a WarpSpec checkout on Linux with the Examples revision in
 `results/examples-revision.txt`. Use `cargo fetch-corpus` to populate a fresh checkout
 or point `--examples-dir` at an existing Examples checkout.
 
@@ -42,16 +42,34 @@ to the other pool. The monitor never downloads holdouts.
 
 ## Evidence and alerts
 
-Each probe uses one CPU worker. Build-only uses a fresh cache. Automatic execution,
-forced JIT when either build admits the model, and the fixed panel's forced interpreter
-run with caching disabled. A startup verdict can have no engine. Each phase records
-elapsed milliseconds and peak resident KiB from GNU time. Search time comes from the
-checker. Use native executables to keep launcher overhead out of these measurements.
+Each row runs a forced JIT `--build-only`, a forced JIT search and a cold automatic search
+with the tier 0 race on, as users get it. The anchors and the scaling cases also run the
+forced interpreter. Every process gets one CPU worker, an empty directory and no cached
+build. Use native executables to keep launcher overhead out of the measurements.
 
-Use `--baseline continuous.json` to reuse a previous report's candidate samples instead
-of running a second binary. The required fields are in `baseline.schema.json`. Match
-the selection and input hashes. With neither baseline option, only oracle, engine,
-fault and scaling checks apply. The Examples oracle marks variable successes for
+`xtask/src/completion.rs` decodes and grades these processes, as it does for
+`bench jit-coverage --completion-diff` and `sentinel`. Each row records the grade in
+`completion`, and each failed grade raises an alert:
+
+| Metric | Meaning |
+|---|---|
+| `admission` | the JIT no longer completes a model it completed before |
+| `state_words` | the packed state is wider |
+| `answer` | the two binaries disagree, or the answer contradicts the oracle |
+| `evidence` | a process timed out, crashed or gave a contradictory report |
+| `engine` | automatic selection left the JIT, or a forced interpreter did not interpret |
+| `wall_ms`, `peak_kib` | one process costs far more than before |
+| `wall_exponent`, `rss_growth` | a scaling curve bends |
+
+An interpreter that wins the tier 0 race raises no `engine` alert, since the forced search
+decides admission. A model whose forced JIT stops for an accepted reason in both binaries
+grades as the same. Missing evidence never does.
+
+Use `--baseline continuous.json` to reuse a previous report's candidate processes instead
+of running a second binary. The report keeps each process's output, so saved evidence is
+decoded and graded like a fresh run. The required fields are in `baseline.schema.json`.
+Match the selection and input hashes. With neither baseline option, only answer, evidence,
+interpreter engine and scaling checks apply. The Examples oracle marks variable successes for
 verdict-only comparison. A TLC timeout supplies no expected result. Compare those
 rows to a completed baseline before drawing conclusions about correctness.
 
