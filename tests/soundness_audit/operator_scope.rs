@@ -673,3 +673,39 @@ INSTANCE Counter
         Verdict::Ok(4, 5),
     );
 }
+
+/// Two definitions whose texts are alike are one operator when everything they read is alike
+/// too, which a definition that reads itself or reads back through another must not leave open
+/// (TLC: exit 0, 4 distinct, 5 generated for each)
+#[test]
+fn a_repeated_operator_is_one_through_what_it_reads() {
+    let head = "EXTENDS Naturals\nCONSTANT Most\nVARIABLE x";
+    for (what, repeated) in [
+        (
+            "a repeated operator that calls one",
+            "Inc(n) == n + 1\nStep(n) == Inc(n)",
+        ),
+        (
+            "a repeated recursive operator",
+            "RECURSIVE Step(_)\nStep(n) == IF n = 0 THEN 1 ELSE Step(n - 1) + 1",
+        ),
+        (
+            "repeated operators that call each other",
+            "RECURSIVE Even(_), Odd(_)\nEven(n) == IF n = 0 THEN 0 ELSE Odd(n - 1) + 1\n\
+             Odd(n) == IF n = 0 THEN 0 ELSE Even(n - 1) + 1\nStep(n) == Even(n) + 1",
+        ),
+    ] {
+        let tla = format!("---- MODULE M ----\n{head}\n{repeated}\nINSTANCE Counter\n====\n");
+        let counter = format!(
+            "---- MODULE Counter ----\n{head}\n{repeated}\nInit == x = 0\n\
+             Next == x' = IF x < Most THEN Step(x) ELSE x\nInv == x \\in 0..Most\n====\n"
+        );
+        assert_all_backends(
+            what,
+            &tla,
+            "CONSTANT Most = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[("Counter", &counter)],
+            Verdict::Ok(4, 5),
+        );
+    }
+}

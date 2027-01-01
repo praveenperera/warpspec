@@ -7,8 +7,8 @@ use serde_json::{Value, json as value};
 
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, check_every_run, check_modes,
-    write_spec,
+    BACKENDS, Run, Tlc, Verdict, arg, assert_report, assert_verdict, check, check_every_run,
+    check_modes, write_spec,
 };
 
 pub(crate) fn assert_unsupported(code: Option<i32>, v: &Value, message: &str, prints: &[&str]) {
@@ -823,4 +823,118 @@ Next == UNCHANGED x
         &[],
         Verdict::Ok(1, 2),
     );
+}
+
+/// A definition nothing runs reads nothing, so `K` leaves `G` a function the check only applies,
+/// which compiles. Where a check uses `K`, TLC shares `G`, and only the interpreter keeps it
+/// (TLC: exit 0, 2 distinct, 3 generated for both)
+#[test]
+fn a_definition_nothing_runs_never_shares_the_function_it_reads() {
+    let tla = r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+D == {0, 1} \X {0, 1} \X {0, 1}
+G == [k \in D |-> k[1] + 1]
+K(y) == [G EXCEPT ![<<0, 0, 0>>] = y]
+Init == x = 0
+Next == x' = (x + 1) % 2
+Applied == G[x % 2, 1, 1] = x + 1
+Whole == K(1)[0, 0, 0] = 1 + 0 * x
+====
+";
+    for (invariants, shared) in [("Applied", false), ("Applied Whole", true)] {
+        let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+        for (run, code, v) in startup_runs(tla, &cfg) {
+            let at = format!("{invariants} {run:?}");
+            match run {
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc if shared => {
+                    assert_report(&at, code, v.clone(), &Tlc::Unsupported);
+                    let why = v["error"]["message"].as_str().unwrap();
+                    assert!(why.contains("G, which K reads whole"), "{at}: {why}");
+                }
+                Run::Jit
+                | Run::JitCompact
+                | Run::JitSpill
+                | Run::Rustc
+                | Run::Interp
+                | Run::AutoCold
+                | Run::AutoWarm => {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    let (distinct, generated, _) = counts(&v);
+                    assert_eq!((distinct, generated), (2, 3), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// A replacement that reads the state runs where the search uses it, so TLC writes its file
+/// once, for the one initial state, and startup has nothing to repeat (TLC: exit 0, 1 distinct,
+/// 2 generated, and the file holds the state)
+#[test]
+fn a_scoped_replacement_writes_its_file_as_the_search_runs_it() {
+    let z =
+        "---- MODULE Z ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 5\nStart == Init\n====\n";
+    for backend in [BACKENDS.as_slice(), &["interp"]].concat() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = dir.path().join("out.json");
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC, Json, Z\n\
+             P == x = 1 /\\ JsonSerialize({:?}, <<x>>)\nNext == UNCHANGED x\n====\n",
+            arg(&out)
+        );
+        let cfg = "INIT Start\nNEXT Next\nCONSTANT Init <- [Z] P\n";
+        std::fs::write(dir.path().join("Z.tla"), z).expect("write a module");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        let (code, v) = check(&spec, &conf, backend, &[]);
+        match backend {
+            "jit" | "rustc" => {
+                assert_report(backend, code, v, &Tlc::Unsupported);
+                assert!(!out.exists(), "{backend} wrote a file with no answer");
+            }
+            _ => {
+                assert_eq!(code, Some(0), "{backend}: {v}");
+                let (distinct, generated, _) = counts(&v);
+                assert_eq!((distinct, generated), (1, 2), "{backend}: {v}");
+                let wrote = std::fs::read_to_string(&out).expect("the file TLC writes");
+                assert_eq!(wrote.trim(), "[1]", "{backend}");
+            }
+        }
+    }
+}
+
+/// A replacement that reads a file gives startup one value each time it computes it, unless the
+/// spec may write the file. Only a writer that runs may, so an unused one changes nothing. TLC
+/// passes both (exit 0, 1 distinct, 2 generated), and WarpSpec refuses the one it cannot prove
+#[test]
+fn only_a_writer_that_runs_makes_a_replacement_that_reads_its_file_refuse() {
+    for (next, refused) in [("UNCHANGED x", false), ("W /\\ UNCHANGED x", true)] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let input = dir.path().join("in.json");
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Json, Z\nVARIABLE x\n\
+             P == JsonDeserialize({file:?}) = <<1>>\nW == x = 1 /\\ JsonSerialize({file:?}, <<1>>)\n\
+             Init == x = 1 /\\ Foo\nNext == {next}\n====\n",
+            file = arg(&input)
+        );
+        std::fs::write(&input, "[1]").expect("write the input");
+        for (run, code, v) in check_every_run(
+            &tla,
+            "INIT Init\nNEXT Next\nCONSTANT Foo <- P\n",
+            &[("Z", "---- MODULE Z ----\nFoo == 1\n====\n")],
+            &[],
+        ) {
+            let at = format!("{next} {run:?}");
+            if refused {
+                assert_report(&at, code, v.clone(), &Tlc::Unsupported);
+                let why = v["error"]["message"].as_str().unwrap();
+                assert!(why.contains("reads one the spec may change"), "{at}: {why}");
+            } else {
+                assert_eq!(code, Some(0), "{at}: {v}");
+                let (distinct, generated, _) = counts(&v);
+                assert_eq!((distinct, generated), (1, 2), "{at}: {v}");
+            }
+        }
+    }
 }
