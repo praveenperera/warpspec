@@ -56,6 +56,109 @@ pub(crate) enum Behavior {
     ErrorState,
 }
 
+/// What a verdict decides of the messages around its failure. [`Phrasing::of`] chooses each
+/// for every [`Verdict`], so a new one cannot take another's by default
+#[derive(Clone, Copy)]
+struct Phrasing {
+    init: InitPhrasing,
+    final_liveness: FinalLiveness,
+    header: Header,
+    behavior: Behavior,
+    walk_stopped_in_init: WalkStoppedInInit,
+}
+
+/// How far Init got
+#[derive(Clone, Copy)]
+enum InitPhrasing {
+    /// A simulation says how many initial states it generated
+    Done,
+    /// The predicate raised, so TLC evaluated it again and printed again what it prints
+    PredicateRaised,
+    /// Checking a state the predicate gave raised
+    StateRaised,
+}
+
+/// What TLC says of the temporal properties once the search is done
+#[derive(Clone, Copy)]
+enum FinalLiveness {
+    NotReached,
+    /// It says it checks them, and the lasso's own report closes that
+    Violated,
+    Passed,
+}
+
+/// What opens a recorded failure
+#[derive(Clone, Copy)]
+enum Header {
+    Failure,
+    /// Each failure of a continued search opens its own trace
+    EachItem,
+}
+
+/// What a simulation that stopped on an initial state closes with
+#[derive(Clone, Copy)]
+enum WalkStoppedInInit {
+    Totals,
+    Silent,
+}
+
+impl Phrasing {
+    fn of(verdict: &Verdict) -> Self {
+        let plain = Self {
+            init: InitPhrasing::Done,
+            final_liveness: FinalLiveness::NotReached,
+            header: Header::Failure,
+            behavior: Behavior::Prefix,
+            walk_stopped_in_init: WalkStoppedInInit::Totals,
+        };
+        match verdict {
+            Verdict::Passed => Self {
+                final_liveness: FinalLiveness::Passed,
+                ..plain
+            },
+            Verdict::LivenessViolated { .. } => Self {
+                final_liveness: FinalLiveness::Violated,
+                ..plain
+            },
+            Verdict::Continued(_) => Self {
+                header: Header::EachItem,
+                ..plain
+            },
+            Verdict::Violated { .. } => Self {
+                walk_stopped_in_init: WalkStoppedInInit::Silent,
+                ..plain
+            },
+            Verdict::InitError { at, .. } => Self {
+                init: match at {
+                    InitStep::Predicate => InitPhrasing::PredicateRaised,
+                    InitStep::Incomplete | InitStep::Unprintable | InitStep::State(_) => {
+                        InitPhrasing::StateRaised
+                    }
+                },
+                ..plain
+            },
+            Verdict::PropertyViolated { kind, .. } => Self {
+                behavior: match kind {
+                    PropertyKind::SafetyTemporal => Behavior::Counterexample,
+                    PropertyKind::Initial | PropertyKind::Action => Behavior::Prefix,
+                },
+                ..plain
+            },
+            Verdict::NoNextAction
+            | Verdict::InvariantError { .. }
+            | Verdict::Deadlock
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. } => plain,
+        }
+    }
+}
+
 /// One state of a trace as it is shown
 #[derive(Clone, Debug)]
 pub(crate) struct TraceRow<'a> {
@@ -606,6 +709,7 @@ impl<'a> Builder<'a> {
                 | Verdict::SpecError { .. },
                 _,
             ) => {
+                let phrasing = Phrasing::of(verdict);
                 let initial = self.log.initial_end().index();
                 let mut scheduled = vec![false; self.log.len()];
                 for event in recorded.events {
@@ -621,7 +725,7 @@ impl<'a> Builder<'a> {
                 };
                 self.print_unscheduled(0..initial, init_phases, &scheduled)?;
                 if let Some(sim) = self.simulation
-                    && !matches!(verdict, Verdict::InitError { .. })
+                    && let InitPhrasing::Done = phrasing.init
                 {
                     let initial = sim.stats.initial;
                     let generated = initial.map_or(sim.stats.states_generated, |i| i.0);
@@ -644,13 +748,16 @@ impl<'a> Builder<'a> {
                     cursor = start;
                 }
                 self.print_unscheduled(cursor..self.log.len(), search_phases, &scheduled)?;
-                if self.simulation.is_none()
-                    && messages.temporal.is_some()
-                    && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
-                {
-                    self.message(Message::CheckingLiveness(&report.stats));
-                    if matches!(verdict, Verdict::Passed) {
-                        self.message(Message::LivenessChecked);
+                if self.simulation.is_none() && messages.temporal.is_some() {
+                    match phrasing.final_liveness {
+                        FinalLiveness::NotReached => {}
+                        FinalLiveness::Violated => {
+                            self.message(Message::CheckingLiveness(&report.stats));
+                        }
+                        FinalLiveness::Passed => {
+                            self.message(Message::CheckingLiveness(&report.stats));
+                            self.message(Message::LivenessChecked);
+                        }
                     }
                 }
                 if unscheduled {
@@ -704,7 +811,9 @@ impl<'a> Builder<'a> {
     /// Closes a simulation, which TLC does before the checks where a behavior failed
     fn walked(&mut self, simulation: &'a Simulation, verdict: &Verdict, resolved: &Resolved<'_>) {
         let stats = &simulation.stats;
-        if stats.initial.is_none() && matches!(verdict, Verdict::Violated { .. }) {
+        if stats.initial.is_none()
+            && let WalkStoppedInInit::Silent = Phrasing::of(verdict).walk_stopped_in_init
+        {
             return;
         }
         let checks = self
@@ -836,7 +945,7 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(diagnostic) = replay
-            && matches!(f.kind, K::NextError { .. } | K::InvariantError { .. })
+            && raised_in_search(&f.kind)
         {
             // TLC evaluates the liveness step and replays the raising step, printing as it goes,
             // before it reports the error again
@@ -915,6 +1024,7 @@ impl<'a> Builder<'a> {
             events,
             headed,
         } = input;
+        let phrasing = Phrasing::of(verdict);
         let alone = self.simulation.is_some_and(|w| w.depth == i32::MAX as u64)
             && !matches!(Counterexample::of(verdict), Counterexample::Lasso(_));
         let in_header = self.simulation.is_some_and(|w| w.stats.initial.is_none())
@@ -935,22 +1045,17 @@ impl<'a> Builder<'a> {
                         return Err(TranscriptError::InvalidHeader);
                     }
                     header = true;
-                    if !matches!(verdict, Verdict::Continued(_)) {
-                        self.failure(verdict, message, rows.peek(), trace, init)?;
+                    match phrasing.header {
+                        Header::Failure => {
+                            self.failure(verdict, message, rows.peek(), trace, init)?;
+                        }
+                        Header::EachItem => {}
                     }
                 }
                 OutputEvent::Behavior => {
-                    let safety = matches!(
-                        verdict,
-                        Verdict::PropertyViolated {
-                            kind: PropertyKind::SafetyTemporal,
-                            ..
-                        }
-                    );
-                    self.items.push(Item::Behavior(match (alone, safety) {
-                        (true, _) => Behavior::ErrorState,
-                        (false, true) => Behavior::Counterexample,
-                        (false, false) => Behavior::Prefix,
+                    self.items.push(Item::Behavior(match alone {
+                        true => Behavior::ErrorState,
+                        false => phrasing.behavior,
                     }));
                 }
                 OutputEvent::Print(at) => self.emit_print(*at)?,
@@ -1316,18 +1421,24 @@ fn state_in_message(verdict: &Verdict) -> bool {
 /// where. A pass that only places a failing check on an initial state repeats prints the
 /// answer has, so those are published once
 fn init_replay<'a>(verdict: &Verdict, diagnostic: Option<&'a InitDiagnostic>) -> &'a [Vec<String>] {
-    let raised = matches!(
-        verdict,
-        Verdict::InitError {
-            at: InitStep::Predicate,
-            ..
-        }
-    );
-    match diagnostic {
-        Some(
-            InitDiagnostic::Predicate { prints, .. } | InitDiagnostic::Evaluation { prints, .. },
-        ) if raised => prints,
-        Some(InitDiagnostic::Predicate { .. } | InitDiagnostic::Evaluation { .. }) | None => &[],
+    match Phrasing::of(verdict).init {
+        InitPhrasing::PredicateRaised => match diagnostic {
+            Some(
+                InitDiagnostic::Predicate { prints, .. }
+                | InitDiagnostic::Evaluation { prints, .. },
+            ) => prints,
+            None => &[],
+        },
+        InitPhrasing::StateRaised | InitPhrasing::Done => &[],
+    }
+}
+
+/// Whether a continued failure is an error the search raised, which TLC replays and reports
+/// again
+fn raised_in_search(kind: &K) -> bool {
+    match kind {
+        K::NextError { .. } | K::InvariantError { .. } => true,
+        K::Invariant(_) | K::InitError { .. } | K::InitIncomplete { .. } | K::Deadlock => false,
     }
 }
 
@@ -1335,22 +1446,25 @@ fn init_replay<'a>(verdict: &Verdict, diagnostic: Option<&'a InitDiagnostic>) ->
 /// closes as a finished search does
 fn quiet_replay(verdict: &Verdict) -> bool {
     match verdict {
-        Verdict::LivenessError { .. }
-        | Verdict::InvariantError {
-            at: InvariantErrorAt::Successor(Replay::Quiet),
-            ..
-        } => true,
-        Verdict::Continued(failures) => failures.iter().any(|f| {
-            matches!(
-                f.kind,
-                K::InvariantError {
-                    at: ContinueRaise::Kept {
-                        replay: Replay::Quiet,
-                        ..
-                    },
-                    ..
-                }
-            )
+        Verdict::LivenessError { .. } => true,
+        Verdict::InvariantError { at, .. } => match at {
+            InvariantErrorAt::Successor(replay) => *replay == Replay::Quiet,
+            InvariantErrorAt::Initial(_) => false,
+        },
+        Verdict::Continued(failures) => failures.iter().any(|f| match f.kind {
+            K::InvariantError {
+                at: ContinueRaise::Kept { replay, .. },
+                ..
+            } => replay == Replay::Quiet,
+            K::InvariantError {
+                at: ContinueRaise::Initial(_) | ContinueRaise::Pruned(_),
+                ..
+            }
+            | K::Invariant(_)
+            | K::InitError { .. }
+            | K::InitIncomplete { .. }
+            | K::Deadlock
+            | K::NextError { .. } => false,
         }),
         Verdict::Passed
         | Verdict::NoNextAction
@@ -1361,7 +1475,6 @@ fn quiet_replay(verdict: &Verdict) -> bool {
         | Verdict::Assumption { .. }
         | Verdict::SpecError { .. }
         | Verdict::TemporalError { .. }
-        | Verdict::InvariantError { .. }
         | Verdict::InitError { .. }
         | Verdict::NextError { .. }
         | Verdict::ActionPropertyError { .. }

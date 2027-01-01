@@ -269,7 +269,22 @@ impl Stream {
                 ),
                 None => self.emit(check_code(error), 1, error),
             },
-            _ => self.failure(failure),
+            Failure::AssumptionFalse(_)
+            | Failure::AssumptionRaised { .. }
+            | Failure::Spec(_)
+            | Failure::Tableau(_)
+            | Failure::NoNextAction(_)
+            | Failure::Invariant(_)
+            | Failure::Deadlock
+            | Failure::Initial { .. }
+            | Failure::ActionProperty(_)
+            | Failure::TemporalProperty(_)
+            | Failure::WalkedInitRaised { .. }
+            | Failure::WalkRaised(_)
+            | Failure::InitIncomplete { .. }
+            | Failure::InitRaised { .. }
+            | Failure::InitTemporalRaised { .. }
+            | Failure::LivenessRaised { .. } => self.failure(failure),
         }
     }
 
