@@ -100,3 +100,27 @@ fn a_vector_grown_past_the_limit_stops_the_run() {
         every_run_ends(what, (&tla, cfg, &["--max-set-size", "10"]), want, refused);
     }
 }
+
+/// `UNION` lists the members of each set it holds, a lazy `\cup` giving the ones both sides
+/// have twice, in one vector that grows up to `-maxSetSize`. The four subsets of `{1, 2}`, each
+/// listed twice, and three more members pass a limit of 10 and fit one of 11, although the
+/// union has 7 members
+#[test]
+fn a_flattened_lazy_union_counts_each_copy_toward_the_limit() {
+    let tla = r"---- MODULE M ----
+EXTENDS Naturals, FiniteSets, TLC
+VARIABLE s
+Init == s = 1..2
+Next == s' = s
+Inv == Cardinality(UNION {((SUBSET s) \cup (SUBSET s)), {{5}, {6}, {7}}}) = 7
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (limit, want, refused) in [
+        ("10", Ends::Raises(1, 1, 1), None),
+        ("11", Ends::Passes(1, 2, 1), Some("generation")),
+    ] {
+        let extra = ["--max-set-size", limit];
+        every_run_ends(limit, (tla, cfg, &extra), want, refused);
+    }
+}

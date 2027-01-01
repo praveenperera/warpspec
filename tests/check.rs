@@ -9819,9 +9819,8 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
 
 /// The corpus models whose variables hold sets of sets (SlidingPuzzles) and sets built from
 /// packed ones (SDP_Verification) check to TLC's verdicts with no Rust toolchain. The JIT
-/// asked for by name refuses them without an answer: SlidingPuzzles tests membership in a set
-/// that TLC may keep lazily, and the SDP models build sets no bound covers or expand past the
-/// compiler's limit
+/// answers SlidingPuzzles. Asked for by name it refuses the SDP models without an answer, as
+/// they expand past the compiler's limit
 #[test]
 fn interned_corpus_models_check_without_a_rust_toolchain() {
     let sdp = "corpus/examples/specifications/SDP_Verification";
@@ -9832,7 +9831,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &[][..],
             12,
             "KlotskiGoal",
-            "identity-sensitive: ",
+            None,
         ),
         (
             format!("{sdp}/SDP_Attack_Spec/MC.tla"),
@@ -9840,7 +9839,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &[][..],
             12,
             "DataAccessSafeLaw",
-            "set size: no bound proves ",
+            Some("expansion needs "),
         ),
         (
             format!("{sdp}/SDP_Attack_New_Solution_Spec/MC.tla"),
@@ -9848,7 +9847,7 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             &["--int-bits", "16"][..],
             0,
             "",
-            "expansion needs ",
+            Some("expansion needs "),
         ),
     ] {
         let check = |backend: &str| {
@@ -9858,20 +9857,34 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
             let v = json(&out);
             (out, v)
         };
+        let answers = |(out, v): (Output, Value), by: &str| {
+            assert_eq!(v["cpu_backend"], by, "{spec}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{spec}: {v}");
+            if code == 0 {
+                assert_eq!(counts(&v), (2881, 6826, 21), "{spec}: {v}");
+            } else {
+                assert_eq!(v["violation"]["property"], want, "{spec}: {v}");
+                // TLC's counterexamples: 117 states to the solved puzzle, 11 to the data access
+                let n = if want == "KlotskiGoal" { 117 } else { 11 };
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(n), "{spec}: {v}");
+            }
+        };
         let (out, v) = check("cranelift");
+        let Some(declined) = declined else {
+            // TLC's counts where it stops at the solved puzzle
+            let met = |v: &Value| {
+                ["generated", "distinct", "depth"].map(|n| v["compiled_bfs"][n].as_u64())
+            };
+            assert_eq!(met(&v), [81_561, 24_005, 117].map(Some), "{spec}: {v}");
+            answers((out, v), "jit");
+            let (out, v) = check("auto");
+            assert_eq!(met(&v), [81_561, 24_005, 117].map(Some), "{spec}: {v}");
+            answers((out, v), "jit");
+            continue;
+        };
         assert_stopped(&spec, &out, &v, ("generation", declined));
         assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
-        let (out, v) = check("auto");
-        assert_eq!(v["cpu_backend"], "interp", "{spec}: {v}");
-        assert_eq!(out.status.code(), Some(code), "{spec}: {v}");
-        if code == 0 {
-            assert_eq!(counts(&v), (2881, 6826, 21), "{spec}: {v}");
-        } else {
-            assert_eq!(v["violation"]["property"], want, "{spec}: {v}");
-            // TLC's counterexamples: 117 states to the solved puzzle, 11 to the data access
-            let n = if want == "KlotskiGoal" { 117 } else { 11 };
-            assert_eq!(v["trace"].as_array().map(Vec::len), Some(n), "{spec}: {v}");
-        }
+        answers(check("auto"), "interp");
     }
 }
 

@@ -1037,7 +1037,7 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         "Unsettled",
         "EXTENDS Integers, FiniteSets\nVARIABLES x, s\nInit == x = 0 /\\ s = {}\n\
          Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} \
-         /\\ (x < 5 \\/ Cardinality(SUBSET s) > 1)",
+         /\\ (x < 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1)",
     );
     let simple = model(
         "Simple",
@@ -1055,7 +1055,7 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         check_tier0(&v, &args, env, exit, result)
     };
 
-    let set_size = &["--max-set-size", "16"][..];
+    let set_size = &["--max-set-size", "33"][..];
     for (model, extra, distinct, kind, trap) in [
         (&encoding, &[][..], 2, "encoding", Some("capacity")),
         (&unsupported, &[], 7, "unsupported", Some("unsupported")),
