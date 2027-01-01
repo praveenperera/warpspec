@@ -1151,6 +1151,129 @@ theorem full_width_digit (i : UInt64) :
     i.toNat % a.width = i.toNat ∧ i.toNat / a.width = 0 :=
   ⟨Nat.mod_eq_of_lt i.toNat_lt, Nat.div_eq_of_lt i.toNat_lt⟩
 
+/-! ## Worked examples
+
+Expected results written by hand, so a wrong definition fails here even where its theorems hold -/
+
+namespace Examples
+
+def site : Site := ⟨.constraint, 7⟩
+def overflow : Exit Int := .answer (.tlcFault site .overflow)
+def value (v : Int) : Exit Int := .answer (.value v)
+def math := IntPolicy.math64
+def tlc := IntPolicy.tlc32
+
+#guard [math.lo, math.hi, tlc.lo, tlc.hi] = [-2^63, 2^63 - 1, -2^31, 2^31 - 1]
+#guard tlc.add site tlc.hi 1 = overflow
+#guard math.sub site math.lo 1 = .stopped .arithmeticOverflow
+#guard tlc.neg site tlc.lo = overflow
+#guard math.mul site (-2147483648) 2 = value (-4294967296)
+#guard math.mul site math.hi 2 = .stopped .arithmeticOverflow
+#guard [tlc, math].all fun p =>
+  p.div site (-7) 3 = value (-3) ∧ p.div site 7 (-3) = value (-3) ∧
+  p.div site 6 (-3) = value (-2) ∧ p.mod site (-7) 3 = value 2 ∧
+  p.div site 1 0 = .answer (.tlcFault site .divisionByZero) ∧
+  p.mod site 1 (-2) = .answer (.tlcFault site .invalidModulo)
+#guard math.div site math.lo (-1) = .stopped .arithmeticOverflow
+#guard tlc.div site tlc.lo (-1) = overflow
+
+#guard tlcCmp (.int 0) (.bool false) = none
+#guard tlcCmp (.bool false) (.bool true) = some .lt
+#guard tlcCmp (.set [.int 9]) (.set [.int 1, .int 2]) = some .lt
+#guard tlcCmp (.seq [.bool true]) (.fn [(.int 1, .bool true)]) = some .eq
+#guard tlcCmp (.record [(0, .int 4), (1, .int 9)]) (.record [(0, .int 2), (2, .int 1)]) = some .lt
+
+def words (s : StateWords n) : List Nat := List.ofFn fun i => (s i).toNat
+def ones : StateWords 2 := fun _ => 0xffffffffffffffff
+def zero : StateWords 1 := blank
+
+/-- `v` encodes to exactly `image`, which decodes to `v` -/
+def holds [BEq α] (l : Lay α) (v : α) (image : List Nat) : Bool :=
+  match encodeLay l (blank (n := image.length)) v with
+  | some s => words s == image && decodeLay l s == some v
+  | none => false
+
+def refuses (l : Lay α) (v : α) : Bool := (encodeLay l ones v).isNone
+
+/-- A word no encoding gives decodes to nothing -/
+def rejects (l : Lay α) (word : Word) : Bool := (decodeLay l (fun _ : Fin 1 => word)).isNone
+
+#guard words (writePos ones ⟨0, 60, 4⟩ 5) = [0x5fffffffffffffff, 0xffffffffffffffff]
+#guard readPos (writePos ones ⟨0, 60, 4⟩ 5) ⟨0, 59, 1⟩ = 1
+#guard readPos ones ⟨0, 64, 0⟩ = 0
+#guard !layoutChecked 0 (.leaf ⟨0, 0, 1⟩ Ty.bool)
+#guard !layoutChecked 1 (.leaf ⟨1, 0, 1⟩ Ty.bool)
+#guard !layoutChecked 2 (.leaf ⟨0, 63, 2⟩ Ty.raw)
+#guard !layoutChecked 1 (.map (.leaf ⟨0, 0, 8⟩ Ty.raw) (.leaf ⟨0, 7, 1⟩ Ty.bool))
+#guard refuses (.leaf ⟨0, 0, 8⟩ Ty.raw) 256
+#guard holds (.leaf ⟨0, 0, 64⟩ (Ty.range (-2^63) (2^63 - 1))) (2^63 - 1) [0xffffffffffffffff]
+
+def bounded := Lay.leaf ⟨0, 3, 3⟩ (Ty.range (-3) 2)
+#guard holds (.map bounded (.leaf ⟨0, 6, 1⟩ Ty.bool)) (-1, true) [80]
+#guard refuses bounded (-4)
+#guard rejects bounded 0xffffffffffffffff
+
+def wideSequence := Lay.wide [⟨0, 0, 64⟩, ⟨1, 0, 2⟩] (Ty.counted 4 2 fun
+  | 0 => Ty.empty
+  | 1 => Ty.cons (2^32) (Ty.rank (2^32)) Ty.empty
+  | _ => Ty.cons (2^32) (Ty.rank (2^32)) (Ty.cons (2^32) (Ty.rank (2^32)) Ty.empty))
+#guard holds wideSequence [1, 0x80000000] [6, 2]
+#guard holds (.set [⟨0, 0, 64⟩, ⟨1, 0, 3⟩] 67) (2^66 + 3) [3, 4]
+
+def pair := Fields.cons (.leaf ⟨0, 2, 4⟩ Ty.raw) (.cons (.leaf ⟨0, 6, 4⟩ Ty.raw) .nil)
+def sequence := Lay.sequence ⟨0, 0, 2⟩ pair
+#guard holds sequence [9] [37]
+#guard holds sequence [9, 4] [294]
+#guard refuses sequence [1, 2, 3]
+#guard refuses sequence [16]
+#guard rejects sequence 101
+
+def tagged := Lay.tagged ⟨0, 0, 2⟩ [[true, false], [false, true], [false, false]] pair
+#guard holds tagged (1, [12]) [769]
+#guard holds tagged (2, []) [2]
+#guard refuses tagged (3, [])
+#guard rejects tagged 773
+#guard holds (.dom [⟨0, 0, 2⟩] pair) (2, [12]) [770]
+
+def members := Lay.members ⟨0, 0, 2⟩
+  (.cons (.leaf ⟨0, 2, 2⟩ (Ty.atom 3)) (.cons (.leaf ⟨0, 4, 2⟩ (Ty.atom 3)) .nil))
+#guard (encodeLay members zero [.atom 0, .atom 2]).map words = some [34]
+#guard rejects members 10
+#guard refuses members [.atom 3]
+
+def sparse := Lay.sparse ⟨0, 0, 2⟩ [⟨1, 62, 2⟩, ⟨2, 0, 2⟩] (Ty.range 1 3)
+#guard holds sparse [1, 3] [2, 0, 2]
+#guard (encodeLay sparse (blank (n := 3)) [1, 1]).isNone
+#guard (encodeLay sparse (blank (n := 3)) [3, 1]).isNone
+
+def setPart : KeyPart := ⟨2, 1, 4, .bitset 2⟩
+#guard setPart.codec.put 10 = some 20
+#guard setPart.codec.put 16 = none
+#guard setPart.codec.get 21 = none
+#guard holds (.sparse ⟨0, 0, 2⟩ [⟨0, 2, 6⟩, ⟨0, 8, 6⟩] setPart.codec) [10, 12] [0x2452]
+
+/-- The smaller set sorts first although its key is larger -/
+def ofBits (n : Nat) := Val.set (bitMembers 0 (lowBits 4 n))
+#guard tlcCmp (ofBits 8) (ofBits 3) = some .lt
+#guard [valToKey (lowBits 4 8), valToKey (lowBits 4 3)] = [14, 3]
+
+#guard (runSample [20] 7 3 2 100).isNone
+#guard (runSample [20] 7 3 0 100).isNone
+#guard runSample [20] 7 3 3 2 = some ⟨[⟨1, 0, 20⟩], 84⟩
+#guard runSample [20] 7 3 3 100 = some ⟨[⟨33, 40, 20⟩], 2172⟩
+#guard runSample [0] 3 0 1 1000000 = some ⟨[⟨0, 3, 0⟩], 3⟩
+#guard runSample [3] 32 11 21 4294967294 = some ⟨[⟨204522252, 39, 3⟩], 13089424170⟩
+
+def axes : List Axis := [⟨-1, 1⟩, ⟨4, 5⟩]
+def rows := [[-1, 4], [0, 4], [1, 4], [-1, 5], [0, 5], [1, 5]]
+#guard enumerateProduct axes = rows
+#guard (List.range 7).map (seekProduct axes) = rows.map some ++ [none]
+#guard seekProduct [⟨1, 0⟩] 0 = none
+#guard seekProduct [] 0 = some []
+#guard seekProduct [⟨-2^63, 2^63 - 1⟩, ⟨7, 8⟩] (2^64 - 1) = some [2^63 - 1, 7]
+
+end Examples
+
 /-! ## Boundary vectors -/
 
 namespace Vectors

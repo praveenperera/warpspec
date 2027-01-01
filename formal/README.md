@@ -21,9 +21,11 @@ that the code follows it. Each directory's README gives its bounds and assumptio
 | A stop keeps only the evidence its cause allows, and DFID reports the shallowest failure | [report-dfid](tla/report-dfid/) | `src/report/draft.rs`, `crates/host/src/dfid.rs` | `tests/dfid.rs`, `tests/schema.rs` |
 | Queued command buffers freeze after a stop, and cumulative counts are added once | [queued-gpu-batches](tla/queued-gpu-batches/) | `crates/gpu/src/bfs.rs` | `crates/gpu/src/mock.rs` |
 | A compact-set key is published whole and checked once | [compact-set-publish](tla/compact-set-publish/) | `CSet` in `crates/host/src/generated.rs`, `crates/store/src/cset.rs` | `crates/store/src/cset.rs` |
+| Lookups wait for writers, a spilled key stays visible and new states keep parent order | [compact-handoff](tla/compact-handoff/) | `crates/metal/msl/compact.metal`, `crates/store/src/cset.rs`, `crates/store/src/spill.rs`, `crates/host/src/search/ordered.rs` | `crates/store/src/cset.rs`, `crates/host/tests/spill.rs` |
 | Device evidence from Init decides, or the CPU runs again | [gpu-init-fallback](tla/gpu-init-fallback/) | `src/device/result.rs`, `src/device/eligibility.rs` | `tests/device_result.rs` |
 | Symmetry retries, split fingerprints and failure replay keep serial order | [gpu-protocols](tla/gpu-protocols/) | `crates/gpu/src/symmetry.rs`, `crates/metal/msl/bfs.metal`, `crates/gpu/src/trace.rs` | `crates/gpu/src/mock.rs`, `tests/device_result.rs` |
 | A bounded store of ranks finds every state once or refuses | [ranked-bfs](ranked-bfs/) | No code uses this yet | `tests/protocol_models.rs` |
+| A breadth-first search that expands ample sets finds a bad state exactly when the full search does | [por](tla/por/) | No code uses this yet | |
 | Expansion work is charged once, on every path | [lir-growth](lir-growth/) | `crates/lir/src/budget.rs` | `tests/compiler_growth.rs` |
 
 ### Values and formulas (Lean)
@@ -85,6 +87,7 @@ time.
 | Model | Invariants without a fault |
 | --- | --- |
 | `RankedLayerBfs` | `Protocol` |
+| `AmpleBfs` | `C0`, `OnlyReachable` |
 | `CompactSetPublish` | `Capacity` |
 | `CpuSpillAdmission` | `Complete`, `Unique` |
 | `Tier0SpeculativeGate` | `KeepStartup`, `NoPartial` |

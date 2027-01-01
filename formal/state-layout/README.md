@@ -32,6 +32,9 @@ first, so the key alone cannot order sets of different sizes.
 Product lookup covers every box of integer intervals, including one of width 2⁶⁴. The first interval
 changes fastest.
 
+The `Examples` section states expected results by hand, so a wrong definition fails the build even when
+its theorems still hold.
+
 ## Limits
 
 - The proofs do not show that every layout the compiler builds satisfies `layoutChecked`, or that

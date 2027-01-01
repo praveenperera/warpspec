@@ -274,6 +274,15 @@ def INV_TRAP_MASK : UInt32 := (0xf : UInt32) <<< INV_TRAP_SHIFT
 def INV_CODE_MASK : UInt32 := ~~~(INV_EVAL_ERROR ||| INV_OVERFLOW ||| INV_TRAP_MASK)
 def INDEX_MASK : UInt32 := ((1 : UInt32) <<< INV_TRAP_SHIFT) - 1
 
+/-- The flags, the trap field, the property index and bit 31, which the host's stored row tag uses,
+never share a bit. `INV_CODE_MASK` drops every error flag and keeps the other bits -/
+theorem code_fields_apart :
+    [INV_EVAL_ERROR, INV_OVERFLOW, PRUNED_PROPERTY, PRUNED_TRUNCATED, INV_TRAP_MASK, INDEX_MASK,
+      0x80000000].Pairwise (fun a b => a &&& b = 0) ∧
+    INV_CODE_MASK &&& (INV_EVAL_ERROR ||| INV_OVERFLOW ||| INV_TRAP_MASK) = 0 ∧
+    INV_CODE_MASK ||| (INV_EVAL_ERROR ||| INV_OVERFLOW ||| INV_TRAP_MASK) = 0xffffffff := by
+  decide
+
 /-- `TrapReason`, in wire-code order from 1 -/
 inductive Trap where
   | unsupported | setOrder | setCharge | mixedKinds | outsideUniverse | capacity | intervalRoom
@@ -600,7 +609,24 @@ def refused : List UInt32 := [0, INV_EVAL_ERROR, INV_OVERFLOW, PRUNED_PROPERTY,
 
 theorem refused_codes : refused.map decodePruned = List.replicate 11 none := by decide
 
+/-- Every constant the definitions above take from the code -/
+def constants : List (String × UInt64) :=
+  [("OUTCOME_MASK", OUTCOME_MASK), ("COUNT_SHIFT", COUNT_SHIFT), ("BUILT", BUILT),
+    ("CONSTRAINED", CONSTRAINED), ("DISABLED", DISABLED), ("OVERFLOW", OVERFLOW),
+    ("MULT_MAX", MULT_MAX), ("INV_EVAL_ERROR", INV_EVAL_ERROR), ("INV_OVERFLOW", INV_OVERFLOW),
+    ("PRUNED_PROPERTY", PRUNED_PROPERTY), ("PRUNED_TRUNCATED", PRUNED_TRUNCATED),
+    ("INV_TRAP_SHIFT", INV_TRAP_SHIFT), ("INV_TRAP_MASK", INV_TRAP_MASK),
+    ("INV_CODE_MASK", INV_CODE_MASK), ("PRUNED_PROPERTY_INDEX_MASK", INDEX_MASK)].map
+      (fun (name, v) => (name, v.toUInt64)) ++
+  [("NO_SITE", NO_SITE), ("TRUNCATED_SITE", TRUNCATED_SITE), ("FORK_SITE", FORK_SITE),
+    ("INCOMPLETE_SITE", INCOMPLETE_SITE), ("COMPOSED_SITE", COMPOSED_SITE),
+    ("GENERATED_SITE", GENERATED_SITE)]
+
+def constantRows : List String := constants.map fun (name, v) =>
+  object [("name", quoted name), ("value", quoted (toString v))]
+
 def vectors : String := "{\n" ++ ",\n".intercalate [
+  "  \"constant\": " ++ array constantRows,
   "  \"pack_build\": " ++ array packRows,
   "  \"decode_build\": " ++ array rawRows,
   "  \"multiply_copies\": " ++ array productRows,

@@ -1,4 +1,27 @@
 {
+  "constant": [
+    {"name": "OUTCOME_MASK", "value": "3"},
+    {"name": "COUNT_SHIFT", "value": "2"},
+    {"name": "BUILT", "value": "0"},
+    {"name": "CONSTRAINED", "value": "1"},
+    {"name": "DISABLED", "value": "2"},
+    {"name": "OVERFLOW", "value": "3"},
+    {"name": "MULT_MAX", "value": "1073741823"},
+    {"name": "INV_EVAL_ERROR", "value": "1073741824"},
+    {"name": "INV_OVERFLOW", "value": "536870912"},
+    {"name": "PRUNED_PROPERTY", "value": "268435456"},
+    {"name": "PRUNED_TRUNCATED", "value": "134217728"},
+    {"name": "INV_TRAP_SHIFT", "value": "23"},
+    {"name": "INV_TRAP_MASK", "value": "125829120"},
+    {"name": "INV_CODE_MASK", "value": "2558525439"},
+    {"name": "PRUNED_PROPERTY_INDEX_MASK", "value": "8388607"},
+    {"name": "NO_SITE", "value": "18446744073709551615"},
+    {"name": "TRUNCATED_SITE", "value": "18446744073709551614"},
+    {"name": "FORK_SITE", "value": "18446744073709551613"},
+    {"name": "INCOMPLETE_SITE", "value": "18446744073709551612"},
+    {"name": "COMPOSED_SITE", "value": "18446744073709551611"},
+    {"name": "GENERATED_SITE", "value": "18446744073709551610"}
+  ],
   "pack_build": [
     {"outcome": "built", "count": 0, "raw": 0, "decoded": "built", "copies": 1, "fork_overflow": true, "stops": true, "site_if_word0_is_7": "18446744073709551613"},
     {"outcome": "built", "count": 1, "raw": 4, "decoded": "built", "copies": 1, "fork_overflow": false, "stops": false, "site_if_word0_is_7": null},

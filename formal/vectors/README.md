@@ -19,7 +19,7 @@ numbers in `lir-arithmetic.json` are strings. An operation gives `{"value": v}`,
 with the cause `zero`, `overflow` or `bounds`. Integer policies give `value`, `fault` for TLC's error
 or `stopped` for no answer.
 
-- `packed-abi.json`: `raw` is the packed `u32`. `site_if_word0_is_7` is the site a stopped search
+- `packed-abi.json`: `constant` lists every Rust constant the proof restates. `raw` is the packed `u32`. `site_if_word0_is_7` is the site a stopped search
   reports when word 0 holds 7, or null when it goes on. An invariant or property `index` starts at 0.
   Each code in `refused_pruned_code` must decode to nothing.
 - `lir-arithmetic.json`: for ten integer types, every pair of selected operands. `amount` is the shift

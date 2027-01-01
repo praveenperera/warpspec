@@ -24,6 +24,7 @@ lean -DwarningAsError=true formal/packed-abi/lean/PackedAbi.lean
 | `multiply_copies`, `pack_product`, `total_zero` | `multiply_copies` |
 | `saturating_add_exact` | `saturating_copies_add` |
 | `invariant_roundtrip`, `property_roundtrip`, `empty_codes`, `refused_codes` | `check_code`, `decode_inv_code`, `decode_pruned_code` |
+| `code_fields_apart` | `INV_EVAL_ERROR` through `PRUNED_PROPERTY_INDEX_MASK`, and `PRUNED_TAG` in [model_abi.rs](../../crates/host/src/model_abi.rs) |
 | `sentinels_apart` | `NO_SITE` through `GENERATED_SITE`, and `classify_site` |
 
 `pack_product` covers a family of independent choices. Capping the product at 2³⁰ after each factor
