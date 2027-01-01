@@ -315,36 +315,37 @@ pub struct LayoutPlan {
 }
 
 impl LayoutPlan {
-    /// Calls `f` with the member sort and universe of every set stored as bits in the state or
-    /// view layout
-    pub(crate) fn for_each_stored_bitset(&self, f: &mut impl FnMut(&Sort, &[CanonValue])) {
-        for var in self
-            .schema
+    fn decisions(&self) -> impl Iterator<Item = &LayoutDecision> {
+        self.schema
             .vars
             .iter()
             .chain(self.view.iter().flat_map(|v| &v.vars))
-        {
+    }
+
+    /// Calls `f` with the member sort and universe of every set stored as bits in the state or
+    /// view layout
+    pub(crate) fn for_each_stored_bitset(&self, f: &mut impl FnMut(&Sort, &[CanonValue])) {
+        for var in self.decisions() {
             stored_bits(&var.sort, &var.repr, f);
         }
     }
 
-    /// Whether this layout stores a `VarRepr::BitSet` whose element sort equals `elem`
-    pub(crate) fn has_bitset(&self, elem: &Sort) -> bool {
+    /// Whether the state or view layout stores sets of `elem`, all of them as bits
+    pub(crate) fn stores_only_bitsets(&self, elem: &Sort) -> bool {
         let mut found = false;
         self.for_each_stored_bitset(&mut |e, _| {
             if e == elem {
                 found = true;
             }
         });
-        found
+        found && !self.lists_members(elem)
     }
 
-    /// Whether this layout stores any set of integers as a `VarRepr::SparseSet`
-    pub(crate) fn lists_integers(&self) -> bool {
-        self.schema
-            .vars
-            .iter()
-            .any(|var| lists_integers(&var.sort, &var.repr))
+    /// Whether the state or view layout stores some set of `elem` as its members, which a mask
+    /// over a universe of `elem` cannot hold
+    pub(crate) fn lists_members(&self, elem: &Sort) -> bool {
+        self.decisions()
+            .any(|var| lists_members(elem, &var.sort, &var.repr))
     }
 }
 
@@ -373,23 +374,23 @@ fn stored_bits(s: &Sort, r: &VarRepr, f: &mut impl FnMut(&Sort, &[CanonValue])) 
     }
 }
 
-/// Whether the layout stores a set of integers inside `s` as a list
-fn lists_integers(s: &Sort, r: &VarRepr) -> bool {
+/// Whether the layout stores a set of `member` inside `s` as a list
+fn lists_members(member: &Sort, s: &Sort, r: &VarRepr) -> bool {
     match (s, r) {
         (Sort::Set(e), VarRepr::SparseSet { elem, .. }) => {
-            **e == Sort::Int || lists_integers(e, elem)
+            **e == *member || lists_members(member, e, elem)
         }
         (Sort::Seq(e), VarRepr::Seq { elem, .. })
         | (
             Sort::Function { range: e, .. },
             VarRepr::Function { range: elem, .. } | VarRepr::Map { range: elem, .. },
-        ) => lists_integers(e, elem),
+        ) => lists_members(member, e, elem),
         (Sort::Tuple(xs), VarRepr::Tuple(rs)) => {
-            xs.iter().zip(rs).any(|(s, r)| lists_integers(s, r))
+            xs.iter().zip(rs).any(|(s, r)| lists_members(member, s, r))
         }
-        (Sort::Record(fs), VarRepr::Record(rs)) => {
-            (rs.iter()).any(|(n, r)| fs.get(n).is_some_and(|s| lists_integers(s, r)))
-        }
+        (Sort::Record(fs), VarRepr::Record(rs)) => rs
+            .iter()
+            .any(|(n, r)| fs.get(n).is_some_and(|s| lists_members(member, s, r))),
         _ => false,
     }
 }

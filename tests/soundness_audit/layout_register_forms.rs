@@ -102,3 +102,44 @@ Inv == step <= 3",
         None,
     );
 }
+
+/// `p` is stored as bits and `q`, whose integers no fact bounds, as its members. A set register
+/// over the universe of `p` holds no other member of the sort they share
+#[test]
+fn a_listed_set_beside_a_bitset_of_its_sort_passes() {
+    assert_tlc(
+        r"VARIABLES p, q
+Init == p = {} /\ q = {}
+Next ==
+  \/ (\E s, t \in 1..2 : p' = p \cup {<<s, t>>}) /\ UNCHANGED q
+  \/ (\A z \in q : z[1] < 4) /\ q' = {<<1 + y[1], y[2]>> : y \in q \cup p} /\ UNCHANGED p
+Inv == \A z \in q : z[1] <= 4",
+        0,
+        (196, 885, 7),
+        None,
+    );
+}
+
+/// The graph exploration of `MCReachability`, whose function of levels starts empty and feeds
+/// the set of pending successors
+#[test]
+fn successors_listed_beside_a_bitset_of_edges_pass() {
+    assert_tlc(
+        r"VARIABLES p, q, L
+A == << {2}, {1, 3}, {1} >>
+Put(s, n) == [t \in DOMAIN L \cup {s} |-> IF t = s THEN n ELSE L[t]]
+Init == p = {} /\ q = {} /\ L = [s \in {} |-> 0]
+Next ==
+  \/ (\E s \in {1, 2} \ DOMAIN L : L' = Put(s, 0)) /\ UNCHANGED <<p, q>>
+  \/ /\ q = {}
+     /\ \E s \in DOMAIN L :
+          /\ q' = {<<L[s] + 1, t>> : t \in A[s] \ DOMAIN L}
+          /\ p' = p \cup {<<s, t>> : t \in A[s]}
+     /\ UNCHANGED L
+  \/ (\E x \in q : q' = q \ {x} /\ L' = Put(x[2], x[1])) /\ UNCHANGED p
+Inv == q = {} \/ p # {}",
+        0,
+        (26, 58, 7),
+        None,
+    );
+}

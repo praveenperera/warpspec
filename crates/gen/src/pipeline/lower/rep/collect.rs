@@ -487,7 +487,7 @@ impl Universes {
         let mut domains: Vec<(Sort, Vec<CanonValue>, Domain)> = Vec::new();
         layout.for_each_stored_bitset(&mut |elem, universe| {
             let atoms = Kind::of(elem).map(|k| k != Kind::Int && self.values(k).len() > 64);
-            if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) {
+            if !atoms.unwrap_or(true) || sorts::has_dynamic(elem) || layout.lists_members(elem) {
                 return;
             }
             match domains.iter_mut().find(|(s, ..)| s == elem) {
@@ -496,13 +496,14 @@ impl Universes {
             }
         });
         // sets of integers are lists unless every integer any of them may hold is known
-        let allow_ints = layout.view.is_none() && !layout.lists_integers();
+        let allow_ints = layout.view.is_none() && !layout.lists_members(&Sort::Int);
         if let Some(ints) = integers.filter(|_| allow_ints) {
             let ints = ints.iter().map(|i| tree.int(*i));
             domains.push((Sort::Int, ints.collect(), Domain::Known));
         }
         for (elem, info) in bounds {
             if (elem == Sort::Int && !allow_ints)
+                || layout.lists_members(&elem)
                 || domains.iter().any(|(s, ..)| s == &elem)
                 || Kind::of(&elem)
                     .is_some_and(|k| k != Kind::Int && self.values(k).len() <= MAX_UNIVERSE)
