@@ -401,7 +401,7 @@ fn progress_and_stop_payloads_survive_only_their_own_envelope() {
     {
         round(
             Search::Bfs,
-            stopped(Stop::from_trap(ONE, trap), Progress::Unavailable),
+            stopped(Stop::from_trap_at(ONE, trap, None), Progress::Unavailable),
             ClosingTotals::Unavailable,
         );
     }
@@ -435,7 +435,7 @@ fn inconsistent_checkpoint_and_reserved_sites_never_reach_replay() {
         crate::GENERATED_SITE,
     ] {
         reject(stopped(
-            Stop::from_trap(NonZeroU64::new(site).unwrap(), None),
+            Stop::from_trap_at(NonZeroU64::new(site).unwrap(), None, None),
             Progress::Unavailable,
         ));
     }
@@ -443,7 +443,7 @@ fn inconsistent_checkpoint_and_reserved_sites_never_reach_replay() {
         round(
             Search::Bfs,
             stopped(
-                Stop::from_trap(NonZeroU64::new(site).unwrap(), None),
+                Stop::from_trap_at(NonZeroU64::new(site).unwrap(), None, None),
                 Progress::Unavailable,
             ),
             ClosingTotals::Unavailable,
