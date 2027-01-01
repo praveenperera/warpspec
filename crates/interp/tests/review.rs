@@ -5069,6 +5069,83 @@ fn a_clash_no_rename_settles_is_refused_only_where_it_shows() {
     }
 }
 
+/// The root repeats operators of the module it instantiates, which SANY accepts with a
+/// warning. TLC passes the identical ones (exit 0, 5 states generated, 4 distinct, depth 4).
+/// A body or cfg binding that sets the two apart is still refused
+#[test]
+fn a_repeated_operator_that_reads_only_its_parameters_is_one_operator() {
+    let counter = [(
+        "Counter",
+        "EXTENDS Naturals, Sequences
+CONSTANT Most
+VARIABLE x
+Step(n) == n + 1
+Last(s) == s[Len(s)]
+Init == x = Last(<<5, 0>>)
+Next == x' = IF x < Most THEN Step(x) ELSE x
+Inv == x \\in 0..Most",
+    )];
+    let run = |name: &str, defs: &str, cfg: &str| {
+        let others = counter.map(|(m, t)| (m, format!("---- MODULE {m} ----\n{t}\n====\n")));
+        run_texts(
+            &format!("repeated_{name}"),
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals, Sequences\nCONSTANT Most\nVARIABLE x\n\
+                 {defs}\nINSTANCE Counter\n====\n"
+            ),
+            &others.each_ref().map(|(m, t)| (*m, t.as_str())),
+            &format!("CONSTANT Most = 3 INIT Init NEXT Next INVARIANT Inv {cfg}"),
+            &Options::default(),
+        )
+    };
+    let both = "Step(n) == n + 1\nLast(s) == s[Len(s)]";
+    assert_eq!(counts(run("same", both, "")), (4, 5));
+    // a cfg replacement reaches the root's declaration alone
+    let replaced = run(
+        "replaced",
+        "Step(n) == n + 1\nTwo(n) == n + 2",
+        "CONSTANT Step <- Two",
+    );
+    assert_eq!(unsupported(replaced), "cannot bind Step in module Counter");
+    let apart = run("apart", "Step(n) == n + 2", "");
+    assert_eq!(
+        unsupported(apart),
+        "distinct declarations of Step in the loaded modules"
+    );
+}
+
+#[test]
+fn a_repeated_tuple_of_the_shared_variables_is_one_definition() {
+    let counter = r"---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\ y = 0
+Move == x < 3 /\ x' = x + 1 /\ UNCHANGED y
+Next == Move \/ (x = 3 /\ y < 2 /\ y' = y + 1 /\ x' = x)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+====
+";
+    let run = |name: &str, defs: &str, with: &str| {
+        run_texts(
+            &format!("repeated_vars_{name}"),
+            &format!(
+                "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\n{defs}\n\
+                 INSTANCE Counter {with}\nDone == <>(x = 3 /\\ y = 2)\n\
+                 Mine == [][x' + y' > x + y]_vars\n====\n"
+            ),
+            &[("Counter", counter)],
+            "SPECIFICATION Spec PROPERTY Done Mine CHECK_DEADLOCK FALSE",
+            &Options::default(),
+        )
+    };
+    assert_eq!(counts(run("same", "vars == <<x, y>>", "")), (6, 6));
+    let refused = "distinct declarations of vars in the loaded modules";
+    let swapped = run("swapped", "vars == <<x, y>>", "WITH x <- y, y <- x");
+    assert_eq!(unsupported(swapped), refused);
+    assert_eq!(unsupported(run("apart", "vars == <<y, x>>", "")), refused);
+}
+
 /// Action splitting levels a 30-deep doubling LET chain passed as an action argument in
 /// linear time, and keeps distinct levels for a parameterized operator's LET definition
 #[test]

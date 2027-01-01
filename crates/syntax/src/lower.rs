@@ -62,8 +62,8 @@ pub use from_ast::{
 };
 pub use instance::{
     Expanded, alpha_rename_let_instance_shadows, alpha_rename_let_instance_shadows_ast,
-    constant_arity, declared_params, expand, free_external_names, operator_substitute,
-    passed_operator, strip_hygiene_suffix,
+    constant_arity, declared_params, expand, free_external_names, free_names_of,
+    operator_substitute, passed_operator, strip_hygiene_suffix,
 };
 pub use rename::rename;
 pub use symbols::{resolve_def_symbols, resolve_symbols};

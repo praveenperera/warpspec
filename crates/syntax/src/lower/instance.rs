@@ -550,89 +550,92 @@ pub fn free_external_names(group: &[Module]) -> HashSet<String> {
         .map(String::as_str)
         .collect();
 
-    fn walk(
-        a: &Ast,
-        own_defs: &HashSet<&str>,
-        declared: &HashSet<&str>,
-        bound: &mut Vec<String>,
-        out: &mut HashSet<String>,
-    ) {
-        let mut record = |n: &str| {
-            if !bound.iter().any(|b| b == n) && !own_defs.contains(n) && !declared.contains(n) {
-                out.insert(n.to_string());
-            }
-        };
-        match a {
-            Ast::Ident(n) => record(n),
-            Ast::Apply(n, args) => {
-                record(n);
-                for arg in args {
-                    walk(arg, own_defs, declared, bound, out);
-                }
-            }
-            Ast::Let(defs, body) => {
-                let n = bound.len();
-                bound.extend(defs.iter().map(|d| d.name.clone()));
-                for d in defs {
-                    let m = bound.len();
-                    bound.extend(d.params.iter().cloned());
-                    walk(&d.body, own_defs, declared, bound, out);
-                    bound.truncate(m);
-                }
-                walk(body, own_defs, declared, bound, out);
-                bound.truncate(n);
-            }
-            Ast::LetInstance(inst, body) => {
-                let n = bound.len();
-                bound.extend(inst.params.iter().map(|(name, _)| name.clone()));
-                for (_, e) in &inst.subs {
-                    walk(e, own_defs, declared, bound, out);
-                }
-                bound.truncate(n);
-                walk(body, own_defs, declared, bound, out);
-            }
-            Ast::Quant(_, bs, body) | Ast::SetMap(body, bs) | Ast::FuncCons(bs, body) => {
-                for b in bs {
-                    walk(&b.set, own_defs, declared, bound, out);
-                }
-                let n = bound.len();
-                for b in bs {
-                    bound.extend(b.names.iter().cloned());
-                }
-                walk(body, own_defs, declared, bound, out);
-                bound.truncate(n);
-            }
-            Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
-                walk(&b.set, own_defs, declared, bound, out);
-                let n = bound.len();
-                bound.extend(b.names.iter().cloned());
-                walk(body, own_defs, declared, bound, out);
-                bound.truncate(n);
-            }
-            Ast::Lambda(ps, body) => {
-                let n = bound.len();
-                bound.extend(ps.iter().cloned());
-                walk(body, own_defs, declared, bound, out);
-                bound.truncate(n);
-            }
-            _ => {
-                for c in super::children(a) {
-                    walk(c, own_defs, declared, bound, out);
-                }
-            }
-        }
-    }
-
     let mut out = HashSet::new();
     let mut bound = Vec::new();
     for m in group {
         for d in &m.defs {
             bound.clear();
             bound.extend(d.params.iter().cloned());
-            walk(&d.body, &own_defs, &declared, &mut bound, &mut out);
+            free_names(&d.body, &mut bound, &mut out);
         }
     }
+    out.retain(|n| !own_defs.contains(n.as_str()) && !declared.contains(n.as_str()));
     out
+}
+
+/// The names the definition `d` reads beyond its parameters and the names its body binds
+pub fn free_names_of(d: &Def) -> HashSet<String> {
+    let mut out = HashSet::new();
+    free_names(&d.body, &mut d.params.clone(), &mut out);
+    out
+}
+
+/// Adds to `out` each name `a` reads that neither `bound` nor a binder inside it binds
+fn free_names(a: &Ast, bound: &mut Vec<String>, out: &mut HashSet<String>) {
+    let mut record = |n: &str| {
+        if !bound.iter().any(|b| b == n) {
+            out.insert(n.to_string());
+        }
+    };
+    match a {
+        Ast::Ident(n) => record(n),
+        Ast::Apply(n, args) => {
+            record(n);
+            for arg in args {
+                free_names(arg, bound, out);
+            }
+        }
+        Ast::Let(defs, body) => {
+            let n = bound.len();
+            bound.extend(defs.iter().map(|d| d.name.clone()));
+            for d in defs {
+                let m = bound.len();
+                bound.extend(d.params.iter().cloned());
+                free_names(&d.body, bound, out);
+                bound.truncate(m);
+            }
+            free_names(body, bound, out);
+            bound.truncate(n);
+        }
+        Ast::LetInstance(inst, body) => {
+            let n = bound.len();
+            bound.extend(inst.params.iter().map(|(name, _)| name.clone()));
+            for (_, e) in &inst.subs {
+                free_names(e, bound, out);
+            }
+            bound.truncate(n);
+            free_names(body, bound, out);
+        }
+        Ast::Quant(_, bs, body) | Ast::SetMap(body, bs) | Ast::FuncCons(bs, body) => {
+            for b in bs {
+                free_names(&b.set, bound, out);
+            }
+            let n = bound.len();
+            for b in bs {
+                bound.extend(b.names.iter().cloned());
+            }
+            free_names(body, bound, out);
+            bound.truncate(n);
+        }
+        Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+            free_names(&b.set, bound, out);
+            let n = bound.len();
+            bound.extend(b.names.iter().cloned());
+            free_names(body, bound, out);
+            bound.truncate(n);
+        }
+        Ast::Lambda(ps, body) => {
+            let n = bound.len();
+            bound.extend(ps.iter().cloned());
+            free_names(body, bound, out);
+            bound.truncate(n);
+        }
+        _ => {
+            for c in super::children(a) {
+                free_names(c, bound, out);
+            }
+        }
+    }
 }
 
 fn has_let_instance(a: &Ast) -> bool {
