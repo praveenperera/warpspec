@@ -9,12 +9,16 @@
 //! and every spill budget on each), `WARPSPEC_STRESS_REPS` (repeats of every run) and
 //! `WARPSPEC_STRESS_THREADS` (a comma-separated thread list)
 
-use std::path::PathBuf;
+mod support;
+
 use std::num::NonZeroUsize;
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
+use support::{End, Job, Ran};
+use warpspec_abi::CapacityKind;
+use warpspec_abi::wire::claim::Stop;
 
 /// distinct, generated and depth of a completed search
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +36,7 @@ const fn counts(distinct: u64, generated: u64, depth: u64) -> Counts {
     }
 }
 
-/// How a run ended, parsed once from the host's stdout and stderr
+/// How a run ended, in what every thread count and sizing must agree on
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Pass(Counts),
@@ -44,68 +48,29 @@ enum Outcome {
     Deadlock {
         trace: Vec<Value>,
     },
-    /// A capacity ran out: the checker error up to its first detail (`table full`,
-    /// `compact set full`), since the detail names states the threads happened to race for
-    Full(String),
+    /// This capacity ran out
+    Full(CapacityKind),
 }
 
 impl Outcome {
-    /// The host exits 0 on a pass and 1 on a checker error; any other code, such as a
-    /// sanitizer's report, is no outcome even when a checker error was printed first
-    fn parse(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Self, String> {
-        let last = stdout
-            .lines()
-            .rev()
-            .find_map(|l| serde_json::from_str::<Value>(l).ok());
-        match code {
-            Some(0 | 1) => {}
-            other => return Err(format!("exit {other:?}:\n{stderr}")),
+    fn of(ran: &Ran) -> Result<Self, String> {
+        match ran.end() {
+            End::Pass => {
+                let (distinct, generated, depth) = ran.counts();
+                Ok(Self::Pass(counts(distinct, generated, depth)))
+            }
+            End::Safety { what, path } => {
+                let trace = ran.vars(&path);
+                Ok(match what.strip_prefix("invariant ") {
+                    Some(name) => Self::Invariant { name: name.to_owned(), trace },
+                    None => Self::Deadlock { trace },
+                })
+            }
+            End::Stopped(Stop::Capacity { limit, .. }) => Ok(Self::Full(limit)),
+            other @ (End::Stopped(_) | End::Property { .. } | End::Lasso(_) | End::Paused) => {
+                Err(format!("unexpected end {other:?}"))
+            }
         }
-        if code == Some(0) {
-            let v = last.ok_or_else(|| format!("a pass printed no JSON: {stdout}"))?;
-            let n = |k: &str| v[k].as_u64().ok_or_else(|| format!("no {k} in {v}"));
-            return Ok(Self::Pass(counts(
-                n("distinct")?,
-                n("generated_all")?,
-                n("depth")?,
-            )));
-        }
-
-        let err = stderr
-            .split("checker error: ")
-            .nth(1)
-            .map(|rest| {
-                rest.split(['\x1b', '\n'])
-                    .next()
-                    .unwrap_or(rest)
-                    .trim()
-                    .to_string()
-            })
-            .ok_or_else(|| format!("the run failed without a checker error:\n{stderr}"))?;
-        let trace = || -> Result<Vec<Value>, String> {
-            let v = last
-                .clone()
-                .ok_or_else(|| format!("{err}: no trace on stdout"))?;
-            let steps = v["trace"]
-                .as_array()
-                .ok_or_else(|| format!("{err}: no trace in {v}"))?;
-            Ok(steps.iter().map(|s| s["vars"].clone()).collect())
-        };
-        if let Some(name) = err.strip_prefix("invariant violated: ") {
-            return Ok(Self::Invariant {
-                name: name.to_string(),
-                trace: trace()?,
-            });
-        }
-        if err == "deadlock" {
-            return Ok(Self::Deadlock { trace: trace()? });
-        }
-        if err.starts_with("table full") || err.starts_with("compact set full") {
-            let kind = err.split(" at depth").next().unwrap_or(&err);
-            return Ok(Self::Full(kind.to_string()));
-        }
-
-        Err(format!("unexpected checker error {err:?}"))
     }
 
     /// What every run of a model must agree on: the counts, or the verdict and the
@@ -116,7 +81,7 @@ impl Outcome {
             Self::Pass(c) => format!("pass {}/{}/{}", c.distinct, c.generated, c.depth),
             Self::Invariant { name, trace } => format!("invariant {name} at {}", trace.len()),
             Self::Deadlock { trace } => format!("deadlock at {}", trace.len()),
-            Self::Full(kind) => kind.clone(),
+            Self::Full(kind) => format!("{kind:?}"),
         }
     }
 }
@@ -131,7 +96,7 @@ enum Sizing {
     /// A compact set of this many buckets and no spill tier
     Compact(u64),
     /// A compact set of 16 buckets, spilling to host memory of this budget and then to files
-    Spill(&'static str),
+    Spill(u64),
 }
 
 impl Sizing {
@@ -149,7 +114,7 @@ impl Sizing {
                 "--spill",
                 dir,
                 "--spill-ram",
-                ram,
+                &ram.to_string(),
             ]),
         }
     }
@@ -212,26 +177,16 @@ impl Drop for SpillDir {
     }
 }
 
-/// `gen-cpu-bfs` of `model` at `threads` threads under `sizing`, with a trace on failure
+/// A safety search of `model` at `threads` threads under `sizing`
 fn run(model: &str, threads: usize, sizing: Sizing) -> Outcome {
     let spill = SpillDir::new();
     let dir = &spill.0;
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec-host"));
-    cmd.args([
-        "gen-cpu-bfs",
-        "--model",
-        model,
-        "--threads",
-        &threads.to_string(),
-        "--skip-liveness",
-    ])
-    .args(sizing.args(dir.to_str().unwrap()));
-    let out = cmd.output().expect("run warpspec-host");
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    let outcome = Outcome::parse(out.status.code(), &stdout, &stderr)
+    let ran = Job::new(model)
+        .request(|r| r.liveness = false)
+        .workers(threads)
+        .flags(&sizing.args(dir.to_str().unwrap()))
+        .run();
+    let outcome = Outcome::of(&ran)
         .unwrap_or_else(|e| panic!("{model} {threads} threads {sizing:?}: {e}"));
 
     // a run's spill files go when it ends, whatever stopped it
@@ -281,10 +236,10 @@ fn sizings(distinct: u64, spill: bool, deep: bool) -> Vec<Sizing> {
         Sizing::Compact((distinct / 5).max(16)),
     ];
     if spill {
-        v.push(Sizing::Spill("0"));
-        v.push(Sizing::Spill("1M"));
+        v.push(Sizing::Spill(0));
+        v.push(Sizing::Spill(1 << 20));
         if deep {
-            v.push(Sizing::Spill("4M"));
+            v.push(Sizing::Spill(4 << 20));
         }
     }
     v
@@ -357,7 +312,7 @@ fn too_small_capacities_stop_cleanly_at_every_thread_count() {
         agree(
             model,
             &[Sizing::Slots(states - 1)],
-            "table full",
+            "TableFull",
             no_check,
         );
     }
@@ -365,7 +320,7 @@ fn too_small_capacities_stop_cleanly_at_every_thread_count() {
         agree(
             model,
             &[Sizing::Compact(16)],
-            "compact set full",
+            "CompactSetFull",
             no_check,
         );
     }
@@ -513,8 +468,8 @@ fn violations_stop_at_the_same_depth_with_a_valid_trace() {
     let s = &[
         Sizing::Roomy,
         Sizing::Compact(1 << 12),
-        Sizing::Spill("0"),
-        Sizing::Spill("1M"),
+        Sizing::Spill(0),
+        Sizing::Spill(1 << 20),
     ];
     // the shortest counterexamples, as in results/gen/trace-check.tsv, which compares each
     // trace with single-worker TLC's

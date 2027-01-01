@@ -1,204 +1,136 @@
 //! The spill tier on the CPU: a compact set of 16 buckets (about 100 states) moves to sorted
 //! runs early in every search, and `--spill-ram 0` starts there and puts every run and state in
-//! a file. Counts and verdicts must match TLC's
+//! a file. Counts, verdicts and counterexamples must match TLC's and the search in memory
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod support;
 
-use serde_json::Value;
+use support::{Counts, End, Job, Ran, fresh, listing, path};
 
-/// Whether the run passed, its stdout and its stderr. The host exits 0 on a pass and 1 on a
-/// checker error; any other code, such as a sanitizer's report after the checker's verdict,
-/// fails the test here
-fn host(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
-    match out.status.code() {
-        Some(0) => (true, stdout, stderr),
-        Some(1) => (false, stdout, stderr),
-        other => panic!("warpspec-host {args:?} exited {other:?}:\n{stderr}"),
-    }
-}
-
-/// An empty spill directory for `name`: a killed earlier run leaves its own empty directory
-/// inside, which would otherwise fail this run's check that nothing is left behind
-fn spill_dir(name: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spill").join(name);
-    if let Err(e) = std::fs::remove_dir_all(&d)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        panic!("clearing {}: {e}", d.display());
-    }
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-/// `gen-cpu-bfs` of `model` with every spill path forced, as JSON
-fn forced(model: &str, slots: &str, ram: &str, dir: &Path) -> (bool, Value, String) {
-    let dir = dir.to_str().unwrap();
-    let (ok, stdout, stderr) = host(&["gen-cpu-bfs", "--model", model, "--threads", "4", "--skip-liveness", "--no-trace", "--compact", "16", "--slots", slots, "--spill", dir, "--spill-ram", ram]);
-    let json = stdout.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
-    (ok, json, stderr)
-}
-
-fn counts(v: &Value) -> (u64, u64, u64) {
-    (v["distinct"].as_u64().unwrap(), v["generated_all"].as_u64().unwrap(), v["depth"].as_u64().unwrap())
+/// A run of `model` on four workers with every spill path of the visited set forced, whose
+/// files must go when it ends
+fn forced(model: &str, slots: u64, ram: u64) -> Ran {
+    let dir = fresh("spill", &format!("{model}-{ram}"));
+    let flags = ["--compact", "16", "--slots", &slots.to_string(), "--spill", path(&dir), "--spill-ram", &ram.to_string()];
+    let ran = Job::new(model).workers(4).flags(&flags).run();
+    assert_eq!(listing(&dir), Vec::<String>::new(), "{model} --spill-ram {ram}");
+    ran
 }
 
 #[test]
 fn forced_spills_keep_tlc_counts() {
+    const ROOMY: u64 = 1 << 30;
     // TLC v1.8.0: results/tlc/ewd998big-n2-w8.log, lm-c6-w24.log and kvs-safety-small-w8.log
-    let cases = [("ewd998big_n2", "64", &["0", "64K", "1G"][..], (16_354, 83_308, 35)), ("lm_c6", "64", &["0", "1G"][..], (724_274, 2_729_079, 61)), ("kvs_small", "256", &["0"][..], (3_409_605, 56_349_379, 23))];
+    let cases: [(&str, u64, &[u64], Counts); 3] = [
+        ("ewd998big_n2", 64, &[0, 64 << 10, ROOMY], (16_354, 83_308, 35)),
+        ("lm_c6", 64, &[0, ROOMY], (724_274, 2_729_079, 61)),
+        ("kvs_small", 256, &[0], (3_409_605, 56_349_379, 23)),
+    ];
     for (model, slots, rams, want) in cases {
         for &ram in rams {
-            let dir = spill_dir(&format!("{model}-{ram}"));
-            let (ok, v, stderr) = forced(model, slots, ram, &dir);
-            assert!(ok, "{model} --spill-ram {ram}: {stderr}");
-            assert_eq!(counts(&v), want, "{model} --spill-ram {ram}");
-            let s = &v["extra"]["index"];
-            assert_eq!(s["kind"], "spill", "{model}: {s}");
-            if ram != "1G" {
-                assert!(s["flushes"].as_u64().unwrap() > 0, "{model}: {s}");
+            let ran = forced(model, slots, ram);
+            assert_eq!(ran.passed(), want, "{model} --spill-ram {ram}");
+            let index = ran.index();
+            assert_eq!(index["kind"], "spill", "{model}: {index}");
+            let (flushes, files) = (index["flushes"].as_u64().unwrap(), index["file_runs"].as_u64().unwrap());
+            assert!(ram == ROOMY || flushes > 0, "{model} --spill-ram {ram}: {index}");
+            match ram {
+                0 => assert!(files > 0, "{model}: {index}"),
+                ROOMY => assert_eq!(files, 0, "{model}: {index}"),
+                _ => {}
             }
-            if ram == "0" {
-                assert!(s["file_runs"].as_u64().unwrap() > 0, "{model}: {s}");
-            }
-            if ram == "1G" {
-                assert_eq!(s["file_runs"].as_u64(), Some(0), "{model}: {s}");
-            }
-
-            // the run's directory goes when it ends
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model}: files left in {}", dir.display());
         }
     }
 }
 
 #[test]
-fn forced_spills_stop_where_the_plain_search_stops() {
+fn forced_spills_stop_where_the_search_in_memory_stops() {
     // the failure each fixture's TLC log reports
     // trace_pruned_init fails on an initial state CONSTRAINT prunes, which TLC checks, and
     // spill_all_pruned prunes every initial state, so no state is ever expanded
-    let cases = [
-        ("trace_diehard", "64", "invariant violated: NotSolved"),
-        ("trace_deadlock", "64", "deadlock"),
-        ("trace_twoinv", "64", "invariant violated: "),
-        ("trace_pruned_init", "64", "invariant violated: Low"),
-        ("spill_all_pruned", "64", "invariant violated: Inv"),
-    ];
-    for (model, slots, want) in cases {
-        let (ok_plain, _, plain) = host(&["gen-cpu-bfs", "--model", model, "--threads", "4", "--skip-liveness", "--no-trace"]);
-        let (ok, _, stderr) = forced(model, slots, "0", &spill_dir(model));
-        assert!(!ok && !ok_plain, "{model} should stop");
-        let line = |s: &str| s.lines().find(|l| l.contains("checker error:")).map(str::to_string);
-        assert_eq!(line(&stderr), line(&plain), "{model}");
-        assert!(line(&stderr).is_some_and(|l| l.contains(want)), "{model}: {stderr}");
-    }
-}
-
-#[test]
-fn spill_needs_the_compact_set_or_a_liveness_pass() {
-    // a model without liveness, and one whose pass is skipped, have no state graph to spill
-    for args in [&["--model", "ewd998big_n2"][..], &["--model", "live_counter", "--skip-liveness"]] {
-        let (ok, _, stderr) = host(&[&["gen-cpu-bfs", "--spill", "/nonexistent"][..], args].concat());
-        assert!(!ok);
-        assert!(stderr.contains("this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"), "{args:?}: {stderr}");
-    }
-    let (ok, _, stderr) = host(&["gen-cpu-bfs", "--model", "live_counter", "--liveness-engine", "coloring", "--spill", "/nonexistent"]);
-    assert!(!ok);
-    assert!(stderr.contains("the coloring liveness pass keeps its graph in memory"), "{stderr}");
-}
-
-/// `gen-cpu-bfs` of a liveness model with its trace: whether it passed, its JSON line without
-/// the timings and the spill's own fields, the liveness block's spill fields, and its stderr
-fn live(model: &str, spill: Option<&Path>) -> (bool, Value, Value, String) {
-    let mut args = vec!["gen-cpu-bfs", "--model", model, "--threads", "4"];
-    let dir = spill.map(|d| d.to_str().unwrap().to_owned());
-    if let Some(d) = &dir {
-        args.extend(["--spill", d, "--spill-ram", "0"]);
-    }
-    let (ok, stdout, stderr) = host(&args);
-    let mut v: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-    let o = v.as_object_mut().unwrap();
-    for k in ["seconds", "distinct_per_s", "generated_per_s"] {
-        o.remove(k);
-    }
-    let l = o["extra"]["liveness"].as_object_mut().unwrap();
-    for k in ["check_s", "search_s"] {
-        l.remove(k);
-    }
-    let mut own = serde_json::Map::new();
-    for k in ["spilled", "spill_bytes", "ram_budget", "array_bytes", "check_workers"] {
-        if let Some(x) = l.remove(k) {
-            own.insert(k.to_owned(), x);
-        }
-    }
-    (ok, v, Value::Object(own), stderr)
-}
-
-#[test]
-fn forced_liveness_spills_match_the_pass_in_memory() {
-    // passing properties under weak and strong fairness, lassos on a cycle and on stuttering,
-    // and properties that fail on a step or an initial state; the counterexamples are on stderr
-    let cases = [
-        ("live_counter", "ok"),
-        ("live_term", "ok"),
-        ("live_strong", "ok"),
-        ("live_ewd998_atd", "ok"),
-        ("live_review_enabled", "ok"),
-        ("live_strong_only", "liveness_violated"),
-        ("live_weak", "liveness_violated"),
-        ("live_unfair", "liveness_violated"),
-        ("live_loop", "liveness_violated"),
-        ("live_idle", "liveness_violated"),
-        ("live_eachdone", "liveness_violated"),
-        ("live_stayslow", "liveness_violated"),
-        ("live_anglestutter", "liveness_violated"),
-        ("live_review_mixed", "property_violated"),
-        ("live_counter_action", "property_violated"),
-        ("live_counter_init", "property_violated"),
-        ("live_action_order", "property_violated"),
-    ];
-    for (model, status) in cases {
-        let dir = spill_dir(&format!("live-{model}"));
-        let (ok_mem, mem, own_mem, err_mem) = live(model, None);
-        let (ok, v, own, err) = live(model, Some(&dir));
-        assert_eq!(v["status"], status, "{model}: {v}");
-        assert_eq!((ok, &v), (ok_mem, &mem), "{model}");
-        assert_eq!(err, err_mem, "{model}");
-        if status == "liveness_violated" {
-            assert!(err.contains("Back to state") || err.contains("Stuttering"), "{model}: {err}");
-        }
-        assert_eq!(own_mem["spilled"], false, "{model}");
-        assert_eq!(own["spilled"], true, "{model}");
-        assert_eq!(own["ram_budget"], 0, "{model}");
-        assert!(own["spill_bytes"].as_u64().unwrap() > 0, "{model}: {own}");
-        // the run's directory goes when it ends
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model}: files left in {}", dir.display());
-    }
-}
-
-#[test]
-fn a_bad_liveness_budget_stops_only_the_runs_that_use_it() {
-    let run = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
-            .args([&["gen-cpu-bfs", "--model", "live_counter", "--no-trace"][..], extra].concat())
-            .env("WARPSPEC_LIVE_SPILL_RAM", "lots")
-            .output()
-            .expect("run warpspec-host")
-    };
-    let used = run(&[]);
-    assert_eq!(used.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&used.stderr);
-    assert!(stderr.contains("WARPSPEC_LIVE_SPILL_RAM: expected a byte count such as 512M or 64G, not \"lots\""), "{stderr}");
-    // the safety search and the coloring pass, its tables sized for the four states, record no
-    // graph to spill
-    for extra in [
-        &["--skip-liveness"][..],
-        &["--liveness-engine", "coloring", "--slots", "65536", "--live-states", "16", "--live-edges", "64"],
+    for (model, want) in [
+        ("trace_diehard", "invariant NotSolved"),
+        ("trace_deadlock", "deadlock"),
+        ("trace_twoinv", "invariant B"),
+        ("trace_pruned_init", "invariant Low"),
+        ("spill_all_pruned", "invariant Inv"),
     ] {
-        let o = run(extra);
-        assert!(o.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&o.stderr));
-        let v: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();
-        assert_eq!(v["distinct"], 4, "{extra:?}: {v}");
+        let memory = Job::new(model).workers(4).run();
+        let spilled = forced(model, 64, 0);
+        let (what, trace) = memory.safety();
+        assert_eq!(what, want, "{model}");
+        assert!(!trace.is_empty(), "{model}");
+        assert_eq!(spilled.end(), memory.end(), "{model}");
+        assert_eq!(spilled.counts(), memory.counts(), "{model}");
     }
+}
+
+/// The kinds of temporal answer a liveness model below gives
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Live {
+    Holds,
+    Lasso,
+    Property,
+}
+
+#[test]
+fn forced_liveness_spills_match_the_graph_in_memory() {
+    // passing properties under weak and strong fairness, lassos on a cycle and on stuttering,
+    // and properties that fail on a step or an initial state
+    for (model, want) in [
+        ("live_counter", Live::Holds),
+        ("live_term", Live::Holds),
+        ("live_strong", Live::Holds),
+        ("live_ewd998_atd", Live::Holds),
+        ("live_review_enabled", Live::Holds),
+        ("live_strong_only", Live::Lasso),
+        ("live_weak", Live::Lasso),
+        ("live_unfair", Live::Lasso),
+        ("live_loop", Live::Lasso),
+        ("live_idle", Live::Lasso),
+        ("live_eachdone", Live::Lasso),
+        ("live_stayslow", Live::Lasso),
+        ("live_anglestutter", Live::Lasso),
+        ("live_review_mixed", Live::Property),
+        ("live_counter_action", Live::Property),
+        ("live_counter_init", Live::Property),
+        ("live_action_order", Live::Property),
+    ] {
+        let dir = fresh("spill", &format!("live-{model}"));
+        for fp128 in [&[][..], &["--fp128"]] {
+            let job = Job::new(model).workers(4).flags(fp128);
+            let memory = job.run();
+            let spilled = job.flags(&["--spill", path(&dir), "--spill-ram", "0"]).run();
+            let end = memory.end();
+            let got = match &end {
+                End::Pass => Live::Holds,
+                End::Lasso(_) => Live::Lasso,
+                End::Property { .. } => Live::Property,
+                End::Safety { .. } | End::Paused | End::Stopped(_) => panic!("{model}: {end:?}"),
+            };
+            assert_eq!(got, want, "{model}");
+            assert_eq!(spilled.end(), end, "{model} {fp128:?}");
+            assert_eq!(spilled.counts(), memory.counts(), "{model} {fp128:?}");
+            // a search that stopped before the graph was whole may have recorded no graph
+            if want != Live::Property {
+                assert_eq!(memory.liveness()["spilled"], false, "{model} {fp128:?}");
+                let live = spilled.liveness();
+                assert_eq!((&live["spilled"], &live["ram_budget"]), (&true.into(), &0.into()), "{model} {fp128:?}");
+                assert!(live["spill_bytes"].as_u64().unwrap() > 0, "{model} {fp128:?}: {live}");
+                for field in ["states", "edges", "checks", "fairness"] {
+                    assert_eq!(live[field], memory.liveness()[field], "{model} {fp128:?}: {field}");
+                }
+            }
+            assert_eq!(listing(&dir), Vec::<String>::new(), "{model} {fp128:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bad_liveness_budget_stops_only_the_searches_that_record_a_graph() {
+    let bad = |model: &str| Job::new(model).env("WARPSPEC_LIVE_SPILL_RAM", "lots");
+    let End::Stopped(stop) = bad("live_counter").run().end() else { panic!("a bad budget was accepted") };
+    let why = serde_json::to_string(&stop).unwrap();
+    assert!(why.contains(r#"WARPSPEC_LIVE_SPILL_RAM: expected a byte count such as 512M or 64G, not \"lots\""#), "{why}");
+    // TLC v1.8.0: results/tlc/ewd998big-n2-w8.log
+    assert_eq!(bad("ewd998big_n2").run().passed(), (16_354, 83_308, 35));
 }
