@@ -10,7 +10,7 @@ use warpspec_value::canon::{
 
 use crate::error::{Rt, RtError, Unanswered};
 use crate::snapshot::SeedIdentity;
-use crate::table::{Full, Table};
+use crate::table::{Full, Payload, Table, nameable};
 use crate::value::{ArenaVal, DynVal, Handle, Key, ModelId, StrId};
 
 /// How an arena's value table is sharded
@@ -33,6 +33,83 @@ impl Default for ArenaConfig {
         }
     }
 }
+
+impl ArenaConfig {
+    /// The layout with the capacity a table of these shards really has: no more than its ids
+    /// can name
+    pub(crate) fn effective(self) -> Self {
+        if self.shard_bits > MAX_SHARD_BITS {
+            return self;
+        }
+        ArenaConfig {
+            shard_bits: self.shard_bits,
+            shard_capacity: self.shard_capacity.min(nameable(self.shard_bits)),
+        }
+    }
+}
+
+/// The most shard bits a layout may have
+pub(crate) const MAX_SHARD_BITS: u32 = 16;
+
+/// What an arena holds and the memory it takes, as [`InternArena::occupancy`] finds it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Occupancy {
+    /// Distinct values. Interning a value again adds none
+    pub values: u64,
+    /// Distinct strings, record field names included
+    pub strings: u64,
+    /// Distinct model values
+    pub models: u64,
+    /// The members, entries and text the values hold, outside the tables
+    pub payload_bytes: u64,
+    /// The tables themselves, with room for entries still to come
+    pub table_bytes: u64,
+}
+
+/// A value of one arena, which cannot outlive it
+///
+/// A bare [`Handle`] is an id any arena may read as a value of its own. This one was checked
+/// against its arena when it was [bound](InternArena::bind), so reading it cannot fail, and the
+/// borrow ends with the arena:
+///
+/// ```compile_fail,E0505
+/// use warpspec_intern::InternArena;
+/// let arena = InternArena::new();
+/// let value = arena.bind(arena.empty_set()).unwrap();
+/// drop(arena);
+/// value.get();
+/// ```
+#[derive(Clone, Copy)]
+pub struct Bound<'a> {
+    arena: &'a InternArena,
+    handle: Handle,
+}
+
+impl<'a> Bound<'a> {
+    /// The value itself
+    pub fn get(self) -> &'a ArenaVal {
+        self.arena.get(self.handle)
+    }
+
+    /// The id, which only this value's arena gives meaning to
+    pub fn handle(self) -> Handle {
+        self.handle
+    }
+
+    /// The arena the value lives in
+    pub fn arena(self) -> &'a InternArena {
+        self.arena
+    }
+}
+
+/// Equal only within one arena, where handles are equal exactly when their values are
+impl PartialEq for Bound<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.arena, other.arena) && self.handle == other.handle
+    }
+}
+
+impl Eq for Bound<'_> {}
 
 /// The strings table's shards
 pub(crate) const STR_SHARD_BITS: u32 = 4;
@@ -72,6 +149,12 @@ pub(crate) struct Named {
     pub(crate) rank: u32,
 }
 
+impl Payload for Named {
+    fn payload_bytes(&self) -> usize {
+        self.text.len()
+    }
+}
+
 /// A stored value with what is known about it without walking it
 pub(crate) struct Node {
     pub(crate) val: ArenaVal,
@@ -80,6 +163,17 @@ pub(crate) struct Node {
     /// Whether a model value occurs anywhere inside, so a symmetry permutation can skip
     /// values without one
     pub(crate) has_model: bool,
+}
+
+impl Payload for Node {
+    fn payload_bytes(&self) -> usize {
+        match &self.val {
+            ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => 0,
+            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => size_of_val(&**xs),
+            ArenaVal::Record(fs) => size_of_val(&**fs),
+            ArenaVal::Func(kv) => size_of_val(&**kv),
+        }
+    }
 }
 
 /// A value with no parts, whose sort the arena knows without a checked collection
@@ -221,7 +315,7 @@ impl InternArena {
 
     /// Build the value table or report why its layout cannot hold the built-ins
     pub fn try_with_config(config: ArenaConfig) -> Rt<Self> {
-        if config.shard_bits > 16 {
+        if config.shard_bits > MAX_SHARD_BITS {
             return Err(crate::Decline::Layout("more than 2^16 shards".into()).into());
         }
         let mut a = Self::empty(config);
@@ -314,6 +408,25 @@ impl InternArena {
         self.vals.len()
     }
 
+    /// What the arena holds and the memory it takes, for a report at the end of a run or
+    /// between its steps: counting locks each shard in turn
+    pub fn occupancy(&self) -> Occupancy {
+        let (vals, strs, models) = (self.vals.usage(), self.strs.usage(), self.models.usage());
+        let sum = |f: fn(&crate::table::Usage) -> u64| {
+            [&vals, &strs, &models]
+                .into_iter()
+                .map(f)
+                .fold(0, u64::saturating_add)
+        };
+        Occupancy {
+            values: vals.entries,
+            strings: strs.entries,
+            models: models.entries,
+            payload_bytes: sum(|u| u.payload_bytes),
+            table_bytes: sum(|u| u.table_bytes),
+        }
+    }
+
     /// Whether the arena holds no values, as when seeding a compiled model failed
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -347,6 +460,14 @@ impl InternArena {
     #[inline]
     pub fn resolve(&self, h: Handle) -> Rt<&ArenaVal> {
         self.try_get(h).ok_or(RtError::InvalidHandle(h))
+    }
+
+    /// The value a handle names, kept with this arena, or an error for an id it never gave
+    pub fn bind(&self, h: Handle) -> Rt<Bound<'_>> {
+        Ok(Bound {
+            arena: self,
+            handle: self.checked(h)?,
+        })
     }
 
     #[inline]

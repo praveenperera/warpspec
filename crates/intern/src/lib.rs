@@ -24,6 +24,10 @@
 //! (`rt_*`) follow TLC's evaluation, errors included ([`RtError`]). [`gm`] is the runtime that
 //! models `warpspec-gen` generates call for state variables holding interned values, and
 //! [`compiled::CompiledArena`] the arena every compiled backend's arena calls reach
+//!
+//! A compiled model's constants come from a [`SeedImage`], which every run of the model can
+//! share. A run leases it as a [`Model`], which owns the run's arena and checks a checkpoint
+//! against the image before it is published or restored
 
 #![warn(
     clippy::fn_params_excessive_bools,
@@ -36,13 +40,15 @@ mod canon;
 pub mod compiled;
 mod error;
 pub mod gm;
+mod seed;
 mod snapshot;
 mod symmetry;
 mod table;
 mod value;
 
-pub use arena::{ArenaConfig, InternArena, NameOrder};
+pub use arena::{ArenaConfig, Bound, InternArena, NameOrder, Occupancy};
 pub use error::{Rt, RtError, Unanswered};
+pub use seed::{CheckpointError, Leases, Model, RunOccupancy, SeedImage, SeedMismatch};
 pub use snapshot::{Name, RestoreError, Snapshot, SnapshotError};
 pub use symmetry::{Perm, Permuter};
 pub use value::{ArenaVal, DynVal, Handle, ModelId, StrId};

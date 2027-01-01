@@ -12,16 +12,16 @@
 //! Handles cross this boundary as raw `u32` ids, the form a state word holds them in
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 
 use crate::arena::InternArena;
 use warpspec_value::canon::{Build, Fcn, Node, OpErrorClass, OpFault, Read, ResourceStop};
 
-use crate::error::{Rt, RtError, Unanswered};
-use crate::snapshot::{RestoreError, SeedIdentity, Snapshot};
+use crate::Decline;
+use crate::error::{Rt, RtError};
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle, ModelId, StrId};
-use crate::{ArenaConfig, Decline};
+
+pub use crate::seed::Model;
 
 /// One step of a model's seed, which the generator runs on its own arena to learn the id
 /// it writes into the model. A compound value names its parts by the ids earlier steps
@@ -154,76 +154,6 @@ pub fn seed_stream(a: &InternArena, mut stream: &[u32], strs: &[&str]) -> Rt<()>
         }
     }
     Ok(())
-}
-
-/// A compiled model owns one seed, whether it starts fresh or restores a checkpoint
-pub struct Model {
-    cell: OnceLock<InternArena>,
-    seed: Arc<SeedIdentity>,
-    config: ArenaConfig,
-}
-
-impl Model {
-    /// The seed and layout that give meaning to every constant id in the compiled code
-    pub fn new(
-        order: Vec<String>,
-        steps: Vec<u32>,
-        strs: Vec<String>,
-        config: ArenaConfig,
-    ) -> Self {
-        Self {
-            cell: OnceLock::new(),
-            seed: Arc::new(SeedIdentity { order, steps, strs }),
-            config,
-        }
-    }
-
-    fn fresh(&self) -> Rt<InternArena> {
-        let mut a = InternArena::try_with_config(self.config)?.with_order(self.seed.order());
-        let strs: Vec<_> = self.seed.strs.iter().map(String::as_str).collect();
-        seed_stream(&a, &self.seed.steps, &strs)?;
-        a.seed = Some(Arc::clone(&self.seed));
-        Ok(a)
-    }
-
-    /// Seed once, never publishing a partially replayed arena
-    #[inline]
-    pub fn get(&self) -> &InternArena {
-        self.cell.get_or_init(|| {
-            self.fresh().unwrap_or_else(|e| {
-                // the compiled ABI requires an arena reference even on failure. With no
-                // slots and no built-ins this arena can neither resolve nor produce an id
-                let a = InternArena::empty(ArenaConfig {
-                    shard_bits: 0,
-                    shard_capacity: 0,
-                });
-                note_fatal(&a, e);
-                a
-            })
-        })
-    }
-
-    /// Restore only an extension of the freshly seeded tables, before the first use
-    pub fn install(&self, bytes: &[u8]) -> Result<(), RestoreError> {
-        if self.cell.get().is_some() {
-            return Err(RestoreError::InUse);
-        }
-        let snap = Snapshot::from_bytes(bytes).map_err(RestoreError::Invalid)?;
-        let fresh = self.fresh().map_err(RestoreError::Seed)?;
-        snap.check_seed(&fresh.export_arena())?;
-        let a = InternArena::import_arena(&snap, fresh.order).map_err(RestoreError::Invalid)?;
-        self.cell.set(a).map_err(|_| RestoreError::InUse)
-    }
-
-    /// The first operation the arena could not answer, if any
-    pub fn unanswered(&self) -> Option<&Unanswered> {
-        self.cell.get()?.unanswered()
-    }
-
-    /// The arena's contents, for a checkpoint
-    pub fn export(&self) -> Vec<u8> {
-        self.get().export_arena().to_bytes()
-    }
 }
 
 /// The raw id of [`Handle::FAILED`], what a handle-valued operation gives when it fails
@@ -981,7 +911,7 @@ pub fn orbit_ok(a: &InternArena, x: u32, perms: &[Perm]) -> (bool, bool) {
 }
 
 /// Records any error from a state-only helper that has no success flag to report it
-fn note_fatal(a: &InternArena, e: RtError) {
+pub(crate) fn note_fatal(a: &InternArena, e: RtError) {
     a.note(&match e {
         RtError::Stop(_) | RtError::Decline(_) | RtError::InvalidHandle(_) => e,
         RtError::Tlc(_) => Decline::Layout(e.to_string()).into(),
@@ -1015,6 +945,7 @@ pub fn permute(a: &InternArena, x: u32, p: &Perm) -> u32 {
 mod tests {
     use super::*;
     use crate::value::DynVal;
+    use crate::{ArenaConfig, RestoreError};
 
     #[test]
     fn seeded_ids_survive_a_checkpoint() {
