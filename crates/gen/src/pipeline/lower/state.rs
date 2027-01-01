@@ -27,13 +27,14 @@ use plan::Fields;
 use runs::packed_seq_runs;
 use warpspec_lir::build::state::{Leaf, read, write};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedPlace, StagedVal};
+use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
 
 use super::rep::{Rep, Universes};
 use super::stop::{LR, bug};
 use super::walk::u64v;
 use crate::pipeline::control::Polling;
-use crate::pipeline::types::LayoutDecision;
+use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
 pub use coding::{Entry, expand_mask};
 pub use plan::scalar_rep;
@@ -85,8 +86,29 @@ pub enum Field {
 }
 
 impl Field {
-    /// The packed form of variable `v` in a state of `words` words
-    pub fn of(v: &LayoutDecision, words: u64, control: Polling<'_>) -> LR<Field> {
+    /// The packed form of `v` in `words` words with the register form it loads into, which holds
+    /// every value the packed form does. No other module reads a layout into a packed form, and a
+    /// layout with more slots than the register form is refused, naming `var` where there is one
+    pub fn loaded(
+        v: &LayoutDecision,
+        var: Option<VarId>,
+        words: u64,
+        u: &Universes,
+        control: Polling<'_>,
+    ) -> LR<(Field, Rep)> {
+        let field = Field::of(v, words, control)?;
+        let rep = Rep::of(&v.sort, u)?;
+        if !field.fits_rep(&rep, u)? {
+            return Err(DeclineReason::LayoutLimit {
+                var,
+                why: format!("the layout of {} holds more than its register form", v.name),
+            }
+            .into());
+        }
+        Ok((field, rep))
+    }
+
+    fn of(v: &LayoutDecision, words: u64, control: Polling<'_>) -> LR<Field> {
         let placement = v.placement();
         let mut fields = Fields {
             control,

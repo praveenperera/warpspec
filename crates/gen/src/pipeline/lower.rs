@@ -250,20 +250,9 @@ fn prepare_layout(
     let mut fields = Vec::with_capacity(layout.schema.vars.len());
     let mut var_reps = Vec::with_capacity(layout.schema.vars.len());
     for v in &layout.schema.vars {
-        let f = Field::of(v, words, control)?;
-        let r = Rep::of(&v.sort, &u)?;
-        if !f.fits_rep(&r, &u)? {
-            return Err(DeclineReason::LayoutLimit {
-                var: Some(v.var),
-                why: format!(
-                    "the layout of {} holds a sequence longer than its register form",
-                    v.name
-                ),
-            }
-            .into());
-        }
-        fields.push(f);
-        var_reps.push(r);
+        let (field, rep) = Field::loaded(v, Some(v.var), words, &u, control)?;
+        fields.push(field);
+        var_reps.push(rep);
     }
     Ok(Prepared {
         u,

@@ -10,7 +10,7 @@ use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::{CoreProgram, invariant_needs_runtime};
 use super::super::types::{DeclineReason, LayoutPlan};
 use super::entry::invariants_fn;
-use super::rep::{Rep, Universes};
+use super::rep::Universes;
 use super::state::Field;
 use super::stop::{LR, LowerError, Stop, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role, ViewKey, ViewShape};
@@ -44,18 +44,7 @@ pub(in crate::pipeline) fn view_key<'m>(
     if schema.state_words == 0 {
         return Err(LowerError::Internal("a view layout of no words".into()).into());
     }
-    let field = Field::of(v, schema.state_words, control)?;
-    let rep = Rep::of(&v.sort, u)?;
-    if !field.fits_rep(&rep, u)? {
-        return Err(DeclineReason::LayoutLimit {
-            var: None,
-            why: format!(
-                "the view layout of {} does not hold its sort {:?}",
-                v.name, v.sort
-            ),
-        }
-        .into());
-    }
+    let (field, rep) = Field::loaded(v, None, schema.state_words, u, control)?;
     let alternatives = if schema.uses_intern {
         match view_values {
             Some(values) if !values.is_empty() && !input.request.target().is_gpu() => Some(values),

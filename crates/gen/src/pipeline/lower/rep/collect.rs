@@ -735,7 +735,7 @@ pub(super) enum Stored<'r> {
 }
 
 /// Calls `f` on everything a variable of sort `sort` stored as `repr` holds, with the sort at
-/// its place, for which [`super::super::state::Field::fits_rep`] requires a register form
+/// its place, for which [`super::super::state::Field::loaded`] requires a register form
 pub(super) fn stored_parts(sort: &Sort, repr: &VarRepr, f: &mut dyn FnMut(&Sort, Stored<'_>)) {
     match repr {
         VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => {}

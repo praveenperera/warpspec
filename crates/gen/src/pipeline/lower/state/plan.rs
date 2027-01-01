@@ -249,7 +249,7 @@ impl Field {
     /// Whether the register form `rep` holds every value the packed form does: false only for
     /// a sequence with more slots than the register holds, a capacity the plan may exceed; a
     /// form that disagrees with the sort's shape is a broken layout contract
-    pub fn fits_rep(&self, rep: &Rep, u: &Universes) -> LR<bool> {
+    pub(super) fn fits_rep(&self, rep: &Rep, u: &Universes) -> LR<bool> {
         match (self, rep) {
             (Field::Handle(_), r) if *r != Rep::Handle => {
                 Err(super::super::unsupported("interned storage for a packed register").into())
