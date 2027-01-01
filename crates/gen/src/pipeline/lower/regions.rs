@@ -15,11 +15,11 @@ use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal};
 use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
 
+use super::edge::{Side, Sides};
 use super::parts::{Part, Parts};
 use super::rep::{Kind, Rep, Universes};
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
-use super::words_ty;
 use crate::pipeline::core_ir::{
     Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort,
@@ -43,16 +43,9 @@ struct Region {
     stmt: Stmt,
     params: Vec<(TempId, Param)>,
     result: Rep,
-    states: States,
+    states: Sides,
     /// The faults lowering its body emitted, absent where lowering declined the body alone
     faults: OnceCell<Option<Vec<FaultKind>>>,
-}
-
-/// The states of an edge a statement reads
-#[derive(Clone, Copy, Debug, Default)]
-struct States {
-    current: bool,
-    next: bool,
 }
 
 /// How a function takes a temporary bound outside it
@@ -62,8 +55,8 @@ struct Param {
     held: Option<Rep>,
     /// Whether only membership tests read it
     tested: bool,
-    /// The variable it is, and whether that of the next state
-    reads: Option<(VarId, bool)>,
+    /// The variable it is, and of which state
+    reads: Option<(VarId, Side)>,
     /// For the domain of a function of this sort, which only membership tests read: the
     /// function is given in its place
     domain: Option<Sort>,
@@ -135,12 +128,7 @@ impl Regions {
             let built = carry(|held| {
                 let ret = Ty::Tuple(vec![super::U32, region.result.ty(l.u)]);
                 out.func(name(prefix, i), ret, false, |f| {
-                    let mut state = |name, read| match read {
-                        true => f.param(name, words_ty(l.words), Pass::Value).map(Some),
-                        false => Ok(None),
-                    };
-                    let s = state("s", region.states.current)?;
-                    let t = state("t", region.states.next)?;
+                    let states = region.states.declare(f, l.words)?;
                     let mut params = Vec::new();
                     for (temp, param) in &region.params {
                         let Some(rep) = &param.held else { continue };
@@ -153,7 +141,7 @@ impl Regions {
                         raised: raised.clone(),
                         none,
                     };
-                    let mut cx = Ctx::new(l, Role::Region(ending), s, t, None);
+                    let mut cx = Ctx::region(l, ending, states);
                     for (temp, x, rep, domain) in params {
                         held.hold(cx.bind(temp, x, rep))?;
                         if let Some(sort) = domain {
@@ -208,17 +196,9 @@ impl<'m> Ctx<'m> {
         let Some(Some(faults)) = region.faults.get() else {
             return Ok(false);
         };
-        let mut args = Vec::new();
-        for (read, state) in [
-            (region.states.current, &self.s),
-            (region.states.next, &self.t),
-        ] {
-            match state {
-                Some(state) if read => args.push(StagedArg::local_ref(state)),
-                None if read => return Ok(false),
-                Some(_) | None => {}
-            }
-        }
+        let Some(mut args) = region.states.args(&self.states) else {
+            return Ok(false);
+        };
         for (temp, (_, param)) in given.iter().zip(&region.params) {
             let Some(rep) = &param.held else { continue };
             let temp = match (&param.domain, self.domains.get(temp)) {
@@ -425,27 +405,24 @@ impl Finder<'_> {
             kinds: &self.kinds,
             ids: HashMap::new(),
             free: Vec::new(),
-            states: States::default(),
         };
         let mut stmt = s.clone();
         names.stmt(&mut stmt);
-        let mut states = names.states;
+        // Both local reads and captured temporaries can be used directly in packed form.
+        let read = |t| self.parts.def(t).and_then(Part::read);
+        let states = names
+            .ids
+            .keys()
+            .filter_map(|&t| read(t).map(|(_, side)| side))
+            .collect();
         let mut params = Vec::with_capacity(names.free.len());
         for (t, sort) in names.free {
-            let reads = match self.parts.def(t) {
-                Some(Part::Read { var, next }) => Some((*var, *next)),
-                Some(Part::Update { .. }) | None => None,
-            };
+            let reads = read(t);
             let domain = self.domains.get(&t).cloned();
             let sort = domain.clone().unwrap_or(sort);
             let packed = self.parts.stays_packed(t);
             if packed && reads.is_none() {
                 return None;
-            }
-            // what stays packed is read from the state where it is used
-            if let Some((_, next)) = reads {
-                states.next |= next;
-                states.current |= !next;
             }
             let held = match packed {
                 true => None,
@@ -489,7 +466,6 @@ struct Names<'p> {
     ids: HashMap<TempId, TempId>,
     /// Those bound outside the statement, in that order
     free: Vec<(TempId, Sort)>,
-    states: States,
 }
 
 impl Names<'_> {
@@ -620,8 +596,7 @@ impl Names<'_> {
     fn expr(&mut self, e: &mut CoreExpr) {
         match e {
             CoreExpr::Val(v) | CoreExpr::Unary(_, v) | CoreExpr::First(v) => self.val(v),
-            CoreExpr::ReadVar(_) => self.states.current = true,
-            CoreExpr::ReadPrime(_) => self.states.next = true,
+            CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {}
             CoreExpr::Binary(_, x, y) => {
                 self.val(x);
                 self.val(y);

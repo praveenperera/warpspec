@@ -49,6 +49,7 @@ pub use effect::write_text;
 
 use super::codec::Codecs;
 use super::compare::{PackedTuple, eq};
+use super::edge::{EdgeStates, Side};
 use super::live::Edit;
 use super::mask::{self, Bits, UniverseId};
 use super::parts::{Part, Parts, Vars};
@@ -463,9 +464,8 @@ enum Witnesses {
 pub struct Ctx<'m> {
     pub l: &'m Lowering<'m>,
     pub role: Role,
-    /// Absent from a shared statement that reads none of it
-    pub s: Option<StagedLocal>,
-    pub t: Option<StagedLocal>,
+    /// The states it reads, and the successor it makes
+    pub(super) states: EdgeStates,
     pub cursor: Option<Cursor>,
     pub sink: Option<SinkWalk>,
     pub(super) meter: Option<Meter>,
@@ -499,15 +499,23 @@ impl<'m> Ctx<'m> {
     pub fn new(
         l: &'m Lowering<'m>,
         role: Role,
-        s: impl Into<Option<StagedLocal>>,
+        s: StagedLocal,
         t: Option<StagedLocal>,
         cursor: Option<Cursor>,
     ) -> Self {
+        Self::over(l, role, EdgeStates::new(s, t), cursor)
+    }
+
+    /// The walk of a shared statement in its own function, given only `states`
+    pub(super) fn region(l: &'m Lowering<'m>, ending: Ending, states: EdgeStates) -> Self {
+        Self::over(l, Role::Region(ending), states, None)
+    }
+
+    fn over(l: &'m Lowering<'m>, role: Role, states: EdgeStates, cursor: Option<Cursor>) -> Self {
         Ctx {
             l,
             role,
-            s: s.into(),
-            t,
+            states,
             cursor,
             sink: None,
             meter: None,
@@ -528,10 +536,12 @@ impl<'m> Ctx<'m> {
 
     /// The state the walk is on
     fn state(&self) -> LR<&StagedLocal> {
-        match &self.s {
-            Some(s) => Ok(s),
-            None => bug("a shared statement reads a state it is not given"),
-        }
+        self.states.read(Side::Current)
+    }
+
+    /// The successor the walk makes, or the state its edge leads to
+    fn successor(&self) -> Option<&StagedLocal> {
+        self.states.at(Side::Next)
     }
 
     fn u(&self) -> &'m Universes {
@@ -564,13 +574,8 @@ impl<'m> Ctx<'m> {
         } = s
             && super::parts::is_false(els)
             && let Some((first, bits)) = self.l.parts.unchanged(self.l.vars(), then)
-            && let Some(same) = bits.emit(
-                b,
-                &self.state()?.get(),
-                self.t.as_ref().map(StagedLocal::get).as_ref(),
-                self.l.words,
-            )?
         {
+            let same = bits.emit(b, &self.states, self.l.words)?;
             let mut same = self.boolean(cond)?.and(same)?;
             if let Some(first) = first {
                 same = same.and(self.boolean(first)?)?;
@@ -645,7 +650,7 @@ impl<'m> Ctx<'m> {
         }
         let rep = Rep::of(sort, self.u())?;
         let v = match def {
-            Def::Expr(e) => self.expr(b, e, &rep)?,
+            Def::Expr(e) => self.expr(b, dst, e, &rep)?,
             Def::ReadRegister { key, site } => self.read_register(b, key, site, &rep)?,
         };
         let local = b.let_val(&format!("v{}", dst.0), v)?;
@@ -1412,7 +1417,7 @@ impl<'m> Ctx<'m> {
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
     /// counts it as generated
     fn complete(&mut self, b: &mut BlockBuilder<'_, '_>, state: &[CoreVal]) -> LR<()> {
-        let Some(t) = self.t.clone() else {
+        let Some(t) = self.successor().cloned() else {
             return bug("a successor outside a slot walk");
         };
         if state.len() != self.l.fields.len() {
@@ -1489,7 +1494,10 @@ impl<'m> Ctx<'m> {
         i: usize,
     ) -> LR<bool> {
         match self.l.parts.def(v) {
-            Some(Part::Read { var, next: false }) if var.index() == i => {
+            Some(Part::Read {
+                var,
+                side: Side::Current,
+            }) if var.index() == i => {
                 self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
                 Ok(true)
             }
@@ -1634,7 +1642,7 @@ impl<'m> Ctx<'m> {
         match self.role {
             Role::Measure => Ok(()),
             Role::Search => {
-                let (Some(sink), Some(t)) = (&self.sink, &self.t) else {
+                let (Some(sink), Some(t)) = (&self.sink, self.successor()) else {
                     return bug("a search walk without a successor");
                 };
                 if keyed {
@@ -1689,7 +1697,7 @@ impl<'m> Ctx<'m> {
         match self.role {
             Role::Build => Ok(b.ret(ended)?),
             Role::BuildValue => {
-                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
+                let (Some(t), Some(c)) = (self.successor(), &self.cursor) else {
                     return bug("a build without a successor");
                 };
                 Ok(b.ret(StagedVal::tuple(vec![ended, t.get(), c.it.get()]))?)
@@ -1717,7 +1725,7 @@ impl<'m> Ctx<'m> {
                 self.leave_search(b)
             }
             Role::Build | Role::BuildValue => {
-                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
+                let (Some(t), Some(c)) = (self.successor(), &self.cursor) else {
                     return bug("a build without a successor");
                 };
                 match &c.mark_site {
@@ -1749,7 +1757,7 @@ impl<'m> Ctx<'m> {
 
     /// The VIEW's checks on the successor, and that its value fits the key
     fn view_checks(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        let (Some(_), Some(t)) = (&self.l.view, &self.t) else {
+        let (Some(_), Some(t)) = (&self.l.view, self.successor()) else {
             return Ok(());
         };
         let mut cx = self.clone();
@@ -1757,7 +1765,8 @@ impl<'m> Ctx<'m> {
         cx.temps.clear();
         carry(|k| {
             b.block(|b| {
-                cx.s = Some(self.l.keyed(b, t.clone())?);
+                let keyed = self.l.keyed(b, t.clone())?;
+                cx.states.set_current(keyed);
                 k.hold(cx.view_fault(b))
             })
         })
@@ -1903,7 +1912,7 @@ impl<'m> Ctx<'m> {
                 self.leave_search(b)
             }
             Role::Build | Role::BuildValue => {
-                let (Some(t), Some(c)) = (&self.t, &self.cursor) else {
+                let (Some(t), Some(c)) = (self.successor(), &self.cursor) else {
                     return bug("a build without a successor");
                 };
                 match &c.mark_site {
@@ -2634,14 +2643,10 @@ impl<'m> Ctx<'m> {
 
     /// The sequence domain needs only its length, even when no element is read
     fn sequence_len(&self, f: &CoreVal, rep: &Rep) -> LR<StagedVal> {
-        if let Some(Part::Read { var, next }) = self.l.parts.part(f)
+        if let Some(Part::Read { var, side }) = self.l.parts.part(f)
             && let Field::Seq { len, .. } = &self.l.fields[var.index()]
         {
-            let state = match (next, &self.t) {
-                (true, Some(t)) => t,
-                (true, None) => return bug("a primed length outside an edge"),
-                (false, _) => self.state()?,
-            };
+            let state = self.states.read(*side)?;
             return Ok(match len {
                 Some(leaf) => read(state.get(), *leaf)?,
                 None => u64v(0),
@@ -2738,19 +2743,21 @@ impl<'m> Ctx<'m> {
     }
 
     /// The value of `e` in the register form `rep`
-    fn expr(&self, b: &mut BlockBuilder<'_, '_>, e: &CoreExpr, rep: &Rep) -> LR<StagedVal> {
+    fn expr(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        dst: TempId,
+        e: &CoreExpr,
+        rep: &Rep,
+    ) -> LR<StagedVal> {
         let u = self.u();
         match e {
             CoreExpr::Val(v) => self.operand_in(b, v, rep),
-            CoreExpr::ReadVar(x) | CoreExpr::ReadPrime(x) => {
-                let state = match (e, &self.t) {
-                    (CoreExpr::ReadPrime(_), Some(t)) => t,
-                    // the verifier allows a primed read only over an edge, whose end is `t`
-                    (CoreExpr::ReadPrime(_), None) => {
-                        return bug("a primed read outside an edge");
-                    }
-                    _ => self.state()?,
+            CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {
+                let Some((x, side)) = self.l.parts.def(dst).and_then(Part::read) else {
+                    return bug("missing variable read");
                 };
+                let state = self.states.read(side)?;
                 let (Some(f), Some(r)) =
                     (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
                 else {
@@ -2761,7 +2768,7 @@ impl<'m> Ctx<'m> {
                         .l
                         .no("a variable read in another form than its layout's");
                 }
-                self.l.codecs.read(b, state, (*x, None), (f, r), u)
+                self.l.codecs.read(b, state, (x, None), (f, r), u)
             }
             CoreExpr::Unary(op, v) => match op {
                 CoreUnOp::Not => Ok(self.boolean(v)?.logical_not()?),
@@ -3827,13 +3834,7 @@ impl<'m> Ctx<'m> {
                         } else {
                             self.operand_in(b, operand, entry.rep)?
                         };
-                        let s = self.state()?.get();
-                        let other = match (edit.next, &self.t) {
-                            (true, Some(t)) => t.get(),
-                            (true, None) => return bug("an edge comparison without a successor"),
-                            (false, _) => s.clone(),
-                        };
-                        let same = edit.equal(b, self.l.vars(), s, other, value)?;
+                        let same = edit.equal(b, self.l.vars(), &self.states, value)?;
                         return Ok(if op == O::Eq {
                             same
                         } else {
@@ -3843,15 +3844,8 @@ impl<'m> Ctx<'m> {
                 }
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
-                let packed = match self.l.parts.compared(self.l.vars(), x, y) {
-                    Some(c) => {
-                        let t = self.t.as_ref().map(|t| t.get());
-                        c.emit(b, &self.state()?.get(), t.as_ref(), self.l.words)?
-                    }
-                    None => None,
-                };
-                if let Some(same) = match packed {
-                    Some(same) => Some(same),
+                if let Some(same) = match self.l.parts.compared(self.l.vars(), x, y) {
+                    Some(c) => Some(c.emit(b, &self.states, self.l.words)?),
                     None => self.same_member(x, y)?,
                 } {
                     return Ok(match op == O::Eq {
@@ -4080,18 +4074,14 @@ impl<'m> Ctx<'m> {
         let Some(part) = self.l.parts.part(f) else {
             return bug("missing fixed source");
         };
-        let (var, next) = match part {
+        let (var, side) = match part {
             Part::Update { value, .. } => return self.operand_in(b, value, rep),
-            Part::Read { var, next } => (*var, *next),
+            Part::Read { var, side } => (*var, *side),
         };
         let Some((keys, _)) = self.l.vars().fixed(var, k) else {
             return bug("missing fixed domain");
         };
-        let state = match (next, &self.t) {
-            (true, Some(t)) => t,
-            (true, None) => return bug("a primed read outside an edge"),
-            (false, _) => self.state()?,
-        };
+        let state = self.states.read(side)?;
         let x = b.let_val("selected", rep.zero(self.u())?)?;
         self.selected(b, k, keys, |b, key| {
             let Some(entry) = self.l.vars().entry(var, key) else {
@@ -4132,15 +4122,11 @@ impl<'m> Ctx<'m> {
         {
             return self.selected_read(b, f, k, rep, None);
         }
-        if let (Some(Part::Read { var, next }), CoreVal::Static(key)) = (self.l.parts.part(f), k)
+        if let (Some(Part::Read { var, side }), CoreVal::Static(key)) = (self.l.parts.part(f), k)
             && let Some(entry) = self.l.vars().entry(*var, key)
             && entry.rep == rep
         {
-            let state = match (next, &self.t) {
-                (true, Some(t)) => t,
-                (true, None) => return bug("a primed read outside an edge"),
-                (false, _) => self.state()?,
-            };
+            let state = self.states.read(*side)?;
             let part = (entry.field, rep);
             return self.l.codecs.read(b, state, (*var, Some(key)), part, u);
         }
