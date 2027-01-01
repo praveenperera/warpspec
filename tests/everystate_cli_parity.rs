@@ -4,12 +4,14 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use harness::{AUTO_COLD, SelectCpu, cache_dir, json, repo};
+use harness::{AUTO_COLD, SelectCpu, cache_dir, json};
 
 const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
 
@@ -100,34 +102,6 @@ fn assert_strict_tool_frames(text: &str) {
     }
     assert!(!inside, "unclosed -tool frame:\n{text}");
     assert!(frames > 0, "no -tool frames found:\n{text}");
-}
-
-/// Resolves a repository-relative path in this checkout or its shared git worktree root
-fn repo_checkout(rel: &str) -> Option<PathBuf> {
-    let local = repo().join(rel);
-    if local.exists() {
-        return Some(local);
-    }
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(repo())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
-    let candidate = common.parent()?.join(rel);
-    candidate.exists().then_some(candidate)
-}
-
-/// Locates `tla2tools.jar` if present on this machine for side-by-side TLC verification
-fn tla2tools_jar() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
 }
 
 /// Checks that a forced compiled engine left a walk to the interpreter with no part of an answer
@@ -1316,9 +1290,9 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
         );
     }
 
-    // When `tla2tools.jar` + `java` are available, verify both produce the same core symbol set
-    if let Some(jar) = tla2tools_jar()
-        && let Ok(tlc_xml) = Command::new("java")
+    // both produce the same core symbol set
+    if let Some(jar) = live_tlc::jar() {
+        let tlc_xml = Command::new("java")
             .args([
                 "-cp",
                 jar.to_str().expect("utf-8"),
@@ -1329,8 +1303,8 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
                 spec.to_str().expect("utf-8"),
             ])
             .output()
-        && tlc_xml.status.success()
-    {
+            .expect("run java");
+        assert!(tlc_xml.status.success(), "{tlc_xml:?}");
         let tlc_text = stdout(&tlc_xml);
         for sym in ["XmlSample", "N", "x", "Inc", "Init", "Next", "a"] {
             let tag = format!("<uniquename>{sym}</uniquename>");

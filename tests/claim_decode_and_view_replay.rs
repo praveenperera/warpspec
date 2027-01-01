@@ -4,10 +4,12 @@
 mod harness;
 #[path = "../crates/abi/tests/support/heap.rs"]
 mod heap;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 #[path = "../src/runner.rs"]
 pub mod runner;
 
-use harness::{AUTO_COLD, json, repo, run, stdout};
+use harness::{AUTO_COLD, json, run, stdout};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
@@ -332,19 +334,9 @@ fn a_graph_dump_holds_the_steps_before_a_view_raised() {
     });
 }
 
-/// TLC's jar, when it is at hand
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
 #[test]
 fn the_answers_are_tlcs() {
-    let Some(jar) = tlc_jar() else {
-        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
+    let Some(jar) = live_tlc::jar() else {
         return;
     };
     let dir = tempfile::tempdir().expect("temp dir");
@@ -355,7 +347,7 @@ fn the_answers_are_tlcs() {
                 ("dump", &["out"][..]),
                 ("dot", &["dot,actionlabels", "out"]),
             ] {
-                let (jar, dir) = (&jar, dir.path());
+                let (jar, dir) = (jar, dir.path());
                 scope.spawn(move || {
                     let own = dir.join(format!("{}-{kind}", case.name));
                     std::fs::create_dir(&own).unwrap();

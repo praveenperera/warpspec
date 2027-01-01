@@ -9,6 +9,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
 #[path = "soundness_audit/support.rs"]
 mod support;

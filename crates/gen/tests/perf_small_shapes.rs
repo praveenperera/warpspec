@@ -1,6 +1,8 @@
 //! Compact known small value representations: order independence, finite-domain sequences,
 //! mixed-length tuple enumerations, backend/storage parity, and runtime encoding traps
 
+#[path = "../../../tests/support/live_tlc.rs"]
+mod live_tlc;
 #[path = "support/parity.rs"]
 mod parity;
 
@@ -51,14 +53,6 @@ fn cli_binary() -> &'static Path {
     })
 }
 
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct TlcAnswer {
     exit: i32,
@@ -68,12 +62,12 @@ struct TlcAnswer {
 }
 
 fn run_tlc(dir: &Path, module: &str, cfg: &str) -> Option<TlcAnswer> {
-    let jar = tlc_jar()?;
+    let jar = live_tlc::jar()?;
     let meta = dir.join(format!("tlc-meta-{module}"));
     let log = tempfile::NamedTempFile::new().expect("tlc log file");
     let mut child = Command::new("java")
         .args(["-XX:+UseSerialGC", "-Xmx1g", "-cp"])
-        .arg(&jar)
+        .arg(jar)
         .args([
             "tlc2.TLC",
             "-workers",

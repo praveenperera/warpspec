@@ -83,15 +83,15 @@ fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
     assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }
 
-/// TLC's exit on the spec at `tla`, where `WARPSPEC_LIVE_TLC` asks for the pinned jar
+/// Checks that TLC exits with `code` on the spec at `tla`
 fn tlc_exits(tla: &std::path::Path, code: i32) {
-    if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
+    let Some(jar) = crate::live_tlc::jar() else {
         return;
-    }
+    };
     let out = std::process::Command::new("java")
         .current_dir(tla.parent().expect("a directory"))
         .arg("-cp")
-        .arg(crate::harness::repo().join("tools/tla2tools.jar"))
+        .arg(jar)
         .args(["tlc2.TLC", "-workers", "1", "-cleanup", "-noGenerateSpecTE"])
         .arg(tla.file_stem().expect("a module name"))
         .output()

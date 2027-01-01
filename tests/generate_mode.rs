@@ -5,6 +5,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 #[path = "../src/runner.rs"]
 pub mod runner;
 
@@ -120,25 +122,15 @@ fn repo_checkout(rel: &str) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
-fn tla2tools_jar() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    repo_checkout("tools/tla2tools.jar").filter(|p| p.is_file())
-}
-
 fn run_real_tlc(cwd: &Path, args: &[&str]) -> Option<Output> {
-    let jar = tla2tools_jar()?;
+    let jar = live_tlc::jar()?;
     let mut cmd = Command::new("java");
     cmd.arg("-cp")
         .arg(jar)
         .arg("tlc2.TLC")
         .args(args)
         .current_dir(cwd);
-    cmd.output().ok()
+    Some(cmd.output().expect("run java"))
 }
 
 /// TLC's simulator exits 255 with "There is no state satisfying the initial state predicate."

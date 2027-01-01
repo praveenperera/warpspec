@@ -120,6 +120,9 @@ Classify every TLC difference before changing code or test expectations:
   (`cargo test --test soundness_audit <module>`). Never run the unfiltered suite per PR: it
   takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
   unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
+- A test that runs TLC gets its jars from `tests/support/live_tlc.rs`. Without them it leaves the
+  comparison out and prints `skipped TLC's side`. With `WARPSPEC_REQUIRE_TLC=1` it fails instead,
+  so set that for any run whose result stands for a comparison with TLC.
 - Assert the required verdict, exit code, counts and witness validity, not just "no error".
   Require an exact witness where the supported execution order determines it; accept any
   valid witness for a documented arbitrary tie.
@@ -149,6 +152,7 @@ Classify every TLC difference before changing code or test expectations:
 
 ## Before a release
 
+- Set `WARPSPEC_REQUIRE_TLC=1` for every test run below, so a missing TLC jar fails it.
 - Run `cargo test --locked -p warpspec-gen --lib` on the final commit before tagging or
   publishing by hand. Require the full suite to pass. Repeat the check if the commit
   changes or if the run was skipped, cancelled or incomplete.

@@ -3,6 +3,9 @@
 //! tier 0 refuses rather than answer unlike TLC. Processes run only under
 //! startup authority, and only where TLC runs them once, at startup
 
+#[path = "../../../tests/support/live_tlc.rs"]
+mod live_tlc;
+
 use std::path::PathBuf;
 
 use warpspec_interp::{
@@ -330,17 +333,16 @@ impl Model {
     }
 
     fn compare_tlc(&self, plain: (i32, &str), community: (i32, &str)) {
-        let tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools");
-        let jar = tools.join("tla2tools.jar");
-        let cm = tools.join("CommunityModules-deps.jar");
-        if !jar.is_file() || !cm.is_file() {
-            eprintln!("skipping live TLC comparison without both pinned jars");
+        let (Some(jar), Some(cm)) = (live_tlc::jar(), live_tlc::community()) else {
             return;
-        }
+        };
         // TLC's manifest adds sibling CommunityModules jars even with an explicit -cp
         let isolated = self.dir.join("tla2tools.jar");
         std::fs::copy(jar, &isolated).unwrap();
-        for (cp, (exit, line)) in [(vec![&isolated], plain), (vec![&isolated, &cm], community)] {
+        for (cp, (exit, line)) in [
+            (vec![isolated.as_path()], plain),
+            (vec![isolated.as_path(), cm], community),
+        ] {
             let out = std::process::Command::new("java")
                 .current_dir(&self.dir)
                 .arg("-cp")

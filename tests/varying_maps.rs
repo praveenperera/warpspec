@@ -1,10 +1,11 @@
 //! Functions whose domain changes from state to state, bags among them: every engine gives
 //! pinned TLC's verdict, counts, error and trace, or stops with no answer
 //!
-//! Each expected answer comes from `tools/tla2tools.jar` with one worker, which
-//! `WARPSPEC_LIVE_TLC=1` runs again beside the engines
+//! Each expected answer comes from TLC with one worker, which runs again beside the engines
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
 use std::{fs, path::PathBuf, process::Command};
 
@@ -139,18 +140,14 @@ impl Model {
 
     /// The pinned jar still gives `want`
     fn tlc(&self, want: &Answer) {
-        if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
+        let Some(classpath) = live_tlc::with_community() else {
             return;
-        }
+        };
         let meta = tempfile::tempdir().unwrap();
         let out = Command::new("java")
             .current_dir(self.tla.parent().unwrap())
             .arg("-cp")
-            .arg(format!(
-                "{}:{}",
-                repo().join("tools/tla2tools.jar").display(),
-                repo().join("tools/CommunityModules-deps.jar").display()
-            ))
+            .arg(classpath)
             .args(["tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-metadir"])
             .arg(meta.path())
             .arg("-config")

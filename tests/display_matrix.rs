@@ -1,8 +1,10 @@
 //! TLC distinguishes the way equal sets were constructed at each occurrence
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
-use harness::{AUTO_COLD, repo, stdout, warpspec};
+use harness::{AUTO_COLD, stdout, warpspec};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -26,11 +28,11 @@ fn check(dir: &Path, backend: &str, extra: &[&str]) -> Output {
 }
 
 fn oracle(dir: &Path, flags: &[&str], code: i32) -> Option<String> {
-    std::env::var_os("WARPSPEC_LIVE_TLC")?;
+    let jar = live_tlc::jar()?;
     let out = Command::new("java")
         .current_dir(dir)
         .arg("-cp")
-        .arg(repo().join("tools/tla2tools.jar"))
+        .arg(jar)
         .args([
             "tlc2.TLC",
             "-workers",

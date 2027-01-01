@@ -2,15 +2,14 @@
 //! code by `warpspec check --tlc-ints` on the Cranelift JIT and the rustc runner, and by
 //! `warpspec tlc`, on the models in `tests/specs/tlc_ints`
 //!
-//! The exit codes and messages in `CASES` are TLC's (2026.12.01, rev faafd17). With TLC's jar
-//! at hand (`TLA2TOOLS_JAR`, or `tools/tla2tools.jar`) and `java` on the PATH,
-//! `the_errors_are_tlcs` runs TLC on every case and checks them; TLC is a dev-time oracle
-//! only
+//! The exit codes and messages in `CASES` are TLC's (2026.12.01, rev faafd17). `the_errors_are_tlcs`
+//! runs TLC on every case and checks them
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
-use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use harness::{AUTO_COLD, counts, json, repo, run, stdout};
@@ -395,19 +394,9 @@ fn warpspec_tlc_uses_tlcs_integers() {
     }
 }
 
-/// TLC's jar, when it is at hand
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
 #[test]
 fn the_errors_are_tlcs() {
-    let Some(jar) = tlc_jar() else {
-        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
+    let Some(jar) = live_tlc::jar() else {
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -415,7 +404,7 @@ fn the_errors_are_tlcs() {
         let runs: Vec<_> = CASES
             .iter()
             .map(|c| {
-                let (jar, meta) = (&jar, meta.path());
+                let (jar, meta) = (jar, meta.path());
                 s.spawn(move || {
                     // TLC composes actions under the property its own tests set
                     let out = Command::new("java")

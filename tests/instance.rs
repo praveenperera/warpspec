@@ -8,14 +8,14 @@
 //! among them
 //!
 //! Each model's ASSUMEs pin the values TLC computes, so a wrong reading of an operator stops
-//! the check, and its counts are TLC's (2026.12.01, rev faafd17). With TLC's jar at hand
-//! (`TLA2TOOLS_JAR`, or `tools/tla2tools.jar`) and `java` on the PATH, `the_counts_are_tlcs`
-//! runs TLC on every model and checks them; TLC is a dev-time oracle only
+//! the check, and its counts are TLC's (2026.12.01, rev faafd17). `the_counts_are_tlcs` runs
+//! TLC on every model and checks them
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
-use std::path::PathBuf;
 use std::process::Command;
 
 use harness::{counts, json, repo, run, stdout};
@@ -130,15 +130,6 @@ fn a_fairness_condition_a_nested_let_instance_reads_is_refused() {
     }
 }
 
-/// TLC's jar, when it is at hand
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
 /// The number before `label` in TLC's output, such as `49 distinct states found`
 fn tlc_count(out: &str, label: &str) -> Option<u64> {
     out.lines().find_map(|l| {
@@ -149,8 +140,7 @@ fn tlc_count(out: &str, label: &str) -> Option<u64> {
 
 #[test]
 fn the_counts_are_tlcs() {
-    let Some(jar) = tlc_jar() else {
-        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
+    let Some(jar) = live_tlc::jar() else {
         return;
     };
     let meta = tempfile::tempdir().expect("a temporary directory");
@@ -158,7 +148,7 @@ fn the_counts_are_tlcs() {
         let runs: Vec<_> = CASES
             .iter()
             .map(|(spec, want)| {
-                let (jar, meta) = (&jar, meta.path());
+                let (jar, meta) = (jar, meta.path());
                 s.spawn(move || {
                     let out = Command::new("java")
                         .arg("-cp")

@@ -3,10 +3,9 @@
 //! model values, checked under every cfg feature and storage mode on each CPU backend, each
 //! cell against TLC's exit code, counts, violation and trace
 //!
-//! TLC's answers live in `cross_product/tlc.json`. With TLC's jar at hand (`TLA2TOOLS_JAR`,
-//! or `tools/tla2tools.jar`) and `java` on the PATH, `tlc_gives_the_recorded_answers` reruns
-//! TLC on every spec and checks them; `CROSS_PRODUCT_BLESS=1` rewrites the file from TLC's
-//! output instead. TLC is a dev-time oracle only, so CI checks warpspec against the file
+//! TLC's answers live in `cross_product/tlc.json`. `tlc_gives_the_recorded_answers`
+//! reruns TLC on every spec and checks them, and `CROSS_PRODUCT_BLESS=1` rewrites the file from
+//! TLC's output instead. CI runs without TLC, so it checks warpspec against the file alone
 //!
 //! A cell warpspec refuses, such as `--compact` under a `VIEW`, must stop with that refusal
 //! (exit 1, `stopped`) rather than answer: a refusal is never a wrong answer. A liveness
@@ -18,6 +17,8 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 #[path = "support/pipeline.rs"]
 mod pipeline;
 
@@ -1557,15 +1558,6 @@ fn recorded_lassos_cover_every_rep() {
     }
 }
 
-/// TLC's jar, when it is at hand
-fn tlc_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
 /// Runs TLC on a model with one worker, with `flags`
 fn tlc(jar: &Path, dir: &Path, model: Model, flags: &[&str]) -> Output {
     let meta = dir.join(format!("meta-{}-{}", model.name(), flags.len()));
@@ -1779,8 +1771,8 @@ Next == UNCHANGED x
 Inv == x > 0"#,
     );
     let expected = json!({"exit":0,"stats":{"generated":4096,"distinct":2048,"depth":1}});
-    if let Some(jar) = tlc_jar() {
-        let out = tlc(&jar, dir.path(), Model::Pass, &[]);
+    if let Some(jar) = live_tlc::jar() {
+        let out = tlc(jar, dir.path(), Model::Pass, &[]);
         assert_eq!(parse_tlc(&out, dir.path(), Model::Pass, &[]), expected);
     }
     for n in [1, 4] {
@@ -1813,8 +1805,8 @@ fn dfid_and_seeded_simulation_reach_the_recorded_violation() {
             ],
         ),
     ] {
-        if let Some(jar) = tlc_jar() {
-            let out = tlc(&jar, dir.path(), Model::Pass, flags);
+        if let Some(jar) = live_tlc::jar() {
+            let out = tlc(jar, dir.path(), Model::Pass, flags);
             let text = String::from_utf8(out.stdout).unwrap();
             assert_eq!(out.status.code(), Some(12), "{text}");
             assert!(
@@ -1885,8 +1877,7 @@ fn tlc_runs() -> Vec<(Model, Vec<&'static str>, Extra)> {
 
 #[test]
 fn tlc_gives_the_recorded_answers() {
-    let Some(jar) = tlc_jar() else {
-        eprintln!("skipped: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java");
+    let Some(jar) = live_tlc::jar() else {
         return;
     };
     let scratch = tempfile::tempdir().expect("a temporary directory");
@@ -1895,7 +1886,7 @@ fn tlc_gives_the_recorded_answers() {
         let handles: Vec<_> = REPS
             .iter()
             .map(|rep| {
-                let (jar, scratch) = (&jar, scratch.path());
+                let (jar, scratch) = (jar, scratch.path());
                 s.spawn(move || {
                     let dir = write_rep(rep, scratch);
                     tlc_runs()
