@@ -3,7 +3,8 @@
 use warpspec_cuda::{Model, Program, StepRule, compile_direct, compile_direct_program};
 use warpspec_gpu::ChecksRefusal;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
-use warpspec_lir::ir::{Int, Live, Liveness as IrLiveness, Pass, Table, Ty};
+use warpspec_lir::ir::{Int, Live, Liveness as IrLiveness, Pass, Ty};
+use warpspec_lir::meta::LiveMeta;
 use warpspec_lir::{CheckCoverage, PrunedChecks, PrunedCodes};
 use warpspec_lir::{GpuModule, VerdictReady};
 
@@ -38,19 +39,8 @@ fn minimal_lowered_liveness(hooks: &[&str]) -> IrLiveness {
             })
             .unwrap();
     }
-    let mut tables = std::collections::BTreeMap::from([(
-        "atom_names".into(),
-        Table::List(vec![
-            Table::Str("initial zero".into()),
-            Table::Str("increase".into()),
-        ]),
-    )]);
-    for name in ["fair", "init", "action", "checks", "solutions"] {
-        tables.insert(name.into(), Table::List(vec![]));
-    }
+    let tables = LiveMeta::of_atoms(&["initial zero"], &["increase"]);
     IrLiveness::Lowered(Live {
-        state_atoms: 1,
-        step_atoms: 1,
         funcs: atoms.finish().unwrap().funcs,
         tables,
     })

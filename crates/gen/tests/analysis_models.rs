@@ -308,8 +308,8 @@ fn ewd840_preserves_initial_order_and_both_temporal_checks() {
             live.meta()
                 .unwrap()
                 .checks
-                .into_iter()
-                .map(|c| c.property)
+                .iter()
+                .map(|c| &c.property)
                 .collect::<Vec<_>>(),
             ["Liveness", "TDSpec"]
         );

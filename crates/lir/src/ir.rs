@@ -6,11 +6,10 @@
 //! A block may stand where a value is wanted ([`ExprKind::Block`]); a backend without
 //! expression blocks hoists it into statements first
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 use crate::coverage::CheckCoverage;
+use crate::meta::LiveMeta;
 use crate::walk::{Node, Walk};
 
 /// An integer type
@@ -1337,59 +1336,35 @@ pub enum Liveness {
     Unsupported(String),
 }
 
-/// The `live` module of a model whose atoms lowered; it serializes as the metadata the
-/// liveness kernels' host reads ([`crate::meta::LiveMeta`]), its tables flattened in
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// The `live` module of a model whose atoms lowered
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Live {
-    /// Atoms over one state, then atoms over a step
-    pub state_atoms: u64,
-    pub step_atoms: u64,
+    /// The atoms, the property conjuncts, fairness and tableaux over them
+    pub tables: LiveMeta,
     /// `live_state(s, init, out)` and `live_step(s, t, real, out)`, which set atom bits in
     /// `out` and return 0, or the 1-based atom whose evaluation failed
-    #[serde(skip)]
     pub funcs: Vec<Func>,
-    /// The module's tables (atom names, fairness, property conjuncts and tableaux), by the
-    /// snake_case form of each constant's name
-    #[serde(flatten)]
-    pub tables: BTreeMap<String, Table>,
 }
 
 impl Live {
     /// The tables as the liveness pass's hosts read them, every index in range
-    pub fn meta(&self) -> Result<crate::meta::LiveMeta, String> {
-        let m = serde_json::to_value(self)
-            .and_then(serde_json::from_value::<crate::meta::LiveMeta>)
-            .map_err(|e| format!("the liveness tables do not parse: {e}"))?;
-        if (u64::from(m.state_atoms), u64::from(m.step_atoms))
-            != (self.state_atoms, self.step_atoms)
-        {
-            return Err("the liveness tables' atom counts are not the module's".into());
-        }
-        m.check()
+    pub fn meta(&self) -> Result<&LiveMeta, String> {
+        self.tables
+            .check()
             .map_err(|e| format!("the liveness tables are inconsistent: {e}"))?;
-        Ok(m)
+        Ok(&self.tables)
     }
 
     /// u64 words of state atom bits, one at least so every buffer has a word
     pub fn state_words(&self) -> u64 {
-        self.state_atoms.div_ceil(64).max(1)
+        self.tables.state_words() as u64
     }
 
     /// u64 words of step atom bits, one at least
     pub fn step_words(&self) -> u64 {
-        self.step_atoms.div_ceil(64).max(1)
+        self.tables.step_words() as u64
     }
-}
-
-/// A constant table of the `live` module: nested slices and tuples of strings, integers and
-/// bools, serialized as JSON arrays
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Table {
-    Int(u64),
-    Bool(bool),
-    Str(String),
-    List(Vec<Table>),
 }
 
 /// A lowered model: its constants and functions, with `successors`, `invariants_hold` and

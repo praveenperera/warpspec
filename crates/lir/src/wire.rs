@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace, Table};
+use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace};
 use crate::traced;
 use crate::verify::VerifiedModule;
 
@@ -13,6 +13,7 @@ use crate::verify::VerifiedModule;
 const IR_SOURCE: &str = concat!(
     include_str!("ir.rs"),
     include_str!("coverage.rs"),
+    include_str!("meta/live.rs"),
     include_str!("wire.rs")
 );
 
@@ -41,19 +42,9 @@ struct Out<'a> {
     consts: &'a [Const],
     funcs: Vec<&'a Func>,
     meta: &'a Meta,
-    live: WireLive<LiveOut<'a>, &'a str>,
+    live: WireLive<&'a Live, &'a str>,
     pruned_trace: Option<&'a Result<PrunedTrace, String>>,
     intern: Option<&'a Intern>,
-}
-
-/// A lowered `live` module as the file holds it: [`Live`]'s own serialization is the
-/// metadata the liveness hosts read, which leaves out the atoms' code
-#[derive(Serialize)]
-struct LiveOut<'a> {
-    state_atoms: u64,
-    step_atoms: u64,
-    funcs: &'a [Func],
-    tables: &'a BTreeMap<String, Table>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,20 +62,11 @@ struct In {
     consts: Vec<Const>,
     funcs: Vec<Func>,
     meta: Meta,
-    live: WireLive<LiveIn, String>,
+    live: WireLive<Live, String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pruned_trace: Option<Result<PrunedTrace, String>>,
     #[serde(deserialize_with = "Option::deserialize")]
     intern: Option<Intern>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LiveIn {
-    state_atoms: u64,
-    step_atoms: u64,
-    funcs: Vec<Func>,
-    tables: BTreeMap<String, Table>,
 }
 
 /// Deterministic SHA-256 digest of a [`Module`]'s IR contents (independent of any Rust source
@@ -96,7 +78,7 @@ pub fn module_digest(module: &Module) -> Result<String, String> {
         consts: &'a [Const],
         funcs: &'a [Func],
         meta: &'a Meta,
-        live: WireLive<LiveOut<'a>, &'a str>,
+        live: WireLive<&'a Live, &'a str>,
         pruned_trace: Option<&'a Result<PrunedTrace, String>>,
         intern: Option<&'a Intern>,
     }
@@ -130,16 +112,11 @@ pub fn module_digest(module: &Module) -> Result<String, String> {
         .collect())
 }
 
-fn wire_live(module: &Module) -> WireLive<LiveOut<'_>, &str> {
+fn wire_live(module: &Module) -> WireLive<&Live, &str> {
     match &module.live {
         Liveness::Off => WireLive::Off,
         Liveness::Unsupported(why) => WireLive::Unsupported(why),
-        Liveness::Lowered(l) => WireLive::Lowered(LiveOut {
-            state_atoms: l.state_atoms,
-            step_atoms: l.step_atoms,
-            funcs: &l.funcs,
-            tables: &l.tables,
-        }),
+        Liveness::Lowered(live) => WireLive::Lowered(live),
     }
 }
 
@@ -193,12 +170,7 @@ pub fn from_str(text: &str, src: &str) -> Result<VerifiedModule, String> {
         live: match wire.live {
             WireLive::Off => Liveness::Off,
             WireLive::Unsupported(reason) => Liveness::Unsupported(reason),
-            WireLive::Lowered(l) => Liveness::Lowered(Live {
-                state_atoms: l.state_atoms,
-                step_atoms: l.step_atoms,
-                funcs: l.funcs,
-                tables: l.tables,
-            }),
+            WireLive::Lowered(live) => Liveness::Lowered(live),
         },
         pruned_trace: wire.pruned_trace,
         intern: wire.intern,

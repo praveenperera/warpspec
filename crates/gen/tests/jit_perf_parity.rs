@@ -208,8 +208,8 @@ Goal == <>(q[1] = 1)"
         let Liveness::Lowered(atoms) = &m.live else {
             panic!("missing atoms")
         };
-        assert_eq!(atoms.step_atoms, 1);
-        let k = u32::try_from(atoms.state_atoms).unwrap();
+        assert_eq!(atoms.tables.step_atoms, 1);
+        let k = atoms.tables.state_atoms;
         assert_eq!(
             FaultCause::from_code(live.atom_fault(s, t, k)),
             Some(FaultCause::ModuleError)

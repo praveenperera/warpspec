@@ -834,9 +834,8 @@ fn main() {{
 
 #[test]
 fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing() {
-    use std::collections::BTreeMap;
     use warpspec_lir::build::{StagedArg, TypedVal};
-    use warpspec_lir::ir::Table;
+    use warpspec_lir::meta::LiveMeta;
 
     // 1. Wide-tuple comparison with user local literally named `ws_ca0`, plus nested array
     //    `[[T; 1]; 2]` over a 13-tuple `T` differing only in row 1, plus `Arg::Value` passed
@@ -957,17 +956,8 @@ fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing() {
         fb.body().ret(w.wrapping_add(StagedVal::u64(77))?)
     })
     .unwrap();
-    let mut tables = BTreeMap::new();
-    tables.insert(
-        "atom_names".into(),
-        Table::List(vec![Table::Str("a".into()), Table::Str("b".into())]),
-    );
-    tables.insert("fair".into(), Table::List(vec![]));
-    tables.insert("init".into(), Table::List(vec![]));
-    tables.insert("action".into(), Table::List(vec![]));
-    tables.insert("checks".into(), Table::List(vec![]));
-    tables.insert("solutions".into(), Table::List(vec![]));
-    mb.build_live(1, 1, tables, |lb| {
+    let tables = LiveMeta::of_atoms(&["a"], &["b"]);
+    mb.build_live(tables, |lb| {
         lb.func("live_state", Ty::Int(Int::U32), |fb| {
             let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
             let _init = fb.param_typed::<bool>("init", Pass::Value)?;
@@ -1080,18 +1070,9 @@ fn main() {{
             fb.body().ret(w)
         })
         .unwrap();
-    let mut rt_tables = BTreeMap::new();
-    rt_tables.insert(
-        "atom_names".into(),
-        Table::List(vec![Table::Str("a".into()), Table::Str("b".into())]),
-    );
-    rt_tables.insert("fair".into(), Table::List(vec![]));
-    rt_tables.insert("init".into(), Table::List(vec![]));
-    rt_tables.insert("action".into(), Table::List(vec![]));
-    rt_tables.insert("checks".into(), Table::List(vec![]));
-    rt_tables.insert("solutions".into(), Table::List(vec![]));
+    let rt_tables = LiveMeta::of_atoms(&["a"], &["b"]);
     rt_mb
-        .build_live(1, 1, rt_tables, |lb| {
+        .build_live(rt_tables, |lb| {
             lb.func("live_helper", Ty::Int(Int::U64), |fb| {
                 let v = fb.param_typed::<u64>("v", Pass::Value)?;
                 fb.body().ret(v.get() + TypedVal::lit(50u64))
@@ -1501,18 +1482,9 @@ fn main() {{
             fb.body().ret(TypedVal::lit(2u64))
         })
         .unwrap();
-    let mut lp_tables = BTreeMap::new();
-    lp_tables.insert(
-        "atom_names".into(),
-        Table::List(vec![Table::Str("a".into())]),
-    );
-    lp_tables.insert("fair".into(), Table::List(vec![]));
-    lp_tables.insert("init".into(), Table::List(vec![]));
-    lp_tables.insert("action".into(), Table::List(vec![]));
-    lp_tables.insert("checks".into(), Table::List(vec![]));
-    lp_tables.insert("solutions".into(), Table::List(vec![]));
+    let lp_tables = LiveMeta::of_atoms(&["a"], &[]);
     mb_live_param
-        .build_live(1, 0, lp_tables, |lb| {
+        .build_live(lp_tables, |lb| {
             lb.func("slot_of", Ty::Int(Int::U64), |fb| {
                 fb.body().ret(TypedVal::lit(9u64))
             })?;

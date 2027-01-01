@@ -1,7 +1,7 @@
 //! [`ModuleBuilder`] and [`LiveBuilder`], which own a module's constants, signatures and
 //! functions until [`ModuleBuilder::finish`] checks them
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use super::error::{BuildError, BuildResult};
 use super::flow::func_has_sink_pruned;
@@ -16,10 +16,10 @@ use crate::budget::NodeBudget;
 use crate::coverage::CheckCoverage;
 use crate::ir::{
     Block, Const, ConstVal, ExprKind, Func, Int, Intern, Live, Liveness, Meta, Module, Pass,
-    PrunedTrace, SinkCall, Table, Ty,
+    PrunedTrace, SinkCall, Ty,
 };
 use crate::meta;
-use crate::meta::ModelMeta;
+use crate::meta::{LiveMeta, ModelMeta};
 use crate::walk::{Node, Walk};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -429,13 +429,7 @@ impl ModuleBuilder {
 
     /// Builds a [`Live`] liveness sub-module using [`FnBuilder`]s that can reference all
     /// constants and helper functions already declared on this [`ModuleBuilder`].
-    pub fn build_live<F>(
-        &mut self,
-        state_atoms: u64,
-        step_atoms: u64,
-        tables: BTreeMap<String, Table>,
-        build: F,
-    ) -> BuildResult<()>
+    pub fn build_live<F>(&mut self, tables: LiveMeta, build: F) -> BuildResult<()>
     where
         F: FnOnce(&mut LiveBuilder<'_>) -> BuildResult<()>,
     {
@@ -450,10 +444,8 @@ impl ModuleBuilder {
         };
         build(&mut lb)?;
         let live = Live {
-            state_atoms,
-            step_atoms,
-            funcs: lb.funcs,
             tables,
+            funcs: lb.funcs,
         };
         live.meta().map_err(BuildError::InvalidLiveness)?;
         validate_live_hooks(&live, self.meta.words)?;

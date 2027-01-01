@@ -12,13 +12,14 @@
 //! 3. Verifies every `BuildError` validation guard rejects ill-typed or malformed IR at
 //!    construction time.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
 use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
 use warpspec_lir::interp::{self, Interp, Value};
-use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Table, Ty};
+use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Ty};
+use warpspec_lir::meta::LiveMeta;
 use warpspec_lir::opt::optimize;
 use warpspec_lir::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
 use warpspec_lir::{Dialect, RustOptions, VerifyError, emit, emit_rust_with, verify, verify_probe};
@@ -197,17 +198,8 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
     .unwrap();
 
     // Liveness module with 1 state atom and 1 step atom.
-    let mut tables = BTreeMap::new();
-    tables.insert(
-        "atom_names".into(),
-        Table::List(vec![Table::Str("x = 7".into()), Table::Str("wrap".into())]),
-    );
-    tables.insert("fair".into(), Table::List(vec![]));
-    tables.insert("init".into(), Table::List(vec![]));
-    tables.insert("action".into(), Table::List(vec![]));
-    tables.insert("checks".into(), Table::List(vec![]));
-    tables.insert("solutions".into(), Table::List(vec![]));
-    mb.build_live(1, 1, tables, |lb| {
+    let tables = LiveMeta::of_atoms(&["x = 7"], &["wrap"]);
+    mb.build_live(tables, |lb| {
         let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
         lb.func("live_state", Ty::Int(Int::U32), |fb| {
             let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
@@ -1180,15 +1172,12 @@ fn builder_rejects_all_malformed_constructs() {
     .unwrap();
 
     // Invalid liveness tables (atom_names count mismatch) rejected cleanly.
-    let mut bad_tables = BTreeMap::new();
-    bad_tables.insert("atom_names".into(), Table::List(vec![]));
-    bad_tables.insert("fair".into(), Table::List(vec![]));
-    bad_tables.insert("init".into(), Table::List(vec![]));
-    bad_tables.insert("action".into(), Table::List(vec![]));
-    bad_tables.insert("checks".into(), Table::List(vec![]));
-    bad_tables.insert("solutions".into(), Table::List(vec![]));
+    let bad_tables = LiveMeta {
+        state_atoms: 2,
+        ..LiveMeta::of_atoms(&[], &[])
+    };
     assert!(matches!(
-        mb.build_live(2, 0, bad_tables, |_| Ok(())),
+        mb.build_live(bad_tables, |_| Ok(())),
         Err(BuildError::InvalidLiveness(_))
     ));
 
@@ -1200,15 +1189,9 @@ fn builder_rejects_all_malformed_constructs() {
     mb_dup_live
         .set_init(1, vec![0], 1)
         .set_check_deadlock(false);
-    let mut ok_tables = BTreeMap::new();
-    ok_tables.insert("atom_names".into(), Table::List(vec![]));
-    ok_tables.insert("fair".into(), Table::List(vec![]));
-    ok_tables.insert("init".into(), Table::List(vec![]));
-    ok_tables.insert("action".into(), Table::List(vec![]));
-    ok_tables.insert("checks".into(), Table::List(vec![]));
-    ok_tables.insert("solutions".into(), Table::List(vec![]));
+    let ok_tables = LiveMeta::of_atoms(&[], &[]);
     mb_dup_live
-        .build_live(0, 0, ok_tables.clone(), |lb| {
+        .build_live(ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let _init = fb.param_typed::<bool>("init", Pass::Value)?;
@@ -1232,7 +1215,7 @@ fn builder_rejects_all_malformed_constructs() {
     let mut mb_missing_step = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_missing_step.set_init(1, vec![0], 1);
     assert!(matches!(
-        mb_missing_step.build_live(0, 0, ok_tables.clone(), |lb| {
+        mb_missing_step.build_live(ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let _init = fb.param_typed::<bool>("init", Pass::Value)?;
@@ -1245,7 +1228,7 @@ fn builder_rejects_all_malformed_constructs() {
     let mut mb_bad_sig = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb_bad_sig.set_init(1, vec![0], 1);
     assert!(matches!(
-        mb_bad_sig.build_live(0, 0, ok_tables.clone(), |lb| {
+        mb_bad_sig.build_live(ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
@@ -1614,15 +1597,9 @@ fn builder_rejects_all_malformed_constructs() {
 
     // LiveBuilder rejects colliding mapped names (`live_state` + `state`) and live constant names (`ON`).
     let mut mb_live_col = ModuleBuilder::new(CheckCoverage::UNPRUNED);
-    let mut empty_tables = BTreeMap::new();
-    empty_tables.insert("atom_names".into(), Table::List(vec![]));
-    empty_tables.insert("fair".into(), Table::List(vec![]));
-    empty_tables.insert("init".into(), Table::List(vec![]));
-    empty_tables.insert("action".into(), Table::List(vec![]));
-    empty_tables.insert("checks".into(), Table::List(vec![]));
-    empty_tables.insert("solutions".into(), Table::List(vec![]));
+    let empty_tables = LiveMeta::of_atoms(&[], &[]);
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables.clone(), |lb| {
+        mb_live_col.build_live(empty_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
@@ -1633,7 +1610,7 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidIdent(_))
     ));
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables.clone(), |lb| {
+        mb_live_col.build_live(empty_tables.clone(), |lb| {
             lb.func("ON", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
@@ -1642,7 +1619,7 @@ fn builder_rejects_all_malformed_constructs() {
     ));
     // Bare hook spelling `init` is rejected even when `live_init` is absent.
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+        mb_live_col.build_live(empty_tables, |lb| {
             lb.func("init", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })

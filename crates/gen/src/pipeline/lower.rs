@@ -806,7 +806,7 @@ B == [][x = 1 => Calm]_vars
             let Liveness::Lowered(atoms) = std::mem::take(&mut m.live) else {
                 panic!("missing action properties");
             };
-            assert_eq!(atoms.step_atoms, 2);
+            assert_eq!(atoms.tables.step_atoms, 2);
             m.funcs.extend(atoms.funcs);
             let lir = Interp::new(&m).unwrap();
             let words = |s: &[u64]| {

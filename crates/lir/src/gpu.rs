@@ -26,11 +26,13 @@ pub struct Blocker {
     #[serde(flatten)]
     pub kind: Kind,
     /// The TLA+ variable, operator or property, or the flag or setting, it concerns
-    #[serde(default)]
+    // an explicit deserializer, since serde reads a missing Option field as None
+    #[serde(deserialize_with = "Option::deserialize")]
     pub subject: Option<Subject>,
     /// Where the subject is declared or defined in the spec (boxed, as most blockers have none
     /// and every `Result` that carries one stays small)
-    #[serde(default)]
+    // an explicit deserializer, since serde reads a missing Option field as None
+    #[serde(deserialize_with = "Option::deserialize")]
     pub location: Option<Box<Location>>,
     /// What blocks the GPU run, as a sentence that names the subject
     pub reason: String,
@@ -571,6 +573,13 @@ mod tests {
             b.to_string(),
             "variable `box` packs into 124 bits (Spec.tla:4:11)"
         );
+
+        for missing in ["subject", "location"] {
+            let mut without: serde_json::Value = serde_json::from_str(&json).unwrap();
+            without.as_object_mut().unwrap().remove(missing);
+            let why = serde_json::from_value::<Blocker>(without).unwrap_err();
+            assert_eq!(why.to_string(), format!("missing field `{missing}`"));
+        }
 
         let bare: Blocker = serde_json::from_str(
             r#"{"kind":"liveness","reason":"r","hint":"h","subject":null,"location":null}"#,

@@ -77,7 +77,8 @@ pub fn slot() -> ModuleBuilder {
 
 /// Exercise the two atom entry points independently of source-level temporal lowering
 pub fn live_increment() -> warpspec_lir::VerifiedModule {
-    use warpspec_lir::ir::{Live, Liveness, Table};
+    use warpspec_lir::ir::{Live, Liveness};
+    use warpspec_lir::meta::LiveMeta;
     let mut atoms = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     for name in ["live_state", "live_step"] {
         atoms
@@ -102,19 +103,8 @@ pub fn live_increment() -> warpspec_lir::VerifiedModule {
             .unwrap();
     }
     let mut m = increment();
-    let mut tables = std::collections::BTreeMap::from([(
-        "atom_names".into(),
-        Table::List(vec![
-            Table::Str("initial zero".into()),
-            Table::Str("increase".into()),
-        ]),
-    )]);
-    for name in ["fair", "init", "action", "checks", "solutions"] {
-        tables.insert(name.into(), Table::List(vec![]));
-    }
+    let tables = LiveMeta::of_atoms(&["initial zero"], &["increase"]);
     m.set_liveness(Liveness::Lowered(Live {
-        state_atoms: 1,
-        step_atoms: 1,
         funcs: atoms.finish().unwrap().funcs,
         tables,
     }));

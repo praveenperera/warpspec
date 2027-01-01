@@ -16,16 +16,18 @@
 //! `ENABLED` or a step of Next walks the whole of its action
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_lir::build::{
     BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedArg, StagedLocal, StagedVal,
 };
-use warpspec_lir::ir::Table::{self, Bool, Int, List, Str};
 use warpspec_lir::ir::{Pass, Ty};
+use warpspec_lir::meta::{Check, Fair, LiveMeta, Node, Solution};
 use warpspec_sema::hir::VarId;
-use warpspec_sema::startup::{Compound, TemporalSchedule, TemporalSolution};
+use warpspec_sema::startup::{
+    Compound, TemporalCheck, TemporalNode, TemporalSchedule, TemporalSolution,
+};
 use warpspec_value::canon::CanonValue;
 
 use super::edge::Side;
@@ -632,70 +634,65 @@ impl<'m> Atoms<'m> {
     }
 
     /// The atoms' tables, as the liveness pass's hosts read them
-    fn tables(&self, view: bool) -> BTreeMap<String, Table> {
+    fn tables(&self, view: bool) -> LR<LiveMeta> {
         let live = self.live;
-        let named = |from: usize, names: Vec<&String>| {
-            let pair = |(i, n): (usize, &String)| List(vec![Str(n.clone()), num(from + i)]);
-            List(names.into_iter().enumerate().map(pair).collect())
+        let conjuncts = |from: usize, names: Vec<&String>| -> LR<Vec<(String, u32)>> {
+            let atom =
+                |(i, name): (usize, &String)| -> LR<_> { Ok((name.clone(), index(from + i)?)) };
+            names.into_iter().enumerate().map(atom).collect()
         };
-        let names = live
-            .state
-            .iter()
-            .map(|a| &a.name)
-            .chain(live.step.iter().map(|a| &a.name));
-        let init = live.state[live.first_init..].iter().map(|a| &a.name);
-        let action = live.step[live.first_action..].iter().map(|a| &a.name);
-        let mut tables = BTreeMap::from([
-            (
-                "atom_names".to_owned(),
-                List(names.cloned().map(Str).collect()),
-            ),
-            ("init".to_owned(), named(live.first_init, init.collect())),
-            (
-                "action".to_owned(),
-                named(live.first_action, action.collect()),
-            ),
-        ]);
-        let fair = self.schedule.map_or(&[][..], |s| &s.fair);
-        let fair = fair
-            .iter()
-            .map(|f| List(vec![Bool(f.strong), num(f.enabled), num(f.step)]));
-        let solutions = self.solutions().iter().map(|s| {
-            List(vec![
-                List(s.action.iter().map(|&x| Int(x.into())).collect()),
-                List(s.state.iter().map(|&x| Int(x.into())).collect()),
-                num(s.init_nodes),
-                List(s.nodes.iter().map(|n| literals(n)).collect()),
-            ])
-        });
+        let state = live.state.iter().map(|a| &a.name);
+        let step = live.step.iter().map(|a| &a.name);
         let checks = self.schedule.map_or(&[][..], |s| &s.checks);
-        let tableaux = checks.iter().map(|c| {
-            let nodes = c
-                .nodes
-                .iter()
-                .map(|n| List(vec![Bool(n.init), literals(&n.lits), indices(&n.succ)]));
-            List(vec![
-                Str(c.property.clone()),
-                List(nodes.collect()),
-                List(c.accept.iter().map(|a| indices(a)).collect()),
-            ])
-        });
-        let sinks = match checks.iter().any(|c| c.safety_sink.is_some()) {
-            true => checks
-                .iter()
-                .map(|c| c.safety_sink.map_or(Int(u32::MAX.into()), num))
-                .collect(),
-            false => Vec::new(),
+        let tableau = |c: &TemporalCheck| -> LR<Check> {
+            let node = |n: &TemporalNode| -> LR<Node> {
+                Ok(Node {
+                    init: n.init,
+                    lits: n.lits.clone(),
+                    succ: indices(&n.succ)?,
+                })
+            };
+            Ok(Check {
+                property: c.property.clone(),
+                nodes: c.nodes.iter().map(node).collect::<LR<_>>()?,
+                accept: c.accept.iter().map(|a| indices(a)).collect::<LR<_>>()?,
+            })
         };
-        tables.insert("fair".to_owned(), List(fair.collect()));
-        tables.insert("solutions".to_owned(), List(solutions.collect()));
-        tables.insert("checks".to_owned(), List(tableaux.collect()));
-        tables.insert("safety_sinks".to_owned(), List(sinks));
-        if view {
-            let atoms = self.schedule.map_or(&[][..], |s| &s.tableau_atoms);
-            tables.insert("tableau_atoms".to_owned(), indices(atoms));
-        }
-        tables
+        let fair = self.schedule.map_or(&[][..], |s| &s.fair);
+        let fair = fair.iter().map(|f| -> LR<Fair> {
+            Ok(Fair {
+                strong: f.strong,
+                enabled: index(f.enabled)?,
+                step: index(f.step)?,
+            })
+        });
+        let solutions = self.solutions().iter().map(|s| Solution {
+            action: s.action.clone(),
+            state: s.state.clone(),
+            init_nodes: s.init_nodes,
+            nodes: s.nodes.clone(),
+        });
+        Ok(LiveMeta {
+            state_atoms: index(live.state.len())?,
+            step_atoms: index(live.step.len())?,
+            atom_names: state.clone().chain(step.clone()).cloned().collect(),
+            fair: fair.collect::<LR<_>>()?,
+            init: conjuncts(live.first_init, state.skip(live.first_init).collect())?,
+            action: conjuncts(live.first_action, step.skip(live.first_action).collect())?,
+            checks: checks.iter().map(tableau).collect::<LR<_>>()?,
+            solutions: solutions.collect(),
+            tableau_atoms: match (view, self.schedule) {
+                (true, Some(s)) => indices(&s.tableau_atoms)?,
+                (true, None) | (false, _) => Vec::new(),
+            },
+            safety_sinks: match checks.iter().any(|c| c.safety_sink.is_some()) {
+                true => checks
+                    .iter()
+                    .map(|c| c.safety_sink.map_or(Ok(u32::MAX), index))
+                    .collect::<LR<_>>()?,
+                false => Vec::new(),
+            },
+        })
     }
 }
 
@@ -723,16 +720,12 @@ fn stopped(role: &Role, fault: StagedVal) -> StagedVal {
     }
 }
 
-fn num(x: usize) -> Table {
-    Int(x as u64)
+fn index(x: usize) -> LR<u32> {
+    u32::try_from(x).or_else(|_| bug("a liveness table entry past 32 bits"))
 }
 
-fn indices(xs: &[usize]) -> Table {
-    List(xs.iter().map(|&x| num(x)).collect())
-}
-
-fn literals(xs: &[u32]) -> Table {
-    List(xs.iter().map(|&x| Int(x.into())).collect())
+fn indices(xs: &[usize]) -> LR<Vec<u32>> {
+    xs.iter().map(|&x| index(x)).collect()
 }
 
 /// Whether the literal `lit` holds, its atom's bit already decided
@@ -772,9 +765,9 @@ pub fn build(
     let (ns, ne) = (live.state.len(), live.step.len());
     let view = l.view.is_some();
     let bit_words = |n: usize| words_ty((n as u64).div_ceil(64).max(1));
+    let tables = atoms.tables(view)?;
     carry(|held| {
-        let tables = atoms.tables(view);
-        out.build_live(ns as u64, ne as u64, tables, |live| {
+        out.build_live(tables, |live| {
             live.func("live_state", U32, |f| {
                 let s = f.param("s", words_ty(words), Pass::Ref)?;
                 let init = f.param("init", Ty::Bool, Pass::Value)?;
