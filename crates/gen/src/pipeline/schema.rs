@@ -167,15 +167,10 @@ pub fn infer_schema<'i, 's>(facts: PipelineFacts<'i, 's>) -> Result<Layout<'i, '
         // a run that reaches a state whose VIEW has a value then stops at it
         None => None,
     };
-    let has_constraints = !input.checks.constraints.is_empty();
-    let has_action_constraints = !input.checks.action_constraints.is_empty();
     let plan = LayoutPlan {
         schema,
         view,
         has_symmetry: program.symmetry().is_some(),
-        has_constraints,
-        has_action_constraints,
-        has_pruned_checks: has_constraints || has_action_constraints,
         has_liveness: super::analysis::temporal_plan(input)
             .is_some_and(|plan| !plan.schedule.is_vacuous()),
     };
