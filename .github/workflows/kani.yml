@@ -1,13 +1,36 @@
+# Bounded proofs of the Rust code, one job per crate that has a Kani harness. The plan job
+# reads the crates from the sources, so a crate's first harness gets its own job
+
 name: Kani proofs
 
 on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/abi/**', 'crates/gen/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
+    paths:
+      - 'crates/abi/**'
+      - 'crates/gen/**'
+      - 'crates/gpu/**'
+      - 'crates/lir/**'
+      - 'crates/sema/**'
+      - 'crates/store/**'
+      - 'crates/tableau/**'
+      - 'crates/trace/**'
+      - 'crates/value/**'
+      - '.github/workflows/kani.yml'
   pull_request:
     branches: [master]
-    paths: ['crates/abi/**', 'crates/gen/**', 'crates/lir/**', 'crates/value/**', 'crates/sema/**', 'crates/trace/**', 'crates/gpu/**', 'crates/store/**', '.github/workflows/kani.yml']
+    paths:
+      - 'crates/abi/**'
+      - 'crates/gen/**'
+      - 'crates/gpu/**'
+      - 'crates/lir/**'
+      - 'crates/sema/**'
+      - 'crates/store/**'
+      - 'crates/tableau/**'
+      - 'crates/trace/**'
+      - 'crates/value/**'
+      - '.github/workflows/kani.yml'
 
 concurrency:
   group: kani-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -17,8 +40,26 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: plan
+        run: python3 scripts/ci_tests.py kani-matrix >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: plan
+    name: verify (${{ matrix.package }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
       KANI_VERSION: 0.68.0
@@ -26,6 +67,8 @@ jobs:
       RUST_TEST_THREADS: 1
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
           set -euo pipefail
@@ -42,40 +85,18 @@ jobs:
         run: |
           set -euo pipefail
           cargo install --locked kani-verifier --version "=$KANI_VERSION"
-      - name: Verify ABI
+      - name: Set up the Kani toolchain and CBMC
         run: |
           set -euo pipefail
-          unset CARGO_TARGET_DIR
           cargo kani setup
-          cargo kani -p warpspec-abi --no-default-features
-      - name: Verify LIR expansion
+      # Kani exits zero when a crate compiles without its harnesses
+      - name: Verify ${{ matrix.package }}
+        env:
+          PACKAGE: ${{ matrix.package }}
+          FLAGS: ${{ matrix.flags }}
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          cargo kani -p warpspec-lir
-      - name: Verify register joins
-        run: |
-          set -euo pipefail
-          unset CARGO_TARGET_DIR
-          cargo kani -p warpspec-gen
-      - name: Verify checked arithmetic
-        run: |
-          set -euo pipefail
-          unset CARGO_TARGET_DIR
-          cargo kani -p warpspec-value
-          cargo kani -p warpspec-sema
-      - name: Verify state layouts and traces
-        run: |
-          set -euo pipefail
-          unset CARGO_TARGET_DIR
-          cargo kani -p warpspec-trace
-      - name: Verify GPU host calculations
-        run: |
-          set -euo pipefail
-          unset CARGO_TARGET_DIR
-          cargo kani -p warpspec-gpu
-      - name: Verify compact storage
-        run: |
-          set -euo pipefail
-          unset CARGO_TARGET_DIR
-          cargo kani -p warpspec-store
+          # shellcheck disable=SC2086 # the flags are words
+          cargo kani -p "$PACKAGE" $FLAGS | tee "$RUNNER_TEMP/kani.log"
+          grep -E '^Complete - [1-9][0-9]* successfully verified harnesses, 0 failures' "$RUNNER_TEMP/kani.log"

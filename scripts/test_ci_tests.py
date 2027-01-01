@@ -393,6 +393,40 @@ class Preflight(unittest.TestCase):
                 self.assertIn("case.rs", err.getvalue())
 
 
+class KaniPlan(unittest.TestCase):
+    def test_a_first_harness_gets_a_job_and_a_mention_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for crate, source in [("tableau", "mod proofs {\n    #[kani::proof]\n    fn f() {}\n}"),
+                                  ("gen", "// #[kani::proof]\nconst S: &str = \"kani::proof\";"),
+                                  ("sema", "#[kani::proof_for_contract(f)]\nfn g() {}")]:
+                (root / "crates" / crate / "proofs").mkdir(parents=True)
+                (root / "crates" / crate / "proofs/p.rs").write_text(source)
+                (root / "crates" / crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "warpspec-{crate}"\n')
+            with redirect_stdout(io.StringIO()) as out:
+                ci.kani_matrix(root)
+            self.assertEqual(json.loads(out.getvalue().removeprefix("matrix=")), {"include": [
+                {"package": "warpspec-sema", "flags": ""},
+                {"package": "warpspec-tableau", "flags": "--no-default-features"}]})
+            (root / "crates/tableau/proofs/p.rs").unlink()
+            (root / "crates/sema/proofs/p.rs").unlink()
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ci.kani_matrix(root)
+
+    def test_every_harness_crate_starts_the_workflow(self):
+        workflow = (ci.ROOT / ".github/workflows/kani.yml").read_text()
+        crates = ci.kani_crates(ci.ROOT)
+        self.assertLessEqual({"abi", "gen", "gpu", "lir", "sema", "store", "trace", "value"},
+                             set(crates))
+        ci.validate_kani(crates, workflow)
+        for broken in [workflow.replace("      - 'crates/sema/**'\n", "", 1),
+                       workflow.replace("      - 'crates/sema/**'\n", "")]:
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ci.validate_kani(crates, broken)
+            self.assertIn("crates/sema", err.getvalue())
+
+
 class WindowsShards(unittest.TestCase):
     core = [
         {"name": "core-fast", "part": "core-fast", "save": True},
