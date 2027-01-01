@@ -21,6 +21,7 @@ use super::super::{
 };
 use super::index::{Indexed, Substitution};
 use crate::eval::{CachePlan, MemoShape, PredicatePlan};
+use crate::reach::computed_at_startup;
 use crate::tlc_eval::Detached;
 
 /// Output of stage 2 (`resolve`), consumed by stage 3 (`check`)
@@ -275,8 +276,7 @@ impl<'a> Indexed<'a> {
                 && !java_clean_ids.contains(&OpId::from_index(i))
                 && (loader.copied[i] || !fresh.contains(&loader.origins[i].0));
             op.startup = warpspec_sema::evaluation::Startup::of(l, keepable, op.rec_fn);
-            op.startup_reads_state = (op.startup.keeps_value() || op.startup.keeps_domain())
-                && sany_levels[i] > Level::Constant;
+            op.startup_reads_state = computed_at_startup(op) && sany_levels[i] > Level::Constant;
             cache_plan[i].substitution = loader.substitutions.contains(&op.name);
             // a substitution by a variable, or by a constant, costs less to read than to keep
             cache_plan[i].subst = !op.constant

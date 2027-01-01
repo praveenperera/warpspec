@@ -4,8 +4,10 @@
 mod checks;
 mod finalizers;
 mod index;
+mod placement;
 mod resolve;
 mod schedule;
+mod sharing;
 
 use std::collections::HashSet;
 
