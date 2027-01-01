@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::build::visit_reachable;
+use crate::walk::{Node, Walk};
 
 /// An integer type
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -370,6 +370,25 @@ pub enum Intrinsic {
     LeadingZeros,
     /// The bits in reverse order, of the argument's type (64 or 32 bits)
     ReverseBits,
+}
+
+impl Intrinsic {
+    /// The operands it takes, its receiver counted
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Abs
+            | Self::CountOnes
+            | Self::TrailingZeros
+            | Self::LeadingZeros
+            | Self::ReverseBits => 1,
+            Self::WrappingShl
+            | Self::WrappingShr
+            | Self::DivEuclid
+            | Self::RemEuclid
+            | Self::Min
+            | Self::Max => 2,
+        }
+    }
 }
 
 /// A call of the checker's runtime, which a model running TLC's `TLCGet`, `TLCSet`, `Print`
@@ -990,46 +1009,25 @@ impl Expr {
     /// Whether evaluating it may do more than read: it calls a function or the sink, or runs
     /// a block, whose statements may assign
     pub fn has_call(&self) -> bool {
-        self.any(&|e| {
-            matches!(
-                e.kind,
-                ExprKind::Call { .. }
-                    | ExprKind::Sink(_)
-                    | ExprKind::Host(..)
-                    | ExprKind::Arena(..)
-                    | ExprKind::Block { .. }
-            )
-        })
+        self.any(&Self::acts)
+    }
+
+    /// Whether the node itself calls or runs a block, whatever its operands do. A runtime call
+    /// prints, or reads and sets the registers
+    pub(crate) fn acts(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Call { .. }
+                | ExprKind::Sink(_)
+                | ExprKind::Host(..)
+                | ExprKind::Arena(..)
+                | ExprKind::Block { .. }
+        )
     }
 
     /// Whether `f` holds for it or any expression inside it, a block's statements aside
     pub(crate) fn any(&self, f: &impl Fn(&Expr) -> bool) -> bool {
-        if f(self) {
-            return true;
-        }
-        match &self.kind {
-            ExprKind::Int(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Local(_)
-            | ExprKind::Const(_)
-            | ExprKind::Block { .. } => false,
-            ExprKind::Sink(s) => s.operands().into_iter().any(|x| x.any(f)),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => x.any(f),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => a.any(f) || b.any(f),
-            ExprKind::Select(c, a, b) => c.any(f) || a.any(f) || b.any(f),
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().any(|x| x.any(f)),
-            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-                Arg::Value(x) => x.any(f),
-                Arg::Place(p) => p.any(f),
-            }),
-        }
+        Node::Expr(self).any(Walk::Operands, |node| matches!(node, Node::Expr(e) if f(e)))
     }
 }
 
@@ -1047,11 +1045,8 @@ impl Func {
 impl Place {
     /// Whether `f` holds for any of its index expressions
     pub(crate) fn any(&self, f: &impl Fn(&Expr) -> bool) -> bool {
-        match self {
-            Place::Local(_) => false,
-            Place::Index(b, i) => b.any(f) || i.any(f),
-            Place::Field(b, _) => b.any(f),
-        }
+        self.indices(&mut |i| if i.any(f) { Err(()) } else { Ok(()) })
+            .is_err()
     }
 
     /// The local it lies in
@@ -1531,7 +1526,7 @@ impl Func {
                 bits = bits.max(local.ty.widest_int());
             }
         }
-        visit_reachable(&self.body, &mut |e| bits = bits.max(e.ty.widest_int()));
+        Walk::Reachable.expressions(&self.body, |e| bits = bits.max(e.ty.widest_int()));
         bits
     }
 }

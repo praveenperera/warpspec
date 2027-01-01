@@ -44,13 +44,9 @@ pub fn check_width(words: usize) -> Result<(), Blocker> {
 /// Packages a verified module for the CPU host drivers: a verdict module, so one that checks
 /// pruned states comes lowered with those checks
 pub fn lower_cpu_module(module: VerifiedModule, name: &str) -> Result<CpuLowered, Blocker> {
-    let liveness = match &module.live {
-        ir::Liveness::Off => None,
-        ir::Liveness::Unsupported(why) => return Err(no_atoms(why)),
-        // the tables serialize as the host reads them, every index checked
-        ir::Liveness::Lowered(l) => Some(meta::Liveness::Lowered(
-            l.meta().map_err(|why| no_atoms(&why))?,
-        )),
+    let liveness = match module.checked().liveness() {
+        Some(meta::Liveness::Unsupported(why)) => return Err(no_atoms(why)),
+        liveness => liveness.cloned(),
     };
     let meta = ModelMeta::new(name, &module, liveness);
     check_width(meta.words)?;

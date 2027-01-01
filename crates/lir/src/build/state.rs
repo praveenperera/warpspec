@@ -13,8 +13,9 @@
 
 use std::collections::BTreeMap;
 
+use super::staged::is_pure_path;
 use super::words::{MAX_WORDS, mask};
-use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal, is_pure_path};
+use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal};
 use crate::ir::{Int, Ty};
 
 /// Where one scalar leaf lives in a state of `words` words: word, bit offset and width
@@ -179,7 +180,7 @@ pub fn write(
 /// A state of `words` words built from scratch out of `leaves`, every other bit zero: each
 /// word ORs its leaves' masked, shifted values. The values run once each in the order given:
 /// calls and reads they can affect are sequenced before combining the words. Two leaves
-/// sharing a bit are refused, and as with [`write`] bits of a
+/// sharing a bit are refused, and as with [`write()`] bits of a
 /// value past its leaf's width are dropped
 pub fn pack(
     b: &mut BlockBuilder<'_, '_>,

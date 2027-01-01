@@ -14,10 +14,10 @@ use std::fmt::Write as _;
 
 use warpspec_trace::Layout;
 
-use super::{
-    EmittedRust, PrunedDecoders, R, RunnerMeta, RustOptions, emit_meta_consts, emit_module, fmt_ty,
-    rust_str_lit,
-};
+use super::literal::{fmt_ty, rust_str_lit};
+use super::metadata::{RunnerMeta, emit_meta_consts};
+use super::module::emit_module;
+use super::{EmittedRust, PrunedDecoders, R, RustOptions};
 use crate::gpu::Blocker;
 use crate::ir::{ArenaFn, Func, Intern, LayoutId, LazySet, Live, Liveness, Module, Pass, Ty};
 use crate::traced::SlotShape;
@@ -512,7 +512,7 @@ fn lowered_live(live: &Live, o: &mut String) -> R<()> {
 }
 
 /// The call of the module's own hook a `live` hook makes: a state as it is, an output buffer
-/// through [`ws_words`]'s array of the width the module's hook takes
+/// through `ws_words`'s array of the width the module's hook takes
 fn live_call(f: &Func, name: &str) -> R<String> {
     let host: Vec<&str> = live_hook_sig(name)
         .split(", ")
@@ -933,7 +933,7 @@ pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: 
 const ARENA_VISIT: &str = r#"
 // a pruned decoder can encounter a bad handle after opening a record or sequence
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Op {
+enum Op {
     Int(i64), Bool(bool), String(&'static str), Model(&'static str),
     Open(Kind), Field(&'static str), Close,
 }
