@@ -1,7 +1,9 @@
 use super::policy::Policy;
 use super::*;
 use std::fs;
-use warpspec_abi::wire::claim::Occurrence;
+use warpspec_abi::wire::claim::{
+    BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
+};
 use warpspec_gen::pipeline::lower::LowerError;
 
 const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
@@ -80,7 +82,7 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 assert_eq!(reason, Some(warpspec_abi::TrapReason::Capacity));
                 assert_eq!(path.steps.len(), 1);
                 assert_eq!(path.states, [vec![0], vec![2]]);
-                assert!(path.pruned.is_none());
+                assert!(matches!(path.end, report::OverflowEnd::Last));
                 assert_eq!(
                     *path.steps[0],
                     Occurrence {

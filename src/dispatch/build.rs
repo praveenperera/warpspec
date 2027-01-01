@@ -8,7 +8,10 @@
 //! startup settles the check or errors after skipping a write, the build refuses rather than
 //! publish a result computed past an unvalidated or skipped write
 
-use super::{CheckEffects, Engine, Path, Plan, Prepared, Run, eligibility, lower_decline, prepare};
+use super::{
+    CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility, lower_decline,
+    prepare,
+};
 use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
 use crate::request::{Backend, Cpu, Mode, Request};
@@ -235,7 +238,15 @@ fn build(
     let request = ready.packed_request(&bound, &package)?;
     let keyed =
         store.and_then(|store| store.keyed(ready.source_deps(), &input, compilation, &package));
-    let prepared = match prepare(engine, &package, &request, None, keyed.as_ref(), output) {
+    let prepared = match prepare(
+        engine,
+        &package,
+        &request,
+        None,
+        keyed.as_ref(),
+        TraceWalks::OnDemand,
+        output,
+    ) {
         Ok(prepared) => prepared,
         Err(Run::Declined(why)) => return Ok(Outcome::Declined(Fallback::runner(why))),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),

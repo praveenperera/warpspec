@@ -1,12 +1,13 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
 use super::plan::tlc_flag;
 use super::policy::{Policy, claim_decline, initial_only, interpret, lower_decline};
+use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CacheKey, CheckEffects, ClaimRequest, ClaimStop, Engine, Engines, ExecModel, InvariantOverflow,
-    Path, Plan, Run, TrapStage, before_decode, invariant_overflow, prepare, prepare_cached_jit,
-    run_with_traced_status, stats_at, tier0,
+    CacheKey, ClaimRequest, ClaimStop, Engine, Engines, ExecModel, InvariantOverflow, Path, Plan,
+    Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow, prepare,
+    prepare_cached_jit, run, stats_at, tier0,
 };
-use crate::cache::{InputKey, WarmJit, WarmLookup, key::Key};
+use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
     report,
     request::Cpu,
@@ -17,7 +18,7 @@ use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
 use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
     control::{ControlledError, Halt},
     types::{GenerationLimit, LimitSource},
 };
@@ -38,18 +39,13 @@ struct Attempt<'a, 'run> {
     output: &'a mut report::Output,
 }
 
-enum Source {
-    Generated(Box<CompiledPackage>),
-    Cached(Box<WarmJit>),
-}
-
 struct Search<'run, 's> {
     bound: BoundInput<'run, 's>,
     input: &'s CompilerInput<'s>,
     request: ClaimRequest,
     warm_code_key: Option<Key>,
     model: ExecModel,
-    traced_cached: bool,
+    traces: TraceWalks,
     fixed_slots: bool,
 }
 
@@ -61,31 +57,27 @@ pub(super) fn execute<'a>(
     engines: Engines<'a>,
     output: &'a mut report::Output,
 ) -> Outcome {
-    let policy = match cpu {
-        Cpu::Interp => {
-            output.record_fallback(FallbackKind::Routed(Route::Interpreter));
-            return interpret(ready, plan, None, output);
-        }
-        // a compiled search hands its whole graph over once it ends, which costs memory for
-        // every step, where the interpreter writes each step as it takes it
-        Cpu::Auto if plan.graph.is_some() && plan.needs_compiled().is_none() => {
-            let why = plan.graph.map(|flag| {
-                let flag = if output.tlc.is_some() {
-                    tlc_flag(flag)
-                } else {
-                    flag
-                };
-                Fallback::new(
-                    FallbackKind::Routed(Route::Graph),
-                    format!("{flag} follows each step of the search"),
-                )
-            });
-            return interpret(ready, plan, why, output);
-        }
-        Cpu::Auto => Policy::PreferJit,
-        Cpu::Jit => Policy::Require(Engine::Jit),
-        Cpu::Rustc => Policy::Require(Engine::Rustc),
+    let Some(policy) = Policy::of(cpu) else {
+        output.record_fallback(FallbackKind::Routed(Route::Interpreter));
+        return interpret(ready, plan, None, output);
     };
+    // a compiled search hands its whole graph over once it ends, which costs memory for every
+    // step, where the interpreter writes each step as it takes it
+    if let Some(flag) = plan.graph
+        && policy.permits_fallback()
+        && plan.needs_compiled().is_none()
+    {
+        let flag = if output.tlc.is_some() {
+            tlc_flag(flag)
+        } else {
+            flag
+        };
+        let why = Fallback::new(
+            FallbackKind::Routed(Route::Graph),
+            format!("{flag} follows each step of the search"),
+        );
+        return interpret(ready, plan, Some(why), output);
+    }
 
     Attempt {
         ready,
@@ -100,10 +92,7 @@ pub(super) fn execute<'a>(
 
 impl<'a, 'run> Attempt<'a, 'run> {
     fn engine(&self) -> Engine {
-        match self.policy {
-            Policy::PreferJit => Engine::Jit,
-            Policy::Require(engine) => engine,
-        }
+        self.policy.engine()
     }
 
     fn can_fallback(&self) -> bool {
@@ -324,11 +313,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         source: Source,
     ) -> Outcome {
         let engine = self.engine();
-        let (model, has_view): (&dyn PackedModel, bool) = match &source {
-            Source::Cached(w) => (&w.model, w.model.meta.view),
-            Source::Generated(p) => (p.as_ref(), p.lir().is_some_and(|m| m.meta.view)),
-        };
-        if has_view && self.ready.prove_unused::<interp::SeenStates>().is_none() {
+        if source.has_view() && self.ready.prove_unused::<interp::SeenStates>().is_none() {
             return self.decline(Fallback::new(
                 FallbackKind::Declined(Decline::ViewMembership),
                 "a finalizer that queries VIEW membership".into(),
@@ -338,7 +323,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             .ready
             .bind_input(input)
             .ok_or_else(|| Stop::Fault("the compiler input is not this run's".into()))?;
-        let request = self.ready.packed_request(&bound, model)?;
+        let request = self.ready.packed_request(&bound, source.model())?;
         let request = match self.plan.depth {
             Some(depth) => dfid::request(request, depth, self.ready.max_set_size())
                 .map_err(|e| Stop::Unsupported(e.to_string()))?,
@@ -373,8 +358,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     return settled;
                 }
                 (
-                    ExecModel::Cached(warm.model),
-                    run_with_traced_status(prepared, &storage, cache, None, output),
+                    ExecModel::Cached(Box::new(warm.model)),
+                    run(prepared, &storage, cache, None, output),
                 )
             }
             Source::Generated(package) => {
@@ -388,20 +373,27 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 } else if let Some(settled) = tier0.cold(output) {
                     return settled;
                 }
-                let prepared =
-                    match prepare(engine, &package, &request, warm, keyed.as_ref(), output) {
-                        Ok(p) => p,
-                        Err(e) => return self.runner_stop(e),
-                    };
+                let prepared = match prepare(
+                    engine,
+                    &package,
+                    &request,
+                    warm,
+                    keyed.as_ref(),
+                    TraceWalks::OnDemand,
+                    output,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return self.runner_stop(e),
+                };
                 if let Some(settled) = tier0.before_search(output) {
                     return settled;
                 }
-                let ran = run_with_traced_status(prepared, &storage, cache, keyed.as_ref(), output);
+                let ran = run(prepared, &storage, cache, keyed.as_ref(), output);
                 drop(keyed);
-                (ExecModel::Compiled(*package), ran)
+                (ExecModel::Compiled(package), ran)
             }
         };
-        let (exit, traced_cached) = match ran {
+        let Ran { exit, traces } = match ran {
             Ok(ran) => ran,
             Err(e) => return self.runner_stop(e),
         };
@@ -412,7 +404,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 request,
                 warm_code_key,
                 model,
-                traced_cached,
+                traces,
                 fixed_slots: storage.slots.is_some(),
             },
             exit,
@@ -524,7 +516,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     .compile(search.input)
                     .map_err(|e| Stop::Fault(format!("compile model for overflow trace: {e:?}")))?;
                 package.install_arena(arena).map_err(Stop::Fault)?;
-                package
+                Box::new(package)
             }
         };
         report::overflow(&package, which, reason, path, stats_at(claim)?)
@@ -593,7 +585,18 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
                     | SearchExit::Dfid(DfidExit::Finished { .. })
             );
-        let warm_meta = search.warm_startup(&self, &claim);
+        let cold = Cold {
+            ready,
+            input,
+            request: &search.request,
+            model: exec_model,
+            image: search.warm_code_key.as_ref(),
+            searched: Searched::Bfs {
+                plan: self.plan,
+                traces: search.traces,
+            },
+        };
+        let warm = Candidate::of(&cold, &claim, self.output);
         let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
         if needs_registers {
             return self.decline(Fallback::new(
@@ -607,80 +610,9 @@ impl<'a, 'run> Attempt<'a, 'run> {
         output.index = index;
         output.liveness = liveness;
         let finished = run.finish(verified)?;
-        if matches!(finished.report.verdict, warpspec_interp::Verdict::Passed)
-            && effects.is_some_and(CheckEffects::is_unclaimed)
-            && finished.report.possible.is_none()
-            && finished.report.finalized.is_none()
-            && finished.report.dump.is_none()
-            && finished.report.coverage.is_none()
-            && finished.report.prints.is_empty()
-            && finished.report.regs.is_empty()
-            && !finished.report.changed_world
-            && finished.report.trace.is_none()
-            && finished.report.init_diagnostic.is_none()
-            && finished.report.messages.evaluation.is_none()
-            && let (Some(store), Some((code_key, source_deps, meta))) = (cache, warm_meta)
-        {
-            store.write_warm_startup(self.opts, &code_key, &source_deps, meta);
+        if let (Some(warm), Some(effects), Some(store)) = (warm, effects, cache) {
+            warm.keep(&finished, effects, store, self.opts);
         }
         Ok(report::Completion::finished(finished))
-    }
-}
-
-impl Search<'_, '_> {
-    fn warm_startup(
-        &self,
-        attempt: &Attempt<'_, '_>,
-        claim: &ExitClaim,
-    ) -> Option<(Key, Arc<interp::SourceDeps>, crate::cache::WarmStartupMeta)> {
-        let SearchExit::Bfs(BfsExit::Finished { totals, .. }) = claim.outcome() else {
-            return None;
-        };
-        let code_key = self.warm_code_key.as_ref()?;
-        let ready = &attempt.ready;
-        let input = self.input;
-        let request = &self.request;
-        let exec_model = &self.model;
-        let traced_cached = self.traced_cached;
-        (matches!(attempt.engine(), Engine::Jit)
-            && matches!(request.search, warpspec_abi::wire::claim::Search::Bfs)
-            && attempt.output.tlc.is_none()
-            && attempt.plan.graph.is_none()
-            && !attempt.plan.storage.checkpoint.active()
-            && !input.startup.had_effects
-            && !ready.startup_observed_run_config()
-            && input.output.prints.is_empty()
-            && !ready.has_user_finalizers()
-            && !exec_model.has_runtime()
-            && (!exec_model.has_intern_arena() || traced_cached)
-            && ready.prove_unused::<warpspec_interp::Registers>().is_some()
-            && ready
-                .prove_unused::<warpspec_interp::SeenStates>()
-                .is_some())
-        .then(|| {
-            let messages = ready.startup_messages();
-            let init_generated = totals.initial;
-            (
-                code_key.clone(),
-                Arc::clone(ready.source_deps()),
-                crate::cache::WarmStartupMeta {
-                    code_key: code_key.to_string(),
-                    name: input.identity.name.clone(),
-                    modules: Vec::new(),
-                    absent_shadows: Vec::new(),
-                    message_modules: messages.modules,
-                    constant_invariants: messages.constant_invariants,
-                    state_properties: messages.state_properties,
-                    temporal: messages.temporal,
-                    notes: input.output.notes.clone(),
-                    under_symmetry: input.under_symmetry.map(|u| u.tableau.clone()),
-                    bounded_by_slots: ready.bounded_by_slots(),
-                    deadlock: request.deadlock,
-                    liveness: request.liveness,
-                    walk_actions: None,
-                    init_generated,
-                },
-            )
-        })
     }
 }

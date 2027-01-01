@@ -11,20 +11,15 @@ use crate::{
     tlc::tool::UserOutput,
 };
 use std::{num::NonZeroU64, process::ExitCode, sync::Arc, time::Instant};
-use warpspec_abi::check_order::Fate;
-use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim::{
-    BfsExit, Check, DfidExit, Discovery, ExitClaim, ExpansionExit, ExpansionFault, ExpansionStop,
-    InitExit, InitFault, InitialCheck, Predicate, Request as ClaimRequest, SearchExit,
-    Stop as ClaimStop, SuccessorCheck,
+    ExitClaim, Request as ClaimRequest, SearchExit, Stop as ClaimStop,
 };
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
-    self as interp, InitCount, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome,
-    Stats, Stop,
+    self as interp, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome, Stop,
 };
 use warpspec_lir::ir::InitReplay;
 use warpspec_value::canon::MadeStrings;
@@ -37,9 +32,11 @@ mod warm;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;
+mod overflow;
 mod plan;
 pub(crate) mod policy;
 use attempt::execute;
+use overflow::{InvariantOverflow, invariant_overflow, stats_at};
 use plan::{CpuOnly, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, took_over};
@@ -262,7 +259,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     output.show(run, startup_prints, &effects)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Engine {
     Jit,
     Rustc,
@@ -414,8 +411,8 @@ mod test_support {
 /// Either a freshly compiled package or a validated warm-cached JIT model, sharing the same
 /// search, arena installation, claim binding, and finalization path
 enum ExecModel {
-    Compiled(CompiledPackage),
-    Cached(crate::cache::CachedModel),
+    Compiled(Box<CompiledPackage>),
+    Cached(Box<crate::cache::CachedModel>),
 }
 
 impl ExecModel {
@@ -455,6 +452,29 @@ impl ExecModel {
         match self {
             Self::Compiled(p) => p.install_arena(bytes),
             Self::Cached(c) => c.install_arena(bytes),
+        }
+    }
+}
+
+/// Where a check's compiled model came from, with what only that origin has. A cached model
+/// keeps the image it was read with, so it can never run another entry's code
+enum Source {
+    Generated(Box<CompiledPackage>),
+    Cached(Box<crate::cache::WarmJit>),
+}
+
+impl Source {
+    fn model(&self) -> &dyn PackedModel {
+        match self {
+            Self::Generated(package) => package.as_ref(),
+            Self::Cached(warm) => &warm.model,
+        }
+    }
+
+    fn has_view(&self) -> bool {
+        match self {
+            Self::Generated(package) => package.lir().is_some_and(|m| m.meta.view),
+            Self::Cached(warm) => warm.model.meta.view,
         }
     }
 }
@@ -612,39 +632,31 @@ enum Prepared {
     Rustc(rustc::Source),
 }
 
+/// Where a JIT search finds the trace walks that order a row or rebuild a path
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceWalks {
+    /// Compiled when a search first needs them
+    OnDemand,
+    /// In the cached code image, beside the search itself
+    InImage,
+}
+
+/// A runner's exit, and where the cached image left the next search's trace walks
+struct Ran {
+    exit: HostExit,
+    traces: TraceWalks,
+}
+
 /// `package` made ready for `request` on `engine`, its native code `warm`'s where the caller
-/// already read it from the cache, else from the cache entry `keyed` names when there is one
+/// already read it from the cache, else from the cache entry `keyed` names when there is one,
+/// compiled and kept with what `traces` asks for
 fn prepare(
     engine: Engine,
     package: &CompiledPackage,
     request: &ClaimRequest,
     warm: Option<CachedImage>,
     keyed: Option<&crate::cache::Keyed<'_>>,
-    output: &mut report::Output,
-) -> Result<Prepared, Run> {
-    prepare_inner(engine, package, request, warm, keyed, false, output)
-}
-
-/// As [`prepare`], compiling and caching trace walks alongside the JIT image for simulation
-/// walks that run `TraceWalk::Ordered`
-fn prepare_with_traced(
-    engine: Engine,
-    package: &CompiledPackage,
-    request: &ClaimRequest,
-    warm: Option<CachedImage>,
-    keyed: Option<&crate::cache::Keyed<'_>>,
-    output: &mut report::Output,
-) -> Result<Prepared, Run> {
-    prepare_inner(engine, package, request, warm, keyed, true, output)
-}
-
-fn prepare_inner(
-    engine: Engine,
-    package: &CompiledPackage,
-    request: &ClaimRequest,
-    warm: Option<CachedImage>,
-    keyed: Option<&crate::cache::Keyed<'_>>,
-    include_traced: bool,
+    traces: TraceWalks,
     output: &mut report::Output,
 ) -> Result<Prepared, Run> {
     let building = Instant::now();
@@ -654,10 +666,9 @@ fn prepare_inner(
             let image = || {
                 let (artifact, code) = warm.or_else(|| {
                     let keyed = keyed?;
-                    if include_traced {
-                        keyed.image_with_traced()
-                    } else {
-                        keyed.image()
+                    match traces {
+                        TraceWalks::InImage => keyed.image_with_traced(),
+                        TraceWalks::OnDemand => keyed.image(),
                     }
                 })?;
                 used = Some(code);
@@ -681,18 +692,7 @@ fn run(
     cache: Option<&crate::cache::Store>,
     keyed: Option<&crate::cache::Keyed<'_>>,
     output: &mut report::Output,
-) -> Result<HostExit, Run> {
-    run_with_traced_status(prepared, storage, cache, keyed, output).map(|(exit, _)| exit)
-}
-
-/// As [`run`], also reporting whether the cached `.wscode` entry now carries compiled trace walks
-fn run_with_traced_status(
-    prepared: Prepared,
-    storage: &Storage,
-    cache: Option<&crate::cache::Store>,
-    keyed: Option<&crate::cache::Keyed<'_>>,
-    output: &mut report::Output,
-) -> Result<(HostExit, bool), Run> {
+) -> Result<Ran, Run> {
     match prepared {
         Prepared::Jit(jit, used) => {
             output.start(Path::Compiled(Engine::Jit));
@@ -713,21 +713,26 @@ fn run_with_traced_status(
                     ..
                 })
             );
-            let traced_cached = if had_traced {
-                true
+            let traces = if had_traced {
+                TraceWalks::InImage
             } else if !internal_stop
                 && let Some(traced) = jit.take_built_traced()
                 && let (Some(store), Some(code)) = (cache, used.as_ref())
+                && store.persist_traced(&code.key, traced, keyed.map(crate::cache::Keyed::package))
             {
-                store.persist_traced(&code.key, traced, keyed.map(crate::cache::Keyed::package))
+                TraceWalks::InImage
             } else {
-                false
+                TraceWalks::OnDemand
             };
             output.cached(used);
-            Ok((exit, traced_cached))
+            Ok(Ran { exit, traces })
         }
         Prepared::Rustc(source) => {
             output.start(Path::Compiled(Engine::Rustc));
+            let ran = |exit| Ran {
+                exit,
+                traces: TraceWalks::OnDemand,
+            };
             let take = progress::active().then_some(progress::runner_line as TakeLine);
             let run = |runner: &rustc::Runner, cwd: &std::path::Path| {
                 let exit = runner.run_watched(cwd, storage, take);
@@ -747,198 +752,14 @@ fn run_with_traced_status(
                 }
                 let exit = run(&held.runner, &cwd).map_err(failed)?;
                 output.cached(Some(held.code.clone()));
-                return Ok((exit, false));
+                return Ok(ran(exit));
             }
             let building = Instant::now();
             let scratch = crate::cache::RunnerDir::build_scratch(cache, &source).map_err(failed)?;
             output.spent_building(building.elapsed());
-            run(&scratch.runner, &cwd)
-                .map_err(failed)
-                .map(|exit| (exit, false))
+            run(&scratch.runner, &cwd).map_err(failed).map(ran)
         }
     }
-}
-
-struct InvariantOverflow<'c> {
-    which: &'c Check,
-    reason: Option<warpspec_abi::TrapReason>,
-    path: report::OverflowPath<'c>,
-}
-
-/// The invariant whose evaluation left the compiled encoding, its optional typed trap reason,
-/// and the claim's path to the state it failed on, when that is how the claim's search ended
-fn invariant_overflow<'c>(
-    claim: &'c ExitClaim,
-    package: &dyn PackedModel,
-) -> Result<Option<InvariantOverflow<'c>>, Stop> {
-    let broken = || Stop::Fault("a malformed encoding overflow claim".into());
-    enum OverflowOutcome<'a> {
-        Init(&'a InitExit),
-        History(&'a ExpansionExit),
-        Stop(&'a ExpansionStop),
-    }
-    let outcome = match claim.outcome() {
-        SearchExit::Bfs(BfsExit::InitFailure(e)) | SearchExit::Dfid(DfidExit::InitFailure(e)) => {
-            OverflowOutcome::Init(e)
-        }
-        SearchExit::Bfs(BfsExit::ExpansionFailure(e))
-        | SearchExit::Dfid(DfidExit::ExpansionFailure(e)) => OverflowOutcome::History(e),
-        SearchExit::Bfs(BfsExit::ExpansionStop(e)) => OverflowOutcome::Stop(e),
-        _ => return Ok(None),
-    };
-    match outcome {
-        OverflowOutcome::Init(InitExit {
-            failure:
-                InitFault::Check(InitialCheck::Invariant {
-                    which,
-                    fate: Fate::Kept,
-                    predicate: Predicate::EncodingOverflow { reason },
-                }),
-            checked,
-            ..
-        }) => {
-            let last = checked.last().ok_or_else(broken)?;
-            Ok(Some(InvariantOverflow {
-                which,
-                reason: *reason,
-                path: report::OverflowPath {
-                    states: vec![last.state.clone()],
-                    steps: vec![],
-                    pruned: None,
-                },
-            }))
-        }
-        OverflowOutcome::History(ExpansionExit {
-            history,
-            failure:
-                ExpansionFault::Check(SuccessorCheck::Invariant {
-                    which,
-                    fate,
-                    predicate: Predicate::EncodingOverflow { reason },
-                }),
-            ..
-        }) => {
-            if !package.matches_slots(claim) {
-                return Err(broken());
-            }
-            let last = history.rows.len().checked_sub(1).ok_or_else(broken)?;
-            let failing = history.rows[last].emissions.last().ok_or_else(broken)?;
-            // the discovery chain from the failing row's parent back to its root
-            let mut states = vec![];
-            let mut steps = vec![];
-            let mut row = last;
-            loop {
-                let id = usize::try_from(history.rows.get(row).ok_or_else(broken)?.parent)
-                    .map_err(|_| broken())?;
-                match claim.discovery(id).ok_or_else(broken)? {
-                    Discovery::Root(i) => {
-                        states.push(history.roots.get(i).ok_or_else(broken)?.state.clone());
-                        break;
-                    }
-                    Discovery::Successor {
-                        row: parent,
-                        emission,
-                    } => {
-                        let step = history
-                            .rows
-                            .get(parent)
-                            .and_then(|r| r.emissions.get(emission))
-                            .ok_or_else(broken)?;
-                        states.push(step.candidate.state.clone());
-                        steps.push(&step.occurrence);
-                        row = parent;
-                    }
-                }
-            }
-            states.reverse();
-            steps.reverse();
-            let pruned = match fate {
-                Fate::Kept => {
-                    states.push(failing.candidate.state.clone());
-                    steps.push(&failing.occurrence);
-                    None
-                }
-                Fate::Pruned => Some((&failing.occurrence, failing.candidate.state.clone())),
-                // a seen state was checked when it was first found
-                Fate::Seen => return Err(broken()),
-            };
-            Ok(Some(InvariantOverflow {
-                which,
-                reason: *reason,
-                path: report::OverflowPath {
-                    states,
-                    steps,
-                    pruned,
-                },
-            }))
-        }
-        OverflowOutcome::Stop(ExpansionStop {
-            path,
-            failure:
-                ExpansionFault::Check(SuccessorCheck::Invariant {
-                    which,
-                    fate,
-                    predicate: Predicate::EncodingOverflow { reason },
-                }),
-            ..
-        }) => {
-            if !package.matches_slots(claim) {
-                return Err(broken());
-            }
-            let failing = path.last.emissions.last().ok_or_else(broken)?;
-            let mut states = Vec::with_capacity(path.steps.len() + 2);
-            let mut steps = Vec::with_capacity(path.steps.len() + 1);
-            states.push(path.root_state.clone());
-            for step in &path.steps {
-                states.push(step.state.clone());
-                steps.push(&step.occurrence);
-            }
-            let pruned = match fate {
-                Fate::Kept => {
-                    states.push(failing.candidate.state.clone());
-                    steps.push(&failing.occurrence);
-                    None
-                }
-                Fate::Pruned => Some((&failing.occurrence, failing.candidate.state.clone())),
-                // a seen state was checked when it was first found
-                Fate::Seen => return Err(broken()),
-            };
-            Ok(Some(InvariantOverflow {
-                which,
-                reason: *reason,
-                path: report::OverflowPath {
-                    states,
-                    steps,
-                    pruned,
-                },
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// The compiled search's counts where its claim stopped
-fn stats_at(claim: &ExitClaim) -> Result<Stats, Stop> {
-    let ClosingTotals::Bfs(t) = claim.unverified_totals() else {
-        return Err(Stop::Fault(
-            "an encoding overflow claim without totals".into(),
-        ));
-    };
-    let (initial, widest) = claim.history_widths();
-    Ok(Stats {
-        init: Some(InitCount {
-            generated: t.initial,
-            distinct: initial,
-        }),
-        generated: t.generated,
-        distinct: t.distinct,
-        depth: t.diameter,
-        queue: t.queue,
-        widest_level: widest,
-        workers: None,
-        dispatch: claim.dispatch(),
-        seconds: 0.0,
-    })
 }
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stop::StopExtras;
-pub(crate) use stop::{OverflowPath, fork_overflow, overflow, uncompiled, usage};
+pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, uncompiled, usage};
 use transcript::OrderedTranscript;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_gen::pipeline::CompiledPackage;
