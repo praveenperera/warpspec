@@ -274,7 +274,7 @@ pub(super) struct Answer {
     pub(super) legacy: Option<LegacyReport>,
     pub(super) verdict: WarpspecResult,
     pub(super) exit_code: i32,
-    /// The backend it answered on; none only for an error before any backend ran
+    /// The backend it answered on; none only where startup settled the answer
     pub(super) backend: Option<Backend>,
     /// What decided the answer, where a configuration's backend rule turns on it
     pub(super) origin: Origin,
@@ -295,6 +295,9 @@ pub(super) enum Origin {
     Startup,
     /// The check itself, on its backend
     Check,
+    /// A pass over a model with no states to search, such as one that only checks its
+    /// ASSUMEs, settled before a backend ran
+    NoStates,
     /// Init's own evaluation fault (`init_evaluation`) on the interpreter. The compiler
     /// declines a model whose Init fails before the first state, so the interpreter reports
     /// the fault whatever backend was requested (`src/dispatch.rs`)
@@ -341,6 +344,15 @@ pub(super) struct Counts {
 
 /// A corpus model's TLC success agrees with a successful answer with the same totals
 impl Agrees<Answer> for Totals {
+impl Counts {
+    /// A check that found no states
+    pub(super) const ZERO: Self = Self {
+        distinct: 0,
+        generated: 0,
+        depth: 0,
+    };
+}
+
     fn agrees(&self, got: &Answer) -> bool {
         got.verdict == WarpspecResult::Ok && got.totals == *self
     }
@@ -411,6 +423,16 @@ impl Outcome {
                     Origin::Startup => return Some("invalid startup error".into()),
                     Origin::Check if a.backend.is_none() => {
                         return Some(format!("a {:?} answer without its backend", a.verdict));
+                    Origin::NoStates
+                        if a.verdict == WarpspecResult::Ok
+                            && a.totals == Totals::Counts(Counts::ZERO)
+                            && a.witness == Witness::None
+                            && a.backend.is_none()
+                            && policy == CorpusPolicy::Strict =>
+                    {
+                        return None;
+                    }
+                    Origin::NoStates => return Some("invalid pass without states".into()),
                     }
                     Origin::Check => (policy, a.backend),
                     Origin::InitFault
@@ -919,7 +941,7 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
     Ok(oracles)
 }
 
-/// One model's pair of runs in `config`, against TLC's success where the oracle records one:
+/// One pair of `model`'s runs in `config`, against TLC's success where the oracle records one:
 /// whether the candidate is verified evidence, or why the pair fails. A candidate that
 /// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
 /// stop may replace a wrong answer. Without an oracle a candidate may only repeat the

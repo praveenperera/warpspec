@@ -558,7 +558,6 @@ fn answer(
             backend,
         });
     }
-    ensure!(backend.is_some() || startup, "missing search backend");
     let totals = match stats {
         None => Totals::Unreported,
         Some(Stats {
@@ -571,12 +570,18 @@ fn answer(
             depth,
         }),
     };
-    let origin = if backend.is_none() {
-        Origin::Startup
-    } else if backend == Some(Backend::Interp) && report.error["kind"] == "init_evaluation" {
-        Origin::InitFault
-    } else {
-        Origin::Check
+    let origin = match backend {
+        None if startup => Origin::Startup,
+        // only reports from 0.5 on leave out the backend of a pass with nothing to search
+        None if legacy.is_none()
+            && report.result == WarpspecResult::Ok
+            && totals == Totals::Counts(Counts::ZERO) =>
+        {
+            Origin::NoStates
+        }
+        None => bail!("missing search backend"),
+        Some(Backend::Interp) if report.error["kind"] == "init_evaluation" => Origin::InitFault,
+        Some(_) => Origin::Check,
     };
     if let Some(error) = report.error.as_object_mut() {
         error.retain(|key, _| matches!(key.as_str(), "kind" | "invariant" | "exception"));
@@ -887,6 +892,74 @@ mod tests {
         let report = |stem: u64, printed: &str| {
             json!({
                 "tool": "warpspec", "version": "0.5.0", "exit_code": 13, "result": "violation", "backend": "cpu",
+    /// The fields v0.5.0's report of an ASSUME-only model has
+    fn no_states() -> Value {
+        json!({
+            "tool": "warpspec", "version": "0.5.0", "result": "ok", "exit_code": 0,
+            "backend": null, "cpu_backend": null,
+            "stats": {"distinct": 0, "generated": 0, "depth": 0},
+            "stopped_bfs": null, "compiled_bfs": null, "violation": null, "trace": null,
+            "lasso_trace": null, "error": null, "prints": ["<<1, 3, 9, 27>>"],
+        })
+    }
+
+    #[test]
+    fn a_pass_without_states_needs_no_backend_in_any_configuration() {
+        use summaries::Outcome;
+        let run = answer(Side::Candidate, no_states(), Some(0), |_| unreachable!()).unwrap();
+        let Outcome::Answer(got) = run.outcome() else {
+            panic!("an answer")
+        };
+        assert_eq!((got.origin, got.backend), (Origin::NoStates, None));
+        assert_eq!(got.totals, Totals::Counts(Counts::ZERO));
+        let saved = serde_json::to_value(&run).unwrap();
+        let restored: corpus::Run = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.outcome(), run.outcome());
+        for config in CorpusConfig::ALL {
+            assert_eq!(
+                run.outcome().inconsistency(config, Side::Candidate),
+                None,
+                "{config:?}"
+            );
+        }
+        // a search that found nothing still names its engine, and is an ordinary check
+        let mut searched = no_states();
+        searched["backend"] = json!("cpu");
+        searched["cpu_backend"] = json!("jit");
+        let run = answer(Side::Candidate, searched, Some(0), |_| unreachable!()).unwrap();
+        assert!(matches!(
+            run.outcome(),
+            Outcome::Answer(a) if a.origin == Origin::Check && a.backend == Some(Backend::Jit)
+        ));
+    }
+
+    #[test]
+    fn a_pass_that_explored_states_needs_its_backend() {
+        let refused = |raw: Value, exit: i32| {
+            answer(Side::Baseline, raw, Some(exit), |_| unreachable!())
+                .err()
+                .expect("no backend")
+                .to_string()
+        };
+        for field in ["distinct", "generated", "depth"] {
+            let mut raw = no_states();
+            raw["stats"][field] = json!(1);
+            assert_eq!(refused(raw, 0), "missing search backend", "{field}");
+        }
+        let mut uncounted = no_states();
+        uncounted["stats"] = Value::Null;
+        assert_eq!(refused(uncounted, 0), "missing search backend");
+        let mut old = no_states();
+        old["version"] = json!("0.4.0");
+        assert_eq!(refused(old, 0), "missing search backend");
+        for (result, exit) in [("violation", 12), ("deadlock", 11), ("error", 75)] {
+            let mut raw = no_states();
+            raw["result"] = json!(result);
+            raw["exit_code"] = json!(exit);
+            assert_eq!(refused(raw, exit), "missing search backend", "{result}");
+        }
+    }
+
                 "cpu_backend": "jit", "stats": {"distinct": 2, "generated": 3, "depth": 1},
                 "violation": {"kind": "temporal", "property": "P", "lasso": {"stem": stem, "cycle": 1}},
                 "trace": null, "lasso_trace": [{"tla": {"x": "1"}}], "error": null,

@@ -2633,6 +2633,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_pass_without_states_can_omit_the_backend() {
+        const STONES: &str = "specifications/Stones/Stones.cfg";
+        let no_states = |v: &mut Value, config: &str, cfg: &str| {
+            let answer = &mut corpus_run(v, config, cfg, "candidate")["answer"];
+            answer["backend"] = Value::Null;
+            answer["origin"] = json!("no_states");
+        };
+        for config in ["default", "jit", "cpu", "cpu_jit"] {
+            let mut v = good();
+            no_states(&mut v, config, STONES);
+            assert_eq!(violations(&v), [], "{config}");
+            // as an ordinary check, even one without states, it must name its engine
+            corpus_run(&mut v, config, STONES, "candidate")["answer"]["origin"] = json!("check");
+            assert!(one_invalid(&v), "{config}");
+            // a model with states cannot claim to have had none to search
+            let mut v = good();
+            no_states(&mut v, config, PAXOS);
+            assert!(one_invalid(&v), "{config}");
+            corpus_run(&mut v, config, PAXOS, "candidate")["answer"]["totals"]["counts"] =
+                json!({"distinct":0,"generated":0,"depth":0});
+            assert!(one_invalid(&v), "{config}");
+            for (field, bad) in [
+                ("backend", json!("jit")),
+                ("totals", json!("unreported")),
+                ("verdict", json!("error")),
+                (
+                    "totals",
+                    json!({"counts":{"distinct":0,"generated":1,"depth":0}}),
+                ),
+                (
+                    "witness",
+                    json!({"trace":{"sha256":"c".repeat(64),"check":"confirmed"}}),
+                ),
+            ] {
+                let mut v = good();
+                no_states(&mut v, config, STONES);
+                corpus_run(&mut v, config, STONES, "candidate")["answer"][field] = bad.clone();
+                assert!(one_invalid(&v), "{config} {field} {bad}");
+            }
+        }
+    }
+
+    #[test]
     fn every_corpus_config_records_its_requested_and_actual_backend() {
         for (config, backend, ok) in [
             ("default", "metal", true),
