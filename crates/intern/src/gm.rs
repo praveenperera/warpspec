@@ -957,7 +957,7 @@ mod tests {
         assert!(okay);
         assert_eq!(card(a, s), (2, true));
         assert_eq!(mem(a, seven, s), (true, true));
-        let bytes = m.export();
+        let bytes = m.checkpoint().unwrap().to_bytes();
         let restored = model();
         restored.install(&bytes).unwrap();
         assert_eq!(restored.get().rt_fmt_tlc(h(s)), "{3, 7}");

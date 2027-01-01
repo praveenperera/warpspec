@@ -92,9 +92,10 @@ impl CompiledArena {
         self.model.get()
     }
 
-    /// The arena's contents, for a checkpoint
+    /// The arena's bytes as they are, for a runner whose boundary passes bytes and reads
+    /// [`CompiledArena::unanswered`] after them. Whoever installs them checks them
     pub fn export(&self) -> Vec<u8> {
-        self.model.export()
+        self.get().export_arena().to_bytes()
     }
 
     /// The arena's contents for another run of the model, refused where the arena never held
@@ -827,7 +828,7 @@ mod tests {
         };
         let source = CompiledArena::with_config(seed.clone(), config);
         assert_eq!(source.int(8), (5, true));
-        let bytes = source.export();
+        let bytes = source.checkpoint().unwrap().to_bytes();
         for wrong in [
             Seed {
                 steps: vec![1, 4, 8],
@@ -880,7 +881,7 @@ mod tests {
             ));
         }
         target.try_install(&bytes).unwrap();
-        assert_eq!(target.export(), bytes);
+        assert_eq!(target.checkpoint().unwrap().to_bytes(), bytes);
         assert_eq!(target.get_int(5), (8, true));
         assert_eq!(target.try_install(&bytes), Err(RestoreError::InUse));
     }

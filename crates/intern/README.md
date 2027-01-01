@@ -29,7 +29,11 @@ image. `Model::install` restores a snapshot before the run first uses its arena.
 
 `SeedImage::check` compares the seed, the order of TLC's names and the table layout, and
 `SeedMismatch` says which differs. `install` then replays the seed and requires the snapshot to
-extend it without renumbering an entry. `Model::export` writes the arena without these checks.
+extend it without renumbering an entry.
+
+`CompiledArena::export` writes the bytes without these checks, for the byte tables of the
+generated runner and the Cranelift JIT. Their reader in `crates/host`,
+`InternHooks::checkpoint`, asks for unanswered operations after the copy.
 
 ## Counters
 
