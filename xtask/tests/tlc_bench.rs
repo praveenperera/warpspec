@@ -418,6 +418,7 @@ echo "warning on stderr" >&2
         "Counted.tla\nCompose.tla\nCompose.tla\nSlow.tla\n"
     );
 }
+
 /// A small corpus covering EXTENDS through an ancestor directory, nested comments, CRLF line
 /// ends, liveness properties, cfg overrides and an unreadable model
 fn scan_examples_fixture(sb: &Sandbox) -> PathBuf {

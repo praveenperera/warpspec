@@ -2,6 +2,8 @@
 //! the request goes in through the environment, the storage flags on the command line, and the
 //! claim is decoded against the request it answers
 
+#![allow(dead_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 

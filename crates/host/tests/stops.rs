@@ -65,7 +65,7 @@ fn no_deadlock_runs_on_in_every_search() {
     assert_eq!(stop.failure, ExpansionFault::Deadlock);
     let whole = dfid.no_deadlock().run();
     let SearchExit::Dfid(DfidExit::Finished { completion, counts, .. }) = whole.claim.outcome() else { panic!("{whole:?}") };
-    assert_eq!((*completion, counts.distinct), (Completion::Exhausted, 13));
+    assert_eq!((completion, counts.distinct), (&Completion::Exhausted, 13));
 }
 
 #[test]
