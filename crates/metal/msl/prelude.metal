@@ -5,9 +5,35 @@ using namespace metal;
 
 typedef array<ulong, WS_W> State;
 
+/// The error bit of a state or key the model could not encode
+constant uint ERR_ENCODING = 4;
 /// The invariant code of a state whose fingerprint or invariants trapped. It names no
 /// invariant, so the host refuses it wherever it reads one
 constant uint WS_INV_TRAPPED = 536870912;
+
+// the model's, compiled after this file; bfs.metal has their contracts
+inline bool fingerprint(thread const State& s, thread ulong& key);
+inline uint invariants_hold(thread const State& s);
+
+// `fingerprint` returns false when evaluating the key trapped, and then `key` is not the
+// state's: looked up or inserted, it could be another state's and drop this one unchecked. No
+// kernel calls `fingerprint` itself, so every trapped key goes one of these two ways
+
+/// The key a kernel looks up or inserts. False, with ERR_ENCODING in `err`, for a state that has
+/// none, which the kernel must neither look up nor store
+inline bool ws_key(thread const State& s, thread ulong& key, thread uint& err) {
+    if (fingerprint(s, key)) {
+        return true;
+    }
+    err |= ERR_ENCODING;
+    return false;
+}
+
+/// The key and invariant code of a state the host reads back. WS_INV_TRAPPED stands for a
+/// trapped key, and the host refuses it before it reads `key`
+inline uint ws_key_and_code(thread const State& s, thread ulong& key) {
+    return fingerprint(s, key) ? invariants_hold(s) : WS_INV_TRAPPED;
+}
 
 // two's-complement wrapping arithmetic: signed overflow is undefined in MSL, as in C++, so
 // signed operations go through ulong

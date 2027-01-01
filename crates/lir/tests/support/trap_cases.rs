@@ -20,6 +20,7 @@ pub struct Call {
 const U64: Ty = Ty::Int(Int::U64);
 const LEN: u64 = 3;
 const DIVISIONS: [&str; 4] = ["div", "rem", "div_euclid", "rem_euclid"];
+const SHIFTS: [&str; 2] = ["shl", "shr"];
 const INTS: [Int; 10] = [
     Int::I8,
     Int::I16,
@@ -45,6 +46,7 @@ pub fn calls() -> Vec<Call> {
     for t in INTS {
         indices(t, &mut out);
         divisions(t, &mut out);
+        shifts(t, &mut out);
     }
     let mut call = |func: &str, a: u64, b: u64, want: Option<u64>| {
         out.push(Call {
@@ -71,6 +73,13 @@ pub fn calls() -> Vec<Call> {
     call("lit_div_neg_one", 5, 0, Some(neg(-5)));
     call("lit_div_neg_one", i8_min, 0, None);
     call("lit_read_last", 6, 0, Some(33));
+    // a literal amount past the width is masked to it
+    call("lit_shl_wide", 3, 0, Some(6));
+    call("lit_shr_wide", i8_min, 0, Some(neg(-64)));
+    for (a, b, want) in [(6, 2, Some(36)), (6, 0, None), (1, 3, None)] {
+        call("two_checks", a, b, want);
+    }
+    call("both_checks_fail", 3, 0, None);
     // each traps only where its branch is taken
     for f in ["lit_div_zero", "lit_read_past", "lit_write_negative"] {
         call(f, 0, 0, Some(5));
@@ -202,6 +211,52 @@ fn divisions(t: Int, out: &mut Vec<Call>) {
     }
 }
 
+macro_rules! native_shift {
+    ($t:ident, $x:expr, $op:expr, $n:expr) => {{
+        let x = $x as $t;
+        match $op {
+            "shl" => x.wrapping_shl($n),
+            _ => x.wrapping_shr($n),
+        }
+        .into()
+    }};
+}
+
+/// Shifts by a u64 of any size, of which only the bits below the width count
+fn shifts(t: Int, out: &mut Vec<Call>) {
+    let wide = t.bits() == 128;
+    let width = u64::from(t.bits());
+    for op in SHIFTS {
+        for a in [0x85u64, (-3i64) as u64] {
+            for n in [0, 1, width - 1, width, width + 1, 1 << 32 | 1, u64::MAX] {
+                let x = if wide { i128::from(a) << 64 } else { a.into() };
+                let by = n as u32;
+                let v: i128 = match t {
+                    Int::I8 => native_shift!(i8, x, op, by),
+                    Int::I16 => native_shift!(i16, x, op, by),
+                    Int::I32 => native_shift!(i32, x, op, by),
+                    Int::I64 => native_shift!(i64, x, op, by),
+                    Int::I128 => native_shift!(i128, x, op, by),
+                    Int::U8 => native_shift!(u8, x, op, by),
+                    Int::U16 => native_shift!(u16, x, op, by),
+                    Int::U32 => native_shift!(u32, x, op, by),
+                    Int::U64 => native_shift!(u64, x, op, by),
+                    Int::U128 => match op {
+                        "shl" => (x as u128).wrapping_shl(by) as i128,
+                        _ => (x as u128).wrapping_shr(by) as i128,
+                    },
+                };
+                let want = if wide {
+                    v as u64 ^ (v >> 64) as u64
+                } else {
+                    v as u64
+                };
+                push(out, format!("{op}_{}", t.rust_name()), a, n, Some(want));
+            }
+        }
+    }
+}
+
 fn divide(op: &str, x: V, y: V) -> BuildResult<V> {
     match op {
         "div" => x.div_trunc(y),
@@ -237,6 +292,16 @@ fn operand(t: Int, a: V, b: V) -> BuildResult<V> {
     } else {
         i.cast(Int::U64)
     }
+}
+
+/// Returns `v`, of type `t`, as a word: a 128-bit one's two words together
+fn ret_words(f: &mut BlockBuilder<'_, '_>, t: Int, v: V) -> BuildResult<()> {
+    if t.bits() < 128 {
+        return f.ret(v.cast(Int::U64)?);
+    }
+    let v = f.let_val("v", v)?.get();
+    let hi = v.clone().shift_right(V::u32(64))?.cast(Int::U64)?;
+    f.ret(v.cast(Int::U64)?.bit_xor(hi)?)
 }
 
 fn array(
@@ -303,12 +368,7 @@ fn add(m: &mut ModuleBuilder) {
                 }
                 let y = b.cast(Int::I64)?.cast(t)?;
                 let v = divide(op, x, y)?;
-                if !wide {
-                    return f.ret(v.cast(Int::U64)?);
-                }
-                let v = f.let_val("v", v)?.get();
-                let hi = v.clone().shift_right(V::u32(64))?.cast(Int::U64)?;
-                f.ret(v.cast(Int::U64)?.bit_xor(hi)?)
+                ret_words(f, t, v)
             });
         }
         if t.signed() {
@@ -322,6 +382,19 @@ fn add(m: &mut ModuleBuilder) {
                     v = v.shift_right(V::u32(64))?;
                 }
                 f.ret(v.cast(Int::U64)?)
+            });
+        }
+        for op in SHIFTS {
+            function(m, &format!("{op}_{n}"), |f, a, b| {
+                let mut x = a.cast(t)?;
+                if t.bits() == 128 {
+                    x = x.shift_left(V::u32(64))?;
+                }
+                let v = match op {
+                    "shl" => x.shift_left(b)?,
+                    _ => x.shift_right(b)?,
+                };
+                ret_words(f, t, v)
             });
         }
     }
@@ -360,6 +433,25 @@ fn add(m: &mut ModuleBuilder) {
         f.ret(arr.get().index(V::u64(2))?)
     });
     // `retype` gives these the literals the builder refuses
+    for (name, left) in [("lit_shl_wide", true), ("lit_shr_wide", false)] {
+        function(m, name, |f, a, _| {
+            let (x, by) = (a.cast(Int::I8)?, V::u32(0));
+            let v = if left {
+                x.shift_left(by)?
+            } else {
+                x.shift_right(by)?
+            };
+            f.ret(v.cast(Int::U64)?)
+        });
+    }
+    // the left operand indexes and the right divides
+    for (name, same) in [("two_checks", true), ("both_checks_fail", false)] {
+        function(m, name, |f, a, b| {
+            let arr = array(f, [11, 22, 33])?;
+            let at = if same { b.clone() } else { a.clone() };
+            f.ret(arr.get().index(at)?.wrapping_add(a.div_trunc(b)?)?)
+        });
+    }
     function(m, "lit_div_zero", |f, a, _| {
         f.if_then(a.clone().ne(zero())?, |f| f.ret(a.div_trunc(V::u64(1))?))?;
         f.ret(V::u64(5))
@@ -423,6 +515,18 @@ fn add(m: &mut ModuleBuilder) {
 /// `lit_*` functions their literals
 fn retype(m: &mut Module) {
     for f in &mut m.funcs {
+        if let "lit_shl_wide" | "lit_shr_wide" = f.name.as_str() {
+            let Some(Stmt::Return(Some(Expr {
+                kind: ExprKind::Cast(shift),
+                ..
+            }))) = f.body.stmts.last_mut()
+            else {
+                panic!("an unexpected shift");
+            };
+            // 1 past a multiple of the 8-bit width
+            value_index(shift, Some((Int::U32, 17)));
+            continue;
+        }
         let past = match f.name.as_str() {
             "lit_div_zero" => Some((Int::U64, 0)),
             "lit_read_last" => Some((Int::U128, 2)),

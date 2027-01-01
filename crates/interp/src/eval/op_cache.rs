@@ -205,3 +205,76 @@ impl SubstMemo {
             .filter(|kept| kept.seen.iter().flatten().all(value::can_reuse));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::capability::{Recorded, grant};
+    use crate::error::R;
+    use crate::eval::context::{Ctx, St};
+    use crate::eval::{Machine, stack_for};
+    use crate::load::{LoadMode, Options, Program, load};
+    use crate::value::Value;
+
+    /// A program whose invariant reads the definition `D`, whose body is `body`. `D` reads one
+    /// of two variables, as the load plans no memo for a definition that reads every one
+    fn program(name: &str, body: &str) -> Program {
+        let dir =
+            std::env::temp_dir().join(format!("warpspec-op-cache-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a spec directory");
+        let (spec, cfg) = (dir.join("M.tla"), dir.join("M.cfg"));
+        let text = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nD == {body}\nInv == Cardinality(D) = 2\n====\n"
+        );
+        std::fs::write(&spec, text).expect("a spec");
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("a cfg");
+        let prog = load(&spec, &cfg, &Options::default(), LoadMode::Finalized).expect("loads");
+        std::fs::remove_dir_all(&dir).expect("remove the spec directory");
+        prog
+    }
+
+    fn machine(prog: &Program) -> Machine<'_> {
+        Machine::with_limits(
+            prog,
+            grant(Recorded::default()),
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        )
+    }
+
+    /// What the invariant is where `x` is this, and the steps finding it took
+    fn evaluated(m: &Machine<'_>, x: i64) -> (R<Value>, u32) {
+        let state = [Value::Int(x), Value::Int(0)];
+        let before = m.limits.ticks.get();
+        let cx = Ctx::succ(None, St::Full(&state));
+        let value = m.eval(&m.prog.plan.invariants[0].1, &None, &cx);
+        (value, m.limits.ticks.get() - before)
+    }
+
+    #[test]
+    fn a_definition_that_failed_is_evaluated_again() {
+        let prog = program("failed", r"{k \in 1..40 : k \div x > 19}");
+        assert!(prog.caches.iter().any(|cache| cache.state_memo.is_some()));
+        let m = machine(&prog);
+        let (first, steps) = evaluated(&m, 0);
+        let (again, repeated) = evaluated(&m, 0);
+        assert!(first.is_err() && again.is_err());
+        assert!(steps > 0 && repeated >= steps, "{steps} then {repeated}");
+
+        let (held, steps) = evaluated(&m, 2);
+        let (kept, repeated) = evaluated(&m, 2);
+        assert_eq!((held.unwrap(), kept.unwrap()), (Value::FALSE, Value::FALSE));
+        assert!(repeated < steps, "{steps} then {repeated}");
+    }
+
+    #[test]
+    fn a_definition_that_prints_prints_at_each_use() {
+        let prog = program("prints", r"{k \in 1..2 : PrintT(k) /\ x = x}");
+        let m = machine(&prog);
+        for uses in 1..=3 {
+            assert_eq!(evaluated(&m, 0).0.unwrap(), Value::TRUE);
+            assert_eq!(m.output.prints.len(), 2 * uses);
+        }
+    }
+}

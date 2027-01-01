@@ -28,7 +28,8 @@ use warpspec_value::canon::{
 };
 
 use crate::arena::{
-    ArenaConfig, InternArena, NameOrder, Named, STR_SHARD_BITS, hash_bytes, hash_str,
+    ArenaConfig, InternArena, MAX_SHARD_BITS, NameOrder, Named, STR_SHARD_BITS, hash_bytes,
+    hash_str,
 };
 use crate::canon::node_of;
 use crate::error::RtError;
@@ -51,7 +52,8 @@ impl SeedIdentity {
 /// Why a compiled model cannot install a checkpoint
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreError {
-    /// The seed, table layout or seeded entries differ from the model
+    /// The seed or table layout differs from the model, as
+    /// [`SeedImage::check`](crate::SeedImage::check) tells apart, or the seeded entries do
     IdentityMismatch,
     /// The checkpoint is malformed
     Invalid(SnapshotError),
@@ -201,7 +203,7 @@ impl InternArena {
     /// names as `order` does: the order of the arena the snapshot was taken from, which its
     /// sets and records are sorted in
     pub fn import_arena(snap: &Snapshot, order: NameOrder) -> Result<InternArena, SnapshotError> {
-        if snap.config.shard_bits > 16 {
+        if snap.config.shard_bits > MAX_SHARD_BITS {
             return Err(bad("more than 2^16 shards"));
         }
         let mut a = InternArena::empty(snap.config);
@@ -624,20 +626,19 @@ impl<'a> In<'a> {
 }
 
 impl Snapshot {
-    /// A checkpoint can extend each seeded shard but cannot renumber any entry
-    pub(crate) fn check_seed(&self, fresh: &Snapshot) -> Result<(), RestoreError> {
+    /// The seed of the compiled model the arena was of, or none
+    pub(crate) fn seed(&self) -> Option<&SeedIdentity> {
+        self.seed.as_deref()
+    }
+
+    /// Whether the snapshot adds to what `fresh` holds and renumbers none of it
+    pub(crate) fn extends(&self, fresh: &Snapshot) -> bool {
         fn extends<T: PartialEq>(actual: &[Vec<T>], seed: &[Vec<T>]) -> bool {
             actual.len() == seed.len() && actual.iter().zip(seed).all(|(a, b)| a.starts_with(b))
         }
-        if self.config != fresh.config
-            || self.seed != fresh.seed
-            || !self.models.starts_with(&fresh.models)
-            || !extends(&self.strs, &fresh.strs)
-            || !extends(&self.vals, &fresh.vals)
-        {
-            return Err(RestoreError::IdentityMismatch);
-        }
-        Ok(())
+        self.models.starts_with(&fresh.models)
+            && extends(&self.strs, &fresh.strs)
+            && extends(&self.vals, &fresh.vals)
     }
 
     /// The snapshot as bytes: a magic number and version, the tables, little-endian, and a

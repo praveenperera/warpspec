@@ -3751,3 +3751,30 @@ fn init_fails_where_an_entry_it_does_not_select_fails() {
         every_run_ends(what, (&tla, cfg, &[]), want, refused);
     }
 }
+
+#[test]
+fn a_single_product_bound_consumes_the_entire_update_key() {
+    let dir = tempfile::tempdir().unwrap();
+    check_all_modes(
+        dir.path(),
+        "WholeKey",
+        r"---- MODULE WholeKey ----
+EXTENDS Naturals
+VARIABLE f
+Keys == (1..2) \X (1..2) \X (1..2)
+Init == f = [t \in Keys |-> FALSE]
+Toggle == /\ f[<<1,2,1>>] \in BOOLEAN
+          /\ f' = [f EXCEPT ![<<1,2,1>>] = ~@]
+Next == Toggle
+Inv == ENABLED Toggle
+====",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 3, 2), "{at}: {v}");
+            assert!(v["trace"].is_null(), "{at}: {v}");
+            assert_eq!(v["prints"], json!([]), "{at}: {v}");
+        },
+    );
+}

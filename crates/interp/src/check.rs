@@ -26,7 +26,7 @@ use std::time::Instant;
 use crate::eval::Machine;
 use crate::finalize::{Finalized, Finalizers, finish_search};
 use crate::load::Program;
-use crate::startup::{Begun, run_startup};
+use crate::startup::{Begun, StartupMode, run_startup};
 use crate::value::Cutoff;
 
 pub use crate::memory::MemoryLimit;
@@ -172,7 +172,7 @@ fn run_with<'a, F: FnMut(Progress)>(
             finalized,
         ))
     };
-    let started = match run_startup(m, notes)? {
+    let started = match run_startup(m, StartupMode::Search, notes)? {
         Begun::Searching(started) => *started,
         Begun::Settled {
             verdict,

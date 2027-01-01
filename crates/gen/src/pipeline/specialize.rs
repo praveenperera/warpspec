@@ -472,6 +472,28 @@ pub(crate) struct Doubt {
 }
 
 impl Doubt {
+    fn failed_guard(trap: TrapReason, label: &str, expr: Option<ExprId>) -> Self {
+        let why = label.to_owned();
+        let reason = match trap {
+            TrapReason::Capacity
+            | TrapReason::OutsideUniverse
+            | TrapReason::IntervalRoom
+            | TrapReason::RecursionDepth => DeclineReason::LayoutLimit { var: None, why },
+            TrapReason::MixedKinds | TrapReason::SetOrder => DeclineReason::IdentitySensitive {
+                op: None,
+                expr,
+                why,
+            },
+            TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
+                DeclineReason::UnsupportedFeature { why }
+            }
+        };
+        Self {
+            trap: Some((trap, expr)),
+            reason,
+        }
+    }
+
     /// Whether deferring this decision could change which operand error comes first
     fn needs_order(&self) -> bool {
         self.trap
@@ -804,9 +826,7 @@ pub(crate) struct Spec<'a> {
     names: Vec<Vec<env::Named>>,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
-    /// How many members the sets built on the current path may have listed in all, which
-    /// bounds the repeats any one of them lists
-    entries: u64,
+    entries: entries::LazyListings,
     /// The effects the target grants, from the input's request
     effects: EffectGrant,
     b: CoreBuilder,
@@ -1113,7 +1133,7 @@ impl<'a> Spec<'a> {
             joined: 0,
             kept_domains: kept_domains(input),
             levels: Vec::new(),
-            entries: 0,
+            entries: entries::LazyListings::default(),
             guards: 0,
             order: OperandOrder::OnDemand,
             target: FunctionTarget::Reduce,
@@ -1169,20 +1189,19 @@ impl<'a> Spec<'a> {
             return false;
         }
         match mode {
-            Mode::Next | Mode::Step => true,
-            Mode::State => {
+            Mode::Next | Mode::Step | Mode::Edge => true,
+            Mode::Witness if self.phase == EffectPhase::Successor => true,
+            Mode::Witness if self.phase != EffectPhase::State => false,
+            Mode::State | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
-                checks.constraints.is_empty() && checks.action_constraints.is_empty()
+                self.raising == Raising::Liveness
+                    || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
             }
-            // an ENABLED can sit in Init, a constraint or a prime
             Mode::Init
-            | Mode::Witness
             | Mode::WitnessPrime
             | Mode::View
             | Mode::Candidate
             | Mode::Primed
-            | Mode::Atom
-            | Mode::Edge
             | Mode::Post => false,
         }
     }
@@ -1765,7 +1784,15 @@ impl<'a> Spec<'a> {
             Halt::Decline(Doubt {
                 trap: Some((reason, expr)),
                 reason: why,
-            }) if self.guards > 0 => Ok(Fails::Raise(self.trap(reason, why.to_string(), expr))),
+            }) if self.guards > 0 => {
+                let label = match why {
+                    DeclineReason::UnsupportedFeature { why }
+                    | DeclineReason::LayoutLimit { why, .. }
+                    | DeclineReason::IdentitySensitive { why, .. } => why,
+                    other => other.to_string(),
+                };
+                Ok(Fails::Raise(self.trap(reason, label, expr)))
+            }
             h @ (Halt::Decline(_) | Halt::Halted(_)) => Err(h),
         }
     }
@@ -1785,17 +1812,7 @@ impl<'a> Spec<'a> {
     ) -> R<()> {
         match static_bool(&ok) {
             Some(true) => Ok(()),
-            Some(false) if reason == TrapReason::Unsupported => unsupported(label),
-            Some(false) => Err(Halt::Decline(Doubt::new(
-                reason,
-                DeclineReason::ResourceLimit {
-                    expr,
-                    stop: ResourceStop::TooLarge {
-                        what: "a value past its register",
-                        size: u64::MAX,
-                    },
-                },
-            ))),
+            Some(false) => Err(Halt::Decline(Doubt::failed_guard(reason, label, expr))),
             None => {
                 let site = self.trap(reason, label.into(), expr);
                 self.b.check(ok, site);
@@ -1902,17 +1919,11 @@ impl<'a> Spec<'a> {
         warpspec_value::value_vec_limit(self.input.config.max_set_size)
     }
 
-    /// Counts `n` members listed to build the set at `expr`, or stops where TLC may raise its
-    /// `-maxSetSize` error growing it. The count runs over the whole path, so it covers the
-    /// repeats a set TLC keeps lazily lists
-    fn lists(&mut self, n: Option<u64>, expr: Option<ExprId>) -> R<()> {
+    /// TLC checks the capacity of each growing ValueVec independently.
+    fn lists(&self, entries: Option<u64>, expr: Option<ExprId>) -> R<()> {
         let limit = self.vector_limit();
-        let entries = n.and_then(|n| self.entries.checked_add(n));
         match entries {
-            Some(n) if n <= limit => {
-                self.entries = n;
-                Ok(())
-            }
+            Some(n) if n <= limit => Ok(()),
             Some(_) | None => Err(DeclineReason::UnboundedSet {
                 expr,
                 entries,
@@ -2059,6 +2070,23 @@ mod tests {
     use super::*;
     use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, schema};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    #[test]
+    fn failed_guards_preserve_their_cause_and_site() {
+        let node = Expr::new(ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)));
+        let at = Some(node.id());
+        let mixed = Doubt::failed_guard(TrapReason::MixedKinds, "unlike keys", at);
+        assert_eq!(mixed.trap, Some((TrapReason::MixedKinds, at)));
+        assert!(mixed.needs_order());
+        assert!(matches!(mixed.reason,
+            DeclineReason::IdentitySensitive { expr, why, .. } if expr == at && why == "unlike keys"
+        ));
+        let capacity = Doubt::failed_guard(TrapReason::IntervalRoom, "interval length", at);
+        assert_eq!(capacity.trap, Some((TrapReason::IntervalRoom, at)));
+        assert!(matches!(capacity.reason,
+            DeclineReason::LayoutLimit { why, .. } if why == "interval length"
+        ));
+    }
 
     #[test]
     fn a_discarded_outer_trial_undoes_inner_register_reads_and_writes() {

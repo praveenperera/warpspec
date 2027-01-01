@@ -134,6 +134,8 @@ fn stopped_progress_is_not_a_final_count() {
         request(Search::Bfs),
         SearchExit::Stopped(EngineStop {
             reason: Stop::Refusal {
+                trap: None,
+                stage: None,
                 reason: "missing occurrence".to_owned().try_into().unwrap(),
             },
             progress: Progress::InitPrefix(InitPrefix {

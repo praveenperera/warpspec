@@ -539,6 +539,8 @@ enum Asked {
     Built,
     /// The value itself is no unconverted function, whatever its parts are
     Graph,
+    /// Built or a single ordinary bound with a reducible domain or reducible product factors.
+    WholeKey,
     /// TLC holds every sequence in it as a tuple, which a tuple of names binds, and none as a
     /// function on `1..n`, which it refuses to bind
     Tuples,
@@ -565,6 +567,7 @@ pub(crate) struct VarForms<T = Holders> {
     keyed: T,
     built: T,
     graph: T,
+    whole_key: T,
     tuples: T,
     listed: T,
     records: T,
@@ -582,6 +585,7 @@ impl<T> VarForms<T> {
             keyed: f(Asked::Keyed),
             built: f(Asked::Built),
             graph: f(Asked::Graph),
+            whole_key: f(Asked::WholeKey),
             tuples: f(Asked::Tuples),
             listed: f(Asked::Listed),
             records: f(Asked::Records),
@@ -599,6 +603,7 @@ impl<T> VarForms<T> {
             Asked::Keyed => &self.keyed,
             Asked::Built => &self.built,
             Asked::Graph => &self.graph,
+            Asked::WholeKey => &self.whole_key,
             Asked::Tuples => &self.tuples,
             Asked::Listed => &self.listed,
             Asked::Records => &self.records,
@@ -678,7 +683,7 @@ impl<'v> FormScope<'v> {
             && !matches!(self.slots, Slots::Primed(_))
             && matches!(
                 asked,
-                Asked::Built | Asked::Graph | Asked::Unique | Asked::FewRepeats
+                Asked::Built | Asked::Graph | Asked::WholeKey | Asked::Unique | Asked::FewRepeats
             )
         {
             return true;
@@ -690,6 +695,24 @@ impl<'v> FormScope<'v> {
                 witness.assigned_form(v).is_some_and(|form| *form.of(asked))
             }
         }
+    }
+
+    pub(crate) fn takes_whole_key<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::WholeKey).settled(e, frames, DEPTH)
+    }
+
+    pub(crate) fn updates_whole_key<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        update: ExceptUpdate<'a>,
+        frames: &F,
+    ) -> bool {
+        self.takes_whole_key(input, update.base, frames)
     }
 
     pub(crate) fn unique_entries<'a, F: ShapeFrames<'a>>(
@@ -728,6 +751,45 @@ impl<'v> FormScope<'v> {
         frames: &F,
     ) -> bool {
         Forms::new(input, self, None, Asked::EmptyReduced).settled(e, frames, DEPTH)
+    }
+
+    /// A set map appends every entry to a growing vector. A successful evaluation
+    /// therefore bounds all its copies, even after destructuring a mapped tuple.
+    pub(crate) fn mapped_set<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        slot: LocalSlot,
+        frames: &F,
+    ) -> bool {
+        let Origin::MemberOf(source, outer) = frames.origin(slot) else {
+            return false;
+        };
+        let forms = Forms::new(input, self, None, Asked::EnumSets);
+        let resolve = |mut e: &'a Expr, mut at: F| {
+            for _ in 0..DEPTH {
+                let Some(next) = forms.follow(e, &at) else {
+                    return Some((e, at));
+                };
+                (e, at) = next;
+            }
+            None
+        };
+        let Some((source, outer)) = resolve(source, outer) else {
+            return false;
+        };
+        let ExprKind::SetMap(body, binds) = &source.kind else {
+            return false;
+        };
+        let Some((body, _)) = resolve(body, bound(&outer, binds)) else {
+            return false;
+        };
+        match &body.kind {
+            ExprKind::Tuple(xs) => xs
+                .get(slot.idx as usize)
+                .is_some_and(|x| matches!(x.kind, ExprKind::SetMap(..))),
+            ExprKind::SetMap(..) => true,
+            _ => false,
+        }
     }
 
     /// The form every value of this assignment has, even through a member or subset binding
@@ -1009,7 +1071,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                     && !def.rec_fn
                     && def.rec_dom_owner.is_none()
                     && def.params.len() == args.len()
-                    && def.params.iter().all(|&arity| arity == 0))
+                    && def
+                        .params
+                        .iter()
+                        .zip(args)
+                        .all(|(&arity, arg)| arity == 0 || matches!(arg.kind, ExprKind::Lambda(_))))
                 .then(|| {
                     let inner = match args.is_empty() {
                         true => F::global(),
@@ -2156,6 +2222,9 @@ impl<'a, 'v> Forms<'a, 'v> {
 
     /// A member or subset may be settled even if its enclosing set is lazy
     fn given<F: ShapeFrames<'a>>(&self, given: Given, e: &'a Expr, frames: &F) -> bool {
+        if matches!(given, Given::Part) && matches!(self.asked, Asked::Graph | Asked::WholeKey) {
+            return self.settled_parts(e, frames, DEPTH);
+        }
         if self.settled(e, frames, DEPTH) {
             return true;
         }
@@ -2187,8 +2256,8 @@ impl<'a, 'v> Forms<'a, 'v> {
         let all = |xs: &'a [Expr]| xs.iter().all(&of);
         let tuples = self.asked == Asked::Tuples;
         let built = self.asked == Asked::Built;
-        if self.asked == Asked::Graph {
-            return self.is_graph(e, frames, next);
+        if matches!(self.asked, Asked::Graph | Asked::WholeKey) {
+            return self.receiver(e, frames, next);
         }
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let enum_sets = self.asked == Asked::EnumSets;
@@ -2235,7 +2304,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
                     Asked::Computed | Asked::Keyed => true,
                     // a captured scalar cannot contain a lambda
-                    Asked::Built | Asked::Graph => props.listed,
+                    Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
                     Asked::Tuples => false,
                     Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
@@ -2307,6 +2376,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 | Asked::Computed
                 | Asked::Keyed
                 | Asked::Graph
+                | Asked::WholeKey
                 | Asked::Listed
                 | Asked::Records
                 | Asked::EnumSets => false,
@@ -2345,7 +2415,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Computed | Asked::EnumSets => true,
                     // eager construction uses the actual domain members. A later
                     // application can instead give the body an equal argument
-                    Asked::Graph | Asked::Built => {
+                    Asked::Graph | Asked::WholeKey | Asked::Built => {
                         return self.func_cons_builds(e, binds, frames, next)
                             && binds.iter().all(|b| of(&b.set))
                             && self.settled(body, &bound(frames, binds), next);
@@ -2444,7 +2514,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 // SetToBag lists the members of its set as the domain, with a count of 1
                 B::BagMethod(BagCheck::Set) => match self.asked {
                     Asked::Records => false,
-                    Asked::Graph => true,
+                    Asked::Graph | Asked::WholeKey => true,
                     Asked::Tuples => self.no_sequence(&args[0]) && of(&args[0]),
                     Asked::Unique
                     | Asked::FewRepeats
@@ -2516,7 +2586,22 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    fn is_graph<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, next: u32) -> bool {
+    fn plain_domain<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.plain_domain(body, &inner, next);
+        }
+        match &e.kind {
+            ExprKind::Product(xs) => xs
+                .iter()
+                .all(|x| self.class(x, frames, next).reduces() == Some(true)),
+            _ => self.class(e, frames, next).reduces() == Some(true),
+        }
+    }
+
+    fn receiver<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, next: u32) -> bool {
         use BuiltinId as B;
         let of = |x: &'a Expr| self.settled(x, frames, next);
         match &e.kind {
@@ -2529,7 +2614,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Case(arms, other) => {
                 arms.iter().all(|(_, x)| of(x)) && other.as_deref().is_none_or(of)
             }
-            ExprKind::FuncCons(binds, _) => self.func_cons_builds(e, binds, frames, next),
+            ExprKind::FuncCons(binds, _) => {
+                (self.asked == Asked::WholeKey
+                    && matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && self.plain_domain(&b.set, frames, next)))
+                    || self.func_cons_builds(e, binds, frames, next)
+            }
             ExprKind::Var(v) => self.vars.holds(*v, false, self.asked),
             ExprKind::Primed(v) => self.vars.holds(*v, true, self.asked),
             ExprKind::Fresh(f) => {
@@ -2847,6 +2936,7 @@ struct Scan<'a, 'r> {
     input: &'a CompilerInput<'a>,
     init: bool,
     sites: Vec<(VarId, Given, &'a Expr, Scope<'a>)>,
+    writes: Vec<FormalWrite<'a>>,
     /// What each call gives a parameter
     passed: Vec<((ExprId, u32), &'a Expr, Scope<'a>)>,
     /// Parameters given values the scan cannot see
@@ -2864,6 +2954,13 @@ struct Scan<'a, 'r> {
     seen: Vec<bool>,
 }
 
+struct FormalWrite<'a> {
+    parameter: (ExprId, u32),
+    given: Given,
+    value: &'a Expr,
+    scope: Scope<'a>,
+}
+
 /// What the assignments of the search say of each variable
 pub(super) fn variables<'a>(
     input: &'a CompilerInput<'a>,
@@ -2876,6 +2973,7 @@ pub(super) fn variables<'a>(
         recursion,
         init: true,
         sites: Vec::new(),
+        writes: Vec::new(),
         passed: Vec::new(),
         hidden: HashSet::new(),
         bodies: Vec::new(),
@@ -2902,6 +3000,7 @@ pub(super) fn variables<'a>(
         });
         scan.visit(a.root.expr, &scope);
     }
+    scan.resolve_writes();
     if scan.indirect {
         (scan.named.iter()).for_each(|v| scan.escaped[v.index()] = true);
     }
@@ -3101,7 +3200,7 @@ impl<'a> Forms<'a, '_> {
             return self.through_alias(e, body, frames, |s| s.settled_parts(body, &inner, next));
         }
         let of = |x: &'a Expr| self.settled_parts(x, frames, next);
-        if self.asked == Asked::Graph
+        if matches!(self.asked, Asked::Graph | Asked::WholeKey)
             && !matches!(
                 e.kind,
                 ExprKind::SetEnum(_)
@@ -3118,16 +3217,26 @@ impl<'a> Forms<'a, '_> {
         }
         match &e.kind {
             ExprKind::SetEnum(xs)
-                if matches!(self.asked, Asked::Graph | Asked::Unique | Asked::FewRepeats) =>
+                if matches!(
+                    self.asked,
+                    Asked::Graph | Asked::WholeKey | Asked::Unique | Asked::FewRepeats
+                ) =>
             {
                 xs.iter().all(|x| self.settled(x, frames, next))
             }
             ExprKind::SetMap(body, binds)
-                if matches!(self.asked, Asked::Graph | Asked::Unique | Asked::FewRepeats) =>
+                if matches!(
+                    self.asked,
+                    Asked::Graph | Asked::WholeKey | Asked::Unique | Asked::FewRepeats
+                ) =>
             {
                 self.settled(body, &bound(frames, binds), next)
             }
-            ExprKind::RecordSet(_) | ExprKind::Product(_) if self.asked == Asked::Graph => true,
+            ExprKind::RecordSet(_) | ExprKind::Product(_)
+                if matches!(self.asked, Asked::Graph | Asked::WholeKey) =>
+            {
+                true
+            }
             ExprKind::FuncSet(d, r) => {
                 let keys = match self.asked {
                     Asked::EmptyReduced => false,
@@ -3135,7 +3244,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::Unique | Asked::FewRepeats => of(d),
                     Asked::Computed | Asked::EnumSets => true,
                     Asked::Keyed | Asked::Built => of(d),
-                    Asked::Graph => return true,
+                    Asked::Graph | Asked::WholeKey => return true,
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
                     Asked::Records => false,
@@ -3201,6 +3310,7 @@ impl<'a> Scan<'a, '_> {
                 Asked::Keyed,
                 Asked::Built,
                 Asked::Graph,
+                Asked::WholeKey,
                 Asked::Computed,
                 Asked::Tuples,
             ] {
@@ -3249,7 +3359,7 @@ impl<'a> Scan<'a, '_> {
             .map(|(p, ..)| *p)
             .collect();
         let results: Vec<_> = (self.bodies.iter())
-            .filter(|_| matches!(asked, Asked::Built | Asked::Graph))
+            .filter(|_| matches!(asked, Asked::Built | Asked::Graph | Asked::WholeKey))
             .filter(|(e, scope)| {
                 !held.results.contains(&e.id()) && !settled(Given::Value, e, scope, true)
             })
@@ -3266,6 +3376,7 @@ impl<'a> Scan<'a, '_> {
             Asked::Keyed => &mut all.keyed,
             Asked::Built => &mut all.built,
             Asked::Graph => &mut all.graph,
+            Asked::WholeKey => &mut all.whole_key,
             Asked::Tuples => &mut all.tuples,
             Asked::Listed => &mut all.listed,
             Asked::Records => &mut all.records,
@@ -3281,6 +3392,19 @@ impl<'a> Scan<'a, '_> {
     fn assigned(&mut self, lhs: &'a Expr, given: Given, x: &'a Expr, scope: &Scope<'a>) {
         let v = match scan_target(self.input, lhs, self.init, scope) {
             AliasTarget::Variable(v) => v,
+            AliasTarget::Argument
+                if let ExprKind::Prime(arg) = &lhs.kind
+                    && let ExprKind::Local(slot) = arg.kind
+                    && let Origin::Parameter(body, index) = scope.origin(slot) =>
+            {
+                self.writes.push(FormalWrite {
+                    parameter: (body, index),
+                    given,
+                    value: x,
+                    scope: scope.clone(),
+                });
+                return;
+            }
             AliasTarget::Argument | AliasTarget::Unresolved(_) => {
                 self.indirect = true;
                 return;
@@ -3292,6 +3416,28 @@ impl<'a> Scan<'a, '_> {
             self.changed[v.index()] = true;
         }
         self.sites.push((v, given, x, scope.clone()));
+    }
+
+    /// A primed formal assigns each variable passed to that parameter. Keep the
+    /// right-hand side in the callee's scope, where facts hold for every caller.
+    fn resolve_writes(&mut self) {
+        for write in self.writes.drain(..) {
+            let mut found = false;
+            for (_, arg, scope) in self.passed.iter().filter(|(p, ..)| *p == write.parameter) {
+                let AliasTarget::Variable(v) = scan_target(self.input, arg, true, scope) else {
+                    self.indirect = true;
+                    return;
+                };
+                found = true;
+                self.changed[v.index()] = true;
+                self.sites
+                    .push((v, write.given, write.value, write.scope.clone()));
+            }
+            if !found || self.hidden.contains(&write.parameter) {
+                self.indirect = true;
+                return;
+            }
+        }
     }
 
     /// Notes what a call gives the parameters of the definition with body `body`

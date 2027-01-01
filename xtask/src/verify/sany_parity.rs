@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use warpspec_syntax::{Library, check_file};
 
-use crate::util::{Waited, capture};
+use crate::util::{Waited, capture, hex};
 use crate::verify::sany_xml;
 
 /// The directories swept, relative to the repo root; missing ones are skipped
@@ -441,13 +441,6 @@ fn library_stamp(library: &[PathBuf]) -> Result<String> {
         hash.update([1]);
     }
     Ok(hex(&hash.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 struct Oracle<'a> {

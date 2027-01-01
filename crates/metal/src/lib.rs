@@ -12,6 +12,8 @@
 //! whose threads each walk one random behavior (`sim::Simulator`). The searches and the
 //! tracer exist only on macOS; elsewhere this crate is just the platform-independent metadata
 
+#![warn(clippy::dbg_macro, clippy::todo, clippy::fn_params_excessive_bools)]
+
 use std::num::NonZeroUsize;
 
 /// Default number of Metal threads per group
@@ -371,7 +373,6 @@ mod tests {
         for (name, v) in [
             ("ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
             ("ERR_FRONTIER_FULL", warpspec_abi::ERR_FRONTIER_FULL),
-            ("ERR_ENCODING", warpspec_abi::ERR_ENCODING),
             ("ERR_TABLE_FULL", warpspec_abi::ERR_TABLE_FULL),
             ("ERR_DEADLOCK", warpspec_abi::ERR_DEADLOCK),
         ] {
@@ -380,10 +381,15 @@ mod tests {
                 "bfs.metal missing {name} = {v}"
             );
         }
-        assert!(PRELUDE.contains(&format!(
-            "constant uint WS_INV_TRAPPED = {};",
-            warpspec_abi::INV_OVERFLOW
-        )));
+        for (name, v) in [
+            ("ERR_ENCODING", warpspec_abi::ERR_ENCODING),
+            ("WS_INV_TRAPPED", warpspec_abi::INV_OVERFLOW.into()),
+        ] {
+            assert!(
+                PRELUDE.contains(&format!("constant uint {name} = {v};")),
+                "prelude.metal missing {name} = {v}"
+            );
+        }
         for (name, v) in [
             ("SIM_ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
             ("SIM_ERR_ENCODING", warpspec_abi::ERR_ENCODING),
@@ -404,6 +410,28 @@ mod tests {
                 LIVE_KERNELS.contains(&format!("constant uint {name} = {v};")),
                 "live.metal missing {name} = {v}"
             );
+        }
+    }
+
+    /// A kernel that read a key itself could look up what stands in for a trapped one
+    #[test]
+    fn kernels_read_keys_through_the_prelude() {
+        let calls = |s: &str| {
+            s.lines()
+                .map(|l| l.split("//").next().unwrap_or_default())
+                .filter(|l| l.contains("fingerprint("))
+                .count()
+        };
+        // the declaration, ws_key and ws_key_and_code
+        assert_eq!(calls(PRELUDE), 3);
+        for (name, kernels) in [
+            ("bfs", KERNELS),
+            ("compact", COMPACT_KERNELS),
+            ("live", LIVE_KERNELS),
+            ("trace", TRACE_KERNELS),
+            ("sim", SIM_KERNELS),
+        ] {
+            assert_eq!(calls(kernels), 0, "{name}.metal");
         }
     }
 

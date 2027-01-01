@@ -890,6 +890,7 @@ fn an_encoding_overflow_is_a_stop_with_its_site() {
     assert_eq!(
         reason,
         ClaimStop::Encoding {
+            stage: None,
             site: NonZeroU64::new(3).unwrap(),
             reason: None,
         }
@@ -940,6 +941,7 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::Capacity.to_code() }>),
         ClaimStop::Encoding {
+            stage: None,
             site: NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
             reason: Some(TrapReason::Capacity),
         }
@@ -947,6 +949,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::Unsupported.to_code() }>),
         ClaimStop::Refusal {
+            trap: Some(TrapReason::Unsupported),
+            stage: None,
             reason: TrapReason::Unsupported
                 .description()
                 .to_owned()
@@ -957,6 +961,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::MixedKinds.to_code() }>),
         ClaimStop::Refusal {
+            trap: Some(TrapReason::MixedKinds),
+            stage: None,
             reason: TrapReason::MixedKinds
                 .description()
                 .to_owned()
@@ -967,6 +973,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::SetOrder.to_code() }>),
         ClaimStop::Unsettled {
+            trap: Some(TrapReason::SetOrder),
+            stage: None,
             reason: TrapReason::SetOrder
                 .description()
                 .to_owned()
@@ -977,6 +985,8 @@ fn typed_trap_reasons_route_to_matching_claim_stops() {
     assert_eq!(
         run_trap(trap_next::<{ TrapReason::SetCharge.to_code() }>),
         ClaimStop::Unsettled {
+            trap: Some(TrapReason::SetCharge),
+            stage: None,
             reason: TrapReason::SetCharge
                 .description()
                 .to_owned()

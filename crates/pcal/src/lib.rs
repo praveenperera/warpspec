@@ -1,3 +1,10 @@
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns,
+    clippy::unneeded_field_pattern
+)]
+
 //! `warpspec-pcal`: a PlusCal translator in Rust, a port of pcal.trans 1.12 (the translator in
 //! the TLA+ tools) that needs no Java. It reads the algorithm in a `.tla` file's comment and
 //! writes its TLA+ translation between the `\* BEGIN TRANSLATION` and `\* END TRANSLATION`
@@ -27,7 +34,7 @@ mod translate;
 pub use error::{ErrorKind, PcalError, PcalResult, Span};
 pub use file::{FileOptions, FileReport, translate_file};
 pub use params::{FairnessOption, Params, ParseFlags, VERSION};
-pub use trans::{CfgOutput, Translation, build_cfg, perform_translation};
+pub use trans::{CfgOutput, LineOrigin, SourceMap, Translation, build_cfg, perform_translation};
 
 /// Splits text into lines as Java's `Files.readAllLines` does: at `\n`, `\r\n` or `\r`, with
 /// no empty last line for a final line break

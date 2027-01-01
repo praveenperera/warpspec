@@ -44,11 +44,11 @@ impl Pages {
         ensure!(width > 0, "a record of no words");
         let most = spill.map_or(PAGE, |cfg| (cfg.ram / 8 / 64).clamp(512, PAGE));
         let shift = (most / width as u64).max(1).ilog2();
-        let bytes = (width as u64 * 8) << shift;
+        let bytes = (width as u64).checked_mul(8 << shift).ok_or_else(|| eyre!("spill page size overflow"))?;
         let filed = match spill {
             None => None,
             Some(cfg) => {
-                let mut store = Store::new(cfg, 1)?;
+                let store = Store::new(cfg, 1)?;
                 let resident = usize::try_from(cfg.ram / bytes).unwrap_or(usize::MAX);
                 Some(Filed {
                     file: store.file()?,
@@ -86,7 +86,9 @@ impl Pages {
         ensure!(record.len() == self.width, "a record of another width");
         if self.len & ((1 << self.shift) - 1) == 0 {
             self.file_oldest()?;
-            self.pages.push_back(Vec::with_capacity(self.width << self.shift));
+            let mut page = Vec::new();
+            page.try_reserve_exact(self.width << self.shift)?;
+            self.pages.push_back(page);
         }
         let page = self.pages.back_mut().ok_or_else(|| eyre!("missing page"))?;
         page.extend_from_slice(record);
@@ -129,7 +131,9 @@ impl Pages {
             Some(i) => cache[..=i].rotate_right(1),
             None => {
                 let mut buffer = if cache.len() < CACHED { Vec::new() } else { cache.pop().map_or_else(Vec::new, |(_, b)| b) };
-                buffer.resize(self.width << self.shift, 0);
+                let words = self.width << self.shift;
+                buffer.try_reserve_exact(words.saturating_sub(buffer.len()))?;
+                buffer.resize(words, 0);
                 filed.file.read_exact_at(as_bytes_mut(&mut buffer), page as u64 * self.page_bytes())?;
                 cache.insert(0, (page, buffer));
             }

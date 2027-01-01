@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpDef, OpId};
 use warpspec_sema::level::Level;
 use warpspec_sema::plan::{
-    BehaviorSelection, CfgOp, ConfigError, ConfigFault, ConfigReference, ConfigSteps,
-    GeneratedModule, StartupError, StartupStep,
+    BehaviorRequest, BehaviorSelection, CfgOp, ConfigError, ConfigFault, ConfigField,
+    ConfigReference, ConfigSteps, GeneratedModule, RootTarget, Selection, StartupError,
+    StartupStep,
 };
 use warpspec_sema::projection::ViewProjection;
 use warpspec_sema::resolve::{AppliedParameters, Resolver};
@@ -26,7 +27,7 @@ use super::super::spec_close::{ClosedBinding, ClosedPart};
 use super::super::spec_scope::{SpecItem, SpecPart, SpecParts};
 use super::super::spec_walk::Part;
 use super::super::{
-    Held, L, Loader, Options, RootName, config, locations, refused_reference, unsupported, view,
+    Held, L, Loader, Options, RootName, locations, refused_reference, unsupported, view,
 };
 use super::index::Substitution;
 use super::resolve::Resolved;
@@ -34,12 +35,13 @@ use crate::check::{SpecError, Stop};
 use crate::constraints::WrittenConstraints;
 use crate::eval::{CachePlan, PredicatePlan};
 
-/// Keep a failed lookup at the exact position where TLC would perform it
-fn schedule<T>(steps: &mut Vec<StartupStep>, result: L<T>) -> Option<T> {
+/// Takes what the entry `selection` reads, or leaves its failure at the exact position where TLC
+/// would read it
+fn read<T>(fields: &mut ConfigSteps, selection: &Selection, result: L<T>) -> Option<T> {
     match result {
         Ok(t) => Some(t),
         Err(stop) => {
-            steps.push(StartupStep::Fail(startup_error(stop)));
+            fields.fail(selection.clone(), startup_error(stop));
             None
         }
     }
@@ -53,58 +55,6 @@ fn startup_error(stop: Stop) -> StartupError {
         Stop::Spec(SpecError::Generated(m)) => StartupError::GeneratedModule(m),
         Stop::Unsupported(m) => StartupError::Unsupported(m),
         other => unreachable!("non-loading error {other:?}"),
-    }
-}
-
-/// A cfg field naming a definition, as TLC's refusals of it name it
-#[derive(Clone, Copy, Debug)]
-enum CfgField {
-    Init,
-    Next,
-    Invariant,
-    Constraint,
-    ActionConstraint,
-    View,
-    Symmetry,
-    RlReward,
-    Periodic,
-    Property,
-    Possible,
-}
-
-impl CfgField {
-    /// How TLC's messages name the field
-    fn word(self) -> &'static str {
-        match self {
-            CfgField::Init => "initial predicate",
-            CfgField::Next => "next state action",
-            CfgField::Invariant => "invariant",
-            CfgField::Constraint => "constraint",
-            CfgField::ActionConstraint => "action constraint",
-            CfgField::View => "view function",
-            CfgField::Symmetry => "symmetry function",
-            CfgField::RlReward => "rlreward",
-            CfgField::Periodic => "periodic",
-            CfgField::Property => "property",
-            CfgField::Possible => "possible",
-        }
-    }
-
-    /// How the cfg names the field
-    fn cfg_word(self) -> &'static str {
-        match self {
-            CfgField::Init => "INIT",
-            CfgField::Next => "NEXT",
-            CfgField::Invariant => "INVARIANT",
-            CfgField::Constraint => "CONSTRAINT",
-            CfgField::ActionConstraint => "ACTION_CONSTRAINT",
-            CfgField::View => "VIEW",
-            CfgField::Symmetry => "SYMMETRY",
-            CfgField::RlReward => "_RL_REWARD",
-            CfgField::Periodic => "_PERIODIC",
-            CfgField::Property => "PROPERTY",
-            CfgField::Possible => "_POSSIBLE",
-        }
     }
 }
 
@@ -375,12 +325,29 @@ impl<'a> Resolved<'a> {
         crate::level::bound(&self.ops, e, &None)
     }
 
-    fn reference(&self, n: &cfg::Name, op: OpId) -> ConfigReference {
-        ConfigReference {
-            name: n.name.clone(),
-            level: self.loader.original_level(n.as_str(), op),
-            op,
-        }
+    /// The definition `field`'s entry `n` selects, whose refusal takes its place in `fields`
+    fn select(
+        &self,
+        fields: &mut ConfigSteps,
+        field: ConfigField,
+        n: &cfg::Name,
+    ) -> Option<Selection> {
+        fields.select(field, n, self.target(n).map_err(startup_error))
+    }
+
+    /// What TLC's root table holds for the cfg's name `n`
+    fn target(&self, n: &cfg::Name) -> L<RootTarget> {
+        let loader = &self.loader;
+        Ok(match loader.root_name(n.as_str())? {
+            RootName::Definition(op, d) if d.params.is_empty() => RootTarget::Definition {
+                op,
+                level: loader.original_level(n.as_str(), op),
+            },
+            RootName::Definition(..) => RootTarget::Parameterized,
+            RootName::Value(Held { is_true, shown }) => RootTarget::Value { is_true, shown },
+            RootName::Undefined if loader.proof => RootTarget::Skipped,
+            RootName::Undefined => RootTarget::Undefined,
+        })
     }
 
     fn body_location(&self, id: OpId) -> Option<String> {
@@ -406,49 +373,6 @@ impl<'a> Resolved<'a> {
         Ok(expr)
     }
 
-    fn read_field(&self, field: CfgField, n: &cfg::Name) -> L<OpId> {
-        let loader = &self.loader;
-        let word = field.word();
-        match loader.root_name(n.as_str())? {
-            RootName::Definition(id, d) if d.params.is_empty() => Ok(id),
-            RootName::Definition(..) if matches!(field, CfgField::Property) => Err(config(
-                ConfigFault::TakesArguments,
-                format!("TLC requires {n} not to take any argument."),
-            )),
-            RootName::Definition(..) => Err(config(
-                ConfigFault::TakesArguments,
-                format!("TLC requires {word} not to take any argument, but one was given: {n}"),
-            )),
-            RootName::Value(_) if matches!(field, CfgField::Symmetry) => Err(unsupported(format!(
-                "the SYMMETRY {n}, which names a value rather than a definition"
-            ))),
-            RootName::Value(_) => Err(config(
-                ConfigFault::IsConstant,
-                format!("The {word} {n} cannot be a constant."),
-            )),
-            RootName::Undefined if loader.proof => Err(unsupported(format!(
-                "the {} {n} named in the cfg, which a standard module the interpreter skips may define",
-                field.cfg_word()
-            ))),
-            RootName::Undefined => Err(config(
-                ConfigFault::Undefined,
-                format!(
-                    "The {word} {n} specified in the configuration file\nis not defined in the specification."
-                ),
-            )),
-        }
-    }
-
-    fn predicate(&self, field: CfgField, n: &cfg::Name) -> L<Option<OpId>> {
-        match self.loader.root_name(n.as_str())? {
-            RootName::Value(Held { is_true: true, .. }) => Ok(None),
-            RootName::Value(Held { shown, .. }) => Err(Stop::ConstantCheck {
-                message: format!("The {} of {n} is equal to {shown}", field.word()),
-            }),
-            RootName::Definition(..) | RootName::Undefined => self.read_field(field, n).map(Some),
-        }
-    }
-
     fn invariants(
         &mut self,
         cfg: &Config,
@@ -457,23 +381,13 @@ impl<'a> Resolved<'a> {
     ) -> Vec<(String, Expr)> {
         let mut invariants = Vec::new();
         for n in &cfg.invariants {
-            let Some(entry) = schedule(
-                &mut fields.invariants,
-                self.predicate(CfgField::Invariant, n),
-            ) else {
+            let Some(selection) = self.select(fields, ConfigField::Invariant, n) else {
                 continue;
             };
-            let Some(id) = entry else {
-                fields
-                    .invariants
-                    .push(StartupStep::ConstantInvariant(n.name.clone()));
-                continue;
-            };
-            if let Some(expr) = schedule(&mut fields.invariants, self.written(id, check_locations))
-            {
-                fields
-                    .invariants
-                    .push(StartupStep::Invariant(self.reference(n, id)));
+            let id = selection.op();
+            let written = self.written(id, check_locations);
+            if let Some(expr) = read(fields, &selection, written) {
+                fields.schedule(selection, StartupStep::Invariant);
                 match &mut self.cache_plan[id.index()].predicate {
                     PredicatePlan::Once(sites) => sites.push(expr.id()),
                     PredicatePlan::PassedStates(_) | PredicatePlan::Every => {}
@@ -501,169 +415,138 @@ impl<'a> Resolved<'a> {
         let mut spec_next_name: Option<String> = None;
         let mut spec_action = None;
         let mut spec_split = None;
-        let (init, next) = if let Some(s) = &cfg.specification {
-            let effects = op_effects(ops);
-            let behavior = (|| {
-                if cfg.init.is_some() || cfg.next.is_some() {
-                    return Err(config(
-                        ConfigFault::General,
-                        "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
-                    ));
-                }
-                let d = match loader.root_name(s.as_str())? {
-                    RootName::Definition(id, d) if d.params.is_empty() => {
-                        fields.behavior.push(StartupStep::Behavior(
-                            BehaviorSelection::Specification(self.reference(s, id)),
-                        ));
-                        d
-                    }
-                    RootName::Definition(..) => {
-                        return Err(config(
-                            ConfigFault::TakesArguments,
-                            format!("TLC requires {s} not to take any argument."),
-                        ));
-                    }
-                    RootName::Value(Held { shown, .. }) => {
-                        return Err(config(
-                            ConfigFault::HasValue,
-                            format!("The value of {s} is equal to {shown}"),
-                        ));
-                    }
-                    RootName::Undefined if loader.proof => {
-                        return Err(unsupported(format!(
-                            "the SPECIFICATION {s} named in the cfg, which a standard module the interpreter skips may define"
-                        )));
-                    }
-                    RootName::Undefined => {
-                        return Err(config(
-                            ConfigFault::Undefined,
-                            format!(
-                                "The name {s} specified in the configuration file\nis not defined in the specification."
-                            ),
-                        ));
-                    }
+        let mut selected_init = None;
+        let (init, next) = match fields.request_behavior(cfg) {
+            BehaviorRequest::Specification(s) => 'spec: {
+                let Some(selection) = self.select(fields, ConfigField::Specification, s) else {
+                    break 'spec (None, None);
                 };
-                let SpecParts {
-                    items,
-                    next,
-                    fair,
-                    invalid,
-                } = loader.spec_parts(d)?;
-                fairness = fair
-                    .iter()
-                    .map(|p| self.evaluated(&effects, loader.close_part(p)?))
-                    .collect::<L<_>>()?;
-                let mut inits = Vec::new();
-                let mut sources = Vec::new();
-                for item in &items {
-                    match item {
-                        SpecItem::Conjunct(p) => {
-                            let c = loader.spec_conjunct(p, ops)?;
-                            spec_checks.extend(c.checks);
-                            if c.state {
-                                sources.push(c.source.or_else(|| loader.part_source(p)));
-                                inits.push(p);
+                fields.schedule(selection.clone(), |r| {
+                    StartupStep::Behavior(BehaviorSelection::Specification(r))
+                });
+                let d = &loader.defs[selection.op().index()];
+                let effects = op_effects(ops);
+                let behavior = (|| {
+                    let SpecParts {
+                        items,
+                        next,
+                        fair,
+                        invalid,
+                    } = loader.spec_parts(d)?;
+                    fairness = fair
+                        .iter()
+                        .map(|p| self.evaluated(&effects, loader.close_part(p)?))
+                        .collect::<L<_>>()?;
+                    let mut inits = Vec::new();
+                    let mut sources = Vec::new();
+                    for item in &items {
+                        match item {
+                            SpecItem::Conjunct(p) => {
+                                let c = loader.spec_conjunct(p, ops)?;
+                                spec_checks.extend(c.checks);
+                                if c.state {
+                                    sources.push(c.source.or_else(|| loader.part_source(p)));
+                                    inits.push(p);
+                                }
                             }
-                        }
-                        SpecItem::BoxSub(sub) => {
-                            if loader.subscript_cycles(&loader.close_part(sub)?.ast)? {
-                                spec_checks.push(SpecConstant::SubscriptCycle);
+                            SpecItem::BoxSub(sub) => {
+                                if loader.subscript_cycles(&loader.close_part(sub)?.ast)? {
+                                    spec_checks.push(SpecConstant::SubscriptCycle);
+                                }
                             }
                         }
                     }
-                }
-                init_sources = sources
-                    .into_iter()
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_default();
-                spec_init_names = inits.iter().map(|p| p.global_name()).collect();
-                spec_next_name = next.as_ref().and_then(SpecPart::global_name);
-                if let Some(loc) = invalid {
-                    spec_checks.push(SpecConstant::CannotHandleFormula {
-                        spec: s.name.clone(),
-                        loc,
-                    });
-                }
-                // TLC reports a missing initial predicate once it has checked the constant
-                // conjuncts, so the check does
-                // each conjunct compiled where it is written, which decides what an ENABLED in
-                // it primes apart
-                let mut inits = inits
-                    .into_iter()
-                    .map(|p| {
-                        // `spec_conjunct` already bounded it at SANY's level, which leaves
-                        // out an argument its operator never uses
-                        let e = self.evaluated(&effects, loader.close_part(p)?)?;
-                        locations.borrow_mut().unwrap_predicate(&e);
-                        last_init = match p.global_name() {
-                            Some(n) => loader.def_spec_entry(&n),
-                            None => locations
-                                .borrow()
-                                .predicate(&e)
-                                .map(SpecEntry::unnamed_init),
-                        };
-                        Ok(e)
-                    })
-                    .collect::<L<Vec<_>>>()?;
-                let init = match inits.len() {
-                    0 | 1 => inits.pop(),
-                    _ => Some(Expr::new(ExprKind::And(inits))),
-                };
-                let next = next.map(|p| loader.close_action(&p)).transpose()?;
-                let action = next.as_ref().map(|(p, _)| self.closed(p)).transpose()?;
-                if let Some((p, reached)) = next {
-                    spec_action = Some(p.ast);
-                    spec_split = reached.as_ref().map(|a| self.resolve(a)).transpose()?;
-                }
+                    init_sources = sources
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default();
+                    spec_init_names = inits.iter().map(|p| p.global_name()).collect();
+                    spec_next_name = next.as_ref().and_then(SpecPart::global_name);
+                    if let Some(loc) = invalid {
+                        spec_checks.push(SpecConstant::CannotHandleFormula {
+                            spec: s.name.clone(),
+                            loc,
+                        });
+                    }
+                    // TLC reports a missing initial predicate once it has checked the constant
+                    // conjuncts, so the check does
+                    // each conjunct compiled where it is written, which decides what an ENABLED in
+                    // it primes apart
+                    let mut inits = inits
+                        .into_iter()
+                        .map(|p| {
+                            // `spec_conjunct` already bounded it at SANY's level, which leaves
+                            // out an argument its operator never uses
+                            let e = self.evaluated(&effects, loader.close_part(p)?)?;
+                            locations.borrow_mut().unwrap_predicate(&e);
+                            last_init = match p.global_name() {
+                                Some(n) => loader.def_spec_entry(&n),
+                                None => locations
+                                    .borrow()
+                                    .predicate(&e)
+                                    .map(SpecEntry::unnamed_init),
+                            };
+                            Ok(e)
+                        })
+                        .collect::<L<Vec<_>>>()?;
+                    let init = match inits.len() {
+                        0 | 1 => inits.pop(),
+                        _ => Some(Expr::new(ExprKind::And(inits))),
+                    };
+                    let next = next.map(|p| loader.close_action(&p)).transpose()?;
+                    let action = next.as_ref().map(|(p, _)| self.closed(p)).transpose()?;
+                    if let Some((p, reached)) = next {
+                        spec_action = Some(p.ast);
+                        spec_split = reached.as_ref().map(|a| self.resolve(a)).transpose()?;
+                    }
 
-                Ok((init, action))
-            })();
-            schedule(&mut fields.behavior, behavior).unwrap_or_default()
-        } else {
-            let init = cfg.init.as_ref().and_then(|n| {
-                let id = schedule(&mut fields.behavior, self.read_field(CfgField::Init, n))?;
-                fields
-                    .behavior
-                    .push(StartupStep::Behavior(BehaviorSelection::Init(
-                        self.reference(n, id),
-                    )));
-                init_sources.extend(loader.init_source(&loader.defs[id.index()].body));
-                spec_init_names = Some(vec![n.name.clone()]);
-                last_init = loader.def_spec_entry(&n.name);
-                schedule(&mut fields.behavior, self.written(id, check_locations))
-            });
-            let next = cfg.next.as_ref().and_then(|n| {
-                let id = schedule(&mut fields.behavior, self.read_field(CfgField::Next, n))?;
-                fields
-                    .behavior
-                    .push(StartupStep::Behavior(BehaviorSelection::Next(
-                        self.reference(n, id),
-                    )));
-                spec_next_name = Some(n.name.clone());
-                // the action splitter needs the declaration to name its actions and
-                // indexes its written body directly, without evaluating this call
-                Some(Expr::with_reference(
-                    ExprKind::Call(id, Vec::new()),
-                    warpspec_sema::resolve::root_reference(loader.defs[id.index()].is_wrapped()),
-                ))
-            });
-            if cfg.init.is_none() && cfg.next.is_none() {
-                fields
-                    .behavior
-                    .push(StartupStep::Behavior(BehaviorSelection::Absent));
+                    Ok((init, action))
+                })();
+                read(fields, &selection, behavior).unwrap_or_default()
             }
-            (init, next)
+            BehaviorRequest::Predicates { init, next } => {
+                let init = init.and_then(|n| {
+                    let selection = self.select(fields, ConfigField::Init, n)?;
+                    fields.schedule(selection.clone(), |r| {
+                        StartupStep::Behavior(BehaviorSelection::Init(r))
+                    });
+                    let id = selection.op();
+                    init_sources.extend(loader.init_source(&loader.defs[id.index()].body));
+                    spec_init_names = Some(vec![n.name.clone()]);
+                    last_init = loader.def_spec_entry(&n.name);
+                    let init = read(fields, &selection, self.written(id, check_locations));
+                    selected_init = Some(selection);
+                    init
+                });
+                let next = next.and_then(|n| {
+                    let selection = self.select(fields, ConfigField::Next, n)?;
+                    let id = selection.op();
+                    fields.schedule(selection, |r| {
+                        StartupStep::Behavior(BehaviorSelection::Next(r))
+                    });
+                    spec_next_name = Some(n.name.clone());
+                    // the action splitter needs the declaration to name its actions and
+                    // indexes its written body directly, without evaluating this call
+                    Some(Expr::with_reference(
+                        ExprKind::Call(id, Vec::new()),
+                        warpspec_sema::resolve::root_reference(
+                            loader.defs[id.index()].is_wrapped(),
+                        ),
+                    ))
+                });
+                (init, next)
+            }
+            BehaviorRequest::Conflicting | BehaviorRequest::Absent => (None, None),
         };
         // an explicit INIT has no next state. Let evaluation report a primed read
         // only if the initial predicate reaches it
-        if cfg.specification.is_none()
+        if let Some(selection) = selected_init
             && init.as_ref().is_some_and(|i| self.level(i) > Level::Action)
         {
-            fields
-                .behavior
-                .push(StartupStep::Fail(StartupError::Unsupported(
-                    "a temporal initial predicate".into(),
-                )));
+            fields.fail(
+                selection,
+                StartupError::Unsupported("a temporal initial predicate".into()),
+            );
         }
         Behavior {
             init,
@@ -689,13 +572,10 @@ impl<'a> Resolved<'a> {
         let mut unchecked = Vec::new();
         let mut opaque_asts: Vec<(&Ast, usize)> = Vec::new();
         for n in &cfg.properties {
-            let Some(Some(id)) = schedule(
-                &mut fields.properties,
-                self.predicate(CfgField::Property, n),
-            ) else {
+            let Some(selection) = self.select(fields, ConfigField::Property, n) else {
                 continue;
             };
-            let d = &loader.defs[id.index()];
+            let d = &loader.defs[selection.op().index()];
             let start = prop_parts.len();
             let result = (|| {
                 let liveness = || {
@@ -785,11 +665,10 @@ impl<'a> Resolved<'a> {
                 }
                 Ok(())
             })();
-            fields.properties.push(StartupStep::Property(
-                self.reference(n, id),
-                start..prop_parts.len(),
-            ));
-            schedule(&mut fields.properties, result);
+            fields.schedule(selection.clone(), |r| {
+                StartupStep::Property(r, start..prop_parts.len())
+            });
+            read(fields, &selection, result);
         }
         if !unchecked.is_empty() {
             notes.push(format!(
@@ -824,42 +703,42 @@ impl<'a> Resolved<'a> {
         let loader = &self.loader;
         let levels = &self.levels;
         let mut constraints = WrittenConstraints::default();
-        for (field, names, steps, exprs, max, step) in [
+        for (field, names, exprs, max, step) in [
             (
-                CfgField::Constraint,
+                ConfigField::Constraint,
                 &cfg.constraints,
-                &mut fields.constraints,
                 &mut constraints.state,
                 Level::State,
                 StartupStep::Constraint as fn(_, _) -> _,
             ),
             (
-                CfgField::ActionConstraint,
+                ConfigField::ActionConstraint,
                 &cfg.action_constraints,
-                &mut fields.action_constraints,
                 &mut constraints.action,
                 Level::Action,
                 StartupStep::ActionConstraint,
             ),
         ] {
             for n in names {
-                let Some(Some(id)) = schedule(steps, self.predicate(field, n)) else {
+                let Some(selection) = self.select(fields, field, n) else {
                     continue;
                 };
+                let id = selection.op();
                 let kept = match levels[id.index()] > max {
                     true => Err(unsupported(format!(
                         "the {} {n} exceeds {max} level",
-                        field.cfg_word()
+                        field.keyword()
                     ))),
                     false => self.written(id, check_locations),
                 }
                 .map(|expr| exprs.cfg(&n.name, expr))
                 .map_err(startup_error);
-                steps.push(step(self.reference(n, id), kept));
+                fields.schedule(selection.clone(), |r| step(r, kept));
                 // TLC discards the binding even where startup folded the constraint to TRUE
-                schedule(
-                    steps,
-                    loader.constraint_keeps_bindings(field.cfg_word(), n, id, &cfg.possible),
+                read(
+                    fields,
+                    &selection,
+                    loader.constraint_keeps_bindings(field.keyword(), n, id, &cfg.possible),
                 );
             }
         }
@@ -867,20 +746,48 @@ impl<'a> Resolved<'a> {
     }
 
     fn callbacks(&self, cfg: &Config, fields: &mut ConfigSteps) {
-        if let Some(n) = &cfg.rl_reward
-            && let Some(id) = schedule(&mut fields.reward, self.read_field(CfgField::RlReward, n))
-        {
-            fields
-                .reward
-                .push(StartupStep::Reward(self.reference(n, id)));
+        for (field, name, step) in [
+            (
+                ConfigField::Reward,
+                &cfg.rl_reward,
+                StartupStep::Reward as fn(_) -> _,
+            ),
+            (ConfigField::Periodic, &cfg.periodic, StartupStep::Periodic),
+        ] {
+            if let Some(n) = name
+                && let Some(selection) = self.select(fields, field, n)
+            {
+                fields.schedule(selection, step);
+            }
         }
-        if let Some(n) = &cfg.periodic
-            && let Some(id) = schedule(&mut fields.periodic, self.read_field(CfgField::Periodic, n))
-        {
-            fields
-                .periodic
-                .push(StartupStep::Periodic(self.reference(n, id)));
+    }
+
+    /// The cfg's `_POSSIBLE` entries with the last one's selection, none where there are none or
+    /// one is refused
+    fn possible_entries(
+        &self,
+        cfg: &Config,
+        fields: &mut ConfigSteps,
+    ) -> Option<(Vec<ConfigReference>, Selection)> {
+        let mut entries = Vec::new();
+        let mut last = None;
+        for n in &cfg.possible {
+            let selection = self.select(fields, ConfigField::Possible, n)?;
+            fields.schedule(selection.clone(), |r| {
+                entries.push(r.clone());
+                StartupStep::ValidatePossible(vec![r])
+            });
+            if selection.level() == Level::Temporal {
+                let message = format!(
+                    "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
+                );
+                let error = ConfigError::new(ConfigFault::HasValue, message);
+                fields.fail(selection, StartupError::Config(error));
+                return None;
+            }
+            last = Some(selection);
         }
+        Some((entries, last?))
     }
 
     fn possible(
@@ -892,74 +799,43 @@ impl<'a> Resolved<'a> {
         constraints: &mut WrittenConstraints,
     ) -> Option<PossibleChecks> {
         let loader = &self.loader;
-        let mut possible = Vec::new();
-        for n in &cfg.possible {
-            match self.read_field(CfgField::Possible, n) {
-                Ok(id) => {
-                    possible.push(self.reference(n, id));
-                    if possible.last().is_some_and(|r| r.level == Level::Temporal) {
-                        fields
-                            .possible
-                            .push(StartupStep::ValidatePossible(std::mem::take(&mut possible)));
-                        fields.possible.push(StartupStep::Fail(StartupError::Config(ConfigError::new(ConfigFault::HasValue, format!(
-                                "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
-                            )))));
-                        break;
-                    }
-                }
-                Err(e) => {
-                    fields
-                        .possible
-                        .push(StartupStep::ValidatePossible(std::mem::take(&mut possible)));
-                    schedule::<()>(&mut fields.possible, Err(e));
-                    break;
+        let (possible, last) = self.possible_entries(cfg, fields)?;
+        // DFID never checks the final counts. Its workers may not exist when
+        // tracking first reads their registers, so refuse only if reached
+        let generated = if opts.dfid.is_some() {
+            let mut tracking = WrittenConstraints::default();
+            let result = loader.possible(&possible, &mut tracking);
+            for (source, target) in [
+                (tracking.state, &mut constraints.state),
+                (tracking.action, &mut constraints.action),
+            ] {
+                if source.tracks() {
+                    target.tracking(Expr::unsupported("the cfg's _POSSIBLE"));
                 }
             }
-        }
-        if possible.is_empty() {
-            None
+            result.map(|_| None)
         } else {
-            // DFID never checks the final counts. Its workers may not exist when
-            // tracking first reads their registers, so refuse only if reached
-            let generated = if opts.dfid.is_some() {
-                let mut tracking = WrittenConstraints::default();
-                let result = loader.possible(&possible, &mut tracking);
-                for (source, target) in [
-                    (tracking.state, &mut constraints.state),
-                    (tracking.action, &mut constraints.action),
-                ] {
-                    if source.tracks() {
-                        target.tracking(Expr::unsupported("the cfg's _POSSIBLE"));
-                    }
-                }
-                result.map(|_| None)
-            } else {
-                loader.possible(&possible, constraints).map(Some)
-            };
-            fields
-                .possible
-                .push(StartupStep::ValidatePossible(possible));
-            let checks = schedule(&mut fields.possible, generated);
-            let installation = loader
-                .plan
-                .generated_conflict()
-                .map_or(GeneratedModule::Installed, GeneratedModule::Refused);
-            fields
-                .possible
-                .push(StartupStep::InstallPossible(installation));
-            if !matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
-                || opts.continue_search
-                || opts.simulate_mode
-                || (opts.dfid.is_some() && !loader.var_names.is_empty())
-            {
-                fields
-                    .possible
-                    .push(StartupStep::Fail(StartupError::Unsupported(
-                        "the cfg's _POSSIBLE".into(),
-                    )));
-            }
-            checks.flatten()
+            loader.possible(&possible, constraints).map(Some)
+        };
+        let checks = read(fields, &last, generated);
+        let installation = loader
+            .plan
+            .generated_conflict()
+            .map_or(GeneratedModule::Installed, GeneratedModule::Refused);
+        fields
+            .possible
+            .push(StartupStep::InstallPossible(installation));
+        if !matches!(mode, LoadMode::Bfs | LoadMode::Finalized)
+            || opts.continue_search
+            || opts.simulate_mode
+            || (opts.dfid.is_some() && !loader.var_names.is_empty())
+        {
+            fields.fail(
+                last,
+                StartupError::Unsupported("the cfg's _POSSIBLE".into()),
+            );
         }
+        checks.flatten()
     }
 
     fn identity(
@@ -974,39 +850,33 @@ impl<'a> Resolved<'a> {
         let ops = &self.ops;
         let mut view_trace = None;
         let view = cfg.view.as_ref().and_then(|n| {
-            let id = schedule(&mut fields.view, self.read_field(CfgField::View, n))?;
+            let selection = self.select(fields, ConfigField::View, n)?;
+            let id = selection.op();
             view_trace = opts.view_trace.map(|option| view::ViewTrace {
                 name: n.as_str().to_string(),
                 labels: view::labels(loader, id.index()),
                 diff: option.diff,
             });
-            fields.view.push(StartupStep::View(self.reference(n, id)));
+            fields.schedule(selection.clone(), StartupStep::View);
             if levels[id.index()] > Level::State {
-                fields
-                    .view
-                    .push(StartupStep::Fail(StartupError::Unsupported(format!(
-                        "the VIEW {n}, which is not a state predicate"
-                    ))));
+                let why = format!("the VIEW {n}, which is not a state predicate");
+                fields.fail(selection.clone(), StartupError::Unsupported(why));
             }
-            schedule(&mut fields.view, self.written(id, check_locations))
+            read(fields, &selection, self.written(id, check_locations))
         });
         let view_projection = view
             .as_ref()
             .map(|v| ViewProjection::analyze(v, ops, loader.var_names.len()))
             .unwrap_or_default();
         let symmetry = cfg.symmetry.as_ref().and_then(|n| {
-            let id = schedule(&mut fields.symmetry, self.read_field(CfgField::Symmetry, n))?;
+            let selection = self.select(fields, ConfigField::Symmetry, n)?;
+            let id = selection.op();
             if levels[id.index()] > Level::Constant {
-                fields
-                    .symmetry
-                    .push(StartupStep::Fail(StartupError::Unsupported(format!(
-                        "the SYMMETRY {n}, which is not constant"
-                    ))));
+                let why = format!("the SYMMETRY {n}, which is not constant");
+                fields.fail(selection.clone(), StartupError::Unsupported(why));
             }
-            fields
-                .symmetry
-                .push(StartupStep::Symmetry(self.reference(n, id)));
-            schedule(&mut fields.symmetry, self.written(id, check_locations))
+            fields.schedule(selection.clone(), StartupStep::Symmetry);
+            read(fields, &selection, self.written(id, check_locations))
         });
         Identity {
             view,

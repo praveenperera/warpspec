@@ -19,7 +19,7 @@ use crate::error::Unanswered;
 use crate::gm::{self, FAILED, Lazy};
 use crate::symmetry::Perm;
 use crate::value::{ArenaVal, Handle};
-use crate::{Decline, RestoreError, Rt};
+use crate::{CheckpointError, Decline, RestoreError, Rt, RunOccupancy, Snapshot};
 
 /// What a compiled model's arena starts from, as the generator seeded its own: every handle
 /// the code names as a constant is one this seed gives
@@ -95,6 +95,17 @@ impl CompiledArena {
     /// The arena's contents, for a checkpoint
     pub fn export(&self) -> Vec<u8> {
         self.model.export()
+    }
+
+    /// The arena's contents for another run of the model, refused where the arena never held
+    /// the seed or could not answer an operation
+    pub fn checkpoint(&self) -> Result<Snapshot, CheckpointError> {
+        self.model.checkpoint()
+    }
+
+    /// What the run's arena holds, or none before it is seeded
+    pub fn occupancy(&self) -> Option<RunOccupancy> {
+        self.model.occupancy()
     }
 
     /// Restore a checkpoint only if it extends this model's seed and layout
@@ -805,7 +816,6 @@ mod tests {
 
     #[test]
     fn compiled_restore_requires_the_exact_seed_and_shard_layout() {
-        use crate::Snapshot;
         let config = ArenaConfig {
             shard_bits: 0,
             shard_capacity: 16,

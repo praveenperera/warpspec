@@ -58,73 +58,45 @@ pub enum TrapClass {
 }
 
 /// Why a compiled model stops at a point rather than go on.
+///
+/// Each discriminant is the 4-bit code in fault and invariant words, so never renumber one.
+#[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrapReason {
     /// A construct the compiler does not lower.
-    Unsupported,
+    Unsupported = 1,
     /// A result that depends on the order TLC lists a set in, which its Java form decides.
-    SetOrder,
+    SetOrder = 2,
     /// A set TLC may refuse to build under its `-maxSetSize`.
-    SetCharge,
+    SetCharge = 3,
     /// Values of kinds TLC compares only by their Java class.
-    MixedKinds,
+    MixedKinds = 4,
     /// A value outside the values a stored set can hold.
-    OutsideUniverse,
+    OutsideUniverse = 5,
     /// More entries than a register or a stored form holds.
-    Capacity,
+    Capacity = 6,
     /// An integer interval wider than its register.
-    IntervalRoom,
+    IntervalRoom = 7,
     /// Recursion deeper than the compiled levels.
-    RecursionDepth,
+    RecursionDepth = 8,
     /// A builtin without a compiled operand plan.
-    UnsupportedBuiltin,
+    UnsupportedBuiltin = 9,
 }
 
 impl TrapReason {
-    /// Every defined trap reason in wire-code order.
-    pub const ALL: [Self; 9] = [
-        Self::Unsupported,
-        Self::SetOrder,
-        Self::SetCharge,
-        Self::MixedKinds,
-        Self::OutsideUniverse,
-        Self::Capacity,
-        Self::IntervalRoom,
-        Self::RecursionDepth,
-        Self::UnsupportedBuiltin,
-    ];
-
     /// Non-zero 4-bit wire identifier (reserving `0` for bare `EncodingLimit`).
     #[inline]
     pub const fn to_code(self) -> u32 {
-        match self {
-            Self::Unsupported => 1,
-            Self::SetOrder => 2,
-            Self::SetCharge => 3,
-            Self::MixedKinds => 4,
-            Self::OutsideUniverse => 5,
-            Self::Capacity => 6,
-            Self::IntervalRoom => 7,
-            Self::RecursionDepth => 8,
-            Self::UnsupportedBuiltin => 9,
-        }
+        self as u32
     }
 
     /// Parses a 4-bit trap identifier, returning `None` for `0` or unknown values.
     #[inline]
     pub const fn from_code(id: u32) -> Option<Self> {
-        match id {
-            1 => Some(Self::Unsupported),
-            2 => Some(Self::SetOrder),
-            3 => Some(Self::SetCharge),
-            4 => Some(Self::MixedKinds),
-            5 => Some(Self::OutsideUniverse),
-            6 => Some(Self::Capacity),
-            7 => Some(Self::IntervalRoom),
-            8 => Some(Self::RecursionDepth),
-            9 => Some(Self::UnsupportedBuiltin),
-            _ => None,
+        if id == 0 || id > Self::ALL.len() as u32 {
+            return None;
         }
+        Some(Self::ALL[(id - 1) as usize])
     }
 
     /// Shifted bit pattern placed inside a wire fault code beside [`FAULT_OVERFLOW`].
@@ -147,36 +119,18 @@ impl TrapReason {
         Self::from_code((code & crate::INV_TRAP_MASK) >> crate::INV_TRAP_SHIFT)
     }
 
-    /// Stable wire tag for JSON claims and diagnostics.
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Unsupported => "unsupported",
-            Self::SetOrder => "set_order",
-            Self::SetCharge => "set_charge",
-            Self::MixedKinds => "mixed_kinds",
-            Self::OutsideUniverse => "outside_universe",
-            Self::Capacity => "capacity",
-            Self::IntervalRoom => "interval_room",
-            Self::RecursionDepth => "recursion_depth",
-            Self::UnsupportedBuiltin => "unsupported_builtin",
-        }
-    }
-
-    /// Parses a wire tag produced by [`Self::as_wire`].
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "unsupported" => Some(Self::Unsupported),
-            "set_order" => Some(Self::SetOrder),
-            "set_charge" => Some(Self::SetCharge),
-            "mixed_kinds" => Some(Self::MixedKinds),
-            "outside_universe" => Some(Self::OutsideUniverse),
-            "capacity" => Some(Self::Capacity),
-            "interval_room" => Some(Self::IntervalRoom),
-            "recursion_depth" => Some(Self::RecursionDepth),
-            "unsupported_builtin" => Some(Self::UnsupportedBuiltin),
-            _ => None,
-        }
+    wire_tags! {
+        /// Every trap reason in wire-code order.
+        pub ALL;
+        Unsupported => "unsupported",
+        SetOrder => "set_order",
+        SetCharge => "set_charge",
+        MixedKinds => "mixed_kinds",
+        OutsideUniverse => "outside_universe",
+        Capacity => "capacity",
+        IntervalRoom => "interval_room",
+        RecursionDepth => "recursion_depth",
+        UnsupportedBuiltin => "unsupported_builtin",
     }
 
     /// Single-owner stop classification shared by host, device, and dispatch.
@@ -215,6 +169,15 @@ impl TrapReason {
         }
     }
 }
+
+// `from_code` indexes `ALL` by code
+const _: () = {
+    let mut i = 0;
+    while i < TrapReason::ALL.len() {
+        assert!(TrapReason::ALL[i].to_code() as usize == i + 1);
+        i += 1;
+    }
+};
 
 impl core::fmt::Display for TrapReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -263,28 +226,21 @@ impl FaultCause {
     /// trap IDs, or conflicting flags set together).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
-        if code & !FAULT_VALID_MASK != 0 {
-            return None;
-        }
-        let trap_id = (code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT;
-        match (
-            code & FAULT_KIND_MASK,
-            code & FAULT_MODULE != 0,
-            code & FAULT_UNDEFINED != 0,
-            code & FAULT_UNKNOWN != 0,
-            trap_id,
-        ) {
-            (FAULT_OVERFLOW, false, false, false, 0) => Some(Self::EncodingLimit),
-            (FAULT_OVERFLOW, false, false, false, id) => match TrapReason::from_code(id) {
+        let base = code & !FAULT_PRUNING;
+        match base & !FAULT_TRAP_MASK {
+            FAULT_OVERFLOW if base == FAULT_OVERFLOW => Some(Self::EncodingLimit),
+            FAULT_OVERFLOW => match TrapReason::from_code(base >> FAULT_TRAP_SHIFT) {
                 Some(reason) => Some(Self::Trap(reason)),
                 None => None,
             },
-            (FAULT_EVAL, false, false, false, 0) => Some(Self::EvalError),
-            (FAULT_EVAL, true, false, false, 0) => Some(Self::ModuleError),
-            (FAULT_EVAL, false, true, false, 0) => Some(Self::UndefinedIdent),
-            (FAULT_EVAL, false, false, true, 0) => Some(Self::UnknownError),
-            (FAULT_ASSERT, false, false, false, 0) => Some(Self::AssertFalse),
-            _ => None,
+            _ => match base {
+                FAULT_EVAL => Some(Self::EvalError),
+                FAULT_ASSERT => Some(Self::AssertFalse),
+                x if x == Self::ModuleError.to_base_code() => Some(Self::ModuleError),
+                x if x == Self::UndefinedIdent.to_base_code() => Some(Self::UndefinedIdent),
+                x if x == Self::UnknownError.to_base_code() => Some(Self::UnknownError),
+                _ => None,
+            },
         }
     }
 
@@ -378,41 +334,21 @@ pub enum ViolationKind {
 }
 
 impl ViolationKind {
-    /// Stable name in runner records and GPU traces
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Invariant => "invariant",
-            Self::InvariantEvaluation => "invariant evaluation error",
-            Self::InvariantOverflow => "invariant encoding overflow",
-            Self::Deadlock => "deadlock",
-            Self::Action => "action property",
-            Self::Initial => "initial property",
-            Self::ActionError => "action property error",
-            Self::AtomError => "liveness atom error",
-            Self::Assert => "assert",
-            Self::Encoding => "encoding overflow",
-            Self::Evaluation => "evaluation error",
-        }
+    wire_tags! {
+        /// Every violation kind, in the order the schema hash reads them.
+        pub(crate) ALL;
+        Invariant => "invariant",
+        InvariantEvaluation => "invariant evaluation error",
+        InvariantOverflow => "invariant encoding overflow",
+        Deadlock => "deadlock",
+        Action => "action property",
+        Initial => "initial property",
+        ActionError => "action property error",
+        AtomError => "liveness atom error",
+        Assert => "assert",
+        Encoding => "encoding overflow",
+        Evaluation => "evaluation error",
     }
-
-    /// Decodes a trace target without allocating
-    pub fn from_wire(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.as_wire() == name)
-    }
-
-    pub(crate) const ALL: [Self; 11] = [
-        Self::Invariant,
-        Self::InvariantEvaluation,
-        Self::InvariantOverflow,
-        Self::Deadlock,
-        Self::Action,
-        Self::Initial,
-        Self::ActionError,
-        Self::AtomError,
-        Self::Assert,
-        Self::Encoding,
-        Self::Evaluation,
-    ];
 }
 
 /// Which check stage raised a fault.
@@ -452,22 +388,10 @@ impl FaultStage {
         matches!(self, Self::Constraint | Self::ActionConstraint)
     }
 
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Next => "next",
-            Self::Constraint => "constraint",
-            Self::ActionConstraint => "action_constraint",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "next" => Some(Self::Next),
-            "constraint" => Some(Self::Constraint),
-            "action_constraint" => Some(Self::ActionConstraint),
-            _ => None,
-        }
+    wire_tags! {
+        Next => "next",
+        Constraint => "constraint",
+        ActionConstraint => "action_constraint",
     }
 }
 
@@ -487,26 +411,12 @@ pub enum RaisedKind {
 }
 
 impl RaisedKind {
-    #[inline]
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Assert => "assert",
-            Self::Core => "error",
-            Self::Module => "module",
-            Self::Undefined => "undefined",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "assert" => Some(Self::Assert),
-            "error" => Some(Self::Core),
-            "module" => Some(Self::Module),
-            "undefined" => Some(Self::Undefined),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
+    wire_tags! {
+        Assert => "assert",
+        Core => "error",
+        Module => "module",
+        Undefined => "undefined",
+        Unknown => "unknown",
     }
 }
 

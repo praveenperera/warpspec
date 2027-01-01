@@ -19,7 +19,7 @@ use warpspec_abi::FaultKind;
 use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{
     ConstraintKind, ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
-    SuccessorCheck, WalkEnd, WalkRequest,
+    Stop, SuccessorCheck, TrapStage, WalkEnd, WalkRequest,
 };
 
 struct Candidate<St> {
@@ -95,7 +95,7 @@ enum End {
     Failed(WalkEnd),
     InvariantError(warpspec_abi::wire::claim::Check),
     Declined(&'static str),
-    Unsettled(&'static str),
+    Trap(Stop),
 }
 
 /// Replays one walk from `(w.seed, id)` through the ordered path, collecting full claim evidence
@@ -168,14 +168,14 @@ fn behavior<P: Spec>(
                     BuildOutcome::Kept => {
                         let checks = match violations::<P>(mode, false, &c.state) {
                             Ok(checks) => checks,
-                            Err(RowStop::Unsettled(why)) => {
-                                return Ok((generated, End::Unsettled(why)));
+                            Err(RowStop::Trap(reason)) => {
+                                return Ok((generated, End::Trap(reason)));
                             }
                             Err(RowStop::Refusal(why)) => {
                                 return Ok((generated, End::Declined(why)));
                             }
                             Err(RowStop::Damaged(why)) => bail!(why),
-                            Err(_) => {
+                            Err(RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Encoding { .. } | RowStop::Unchecked) => {
                                 return Ok((
                                     generated,
                                     End::Declined("missing walk invariant evidence"),
@@ -202,18 +202,18 @@ fn behavior<P: Spec>(
                 if let Some(stop) = stop {
                     let end = match stop {
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow { reason },
+                            predicate: Predicate::EncodingOverflow { reason: Some(trap) },
                             ..
-                        })) => End::Declined(reason.map_or(
-                            "walk exceeds the compiled encoding",
-                            warpspec_abi::TrapReason::description,
+                        })) => End::Trap(Stop::from_trap_at(
+                            std::num::NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
+                            Some(trap), Some(TrapStage::Invariant),
                         )),
-                        RowStop::Encoding { reason, .. } => End::Declined(
-                            reason.map_or(
-                                "walk exceeds the compiled encoding",
-                                warpspec_abi::TrapReason::description,
-                            ),
-                        ),
+                        RowStop::Encoding { site, reason: Some(trap), stage } => {
+                            End::Trap(Stop::from_trap_at(site, Some(trap), Some(stage)))
+                        }
+                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
+                            predicate: Predicate::EncodingOverflow { reason: None }, ..
+                        })) | RowStop::Encoding { reason: None, .. } => End::Declined("walk exceeds the compiled encoding"),
                         RowStop::Fault(failure) => {
                             // TLC counts the successor a constraint raised on
                             let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
@@ -228,7 +228,7 @@ fn behavior<P: Spec>(
                             }
                         }
                         RowStop::Refusal(why) => End::Declined(why),
-                        RowStop::Unsettled(why) => End::Unsettled(why),
+                        RowStop::Trap(reason) => End::Trap(reason),
                         RowStop::Damaged(why) => bail!(why),
                         RowStop::Storage(_) | RowStop::Unchecked => {
                             bail!("unexpected simulation stop")
@@ -806,7 +806,7 @@ fn replay<P: Spec>(
             claim_unsettled("walk invariant requires evaluation on the original model", Progress::Unavailable)
         }
         End::Declined(why) => claim_refusal(why, Progress::Unavailable),
-        End::Unsettled(why) => claim_unsettled(why, Progress::Unavailable),
+        End::Trap(reason) => SearchExit::Stopped(warpspec_abi::wire::claim::EngineStop { reason, progress: Progress::Unavailable }),
     }))
 }
 

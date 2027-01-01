@@ -39,7 +39,7 @@ use crate::value::Value;
 use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts};
 use warpspec_tableau::Tf;
 
-pub(crate) use formula::{Plan, PlanError, ResolvedProps, resolve_props};
+pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Recorder, settled};
 
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each

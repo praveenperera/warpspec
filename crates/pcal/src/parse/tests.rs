@@ -2,8 +2,8 @@
 //! jar printed for the same inputs
 
 use super::*;
-use crate::ast::AstPrinter;
-use crate::token::TLAToken;
+use crate::ast::*;
+use crate::token::{IntPair, TLAToken, TokenType, jlen};
 
 fn lines(ls: &[&str]) -> Vec<String> {
     ls.iter().map(|s| s.to_string()).collect()

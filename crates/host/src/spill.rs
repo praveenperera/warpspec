@@ -26,7 +26,7 @@ impl SpillArgs {
         let Some(dir) = &self.spill else { return Ok(None) };
         let ram = match self.spill_ram {
             Some(r) => r,
-            None => crate::memory::available().map(|a| a / 2).ok_or_else(|| eyre!("cannot read the memory available on this system; pass --spill-ram"))?,
+            None => crate::memory::MemorySnapshot::capture().half().ok_or_else(|| eyre!("cannot read the memory available on this system; pass --spill-ram"))?,
         };
         Ok(Some(Config { dir: dir.clone(), ram }))
     }

@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Continuous check reference measurements",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "rows"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "closure_sha256",
+          "probes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "closure_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "probes": {
+            "type": "object",
+            "propertyNames": {
+              "enum": [
+                "build",
+                "auto",
+                "jit",
+                "interp"
+              ]
+            },
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "candidate"
+              ],
+              "properties": {
+                "candidate": {
+                  "$ref": "#/$defs/capture"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "capture": {
+      "type": "object",
+      "required": [
+        "outcome"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "code",
+            "stdout",
+            "wall",
+            "peak_rss"
+          ],
+          "properties": {
+            "outcome": {
+              "const": "exited"
+            },
+            "code": {
+              "type": "integer"
+            },
+            "stdout": {
+              "type": "string",
+              "description": "The checker's JSON report"
+            },
+            "wall": {
+              "type": "object",
+              "required": [
+                "secs",
+                "nanos"
+              ],
+              "properties": {
+                "secs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "nanos": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "peak_rss": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Bytes"
+            }
+          }
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "timed_out"
+            }
+          }
+        },
+        {
+          "required": [
+            "detail"
+          ],
+          "properties": {
+            "outcome": {
+              "const": "faulted"
+            },
+            "detail": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

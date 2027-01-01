@@ -1,0 +1,21 @@
+{
+  "numbering": [
+    {"name": "nothing read", "leading_state": [], "used_state": [], "used_step": [], "atom_guard": [0, null], "state_order": [], "step_order": [], "step_guards": []},
+    {"name": "folded fairness leaves no guard", "leading_state": [], "used_state": [1, 2], "used_step": [1, 2], "atom_guard": [0, 1, null], "state_order": [1, 2], "step_order": [1, 2], "step_guards": [0, null]},
+    {"name": "leading atoms first, in cfg order", "leading_state": [5, 0, 5], "used_state": [0, 1, 2, 7], "used_step": [3], "atom_guard": [null, null, null, 7], "state_order": [5, 0, 1, 2, 7], "step_order": [3], "step_guards": [4]},
+    {"name": "dropped atoms shift every number", "leading_state": [], "used_state": [9], "used_step": [4], "atom_guard": [null, null, null, null, 9], "state_order": [9], "step_order": [4], "step_guards": [0]},
+    {"name": "two steps share a guard", "leading_state": [], "used_state": [0, 3], "used_step": [0, 1, 2], "atom_guard": [3, null, 3], "state_order": [0, 3], "step_order": [0, 1, 2], "step_guards": [1, null, 1]},
+    {"name": "a guard that is also a leading atom", "leading_state": [6], "used_state": [2, 6], "used_step": [0, 1], "atom_guard": [2, 6], "state_order": [6, 2], "step_order": [0, 1], "step_guards": [1, 0]}
+  ],
+  "weak_fairness_check": [
+    {"enabled": false, "step": false, "check": false},
+    {"enabled": false, "step": true, "check": false},
+    {"enabled": false, "step": "fault", "check": false},
+    {"enabled": true, "step": false, "check": true},
+    {"enabled": true, "step": true, "check": false},
+    {"enabled": true, "step": "fault", "check": "fault"},
+    {"enabled": "fault", "step": false, "check": "fault"},
+    {"enabled": "fault", "step": true, "check": "fault"},
+    {"enabled": "fault", "step": "fault", "check": "fault"}
+  ]
+}

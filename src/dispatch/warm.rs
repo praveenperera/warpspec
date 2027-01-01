@@ -151,17 +151,11 @@ pub(super) fn try_run(
                 output.hint = Some("Increase --slots or use a growing table");
             }
             output.reached(report::Stage::Search);
-            output.generated_cached(&jit.model.meta, jit.model.unkeyed_init.len());
+            output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-            return WarmRun::Done(output.show(
-                Err(warpspec_interp::Stop::Limit(format!(
-                    "search capacity exhausted: {}",
-                    limit.as_wire()
-                ))),
-                Vec::new(),
-                effects,
-            ));
+            let stop = output.capacity_stop(*limit);
+            return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);
     }
@@ -241,7 +235,7 @@ pub(super) fn try_run(
     };
 
     output.reached(report::Stage::Search);
-    output.generated_cached(&jit.model.meta, jit.model.unkeyed_init.len());
+    output.generated_cached(&jit.model);
     output.ran(path, started);
     output.cached(Some(jit.code));
     if walk_plan.is_none() {

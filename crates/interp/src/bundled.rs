@@ -3,5 +3,5 @@
 //! TLAPS proof modules. A module in the spec's directory or a `--lib` directory wins over
 //! these
 
-/// Every bundled module's name and text, and the bundled text of a module by name
-pub use warpspec_modules::{all, source};
+/// Every bundled module's name and text
+pub use warpspec_modules::all;

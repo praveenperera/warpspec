@@ -781,8 +781,8 @@ impl DiscoveryRuns {
 
     /// Where a run of `len` entries goes: host memory while the budget allows
     fn writer(&mut self, len: u64) -> Result<Writer> {
-        if self.store.reserve(len.saturating_mul(BYTES)) {
-            return Ok(Writer::Ram(Vec::with_capacity(len as usize)));
+        if let Some(buf) = self.store.buffer(len)? {
+            return Ok(Writer::Ram(buf));
         }
         let file = self.store.file()?;
         let fence = len.div_ceil(FENCE as u64);

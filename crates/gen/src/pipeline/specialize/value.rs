@@ -619,6 +619,9 @@ impl<'a> Spec<'a> {
             Mode::View if self.input.plan.symmetry.is_some() => {
                 unsupported("an ENABLED in a VIEW under SYMMETRY")
             }
+            Mode::Next if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() => {
+                self.enabled(a, None, env)
+            }
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => self.enabled(a, None, env),
             Mode::Init
             | Mode::Next
@@ -2212,13 +2215,7 @@ impl<'a> Spec<'a> {
             return unsupported("an application of a value whose sort is no function");
         }
         let k = self.key(args, env, st, id)?.value;
-        if matches!(fs, Sort::Function { .. } | Sort::Dynamic)
-            && !self
-                .with_target(Entry::Value.function_target(), |s| {
-                    Ok(s.func_kind(st, f, env))
-                })?
-                .is_built()
-        {
+        if matches!(fs, Sort::Function { .. } | Sort::Dynamic) {
             // An unconverted multi-bound lambda can consume only a prefix.
             // When selection hid the constructor, even its arity is unknown.
             let wide = match &k {
@@ -2227,7 +2224,12 @@ impl<'a> Spec<'a> {
                 CoreVal::Dynamic(_, Sort::Seq(_) | Sort::Dynamic) => true,
                 CoreVal::Dynamic(..) => false,
             };
-            if wide {
+            if wide
+                && !self.with_target(Entry::Value.function_target(), |s| {
+                    Ok(s.func_kind(st, f, env).is_built()
+                        || s.form_scope(st).takes_whole_key(s.input, f, env))
+                })?
+            {
                 return unsupported("a tuple key that may exceed the arity of a lazy function");
             }
         }
@@ -2452,7 +2454,8 @@ impl<'a> Spec<'a> {
         let kind = self.func_kind(st, f, env);
         let domain = if kind.is_built()
             || kind == FuncKind::LazyListed
-            || (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+            || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+                || self.form_scope(st).takes_whole_key(self.input, f, env))
                 && self.constructor(f, env).is_none())
         {
             None
@@ -2529,7 +2532,18 @@ impl<'a> Spec<'a> {
             UpdateBase::Graph(f) => {
                 let depth = clause.path.len() - keys.len();
                 let kind = self.func_kind_at(st, clause, env, depth);
-                let Some(kind) = kind.graph_keys().or_else(|| self.agreed_keys(kind, &f, k)) else {
+                let Some(kind) = kind
+                    .graph_keys()
+                    .or_else(|| self.agreed_keys(kind, &f, k))
+                    .or_else(|| {
+                        (depth == 0
+                            && self.exact_tuple_key(&f, k)
+                            && self
+                                .form_scope(st)
+                                .updates_whole_key(self.input, clause, env))
+                        .then_some(GraphKeys::Listed)
+                    })
+                else {
                     return unsupported("EXCEPT on a possibly unconverted lazy function");
                 };
                 (f, Some(kind))
@@ -2800,6 +2814,22 @@ impl<'a> Spec<'a> {
         }
         let dom = self.domain(f.clone(), id)?;
         self.contains(k.clone(), dom, id)
+    }
+
+    /// A present scalar tuple of the exact domain sort has the same component tests
+    /// in a plain product and in its materialized graph.
+    fn exact_tuple_key(&mut self, f: &CoreVal, k: &CoreVal) -> bool {
+        let (Sort::Function { dom, .. }, CoreVal::Static(key)) = (sorts::of(f), k) else {
+            return false;
+        };
+        let scalar = |s: &Sort| matches!(s, Sort::Int | Sort::Str | Sort::Bool | Sort::Model);
+        (matches!(&*dom, Sort::Tuple(parts) if parts.iter().all(scalar))
+            || matches!(&*dom, Sort::Seq(elem) if scalar(elem)))
+            && sorts::of(k) == *dom
+            && self.keyed_alike(k, &dom)
+            && self
+                .known_domain(f)
+                .is_some_and(|d| matches!(d.node(), Node::Set(xs) if xs.contains(key)))
     }
 
     /// The key test of a function TLC may hold as a lambda or a graph, where no test of `k`
@@ -3349,7 +3379,7 @@ impl<'a> Spec<'a> {
         let id = Some(body.id());
         let mut keyed: Vec<(CanonValue, CoreVal)> = Vec::new();
         let base = self.entries;
-        let mut total = Some(0u64);
+        let mut largest = base;
         for ctx in self.contexts(statics)? {
             let benv = self.raising(raising, |s| s.bind_walked(binds, &ctx, width, env, id))?;
             let key = match <[CanonValue; 1]>::try_from(ctx) {
@@ -3358,14 +3388,12 @@ impl<'a> Spec<'a> {
                 Err(ks) => self.op(self.tree.seq(ks), id)?,
             };
             // Sibling keys do not receive one another's results as operands.
-            // Preserve all their entries for later consumers of the function.
             self.entries = base;
             let v = self.raising(raising, |s| s.value(body, &benv, st))?;
-            total = total.and_then(|n| n.checked_add(self.entries - base));
+            largest.join(self.entries);
             keyed.push((key, v));
         }
-        self.entries = base;
-        self.lists(total, id)?;
+        self.entries = largest;
         self.make_function(keyed, id)
     }
 

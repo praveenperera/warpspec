@@ -15,13 +15,14 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use color_eyre::eyre::{Result, eyre};
+use warpspec_store::spill::SpillDir;
 
 /// Plain data a file can hold and give back
 ///
@@ -110,36 +111,6 @@ pub struct LiveSpill {
     pub ram: u64,
 }
 
-/// A directory of the run's own under the spill root, named as the spill tier names its own, so
-/// `warpspec check` removes it when the runner dies of a signal. Each file is unlinked once
-/// created, and the directory is removed when dropped
-struct SpillDir {
-    path: PathBuf,
-    seq: Cell<u64>,
-}
-
-impl SpillDir {
-    fn new(root: &Path) -> Result<Self> {
-        let path = warpspec_store::spill::own_dir(root).map_err(|e| eyre!("liveness spill directory {}: {e}", root.display()))?;
-        Ok(Self { path, seq: Cell::new(0) })
-    }
-
-    /// A new empty file, unlinked at once so nothing outlives the process
-    fn file(&self) -> Result<File> {
-        let path = self.path.join(format!("live-{}.bin", self.seq.get()));
-        self.seq.set(self.seq.get() + 1);
-        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e| eyre!("{}: {e}", path.display()))?;
-        std::fs::remove_file(&path).map_err(|e| eyre!("{}: {e}", path.display()))?;
-        Ok(file)
-    }
-}
-
-impl Drop for SpillDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// A worker's budget, the process's cap and the spill root, which its memory is made from
 #[derive(Clone)]
 pub(super) struct MemPlan {
@@ -170,7 +141,6 @@ pub(super) struct Mem {
     cap: u64,
     root: PathBuf,
     dir: OnceCell<SpillDir>,
-    spilling: Cell<bool>,
     /// Holds the governor's thread to the cap while this memory has spilled
     watch: OnceCell<governor::Watch>,
     written: Cell<u64>,
@@ -190,7 +160,6 @@ impl Mem {
             cap,
             root,
             dir: OnceCell::new(),
-            spilling: Cell::new(false),
             watch: OnceCell::new(),
             written: Cell::new(0),
             pool: Rc::default(),
@@ -232,11 +201,10 @@ impl Mem {
 
     /// Whether new arrays and stacks go to files
     pub fn spilling(&self) -> bool {
-        self.spilling.get()
+        self.watch.get().is_some()
     }
 
     pub fn start_spilling(&self) {
-        self.spilling.set(true);
         self.watch.get_or_init(|| governor::watch(self.cap));
     }
 
@@ -273,7 +241,8 @@ impl Mem {
     /// past its cap
     pub fn zeroed<T: Pod>(&self, len: usize) -> Result<Arr<T>> {
         const { assert!(align_of::<T>() <= align_of::<u64>()) };
-        let bytes = len * size_of::<T>();
+        let bytes = len.checked_mul(size_of::<T>()).filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| eyre!("liveness array size overflow"))?;
         let words = bytes.div_ceil(8);
         if !self.spilling() {
             self.requested.set(self.requested.get() + bytes as u64);
@@ -293,16 +262,19 @@ impl Mem {
             self.start_spilling();
         }
         if !self.spilling() || len == 0 {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(words)?;
+            buf.resize(words, 0);
             self.allocated.set(self.allocated.get() + (words * 8) as u64);
-            return Ok(Arr::Pool(Pooled { buf: vec![0; words], len, pool: self.pool.clone(), _t: PhantomData }));
+            return Ok(Arr::Pool(Pooled { buf, len, pool: self.pool.clone(), _t: PhantomData }));
         }
 
         let file = self.file()?;
         reserve(&file, bytes as u64)?;
+        let mapped = Mapped::new(file, len)?;
         self.count(bytes);
-        Ok(Arr::Map(Mapped::new(file, len)?))
+        Ok(Arr::Map(mapped))
     }
-
 }
 
 /// Sizes `file` to `bytes` with its blocks allocated, so a full disk is an error here rather
@@ -822,6 +794,19 @@ mod tests {
         drop(a);
         drop(mem);
         assert!(!root.exists() || std::fs::read_dir(&root).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn failed_array_size_and_file_reservation_leave_no_files() {
+        let (mem, root) = spilled(17);
+        assert!(mem.zeroed::<u64>(usize::MAX).is_err());
+        let file = mem.file().unwrap();
+        assert!(reserve(&file, u64::MAX).is_err());
+        assert_eq!(mem.written(), 0);
+        drop(file);
+        drop(mem);
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

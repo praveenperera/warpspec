@@ -331,7 +331,10 @@ pub(super) fn dispatch_walks<'a>(
     match walks(&ready, target, &input, &package, cache, output) {
         Attempt::Claim(w) => {
             if let Some(why) = super::before_decode(&ready, &package, !forced) {
-                output.start(Path::Fallback(super::Retry::Unsettled(why).into()));
+                output.start(Path::Fallback(super::Fallback::new(
+                    super::FallbackKind::Unsettled,
+                    why,
+                )));
                 return ready.walk().map(report::Completion::finished);
             }
             ready
@@ -626,7 +629,7 @@ pub(super) fn dispatch(
                 let claim = match claim {
                     Ok(claim) => claim,
                     Err(why) => {
-                        let why = super::Retry::Unsettled(why).into();
+                        let why = super::Fallback::new(super::FallbackKind::Unsettled, why);
                         return super::interpret(ready, plan, Some(why), output);
                     }
                 };
@@ -833,14 +836,14 @@ fn classify_claim_stop<T>(reason: &ClaimStop) -> Attempt<T> {
             Kind::UnsupportedConstruct,
             "GPU successor multiplicity overflow",
         )),
-        ClaimStop::Encoding { site, reason } => Attempt::Declined(cpu_blocker(
+        ClaimStop::Encoding { site, reason, .. } => Attempt::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
             match reason {
                 Some(trap) => format!("GPU encoding overflow ({trap}) at site {site}"),
                 None => format!("GPU encoding overflow at site {site}"),
             },
         )),
-        ClaimStop::Refusal { reason } | ClaimStop::Unsettled { reason } => {
+        ClaimStop::Refusal { reason, .. } | ClaimStop::Unsettled { reason, .. } => {
             Attempt::Declined(cpu_blocker(Kind::UnsupportedConstruct, reason.as_str()))
         }
         ClaimStop::Internal { message } => {
@@ -1175,6 +1178,7 @@ mod tests {
             "GPU search reached its table_full capacity limit"
         );
         let Attempt::Declined(enc) = classify_claim_stop::<()>(&ClaimStop::Encoding {
+            stage: None,
             site: NonZeroU64::new(7).unwrap(),
             reason: None,
         }) else {
@@ -1183,6 +1187,7 @@ mod tests {
         assert_eq!(enc.kind, Kind::UnsupportedConstruct);
         assert_eq!(enc.reason, "GPU encoding overflow at site 7");
         let Attempt::Declined(enc_trap) = classify_claim_stop::<()>(&ClaimStop::Encoding {
+            stage: None,
             site: NonZeroU64::new(9).unwrap(),
             reason: Some(warpspec_abi::TrapReason::Capacity),
         }) else {

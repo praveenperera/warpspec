@@ -98,7 +98,7 @@ use super::expected::{
 };
 use super::trace_validate::report::{self, Counterexample, Parsed, Witness};
 use crate::fuzz::adapter::Stopped;
-use crate::util::{Waited, capture};
+use crate::util::{Waited, capture, hex};
 
 /// The tlaplus/tlaplus revision of the jar the oracle scripts use (TLC 2026.12.01)
 pub const TLAPLUS_REV: &str = "faafd1753ce53f89ea378419a697cfd2c905f3b7";
@@ -479,6 +479,8 @@ pub enum Run {
 }
 
 /// One model's class; see the module docs
+#[derive(strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
@@ -500,13 +502,7 @@ impl Class {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Match => "match",
-            Self::ExpectedUnsupported => "expected_unsupported",
-            Self::Mismatch => "mismatch",
-            Self::Timeout => "timeout",
-            Self::HarnessError => "harness_error",
-        }
+        self.into()
     }
 }
 
@@ -2682,13 +2678,6 @@ fn override_classes_digest(test_model: &Path) -> Result<String> {
         push_field(&mut hash, &digest);
     }
     Ok(hex(&hash.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
 }
 
 const HEADER: &str = "model\tspec\ttlc_exit\ttlc_distinct\ttlc_generated\ttlc_depth\twarpspec_exit\twarpspec_result\twarpspec_distinct\twarpspec_generated\twarpspec_depth\tclass\tdetail\ttlc_s\twarpspec_s\twitness";

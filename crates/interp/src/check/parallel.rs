@@ -11,14 +11,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::action::Label;
-use crate::check::failure::{At, Broken, Failure};
+use crate::check::failure::{At, Broken, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks};
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Node, Seen};
-use crate::check::verdict::{PropertyKind, Verdict};
+use crate::check::verdict::Verdict;
 use crate::check::witness::Evidence;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -29,6 +29,7 @@ use crate::par::{
     self, ActionId, Encoded, InvResult, Judging, ParPool, ParentResult, SendFault, SuccEntry,
     Successors,
 };
+use crate::startup::{ActionPart, Invariant, Ordinal};
 use crate::value::{self, Atom, Budget, Interner, Value};
 use warpspec_tlc_value::Prehashed;
 
@@ -76,8 +77,8 @@ struct KeptEntry {
     derived_key: Option<Range<usize>>,
     hash: u64,
     action: ActionId,
-    inv_breach: Option<(usize, Breach)>,
-    act_prop: Result<Option<(usize, Breach)>, SendFault>,
+    inv_breach: Option<(Ordinal<Invariant>, Breach)>,
+    act_prop: Result<Option<(Ordinal<ActionPart>, Breach)>, SendFault>,
     ahead: StepRow,
 }
 
@@ -175,9 +176,9 @@ struct WindowSeen {
 }
 
 /// The failure of action property `k` on a step met at `at`
-fn action_failure(k: usize, at: At, breach: Breach) -> Failure {
+fn action_failure(k: Ordinal<ActionPart>, at: At, breach: Breach) -> Failure {
     match breach {
-        Breach::False => Failure::Property(PropertyKind::Action, k, at),
+        Breach::False => Failure::Property(FailedPart::Action(k), at),
         Breach::Error { message, raised } => Failure::ActionPropertyError {
             k,
             at,
@@ -758,8 +759,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         parent: u32,
         wire: &Wire<'_, '_>,
         (state, action): (&Range<usize>, ActionId),
-        inv_breach: Option<(usize, Breach)>,
-        act_prop: Result<Option<(usize, Breach)>, SendFault>,
+        inv_breach: Option<(Ordinal<Invariant>, Breach)>,
+        act_prop: Result<Option<(Ordinal<ActionPart>, Breach)>, SendFault>,
     ) -> R<Option<EarlyStop>> {
         let at = || -> R<At> {
             Ok(At::Pruned {

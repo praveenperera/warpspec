@@ -287,7 +287,8 @@ impl Tools {
 }
 
 /// Runs a `cargo xtask fuzz` command
-pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::ExitCode> {
+pub fn run(root_override: Option<&Path>, command: FuzzCommand) -> Result<std::process::ExitCode> {
+    let checkout = || util::repo_root(root_override);
     match command {
         FuzzCommand::Adapter(a) => {
             let opts = adapter::AdapterOpts {
@@ -314,20 +315,18 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
         }
         FuzzCommand::Setup(t) => setup::setup(&t.dir()?)?,
         FuzzCommand::Diff(a) => {
-            let root = root.ok_or_else(|| eyre!("fuzz diff needs the checkout"))?;
-            if !diff::diff(root, &a)? {
+            if !diff::diff(&checkout()?, &a)? {
                 return Ok(std::process::ExitCode::FAILURE);
             }
         }
         FuzzCommand::Minimize(a) => {
-            let root = root.ok_or_else(|| eyre!("fuzz minimize needs the checkout"))?;
-            diff::minimize_files(root, &a)?;
+            diff::minimize_files(&checkout()?, &a)?;
         }
         FuzzCommand::Init(a) => {
-            let root = root.ok_or_else(|| eyre!("fuzz init needs the checkout"))?;
-            init(root, &a)?;
+            init(&checkout()?, &a)?;
         }
         FuzzCommand::Run(a) => {
+            checkout()?;
             let tools = Tools::installed(a.tools.dir()?)?;
             let mut cmd = tools.fuzztla();
             cmd.arg("run")
@@ -339,18 +338,17 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
             util::run_checked(&mut cmd)?;
         }
         FuzzCommand::Report(a) => {
-            let root = root.ok_or_else(|| eyre!("fuzz report needs the checkout"))?;
-            let (tools, corpus, out) = a.resolve(root)?;
+            let (tools, corpus, out) = a.resolve(&checkout()?)?;
             let summary = corpus::report(&tools, &corpus, &out)?;
             util::say(&summary.to_string());
         }
         FuzzCommand::Recheck(a) => {
-            let root = root.ok_or_else(|| eyre!("fuzz recheck needs the checkout"))?;
-            let (tools, corpus, out) = a.resolve(root)?;
+            let (tools, corpus, out) = a.resolve(&checkout()?)?;
             let summary = corpus::recheck(&tools, &corpus, &out)?;
             util::say(&summary);
         }
         FuzzCommand::Extract(a) => {
+            checkout()?;
             let tools = Tools::installed(a.tools.dir()?)?;
             let corpus = util::absolute(&a.corpus)?;
             let entry = corpus::Corpus::read(&corpus)?.find(&a.hash)?;

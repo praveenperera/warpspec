@@ -333,7 +333,15 @@ impl CheckMode {
             (Self::Continue, true) => InvariantScan::AllUntilFatal,
             // `ModelChecker.doNextCheckInvariants` returns after printing the first false
             // invariant under `-continue` (offset 77)
-            _ => InvariantScan::FirstFailure,
+            (
+                Self::Continue
+                | Self::Bfs
+                | Self::Dfid
+                | Self::Simulate
+                | Self::Generate
+                | Self::Conform,
+                _,
+            ) => InvariantScan::FirstFailure,
         }
     }
 
@@ -342,7 +350,9 @@ impl CheckMode {
     pub const fn error_latch(self) -> ErrorLatch {
         match self {
             Self::Continue => ErrorLatch::LastRaiseWins,
-            _ => ErrorLatch::LatchFirst,
+            Self::Bfs | Self::Dfid | Self::Simulate | Self::Generate | Self::Conform => {
+                ErrorLatch::LatchFirst
+            }
         }
     }
 
@@ -639,7 +649,10 @@ impl DoNextError {
             (ReplayRule::Override { .. }, KeepCallStack::Cleared) => Some(self.recorded_exit(kind)),
             (ReplayRule::Override { .. }, KeepCallStack::Kept) => match kind {
                 RaisedKind::Undefined => Some(75),
-                _ => replay_exit(kind),
+                RaisedKind::Assert
+                | RaisedKind::Core
+                | RaisedKind::Module
+                | RaisedKind::Unknown => replay_exit(kind),
             },
             (ReplayRule::Recorded, KeepCallStack::Recorded(replay)) => {
                 Some(recorded_replay_exit(replay, self.step_code()))
@@ -671,7 +684,10 @@ impl DoNextError {
     pub const fn recorded_exit(self, kind: RaisedKind) -> u8 {
         match (self, kind) {
             (Self::Next, RaisedKind::Assert) => 14,
-            _ => self.step_code(),
+            (
+                Self::Next | Self::ActionProperty | Self::PrunedInvariant | Self::KeptInvariant,
+                _,
+            ) => self.step_code(),
         }
     }
 
@@ -697,21 +713,9 @@ pub enum ViolatedCheck {
 }
 
 impl ViolatedCheck {
-    /// The name the runner's JSON report gives this check
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Invariant => "invariant",
-            Self::ActionProperty => "action_property",
-        }
-    }
-
-    /// Parses [`Self::as_wire`]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "invariant" => Some(Self::Invariant),
-            "action_property" => Some(Self::ActionProperty),
-            _ => None,
-        }
+    wire_tags! {
+        Invariant => "invariant",
+        ActionProperty => "action_property",
     }
 }
 
@@ -729,25 +733,11 @@ pub enum ReplayCheck {
 }
 
 impl ReplayCheck {
-    /// The name the runner's JSON report gives this check
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Invariant => "invariant",
-            Self::PrunedInvariant => "pruned_invariant",
-            Self::ActionProperty => "action_property",
-            Self::Next => "next",
-        }
-    }
-
-    /// Parses [`Self::as_wire`]
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "invariant" => Some(Self::Invariant),
-            "pruned_invariant" => Some(Self::PrunedInvariant),
-            "action_property" => Some(Self::ActionProperty),
-            "next" => Some(Self::Next),
-            _ => None,
-        }
+    wire_tags! {
+        Invariant => "invariant",
+        PrunedInvariant => "pruned_invariant",
+        ActionProperty => "action_property",
+        Next => "next",
     }
 }
 

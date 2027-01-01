@@ -20,9 +20,11 @@ object model (`warpspec-tlc-value`) builds on it too and reaches it through
   Sequences, records and other functions keep apart in their sorts and meet only at the
   empty function, so a set holding a tuple and a function on other keys is declined even
   where TLC sorts it, and so is a set of two kinds, which TLC may search in insertion order.
-- `EXCEPT` declines a model-value key on a sequence or record, and any non-integer key on
-  `<<>>`: TLC fails there on a tuple or record but leaves a function with the same graph as
-  it is.
+- `EXCEPT` declines a key wherever the classes TLC may hold the function in part on it: an
+  untyped model value on a sequence or record, and any non-integer key on
+  `<<>>`. TLC fails there on a
+  tuple or record but leaves a function with the same graph as it is. `operation` states
+  which classes those are, and `GraphDomain::agree_at` decides.
 - Operands, field names and collections of another store are declined before the store
   reads their sorts or ranks (`Store::owns`, `Store::owns_str`).
 - Operators return `OpError`: TLC's own error (`OpFault`), a decline, or a store's limit
@@ -39,3 +41,23 @@ object model (`warpspec-tlc-value`) builds on it too and reaches it through
 `error`, `integer`, `kind` and `text` hold what every evaluator shares: TLC's faults and
 their classification, its 32-bit integer rules, value kinds and how they clash, and string
 literal printing.
+
+## Where a rule lives
+
+| Question | Owner |
+|---|---|
+| What TLC's function and set classes do that equality cannot tell | `src/operation.rs` |
+| Which kinds of value compare, and which pairs are TLC's error | `src/kind.rs`, `src/canon/order.rs` |
+| The operators on canonical values | `src/canon/ops.rs` |
+| Which collections are valid canonical values | `src/canon/checked.rs` |
+| TLC's faults, refusals and resource stops | `src/error.rs` |
+| 32-bit integer rules | `src/integer.rs` |
+| Entries a growing set is charged | `src/entries.rs` |
+
+`src/operation.rs` reads no value. It names how a definition binds its argument (`Binder`),
+the class that receives a call (`FcnKind`), the kinds of key each class refuses
+(`KeyRefusal`), how a lookup visits keys (`LookupStrategy`), what a key outside the domain
+does (`Access`) and which uses sort a set (`SetUse`). An evaluator that holds TLC's objects
+reads the rule for the object it holds. One that holds only canonical values asks
+`GraphDomain::agree_at` first and declines where it says no.
+`crates/tlc-value/tests/operation_rules.rs` checks the table against both.

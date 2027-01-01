@@ -533,8 +533,8 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/tlc-value/src/tlc_ext",
         &["fingerprint", "lazy_fingerprint"],
     ),
-    ("crates/interp/src/java.rs", RECORDS),
-    ("crates/interp/src/java.rs", &["startup_effects"]),
+    ("crates/interp/src/java", RECORDS),
+    ("crates/interp/src/java", &["startup_effects"]),
     ("src/report/dump", &["startup_effects"]),
     ("src/cache", &["continue_invariants", "warm_cache"]),
     ("crates/interp/src/level", &["level_bounds", "tlc_eval"]),
@@ -915,11 +915,7 @@ impl Inventory {
                 }
             }
             // standalone models and proofs do not change the runtime
-            if path.starts_with("formal/")
-                && [".cfg", ".tla", ".lean"]
-                    .iter()
-                    .any(|suffix| path.ends_with(suffix))
-            {
+            if path.starts_with("formal/") && !path.ends_with(".rs") {
                 continue;
             }
             if matched || matches!(change, Change::Deleted(_)) {
@@ -1086,6 +1082,14 @@ mod tests {
             ("crates/interp/src/par.rs", &["startup"]),
             (
                 "crates/interp/src/java.rs",
+                &["startup_effects", "hostile_text", "trace_validation"],
+            ),
+            (
+                "crates/interp/src/java/values.rs",
+                &["startup_effects", "hostile_text", "trace_validation"],
+            ),
+            (
+                "crates/interp/src/java/tlc_ext.rs",
                 &["startup_effects", "hostile_text", "trace_validation"],
             ),
             ("src/report/dump.rs", &["startup_effects"]),
@@ -1353,8 +1357,9 @@ mod tests {
     fn docs_and_retired_modules_add_no_tests() {
         let inventory = inventory();
         let diff = "D\0old/lib.rs\0D\0tests/soundness_audit/old.rs\0M\0docs/releasing.md\0M\0crates/gen/README.md\0";
-        let diff =
-            format!("{diff}A\0formal/example.tla\0A\0formal/example.cfg\0A\0formal/example.lean\0");
+        let diff = format!(
+            "{diff}A\0formal/example.tla\0A\0formal/example.cfg\0A\0formal/example.lean\0A\0formal/vectors/packed-abi.json\0A\0formal/receipts.tsv\0A\0formal/check-proofs.sh\0"
+        );
         assert!(
             inventory
                 .select(changes(&diff).unwrap())

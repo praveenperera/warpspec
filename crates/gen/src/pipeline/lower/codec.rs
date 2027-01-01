@@ -7,6 +7,7 @@ use warpspec_lir::ir::{Pass, Ty};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
 
+use super::edge::Side;
 use super::parts::{Part, Parts, Vars};
 use super::rep::{Rep, Seen, Universes, visit_program};
 use super::state::Field;
@@ -78,7 +79,7 @@ impl Codecs {
                         }
                         Some(Part::Read {
                             var: of,
-                            next: false,
+                            side: Side::Current,
                         }) if *of == var => break,
                         Some(Part::Read { .. } | Part::Update { .. }) | None => {
                             add(&mut codecs.stores, var, None);

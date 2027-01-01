@@ -25,6 +25,8 @@
 //! - [`memory`]: memory admission gate (`Gate`, `MemoryLimit`) and budgeted heap containers
 //!   (`BudgetedVec`, `BudgetedDeque`)
 
+#![warn(clippy::fn_params_excessive_bools, clippy::struct_excessive_bools)]
+
 pub mod bags;
 pub mod canon;
 pub mod cbor;
@@ -45,7 +47,8 @@ pub mod val;
 mod vect;
 
 pub use function::{
-    DomainOrder, FcnDomain, FcnKind, FcnSpec, LINEAR_SEARCH_THRESHOLD, LookupStrategy, SelectMiss,
+    DomainOrder, FcnDomain, FcnKind, FcnSpec, KeyRefusal, LINEAR_SEARCH_THRESHOLD, LookupStrategy,
+    SelectMiss,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
 pub use memory::{ADMIT_FROM, BudgetedDeque, BudgetedVec, Gate, Held, MemoryLimit, held};

@@ -31,8 +31,7 @@ use crate::compile::{CompileError, read_cached_with_prefix, write_cached};
 use crate::driver::{self, Buffer, Driver, DriverError, Function, Image};
 use crate::search::Totals;
 
-/// Threads a block
-const BLOCK: u32 = 256;
+use warpspec_gpu::launch::{BLOCK, grid};
 /// Fewest visited-set slots the recording takes
 const MIN_SLOTS: u64 = 1 << 10;
 /// Device memory the pass leaves free, for the driver's own and the JIT-compiled kernels
@@ -412,9 +411,8 @@ unsafe impl Device for BoundCuda<'_> {
                 Arg::Buf(b) => driver::Arg::Buf(b),
             })
             .collect();
-        let grid = n.div_ceil(u64::from(BLOCK)).clamp(1, u64::from(u32::MAX)) as u32;
         // SAFETY: every kernel takes u64 parameters only, checked against `params` above
-        unsafe { self.0.dev.launch(f, grid, BLOCK, &args) }.map_err(drv_live_err)
+        unsafe { self.0.dev.launch(f, grid(n), BLOCK, &args) }.map_err(drv_live_err)
     }
 }
 
