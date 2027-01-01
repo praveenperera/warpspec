@@ -2,7 +2,7 @@
 
 use serde_json::Value as Json;
 use warpspec_abi::RaisedKind;
-use warpspec_abi::check_order::KeepCallStack;
+use warpspec_abi::check_order::{InitBatch, KeepCallStack};
 use warpspec_abi::wire::claim;
 use warpspec_sema::hir::Expr;
 use warpspec_tableau::frontend::TableauError;
@@ -136,7 +136,12 @@ pub enum Verdict {
     Passed,
     /// Init populated the queue but TLC has no action to expand it with
     NoNextAction,
-    /// A state falsifies an invariant, or a PROPERTY's `[]P`
+    /// A state falsifies an invariant, or a PROPERTY's `[]P`. On an initial state TLC prints no
+    /// closing totals, which the trace's own [`TraceFailure`] says
+    /// ([`InvariantSite::InitialState`])
+    ///
+    /// [`TraceFailure`]: warpspec_abi::trace_recovery::TraceFailure
+    /// [`InvariantSite::InitialState`]: warpspec_abi::trace_recovery::InvariantSite::InitialState
     Violated {
         invariant: String,
     },
@@ -148,7 +153,8 @@ pub enum Verdict {
         at: InvariantErrorAt,
     },
     Deadlock,
-    /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
+    /// A PROPERTY's state predicate fails on an initial state, where TLC prints no closing
+    /// totals ([`PropertyKind::Initial`]), or its `[][A]_v` on a step
     PropertyViolated {
         kind: PropertyKind,
         property: String,
@@ -300,10 +306,37 @@ pub enum InitStep {
 /// Where TLC reports a failure during initial state generation
 #[derive(Clone, Debug, PartialEq)]
 pub enum InitialContext {
-    /// The initial predicate or a module exception without a state attachment
+    /// The error alone: one evaluating the initial predicate, or one checking a state it gave
+    /// that TLC reports without the state
     Predicate,
     /// TLC reports the error with the initial state it was checking
-    AtState(ShownState),
+    AtState(NamedState),
+}
+
+impl InitialContext {
+    /// Where the checker that takes Init's states as `init` reports the error its first pass met
+    /// as `met` checking one of them, which `show` shows where the report names it
+    pub(super) fn of(
+        init: InitBatch,
+        met: CheckRaised,
+        show: impl FnOnce() -> R<ShownState>,
+    ) -> R<Self> {
+        Ok(match StateAttachment::of(init, met) {
+            StateAttachment::Named => Self::AtState(NamedState(show()?)),
+            StateAttachment::Alone => Self::Predicate,
+        })
+    }
+}
+
+/// An initial state TLC's report names, which only [`InitialContext::of`] makes
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedState(ShownState);
+
+impl std::ops::Deref for NamedState {
+    type Target = ShownState;
+    fn deref(&self) -> &ShownState {
+        &self.0
+    }
 }
 
 /// Which of TLC's messages says that a conjunct of Init is no Boolean
@@ -335,6 +368,38 @@ pub enum InitDiagnostic {
     },
 }
 
+/// Whether TLC's report of an error checking an initial state names that state, as
+/// `EC.TLC_INITIAL_STATE` (2102) "While working on the initial state", or is the error alone
+/// (1000). [`StateAttachment::of`] is the only rule, with and without `-continue`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StateAttachment {
+    Named,
+    Alone,
+}
+
+impl StateAttachment {
+    /// What the checker that takes Init's states as `init` reports of the error its first pass
+    /// met as `met`. That pass runs TLC's `FastTool` ([`crate::eval::Machine::fast_tool`]), so
+    /// `met` is the class the exception was raised with, which no value's source replaced
+    pub(super) fn of(init: InitBatch, met: CheckRaised) -> Self {
+        match init {
+            // `DFIDModelChecker.doInit` names the state for every error
+            InitBatch::Whole => Self::Named,
+            // `ModelChecker.DoInitFunctor` keeps the state for any other error, but a module's
+            // `EvalException` or a false `Assert` escapes before it does
+            InitBatch::Streamed => match met {
+                CheckRaised::Method
+                | CheckRaised::Tlc
+                | CheckRaised::Sourced
+                | CheckRaised::Undefined
+                | CheckRaised::Runtime
+                | CheckRaised::NotBoolean => Self::Named,
+                CheckRaised::Module | CheckRaised::Overflow | CheckRaised::Assert => Self::Alone,
+            },
+        }
+    }
+}
+
 /// The totals TLC closes with after an error checking an initial state. TLC prints the
 /// error, computes the initial states again with the tool that places errors, counting them
 /// from 0, and stops that second pass where the error is raised again. An error a composite
@@ -355,7 +420,7 @@ pub enum InitTotals {
 
 /// What kind of error TLC raises checking an initial state, which decides its totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Raised {
+pub(crate) enum CheckRaised {
     /// TLC's own error, such as comparing values of different kinds, which TLC may raise as a
     /// `FingerprintException` where a composite value's operation raises it, which the
     /// interpreter does not tell apart
@@ -380,14 +445,14 @@ pub(crate) enum Raised {
     /// finds testing the value it got, past any operation that could raise a
     /// `FingerprintException`
     NotBoolean,
-    /// [`Raised::Tlc`] that TLC's second pass over Init raises outside any value's source,
+    /// [`CheckRaised::Tlc`] that TLC's second pass over Init raises outside any value's source,
     /// as a `RuntimeException` that stops the pass there; only that pass tells it apart
     Runtime,
 }
 
-impl Raised {
+impl CheckRaised {
     /// The kind of error `f` is, none for a fault TLC does not raise
-    pub(crate) fn of(f: &Fault) -> Option<Raised> {
+    pub(crate) fn of(f: &Fault) -> Option<CheckRaised> {
         use warpspec_value::FaultClass;
         let class = f.class();
         if matches!(f, Fault::Method(_)) {
@@ -407,42 +472,42 @@ impl Raised {
     /// for a value that is no Boolean, which TLC finds past the evaluation
     pub(crate) fn kind(self) -> Option<RaisedKind> {
         match self {
-            Raised::Method
-            | Raised::Tlc
-            | Raised::Sourced
-            | Raised::Undefined
-            | Raised::Runtime => Some(RaisedKind::Core),
-            Raised::Module | Raised::Overflow => Some(RaisedKind::Module),
-            Raised::Assert => Some(RaisedKind::Assert),
-            Raised::NotBoolean => None,
+            CheckRaised::Method
+            | CheckRaised::Tlc
+            | CheckRaised::Sourced
+            | CheckRaised::Undefined
+            | CheckRaised::Runtime => Some(RaisedKind::Core),
+            CheckRaised::Module | CheckRaised::Overflow => Some(RaisedKind::Module),
+            CheckRaised::Assert => Some(RaisedKind::Assert),
+            CheckRaised::NotBoolean => None,
         }
     }
 
     /// The class a compiled claim states this error by, which names an undefined identifier
-    /// apart from the core errors [`Raised::kind`] counts it with
+    /// apart from the core errors [`CheckRaised::kind`] counts it with
     pub(crate) fn claimed(self) -> Option<RaisedKind> {
         match self {
-            Raised::Undefined => Some(RaisedKind::Undefined),
+            CheckRaised::Undefined => Some(RaisedKind::Undefined),
             // TLC's test for a Boolean raises a core error of its own
-            Raised::NotBoolean => Some(RaisedKind::Core),
-            _ => self.kind(),
+            CheckRaised::NotBoolean => Some(RaisedKind::Core),
+            CheckRaised::Method
+            | CheckRaised::Tlc
+            | CheckRaised::Sourced
+            | CheckRaised::Runtime
+            | CheckRaised::Module
+            | CheckRaised::Overflow
+            | CheckRaised::Assert => self.kind(),
         }
     }
 
-    /// Whether TLC reports this error checking an initial state with that state, as
-    /// `EC.TLC_INITIAL_STATE` (2102) "While working on the initial state", rather than alone
-    /// (1000): `ModelChecker.modelCheck` prints a standard module's `EvalException` and a
-    /// false `Assert` without it, while `DFIDModelChecker` names the state for every error
-    pub(super) fn at_state(self) -> bool {
-        match self {
-            Raised::Method
-            | Raised::Tlc
-            | Raised::Sourced
-            | Raised::Undefined
-            | Raised::Runtime
-            | Raised::NotBoolean => true,
-            Raised::Module | Raised::Overflow | Raised::Assert => false,
-        }
+    /// Whether a claim may state class `stated` for this error, which Init's first pass met
+    /// without any source. A claim states the class the call-stack tool raises, which is the
+    /// core evaluator's where a value's source replaced the exception. The second pass, which
+    /// has the sources, settles which ([`Evidence::initial_class`])
+    ///
+    /// [`Evidence::initial_class`]: super::witness::Evidence::initial_class
+    pub(super) fn may_be_claimed(self, stated: RaisedKind) -> bool {
+        self.claimed() == Some(stated) || stated == RaisedKind::Core
     }
 
     /// TLC's totals for this error raised on the `k`th initial state, where Init gives
@@ -450,19 +515,19 @@ impl Raised {
     pub(super) fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
         match (self, all) {
             (
-                Raised::Method
-                | Raised::Undefined
-                | Raised::Module
-                | Raised::Overflow
-                | Raised::Assert
-                | Raised::NotBoolean
-                | Raised::Runtime,
+                CheckRaised::Method
+                | CheckRaised::Undefined
+                | CheckRaised::Module
+                | CheckRaised::Overflow
+                | CheckRaised::Assert
+                | CheckRaised::NotBoolean
+                | CheckRaised::Runtime,
                 _,
             ) => InitTotals::SoFar,
             // replay changes the reported count only if it visits another state
-            (Raised::Sourced | Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
-            (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
-            (Raised::Sourced | Raised::Tlc, _) => InitTotals::Unknown,
+            (CheckRaised::Sourced | CheckRaised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
+            (CheckRaised::Sourced, Some(n)) => InitTotals::Replayed(n),
+            (CheckRaised::Sourced | CheckRaised::Tlc, _) => InitTotals::Unknown,
         }
     }
 
@@ -470,12 +535,12 @@ impl Raised {
     pub(super) fn counts_past(self) -> bool {
         !matches!(
             self,
-            Raised::Method
-                | Raised::Module
-                | Raised::Overflow
-                | Raised::Assert
-                | Raised::NotBoolean
-                | Raised::Runtime
+            CheckRaised::Method
+                | CheckRaised::Module
+                | CheckRaised::Overflow
+                | CheckRaised::Assert
+                | CheckRaised::NotBoolean
+                | CheckRaised::Runtime
         )
     }
 }
@@ -600,5 +665,69 @@ impl PropertyKind {
             Self::Action => "action",
             Self::SafetyTemporal => "safety_temporal",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVERY_RAISED: [CheckRaised; 9] = [
+        CheckRaised::Tlc,
+        CheckRaised::Method,
+        CheckRaised::Sourced,
+        CheckRaised::Undefined,
+        CheckRaised::Module,
+        CheckRaised::Overflow,
+        CheckRaised::Assert,
+        CheckRaised::NotBoolean,
+        CheckRaised::Runtime,
+    ];
+
+    #[test]
+    fn only_a_breadth_first_eval_exception_is_reported_without_its_state() {
+        let alone = |init| {
+            EVERY_RAISED
+                .into_iter()
+                .filter(|&met| StateAttachment::of(init, met) == StateAttachment::Alone)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            alone(InitBatch::Streamed),
+            [
+                CheckRaised::Module,
+                CheckRaised::Overflow,
+                CheckRaised::Assert
+            ]
+        );
+        assert_eq!(alone(InitBatch::Whole), []);
+    }
+
+    #[test]
+    fn a_claim_states_an_errors_own_class_or_the_one_a_source_gives_it() {
+        let stated = [
+            RaisedKind::Assert,
+            RaisedKind::Core,
+            RaisedKind::Module,
+            RaisedKind::Undefined,
+            RaisedKind::Unknown,
+        ];
+        let allowed = |met: CheckRaised| stated.map(|kind| met.may_be_claimed(kind));
+        assert_eq!(
+            allowed(CheckRaised::Module),
+            [false, true, true, false, false]
+        );
+        assert_eq!(
+            allowed(CheckRaised::Assert),
+            [true, true, false, false, false]
+        );
+        assert_eq!(
+            allowed(CheckRaised::Undefined),
+            [false, true, false, true, false]
+        );
+        assert_eq!(
+            allowed(CheckRaised::Tlc),
+            [false, true, false, false, false]
+        );
     }
 }

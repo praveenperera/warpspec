@@ -10,7 +10,7 @@ use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks
 use crate::value::Value;
 
 use crate::check::search::Search;
-use crate::check::verdict::{CheckError, Pruner, Raised};
+use crate::check::verdict::{CheckError, CheckRaised, Pruner};
 use crate::check::witness::Evidence;
 
 /// How a state fails an invariant
@@ -19,12 +19,15 @@ pub(crate) enum Breach {
     /// The invariant is FALSE there
     False,
     /// Evaluating it raised an error TLC raises too
-    Error { message: CheckError, raised: Raised },
+    Error {
+        message: CheckError,
+        raised: CheckRaised,
+    },
 }
 
 impl Breach {
     pub(crate) fn raised(f: Fault) -> R<Self> {
-        let Some(raised) = Raised::of(&f) else {
+        let Some(raised) = CheckRaised::of(&f) else {
             return Err(f);
         };
         Ok(Self::Error {
@@ -56,7 +59,7 @@ pub(super) fn scan_invariants<'p>(
             Ok(Value::Bool(false)) => Breach::False,
             Ok(_) => Breach::Error {
                 message: CheckError::predicate(m.prog, inv.expr, &inv.name),
-                raised: Raised::NotBoolean,
+                raised: CheckRaised::NotBoolean,
             },
             Err(f) => Breach::raised(f)?,
         };
@@ -162,7 +165,7 @@ impl<'p> Machine<'p> {
                         true => CheckError::non_boolean(&v.to_string()),
                         false => CheckError::predicate(self.prog, p.expr, &p.property),
                     },
-                    raised: Raised::NotBoolean,
+                    raised: CheckRaised::NotBoolean,
                 },
                 Err(f) => Breach::raised(f)?,
             };

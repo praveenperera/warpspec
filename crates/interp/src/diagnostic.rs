@@ -3,7 +3,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId, VarId};
-use warpspec_tlc_value::val::{AsRaised, ValueSources};
+use warpspec_tlc_value::val::ValueSources;
 
 use crate::{
     CheckError,
@@ -256,7 +256,6 @@ fn may_hold_sources(t: St<'_>) -> Vec<bool> {
 pub(crate) struct CallStack {
     pass: Cell<Option<DiagnosticPass>>,
     sources: Cell<ValueSources>,
-    as_raised: AsRaised,
     /// What the cfg's VIEW reads, computed at its first evaluation
     view: OnceCell<SourcedReads>,
     /// What each part of the VIEW that no operator, bound or LET around it gives a value reads,
@@ -416,21 +415,10 @@ impl Machine<'_> {
         result
     }
 
-    /// The exceptions value sources replaced, as TLC's ordinary pass meets them
-    pub(crate) fn as_raised(&self) -> &AsRaised {
-        &self.calls.as_raised
-    }
-
-    /// The error `TLCEval` raises in place of the exception `fault`, which it catches whatever
-    /// source its value has
-    pub(crate) fn caught_eval(&self, fault: Fault) -> Fault {
-        self.calls.as_raised.clear();
-        self.leaves_method(fault.wrapped())
-    }
-
-    /// FastTool sees the original exception when it fingerprints initial states or
-    /// checks liveness atoms. Only the diagnostic Init pass wraps errors in values
-    /// it built with a source
+    /// Runs `run` as TLC's `FastTool`, which gives no value a source, so no value's handler
+    /// replaces an exception and its class is the one it was raised with. TLC checks and
+    /// fingerprints initial states this way, and liveness atoms. Only the diagnostic Init pass
+    /// wraps errors in values it built with a source
     pub(crate) fn fast_tool<T>(&self, run: impl FnOnce() -> T) -> T {
         match self.calls.pass.get() {
             Some(DiagnosticPass::Init) => run(),

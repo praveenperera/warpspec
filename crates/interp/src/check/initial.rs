@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use warpspec_abi::check_order::{CheckMode, InvariantScan};
+use warpspec_abi::check_order::{CheckMode, InitBatch, InvariantScan};
 use warpspec_abi::wire::claim;
 
 use crate::ShownState;
@@ -32,8 +32,7 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, InitDiagnostic, InitStep, InitTotals, InitialContext, InvariantErrorAt, Raised,
-    Verdict,
+    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -125,7 +124,7 @@ pub(super) enum Initial {
     /// The failure that stops the search there, if any
     Checked(Option<Failure>),
     /// An error TLC raises checking it, in TLC's words, and its kind
-    Raised(CheckError, Raised),
+    Raised(CheckError, CheckRaised),
     /// An error fingerprinting a state whose variable holds an unsorted set enumeration that
     /// TLC also fails to print (`errState.toString()` throws uncaught, exit 255)
     Unprintable(String),
@@ -135,7 +134,7 @@ pub(super) enum Initial {
 }
 
 impl Initial {
-    pub(super) fn failure(&self) -> Option<(InitialSite, &CheckError, Raised, bool)> {
+    pub(super) fn failure(&self) -> Option<(InitialSite, &CheckError, CheckRaised, bool)> {
         match self {
             Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised, false)),
             Self::Checked(Some(Failure::Invariant(k, at, Breach::Error { message, raised }))) => {
@@ -157,7 +156,19 @@ impl Initial {
                 *raised,
                 matches!(at, At::Kept(_)),
             )),
-            _ => None,
+            Self::Checked(
+                None
+                | Some(
+                    Failure::Invariant(_, _, Breach::False)
+                    | Failure::Deadlock(_)
+                    | Failure::Next(_)
+                    | Failure::Property(..)
+                    | Failure::ActionPropertyError { .. }
+                    | Failure::Liveness { .. },
+                ),
+            )
+            | Self::Unprintable(_)
+            | Self::LiveError(_) => None,
         }
     }
 }
@@ -191,6 +202,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// computes every initial state before checking the first
     pub(super) fn deepens(&self) -> bool {
         self.dfid.is_some() || self.evidence.deepened()
+    }
+
+    /// How TLC's checker takes the states Init gives
+    pub(super) fn init_batch(&self) -> InitBatch {
+        match self.deepens() {
+            true => InitBatch::Whole,
+            false => InitBatch::Streamed,
+        }
     }
 
     pub(super) fn initial_then<T: From<(Verdict, Option<Trace>)>>(
@@ -268,10 +287,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 if !batch {
                     this.stats.credit(1)?;
                 }
-                this.m.as_raised().clear();
                 let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
-                    Err(f) => match Raised::of(&f) {
+                    Err(f) => match CheckRaised::of(&f) {
                         Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
                         None => return Err(f),
                     },
@@ -281,23 +299,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // this pass does, and the same second pass places its error
                 if let Some((site, fault, raised, stored)) = checked.failure() {
                     let mut converted = false;
-                    let context =
-                        if batch || raised.at_state() && !this.m.as_raised().was_eval(fault) {
-                            let (text, vars, tla) =
-                                show_state(prog, this.m.budget(), t.iter().map(Some))?;
-                            for v in t.iter() {
-                                converted |= v.convert_shown(this.m.budget())?;
-                            }
-                            InitialContext::AtState(ShownState { text, vars, tla })
-                        } else {
-                            InitialContext::Predicate
-                        };
+                    let context = InitialContext::of(this.init_batch(), raised, || {
+                        let (text, vars, tla) =
+                            show_state(prog, this.m.budget(), t.iter().map(Some))?;
+                        for v in t.iter() {
+                            converted |= v.convert_shown(this.m.budget())?;
+                        }
+                        Ok(ShownState { text, vars, tla })
+                    })?;
                     let fault = fault.clone();
                     let claimed = match checked {
                         Initial::Checked(f) => f,
-                        _ => None,
+                        Initial::Raised(..) | Initial::Unprintable(_) | Initial::LiveError(_) => {
+                            None
+                        }
                     };
                     replay_check = Some((
+                        context.clone(),
                         InitReplay::Check {
                             converted,
                             site,
@@ -408,10 +426,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 u => return Err(u),
             },
         }
-        if let Some((cause, claimed)) = replay_check {
+        if let Some((context, cause, claimed)) = replay_check {
             E::initial_check(self, claimed)?;
             let result = self.initial_error(cause, &mut level)?;
-            return self.initial_result(result).map(T::from);
+            return self.initial_result(result, &context).map(T::from);
         }
         if let Some(message) = unprintable {
             if self.cont.is_some() {
@@ -482,10 +500,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does; an unsorted set in a state variable fails both
         // `fingerPrint()` and `errState.toString()`, throwing uncaught (exit 255)
-        let kept = match self
-            .m
-            .state_constraints_hold(St::Full(&t), 1, &Known::NONE, self.checks)
-        {
+        let m = self.m;
+        let constrained =
+            m.fast_tool(|| m.state_constraints_hold(St::Full(&t), 1, &Known::NONE, self.checks));
+        let kept = match constrained {
             Ok(true) => {
                 for v in t.iter() {
                     if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
@@ -495,7 +513,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 match self.m.fast_tool(|| self.derived_key(State::Built(&t), 1)) {
                     Ok(d) => Some(d),
                     Err(f)
-                        if Raised::of(&f).is_some()
+                        if CheckRaised::of(&f).is_some()
                             && t.iter().any(value::holds_unlisted_union) =>
                     {
                         return Ok(Initial::Unprintable(f.to_string()));
@@ -516,9 +534,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Ok(false) => None,
             Err(error) => {
                 let (index, why, raised) = match error {
-                    ConstraintError::NotBoolean(i, why) => (i, why, Raised::NotBoolean),
+                    ConstraintError::NotBoolean(i, why) => (i, why, CheckRaised::NotBoolean),
                     ConstraintError::Raised(i, f) => {
-                        let Some(raised) = Raised::of(&f) else {
+                        let Some(raised) = CheckRaised::of(&f) else {
                             return Err(f);
                         };
                         (i, CheckError::raised(f)?, raised)
@@ -595,10 +613,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             for (k, inv) in self.props.invariants.ordered() {
                 let _level = self.m.at_level(1);
                 let name = &inv.name;
-                match self
-                    .m
-                    .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
-                {
+                let holds =
+                    m.fast_tool(|| m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t))));
+                match holds {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
@@ -625,12 +642,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Ok(_) => {
                         let breach = Breach::Error {
                             message: CheckError::predicate(self.prog, inv.expr, name),
-                            raised: Raised::NotBoolean,
+                            raised: CheckRaised::NotBoolean,
                         };
                         return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
                     }
                     Err(f) => {
-                        if let Some(raised) = Raised::of(&f) {
+                        if let Some(raised) = CheckRaised::of(&f) {
                             let breach = Breach::Error {
                                 message: CheckError::raised(f)?,
                                 raised,
@@ -641,20 +658,21 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 }
             }
-        } else if !invariants_hold && let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
+        } else if !invariants_hold
+            && let Some((k, breach)) = m.fast_tool(|| self.invariants(St::Full(&t), 1))?
+        {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
-        Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(
-            |(k, breach)| match breach {
-                Breach::False => Failure::Property(FailedPart::Initial(k), at),
-                Breach::Error { message, raised } => Failure::InitPropertyError {
-                    k,
-                    at,
-                    message,
-                    raised,
-                },
+        let property = m.fast_tool(|| self.init_properties(St::Full(&t)))?;
+        Ok(Initial::Checked(property.map(|(k, breach)| match breach {
+            Breach::False => Failure::Property(FailedPart::Initial(k), at),
+            Breach::Error { message, raised } => Failure::InitPropertyError {
+                k,
+                at,
+                message,
+                raised,
             },
-        )))
+        })))
     }
 
     /// TLC repeats a failed generation before inspecting any state from a failed batch
@@ -666,7 +684,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         E::initial_raised(self, &fault)?;
         let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
         let result = self.initial_error(InitReplay::Evaluation(fault), level)?;
-        self.initial_result(result)
+        self.initial_result(result, &InitialContext::Predicate)
     }
 
     /// Places the error `cause` with TLC's second pass over Init, then dumps the states Init
@@ -709,12 +727,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok(result)
     }
 
-    fn initial_result(&mut self, result: (Verdict, Option<Trace>)) -> R<(Verdict, Option<Trace>)> {
+    /// The answer to an error the search stops at on Init, which TLC reports in `context`. Under
+    /// `--continue` it joins the failures before it
+    fn initial_result(
+        &mut self,
+        result: (Verdict, Option<Trace>),
+        context: &InitialContext,
+    ) -> R<(Verdict, Option<Trace>)> {
         use crate::diag::ContinueKind;
         let Some(mut cont) = self.cont.take() else {
             return Ok(result);
         };
-        let (kind, depth) = match result.0 {
+        let (kind, depth, error) = match result.0 {
             Verdict::InvariantError {
                 invariant,
                 message,
@@ -722,24 +746,33 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             } => (
                 ContinueKind::InvariantError {
                     name: invariant,
-                    message,
+                    message: message.clone(),
                     at: crate::diag::ContinueRaise::Initial(totals),
                 },
                 1,
+                message,
             ),
             Verdict::InitError {
                 message,
                 at: InitStep::State(totals),
-            } if !cont.is_empty() => (ContinueKind::InitError { message, totals }, 1),
+            } if !cont.is_empty() => (
+                ContinueKind::InitError {
+                    message: message.clone(),
+                    totals,
+                },
+                1,
+                message,
+            ),
             Verdict::InitError {
                 message,
                 at: InitStep::Predicate,
             } if !cont.is_empty() => (
                 ContinueKind::InitError {
-                    message,
+                    message: message.clone(),
                     totals: InitTotals::SoFar,
                 },
                 0,
+                message,
             ),
             Verdict::InitError { .. } => return Ok(result),
             Verdict::Passed
@@ -762,11 +795,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | Verdict::SpecError { .. }
             | Verdict::Continued(_) => return Err(mismatch()),
         };
-        let names_state = !matches!(
-            &*self.m.output.init_diagnostic.borrow(),
-            Some(InitDiagnostic::Evaluation { context, .. })
-                if matches!(**context, InitialContext::Predicate)
-        );
+        let trace = match context {
+            InitialContext::Predicate => None,
+            InitialContext::AtState(state) => Some(
+                result
+                    .1
+                    .unwrap_or_else(|| Trace::at_initial_state(&error, state)),
+            ),
+        };
         let mut snap = self.stats.clone();
         snap.depth = self.depth();
         cont.record(
@@ -774,7 +810,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             depth,
             (0, self.stats.generated, 0),
             Some(snap),
-            result.1.filter(|_| names_state),
+            trace,
             self.take_display(),
         );
         Ok((Verdict::Continued(cont.finish()), None))

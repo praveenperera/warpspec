@@ -4,14 +4,13 @@ use crate::list::List;
 use crate::memory::Gate;
 use crate::order::Order;
 use crate::order::OrderLog;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::time::Instant;
 use warpspec_value::error::Fault;
 use warpspec_value::error::R;
-use warpspec_value::error::TlcException;
 use warpspec_value::kind::DEFAULT_MAX_SET_SIZE;
 use warpspec_value::kind::value_vec_limit;
 
@@ -83,7 +82,6 @@ pub struct Budget<'a> {
     pub(super) memory: Option<&'a Gate>,
     /// Evaluator callback for opaque lazy functions and filters, present during evaluation
     eval: Option<&'a dyn LazyEval>,
-    as_raised: Option<&'a AsRaised>,
 }
 
 /// Which value sources can affect the exception TLC reports
@@ -115,33 +113,6 @@ impl ValueSources {
             }
             Self::Inherited => handler(fault),
         }
-    }
-}
-
-/// The last `EvalException` the handler of a value's source replaced, as it was raised
-///
-/// TLC gives values a source only in its diagnostic pass, so its ordinary pass meets this
-/// exception and not the one the handler made of it
-#[derive(Default)]
-pub struct AsRaised(RefCell<Option<Fault>>);
-
-impl AsRaised {
-    fn replaced(&self, fault: &Fault) {
-        if fault.class().tlc_exception() == Some(TlcException::Eval) {
-            self.0.replace(Some(fault.clone()));
-        }
-    }
-
-    pub fn clear(&self) {
-        self.0.take();
-    }
-
-    /// Whether the error `message` was raised as an `EvalException` that a source replaced
-    pub fn was_eval(&self, message: &str) -> bool {
-        self.0
-            .borrow()
-            .as_ref()
-            .is_some_and(|fault| fault.message() == message)
     }
 }
 
@@ -197,7 +168,6 @@ impl<'a> Budget<'a> {
             order_log: None,
             immutable_order: false,
             eval: None,
-            as_raised: None,
         }
     }
 
@@ -269,12 +239,6 @@ impl<'a> Budget<'a> {
         self
     }
 
-    /// Keeps in `as_raised` the exceptions that value sources replace
-    pub fn with_as_raised(mut self, as_raised: &'a AsRaised) -> Self {
-        self.as_raised = Some(as_raised);
-        self
-    }
-
     /// Use the current tool's sources without changing values shared with replay
     pub fn with_sources(mut self, sources: ValueSources) -> Self {
         self.sources = sources;
@@ -288,11 +252,6 @@ impl<'a> Budget<'a> {
 
     /// What `handler` makes of `fault` where it leaves a value TLC can give a source
     pub fn caught(self, fault: Fault, handler: impl FnOnce(Fault) -> Fault) -> Fault {
-        if self.sources.tracks_expressions()
-            && let Some(as_raised) = self.as_raised
-        {
-            as_raised.replaced(&fault);
-        }
         self.sources.caught(fault, handler)
     }
 

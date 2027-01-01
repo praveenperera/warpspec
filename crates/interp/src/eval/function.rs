@@ -188,7 +188,7 @@ impl<'p> Machine<'p> {
                     // a function built outside the call-stack tool has no source to wrap with
                     return Err(match self.untraced() {
                         true => f,
-                        false => self.budget().caught(f, |f| f.wrapped().sourced()),
+                        false => f.wrapped().sourced(),
                     });
                 }
                 other => other?,

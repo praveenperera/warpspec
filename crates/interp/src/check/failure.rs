@@ -21,7 +21,7 @@ use crate::check::recovery::replay_stack;
 use crate::check::report::{RecoveredTrace, Trace};
 use crate::check::search::Search;
 use crate::check::verdict::{
-    CheckError, InvariantErrorAt, NextCause, PropertyKind, Raised, Replay, Verdict,
+    CheckError, CheckRaised, InvariantErrorAt, NextCause, PropertyKind, Replay, Verdict,
 };
 use crate::check::witness::{Evidence, VerifiedFailure};
 use crate::error::Fault;
@@ -67,14 +67,14 @@ pub(super) enum Failure {
         k: Ordinal<InitialPart>,
         at: At,
         message: CheckError,
-        raised: Raised,
+        raised: CheckRaised,
     },
     /// Evaluating a `[][A]_v` action property raised an error TLC raises too, on a step
     ActionPropertyError {
         k: Ordinal<ActionPart>,
         at: At,
         message: CheckError,
-        raised: Raised,
+        raised: CheckRaised,
     },
     /// TLC's liveness step on kept state `from` raised an error evaluating `atom`
     Liveness {
@@ -114,7 +114,19 @@ impl Failure {
             | Failure::ActionPropertyError {
                 at: At::Kept(id), ..
             } => Some(*id),
-            _ => None,
+            Failure::Invariant(_, At::Pruned { .. } | At::Seen { .. }, _)
+            | Failure::Property(_, At::Pruned { .. } | At::Seen { .. })
+            | Failure::InitPropertyError {
+                at: At::Pruned { .. } | At::Seen { .. },
+                ..
+            }
+            | Failure::ActionPropertyError {
+                at: At::Pruned { .. } | At::Seen { .. },
+                ..
+            }
+            | Failure::Deadlock(_)
+            | Failure::Next(_)
+            | Failure::Liveness { .. } => None,
         }
     }
 }
@@ -174,7 +186,20 @@ impl Broken {
     pub(super) fn raised(&self) -> RaisedKind {
         match &self.message {
             CheckError::Raised(TlcError::Undefined(_)) => RaisedKind::Undefined,
-            _ => self.cause.raised(),
+            CheckError::Raised(
+                TlcError::Eval(_)
+                | TlcError::Method(_)
+                | TlcError::Sourced(_)
+                | TlcError::Module(_)
+                | TlcError::Arithmetic(..)
+                | TlcError::EmptySequence(_)
+                | TlcError::Overflow(_)
+                | TlcError::Assert(_),
+            )
+            | CheckError::NoChoice(_)
+            | CheckError::NonBoolean(_)
+            | CheckError::Incomplete(_)
+            | CheckError::Unprintable(_) => self.cause.raised(),
         }
     }
 }
@@ -264,15 +289,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let message = placed(message);
                 let t = self.render(&self.path(&at), Head::ActionPropertyError(&property))?;
                 let cause = match raised {
-                    Raised::Assert => NextCause::Assert,
-                    Raised::Module => NextCause::Module,
-                    Raised::Overflow => NextCause::Overflow,
-                    Raised::Method
-                    | Raised::Tlc
-                    | Raised::Sourced
-                    | Raised::Undefined
-                    | Raised::Runtime
-                    | Raised::NotBoolean => NextCause::Eval,
+                    CheckRaised::Assert => NextCause::Assert,
+                    CheckRaised::Module => NextCause::Module,
+                    CheckRaised::Overflow => NextCause::Overflow,
+                    CheckRaised::Method
+                    | CheckRaised::Tlc
+                    | CheckRaised::Sourced
+                    | CheckRaised::Undefined
+                    | CheckRaised::Runtime
+                    | CheckRaised::NotBoolean => NextCause::Eval,
                 };
                 (
                     Verdict::ActionPropertyError {

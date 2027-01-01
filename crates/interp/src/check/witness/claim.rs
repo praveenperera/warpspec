@@ -20,7 +20,7 @@ use crate::check::failure::recovery;
 use crate::check::judge::first_invariant;
 use crate::check::report::{InitCount, Stats};
 use crate::check::search::Search;
-use crate::check::verdict::Raised;
+use crate::check::verdict::CheckRaised;
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::{ContinueCursor, Cursor};
 use crate::check::witness::words::{StateWords, replay_matches};
@@ -935,7 +935,7 @@ impl WireReplay {
             }
             _ => return Err(WitnessMismatch::UnexpectedViewFailure { stage: "other" }.into_fault()),
         };
-        let actual_raised = Raised::of(error).and_then(Raised::claimed);
+        let actual_raised = CheckRaised::of(error).and_then(CheckRaised::claimed);
         check(
             fault.site == site && actual_raised == Some(fault.raised),
             || WitnessMismatch::ViewFaultMismatch {
