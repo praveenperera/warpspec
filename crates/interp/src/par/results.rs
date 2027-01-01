@@ -122,60 +122,51 @@ impl Successors {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A parent the coordinator expands itself: the worker interned a string it lacks, or reached a
+/// state one evaluation can change for the next ([`Carried`](super::Carried))
+pub(super) struct HandBack;
+
+/// What a worker made of one parent
+pub(super) type ParentOutcome = Result<ParentResult, HandBack>;
+
+/// One parent's successors as far as its worker walked, and how that walk ended
+#[derive(Debug)]
 pub(crate) struct ParentResult {
     pub out: Successors,
-    pub count: u64,
-    pub next_error: Option<SendBroken>,
-    pub fault: Option<SendFault>,
-    /// The coordinator expands this parent itself: the worker interned a string it lacks, or
-    /// reached a state one evaluation can change for the next ([`Carried`])
-    pub hand_back: bool,
+    pub end: WalkEnd,
 }
 
-/// How a worker's walk of one parent's successors ended
-pub(super) enum WalkEnd {
-    Whole,
+/// How a worker's walk of one parent's successors ended, after generating `count` of them
+#[derive(Debug)]
+pub(crate) enum WalkEnd {
+    Whole {
+        count: u64,
+    },
     /// TLC would report this error
-    Broken(SendBroken),
+    Broken {
+        count: u64,
+        error: SendBroken,
+    },
     /// The worker has no answer for the rest of the walk
     Refused(SendFault),
 }
 
 impl ParentResult {
-    /// A parent whose walk generated `count` successors and ended as `end`. With `hand_back`
-    /// the coordinator reads none of it and expands the parent itself
-    pub(super) fn walked(out: Successors, count: u64, end: WalkEnd, hand_back: bool) -> Self {
-        let (next_error, fault) = match end {
-            WalkEnd::Whole => (None, None),
-            WalkEnd::Broken(error) => (Some(error), None),
-            WalkEnd::Refused(fault) => (None, Some(fault)),
-        };
-        ParentResult {
+    /// A parent `fault` stopped before its first successor
+    pub(super) fn refused(out: Successors, fault: SendFault) -> Self {
+        Self {
             out,
-            count,
-            next_error,
-            fault,
-            hand_back,
+            end: WalkEnd::Refused(fault),
         }
     }
 
-    /// A parent `fault` stopped before its first successor
-    pub(super) fn stopped(out: Successors, fault: SendFault) -> Self {
-        Self::walked(out, 0, WalkEnd::Refused(fault), false)
-    }
-
-    /// A parent the worker left whole for the coordinator
-    pub(super) fn handed_back(out: Successors) -> Self {
-        Self::walked(out, 0, WalkEnd::Whole, true)
-    }
-
     /// Whether the search stops at this parent, so it reaches no later one
-    pub(crate) fn stops(&self, prog: &Program, checks: Checks) -> bool {
-        let deadlock = self.count == 0 && prog.check_deadlock && checks == Checks::All;
-        deadlock
-            || self.next_error.is_some()
-            || self.fault.is_some()
+    pub(super) fn stops(&self, prog: &Program, checks: Checks) -> bool {
+        let ends_here = match self.end {
+            WalkEnd::Whole { count } => count == 0 && prog.check_deadlock && checks == Checks::All,
+            WalkEnd::Broken { .. } | WalkEnd::Refused(_) => true,
+        };
+        ends_here
             || self.out.entries.iter().any(|e| match e {
                 SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
                 SuccEntry::Pruned {

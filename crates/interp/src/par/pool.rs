@@ -8,7 +8,8 @@ use std::time::Instant;
 use super::board::Board;
 use super::crew::Crew;
 use super::results::{
-    Encoded, InitMember, InvResult, ParentResult, SPARE_BYTES, Spare, Successors,
+    Encoded, HandBack, InitMember, InvResult, ParentOutcome, ParentResult, SPARE_BYTES, Spare,
+    Successors,
 };
 use super::wire::{decode_state, encodable, encode_state};
 use super::worker::worker_main;
@@ -142,7 +143,7 @@ pub(super) struct ExpandJob {
     pub(super) parents: Encoded,
     pub(super) depth: u64,
     pub(super) judging: Judging,
-    pub(super) board: Board<Successors, ParentResult>,
+    pub(super) board: Board<Successors, ParentOutcome>,
 }
 
 /// States to check the invariants on. The job ends at the first that does not pass
@@ -265,15 +266,15 @@ impl ParPool {
         Arc::into_inner(job).ok_or_else(|| Fault::Internal("a worker kept its job".into()))
     }
 
-    /// What the workers made of each parent, in order, up to the first the search stops at or
-    /// takes back. None of these is missing: a parent before it with no result is an internal
-    /// fault
+    /// What the workers made of each parent, in order, up to the first the search stops at, or
+    /// None where they hand back a parent the search would reach. No result is missing: a
+    /// parent before the stop with none is an internal fault
     pub(crate) fn expand_window(
         &self,
         parents: Encoded,
         depth: u64,
         judging: Judging,
-    ) -> R<Vec<Option<ParentResult>>> {
+    ) -> R<Option<Vec<Option<ParentResult>>>> {
         let board = Board::new(parents.ranges.iter().map(|_| self.successors()));
         let job = ExpandJob {
             parents,
@@ -287,7 +288,9 @@ impl ParPool {
         for out in unused {
             self.reuse(out);
         }
-        Ok(done.into_iter().map(Some).collect())
+        let expanded: Result<_, HandBack> =
+            done.into_iter().map(|parent| parent.map(Some)).collect();
+        Ok(expanded.ok())
     }
 
     /// What the invariants gave on each state, in order, up to the first that does not pass.

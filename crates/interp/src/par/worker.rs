@@ -16,8 +16,8 @@ use super::pool::{
     Carried, ExpandJob, INIT_WINDOW_BYTES, InitJob, InvJob, Job, Judging, WORKER_STACK, WorkerInit,
 };
 use super::results::{
-    ActionId, InitMember, InvResult, ParentResult, SendBroken, SendFault, SuccEntry, Successors,
-    WalkEnd,
+    ActionId, HandBack, InitMember, InvResult, ParentOutcome, ParentResult, SendBroken, SendFault,
+    SuccEntry, Successors, WalkEnd,
 };
 use super::wire::{
     decode_state, encodable, encode_key_with_refs, encode_state, encode_succ_state, encode_value,
@@ -181,7 +181,7 @@ fn run_expand_job(
             Err(f) => {
                 if let Some((claim, out)) = job.board.claim(claimed.start) {
                     took = true;
-                    claim.give_last(ParentResult::stopped(out, fault_to_send(w.m, f)));
+                    claim.give_last(Ok(ParentResult::refused(out, fault_to_send(w.m, f))));
                 }
                 true
             }
@@ -208,11 +208,11 @@ fn expand_batch(
             return true;
         };
         if let Some(fault) = past_limits(m) {
-            claim.give_last(ParentResult::stopped(out, fault));
+            claim.give_last(Ok(ParentResult::refused(out, fault)));
             return true;
         }
         *took = true;
-        let pr = expand_one_parent(
+        let outcome = expand_one_parent(
             w,
             buf,
             &job.parents.buf[job.parents.ranges[idx].clone()],
@@ -223,10 +223,9 @@ fn expand_batch(
         // only an unskippable stop ends the job (not an un-deduplicated `Kept` invariant
         // failure, which may turn out to be a `Seen` duplicate whose domain-form difference
         // does not fail on the kept state)
-        if pr.hand_back || pr.stops(prog, job.judging.checks()) {
-            claim.give_last(pr);
-        } else {
-            claim.give(pr);
+        match outcome {
+            Ok(parent) if !parent.stops(prog, job.judging.checks()) => claim.give(Ok(parent)),
+            last => claim.give_last(last),
         }
     }
     false
@@ -247,7 +246,7 @@ fn expand_one_parent(
     depth: u64,
     judging: Judging,
     out: Successors,
-) -> ParentResult {
+) -> ParentOutcome {
     let Worker {
         m,
         prog,
@@ -268,14 +267,14 @@ fn expand_one_parent(
     ) {
         Ok(s) => s,
         Err(f) => {
-            return ParentResult::stopped(out, fault_to_send(m, f));
+            return Ok(ParentResult::refused(out, fault_to_send(m, f)));
         }
     };
     // Restore TLC's `Listed` marker on filters kept inside a state only when no VIEW is in
     // use. Under VIEW, if any state variable holds an unreduced `Origin::Filter`, fall back to
     // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
     if prog.plan.view.is_some() && s.iter().any(value_holds_filter) {
-        return ParentResult::handed_back(out);
+        return Err(HandBack);
     }
     if prog.plan.view.is_none() {
         s.iter().for_each(value::fingerprinted);
@@ -470,7 +469,7 @@ fn expand_one_parent(
     let end = match res {
         Ok(extra) => {
             count += extra;
-            WalkEnd::Whole
+            WalkEnd::Whole { count }
         }
         Err(f) => {
             count += f.extra_generated;
@@ -493,23 +492,29 @@ fn expand_one_parent(
                     });
                     (vars.collect(), ActionId::of(p.label.split))
                 });
-                WalkEnd::Broken(SendBroken {
-                    in_compose: f.in_compose,
-                    action: f.split.map(ActionId::of),
-                    message,
-                    cause,
-                    partial,
-                })
+                WalkEnd::Broken {
+                    count,
+                    error: SendBroken {
+                        in_compose: f.in_compose,
+                        action: f.split.map(ActionId::of),
+                        message,
+                        cause,
+                        partial,
+                    },
+                }
             }
         }
     };
+    if fresh {
+        return Err(HandBack);
+    }
     let out = Successors {
         buf: wbuf,
         entries,
         composed,
         ahead,
     };
-    ParentResult::walked(out, count, end, fresh)
+    Ok(ParentResult { out, end })
 }
 
 /// The states one worker finds of the member of Init's first choice it is walking

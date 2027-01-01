@@ -36,7 +36,7 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
 
 pub(crate) use pool::{Handoff, Judging, ParPool};
 pub(crate) use results::{
-    ActionId, Encoded, InvResult, ParentResult, SendFault, SuccEntry, Successors,
+    ActionId, Encoded, InvResult, ParentResult, SendFault, SuccEntry, Successors, WalkEnd,
 };
 pub(crate) use wire::{
     decode_key_pooled, decode_state, decode_state_pooled, decode_unlike, decode_value,
