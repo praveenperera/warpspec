@@ -4,7 +4,7 @@
 //! finalizers' checks and the totals, as TLC does. Every renderer and the `-userFile` read that
 //! order and none computes its own, so no two can disagree. A check that stops with no answer
 //! has a [`StopTranscript`] instead, which can hold only what a stop may show
-use super::answer::{Answer, Resolved, Rows, Unresolved, covers_trace};
+use super::answer::{Answer, Counterexample, Resolved, Rows, Unresolved, covers_trace};
 use super::stop::{StopExtras, StopNotice};
 use crate::progress::Deepening;
 use std::fmt::{self, Display, Formatter};
@@ -558,7 +558,7 @@ impl<'a> Builder<'a> {
             warn_stuttering: messages.warn_stuttering && self.simulation.is_none(),
             checks: a.checks(),
             events: a.events(),
-            headed: !matches!(verdict, Verdict::Passed | Verdict::Continued(_)),
+            headed: names_failure(verdict),
         };
         // `check --continue` finalizes only what the cfg names, so a failure that is not one to
         // go on from has no display schedule there, and its report shows the trace whole
@@ -672,7 +672,7 @@ impl<'a> Builder<'a> {
             self.walked(sim, verdict, resolved);
             return Ok(());
         }
-        if matches!(verdict, Verdict::LivenessViolated { .. }) {
+        if let Counterexample::Lasso(_) = Counterexample::of(verdict) {
             self.message(Message::LivenessChecked);
         }
         if resolved.code == 0
@@ -716,7 +716,7 @@ impl<'a> Builder<'a> {
         self.message(Message::Walked(Walked {
             simulation,
             code: resolved.code,
-            lasso: matches!(verdict, Verdict::LivenessViolated { .. }),
+            lasso: matches!(Counterexample::of(verdict), Counterexample::Lasso(_)),
             unresolved: resolved.unresolved().is_some(),
         }));
         self.items.extend(checks.into_iter().flatten());
@@ -918,7 +918,7 @@ impl<'a> Builder<'a> {
             headed,
         } = input;
         let alone = self.simulation.is_some_and(|w| w.depth == i32::MAX as u64)
-            && !matches!(verdict, Verdict::LivenessViolated { .. });
+            && !matches!(Counterexample::of(verdict), Counterexample::Lasso(_));
         let in_header = self.simulation.is_some_and(|w| w.stats.initial.is_none())
             || matches!(
                 trace.and_then(Trace::failure),
@@ -966,7 +966,7 @@ impl<'a> Builder<'a> {
                             ..row
                         }));
                     }
-                    if last && let Verdict::LivenessViolated { lasso, .. } = verdict {
+                    if last && let Counterexample::Lasso(lasso) = Counterexample::of(verdict) {
                         self.close_loop(lasso, loop_source, warn_stuttering)?;
                     }
                     if last {
@@ -1015,18 +1015,7 @@ impl<'a> Builder<'a> {
         if headed && !header {
             return Err(TranscriptError::InvalidHeader);
         }
-        // an error on an initial state shows the state in its message, never as a listed row
-        let unlisted = matches!(
-            verdict,
-            Verdict::InitError { .. }
-                | Verdict::InitPropertyError { .. }
-                | Verdict::InitTemporalError { .. }
-                | Verdict::InvariantError {
-                    at: InvariantErrorAt::Initial(_),
-                    ..
-                }
-        );
-        if rows.peek().is_some() && !unlisted {
+        if rows.peek().is_some() && !state_in_message(verdict) {
             return Err(TranscriptError::MissingRow);
         }
         Ok(())
@@ -1268,6 +1257,60 @@ impl<'a> Builder<'a> {
             | Verdict::InitTemporalError { .. } => return,
         };
         self.message(Message::Stack(stack));
+    }
+}
+
+/// Whether the transcript reports `verdict` as one failure with its own header. A pass has none,
+/// and a continued search heads each of its failures apart
+fn names_failure(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Passed | Verdict::Continued(_) => false,
+        Verdict::NoNextAction
+        | Verdict::Violated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. } => true,
+    }
+}
+
+/// Whether the message of an error on an initial state shows that state, which is then never
+/// a listed row
+fn state_in_message(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::InitError { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::InvariantError {
+            at: InvariantErrorAt::Initial(_),
+            ..
+        } => true,
+        Verdict::Passed
+        | Verdict::Continued(_)
+        | Verdict::NoNextAction
+        | Verdict::Violated { .. }
+        | Verdict::InvariantError {
+            at: InvariantErrorAt::Successor(_),
+            ..
+        }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. } => false,
     }
 }
 
