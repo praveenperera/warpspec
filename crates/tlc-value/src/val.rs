@@ -243,6 +243,24 @@ impl Value {
         }
     }
 
+    /// [`Self::enumeration`] of the sets a `UNION` walks in turn. TLC lists a set of functions
+    /// there only to order it among the others, which their sizes alone decide where no two are
+    /// equal, so those sets stay unlisted
+    pub fn union_operand(xs: Vec<Value>, budget: Budget<'_>) -> R<Value> {
+        let sizes = (xs.iter())
+            .map(|x| compare::listed_len(x, budget))
+            .collect::<Option<Vec<_>>>();
+        if let Some(mut sizes) = sizes {
+            sizes.sort_unstable();
+            if sizes.windows(2).all(|w| w[0] < w[1])
+                && xs.iter().any(|x| matches!(x, Value::Lazy(_)))
+            {
+                return Ok(Self::unreduced_walk(budget.items(xs)?, false, Origin::Enum));
+            }
+        }
+        Self::enumeration(xs, budget)
+    }
+
     /// A set from members in any order, sorted and deduplicated in TLC's order under `budget`,
     /// checked against TLC's `ValueVec` bound (`max(10, max_set_size)`). When `strict_cmp` is
     /// true (a nonempty union that TLC eagerly compares), a comparison failure stays a TLC

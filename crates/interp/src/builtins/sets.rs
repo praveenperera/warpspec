@@ -365,7 +365,7 @@ impl<'p> Machine<'p> {
 
     /// `UNION S` for the operand `s`
     pub(crate) fn big_union(&self, s: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let v = self.eval(s, env, cx)?;
+        let v = self.union_operand(s, env, cx)?;
         stdlib::union(v.clone(), self.budget())
             .inspect_err(|f| self.raised_on(self.union_source(s, &v, env, cx), &[], f))
     }

@@ -5146,6 +5146,35 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
     assert_eq!(unsupported(run("apart", "vars == <<y, x>>", "")), refused);
 }
 
+/// TLC compares variables by name as it levels a definition, so `n` bound in `Parts` makes each
+/// union state-level: every test of it builds its parts again
+#[test]
+fn a_union_of_function_sets_is_tested_part_by_part() {
+    let parts = r"---- MODULE Parts ----
+EXTENDS Naturals
+Sized(S) == UNION {IF n = 0 THEN {<<>>} ELSE [1..n -> S] : n \in 0..3}
+Equal(S) == UNION {[{n} -> S] : n \in 1..3}
+====
+";
+    let run = run_texts(
+        "union_parts",
+        r"---- MODULE M ----
+EXTENDS Parts
+VARIABLES n, f
+Init == n = 0 /\ f \in Sized(1..2) \cup Equal(1..2)
+Next == n < 2 /\ n' = n + 1 /\ UNCHANGED f
+Inv == /\ f \in Sized(1..2) <=> DOMAIN f \in {1..k : k \in 0..3}
+       /\ f \in Equal(1..2) <=> DOMAIN f \in {{1}, {2}, {3}}
+       /\ f \notin Sized(3..4) \/ f = <<>>
+====
+",
+        &[("Parts", parts)],
+        "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
+        &Options::default(),
+    );
+    assert_eq!(counts(run), (57, 59));
+}
+
 /// Action splitting levels a 30-deep doubling LET chain passed as an action argument in
 /// linear time, and keeps distinct levels for a parameterized operator's LET definition
 #[test]

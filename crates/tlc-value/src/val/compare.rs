@@ -4,14 +4,16 @@ use std::cmp::Ordering;
 use warpspec_sema::Atom;
 use warpspec_value::error::Fault;
 use warpspec_value::error::R;
+use warpspec_value::kind::LIST_LIMIT;
 
 use super::budget::Budget;
 use super::classify::{definitely_non_enumerable, is_set_enum, is_unlisted, is_user_value};
 use super::closure::LazyFunId;
 use super::convert::materialize;
 use super::graph::IntervalCheck;
+use super::identity::interval_len;
 use super::items::Items;
-use super::lazy::{Lazy, LazySet};
+use super::lazy::{Lazy, LazySet, Origin};
 use super::receiver::{Raised, raise, unrecorded};
 use super::size::{tlc_is_empty, tlc_size};
 use super::{Dom, RecordForm, Value};
@@ -217,6 +219,13 @@ fn received_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<Ordering> {
         {
             Ok(cmp(s, t, budget)?)
         }
+        (Value::Lazy(_), _) | (_, Value::Lazy(_))
+            if let (Some(n), Some(m)) = (listed_len(a, budget), listed_len(b, budget))
+                && n != m =>
+        {
+            budget.convert(a);
+            Ok(n.cmp(&m))
+        }
         (Value::Lazy(_), _) | (_, Value::Lazy(_)) if a.is_set() && b.is_set() => {
             let (x, y) = (a.to_set_enum(budget)?, b.to_set_enum(budget)?);
             // TLC dispatches `a.compareTo(b)` on `a`, calling `convertAndCache()` only on `a`
@@ -288,6 +297,45 @@ fn check_record_conversion(a: &Value, b: &Value, operation: &str) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// How many members TLC lists in `v`, a sorted set or a set of functions between sets of
+/// scalars, where that listing cannot fail. `SetEnumValue.compareTo` orders sets of different
+/// sizes by size alone, so those two listings need not be built
+pub(super) fn listed_len(v: &Value, budget: Budget<'_>) -> Option<u64> {
+    let scalars = |v: &Value| match v {
+        Value::Set(xs)
+            if xs.iter().all(|x| {
+                matches!(
+                    x,
+                    Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_)
+                )
+            }) =>
+        {
+            Some(xs.len() as u64)
+        }
+        Value::Lazy(l) if let Lazy::Interval(lo, hi) = **l => Some(interval_len(lo, hi)),
+        _ => None,
+    };
+    let listable = |n: &u64| *n <= LIST_LIMIT && budget.check_set_size(*n).is_ok();
+    match v {
+        Value::Set(xs) => Some(xs.len() as u64),
+        // one entry is sorted however it is written
+        Value::Lazy(l)
+            if let Lazy::Unreduced(xs, _, Origin::Enum) = &**l
+                && xs.len() <= 1 =>
+        {
+            Some(xs.len() as u64)
+        }
+        Value::Lazy(l) if let Lazy::FunSet(domain, range) = &**l => {
+            let domain = scalars(domain).filter(listable)?;
+            let range = scalars(range).filter(listable)?;
+            range
+                .checked_pow(u32::try_from(domain).ok()?)
+                .filter(listable)
+        }
+        _ => None,
+    }
 }
 
 fn cmp_list(a: &[Value], b: &[Value], budget: Budget<'_>) -> R<Ordering> {
