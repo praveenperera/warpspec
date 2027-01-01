@@ -586,7 +586,8 @@ cargo xtask release-evidence "$inputs" --run tlc-suite
 for family in random override module-overrides symmetry hostile-text multiplicity runtime-set-tuple \
   lazy-function stored-function made-strings infinite-compare subseq temporal tlcget-key \
   runtime-class-set continued-deadlock community-io statement-cache mixed-failures \
-  simulation-order set-quantifier bitwise bag-queries query-overflow init-order pruned-action filter-fault
+  simulation-order set-quantifier bitwise bag-queries query-overflow init-order pruned-action filter-fault \
+  model-or-set
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
 done

@@ -2,7 +2,7 @@
 
 The [composite action](../action.yml) installs a release of `warpspec` on `PATH`. It verifies the archive against the release’s SHA-256 file and caches the binary. Leave both `args` and `spec` empty to install only.
 
-The examples pin the action to `v0.4.0`. Use paths from your own checkout.
+The examples pin the action to `v0.5.0`. Use paths from your own checkout.
 
 ```yaml
 jobs:
@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: praveenperera/warpspec@v0.4.0
+      - uses: praveenperera/warpspec@v0.5.0
         with:
           args: |
             pcal --check specs/Lock.tla
@@ -21,7 +21,7 @@ jobs:
 For a single check, set `spec`. Use `config` to select a different configuration and `check-args` for extra flags. The action passes each path as a single argument, so paths can contain spaces. These inputs require action v0.4.0 or later.
 
 ```yaml
-      - uses: praveenperera/warpspec@v0.4.0
+      - uses: praveenperera/warpspec@v0.5.0
         with:
           spec: specs/Queue.tla
           config: specs/Queue_small.cfg
@@ -36,7 +36,7 @@ For shell quoting or redirection, install first and run your own steps.
 
 ```yaml
       - id: warpspec
-        uses: praveenperera/warpspec@v0.4.0
+        uses: praveenperera/warpspec@v0.5.0
       - run: warpspec check Spec.tla --cpu --json > result.json
       - run: echo "installed ${{ steps.warpspec.outputs.version }}"
 ```
@@ -51,7 +51,7 @@ Use `--cpu` for a CPU check. To [report GPU eligibility](cli.md#can-it-run-on-th
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | empty | Install the workspace version in the action’s `Cargo.toml`. To override it, set a tag (`v0.4.0` or `0.4.0`, minimum `v0.3.0`) or `latest` |
+| `version` | empty | Install the workspace version in the action’s `Cargo.toml`. To override it, set a tag (`v0.5.0` or `0.5.0`, minimum `v0.3.0`) or `latest` |
 | `args` | empty | Run one command per nonblank line before the optional `spec` check |
 | `spec` | empty | A root module to check after the `args` runs, as `warpspec check <spec> [<config>] <check-args>` |
 | `config` | empty | Configuration for `spec`. If omitted, WarpSpec uses the adjacent `.cfg` |
@@ -64,5 +64,5 @@ Only an empty `version` allows fallback. If GitHub returns 404 for the uncached 
 
 | Output | Meaning |
 |---|---|
-| `version` | The installed release tag, such as `v0.4.0` |
+| `version` | The installed release tag, such as `v0.5.0` |
 | `path` | Absolute path of the `warpspec` binary (with forward slashes on Windows) |
