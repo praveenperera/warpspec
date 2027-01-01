@@ -199,7 +199,11 @@ impl DeviceStop {
             | Self::Driver(_)
             | Self::Evidence(Evidence::TraceLimit(_)) => ClaimStop::Internal { message: text },
             _ => match self.decline_blocker() {
-                Some(_) => ClaimStop::Refusal { reason: text },
+                Some(_) => ClaimStop::Refusal {
+                    reason: text,
+                    trap: None,
+                    stage: None,
+                },
                 None => ClaimStop::Internal { message: text },
             },
         };

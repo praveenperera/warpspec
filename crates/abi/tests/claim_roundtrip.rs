@@ -363,6 +363,8 @@ fn zero_based_pause_requires_a_reachable_frontier() {
     );
     let s = SearchExit::Stopped(EngineStop {
         reason: Stop::Refusal {
+            trap: None,
+            stage: None,
             reason: text("unsupported"),
         },
         progress: Progress::BfsFrontier(frontier()),
@@ -391,6 +393,8 @@ fn checked_frontiers_need_a_successor_for_each_expanded_parent() {
     let progress = |f| {
         SearchExit::Stopped(EngineStop {
             reason: Stop::Refusal {
+                trap: None,
+                stage: None,
                 reason: text("unsupported"),
             },
             progress: Progress::BfsFrontier(f),
@@ -1072,6 +1076,7 @@ fn no_extra_counts_or_progress_can_override_the_stop() {
     assert_eq!(round(Search::Bfs, x), ClosingTotals::Unavailable);
     let x = SearchExit::Stopped(EngineStop {
         reason: Stop::Encoding {
+            stage: None,
             site: nz(INCOMPLETE_SITE),
             reason: None,
         },
@@ -1805,6 +1810,8 @@ fn a_missing_transition_cannot_become_a_temporal_verdict() {
     ));
     let stop = SearchExit::Stopped(EngineStop {
         reason: Stop::Refusal {
+            trap: None,
+            stage: None,
             reason: text("missing transition"),
         },
         progress: Progress::Unavailable,
@@ -1968,6 +1975,8 @@ fn dfid_cannot_start_with_liveness_or_reach_a_bound_without_an_iteration() {
     let progress = |iteration| {
         SearchExit::Stopped(EngineStop {
             reason: Stop::Refusal {
+                trap: None,
+                stage: None,
                 reason: text("unsupported"),
             },
             progress: Progress::DfidIteration(DfidIteration {

@@ -48,6 +48,16 @@ impl Ty {
 }
 
 impl Lay {
+    /// Bits occupied by the placed value, excluding unused space in its words.
+    pub fn bit_width(&self) -> u64 {
+        let mut bits = 0;
+        let Ok(()) = self.positions(&mut |p| {
+            bits += u64::from(p.width);
+            Ok::<_, std::convert::Infallible>(())
+        });
+        bits
+    }
+
     fn uses_intern(&self) -> bool {
         match self {
             Self::Leaf { ty, .. } | Self::Wide { ty, .. } | Self::Sparse { ty, .. } => {

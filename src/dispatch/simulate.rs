@@ -1,5 +1,8 @@
 //! Bind each walk to one startup and publish only the verified result
-use super::{CheckEffects, CpuOnly, Engine, Path, Retry, Run, eligibility, report};
+use super::{
+    CheckEffects, CpuOnly, Engine, Fallback, FallbackKind, Path, Route, Run, TrapStage,
+    eligibility, report,
+};
 use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
@@ -118,6 +121,7 @@ fn execute(
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
     if cpu == Cpu::Interp {
+        output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);
     }
@@ -126,42 +130,48 @@ fn execute(
     } else {
         Engine::Jit
     };
-    let retry = |ready: ReadyRun<'_, LiveEffects>, reason: Retry, output: &mut report::Output| {
-        if cpu != Cpu::Auto {
-            return reason.into_forced();
-        }
-        let fallback = report::Fallback::from(reason);
-        output.start(Path::Fallback(fallback.clone()));
-        match ready.walk() {
-            Ok(done) => Ok(report::Completion::finished(done)),
-            Err(stop) => super::took_over(fallback, stop),
-        }
-    };
+    let retry =
+        |ready: ReadyRun<'_, LiveEffects>, fallback: Fallback, output: &mut report::Output| {
+            if cpu != Cpu::Auto {
+                output.record_fallback(fallback.kind);
+                return fallback.into_forced();
+            }
+            output.start(Path::Fallback(fallback.clone()));
+            match ready.walk() {
+                Ok(done) => Ok(report::Completion::finished(done)),
+                Err(stop) => super::took_over(fallback, stop),
+            }
+        };
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
-        retry(ready, Retry::Declined(why), output)
+        retry(ready, Fallback::runner(why), output)
     };
     if ready.writes_behavior_files() {
-        return decline(
+        return retry(
             ready,
-            "compiled walks do not emit behavior trace files".into(),
+            Fallback::new(
+                FallbackKind::Routed(Route::BehaviorFiles),
+                "compiled walks do not emit behavior trace files".into(),
+            ),
             output,
         );
     }
     if ready.needs_tlc_runtime() {
-        return decline(ready, "this walk requires the interpreter for TLC runtime operations, properties or seeded draws".into(), output);
+        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for TLC runtime operations, properties or seeded draws".into()), output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
-            let why = e.to_string();
-            return decline(ready, why, output);
+            let why = Fallback::startup(e);
+            return retry(ready, why, output);
         }
     };
     let input = match snap.compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
         EffectGrant::Denied,
     ))) {
         Ok(i) => i,
-        Err(e) => return decline(ready, e.to_string(), output),
+        Err(e) => {
+            return retry(ready, Fallback::startup(&e), output);
+        }
     };
     let compilation = engine.compilation(opts);
     let wants_cache_key = cache.is_some_and(|store| match engine {
@@ -196,7 +206,7 @@ fn execute(
     };
     let (mut exec_model, warm_cached, init_generated, unsupported_walk) =
         if let crate::cache::WarmLookup::Hit(warm) = warm_lookup {
-            output.generated_cached(&warm.model.meta, warm.model.unkeyed_init.len());
+            output.generated_cached(&warm.model);
             let walkable_init = warm.artifact.model.meta().walkable_init();
             let init_generated = warm.model.meta.init_generated;
             let unsupported_walk =
@@ -215,6 +225,8 @@ fn execute(
                 Ok(p) => p,
                 Err(e) => {
                     let reason = super::lower_decline(e)?;
+                    let kind = FallbackKind::from(&reason);
+                    output.record_fallback(kind);
                     if let DeclineReason::Encoding { name, limit } = &reason
                         && (cpu != Cpu::Auto
                             || limit.source()
@@ -234,7 +246,7 @@ fn execute(
                     ) {
                         return Err(Stop::Limit(reason.to_string()));
                     }
-                    return decline(ready, reason.to_string(), output);
+                    return retry(ready, Fallback::new(kind, reason.to_string()), output);
                 }
             };
             output.generated(&package, generating.elapsed());
@@ -349,7 +361,7 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(engine, &stop.reason)?;
+        let reason = super::claim_decline(engine, &stop.reason, output)?;
         return retry(ready, reason, output);
     }
     if !matches!(
@@ -361,19 +373,26 @@ fn execute(
         ));
     }
     if let SearchExit::Simulate(exit) = claim.outcome()
-        && matches!(
-            exit.end,
-            WalkEnd::Init(WalkInit::Check {
-                failure: InitialCheck::Invariant {
-                    predicate: Predicate::EncodingOverflow { .. },
+        && let WalkEnd::Init(WalkInit::Check {
+            failure:
+                InitialCheck::Invariant {
+                    predicate: Predicate::EncodingOverflow { reason },
                     ..
                 },
-                ..
-            })
-        )
+            ..
+        }) = &exit.end
     {
         let why = "initial invariant outside the compiled encoding".into();
-        return retry(ready, Retry::Unsupported(why), output);
+        return retry(
+            ready,
+            Fallback::new(
+                reason.map_or(FallbackKind::Unsupported, |trap| {
+                    FallbackKind::Trapped(trap, Some(TrapStage::Invariant))
+                }),
+                why,
+            ),
+            output,
+        );
     }
     let warm_meta = (matches!(engine, Engine::Jit)
         && output.tlc.is_none()
@@ -424,7 +443,7 @@ fn execute(
     })
     .flatten();
     if let Some(why) = super::before_decode(&ready, &exec_model, cpu == Cpu::Auto) {
-        return retry(ready, Retry::Unsettled(why), output);
+        return retry(ready, Fallback::new(FallbackKind::Unsettled, why), output);
     }
     let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
     if matches!(finished.report.verdict, warpspec_interp::Verdict::Passed)

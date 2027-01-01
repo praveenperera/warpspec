@@ -32,7 +32,6 @@ use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
 use crate::generated::{
     BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
-    claim_unsettled as unsettled,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
 use crate::{Storage, Totals};
@@ -425,12 +424,12 @@ impl<P: Spec> Search<'_, P> {
                         "missing successor invariant evidence",
                         progress(VisitEnd::Inserted).map_or(Progress::Unavailable, Progress::WorkerStop),
                     )),
-                    RowStop::Encoding { site, origin, reason } => {
-                        self.seen.encoding = Some(origin);
+                    RowStop::Encoding { site, stage, reason } => {
+                        self.seen.encoding = Some(stage.into());
                         let reason = if site.get() == warpspec_abi::FORK_SITE && dfid.is_none() {
                             Stop::Fork { path: self.fork_path(index, &state)? }
                         } else {
-                            Stop::Encoding { site, reason }
+                            Stop::Encoding { site, reason, stage: Some(stage) }
                         };
                         Ok(SearchExit::Stopped(EngineStop {
                             reason,
@@ -441,7 +440,7 @@ impl<P: Spec> Search<'_, P> {
                     }
                     RowStop::Damaged(why) => Ok(damaged(why)),
                     RowStop::Refusal(why) => Ok(refusal(why, Progress::Unavailable)),
-                    RowStop::Unsettled(why) => Ok(unsettled(why, Progress::Unavailable)),
+                    RowStop::Trap(reason) => Ok(SearchExit::Stopped(EngineStop { reason, progress: Progress::Unavailable })),
                 };
             }
             if let Some(recorder) = &mut self.live {

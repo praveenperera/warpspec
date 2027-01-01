@@ -87,6 +87,40 @@
     "gpu_ineligible": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/gpu_ineligible" }]
     },
+    "compile": {
+      "type": "object",
+      "description": "What happened to the compiled attempt, independent of the engine that answered. A routed check took an interpreter-only path. A decline happened before compiled execution. A trap records the compiled operation that stopped the attempt. Older reports omit this object.",
+      "required": ["outcome", "reason", "stage", "state"],
+      "properties": {
+        "outcome": { "enum": ["not_attempted", "compiled", "routed", "declined", "trapped", "limit", "encoding", "unsupported", "unsettled"] },
+        "reason": {
+          "description": "Stable route, compiler decline or trap identifier when recorded.",
+          "enum": [null, "graph", "continue", "tlc_runtime", "behavior_files", "stateless", "interpreter",
+            "deadline", "table_full", "frontier_full", "compact_set_full", "frontier_overflow", "candidate_overflow",
+            "intern_order", "opaque_value", "shared_union_in_register", "cache_filled", "detached_eval", "queue_stopped", "runtime_effects_denied", "action_split", "unresolved_check", "permutation",
+            "expansion", "budget", "initial_evaluation", "integer_width", "state_arithmetic", "encoding", "identity_sensitive", "startup_admission", "unsupported_effect", "unbounded_recursion", "interned_handle", "layout_limit", "resource_limit", "unbounded_set", "unsupported_feature", "device_liveness", "uncompiled_temporal", "view_membership", "runner",
+            "unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin"]
+        },
+        "stage": { "enum": [null, "next", "constraint", "action_constraint", "invariant", "property"] },
+        "state": {
+          "type": ["object", "null"],
+          "description": "The generated or cached packed layout, retained after fallback. Null when no layout was produced.",
+          "required": ["words", "bits", "actions", "variables"],
+          "properties": {
+            "words": { "type": "integer", "minimum": 1, "description": "64-bit words per packed state" },
+            "bits": { "type": "integer", "minimum": 0, "description": "Total bits occupied by variables, excluding padding" },
+            "actions": { "type": "integer", "minimum": 0, "description": "Compiled successor slots, including separate slots for alternatives of the same action" },
+            "variables": {
+              "type": "array",
+              "items": {
+                "type": "object", "required": ["name", "bits"],
+                "properties": { "name": { "type": "string" }, "bits": { "type": "integer", "minimum": 0 } }
+              }
+            }
+          }
+        }
+      }
+    },
     "model": { "type": ["string", "null"], "description": "A one-line summary of the generated model a compiled search ran; null when the interpreter answered and on a check that compiled none" },
     "cache": {
       "description": "The cache entry the answer's compiled code came from; null when the check cached nothing, when the interpreter answered, and on every stopped report",
@@ -135,7 +169,7 @@
         },
         "fallback_trap": {
           "enum": ["unsupported", "set_order", "set_charge", "mixed_kinds", "outside_universe", "capacity", "interval_room", "recursion_depth", "unsupported_builtin"],
-          "description": "The trap that caught the value, for an encoding fallback whose search recorded one. The codes are those of error.cause.at"
+          "description": "The typed trap that stopped a compiled search when recorded. This matches compile.reason for a trapped attempt"
         },
         "compile_deadline": {
           "enum": ["fallback", "retry"],

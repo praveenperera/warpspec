@@ -3668,7 +3668,7 @@ mod tests {
             matches!(
                 declined.expect("declined exit").claim().outcome(),
                 SearchExit::Stopped(EngineStop {
-                    reason: Stop::Unsettled { reason },
+                    reason: Stop::Unsettled { reason, .. },
                     ..
                 }) if reason.as_str() == "declined: x < y"
             ),

@@ -3267,7 +3267,7 @@ mod tests {
 
         fn refusal(exit: &SearchExit) -> &str {
             match exit {
-                SearchExit::Stopped(EngineStop { reason: Stop::Refusal { reason }, .. }) => reason.as_str(),
+                SearchExit::Stopped(EngineStop { reason: Stop::Refusal { reason, .. }, .. }) => reason.as_str(),
                 other => panic!("{other:?}"),
             }
         }
@@ -3697,7 +3697,7 @@ mod tests {
             assert!(matches!(
                 bare,
                 SearchExit::Stopped(EngineStop {
-                    reason: Stop::Encoding { site, reason: None },
+                    reason: Stop::Encoding { site, reason: None, .. },
                     ..
                 }) if site.get() == warpspec_abi::NO_SITE
             ));
@@ -3716,7 +3716,7 @@ mod tests {
                         matches!(
                             exit,
                             SearchExit::Stopped(EngineStop {
-                                reason: Stop::Encoding { site, reason: Some(r) },
+                                reason: Stop::Encoding { site, reason: Some(r), .. },
                                 ..
                             }) if site.get() == warpspec_abi::NO_SITE && r == trap
                         ),
@@ -3727,7 +3727,7 @@ mod tests {
                         matches!(
                             &exit,
                             SearchExit::Stopped(EngineStop {
-                                reason: Stop::Unsettled { reason },
+                                reason: Stop::Unsettled { reason, .. },
                                 ..
                             }) if reason.as_str() == trap.description()
                         ),
