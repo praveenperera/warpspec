@@ -647,10 +647,16 @@ fn emitted_rust_host_arena_visitor_and_features() {
         BTreeSet::from([HostFn::VisitInt, HostFn::VisitBool])
     );
 
-    // Compile and run against mock arena/visitor modules under `-D warnings`.
+    // Compile and run against mock runtime/arena/visitor modules under `-D warnings`.
     let dir = scratch("ext");
     let harness = format!(
         r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod rt {{
+    pub fn level() -> i64 {{ 7 }}
+    pub fn pr_begin(_on: bool, fx: u64) -> u64 {{ fx + 10 }}
+    pub fn pr_int(tok: u64, _on: bool, v: i64) -> u64 {{ tok.wrapping_add(v as u64) }}
+    pub fn pr_end(tok: u64, _on: bool) -> u64 {{ tok }}
+}}
 mod gm {{
     pub fn boolean(b: bool) -> u32 {{ u32::from(b) }}
     pub fn int(i: i64) -> (u32, bool) {{ (i as u32, true) }}
@@ -671,7 +677,7 @@ fn main() {{
     let exe_path = dir.join("ext");
     std::fs::write(&rs_path, harness).unwrap();
     let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
-    assert_eq!(stdout.trim(), "35");
+    assert_eq!(stdout.trim(), "42");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

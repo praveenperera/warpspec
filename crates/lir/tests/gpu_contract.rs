@@ -207,30 +207,30 @@ fn refused_checks_cannot_be_recovered_by_changing_purpose() {
 
 #[test]
 fn gpu_calls_cannot_reach_cpu_services() {
-    for kind in [Kind::CpuOnlyBuiltin, Kind::InternedHandle] {
+    for (ty, value, kind) in [
+        (
+            Int::I64,
+            StagedVal::host(HostFn::VisitInt, vec![StagedVal::i64(1)]).unwrap(),
+            Kind::CpuOnlyBuiltin,
+        ),
+        (
+            Int::U32,
+            StagedVal::arena(ArenaFn::Boolean, vec![StagedVal::bool(true)]).unwrap(),
+            Kind::InternedHandle,
+        ),
+    ] {
         let mut builder = ModuleBuilder::new(CheckCoverage::UNPRUNED);
+        builder
+            .func("fmix_hi", Ty::Int(ty), false, |f| f.body().ret(value))
+            .unwrap();
         let mut raw = width(1).into_module();
-        let ty = if kind == Kind::CpuOnlyBuiltin {
+        if kind == Kind::CpuOnlyBuiltin {
             builder
-                .func("fmix_hi", Ty::Unit, false, |f| {
-                    let mut body = f.body();
-                    body.host_stmt(HostFn::VisitInt, vec![StagedVal::i64(1)])?;
-                    body.ret_unit()
+                .func("rt_start", Ty::Int(Int::U64), false, |f| {
+                    f.body().ret(StagedVal::u64(0))
                 })
                 .unwrap();
-            Ty::Unit
-        } else {
-            let ty = Ty::Int(Int::U32);
-            builder
-                .func("fmix_hi", ty.clone(), false, |f| {
-                    f.body().ret(StagedVal::arena(
-                        ArenaFn::Boolean,
-                        vec![StagedVal::bool(true)],
-                    )?)
-                })
-                .unwrap();
-            ty
-        };
+        }
         raw.funcs.extend(builder.finish().unwrap().funcs);
         let fingerprint = raw
             .funcs
@@ -240,7 +240,7 @@ fn gpu_calls_cannot_reach_cpu_services() {
         fingerprint.body.stmts.insert(
             0,
             Stmt::Expr(Expr {
-                ty,
+                ty: Ty::Int(ty),
                 kind: ExprKind::Call {
                     func: "fmix_hi".into(),
                     args: vec![],
@@ -248,10 +248,12 @@ fn gpu_calls_cannot_reach_cpu_services() {
                 },
             }),
         );
-        if kind == Kind::InternedHandle {
-            assert!(
-                matches!(verify(raw.clone()), Err(VerifyError::Malformed { item, .. }) if item == "fmix_hi")
-            );
+        assert!(
+            matches!(verify(raw.clone()), Err(VerifyError::Malformed { item, .. }) if item == "fmix_hi")
+        );
+        if kind == Kind::CpuOnlyBuiltin {
+            raw.meta.runtime = true;
+        } else {
             raw.intern = Some(Default::default());
         }
         let m = verify(raw).unwrap();
