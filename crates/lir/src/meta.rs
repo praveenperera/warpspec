@@ -204,14 +204,14 @@ pub struct ModelMeta {
     /// Whether the cfg has a SYMMETRY, under which Init's states are seeded in order
     pub symmetry: bool,
     /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for
-    /// several: a host refuses the modes that need one state per fingerprint.
+    /// several: a host refuses the modes that need one state per fingerprint
     pub view: bool,
     /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
-    /// states before it are checked, as a host must stop too.
+    /// states before it are checked, as a host must stop too
     pub view_init_error: bool,
     /// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
     /// raises no error and gives no value outside the encoding, so the lowest code a level
-    /// reports is the first failure TLC meets.
+    /// reports is the first failure TLC meets
     pub inv_one_code: bool,
     /// Used bits of the one packed word that is each state's own key (the generated model's
     /// `DENSE_KEY_BITS`), which a plain search may keep in a dense bitmap
@@ -236,6 +236,19 @@ pub struct ModelMeta {
     /// `famw`), whether or not the model prunes: the ordered walk writes that many for each
     /// build, so a host sizes its cursor buffers from this alone
     pub cursor_words: usize,
+}
+
+/// What [`ModelMeta`] holds that no [`Meta`](crate::ir::Meta) records, as it is read from the
+/// module's functions. A code image keeps no functions, so it is stored beside one
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeFacts {
+    pub uses_intern: bool,
+    pub invariant_failed: bool,
+    /// The widest integer the functions compute with, in bits
+    pub int_bits: u32,
+    /// The cursor words of the slot shape, for a module with slot functions
+    pub slot_famw: Option<u64>,
+    pub liveness: Option<Liveness>,
 }
 
 /// The failure of two invariant codes that a run reports: the lowest, 0 being none
@@ -427,25 +440,40 @@ impl ModelMeta {
         module: &crate::verify::Verified<P>,
         liveness: Option<Liveness>,
     ) -> Self {
-        let m = &module.meta;
+        Self::of_code(
+            name,
+            &module.meta,
+            CodeFacts {
+                uses_intern: module.intern.is_some(),
+                invariant_failed: module.func("invariant_failed").is_some(),
+                int_bits: module.widest_int(),
+                slot_famw: module.shape().map(|s| s.famw),
+                liveness,
+            },
+        )
+    }
+
+    /// The metadata of compiled code: what its module recorded in `m`, and the `code` facts
+    /// only the module's functions give
+    pub fn of_code(name: &str, m: &crate::ir::Meta, code: CodeFacts) -> Self {
         Self {
             name: name.to_string(),
             words: m.words as usize,
-            uses_intern: module.intern.is_some(),
-            invariant_failed: module.func("invariant_failed").is_some(),
+            uses_intern: code.uses_intern,
+            invariant_failed: code.invariant_failed,
             init: m.init.clone(),
             init_generated: m.init_generated,
             check_deadlock: m.check_deadlock,
             invariant_names: m.invariant_names.clone(),
             inv_eval_error: m.inv_eval_error,
             inv_overflow: m.inv_overflow,
-            liveness,
+            liveness: code.liveness,
             symmetry: m.symmetry,
             view: m.view,
             view_init_error: m.view_init_error(),
             inv_one_code: m.inv_one_code,
             dense_key_bits: m.dense_key_bits,
-            int_bits: module.widest_int(),
+            int_bits: code.int_bits,
             runtime: m.runtime.then_some(Runtime {
                 one_worker: m.one_worker,
                 prints: m.prints,
@@ -454,7 +482,7 @@ impl ModelMeta {
             checks: m.checks.clone(),
             init_at: m.init_at.clone(),
             tlc_action_ids: m.tlc_action_ids.clone(),
-            cursor_words: module.checked().cursor_words().get() as usize,
+            cursor_words: code.slot_famw.unwrap_or(1) as usize,
         }
     }
 
@@ -724,8 +752,8 @@ mod tests {
         }
     }
 
-    /// The model ABI reads `state_atoms + step_atoms` names with no length, and indices
-    /// straight into its tables, so tables that disagree are refused before any host sees them
+    /// A host indexes the tables by atom and node, so tables that disagree are refused before any
+    /// host sees them
     #[test]
     fn inconsistent_liveness_tables_are_refused() {
         let good = LiveMeta {

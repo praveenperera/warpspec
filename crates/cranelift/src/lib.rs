@@ -1193,6 +1193,21 @@ impl ModelImage {
         &self.parts.meta
     }
 
+    /// What the model's arena starts from, for a model whose code calls one
+    pub fn intern(&self) -> Option<&Intern> {
+        self.parts.intern.as_ref()
+    }
+
+    /// Whether the code has an `invariant_failed` entry
+    pub fn has_invariant_failed(&self) -> bool {
+        self.parts.one_by_one
+    }
+
+    /// SHA-256 digest of the module the code was compiled from
+    pub fn module_digest(&self) -> &str {
+        &self.parts.module_digest
+    }
+
     /// The bytes the code, its constants and its import table map
     pub fn code_size(&self) -> usize {
         self.parts.image.size()

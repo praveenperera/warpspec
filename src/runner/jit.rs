@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use warpspec_abi::FaultKind;
-use warpspec_abi::wire::claim::Request;
+use warpspec_abi::wire::claim::{ArtifactId, Encoding, Request};
 use warpspec_cranelift::{
     EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, Runtime, StateBuf,
     TracedModel,
@@ -102,12 +102,8 @@ impl From<NativeError> for JitError {
 pub(crate) struct CachedInputs<'a> {
     pub(crate) name: &'a str,
     pub(crate) startup_id: warpspec_abi::wire::claim::StartupId,
-    pub(crate) artifact_id: warpspec_abi::wire::claim::ArtifactId,
     pub(crate) meta: &'a ModelMeta,
     pub(crate) layout: &'a Layout,
-    pub(crate) intern: Option<&'a warpspec_lir::ir::Intern>,
-    pub(crate) init_stop: Option<&'a InitStop>,
-    pub(crate) unkeyed_init: &'a [warpspec_abi::wire::claim::UnkeyedInit],
     pub(crate) checks_liveness: bool,
 }
 
@@ -197,8 +193,10 @@ impl JitRun {
             liveness: cached.checks_liveness,
         };
         Admission::check(checks, request).map_err(JitError::Refused)?;
-        let encoding = warpspec_abi::wire::claim::Encoding::Packed {
-            artifact: cached.artifact_id,
+        let artifact_id = ArtifactId::from_hex(artifact.model.module_digest())
+            .map_err(|_| JitError::Refused(Refusal::Request("startup or decoder")))?;
+        let encoding = Encoding::Packed {
+            artifact: artifact_id,
         };
         if request.startup != cached.startup_id
             || request.model.as_str() != cached.name
@@ -211,9 +209,6 @@ impl JitRun {
             artifact,
             cached.meta,
             cached.layout.clone(),
-            cached.intern.cloned(),
-            cached.init_stop.cloned(),
-            cached.unkeyed_init.to_vec(),
             lazy_module,
         )?);
         let tables = Tables::new(&model, cached.meta)?;
@@ -567,23 +562,21 @@ impl JitModel {
         artifact: warpspec_cranelift::wscode::Artifact,
         meta: &ModelMeta,
         layout: Layout,
-        intern: Option<warpspec_lir::ir::Intern>,
-        init_stop: Option<InitStop>,
-        unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
         lazy_module: impl FnOnce() -> Result<VerifiedModule, String> + Send + 'static,
     ) -> Result<Self, JitError> {
         let hosts = artifact.model.hosts(meta.runtime.is_some().then(runtime));
+        let recorded = artifact.model.meta();
         if (layout.uses_intern() && hosts.arena.is_none())
-            || (hosts.arena.is_some() != intern.is_some())
-            || (intern.is_some()
-                && artifact.model.meta().layout
+            || (hosts.arena.is_some()
+                && recorded.layout
                     != Some(warpspec_lir::ir::LayoutId::for_model(
                         &layout,
-                        intern.as_ref(),
+                        artifact.model.intern(),
                     )))
         {
             return Err(JitError::Refused(Refusal::Request("arena layout")));
         }
+        let (init_stop, unkeyed_init) = (recorded.init_stop.clone(), recorded.unkeyed_init.clone());
         let code = LoadedCode::of_image(artifact, meta, &hosts)?;
         Ok(Self {
             words: meta.words,

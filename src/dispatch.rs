@@ -474,7 +474,7 @@ impl ExecModel {
     fn has_intern_arena(&self) -> bool {
         match self {
             Self::Compiled(p) => p.lir().is_none_or(|m| m.intern.is_some()),
-            Self::Cached(c) => c.intern.is_some(),
+            Self::Cached(c) => c.uses_intern(),
         }
     }
 
@@ -544,12 +544,8 @@ fn prepare_cached_jit(
     let jit_inputs = crate::runner::jit::CachedInputs {
         name: cached.name(),
         startup_id: cached.startup().id,
-        artifact_id: cached.artifact_id(),
         meta: &cached.meta,
         layout: &cached.layout,
-        intern: cached.intern.as_ref(),
-        init_stop: cached.init_stop.as_ref(),
-        unkeyed_init: &cached.unkeyed_init,
         checks_liveness: cached.checks_liveness,
     };
     let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;

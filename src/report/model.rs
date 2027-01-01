@@ -95,7 +95,7 @@ impl Model {
     pub(super) fn cached(cached: &crate::cache::CachedModel, no_deadlock: bool) -> Self {
         let meta = &cached.meta;
         let words = meta.words as u64;
-        let initial = meta.init.len() as u64 / words.max(1) + cached.unkeyed_init.len() as u64;
+        let initial = meta.init.len() as u64 / words.max(1) + cached.unkeyed_init as u64;
         let live = match &meta.liveness {
             Some(warpspec_lir::meta::Liveness::Lowered(live)) => live.checks.len(),
             Some(warpspec_lir::meta::Liveness::Unsupported(_)) | None => 0,
