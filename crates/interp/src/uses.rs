@@ -472,19 +472,10 @@ impl ExecutionPlan {
         }
     }
 
-    /// Whether the startup register image suffices for the entire witness
-    pub(crate) fn verification(&self) -> crate::eval::Deferral {
-        use crate::eval::Deferral;
-        if self
-            .initial
-            .with(self.successors)
-            .with(self.temporal)
-            .any_of(Uses::WRITES_REGISTERS)
-        {
-            Deferral::Verification
-        } else {
-            Deferral::FixedRegisters
-        }
+    /// Whether a state's registers depend on the states searched before it
+    pub(crate) fn writes_registers(&self) -> bool {
+        let search = self.initial.with(self.successors).with(self.temporal);
+        search.any_of(Uses::WRITES_REGISTERS)
     }
 
     /// How the liveness step may answer what it repeats

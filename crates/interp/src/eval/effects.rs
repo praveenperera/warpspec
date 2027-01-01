@@ -10,9 +10,24 @@ use crate::eval::Machine;
 pub enum Effects {
     /// It runs, as TLC runs it there
     Run,
+    /// The steps of a compiled search run again to confirm its claim. A register write runs, on
+    /// the registers the claim says the step started from, and a print makes its text and shows
+    /// nothing. Accepting the claim makes the effects, once
+    Rehearsed,
     /// Evaluation TLC defers that the interpreter does in full, so the effect would run at
     /// another time or for values TLC never evaluates
     Deferred(Deferral),
+}
+
+impl Effects {
+    /// Why an operator that reads or changes more than the registers may not run
+    pub(crate) fn deferral(self) -> Option<Deferral> {
+        match self {
+            Self::Run => None,
+            Self::Rehearsed => Some(Deferral::Verification),
+            Self::Deferred(why) => Some(why),
+        }
+    }
 }
 
 /// What TLC evaluates later than the interpreter does
@@ -20,8 +35,6 @@ pub enum Effects {
 pub enum Deferral {
     /// Checking a compiled witness before accepting its result
     Verification,
-    /// Verification of a search that cannot change the startup registers
-    FixedRegisters,
     /// The entries of a function built in full, which TLC builds lazily and evaluates only at
     /// the entries it applies, or once it must list them
     FunctionEntries,
@@ -50,7 +63,7 @@ impl Deferral {
             Deferral::Liveness => {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
-            Deferral::Verification | Deferral::FixedRegisters => "compiled witness verification",
+            Deferral::Verification => "compiled witness verification",
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
@@ -90,7 +103,7 @@ impl Machine<'_> {
     /// stricter reason
     pub(crate) fn defer(&self, why: Deferral) -> EffectScope<'_> {
         let effects = match self.effects.get() {
-            Effects::Run | Effects::Deferred(Deferral::FixedRegisters) => Effects::Deferred(why),
+            Effects::Run | Effects::Rehearsed => Effects::Deferred(why),
             outer @ Effects::Deferred(_) => outer,
         };
         EffectScope::enter(&self.effects, effects)

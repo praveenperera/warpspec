@@ -53,6 +53,10 @@ pub(crate) enum WitnessMismatch {
         invariant: String,
     },
     RegistersMismatch,
+    ClaimedRowCount {
+        expected: usize,
+        actual: usize,
+    },
     SeenStatesMismatch {
         claimed: usize,
         actual: u64,
@@ -374,6 +378,10 @@ impl fmt::Display for WitnessMismatch {
                 write!(f, "supplied pass state violates invariant {invariant}")
             }
             Self::RegistersMismatch => write!(f, "claimed registers differ from interpreter state"),
+            Self::ClaimedRowCount { expected, actual } => write!(
+                f,
+                "the claim says what {actual} rows of a path of {expected} started from"
+            ),
             Self::SeenStatesMismatch { claimed, actual } => {
                 write!(
                     f,

@@ -4,11 +4,13 @@
 use std::path::Path;
 
 use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
+use warpspec_abi::wire::ProposedPrints;
 use warpspec_sema::hir::JavaNative;
 
 use crate::capability::{HeldBy, ProcessGrant, WriteGrant};
+use crate::check::PrintPhase;
 use crate::error::{Fault, R};
-use crate::eval::{Machine, Stage};
+use crate::eval::{Effects, Machine, Stage};
 use crate::execution::{Context, Counterexample, Final};
 use crate::host::{CommandRunner, GrantedWrite, HostReads, HostServices};
 
@@ -67,6 +69,9 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn print_line(&self, line: Vec<String>) -> R<()> {
+        if self.effects() == Effects::Rehearsed {
+            return Ok(());
+        }
         // the host gives back the lines it lets print
         let mut allowed = Vec::with_capacity(1);
         self.authority
@@ -75,6 +80,31 @@ impl<'p> Machine<'p> {
         for values in allowed {
             self.output.prints.record(values);
         }
+        Ok(())
+    }
+
+    /// Prints what a compiled search printed, each line in the phase it belongs to, and leaves
+    /// the check where the search stopped
+    pub(crate) fn print_proposed(&self, prints: ProposedPrints) -> R<()> {
+        let ProposedPrints { initial, search } = prints;
+        let log = &self.output.prints;
+        log.within(PrintPhase::Initial, || {
+            initial
+                .into_iter()
+                .try_for_each(|line| self.print_line(line))
+        })?;
+        let Some(search) = search else {
+            return Ok(());
+        };
+        log.end_initial();
+        let mut levels = search.levels.into_iter().peekable();
+        for (at, line) in (0u64..).zip(search.lines) {
+            while let Some((depth, _)) = levels.next_if(|(_, start)| *start <= at) {
+                log.start_level(depth);
+            }
+            self.print_line(line)?;
+        }
+        levels.for_each(|(depth, _)| log.start_level(depth));
         Ok(())
     }
 

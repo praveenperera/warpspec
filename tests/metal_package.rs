@@ -372,8 +372,14 @@ Inv == x \\in {0, 1}
                     CompiledRegisters::Unused,
                 );
                 let seen = CompiledSeenStates::Unused(ready.prove_unused().unwrap());
-                let bound_claim =
-                    ready.bind_packed_claim(&bound, &pkg, exit.into_claim(), registers, seen)?;
+                let bound_claim = ready.bind_packed_claim(
+                    &bound,
+                    &pkg,
+                    exit.into_claim(),
+                    registers,
+                    seen,
+                    Default::default(),
+                )?;
                 let (searched, verified) = ready.accept_claim(bound_claim)?;
                 let report = searched.finish(verified)?;
                 Ok(Checked {

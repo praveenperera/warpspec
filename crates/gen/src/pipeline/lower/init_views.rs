@@ -172,7 +172,9 @@ pub(in crate::pipeline) struct FailingInit {
 
 /// Each initial state the CONSTRAINT prunes that fails an invariant or an initial-state
 /// PROPERTY, which TLC still checks there in that order, evaluated on the LIR interpreter
-/// through the same lowering the search runs. A pruned state the layout cannot hold is declined
+/// through the same lowering the search runs. A pruned state the layout cannot hold is declined.
+/// None where an invariant calls the checker's runtime, as only the search can check the state
+/// then, in its turn of [`Meta::unkeyed_init`](warpspec_lir::ir::Meta::unkeyed_init)
 pub(in crate::pipeline) fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -184,13 +186,8 @@ pub(in crate::pipeline) fn initial_pruned(
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
-    // this evaluator has no runtime at the pruned occurrence's position in Init
     if program.invariants.iter().any(invariant_needs_runtime) {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "a runtime invariant on a pruned initial state".into(),
-        }
-        .into());
+        return Ok(Vec::new());
     }
     let mut out = ModuleBuilder::with_budget(*budget);
     l.declare(&mut out)?;

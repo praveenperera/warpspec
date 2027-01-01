@@ -803,6 +803,7 @@ fn claim<'a>(
             claim,
             CompiledRegisters::Unused(registers),
             CompiledSeenStates::Unused(seen),
+            Default::default(),
         )
         .map_err(damaged)?;
     Ok(claim)

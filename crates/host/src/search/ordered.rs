@@ -17,12 +17,13 @@ use warpspec_abi::wire::claim::{
 use super::bitmap;
 use super::evidence::{
     damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
-    later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
+    later_successors, listed_inputs, raised_step, raised_step_on, refused, stem_to, stop_path, stopped,
 };
 use super::frontier::Discovered;
-use super::lineage::{self, Lineage};
+use super::lineage::Lineage;
+use super::pace::Pace;
 use super::pool::Pool;
-use super::route::{Quiet, Route};
+use super::route::Route;
 use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
 use super::span::{self, Checks, End, Sizes, Spans};
 use super::unreduced;
@@ -34,6 +35,7 @@ use crate::generated::{
     BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
+use crate::rt::Readings;
 use crate::{Storage, Totals};
 
 /// Rows expanded one at a time between two progress counts
@@ -129,8 +131,7 @@ struct Built<St> {
 }
 
 impl<St: Copy + Send + Sync> Ahead<St> {
-    /// Only a `Quiet` model's rows may be built before they are reached
-    fn new(_: Quiet) -> Self {
+    fn new() -> Self {
         Self { ready: VecDeque::new() }
     }
 
@@ -210,12 +211,14 @@ impl<P: Spec> Search<'_, P> {
         }
         let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry };
         let (mut spans, mut ahead) = match route {
-            Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
-            Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
+            Route::Parallel => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes)?), None),
+            Route::Ordered { ahead } => (None, ahead.then(Ahead::new)),
         };
+        let mut pace = Pace::default();
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
         // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
-        let can_fast_bitmap = matches!(route, Route::Parallel(_))
+        let can_fast_bitmap = matches!(route, Route::Parallel)
+            && meta.runtime.is_none()
             && self.table.bitmap().is_some()
             && checks.plain
             && self.live.is_none()
@@ -235,7 +238,6 @@ impl<P: Spec> Search<'_, P> {
             if can_fast_bitmap
                 && !fast_bitmap_tried
                 && (expanded > start_expanded || meta.intern.is_none())
-                && let Route::Parallel(quiet) = route
                 && let Some(cursor) = cursor.as_mut()
                 && let Some(bits) = self.table.bitmap()
             {
@@ -258,7 +260,6 @@ impl<P: Spec> Search<'_, P> {
                     seeded,
                     fanout,
                     checks,
-                    quiet,
                 )? {
                     self.seen.tally.kept = done.kept;
                     self.seen.tally.widest = done.widest;
@@ -277,9 +278,14 @@ impl<P: Spec> Search<'_, P> {
             }
             let mut deepened = false;
             let (mut index, visit) = if let Some(iterations) = &mut dfid {
-                let before = iterations.progress();
+                let before = (!self.history.rows.is_empty()).then(|| iterations.progress());
                 let Some(next) = iterations.next() else { break };
-                deepened = iterations.progress() != before;
+                deepened = before.is_some_and(|before| iterations.progress() != before);
+                if meta.runtime.is_some() && (before.is_none() || deepened)
+                    && let Visit::Iteration { limit, .. } = next.1
+                {
+                    crate::rt::start_level(limit.get());
+                }
                 self.table.start_level(iterations.level_start());
                 next
             } else if expanded < self.seen.states.len() {
@@ -304,7 +310,8 @@ impl<P: Spec> Search<'_, P> {
                 }
             }
             // a report shows each level as it starts, and a wide one as it goes on
-            if boundary || deepened || spans.is_some() || expanded.is_multiple_of(PROGRESS_ROWS) {
+            let together = (expanded > start_expanded || meta.intern.is_none()) && pace.together();
+            if boundary || deepened || (spans.is_some() && together) || expanded.is_multiple_of(PROGRESS_ROWS) {
                 crate::progress::publish(match &dfid {
                     Some(iterations) => iterations.progress(),
                     None => crate::progress::Snapshot::Bfs {
@@ -325,9 +332,7 @@ impl<P: Spec> Search<'_, P> {
             // models keep row 0 ordered so an earlier violating disjunct stops before a later
             // unanswerable arena branch can taint the arena
             let mut stepped = None;
-            if (expanded > start_expanded || meta.intern.is_none())
-                && let Some(spans) = &mut spans
-            {
+            if together && let Some(spans) = &mut spans {
                 let before = cursor.totals;
                 let fanout = estimated_fanout(before.generated, prefix.emitted, expanded);
                 let on = span::Progress {
@@ -336,11 +341,15 @@ impl<P: Spec> Search<'_, P> {
                     lineage: &mut self.lineage,
                     live: self.live.as_mut().map(|recorder| (recorder, prefix.inserted)),
                 };
-                let settled = spans.settle(pool, on, index..cursor.end(), fanout, checks);
+                // rows lent the registers as they are now, which only a row walked in order changes
+                let lent = meta.runtime.map(|_| Readings::at(cursor.level.level.get()));
+                let rows = pace.reach(index..cursor.end());
+                let settled = spans.settle(pool, on, rows, lent.as_ref(), fanout, checks);
                 let settled = match settled {
                     Ok(settled) => settled,
                     Err(stop) => return full(stop),
                 };
+                pace.settled(settled.rows);
                 cursor.settle(settled.rows as u64, settled.counts.generated, settled.counts.inserted)?;
                 self.seen.tally.keep(settled.counts.kept)?;
                 (expanded, index) = (expanded + settled.rows, index + settled.rows);
@@ -365,10 +374,11 @@ impl<P: Spec> Search<'_, P> {
                 Visit::Iteration { depth, .. } => depth.get(),
                 Visit::Dequeue => cursor.level.level.get(),
             };
-            if meta.runtime.is_some() {
-                crate::rt::set_level(level);
-                crate::rt::expand_begin();
-            }
+            let effects = meta.runtime.map(|_| {
+                let row = if self.rows.listed { self.history.rows.len() } else { index };
+                crate::rt::start_row(row as u64, level);
+                crate::rt::effects()
+            });
             let state = self.seen.states.get(index)?;
             let row_before = Passed {
                 level: cursor.level,
@@ -395,6 +405,9 @@ impl<P: Spec> Search<'_, P> {
                     None => P::ordered_builds(&state, visitor),
                 },
             );
+            if let Some(before) = effects {
+                pace.walked(crate::rt::effects() != before);
+            }
             let emitted = row.log.emitted + row.log.intermediates;
             self.seen.tally.keep(row.log.kept)?;
             expanded += 1;
@@ -498,9 +511,8 @@ impl<P: Spec> Search<'_, P> {
                     })));
                 }
                 let before = last_before.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
-                let lpath = self.lineage.path(last_row)?;
-                let stem = lineage::replay::<P>(&lpath, self.table, None)?;
-                let (intermediates, emissions) = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                let (stem, inputs) = stem_to::<P>(&self.lineage, self.table, last_row, None)?;
+                let (intermediates, emissions) = emissions_all_visited::<P>(&stem.end, inputs.as_ref(), before.level.level.get())?;
                 let stop = StopPath {
                     root: stem.root,
                     root_state: stem.root_state,
@@ -522,9 +534,8 @@ impl<P: Spec> Search<'_, P> {
             let prebuilt_stop = if !self.rows.listed
                 && let Some(before) = last_before
             {
-                let lpath = self.lineage.path(last_row)?;
-                let stem = lineage::replay::<P>(&lpath, self.table, None)?;
-                let (intermediates, emissions) = emissions_all_visited::<P>(&stem.end, before.level.level.get())?;
+                let (stem, inputs) = stem_to::<P>(&self.lineage, self.table, last_row, None)?;
+                let (intermediates, emissions) = emissions_all_visited::<P>(&stem.end, inputs.as_ref(), before.level.level.get())?;
                 Some(StopPath {
                     root: stem.root,
                     root_state: stem.root_state,
@@ -586,7 +597,7 @@ impl<P: Spec> Search<'_, P> {
     fn fork_path(&self, index: usize, state: &P::St) -> Result<claim::Path> {
         let path = self.lineage.path(index as u64)?;
         if !self.rows.listed {
-            let stem = lineage::replay::<P>(&path, self.table, Some(state))?;
+            let (stem, _) = stem_to::<P>(&self.lineage, self.table, index as u64, Some(state))?;
             return Ok(claim::Path {
                 initial: claim::Initial { ordinal: stem.root, state: stem.root_state },
                 steps: stem.steps,
@@ -681,6 +692,9 @@ impl<P: Spec> Search<'_, P> {
                 })
             }
         };
+        if depth_first && P::meta().runtime.is_some() {
+            crate::rt::propose_path(listed_inputs::<P>(&self.history)?);
+        }
         let exit = ExpansionExit { history: self.history, failure, step };
         Ok(match self.rows.mode {
             CheckMode::Dfid => SearchExit::Dfid(DfidExit::ExpansionFailure(exit)),
@@ -739,6 +753,9 @@ impl<P: Spec> Search<'_, P> {
         match ck.boundary(&counts, |stage| {
             self.table.save_checkpoint(stage)?;
             stage.lineage(|out| self.lineage.save(out))?;
+            if P::meta().runtime.is_some() {
+                stage.effects(&crate::rt::save()?)?;
+            }
             stage.frontier(P::W, |out| {
                 for state in states.range(current) {
                     out.put(state?.as_ref())?;
@@ -790,6 +807,9 @@ impl<P: Spec> Search<'_, P> {
             ensure!(lineage.root_ordinal(id) == self.lineage.root_ordinal(id), "checkpoint Init roots differ");
         }
         self.lineage = lineage;
+        if meta.runtime.is_some() {
+            crate::rt::recover_search(&saved.read_effects()?)?;
+        }
 
         // restore the current frontier level at `level_start..saved.tot.distinct`
         let state_spill = self.storage.state_spill();
@@ -846,7 +866,6 @@ mod tests {
     fn rows_built_ahead_keep_the_family_cursor_of_each_build() {
         assert_eq!(Models::NAMES, &["family", "pruned"]);
         let storage = Storage::default();
-        let quiet = Quiet::of::<Params>().expect("a model with no runtime");
         let state = Params::init()[0];
         let mut seen = Discoveries::<Params>::new(&storage).unwrap();
         seen.states.push(&state).unwrap();
@@ -860,7 +879,7 @@ mod tests {
         assert_eq!(&expected[..2], &[(0, vec![0], 1), (0, vec![1], 1)]);
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
-            let mut ahead = Ahead::new(quiet);
+            let mut ahead = Ahead::new();
             ahead.prepare::<Params>(&mut pool, &seen, 0..2).unwrap();
             assert_eq!(ahead.ready.len(), 2);
             for _ in 0..2 {

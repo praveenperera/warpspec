@@ -4,7 +4,7 @@
 //! duplicate keys cannot disappear before [`ExitClaim::decode`] sees them
 //!
 //! [`ExitClaim::decode`]: super::claim::ExitClaim::decode
-use super::{CheckpointReport, LivenessStats, VisitedIndex, claim::Check};
+use super::{CheckpointReport, LivenessStats, ProposedEffects, VisitedIndex, claim::Check};
 use serde::Serialize;
 
 /// One complete host message
@@ -21,12 +21,12 @@ pub struct Envelope<'a> {
     pub walk_fault: Option<WalkFault<'a>>,
 }
 
-/// Register evidence at the original stop
+/// What the search proposes it printed and left in TLC's registers
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Registers<'a> {
     Unchanged {},
-    Recorded { entries: &'a [(i64, i64)] },
+    Recorded(&'a ProposedEffects),
     Unavailable {},
 }
 

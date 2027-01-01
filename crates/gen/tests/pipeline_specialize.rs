@@ -3217,13 +3217,14 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
-    // an invariant may read a register afresh on each check, but never print or write one:
-    // TLC does those on every check, which no numbered effect or trace recovery replays
+    // an invariant prints, writes and reads afresh each time the search checks it, which the VIEW
+    // cannot, as the search evaluates it as often as it likes
     let state = EffectSite {
         phase: EffectPhase::State,
         number: None,
     };
-    let checked = |stmts: Vec<Stmt>| {
+    let register = || warpspec_sema::startup::StartupRegister::Index(1);
+    let invariant = |stmts: Vec<Stmt>| {
         let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
         p.invariants
             .push(warpspec_gen::pipeline::core_ir::Invariant {
@@ -3239,28 +3240,38 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             });
         verify_program(p).err()
     };
+    let view = |stmts: Vec<Stmt>| {
+        let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
+        p.view = Some(Block {
+            stmts,
+            end: End::Yield(one.clone()),
+        });
+        verify_program(p).err()
+    };
     for effect in [
         Effect::PrintT { value: one.clone() },
         Effect::WriteRegister {
-            key: warpspec_sema::startup::StartupRegister::Index(1),
+            key: register(),
             value: one.clone(),
         },
     ] {
+        let stmts = vec![Stmt::Effect {
+            effect: effect.clone(),
+            site: state,
+        }];
+        assert_eq!(invariant(stmts.clone()), None, "{effect:?}");
         assert_eq!(
-            checked(vec![Stmt::Effect {
-                effect: effect.clone(),
-                site: state
-            }]),
+            view(stmts),
             Some(CoreVerifyError::StateEffect),
             "{effect:?}"
         );
     }
     assert_eq!(
-        checked(vec![Stmt::Let {
+        invariant(vec![Stmt::Let {
             dst: TempId(1),
             sort: Sort::Int,
             def: Def::ReadRegister {
-                key: warpspec_sema::startup::StartupRegister::Index(1),
+                key: register(),
                 site: state,
             },
         }]),

@@ -1,6 +1,6 @@
 //! The path a claim gives to its failure, walked again by Init and Next
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
@@ -21,7 +21,7 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Admitted, node_id};
 use crate::check::verdict::Verdict;
-use crate::check::witness::claim::{ExpansionSource, Terminal, WireReplay};
+use crate::check::witness::claim::{ClaimedRow, ExpansionSource, Terminal, WireReplay};
 use crate::check::witness::claimed::Claimed;
 use crate::check::witness::cursor::Cursor;
 use crate::check::witness::words::replay_matches;
@@ -115,6 +115,7 @@ impl WireReplay {
         full_states: bool,
     ) -> R<(Verdict, LassoStates)> {
         use warpspec_tableau::product::{Literal, Site};
+        self.same_registers(s.exec.writes_registers())?;
         let prop_idx = l.property.index as usize;
         let check_entry = plan.checks.get(prop_idx).ok_or_else(|| {
             WitnessMismatch::MissingCycleProperty {
@@ -203,6 +204,7 @@ impl WireReplay {
                         &expected[b as usize],
                         occurrence,
                         i as u64 + 1,
+                        None,
                     )?;
                     // a closing edge must not replace the first occurrence of an equal state
                     if b as usize == states.len() {
@@ -329,6 +331,8 @@ impl Search<'_, '_, Claimed> {
         let mut next = vec![None; want.len()];
         let mut found = None;
         let mut pos = 0;
+        // TLC checks each initial state as Init makes it, which may write what a later one reads
+        let mut checked = self.exec.writes_registers().then(HashSet::new);
         let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| {
             if pos == ordinal {
                 check(replay_matches(self.m.budget(), t.iter(), want)?, || {
@@ -342,6 +346,18 @@ impl Search<'_, '_, Claimed> {
                 return Ok(false);
             }
             pos += 1;
+            if let Some(checked) = &mut checked
+                && matches!(self.in_model(None, t.st(), 1, &Known::NONE)?, InModel::Kept)
+            {
+                let state = self.witness_state(t, 1)?;
+                if self.checks == Checks::All
+                    && checked.insert(state.key.hash(State::Built(&state.values)))
+                {
+                    let t = St::Full(&state.values);
+                    self.invariants(t, 1)?;
+                    self.init_properties(t)?;
+                }
+            }
             Ok(true)
         };
         enumerate_init(
@@ -375,12 +391,30 @@ impl Search<'_, '_, Claimed> {
         want: &[Value],
         occurrence: &claim::Occurrence,
         level: u64,
+        row: Option<&ClaimedRow>,
     ) -> R<(Label, WitnessState)> {
         let mut next = vec![None; from.len()];
         let mut cursor = Cursor::default();
         let mut found = None;
+        let rechecked = row.filter(|_| self.exec.writes_registers());
+        let mut kept = 0u64;
         let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| {
             if !cursor.matches(act.split(), occurrence)? {
+                // what TLC evaluates for the successors before this one may write registers
+                if let Some(row) = rechecked
+                    && matches!(
+                        self.in_model(Some(from), t.st(), level + 1, known)?,
+                        InModel::Kept
+                    )
+                {
+                    let state = self.witness_state(t, level + 1)?;
+                    let state = St::Full(&state.values);
+                    if row.earlier.binary_search(&kept).is_ok() {
+                        self.invariants(state, level + 1)?;
+                    }
+                    self.action_properties(from, state, level)?;
+                    kept += 1;
+                }
                 return Ok(true);
             }
             check(replay_matches(self.m.budget(), t.iter(), want)?, || {
@@ -425,10 +459,23 @@ impl Search<'_, '_, Claimed> {
         })
     }
 
+    /// Puts the registers to what the claimed search held as it started `row`
+    fn start_row(&self, row: Option<&ClaimedRow>) {
+        if let Some(row) = row {
+            self.m
+                .registers
+                .values
+                .borrow_mut()
+                .clone_from(&row.registers);
+        }
+    }
+
     pub(in crate::check) fn witness_expansion(
         &mut self,
         stem: Stem,
     ) -> R<(Verdict, Option<Trace>)> {
+        let rows = (self.evidence.0).rows(stem.states.len(), self.exec.writes_registers())?;
+        let row = |i: usize| rows.as_ref().map(|rows| &rows[i]);
         let mut parent = None;
         for (i, expected) in stem.states.into_iter().enumerate() {
             let (label, state) = if let Some(id) = parent {
@@ -437,7 +484,9 @@ impl Search<'_, '_, Claimed> {
                     .edges
                     .get(i - 1)
                     .ok_or_else(|| WitnessMismatch::MissingStemEdge { step: i - 1 }.into_fault())?;
-                let (label, state) = self.witness_edge(from, &expected, occurrence, i as u64)?;
+                self.start_row(row(i - 1));
+                let (label, state) =
+                    self.witness_edge(from, &expected, occurrence, i as u64, row(i - 1))?;
                 (Some(label), state)
             } else {
                 (None, self.witness_root(stem.ordinal, &expected)?)
@@ -446,6 +495,7 @@ impl Search<'_, '_, Claimed> {
         }
         let id = parent.ok_or_else(|| WitnessMismatch::EmptyStem.into_fault())?;
         let depth = self.nodes[id as usize].level;
+        self.start_row(rows.as_ref().and_then(|rows| rows.last()));
         self.stats.generated(depth);
         *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
         if let claim::Search::Dfid { bound, .. } = self.evidence.0.claim.request().search {
@@ -483,6 +533,10 @@ impl Search<'_, '_, Claimed> {
     }
 
     fn finite_path(&mut self) -> R<FinitePath> {
+        // the stop's path is another than this one
+        self.evidence
+            .0
+            .same_registers(self.exec.writes_registers())?;
         let Terminal::SafetyTemporal { property, path, .. } = self.evidence.0.terminal()? else {
             return Err(WitnessMismatch::ExpectedSafetyTemporalTerminal.into_fault());
         };
@@ -513,6 +567,7 @@ impl Search<'_, '_, Claimed> {
                 &self.evidence.0.decode(&step.state)?,
                 &step.occurrence,
                 i as u64 + 1,
+                None,
             )?;
             let id = match ids.entry(step.state.as_slice()) {
                 std::collections::hash_map::Entry::Occupied(known) => *known.get(),

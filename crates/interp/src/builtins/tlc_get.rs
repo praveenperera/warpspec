@@ -11,7 +11,7 @@ use warpspec_sema::hir::Expr;
 use crate::WalkKind;
 use crate::check::POSSIBLE_REGISTER;
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Deferral, Effects, Env, Machine, Register, Shared, Stage};
+use crate::eval::{Ctx, Effects, Env, Machine, Register, Shared, Stage};
 use crate::execution::{Context, FinalizerRole};
 use crate::java::unnamed_action;
 use crate::load::SpecEntry;
@@ -69,8 +69,9 @@ impl<'p> Machine<'p> {
         match key {
             // a partial witness cannot reconstruct counters or worker context
             ref key
-                if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
-                    && !matches!(Register::of(key), Some(Register::Index(_))) =>
+                if self.effects() == Effects::Rehearsed
+                    && !matches!(Register::of(key), Some(Register::Index(_)))
+                    && !matches!(key, Value::Str(s) if s.as_str() == "level") =>
             {
                 Err(Fault::unsupported(
                     "TLCGet of a non-numeric key in compiled witness verification",
@@ -195,9 +196,9 @@ impl<'p> Machine<'p> {
         if self.before_checker() {
             return Err(undefined_get(key));
         }
-        match self.effects() {
-            Effects::Run => Ok(()),
-            Effects::Deferred(at) => Err(Fault::unsupported(format!(
+        match self.effects().deferral() {
+            None => Ok(()),
+            Some(at) => Err(Fault::unsupported(format!(
                 "TLCGet(\"{key}\") in {}",
                 at.site()
             ))),

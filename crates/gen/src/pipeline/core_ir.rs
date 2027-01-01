@@ -75,7 +75,8 @@ pub enum EffectPhase {
     InitCheck,
     /// An action of Next or a constraint on its successor, done once per state expanded
     Successor,
-    /// An invariant or the VIEW on one state, done every time it is evaluated
+    /// An invariant on one state, done each time the search checks it. The VIEW and the atoms of
+    /// PROPERTIES share it and have no effects, as the search evaluates them as often as it likes
     State,
 }
 
@@ -1421,6 +1422,21 @@ pub(super) fn stmts_need_runtime(stmts: &[Stmt]) -> bool {
 /// Whether evaluating a state check needs the checker's runtime
 pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
     block_needs_runtime(&inv.body)
+}
+
+/// Whether evaluating a state check writes a TLC register
+pub(super) fn invariant_writes_registers(inv: &Invariant) -> bool {
+    let mut found = false;
+    each_block_stmt(&inv.body, &mut |s| {
+        found |= matches!(
+            s,
+            Stmt::Effect {
+                effect: Effect::WriteRegister { .. },
+                ..
+            }
+        )
+    });
+    found
 }
 
 /// Whether walking an action observes or modifies the runtime

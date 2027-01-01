@@ -74,11 +74,11 @@ pub(super) fn diagnostic<P: Spec>(p: &Path<P::St>, t: TraceArgs, checks: PrunedC
     })?;
     if matches!(origin, tr::ReplayOrigin::BeforeAdmission { recover_again: true }) {
         let search = SearchRecovery::Continue(decision.plan().context().storage, tr::DeadlockAfterError::NotReported);
-        let (again, trace) = crate::rt::PrintLog::collect(|| decide::<P>(p, None, t, search));
+        let (again, trace) = crate::rt::capture(|| decide::<P>(p, None, t, search));
         if again.outcome() != decision.outcome() { return None; }
-        lines.extend(trace.into_lines());
+        lines.extend(trace);
     }
-    Some(lines)
+    Some(lines.iter().map(|line| line.join("  ")).collect())
 }
 
 /// Which worker admissions are still provable after recovery

@@ -12,9 +12,10 @@
 //!    [`policy::Policy::after_decline`] may also have it check the initial states alone
 //!
 //! Beside them tier 0's probe ([`tier0::Race`]) runs the interpreter with no effects while the
-//! check's own machine ([`CheckEffects`]) keeps them. A compiled search is denied every effect
-//! ([`COMPILED_EFFECTS`]), so a spec that prints as it searches is declined by the compiler and
-//! its probe is refused: the interpreter answers it under `auto`, and `jit` stops with no answer
+//! check's own machine ([`CheckEffects`]) keeps them. A compiled search makes none either: it
+//! proposes what it printed and wrote to registers with its claim, and accepting the claim makes
+//! those happen once. An attempt that gives no answer drops them, so whatever answers instead
+//! starts from the effects of startup alone
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
     progress, report,
@@ -39,7 +40,6 @@ use warpspec_interp::{
     self as interp, CompilerInput, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome,
     Stop,
 };
-use warpspec_lir::ir::InitReplay;
 use warpspec_value::canon::MadeStrings;
 
 mod build;
@@ -243,13 +243,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     output.show(run, startup_prints, &effects)
 }
 
-/// What compiled code may do to the world in this command: nothing. A granted model prints
-/// through the runner's own host runtime, which writes to stdout as it searches and never asks
-/// the check's gate ([`CheckEffects`]). Its prints would stand beside an interpreter run that
-/// takes the check over, and a stopped report could not withhold them. So a spec whose search
-/// prints, writes registers or draws is declined before it has any effect, and the interpreter
-/// answers it where it may
-pub(crate) const COMPILED_EFFECTS: EffectGrant = EffectGrant::Denied;
+/// What a model compiled for the CPU may evaluate: `Print`, `TLCSet` and `TLCGet`, whose effects
+/// its claim proposes ([`warpspec_abi::wire::ProposedEffects`])
+pub(crate) const COMPILED_EFFECTS: EffectGrant = EffectGrant::Runtime;
 
 /// What every CPU search is compiled for: a verdict
 pub(crate) const CPU_REQUEST: CompileRequest =
@@ -446,15 +442,6 @@ enum ExecModel {
 }
 
 impl ExecModel {
-    fn init_replay(&self) -> InitReplay {
-        match self {
-            Self::Compiled(p) => p
-                .lir()
-                .map_or(InitReplay::LiveRegisters, |m| m.meta.init_replay),
-            Self::Cached(c) => c.init_replay,
-        }
-    }
-
     fn uses_intern(&self) -> bool {
         match self {
             Self::Compiled(p) => p.layout().uses_intern(),

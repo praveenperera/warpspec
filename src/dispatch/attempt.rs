@@ -19,7 +19,8 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
-use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
+use warpspec_abi::wire::ProposedEffects;
+use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
@@ -28,7 +29,6 @@ use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
     self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };
-use warpspec_lir::ir::InitReplay;
 
 type Outcome = Result<report::Completion, Stop>;
 
@@ -462,10 +462,19 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
             return self.decline(why);
         }
-        let registers = match (registers, ready.prove_unused()) {
-            (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
-            (Registers::Unchanged {}, None) => {
-                // the search runs with no effects, so the registers are startup's
+        let effects = match registers {
+            Registers::Unchanged {} => ProposedEffects::default(),
+            Registers::Recorded(effects) => effects,
+            Registers::Unavailable {} => {
+                return Err(Stop::Fault(format!(
+                    "the {} runner answered without its registers",
+                    engine.name()
+                )));
+            }
+        };
+        let registers = match ready.prove_unused() {
+            Some(proof) => CompiledRegisters::Unused(proof),
+            None => {
                 let Ok(entries) = input
                     .startup
                     .registers
@@ -480,12 +489,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     return self.decline(why);
                 };
                 CompiledRegisters::Supplied(entries)
-            }
-            (other, _) => {
-                return Err(Stop::Fault(format!(
-                    "the {} runner changed registers it may not: {other:?}",
-                    engine.name()
-                )));
             }
         };
         let tree = &input.startup.tree;
@@ -505,15 +508,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 )));
             }
         };
-        // a pass supplies totals directly. verification of a witness repeats Init
-        // with effects deferred, so it cannot read even a register fixed at startup.
-        // bind first so malformed claims never turn into interpreter retries
-        let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
-            && !matches!(
-                claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
-                    | SearchExit::Dfid(DfidExit::Finished { .. })
-            );
         let cold = Cold {
             ready,
             input,
@@ -526,13 +520,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
             },
         };
         let warm = Candidate::of(&cold, &claim, self.output);
-        let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
-        if needs_registers {
-            return self.decline(Fallback::new(
-                FallbackKind::Unsupported,
-                "verifying this witness requires a TLC register read in Init".into(),
-            ));
-        }
+        let bound =
+            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen, effects)?;
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;
         if let (Some(warm), Some(store)) = (warm, self.engines.cache) {

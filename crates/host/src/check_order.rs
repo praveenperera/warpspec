@@ -662,13 +662,13 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     state_bits: &mut [u64],
 ) -> Option<InitialConformFail> {
     if check_state_atoms {
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         if let Some(failed) = temporal_init_error::<P>(state, state_bits) {
             return Some(InitialConformFail::TemporalAtom(failed - 1));
         }
     }
     if check_invariants {
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         let code = P::invariants_hold(state);
         if code != 0 {
             return Some(InitialConformFail::Invariant(code));
@@ -676,7 +676,7 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     }
     if check_state_atoms {
         state_bits.fill(0);
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         let failed = P::live_state(state, true, state_bits);
         for &(p, a) in init_props {
             if failed == a + 1 {
@@ -1318,7 +1318,6 @@ pub(crate) fn first_init_invariant_code<P: Spec>(checked: impl Fn(u32) -> bool) 
 /// Whether any initial state, kept or pruned, fails the invariant with `code`.
 pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
     exploring_again::<P, _>(threads, |_| {
-        crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
         let mut seen = HashSet::with_capacity(P::init().len());
         for (_, item) in replay_init::<P>(CheckMode::Continue) {
