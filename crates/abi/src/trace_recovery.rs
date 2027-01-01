@@ -2017,6 +2017,17 @@ mod tests {
 
     #[test]
     fn requirements_ignore_display_storage_and_engine_source() {
+        fn compare_phases(plan: &RecoveryPlan, base: &RecoveryPlan) {
+            for phase in RecoveryPhase::TLC {
+                // what TLC's phases need never weakens with the display
+                assert_eq!(plan.evidence_required(phase), base.evidence_required(phase));
+                assert_eq!(plan.effects(phase), base.effects(phase));
+                for kind in RecoveryFailureKind::ALL {
+                    assert_eq!(plan.admits(phase, kind), base.admits(phase, kind));
+                }
+            }
+        }
+
         for mode in CheckMode::ALL {
             for failure in TraceFailure::ALL {
                 for features in SpecFeatures::ALL {
@@ -2029,20 +2040,7 @@ mod tests {
                                 let plan = plan_trace_recovery(&c);
                                 assert_eq!(plan.requirements, want);
                                 assert_eq!(plan.continuation(), c.continuation());
-                                for phase in RecoveryPhase::TLC {
-                                    // what TLC's phases need never weakens with the display
-                                    assert_eq!(
-                                        plan.evidence_required(phase),
-                                        base.evidence_required(phase)
-                                    );
-                                    assert_eq!(plan.effects(phase), base.effects(phase));
-                                    for kind in RecoveryFailureKind::ALL {
-                                        assert_eq!(
-                                            plan.admits(phase, kind),
-                                            base.admits(phase, kind)
-                                        );
-                                    }
-                                }
+                                compare_phases(&plan, &base);
                             }
                         }
                     }

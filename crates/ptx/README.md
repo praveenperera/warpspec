@@ -28,7 +28,8 @@ with a `Blocker` before anything runs.
   `live/product/components.rs`, `live/product/fairness.rs` or
   `live/product/lasso.rs`.
 - `crates/ptx/src/lower.rs`: translates a model function into instructions. Its
-  module docs list the parts.
+  module docs list the parts. Division traps and shift masks come from `Division`
+  and `Shift` in `crates/lir/src/analysis/arith.rs`.
 - `crates/ptx/src/isa.rs`: instructions and how they print.
   `crates/ptx/src/wide.rs`: 128-bit integers.
 - `crates/ptx/src/host.rs`, with the `host` feature: runs the kernels on the

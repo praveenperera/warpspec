@@ -13,6 +13,7 @@
 //! winning candidate indices in ascending `key` order so the next frontier preserves exact
 //! 1-worker BFS order.
 
+#[cfg(not(kani))]
 use warpspec_store::spill::par_sort;
 
 /// Packs `(parent_idx, succ_ord)` into a single monotonically ordered `u64` tie-break key.
@@ -63,51 +64,67 @@ pub fn select_winners(fps: &[u64], keys: &[u64]) -> Vec<u32> {
         .enumerate()
         .map(|(i, (&fp, &key))| (fp, key, i as u32))
         .collect();
-    if m >= (1 << 16) {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        par_sort(&mut entries, |e| e.0, threads);
-    } else {
-        entries.sort_unstable();
-    }
+    sort(&mut entries, |e| e.0);
     entries.dedup_by_key(|e| e.0);
 
     // Order the surviving winners by key so the next frontier keeps exact 1-worker BFS order.
     let mut winners: Vec<(u64, u32)> = entries.into_iter().map(|e| (e.1, e.2)).collect();
-    if winners.len() >= (1 << 16) {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        par_sort(&mut winners, |w| w.0, threads);
-    } else {
-        winners.sort_unstable();
-    }
+    sort(&mut winners, |w| w.0);
     winners.into_iter().map(|w| w.1).collect()
+}
+
+/// The length from which [`sort`] uses every core
+const PARALLEL_FROM: usize = 1 << 16;
+
+/// Sorts `v`, whose order `top` gives the leading part of
+#[cfg(not(kani))]
+fn sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl Fn(&T) -> u64 + Sync) {
+    if v.len() < PARALLEL_FROM {
+        v.sort_unstable();
+        return;
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    par_sort(v, top, threads);
+}
+
+/// The same order below [`PARALLEL_FROM`]. Kani compiles no threads, and its bounds do not reach
+/// through the standard library's sort, which the proofs take as correct
+#[cfg(kani)]
+fn sort<T: Ord>(v: &mut [T], _top: impl Fn(&T) -> u64) {
+    assert!(v.len() < PARALLEL_FROM);
+    for end in 1..v.len() {
+        let mut i = end;
+        while i > 0 && v[i] < v[i - 1] {
+            v.swap(i, i - 1);
+            i -= 1;
+        }
+    }
 }
 
 #[cfg(any(test, kani))]
 mod test_support {
     use super::read_winners;
 
-    /// Compares [`read_winners`] with a serial scan in key order, for classes 0..3 and distinct
-    /// keys, and returns how many it kept
-    pub(super) fn check_winners(fps: &[u64], keys: &[u64]) -> usize {
-        let winners = read_winners(fps.len() as u64, fps, keys).unwrap();
-        let mut seen = [false; 3];
-        let mut previous = None;
-        let mut count = 0;
-        for _ in 0..keys.len() {
-            let i = (0..keys.len())
-                .filter(|&i| previous.is_none_or(|rank| keys[i] > rank))
-                .min_by_key(|&i| keys[i])
-                .unwrap();
-            previous = Some(keys[i]);
-            let class = fps[i] as usize;
-            if !seen[class] {
-                assert!(winners[count] as usize == i);
-                count += 1;
-                seen[class] = true;
+    /// Asserts that [`read_winners`] keeps the candidate of least key in each class, in key order,
+    /// for distinct keys, and returns how many it kept
+    pub(super) fn check_winners<const N: usize>(fps: [u64; N], keys: [u64; N]) -> usize {
+        let mut least = [true; N];
+        let mut classes = 0;
+        for i in 0..N {
+            for j in 0..N {
+                least[i] &= fps[j] != fps[i] || keys[i] <= keys[j];
             }
+            classes += usize::from(least[i]);
         }
-        assert!(winners.len() == count);
-        count
+        let winners = read_winners(N as u64, &fps, &keys).unwrap();
+        assert!(winners.len() == classes);
+        let mut previous = None;
+        for &i in &winners {
+            let i = i as usize;
+            assert!(least[i] && previous.is_none_or(|key| key < keys[i]));
+            previous = Some(keys[i]);
+        }
+        classes
     }
 }
 
@@ -128,35 +145,62 @@ mod kani_proofs {
         kani::cover!(x < y && a.0 == b.0 && y == u64::MAX);
     }
 
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn first_per_class() {
-        let n = kani::any::<usize>() % 5;
-        let fps: [u64; 4] = kani::any();
-        let keys: [u64; 4] = kani::any();
-        for i in 0..n {
+    /// Any `N` candidates of classes 0..3 with distinct keys
+    fn candidates<const N: usize>() -> ([u64; N], [u64; N]) {
+        let fps: [u64; N] = kani::any();
+        let keys: [u64; N] = kani::any();
+        for i in 0..N {
             kani::assume(fps[i] < 3);
             for j in 0..i {
                 kani::assume(keys[j] != keys[i]);
             }
         }
-        let winners = check_winners(&fps[..n], &keys[..n]);
-        kani::cover!(n == 0);
-        kani::cover!(n == 4 && winners == 1 && keys[3] == 0);
-        kani::cover!(n == 4 && winners == 3 && keys[0] == u64::MAX);
+        (fps, keys)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn first_of_up_to_two() {
+        assert!(check_winners([], []) == 0);
+        let (fps, keys) = candidates::<1>();
+        assert!(check_winners(fps, keys) == 1);
+        let (fps, keys) = candidates::<2>();
+        let winners = check_winners(fps, keys);
+        kani::cover!(winners == 1 && keys[1] == 0);
+        kani::cover!(winners == 2 && keys[0] == u64::MAX);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn first_of_three() {
+        let (fps, keys) = candidates::<3>();
+        let winners = check_winners(fps, keys);
+        kani::cover!(winners == 1 && keys[2] == 0);
+        kani::cover!(winners == 3 && keys[0] == u64::MAX);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn first_of_four() {
+        let (fps, keys) = candidates::<4>();
+        let winners = check_winners(fps, keys);
+        kani::cover!(winners == 1 && keys[3] == 0);
+        kani::cover!(winners == 3 && keys[0] == u64::MAX);
     }
 
     #[kani::proof]
     #[kani::unwind(6)]
     fn incomplete_candidates() {
-        let n: u64 = kani::any();
-        let f = kani::any::<usize>() % 5;
-        let k = kani::any::<usize>() % 5;
-        kani::assume(f as u64 != n || k as u64 != n);
-        assert!(read_winners(n, &[0; 4][..f], &[0; 4][..k]).is_err());
-        kani::cover!(n == 4 && f == 4 && k == 3);
-        kani::cover!(n == 4 && k == 4 && f == 3);
-        kani::cover!(n == u64::MAX && k == f);
+        for f in 0..=4 {
+            for k in 0..=4 {
+                let n: u64 = kani::any();
+                kani::assume(f as u64 != n || k as u64 != n);
+                assert!(read_winners(n, &[0; 4][..f], &[0; 4][..k]).is_err());
+                kani::cover!(n == 4 && f == 4 && k == 3);
+                kani::cover!(n == 4 && k == 4 && f == 3);
+                kani::cover!(n == u64::MAX && k == f);
+            }
+        }
     }
 }
 
@@ -224,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn every_small_arrival_order_matches_serial_selection() {
+    fn every_small_arrival_order_keeps_the_first_of_each_class() {
         for n in 0..=4 {
             for f in 0..=4 {
                 for k in 0..=4 {
@@ -234,19 +278,33 @@ mod tests {
                     );
                 }
             }
-            for ranks in 0..4u64.pow(n as u32) {
-                let keys: [u64; 4] = std::array::from_fn(|i| (ranks >> (2 * i)) & 3);
-                let keys = &keys[..n as usize];
-                if (0..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
-                    continue;
-                }
-                for labels in 0..3u64.pow(n as u32) {
-                    let fps: [u64; 4] = std::array::from_fn(|i| labels / 3u64.pow(i as u32) % 3);
-                    check_winners(&fps[..keys.len()], keys);
-                }
-            }
         }
         assert!(read_winners(u64::from(u32::MAX) + 1, &[], &[]).is_err());
+        assert_eq!(check_arrivals::<0>(), 1);
+        assert_eq!(check_arrivals::<1>(), 4 * 3);
+        assert_eq!(check_arrivals::<2>(), 4 * 3 * 9);
+        assert_eq!(check_arrivals::<3>(), 4 * 3 * 2 * 27);
+        assert_eq!(check_arrivals::<4>(), 4 * 3 * 2 * 81);
+    }
+
+    /// Checks `N` candidates for every choice of distinct keys 0..4 and classes 0..3, and returns
+    /// how many choices there are
+    fn check_arrivals<const N: usize>() -> usize {
+        let digits = |of: usize, base: usize| {
+            std::array::from_fn(|i| (of / base.pow(i as u32) % base) as u64)
+        };
+        let mut checked = 0;
+        for ranks in 0..4usize.pow(N as u32) {
+            let keys: [u64; N] = digits(ranks, 4);
+            if (0..N).any(|i| keys[..i].contains(&keys[i])) {
+                continue;
+            }
+            for labels in 0..3usize.pow(N as u32) {
+                check_winners(digits(labels, 3), keys);
+                checked += 1;
+            }
+        }
+        checked
     }
 
     #[test]

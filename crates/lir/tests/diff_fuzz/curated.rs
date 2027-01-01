@@ -60,6 +60,30 @@ pub fn all() -> Vec<Case> {
             })
         }),
     });
+    use warpspec_lir::{
+        build::words::Carrier,
+        ir::Int::{U32, U128},
+    };
+    out.push(Case {
+        name: "product_mask".into(),
+        src: "fn product_mask(rows:u32,cols:u32,bit:u32)->u128 {
+            (1u128 << bit) & ((1u128 << (rows * cols)) - 1)
+        }"
+        .into(),
+        params: vec![U32; 3],
+        ret: Ret::Int(U128),
+        rows: [(1, 63), (1, 64), (1, 65), (7, 9), (8, 8), (5, 13)]
+            .into_iter()
+            .flat_map(|(r, c)| [0, 62, 63, 64, 65].map(|bit| vec![r, c, bit]))
+            .collect(),
+        program: Program::Custom(|b, args| {
+            let carrier = Carrier::new(2)?;
+            let width = args[0].clone().wrapping_mul(args[1].clone())?;
+            let mask = carrier.mask_dyn(b, width)?;
+            let bit = carrier.shl_dyn(b, carrier.lit(1)?, args[2].clone())?;
+            carrier.and(b, bit, mask)
+        }),
+    });
     for t in INTS {
         let a = boundary(t);
         let mut b = a.clone();

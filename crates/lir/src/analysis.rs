@@ -15,10 +15,8 @@ use std::collections::HashMap;
 use crate::ir::{BinOp, Expr, ExprKind, Func, Intrinsic, Local, Module, Pass, Place, Stmt, Ty};
 use crate::walk::{Access, Node, Walk};
 
-pub use arith::index_in_bounds;
-pub(crate) use arith::{
-    Bounds, Division, DivisionOp, Shift, ShiftDirection, Trap, bits_of, may_trap,
-};
+pub(crate) use arith::{Bounds, bits_of, may_trap};
+pub use arith::{Division, DivisionOp, Shift, ShiftDirection, Trap, TrapTest, index_in_bounds};
 
 /// Scalar leaves in a value of type `t`
 pub fn leaf_count(t: &Ty) -> u64 {

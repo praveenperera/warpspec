@@ -1,6 +1,6 @@
 //! Expressions, evaluated into registers
 
-use warpspec_lir::analysis::pure_within;
+use warpspec_lir::analysis::{Division, pure_within};
 use warpspec_lir::ir::{BinOp, ConstVal, Expr, ExprKind, Int, SinkCall, Ty, UnOp};
 
 use crate::isa::{Class, Inst, Op1, Op2, PLogic, Reg, Src};
@@ -204,14 +204,14 @@ impl<'m> Tr<'_, 'm> {
             return Ok(Val::S(self.b.plogic(p, x, y)));
         }
         let i = l.ty.int().ok_or_else(|| format!("{op:?} of {:?}", l.ty))?;
+        if let Some(division) = Division::of_binary(op, i) {
+            return Ok(Val::S(self.divide(division, x, y)));
+        }
         let t = it(i);
         let op = match op {
             BinOp::Add => Op2::Add,
             BinOp::Sub => Op2::Sub,
             BinOp::Mul => Op2::Mul,
-            BinOp::Div | BinOp::Rem => {
-                return Ok(Val::S(self.divide(i, op == BinOp::Rem, false, x, y)));
-            }
             BinOp::BitAnd => Op2::And,
             BinOp::BitOr => Op2::Or,
             BinOp::BitXor => Op2::Xor,

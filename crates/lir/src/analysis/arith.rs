@@ -1,22 +1,50 @@
 //! The checked integer operations: what traps, what proves that it cannot, and the value of the
 //! rest
 //!
-//! Every pass and backend in this crate reads these rules here. An operation evaluates its
-//! operands once each, left to right, then tests its trap condition, then computes. A literal
-//! operand can prove the test away, which alone lets a pass drop, move or fold the operation
+//! Every pass and backend, Cranelift and PTX among them, reads these rules here. An operation
+//! evaluates its operands once each, left to right, then tests its trap condition, then
+//! computes. A literal operand can prove the test away, which alone lets a pass drop, move or
+//! fold the operation
+
+use std::fmt;
 
 use crate::ir::{BinOp, Expr, ExprKind, Int, Intrinsic};
 
 /// What a checked operation traps on
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Trap {
+pub enum Trap {
     DivideByZero,
     /// `MIN / -1` or `MIN % -1`, whose quotient the type cannot hold
     DivideOverflow,
 }
 
+impl fmt::Display for Trap {
+    /// The message Rust panics with
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::DivideByZero => "attempt to divide by zero",
+            Self::DivideOverflow => "attempt to divide with overflow",
+        })
+    }
+}
+
+/// The operands a division traps on: those whose divisor is `divisor` and, where `dividend` is
+/// given, whose dividend is that
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrapTest {
+    pub trap: Trap,
+    pub dividend: Option<i128>,
+    pub divisor: i128,
+}
+
+impl TrapTest {
+    fn holds(self, x: i128, y: i128) -> bool {
+        y == self.divisor && self.dividend.is_none_or(|dividend| x == dividend)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum DivisionOp {
+pub enum DivisionOp {
     Div,
     Rem,
     DivEuclid,
@@ -25,13 +53,13 @@ pub(crate) enum DivisionOp {
 
 /// A division or remainder of two integers of type `int`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Division {
-    pub(crate) op: DivisionOp,
-    pub(crate) int: Int,
+pub struct Division {
+    pub op: DivisionOp,
+    pub int: Int,
 }
 
 impl Division {
-    pub(crate) fn of_binary(op: BinOp, int: Int) -> Option<Self> {
+    pub fn of_binary(op: BinOp, int: Int) -> Option<Self> {
         let op = match op {
             BinOp::Div => DivisionOp::Div,
             BinOp::Rem => DivisionOp::Rem,
@@ -55,7 +83,7 @@ impl Division {
         Some(Self { op, int })
     }
 
-    pub(crate) fn of_intrinsic(k: Intrinsic, int: Int) -> Option<Self> {
+    pub fn of_intrinsic(k: Intrinsic, int: Int) -> Option<Self> {
         let op = match k {
             Intrinsic::DivEuclid => DivisionOp::DivEuclid,
             Intrinsic::RemEuclid => DivisionOp::RemEuclid,
@@ -72,28 +100,35 @@ impl Division {
         Some(Self { op, int })
     }
 
-    /// Whether a divisor of -1 can trap, as it does for the least value of a signed type
-    pub(crate) fn can_overflow(self) -> bool {
-        self.int.signed()
+    /// Every test a division of this type makes before it computes, no two of which hold at once.
+    /// A zero divisor traps in any type, and the least value of a signed type by -1 traps
+    pub fn trap_tests(self) -> impl Iterator<Item = TrapTest> {
+        let zero = TrapTest {
+            trap: Trap::DivideByZero,
+            dividend: None,
+            divisor: 0,
+        };
+        let overflow = self.int.signed().then(|| TrapTest {
+            trap: Trap::DivideOverflow,
+            dividend: Some(self.int.min()),
+            divisor: -1,
+        });
+        std::iter::once(zero).chain(overflow)
     }
 
     /// Whether `divisor` is a literal no dividend traps with
     pub(crate) fn proven_by(self, divisor: &Expr) -> bool {
-        matches!(divisor.kind, ExprKind::Int(d) if d != 0 && !(self.can_overflow() && d == -1))
+        matches!(divisor.kind, ExprKind::Int(d) if self.trap_tests().all(|test| test.divisor != d))
     }
 
     fn trap(self, x: i128, y: i128) -> Option<Trap> {
-        if y == 0 {
-            Some(Trap::DivideByZero)
-        } else if self.can_overflow() && y == -1 && x == self.int.min() {
-            Some(Trap::DivideOverflow)
-        } else {
-            None
-        }
+        self.trap_tests()
+            .find(|test| test.holds(x, y))
+            .map(|test| test.trap)
     }
 
     /// `x` by `y`, both values of its type, before the result wraps to the type
-    pub(crate) fn apply(self, x: i128, y: i128) -> Result<i128, Trap> {
+    pub fn apply(self, x: i128, y: i128) -> Result<i128, Trap> {
         if let Some(trap) = self.trap(x, y) {
             return Err(trap);
         }
@@ -119,7 +154,7 @@ impl Division {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShiftDirection {
+pub enum ShiftDirection {
     Left,
     /// Fills with the sign bit of a signed type, with zeros otherwise
     Right,
@@ -128,20 +163,20 @@ pub(crate) enum ShiftDirection {
 /// A shift of an integer of type `int`. Its amount is masked to the width, as Rust's release
 /// builds mask it, so it never traps
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Shift {
-    pub(crate) direction: ShiftDirection,
-    pub(crate) int: Int,
+pub struct Shift {
+    pub direction: ShiftDirection,
+    pub int: Int,
 }
 
 impl Shift {
-    pub(crate) fn left(int: Int) -> Self {
+    pub fn left(int: Int) -> Self {
         Self {
             direction: ShiftDirection::Left,
             int,
         }
     }
 
-    pub(crate) fn right(int: Int) -> Self {
+    pub fn right(int: Int) -> Self {
         Self {
             direction: ShiftDirection::Right,
             int,
@@ -165,17 +200,17 @@ impl Shift {
     }
 
     /// The bits of an amount that count
-    pub(crate) fn mask(self) -> u32 {
+    pub fn mask(self) -> u32 {
         self.int.bits() - 1
     }
 
     /// The places an amount of `n`, of any integer type, shifts by
-    pub(crate) fn places(self, n: i128) -> u32 {
+    pub fn places(self, n: i128) -> u32 {
         (n as u32) & self.mask()
     }
 
     /// The places a literal amount shifts by
-    pub(crate) fn literal_places(self, amount: &Expr) -> Option<u32> {
+    pub fn literal_places(self, amount: &Expr) -> Option<u32> {
         match amount.kind {
             ExprKind::Int(n) => Some(self.places(n)),
             _ => None,
@@ -195,7 +230,7 @@ impl Shift {
     }
 
     /// `x`, a value of its type, by an amount of `n`, before the result wraps to the type
-    pub(crate) fn apply(self, x: i128, n: i128) -> i128 {
+    pub fn apply(self, x: i128, n: i128) -> i128 {
         let n = self.places(n);
         match self.direction {
             ShiftDirection::Left => x.wrapping_shl(n),
@@ -280,3 +315,6 @@ pub(crate) fn bits_of(int: Int, x: i128) -> u128 {
         x & ((1u128 << int.bits()) - 1)
     }
 }
+
+#[cfg(test)]
+mod vectors;

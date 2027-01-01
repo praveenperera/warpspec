@@ -1,6 +1,7 @@
 //! Integer arithmetic, casts, comparisons and intrinsics with Rust's release semantics
 
-use warpspec_lir::ir::{BinOp, Expr, ExprKind, Int, Intrinsic, Ty};
+use warpspec_lir::analysis::{Division, DivisionOp, Shift, TrapTest};
+use warpspec_lir::ir::{BinOp, Expr, Int, Intrinsic, Ty};
 
 use crate::isa::{Class, Cmp, Inst, It, Op1, Op2, PLogic, Reg, Src};
 use crate::lower::layout::{is_wide, it, reg_bits};
@@ -106,14 +107,13 @@ impl<'m> Tr<'_, 'm> {
     /// `x op y` of 128-bit integers of type `i`
     pub(super) fn wide_binary(&mut self, op: BinOp, i: Int, x: Wide, y: Wide) -> R<Wide> {
         let b = &mut *self.b;
+        if let Some(division) = Division::of_binary(op, i) {
+            return Ok(wide::divide(b, &mut self.data.helpers, division, x, y));
+        }
         Ok(match op {
             BinOp::Add => wide::add(b, x, y),
             BinOp::Sub => wide::sub(b, x, y),
             BinOp::Mul => wide::mul(b, x, y),
-            BinOp::Div | BinOp::Rem => {
-                let helpers = &mut self.data.helpers;
-                wide::divide(b, helpers, i.signed(), op == BinOp::Rem, false, x, y)
-            }
             BinOp::BitAnd => wide::bitwise(b, Op2::And, x, y),
             BinOp::BitOr => wide::bitwise(b, Op2::Or, x, y),
             BinOp::BitXor => wide::bitwise(b, Op2::Xor, x, y),
@@ -121,12 +121,13 @@ impl<'m> Tr<'_, 'm> {
         })
     }
 
-    /// The amount of a shift of a value of type `i`, masked to the width as Rust's release
-    /// builds and wrapping_shl/shr do: an immediate when it is a literal
+    /// The amount of a shift of a value of type `i`, masked to the width as [`Shift`] has it: an
+    /// immediate when it is a literal
     pub(super) fn shift_amount(&mut self, i: Int, n: &'m Expr) -> R<Src> {
-        let mask = u64::from(i.bits() - 1);
-        if let ExprKind::Int(a) = n.kind {
-            return Ok(Src::Imm((a as u64) & mask));
+        // the direction does not change which bits of the amount count
+        let shift = Shift::left(i);
+        if let Some(places) = shift.literal_places(n) {
+            return Ok(Src::Imm(places.into()));
         }
         // only the amount's low bits count, as for a 128-bit amount's low half
         let v = match self.eval(n)? {
@@ -138,7 +139,12 @@ impl<'m> Tr<'_, 'm> {
             Class::B32 => v,
             Class::Pred => return Err("a shift by a bool".into()),
         };
-        Ok(Src::Reg(self.b.op2(Op2::And, It::U32, v, mask)))
+        Ok(Src::Reg(self.b.op2(
+            Op2::And,
+            It::U32,
+            v,
+            u64::from(shift.mask()),
+        )))
     }
 
     /// `x << n` or `x >> n` of type `i`, the amount from [`Self::shift_amount`]
@@ -256,40 +262,50 @@ impl<'m> Tr<'_, 'm> {
         })
     }
 
-    /// Division or remainder, truncating or Euclidean; zero divisors and `MIN / -1` trap
-    /// where Rust panics, for either
-    pub(super) fn divide(&mut self, i: Int, rem: bool, euclid: bool, x: Reg, y: Reg) -> Reg {
-        let t = it(i);
-        let zero = self.b.setp(Cmp::Eq, t, y, 0);
-        self.b.push(Inst::TrapIf { p: zero });
-        if !i.signed() {
-            return self.b.op2(if rem { Op2::Rem } else { Op2::Div }, t, x, y);
+    /// `x` by `y`, trapping on what [`Division::trap_tests`] gives
+    pub(super) fn divide(&mut self, division: Division, x: Reg, y: Reg) -> Reg {
+        let Division { op, int } = division;
+        let t = it(int);
+        for test in division.trap_tests() {
+            self.trap_on(int, test, x, y);
         }
-        let at_min = self.b.setp(Cmp::Eq, t, x, reg_bits(i, i.min()));
-        let by_m1 = self.b.setp(Cmp::Eq, t, y, reg_bits(i, -1));
-        let ov = self.b.plogic(PLogic::And, at_min, by_m1);
-        self.b.push(Inst::TrapIf { p: ov });
-        if !euclid {
-            return self.b.op2(if rem { Op2::Rem } else { Op2::Div }, t, x, y);
+        match (op, int.signed()) {
+            (DivisionOp::Div, _) | (DivisionOp::DivEuclid, false) => self.b.op2(Op2::Div, t, x, y),
+            (DivisionOp::Rem, _) | (DivisionOp::RemEuclid, false) => self.b.op2(Op2::Rem, t, x, y),
+            (DivisionOp::DivEuclid, true) => {
+                let r = self.b.op2(Op2::Rem, t, x, y);
+                let neg = self.b.setp(Cmp::Lt, t, r, 0);
+                // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
+                let q = self.b.op2(Op2::Div, t, x, y);
+                let ypos = self.b.setp(Cmp::Gt, t, y, 0);
+                let down = self.b.op2(Op2::Sub, t, q, 1);
+                let up = self.b.op2(Op2::Add, t, q, 1);
+                let adj = self.b.selp(t, down, up, ypos);
+                self.b.selp(t, adj, q, neg)
+            }
+            (DivisionOp::RemEuclid, true) => {
+                let r = self.b.op2(Op2::Rem, t, x, y);
+                let neg = self.b.setp(Cmp::Lt, t, r, 0);
+                // r < 0: r + |y|, in range for the type, so no normalizing
+                let ny = self.b.op1(Op1::Neg, t, y);
+                let yneg = self.b.setp(Cmp::Lt, t, y, 0);
+                let abs = self.b.selp(t, ny, y, yneg);
+                let fixed = self.b.op2(Op2::Add, t, r, abs);
+                self.b.selp(t, fixed, r, neg)
+            }
         }
-        let r = self.b.op2(Op2::Rem, t, x, y);
-        let neg = self.b.setp(Cmp::Lt, t, r, 0);
-        if rem {
-            // r < 0: r + |y|, in range for the type, so no normalizing
-            let ny = self.b.op1(Op1::Neg, t, y);
-            let yneg = self.b.setp(Cmp::Lt, t, y, 0);
-            let abs = self.b.selp(t, ny, y, yneg);
-            let fixed = self.b.op2(Op2::Add, t, r, abs);
-            self.b.selp(t, fixed, r, neg)
-        } else {
-            // r < 0: q - 1 for a positive divisor, q + 1 for a negative one
-            let q = self.b.op2(Op2::Div, t, x, y);
-            let ypos = self.b.setp(Cmp::Gt, t, y, 0);
-            let down = self.b.op2(Op2::Sub, t, q, 1);
-            let up = self.b.op2(Op2::Add, t, q, 1);
-            let adj = self.b.selp(t, down, up, ypos);
-            self.b.selp(t, adj, q, neg)
-        }
+    }
+
+    /// Traps where `test` holds of `x` by `y`, of type `int`
+    fn trap_on(&mut self, int: Int, test: TrapTest, x: Reg, y: Reg) {
+        let mut equals = |r, v| self.b.setp(Cmp::Eq, it(int), r, reg_bits(int, v));
+        let dividend = test.dividend.map(|dividend| equals(x, dividend));
+        let divisor = equals(y, test.divisor);
+        let p = match dividend {
+            Some(dividend) => self.b.plogic(PLogic::And, dividend, divisor),
+            None => divisor,
+        };
+        self.b.push(Inst::TrapIf { p });
     }
 
     pub(super) fn intrinsic(&mut self, k: Intrinsic, args: &'m [Expr]) -> R<Val> {
@@ -326,10 +342,14 @@ impl<'m> Tr<'_, 'm> {
         let x = x.s()?;
         let y = y.map(|y| y.s()).transpose()?;
         let y2 = || y.ok_or_else(|| "a missing argument".to_string());
+        if let Some(division) = Division::of_intrinsic(k, i) {
+            return Ok(Val::S(self.divide(division, x, y2()?)));
+        }
         Ok(Val::S(match k {
-            Intrinsic::WrappingShl | Intrinsic::WrappingShr => unreachable!("handled above"),
-            Intrinsic::DivEuclid => self.divide(i, false, true, x, y2()?),
-            Intrinsic::RemEuclid => self.divide(i, true, true, x, y2()?),
+            Intrinsic::WrappingShl
+            | Intrinsic::WrappingShr
+            | Intrinsic::DivEuclid
+            | Intrinsic::RemEuclid => unreachable!("handled above"),
             Intrinsic::Min => self.b.op2(Op2::Min, t, x, y2()?),
             Intrinsic::Max => self.b.op2(Op2::Max, t, x, y2()?),
             Intrinsic::Abs if !i.signed() => x,
@@ -389,13 +409,15 @@ impl<'m> Tr<'_, 'm> {
     fn wide_intrinsic(&mut self, k: Intrinsic, i: Int, x: Wide, y: Option<Wide>) -> R<Val> {
         let y2 = || y.ok_or_else(|| "a missing argument".to_string());
         let b = &mut *self.b;
+        if let Some(division) = Division::of_intrinsic(k, i) {
+            let helpers = &mut self.data.helpers;
+            return Ok(Val::W(wide::divide(b, helpers, division, x, y2()?)));
+        }
         Ok(match k {
-            Intrinsic::WrappingShl | Intrinsic::WrappingShr => unreachable!("handled above"),
-            Intrinsic::DivEuclid | Intrinsic::RemEuclid => {
-                let rem = k == Intrinsic::RemEuclid;
-                let helpers = &mut self.data.helpers;
-                Val::W(wide::divide(b, helpers, i.signed(), rem, true, x, y2()?))
-            }
+            Intrinsic::WrappingShl
+            | Intrinsic::WrappingShr
+            | Intrinsic::DivEuclid
+            | Intrinsic::RemEuclid => unreachable!("handled above"),
             Intrinsic::Min | Intrinsic::Max => {
                 let y = y2()?;
                 // y when it orders strictly before (min) or after (max), else x, as Rust picks

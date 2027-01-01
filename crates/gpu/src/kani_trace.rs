@@ -91,7 +91,9 @@ fn ordered_record() {
         Candidate::Pruned { code: c, .. } => {
             assert!(kind == Kind::Constrained && count == 1 && c == code);
         }
-        Candidate::Intermediate => assert!(kind == Kind::Intermediate && count == 1),
+        Candidate::Intermediate => {
+            assert!(kind == Kind::Intermediate && count == 1);
+        }
         Candidate::Kept { code: c, .. } => {
             assert!(kind == Kind::Built && count == 1 && c == inv && inv != abi::INV_OVERFLOW);
         }
