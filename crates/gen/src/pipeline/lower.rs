@@ -27,6 +27,7 @@ mod arena;
 mod codec;
 mod compare;
 mod decode;
+mod edge;
 pub mod init;
 mod live;
 mod mask;
@@ -1890,6 +1891,15 @@ mod tests {
 
     fn with_core(name: &str, tla: &str, test: impl FnOnce(&VerifiedCore<'_, '_>, Polling<'_>)) {
         let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        with_config(name, tla, cfg, test);
+    }
+
+    fn with_config(
+        name: &str,
+        tla: &str,
+        cfg: &str,
+        test: impl FnOnce(&VerifiedCore<'_, '_>, Polling<'_>),
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let spec = dir.path().join(format!("{name}.tla"));
         let config = dir.path().join(format!("{name}.cfg"));
@@ -1918,6 +1928,59 @@ mod tests {
             specialize::unrolled(layout, control, [0], Ok, |_| true, |_, _| false).unwrap();
         let core = core_ir::verify_core(specialized).unwrap();
         test(&core, control);
+    }
+
+    #[test]
+    fn shared_comparison_reads_only_the_successor() {
+        use warpspec_cranelift::{CompiledModel, LiveModel, StateBuf};
+        use warpspec_lir::ir::Liveness;
+
+        let tla = r"---- MODULE SharedEdge ----
+EXTENDS Naturals
+VARIABLES x, s
+vars == <<x, s>>
+Init == x = 0 /\ s = {}
+Next == x' = 1 - x /\ s' = IF x = 0 THEN {1} ELSE {}
+Calm == \A i \in 1..3 : s' = {} \/ i \in s'
+A == [][x = 0 => Calm]_vars
+B == [][x = 1 => Calm]_vars
+====";
+        let cfg = "INIT Init\nNEXT Next\nPROPERTIES A B\n";
+        with_config("SharedEdge", tla, cfg, |core, control| {
+            let (mut m, _, _) = optimized(core, Repeats::Called, control).unwrap();
+            assert!(m.funcs.iter().any(|f| {
+                f.name.starts_with("part_")
+                    && matches!(f.params.as_slice(), [first, ..] if f.locals[first.local.0 as usize].name == "t")
+            }));
+            let module = verify(m.clone()).unwrap();
+            let model = CompiledModel::compile(&module).unwrap();
+            let live = LiveModel::compile(&module).unwrap().unwrap();
+            let s = &module.meta.init;
+            let mut out = StateBuf::new(model.words());
+            assert_eq!(model.successors(s, &mut out), 1);
+            let t = out.states().next().unwrap();
+
+            let Liveness::Lowered(atoms) = std::mem::take(&mut m.live) else {
+                panic!("missing action properties");
+            };
+            assert_eq!(atoms.step_atoms, 2);
+            m.funcs.extend(atoms.funcs);
+            let lir = Interp::new(&m).unwrap();
+            let words = |s: &[u64]| {
+                Value::Array(s.iter().map(|&w| Value::int(Int::U64, w.into())).collect())
+            };
+            for (from, to, want) in [(s.as_slice(), t, 0b10), (t, s.as_slice(), 0b11)] {
+                let mut bits = [0];
+                assert_eq!(live.live_step(from, to, true, &mut bits), 0);
+                assert_eq!(bits, [want]);
+                let mut args = [words(from), words(to), Value::Bool(true), words(&[0])];
+                assert_eq!(
+                    lir.call("live_step", &mut args, None).unwrap().bits(),
+                    Some(0)
+                );
+                assert_eq!(args[3], words(&[want]));
+            }
+        });
     }
 
     #[test]

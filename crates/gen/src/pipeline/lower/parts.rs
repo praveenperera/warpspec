@@ -11,9 +11,11 @@ use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node};
 
+use super::edge::{EdgeStates, Side};
 use super::live::{self, Edit};
 use super::rep::{Keys, Kind, Rep, Seen, Universes, visit_program};
 use super::state::{Entry, Field};
+use super::stop::LR;
 use super::walk::u64v;
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, End, Sort, Stmt, TempId,
@@ -23,7 +25,7 @@ use crate::pipeline::core_ir::{
 #[derive(Debug)]
 pub enum Part {
     /// The variable in the current state, or in the next one of an edge
-    Read { var: VarId, next: bool },
+    Read { var: VarId, side: Side },
     /// The variable of the current state with the value at `key` replaced
     Update {
         var: VarId,
@@ -34,6 +36,13 @@ pub enum Part {
 }
 
 impl Part {
+    pub fn read(&self) -> Option<(VarId, Side)> {
+        match self {
+            Self::Read { var, side } => Some((*var, *side)),
+            Self::Update { .. } => None,
+        }
+    }
+
     pub fn var(&self) -> VarId {
         match self {
             Part::Read { var, .. } | Part::Update { var, .. } => *var,
@@ -358,11 +367,12 @@ impl Parts {
             let Seen::Let(dst, sort, e) = seen else {
                 return;
             };
+            let mut reads = |var: &VarId, side| {
+                defs.insert(dst, Part::Read { var: *var, side });
+            };
             match e {
-                CoreExpr::ReadVar(var) | CoreExpr::ReadPrime(var) => {
-                    let next = matches!(e, CoreExpr::ReadPrime(_));
-                    defs.insert(dst, Part::Read { var: *var, next });
-                }
+                CoreExpr::ReadVar(var) => reads(var, Side::Current),
+                CoreExpr::ReadPrime(var) => reads(var, Side::Next),
                 CoreExpr::Except {
                     base: CoreVal::Dynamic(base, base_sort),
                     key,
@@ -372,7 +382,10 @@ impl Parts {
                         return;
                     }
                     let var = match defs.get(base) {
-                        Some(Part::Read { next: true, .. }) | None => return,
+                        Some(Part::Read {
+                            side: Side::Next, ..
+                        })
+                        | None => return,
                         Some(Part::Update { key: previous, .. })
                             if key != previous
                                 && (matches!(key, CoreVal::Dynamic(..))
@@ -410,7 +423,8 @@ impl Parts {
                 }
                 Seen::State(i, v) => {
                     let same = matches!(v, CoreVal::Dynamic(t, _)
-                        if defs.get(t).is_some_and(|d| d.var().index() == i && !d.is_next()));
+                        if defs.get(t).is_some_and(|d| d.var().index() == i
+                            && !matches!(d.read(), Some((_, Side::Next)))));
                     [same.then_some(v), None]
                 }
                 Seen::Let(_, _, CoreExpr::Unary(CoreUnOp::Domain | CoreUnOp::Len, f)) => {
@@ -535,16 +549,10 @@ pub(super) fn is_false(block: &Block) -> bool {
         && matches!(&block.end, End::Yield(CoreVal::Static(v)) if matches!(v.node(), Node::Bool(false)))
 }
 
-impl Part {
-    fn is_next(&self) -> bool {
-        matches!(self, Part::Read { next: true, .. })
-    }
-}
-
 /// Two values compared by their packed bits
 pub enum Compared {
-    /// A variable, of the next state where `.0` says so, with a constant
-    Constant(bool, Vec<PackedWord>),
+    /// A variable of one state with a constant
+    Constant(Side, Vec<PackedWord>),
     /// A variable of the current state with the same one of the next
     Edge(Vec<(u64, u64)>),
 }
@@ -555,19 +563,16 @@ fn compared(
     x: &CoreVal,
     y: &CoreVal,
 ) -> Option<Compared> {
-    let read = |t: &TempId| match defs.get(t)? {
-        Part::Read { var, next } => Some((*var, *next)),
-        Part::Update { .. } => None,
-    };
+    let read = |t: &TempId| defs.get(t)?.read();
     match (x, y) {
         (CoreVal::Dynamic(t, _), CoreVal::Static(c))
         | (CoreVal::Static(c), CoreVal::Dynamic(t, _)) => {
-            let (var, next) = read(t)?;
-            Some(Compared::Constant(next, vars.packed(var, c)?))
+            let (var, side) = read(t)?;
+            Some(Compared::Constant(side, vars.packed(var, c)?))
         }
         (CoreVal::Dynamic(a, _), CoreVal::Dynamic(b, _)) => {
             let ((v, i), (w, j)) = (read(a)?, read(b)?);
-            (v == w && !(i && j)).then_some(())?;
+            (v == w && (i, j) != (Side::Next, Side::Next)).then_some(())?;
             if i == j {
                 return Some(Compared::Edge(Vec::new()));
             }
@@ -578,15 +583,15 @@ fn compared(
 }
 
 impl Compared {
-    /// Whether the two are equal in the edge from `s` to `t`
+    /// Compare only the state words selected by the operands.
     pub fn emit(
         self,
         b: &mut BlockBuilder<'_, '_>,
-        s: &StagedVal,
-        t: Option<&StagedVal>,
+        states: &EdgeStates,
         words: u64,
-    ) -> BuildResult<Option<StagedVal>> {
-        let whole = |state: &StagedVal, w: u64| read(state.clone(), Leaf::new(words, w, 0, 64)?);
+    ) -> LR<StagedVal> {
+        let whole =
+            |side, w| -> LR<_> { Ok(read(states.read(side)?.get(), Leaf::new(words, w, 0, 64)?)?) };
         let mut all: Option<StagedVal> = None;
         let mut and = |b: &mut BlockBuilder<'_, '_>, x: StagedVal| {
             all = Some(match all.take() {
@@ -596,29 +601,22 @@ impl Compared {
             BuildResult::Ok(())
         };
         match self {
-            Compared::Constant(next, packed) => {
-                let state = match (next, t) {
-                    (false, _) => s,
-                    (true, Some(t)) => t,
-                    (true, None) => return Ok(None),
-                };
+            Compared::Constant(side, packed) => {
                 for p in packed {
-                    let held = whole(state, p.word)?.bit_and(u64v(p.mask))?;
+                    let held = whole(side, p.word)?.bit_and(u64v(p.mask))?;
                     and(b, held.eq(u64v(p.bits))?)?;
                 }
             }
             Compared::Edge(masks) => {
-                if masks.is_empty() {
-                    return Ok(Some(StagedVal::bool(true)));
-                }
-                let Some(t) = t else { return Ok(None) };
                 for (w, mask) in masks {
-                    let moved = whole(s, w)?.bit_xor(whole(t, w)?)?.bit_and(u64v(mask))?;
+                    let moved = whole(Side::Current, w)?
+                        .bit_xor(whole(Side::Next, w)?)?
+                        .bit_and(u64v(mask))?;
                     and(b, moved.eq(u64v(0))?)?;
                 }
             }
         }
         // a variable of one possible value takes no bits
-        Ok(Some(all.unwrap_or_else(|| StagedVal::bool(true))))
+        Ok(all.unwrap_or_else(|| StagedVal::bool(true)))
     }
 }
