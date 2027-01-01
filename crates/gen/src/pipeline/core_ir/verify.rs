@@ -878,8 +878,7 @@ impl Verifier<'_> {
                         };
                         self.scoped(|v| {
                             v.plan(plan)?;
-                            let result = v.block(body, want, r);
-                            result
+                            v.block(body, want, r)
                         })?;
                         true
                     }
@@ -1066,8 +1065,7 @@ impl Verifier<'_> {
                     return Err(CoreVerifyError::FactoredGuard);
                 }
                 v.plan(plan)?;
-                let res = v.action(body, r);
-                res
+                v.action(body, r)
             }),
             Action::Generate(Generated::Intermediate) if r == Region::NextBody => Ok(()),
             Action::Generate(Generated::Intermediate) => Err(CoreVerifyError::Candidate(
