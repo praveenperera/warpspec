@@ -209,7 +209,10 @@ impl DecodedBuild {
     pub const fn overflow_site(self, first_word: u64) -> u64 {
         match self.outcome {
             BuildOutcome::Overflow => first_word,
-            _ => FORK_SITE,
+            BuildOutcome::Built
+            | BuildOutcome::Constrained
+            | BuildOutcome::Intermediate
+            | BuildOutcome::Disabled => FORK_SITE,
         }
     }
 }
@@ -226,7 +229,12 @@ pub const fn pack_build(outcome: BuildOutcome, count: u32) -> u32 {
     match outcome {
         BuildOutcome::Disabled => DISABLED,
         BuildOutcome::Intermediate if packed == 0 => BUILT,
-        _ => (packed << COUNT_SHIFT) | (outcome.to_bits() & OUTCOME_MASK),
+        BuildOutcome::Built
+        | BuildOutcome::Constrained
+        | BuildOutcome::Overflow
+        | BuildOutcome::Intermediate => {
+            (packed << COUNT_SHIFT) | (outcome.to_bits() & OUTCOME_MASK)
+        }
     }
 }
 

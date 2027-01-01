@@ -333,7 +333,15 @@ impl CheckMode {
             (Self::Continue, true) => InvariantScan::AllUntilFatal,
             // `ModelChecker.doNextCheckInvariants` returns after printing the first false
             // invariant under `-continue` (offset 77)
-            _ => InvariantScan::FirstFailure,
+            (
+                Self::Continue
+                | Self::Bfs
+                | Self::Dfid
+                | Self::Simulate
+                | Self::Generate
+                | Self::Conform,
+                _,
+            ) => InvariantScan::FirstFailure,
         }
     }
 
@@ -342,7 +350,9 @@ impl CheckMode {
     pub const fn error_latch(self) -> ErrorLatch {
         match self {
             Self::Continue => ErrorLatch::LastRaiseWins,
-            _ => ErrorLatch::LatchFirst,
+            Self::Bfs | Self::Dfid | Self::Simulate | Self::Generate | Self::Conform => {
+                ErrorLatch::LatchFirst
+            }
         }
     }
 
@@ -639,7 +649,10 @@ impl DoNextError {
             (ReplayRule::Override { .. }, KeepCallStack::Cleared) => Some(self.recorded_exit(kind)),
             (ReplayRule::Override { .. }, KeepCallStack::Kept) => match kind {
                 RaisedKind::Undefined => Some(75),
-                _ => replay_exit(kind),
+                RaisedKind::Assert
+                | RaisedKind::Core
+                | RaisedKind::Module
+                | RaisedKind::Unknown => replay_exit(kind),
             },
             (ReplayRule::Recorded, KeepCallStack::Recorded(replay)) => {
                 Some(recorded_replay_exit(replay, self.step_code()))
@@ -671,7 +684,10 @@ impl DoNextError {
     pub const fn recorded_exit(self, kind: RaisedKind) -> u8 {
         match (self, kind) {
             (Self::Next, RaisedKind::Assert) => 14,
-            _ => self.step_code(),
+            (
+                Self::Next | Self::ActionProperty | Self::PrunedInvariant | Self::KeptInvariant,
+                _,
+            ) => self.step_code(),
         }
     }
 
