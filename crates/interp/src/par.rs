@@ -2247,6 +2247,18 @@ fn run_expand_job(w: Worker<'_, '_>, buf: &mut Vec<Option<Value>>, job: &ExpandJ
             break;
         }
         let end = (start + chunk).min(n);
+        // Parent results contain only wire values. A temporal reader can additionally
+        // hold translated atom environments outside the machine and resolved properties.
+        if w.reader.is_none()
+            && let Err(f) = m.reclaim_worker_closures(w.props)
+        {
+            job.earliest_stop.fetch_min(start, Ordering::Relaxed);
+            finish(
+                start,
+                ParentResult::stopped(write_to(start), fault_to_send(m, f)),
+            );
+            return true;
+        }
         for idx in start..end {
             if idx > job.earliest_stop.load(Ordering::Relaxed) {
                 return took;
@@ -3170,6 +3182,89 @@ mod tests {
                 .unwrap()
             );
         }
+    }
+
+    #[test]
+    fn workers_keep_the_coordinators_invariant_indices() {
+        use crate::load::{LoadMode, Options, load};
+        use crate::startup::{Begun, run_startup};
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("M.tla");
+        let cfg = spec.with_extension("cfg");
+        std::fs::write(
+            &spec,
+            r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Positive == \A n \in 1..5 : n > 0
+Bound == x < 2
+Ordered == 1 < 2
+Zero == x = 0
+====",
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg,
+            "INIT Init NEXT Next INVARIANT Positive Bound Ordered Zero",
+        )
+        .unwrap();
+        let opts = Options {
+            workers: 4,
+            ..Options::default()
+        };
+        let prog = load(&spec, &cfg, &opts, LoadMode::Bfs).unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            crate::capability::grant(crate::capability::Recorded::default()),
+            Cutoff::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let Begun::Searching(started) = run_startup(&m, &mut Vec::new()).unwrap() else {
+            panic!("expected a search");
+        };
+        assert!(!matches!(
+            prog.plan.invariants[0].1.kind,
+            warpspec_sema::hir::ExprKind::Call(..)
+        ));
+        assert_eq!(
+            started
+                .props
+                .invariants
+                .iter()
+                .map(|inv| inv.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Bound", "Zero"]
+        );
+        let pool = ParPool::new(
+            &m,
+            &prog,
+            &started.perms,
+            &Limits::default(),
+            None,
+            Carried::Any,
+        )
+        .unwrap();
+        assert_eq!(pool.handles.len(), 4);
+        let mut states = pool.encoded();
+        for i in [0, 1] {
+            states.ranges.push(encode_state(
+                &mut states.buf,
+                &[Value::Int(i)],
+                pool.base_ranked,
+                &mut false,
+            ));
+        }
+        assert!(matches!(
+            pool.check_invs(states, 2).unwrap().as_slice(),
+            [
+                Some(InvResult::Ok(None)),
+                Some(InvResult::Ok(Some((1, Breach::False))))
+            ]
+        ));
     }
 
     #[test]

@@ -472,6 +472,28 @@ pub(crate) struct Doubt {
 }
 
 impl Doubt {
+    fn failed_guard(trap: TrapReason, label: &str, expr: Option<ExprId>) -> Self {
+        let why = label.to_owned();
+        let reason = match trap {
+            TrapReason::Capacity
+            | TrapReason::OutsideUniverse
+            | TrapReason::IntervalRoom
+            | TrapReason::RecursionDepth => DeclineReason::LayoutLimit { var: None, why },
+            TrapReason::MixedKinds | TrapReason::SetOrder => DeclineReason::IdentitySensitive {
+                op: None,
+                expr,
+                why,
+            },
+            TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
+                DeclineReason::UnsupportedFeature { why }
+            }
+        };
+        Self {
+            trap: Some((trap, expr)),
+            reason,
+        }
+    }
+
     /// Whether deferring this decision could change which operand error comes first
     fn needs_order(&self) -> bool {
         self.trap
@@ -1765,7 +1787,15 @@ impl<'a> Spec<'a> {
             Halt::Decline(Doubt {
                 trap: Some((reason, expr)),
                 reason: why,
-            }) if self.guards > 0 => Ok(Fails::Raise(self.trap(reason, why.to_string(), expr))),
+            }) if self.guards > 0 => {
+                let label = match why {
+                    DeclineReason::UnsupportedFeature { why }
+                    | DeclineReason::LayoutLimit { why, .. }
+                    | DeclineReason::IdentitySensitive { why, .. } => why,
+                    other => other.to_string(),
+                };
+                Ok(Fails::Raise(self.trap(reason, label, expr)))
+            }
             h @ (Halt::Decline(_) | Halt::Halted(_)) => Err(h),
         }
     }
@@ -1785,17 +1815,7 @@ impl<'a> Spec<'a> {
     ) -> R<()> {
         match static_bool(&ok) {
             Some(true) => Ok(()),
-            Some(false) if reason == TrapReason::Unsupported => unsupported(label),
-            Some(false) => Err(Halt::Decline(Doubt::new(
-                reason,
-                DeclineReason::ResourceLimit {
-                    expr,
-                    stop: ResourceStop::TooLarge {
-                        what: "a value past its register",
-                        size: u64::MAX,
-                    },
-                },
-            ))),
+            Some(false) => Err(Halt::Decline(Doubt::failed_guard(reason, label, expr))),
             None => {
                 let site = self.trap(reason, label.into(), expr);
                 self.b.check(ok, site);
@@ -2059,6 +2079,23 @@ mod tests {
     use super::*;
     use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, schema};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    #[test]
+    fn failed_guards_preserve_their_cause_and_site() {
+        let node = Expr::new(ExprKind::Lit(warpspec_sema::hir::Literal::Bool(false)));
+        let at = Some(node.id());
+        let mixed = Doubt::failed_guard(TrapReason::MixedKinds, "unlike keys", at);
+        assert_eq!(mixed.trap, Some((TrapReason::MixedKinds, at)));
+        assert!(mixed.needs_order());
+        assert!(matches!(mixed.reason,
+            DeclineReason::IdentitySensitive { expr, why, .. } if expr == at && why == "unlike keys"
+        ));
+        let capacity = Doubt::failed_guard(TrapReason::IntervalRoom, "interval length", at);
+        assert_eq!(capacity.trap, Some((TrapReason::IntervalRoom, at)));
+        assert!(matches!(capacity.reason,
+            DeclineReason::LayoutLimit { why, .. } if why == "interval length"
+        ));
+    }
 
     #[test]
     fn a_discarded_outer_trial_undoes_inner_register_reads_and_writes() {
