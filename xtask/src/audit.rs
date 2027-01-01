@@ -113,6 +113,25 @@ const VALUES: &[&str] = &[
 
 const ENGINE_TESTS: &[&str] = &["trace_rebuild", "emitted_stop"];
 const GUARD_WITNESSES: &[&str] = &["multiplicity", "liveness_atoms", "enabled_overflow"];
+// the CLI resolves a check and picks who answers it, before and beside the search
+const DISPATCH: &[&str] = &[
+    "skipped_liveness",
+    "continue_invariants",
+    "property_setup",
+    "startup_effects",
+    "runtime_effects",
+    "init_effects",
+    "effect_order",
+    "speculative",
+    "print_order",
+    "let_effects",
+    "generator_record",
+    "startup_errors",
+    "tier0_race",
+    "tier0_values",
+    "symmetry_liveness",
+];
+// a prefix names a module without its extension, so it also covers the module's directory
 const RULES: &[(&str, &[&str])] = &[
     ("crates/abi/src/wire/observe", &["conformance"]),
     ("crates/host/src/conform", &["conformance"]),
@@ -135,8 +154,35 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "crates/abi/src/effect_gate",
+        "crates/abi/src/effect",
         &["startup_effects", "speculative", "runtime_effects"],
+    ),
+    (
+        "crates/abi/src/fault",
+        &["gen_error_class", "op_error_class", "pruned_invariant"],
+    ),
+    (
+        "crates/abi/src/finalization",
+        &[
+            "after_run",
+            "interacting_failures",
+            "possible_dump",
+            "stop_order_totals",
+        ],
+    ),
+    (
+        "crates/abi/src/search_counts",
+        &["stop_counts", "stop_totals", "stop_order_totals"],
+    ),
+    ("crates/abi/src/walk", &["tlc_seed", "sim_order"]),
+    ("crates/abi/src/dfid", &["dfid"]),
+    (
+        "crates/abi/src/wire/claim",
+        &["stop_cause", "stop_counts", "stop_totals"],
+    ),
+    (
+        "crates/abi/src/wire/stop",
+        &["stop_cause", "stop_totals", "op_error_class"],
     ),
     ("crates/abi/src/lib", &["trace_validation", "hostile_text"]),
     (
@@ -291,7 +337,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/lir/src/rust_emit",
-        &["emitted_stop", "trace_rebuild"],
+        &[
+            "emitted_stop",
+            "generator_record",
+            "hostile_text",
+            "trace_rebuild",
+        ],
     ),
     (
         "crates/gen/src/pipeline/lower/state",
@@ -300,6 +351,15 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/pipeline/analysis/infer",
         &["level_bounds", "possible_dump"],
+    ),
+    (
+        "crates/gen/src/pipeline/symmetry",
+        &[
+            "symmetry_liveness",
+            "symmetry_sets",
+            "symmetry_storage",
+            "view_symmetry_cmp",
+        ],
     ),
     ("crates/gen/src/lib", &["let_effects"]),
     (
@@ -443,6 +503,21 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/host/src/trace",
         &["trace_validation", "invariant_replay", "trace_rebuild"],
     ),
+    (
+        "crates/host/src/model_abi",
+        &["emitted_stop", "trace_rebuild", "replay_raise"],
+    ),
+    (
+        "crates/host/src/storage",
+        &[
+            "allocation",
+            "dense_bitmap",
+            "fixed_table",
+            "full_table",
+            "table_growth_order",
+        ],
+    ),
+    ("crates/host/src/spill", &["full_table"]),
     ("crates/intern/", &["intern_order"]),
     ("crates/intern/src/gm", &["op_error_class"]),
     ("crates/intern/src/arena", &["intern_unlift", "allocation"]),
@@ -551,13 +626,50 @@ const RULES: &[(&str, &[&str])] = &[
         "crates/interp/src/load",
         &["fresh_constants", "startup_scope", "property_setup"],
     ),
+    (
+        "crates/interp/src/startup",
+        &[
+            "config_props",
+            "property_setup",
+            "startup",
+            "startup_checks",
+            "startup_effects",
+            "startup_errors",
+            "startup_scope",
+        ],
+    ),
+    (
+        "crates/interp/src/snapshot",
+        &["startup", "startup_effects"],
+    ),
+    (
+        "crates/interp/src/constraints",
+        &["check_order", "constraint_errors"],
+    ),
+    (
+        "crates/interp/src/early",
+        &["check_order", "constraint_errors", "evaluation_order"],
+    ),
+    (
+        "crates/interp/src/diag",
+        &["continue_invariants", "possible_dump"],
+    ),
+    (
+        "crates/interp/src/diagnostic",
+        &["assert_error_text", "tlc_module_errors"],
+    ),
+    ("crates/interp/src/render", RECORDS),
+    (
+        "crates/interp/src/execution",
+        &["tlcget_keys", "tlcget_modes"],
+    ),
     ("crates/interp/src/memory", &["allocation"]),
     ("crates/interp/src/par", &["lazy_filter_errors", "startup"]),
     (
         "crates/interp/src/simulate",
         &["sim_effects", "tlc_seed", "tlcget_modes", "tool_answers"],
     ),
-    ("crates/interp/src/tlc_bin.rs", RECORDS),
+    ("crates/interp/src/tlc_bin", RECORDS),
     ("crates/interp/src/tlc_eval", &["tlc_eval"]),
     (
         "crates/interp/src/uses",
@@ -566,6 +678,10 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/interp/src/value", VALUES),
     ("crates/interp/tests/specs/", VALUES),
     ("crates/lir/", ENGINE_TESTS),
+    (
+        "crates/lir/src/pruned",
+        &["pruned_invariant", "pruned_encoding"],
+    ),
     ("crates/metal/", ENGINE_TESTS),
     (
         "crates/modules/",
@@ -642,6 +758,7 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     ("crates/trace/", &["trace_validation", "trace_rebuild"]),
+    ("crates/trace/src/row", &["emitted_stop", "replay_raise"]),
     (
         "crates/tlc-value/",
         &[
@@ -669,7 +786,7 @@ const RULES: &[(&str, &[&str])] = &[
             "membership_kinds",
         ],
     ),
-    ("crates/value/src/bmp.rs", RECORDS),
+    ("crates/value/src/bmp", RECORDS),
     (
         "crates/value/src/canon",
         &[
@@ -764,25 +881,21 @@ const RULES: &[(&str, &[&str])] = &[
             "tool_answers",
         ],
     ),
+    ("src/main", DISPATCH),
+    ("src/dispatch", DISPATCH),
     (
-        "src/main",
-        &[
-            "skipped_liveness",
-            "continue_invariants",
-            "property_setup",
-            "startup_effects",
-            "runtime_effects",
-            "init_effects",
-            "effect_order",
-            "speculative",
-            "print_order",
-            "let_effects",
-            "generator_record",
-            "startup_errors",
-            "tier0_values",
-            "symmetry_liveness",
-        ],
+        "src/tier0",
+        &["print_order", "speculative", "tier0_race", "tier0_values"],
     ),
+    (
+        "src/request",
+        &["possible_dump", "property_setup", "startup_errors"],
+    ),
+    (
+        "src/device",
+        &["emitted_stop", "speculative", "trace_rebuild"],
+    ),
+    ("src/gen", &["generator_record"]),
     ("src/tlc", &["tlcget_keys", "tlcget_modes", "tlc_seed"]),
     (
         "src/runner",
@@ -958,17 +1071,9 @@ impl Inventory {
 
 fn needs_parity(change: &Change<'_>) -> bool {
     let (Change::Present(path) | Change::Deleted(path)) = change;
-    [
-        "crates/lir/src/rust_emit",
-        "crates/gen/src/pipeline/types",
-        "crates/gen/src/pipeline/mod",
-        "crates/gen/src/pipeline/schema",
-        "crates/gen/src/pipeline/lower",
-        "crates/gen/src/pipeline/analysis",
-        "crates/gen/src/pipeline/specialize",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix))
+    ["crates/lir/src/rust_emit", "crates/gen/src/pipeline/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
@@ -1138,6 +1243,152 @@ mod tests {
     }
 
     #[test]
+    fn split_directories_keep_their_regressions() {
+        let inventory = inventory();
+        for (path, expected) in [
+            (
+                "crates/interp/src/java/file_write.rs",
+                &["startup_effects", "hostile_text"][..],
+            ),
+            (
+                "crates/interp/src/builtins/tlc_get.rs",
+                &["tlcget_keys", "tlc_module_errors"],
+            ),
+            (
+                "crates/interp/src/startup/checks.rs",
+                &["property_setup", "startup_checks", "startup_errors"],
+            ),
+            (
+                "crates/interp/src/simulate/evidence.rs",
+                &["sim_effects", "tlc_seed"],
+            ),
+            (
+                "crates/lir/src/rust_emit/literal.rs",
+                &["hostile_text", "generator_record"],
+            ),
+            (
+                "crates/lir/src/build/switch.rs",
+                &["trace_rebuild", "emitted_stop"],
+            ),
+            (
+                "crates/abi/src/wire/claim/admission.rs",
+                &["stop_counts", "stop_totals"],
+            ),
+            ("crates/abi/src/wire/stop.rs", &["stop_cause", "first_stop"]),
+            (
+                "crates/trace/src/row/replay.rs",
+                &["replay_raise", "trace_rebuild"],
+            ),
+            (
+                "crates/trace/src/search/ordered.rs",
+                &["trace_validation", "trace_rebuild"],
+            ),
+            (
+                "crates/host/src/trace/recovery.rs",
+                &["invariant_replay", "trace_rebuild"],
+            ),
+            (
+                "crates/host/src/generated/claims.rs",
+                &["emitted_stop", "replay_raise"],
+            ),
+            (
+                "crates/host/src/storage.rs",
+                &["allocation", "fixed_table", "full_table"],
+            ),
+            ("crates/cuda/src/search/compact.rs", ENGINE_TESTS),
+            ("crates/metal/src/bfs/device.rs", ENGINE_TESTS),
+            ("crates/ptx/src/live/product/lasso.rs", ENGINE_TESTS),
+            (
+                "crates/gen/src/pipeline/lower/symmetry/packed.rs",
+                &["successor_order"],
+            ),
+            (
+                "crates/gen/src/pipeline/symmetry.rs",
+                &["symmetry_sets", "view_symmetry_cmp"],
+            ),
+            (
+                "src/dispatch/policy.rs",
+                &["tier0_race", "speculative", "startup_effects"],
+            ),
+            ("src/dispatch/warm.rs", &["print_order", "let_effects"]),
+            (
+                "src/report/render/tlc.rs",
+                &["hostile_text", "stop_order_totals"],
+            ),
+            ("src/cache/lease.rs", &["warm_cache"]),
+            ("src/tier0.rs", &["tier0_race", "tier0_values"]),
+        ] {
+            assert!(root().join(path).is_file(), "{path} moved");
+            for change in [Change::Present(path), Change::Deleted(path)] {
+                let selected = inventory.select([change]).unwrap();
+                for module in expected {
+                    assert!(
+                        selected.contains(module),
+                        "{path} missing {module}: {selected:?}"
+                    );
+                }
+                assert!(selected.len() <= MAX_OWNER_MODULES, "{path}: {selected:?}");
+            }
+        }
+    }
+
+    /// Every Rust file below `dir`, relative to the checkout
+    fn sources(dir: &str, out: &mut Vec<String>) {
+        for entry in fs::read_dir(root().join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            let path = format!("{dir}/{}", entry.file_name().into_string().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                sources(&path, out);
+            } else if path.ends_with(".rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn a_submodule_selects_all_its_parent_does() {
+        let inventory = inventory();
+        let mut files = Vec::new();
+        sources("src", &mut files);
+        for entry in fs::read_dir(root().join("crates")).unwrap() {
+            let src = format!(
+                "crates/{}/src",
+                entry.unwrap().file_name().into_string().unwrap()
+            );
+            if root().join(&src).is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        let select = |path: &str| inventory.select([Change::Present(path)]).unwrap();
+        let mut submodules = 0;
+        for file in &files {
+            let parent = format!("{}.rs", file.rsplit_once('/').unwrap().0);
+            if !root().join(&parent).is_file() {
+                continue;
+            }
+            submodules += 1;
+            let (parent_set, own) = (select(&parent), select(file));
+            assert!(
+                parent_set.is_subset(&own),
+                "{file} misses {:?} of {parent}",
+                parent_set.difference(&own)
+            );
+        }
+        assert!(submodules > 300, "only {submodules} submodules read");
+    }
+
+    #[test]
+    fn no_source_rule_stops_at_a_file_extension() {
+        for (prefix, _) in RULES {
+            let source = prefix.starts_with("src/") || prefix.contains("/src/");
+            assert!(
+                !(source && prefix.ends_with(".rs")),
+                "{prefix} would miss its directory once the module is split"
+            );
+        }
+    }
+
+    #[test]
     fn every_selected_prefix_has_a_runnable_test() {
         let inventory = inventory();
         let emitted = inventory
@@ -1166,11 +1417,19 @@ mod tests {
             "crates/gen/src/pipeline/lower/walk.rs",
             "crates/gen/src/pipeline/analysis/infer.rs",
             "crates/gen/src/pipeline/specialize/guard.rs",
+            "crates/gen/src/pipeline/core_ir/verify.rs",
+            "crates/gen/src/pipeline/symmetry.rs",
         ] {
             assert!(needs_parity(&Change::Present(path)));
             assert!(needs_parity(&Change::Deleted(path)));
         }
-        assert!(!needs_parity(&Change::Present("README.md")));
+        for path in [
+            "README.md",
+            "crates/lir/src/opt.rs",
+            "crates/gen/src/lib.rs",
+        ] {
+            assert!(!needs_parity(&Change::Present(path)), "{path}");
+        }
     }
 
     #[test]
