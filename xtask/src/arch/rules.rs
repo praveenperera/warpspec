@@ -1,7 +1,5 @@
 //! The typed rule tables. A rule changes here, and the checks beside this module read it
 
-use std::path::Path;
-
 /// The manifests whose packages make up the dependency graph: the workspace and the host
 /// crate it excludes, which `warpspec check` builds against each generated model
 pub const MANIFESTS: &[&str] = &["Cargo.toml", "crates/host/Cargo.toml"];
@@ -377,6 +375,8 @@ pub enum Scope {
 pub enum Pattern {
     /// A decision type definition, excluding imports and variant uses
     Enum(&'static str),
+    /// A type definition, excluding imports and literals
+    Struct(&'static str),
     /// A function or method definition, excluding calls
     Function(&'static str),
     /// The identifier, as code rather than a literal or comment
@@ -454,6 +454,84 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
             Pattern::Function("decode_ordered_event"),
         ],
         why: "decode ordered builds through BuildOutcome::of_event",
+    },
+    SingleOwner {
+        job: "trap-class",
+        scope: Scope::Workspace,
+        owners: &[
+            "crates/abi/src/fault.rs",
+            "crates/abi/src/kani_proofs.rs",
+            "crates/abi/src/packed.rs",
+        ],
+        patterns: &[
+            Pattern::Enum("TrapClass"),
+            Pattern::Enum("TrapReason"),
+            Pattern::Path("TrapReason", "from_code"),
+            Pattern::Path("TrapReason", "from_inv_bits"),
+        ],
+        why: "fault.rs alone says what a trap code means and packed.rs alone reads one out of a \
+              build or invariant word, which the proofs check; every engine asks the typed reason \
+              for its class",
+    },
+    SingleOwner {
+        job: "ordered-row",
+        scope: Scope::Workspace,
+        owners: &["crates/trace/src/row.rs"],
+        patterns: &[Pattern::Enum("RowEnd")],
+        why: "one row type says where a state's ordered steps end, and every engine's row parses \
+              into it",
+    },
+    SingleOwner {
+        job: "speculative-reuse",
+        scope: Scope::Workspace,
+        owners: &["crates/abi/src/effect_gate.rs"],
+        patterns: &[
+            Pattern::Struct("EffectGate"),
+            Pattern::Struct("ProbeLedger"),
+            Pattern::Function("can_reuse_speculative"),
+        ],
+        why: "the effect gate alone decides whether a speculative run skipped no effect, so its \
+              answer may stand",
+    },
+    SingleOwner {
+        job: "active-checks",
+        scope: Scope::Workspace,
+        owners: &["crates/interp/src/startup/checks.rs"],
+        patterns: &[Pattern::Struct("ResolvedChecks")],
+        why: "startup decides once which checks are active, and every later phase reads that",
+    },
+    SingleOwner {
+        job: "storage-admission",
+        scope: Scope::Workspace,
+        owners: &["crates/host/src/storage.rs"],
+        patterns: &[Pattern::Struct("ResolvedStorage")],
+        why: "storage.rs alone resolves a search's keys, capacities and memory budget",
+    },
+    SingleOwner {
+        job: "artifact-lease",
+        scope: Scope::Crate("."),
+        owners: &["src/cache/lease.rs"],
+        patterns: &[Pattern::Struct("ArtifactLease")],
+        why: "one lease type keeps a cached artifact from eviction while a check runs it",
+    },
+    SingleOwner {
+        job: "fallback-policy",
+        scope: Scope::Crate("."),
+        owners: &["src/dispatch/policy.rs"],
+        patterns: &[
+            Pattern::Enum("Policy"),
+            Pattern::Function("claim_decline"),
+            Pattern::Function("into_forced"),
+            Pattern::Function("took_over"),
+        ],
+        why: "the dispatch policy alone decides which engine may answer after a compiled attempt",
+    },
+    SingleOwner {
+        job: "stopped-report",
+        scope: Scope::Crate("."),
+        owners: &["src/report/draft.rs"],
+        patterns: &[Pattern::Function("close_stop")],
+        why: "draft.rs alone builds a stopped report, which carries no part of an answer",
     },
     SingleOwner {
         job: "record-order",
@@ -849,26 +927,122 @@ pub(super) const SOURCE_DIRS: &[&str] = &[
     "crates", "docs", "formal", "scripts", "specs", "src", "tests", "xtask",
 ];
 
-/// The types that decide a completion grade. A match on one names every variant
-pub(super) const COMPLETION_DECISIONS: &[&str] =
-    &["BuildReceipt", "Capture", "Cause", "Change", "Completion"];
-
-/// The types that decide a report's outcome or the order of its failures
-pub(super) const REPORT_DECISIONS: &[&str] = &["Verdict", "ContinueFailure", "ContinueKind"];
-
-/// Register decision surfaces by owner. Host search has a different Cause,
-/// and a replay equality test does not select a verdict or a failure order.
-pub(super) fn decision_names(path: &Path) -> &'static [&'static str] {
-    if path.starts_with("xtask/src") {
-        COMPLETION_DECISIONS
-    } else if path.starts_with("src/report")
-        || path == Path::new("src/report.rs")
-        || path == Path::new("crates/interp/src/finalize.rs")
-        || path == Path::new("crates/interp/src/check/verdict.rs")
-        || path == Path::new("crates/interp/src/check/failure.rs")
-    {
-        REPORT_DECISIONS
-    } else {
-        &[]
-    }
+/// A type whose variants decide an answer, a fallback or a failure order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Decision {
+    /// The name a match spells
+    pub name: &'static str,
+    /// The file that defines the type or gives it this name, so a renamed type cannot leave
+    /// its rule matching nothing
+    pub named_in: &'static str,
 }
+
+const fn decision(name: &'static str, named_in: &'static str) -> Decision {
+    Decision { name, named_in }
+}
+
+/// Module trees where a match on one of `decisions` names every variant
+pub(super) struct DecisionSurface {
+    /// Files without their extension. Each also covers the directory of its submodules, so a
+    /// module that is split stays covered
+    pub modules: &'static [&'static str],
+    pub decisions: &'static [Decision],
+}
+
+pub(super) const COMPLETION_DECISIONS: &[Decision] = &[
+    decision("BuildReceipt", "xtask/src/completion.rs"),
+    decision("Capture", "xtask/src/completion.rs"),
+    decision("Cause", "xtask/src/completion.rs"),
+    decision("Change", "xtask/src/completion.rs"),
+    decision("Completion", "xtask/src/completion.rs"),
+];
+
+pub(super) const REPORT_DECISIONS: &[Decision] = &[
+    decision("Verdict", "crates/interp/src/check/verdict.rs"),
+    decision("ContinueFailure", "crates/interp/src/diag.rs"),
+    decision("ContinueKind", "crates/interp/src/diag.rs"),
+];
+
+/// Which engine answers after a compiled attempt ends without one
+pub(super) const FALLBACK_DECISIONS: &[Decision] = &[
+    decision("FallbackKind", "src/report/fallback.rs"),
+    decision("ClaimStop", "src/dispatch.rs"),
+    decision("Stop", "crates/interp/src/check/stop.rs"),
+];
+
+/// How a compiled model's trap or wire stop is classified
+pub(super) const STOP_DECISIONS: &[Decision] = &[
+    decision("TrapClass", "crates/abi/src/fault.rs"),
+    decision("TrapReason", "crates/abi/src/fault.rs"),
+    decision("StopDisposition", "crates/abi/src/wire/stop.rs"),
+    decision("StopTag", "crates/abi/src/wire/stop.rs"),
+];
+
+/// Where a state's ordered steps end, as each engine reads its row
+pub(super) const ROW_DECISIONS: &[Decision] = &[
+    decision("RowEnd", "crates/trace/src/row.rs"),
+    decision("RowStop", "crates/host/src/search/row.rs"),
+];
+
+/// Host search has a different `Cause`, and a replay equality test selects neither a verdict
+/// nor a failure order, so each surface names only the types its modules decide with
+pub(super) const DECISION_SURFACES: &[DecisionSurface] = &[
+    DecisionSurface {
+        modules: &["xtask/src"],
+        decisions: COMPLETION_DECISIONS,
+    },
+    DecisionSurface {
+        modules: &[
+            "src/dispatch",
+            "src/report",
+            "src/tier0",
+            "crates/interp/src/check/dfid",
+            "crates/interp/src/check/expand",
+            "crates/interp/src/check/failure",
+            "crates/interp/src/check/judge",
+            "crates/interp/src/check/parallel",
+            "crates/interp/src/check/recovery",
+            "crates/interp/src/check/report",
+            "crates/interp/src/check/search",
+            "crates/interp/src/check/stop",
+            "crates/interp/src/check/verdict",
+            "crates/interp/src/check/witness",
+            "crates/interp/src/finalize",
+        ],
+        decisions: REPORT_DECISIONS,
+    },
+    DecisionSurface {
+        modules: &[
+            "src",
+            "crates/cranelift/src",
+            "crates/cuda/src",
+            "crates/gpu/src",
+            "crates/host/src",
+            "crates/metal/src",
+            "crates/ptx/src",
+            "crates/trace/src/row",
+        ],
+        decisions: ROW_DECISIONS,
+    },
+    DecisionSurface {
+        modules: &["src/dispatch/policy", "src/report/fallback"],
+        decisions: FALLBACK_DECISIONS,
+    },
+    DecisionSurface {
+        modules: &["src", "crates"],
+        decisions: STOP_DECISIONS,
+    },
+];
+
+/// A free function whose match on a decision picks no answer, so it may take the rest
+pub(super) struct ExemptFunction {
+    pub file: &'static str,
+    pub function: &'static str,
+}
+
+/// The message of a check startup already settled. `outcome`, which it defers to, names every
+/// variant
+pub(super) const EXEMPT_FUNCTIONS: &[ExemptFunction] = &[ExemptFunction {
+    file: "src/report/answer.rs",
+    function: "settled_message",
+}];

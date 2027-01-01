@@ -145,15 +145,22 @@ fn only_searches_that_answer_count_on_the_feature_spec() {
 fn tlc_integer_overflow_is_not_a_verdict_on_default_arithmetic() {
     let scratch = tempfile::tempdir().unwrap();
     let oracles = oracles(&scratch.path().join("cache"));
-    for (template, index, code) in [
-        (Template::Override, 4, 255),
-        (Template::MixedFailures, 5, 76),
-        (Template::Multiplicity, 1, 255),
-        (Template::TlcgetKey, 12, 255),
+    for (template, index, feature, code) in [
+        (Template::Override, 371, "bag_sum_overflow", 255),
+        (Template::Override, 413, "bag_total_overflow", 255),
+        (Template::MixedFailures, 5, "overflow", 76),
+        (Template::Multiplicity, 1, "integer_overflow", 255),
+        (Template::TlcgetKey, 12, "overflow_before_exit", 255),
     ] {
-        let dir = scratch.path().join(template.label());
+        let dir = scratch.path().join(format!("{}-{index}", template.label()));
         let seed = xtask::fuzz::spec::spec_seed(52241821827, index);
-        Case::generate(template, seed).0.write(&dir).unwrap();
+        let (case, features) = Case::generate(template, seed);
+        // a template change can give the seed a spec that no longer overflows
+        assert!(
+            features.contains(&feature),
+            "{template:?} {index}: {features:?}"
+        );
+        case.write(&dir).unwrap();
         let mut session = Session::for_spec(&oracles, &dir, 3);
         assert_eq!(
             session.tlc(TlcMode::Bfs).unwrap().outcome,

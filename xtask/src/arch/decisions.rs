@@ -1,7 +1,9 @@
 //! Matches that must name every decision variant, however the file spells the type
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -10,8 +12,8 @@ use syn::spanned::Spanned;
 use syn::{Item, Pat, Token, UseTree};
 
 use super::report::{Found, RuleKind};
-use super::rules::decision_names;
-use super::scan::Tok;
+use super::rules::{DECISION_SURFACES, DecisionSurface, EXEMPT_FUNCTIONS};
+use super::scan::{Tok, flatten, ident_at};
 
 /// The names one file gives decision types and their variants
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -195,6 +197,93 @@ impl Spelling {
     }
 }
 
+impl DecisionSurface {
+    fn covers(&self, path: &Path) -> bool {
+        let module = path.with_extension("");
+        self.modules.iter().any(|m| module.starts_with(m))
+    }
+}
+
+/// The names of the decision types the register binds the file at `path` to
+fn decision_names(path: &Path) -> BTreeSet<&'static str> {
+    DECISION_SURFACES
+        .iter()
+        .filter(|surface| surface.covers(path))
+        .flat_map(|surface| surface.decisions.iter().map(|d| d.name))
+        .collect()
+}
+
+/// Whether `text` holds one of `keywords` followed by `name`
+fn introduces(text: &str, keywords: &[&str], name: &str) -> bool {
+    let mut toks = Vec::new();
+    if let Ok(ts) = TokenStream::from_str(text) {
+        flatten(ts, &mut toks, true);
+    }
+    (1..toks.len()).any(|i| {
+        ident_at(&toks, i).is_some_and(|(s, _)| s == name)
+            && ident_at(&toks, i - 1).is_some_and(|(s, _)| keywords.contains(&s))
+    })
+}
+
+/// Checks that each module, type and exempt function the register names still exists, since a
+/// rule for one that moved would match nothing and pass
+pub(super) fn check_register(root: &Path, found: &mut Found) {
+    let mut gone = |path: &str, why: String| {
+        found.at_path(RuleKind::MissingSource, Path::new(path), None, why);
+    };
+    let names = |file: &str, keywords: &[&str], name: &str| {
+        fs::read_to_string(root.join(file)).is_ok_and(|text| introduces(&text, keywords, name))
+    };
+    for surface in DECISION_SURFACES {
+        for module in surface.modules {
+            let file = format!("{module}.rs");
+            if !root.join(&file).is_file() && !root.join(module).is_dir() {
+                gone(
+                    &file,
+                    "decides an outcome but is gone; update DECISION_SURFACES in \
+                     xtask/src/arch/rules.rs if the module moved"
+                        .into(),
+                );
+            }
+        }
+        for decision in surface.decisions {
+            if !names(decision.named_in, &["enum", "struct", "as"], decision.name) {
+                gone(
+                    decision.named_in,
+                    format!(
+                        "no longer names the decision type {}; update its entry in \
+                         xtask/src/arch/rules.rs if the type moved or was renamed",
+                        decision.name
+                    ),
+                );
+            }
+        }
+    }
+    for exempt in EXEMPT_FUNCTIONS {
+        if !names(exempt.file, &["fn"], exempt.function) {
+            gone(
+                exempt.file,
+                format!(
+                    "no longer defines {}; remove it from EXEMPT_FUNCTIONS in \
+                     xtask/src/arch/rules.rs",
+                    exempt.function
+                ),
+            );
+        }
+    }
+}
+
+/// Whether `item` of the file at `path` is a function the register exempts
+fn is_exempt(path: &Path, item: &TokenStream) -> bool {
+    let mut names = EXEMPT_FUNCTIONS
+        .iter()
+        .filter(|e| path == Path::new(e.file))
+        .map(|e| e.function)
+        .peekable();
+    names.peek().is_some()
+        && matches!(syn::parse2(item.clone()), Ok(Item::Fn(f)) if names.any(|name| f.sig.ident == name))
+}
+
 pub(super) fn check_decisions(
     path: &Path,
     streams: Vec<TokenStream>,
@@ -204,7 +293,7 @@ pub(super) fn check_decisions(
     let decisions = decision_names(path);
     if !toks
         .iter()
-        .any(|t| matches!(t, Tok::Ident(name, _) if decisions.contains(&name.as_str())))
+        .any(|t| matches!(t, Tok::Ident(name, _) if decisions.contains(name.as_str())))
     {
         return;
     }
@@ -226,17 +315,7 @@ pub(super) fn check_decisions(
     }
     let mut lines = Vec::new();
     for ts in streams {
-        if path == Path::new("src/report/answer.rs")
-            && let Ok(Item::Fn(function)) = syn::parse2(ts.clone())
-            && !matches!(
-                function.sig.ident.to_string().as_str(),
-                "outcome"
-                    | "closing_stats"
-                    | "has_counterexample"
-                    | "prepare_trace"
-                    | "prepare_rows"
-            )
-        {
+        if is_exempt(path, &ts) {
             continue;
         }
         (|input: ParseStream<'_>| spelling.scan(input, &mut lines))
