@@ -14,7 +14,10 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-use summaries::{Backend, CorpusConfig, LegacyReport, Origin, Side, Witness, WitnessCheck};
+use summaries::{
+    Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
+    WitnessCheck,
+};
 
 #[path = "corpus.rs"]
 mod corpus;
@@ -453,10 +456,12 @@ fn backend(
     })
 }
 
-/// Replays counterexamples with TLC, as `verify validate-traces` does; without TLC every
-/// replay is unavailable, so only an identical counterexample can stand
+/// Replays counterexamples with TLC, as `verify validate-traces` does, and captures what TLC
+/// prints; without TLC both are unavailable, so only an identical counterexample or output
+/// can stand
 pub(super) struct Witnesses {
     oracle: Option<crate::verify::trace_validate::oracle::Oracle>,
+    library: [PathBuf; 2],
     work: PathBuf,
     next: std::sync::atomic::AtomicUsize,
 }
@@ -470,9 +475,60 @@ impl Witnesses {
             .ok();
         Ok(Self {
             oracle,
+            // the libraries the Examples oracle's TLC runs use
+            library: ["CommunityModules", "tlapm"].map(|lib| root.join("crates/modules").join(lib)),
             work,
             next: Default::default(),
         })
+    }
+
+    /// What TLC prints on the model, asked only where the two runs differ in nothing else
+    fn differing_prints(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        baseline: &Outcome,
+        candidate: &Outcome,
+    ) -> Option<TlcPrints> {
+        match candidate {
+            Outcome::Answer(answer) if Pair::needs_tlc_prints(baseline, candidate) => {
+                Some(self.prints(spec, cfg, answer))
+            }
+            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout => None,
+        }
+    }
+
+    /// What TLC prints on the model, if its run gives `answer`'s exit code and state counts.
+    /// TLC always counts the states of a pass, but not those of a failure in an initial state
+    fn prints(&self, spec: &Path, cfg: &Path, answer: &Answer) -> TlcPrints {
+        let Some(oracle) = &self.oracle else {
+            return TlcPrints::Unavailable;
+        };
+        let printed = || -> Result<Sha256Digest> {
+            let run = oracle.printed_run(spec, cfg, &self.library)?;
+            let agrees = match &answer.totals {
+                Totals::Counts(counts) => match (run.distinct, run.generated) {
+                    (None, None) => run.exit != 0,
+                    counted => counted == (Some(counts.distinct), Some(counts.generated)),
+                },
+                Totals::Unreported => true,
+            };
+            ensure!(
+                run.exit == answer.exit_code && agrees,
+                "TLC gave another answer: exit {}, {:?} distinct, {:?} generated",
+                run.exit,
+                run.distinct,
+                run.generated
+            );
+            digest(&run.lines)
+        };
+        match printed() {
+            Ok(sha256) => TlcPrints::Printed { sha256 },
+            Err(e) => {
+                eprintln!("note: no prints from TLC for {}: {e:#}", cfg.display());
+                TlcPrints::Unavailable
+            }
+        }
     }
 
     fn check(&self, spec: &Path, cfg: &Path, report: &Value) -> WitnessCheck {
@@ -923,7 +979,6 @@ mod tests {
 
     #[test]
     fn a_pass_without_states_needs_no_backend_in_any_configuration() {
-        use summaries::Outcome;
         let run = answer(Side::Candidate, no_states(), Some(0), |_| unreachable!()).unwrap();
         let Outcome::Answer(got) = run.outcome() else {
             panic!("an answer")
@@ -1014,8 +1069,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned TLC"]
+    fn tlc_decides_between_two_releases_prints() {
+        const RECORD: &str = r#"[game |-> "baseball", player |-> "McGuire", homers |-> 70]"#;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let witnesses = Witnesses::new(root, dir.path().join("work")).unwrap();
+        let model = |name: &str, body: &str, cfg: &str| {
+            let spec = dir.path().join(format!("{name}.tla"));
+            fs::write(
+                &spec,
+                format!("---- MODULE {name} ----\nEXTENDS TLC\n{body}\n====\n"),
+            )
+            .unwrap();
+            fs::write(spec.with_extension("cfg"), cfg).unwrap();
+            spec
+        };
+        let wide = format!(r#"<<"Here is a record: ", {RECORD}>>"#);
+        let print = model("Wide", &format!("ASSUME Print({wide}, TRUE)"), "");
+        // TLC writes this one to a -userFile on one line, unlike what it shows
+        let print_t = model("WideT", &format!("ASSUME PrintT({wide})"), "");
+        let violation = model(
+            "Bad",
+            &format!("VARIABLE x\nInit == x = 0 /\\ PrintT({wide})\nNext == x' = x\nInv == x = 1"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let zero = Counts::ZERO;
+        let one = Counts {
+            distinct: 1,
+            generated: 1,
+            depth: 1,
+        };
+        for (spec, end, result, exit, counts) in [
+            (&print, "  TRUE", "ok", 0, &zero),
+            (&print_t, "", "ok", 0, &zero),
+            (&violation, "", "violation", 12, &one),
+        ] {
+            let cfg = spec.with_extension("cfg");
+            let run = |lines: Vec<String>| {
+                let mut raw = no_states();
+                raw["prints"] = json!(lines);
+                raw["result"] = json!(result);
+                raw["exit_code"] = json!(exit);
+                raw["backend"] = json!("cpu");
+                raw["cpu_backend"] = json!("jit");
+                raw["stats"] = json!(counts);
+                answer(Side::Candidate, raw, Some(exit), |_| unreachable!())
+                    .unwrap()
+                    .outcome()
+            };
+            let one_line = run(vec![format!("{wide}{end}")]);
+            let wrapped = run(vec![
+                r#"<< "Here is a record: ","#.into(),
+                format!("   {RECORD} >>{end}"),
+            ]);
+            let ask = |a: &Outcome, b: &Outcome| witnesses.differing_prints(spec, &cfg, a, b);
+            let judge = |baseline: &Outcome, candidate: &Outcome| {
+                let pair = Pair {
+                    baseline: baseline.clone(),
+                    candidate: candidate.clone(),
+                    tlc_prints: ask(baseline, candidate),
+                };
+                summaries::judge_pair("model", CorpusConfig::Jit, &pair, None)
+            };
+            assert_eq!(judge(&one_line, &wrapped), Ok(false), "{spec:?}");
+            assert_eq!(
+                judge(&wrapped, &one_line),
+                Err("the prints changed, and TLC does not print the candidate's".into()),
+                "{spec:?}"
+            );
+            assert_eq!(ask(&wrapped, &wrapped), None);
+            // a run of TLC that gives another answer says nothing about this one's prints
+            let Outcome::Answer(mut other) = wrapped else {
+                unreachable!()
+            };
+            if exit == 0 {
+                other.totals = Totals::Counts(one.clone());
+            } else {
+                other.exit_code = 13;
+            }
+            assert_eq!(witnesses.prints(spec, &cfg, &other), TlcPrints::Unavailable);
+        }
+    }
+
+    #[test]
     fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
-        use summaries::{Pair, judge_pair};
+        use summaries::judge_pair;
         // the fields of both releases' reports of the model
         let baseline = json!({
             "tool": "warpspec", "version": "0.4.0", "result": "violation", "exit_code": 13,
@@ -1039,6 +1178,7 @@ mod tests {
             let pair = Pair {
                 baseline: run(Side::Baseline, baseline, 13),
                 candidate: run(Side::Candidate, &candidate, 1),
+                tlc_prints: None,
             };
             let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
             judge_pair(model, CorpusConfig::Cpu, &pair, None)
@@ -1089,7 +1229,6 @@ mod tests {
 
     #[test]
     fn an_old_releases_cpu_without_an_engine_is_only_a_stop_or_startup_error() {
-        use summaries::Outcome;
         let report = |result: &str, exit: i32| {
             json!({
                 "tool": "warpspec", "version": "0.4.0", "exit_code": exit, "result": result,
@@ -1141,7 +1280,6 @@ mod tests {
 
     #[test]
     fn legacy_shapes_require_an_old_baseline() {
-        use summaries::Outcome;
         for (kind, gpu, exit) in [
             ("violation", true, 12),
             ("encoding_overflow", true, 1),

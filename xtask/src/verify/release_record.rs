@@ -2633,6 +2633,55 @@ mod tests {
     }
 
     #[test]
+    fn different_prints_pass_only_when_tlc_prints_the_candidates() {
+        // one model whose success TLC's oracle records and one it has no answer for
+        for cfg in [PAXOS, unjudged_model()] {
+            let (old, new, other) = ("b".repeat(64), "c".repeat(64), "d".repeat(64));
+            let run = |tlc: Option<Value>| {
+                let mut v = good();
+                corpus_run(&mut v, "jit", cfg, "candidate")["answer"]["prints_sha256"] = json!(new);
+                if let Some(tlc) = tlc {
+                    *corpus_run(&mut v, "jit", cfg, "tlc_prints") = tlc;
+                }
+                v
+            };
+            let printed = |sha: &str| json!({"printed": {"sha256": sha}});
+            assert_eq!(violations(&run(Some(printed(&new)))), [], "{cfg}");
+            for bad in [
+                None,
+                Some(json!("unavailable")),
+                Some(printed(&old)),
+                Some(printed(&other)),
+            ] {
+                assert!(one_invalid(&run(bad.clone())), "{cfg} {bad:?}");
+            }
+            // TLC's prints excuse no other difference
+            for (field, bad) in [
+                ("failure_sha256", json!(other)),
+                (
+                    "totals",
+                    json!({"counts":{"distinct":1,"generated":1,"depth":1}}),
+                ),
+                (
+                    "witness",
+                    json!({"trace":{"sha256":other,"check":"confirmed"}}),
+                ),
+            ] {
+                let mut v = run(Some(printed(&new)));
+                corpus_run(&mut v, "jit", cfg, "candidate")["answer"][field] = bad;
+                assert!(one_invalid(&v), "{cfg} {field}");
+            }
+            // evidence nothing asked for is no evidence
+            let mut v = good();
+            *corpus_run(&mut v, "jit", cfg, "tlc_prints") = printed(&old);
+            assert!(one_invalid(&v), "{cfg}");
+            for malformed in [json!("confirmed"), json!({"printed": {}}), printed("c")] {
+                assert!(parse(&run(Some(malformed.clone()))).is_err(), "{malformed}");
+            }
+        }
+    }
+
+    #[test]
     fn only_a_pass_without_states_can_omit_the_backend() {
         const STONES: &str = "specifications/Stones/Stones.cfg";
         let no_states = |v: &mut Value, config: &str, cfg: &str| {

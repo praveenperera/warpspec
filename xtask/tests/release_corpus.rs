@@ -86,19 +86,21 @@ echo "$config $cfg" >> "$ROOT/runs"
 counts=$(awk -F'\t' -v c="$cfg" 'NR > 1 && substr(c, length(c) - length($1)) == "/" $1 && $6 == "success" { print "\"distinct\":" $2 ",\"generated\":" $3 ",\"depth\":" $4 }' "$ROOT/oracle.tsv")
 test -n "$counts" || counts='"distinct":3,"generated":5,"depth":2'
 broken=
+prints='"\"x\""'
 case "$0" in
     */candidate/*) test ! -f "$ROOT/broken" || broken=$(awk -v c="$config ${cfg#*corpus/examples/}" '$1 " " $2 == c { print $3 }' "$ROOT/broken") ;;
 esac
 case "$broken" in
     '') ;;
     counts) counts='"distinct":1,"generated":1,"depth":1' ;;
+    prints) prints='"\"y\""' ;;
     silent) exit 0 ;;
     fault)
         echo '{"tool":"warpspec","version":"0.5.0","exit_code":1,"result":"stopped","backend":"cpu","cpu_backend":"'"$engine"'","prints":[],"stats":null,"violation":null,"trace":null,"lasso_trace":null,"error":{"kind":"runner","reason":"fault"}}'
         exit 1 ;;
     *) exit 1 ;;
 esac
-echo '{"tool":"warpspec","version":"0.5.0","exit_code":0,"result":"ok","backend":"cpu","cpu_backend":"'"$engine"'","prints":["\"x\""],"stats":{'"$counts"'},"violation":null,"trace":null,"lasso_trace":null,"error":null}'"#,
+echo '{"tool":"warpspec","version":"0.5.0","exit_code":0,"result":"ok","backend":"cpu","cpu_backend":"'"$engine"'","prints":['"$prints"'],"stats":{'"$counts"'},"violation":null,"trace":null,"lasso_trace":null,"error":null}'"#,
     );
     script(
         &bin,
@@ -439,7 +441,9 @@ fn a_failed_comparison_names_every_regression_and_saves_nothing() {
     let (first, last) = (models[0], models[models.len() - 1]);
     fs::write(
         root.join("broken"),
-        format!("default {first} fault\ncpu_jit {last} silent\njit {passing} counts\n"),
+        format!(
+            "default {first} fault\ncpu_jit {last} silent\njit {passing} counts\ncpu {passing} prints\n"
+        ),
     )
     .unwrap();
     let out = run(&root, &["--run", "corpus"]);
@@ -449,6 +453,8 @@ fn a_failed_comparison_names_every_regression_and_saves_nothing() {
         format!("default candidate run of {first}: invalid corpus stop runner:fault"),
         format!("cpu_jit candidate run of {last}: no report"),
         format!("jit corpus answer for {passing}: the answer disagrees with TLC"),
+        // no TLC is installed here to say whose prints are right
+        format!("cpu corpus answer for {passing}: the prints changed, and no run of TLC"),
     ] {
         assert!(stderr.contains(&reason), "{reason}: {stderr}");
     }

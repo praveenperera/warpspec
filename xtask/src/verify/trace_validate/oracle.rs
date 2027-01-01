@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::driver::Driver;
+use super::driver::{self, Driver, PrintedRun};
 use super::report::{
     self, Action, Closing, Counterexample, PrefixKind, PropertyPrefix, Step, Witness,
 };
@@ -74,6 +74,17 @@ impl Oracle {
         work: &Path,
     ) -> Verdict {
         self.validate(&Model { spec, cfg }, Claim::try_from(cx)?, work)
+    }
+
+    /// Runs the model under TLC and captures what it prints. `library` adds module
+    /// directories after the oracle's own
+    pub(crate) fn printed_run(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        library: &[PathBuf],
+    ) -> color_eyre::Result<PrintedRun> {
+        driver::printed_run(self, &Model { spec, cfg }, library)
     }
 
     pub(super) fn validate(&self, model: &Model<'_>, claim: Claim, work: &Path) -> Verdict {

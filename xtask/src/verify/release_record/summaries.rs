@@ -253,6 +253,20 @@ pub(super) enum Backend {
 pub(super) struct Pair {
     pub(super) baseline: Outcome,
     pub(super) candidate: Outcome,
+    /// What TLC prints, where the two answers differ only in their prints and nowhere else
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tlc_prints: Option<TlcPrints>,
+}
+
+/// TLC's own prints on a model. Each answer's prints are right if their digest is this one, so
+/// the evidence cannot confirm two different outputs
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum TlcPrints {
+    /// A run of TLC that gave the same exit code, and any state counts it reports, printed this
+    Printed { sha256: Sha256Digest },
+    /// TLC did not run or finish, or it gave another answer
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,10 +487,22 @@ impl Answer {
     }
 
     /// Whether two answers are the same: the verdict, exit code, totals, failure and prints
-    /// exactly, and the same counterexample or two that TLC confirms, which are equally valid
-    /// witnesses of the same failure
+    /// exactly, and equally valid counterexamples
     fn equivalent(&self, other: &Self) -> bool {
-        let witness = match (&self.witness, &other.witness) {
+        self.same_witness(other) && self.same_result(other)
+    }
+
+    /// Whether two answers are the same except for what the model printed
+    fn differs_only_in_prints(&self, other: &Self) -> bool {
+        self.prints_sha256 != other.prints_sha256
+            && self.same_witness(other)
+            && self.same_failure(other)
+    }
+
+    /// Whether two counterexamples are the same, or both confirmed by TLC, which are equally
+    /// valid witnesses of the same failure
+    fn same_witness(&self, other: &Self) -> bool {
+        match (&self.witness, &other.witness) {
             (Witness::None, Witness::None) => true,
             (
                 Witness::Trace {
@@ -489,8 +515,7 @@ impl Answer {
                 },
             ) => a == b || (*x == WitnessCheck::Confirmed && *y == WitnessCheck::Confirmed),
             _ => false,
-        };
-        witness && self.same_result(other)
+        }
     }
 
     /// Whether this answer is `before` with a counterexample TLC refutes replaced by one it
@@ -513,11 +538,46 @@ impl Answer {
 
     /// Whether two answers agree on everything but their counterexample
     fn same_result(&self, other: &Self) -> bool {
+        self.same_failure(other) && self.prints_sha256 == other.prints_sha256
+    }
+
+    /// Whether two answers have the same verdict, exit code, totals and failure
+    fn same_failure(&self, other: &Self) -> bool {
         self.verdict == other.verdict
             && self.exit_code == other.exit_code
             && self.totals == other.totals
             && self.failure_sha256 == other.failure_sha256
-            && self.prints_sha256 == other.prints_sha256
+    }
+}
+
+impl Pair {
+    /// Whether only TLC can tell which of the two answers' prints are right
+    pub(super) fn needs_tlc_prints(baseline: &Outcome, candidate: &Outcome) -> bool {
+        baseline
+            .answer()
+            .zip(candidate.answer())
+            .is_some_and(|(b, c)| b.differs_only_in_prints(c))
+    }
+
+    /// Whether the candidate corrects the baseline's prints to TLC's, or why its different
+    /// prints cannot stand. False where the prints are not all that differs
+    fn corrects_prints(&self) -> Result<bool, String> {
+        let needed = Self::needs_tlc_prints(&self.baseline, &self.candidate);
+        match (&self.tlc_prints, self.candidate.answer()) {
+            (None, _) if !needed => Ok(false),
+            (Some(_), _) if !needed => {
+                Err("TLC's prints are recorded for runs that do not differ only in prints".into())
+            }
+            (Some(TlcPrints::Printed { sha256 }), Some(c)) if *sha256 == c.prints_sha256 => {
+                Ok(true)
+            }
+            (Some(TlcPrints::Printed { .. }), _) => {
+                Err("the prints changed, and TLC does not print the candidate's".into())
+            }
+            (None | Some(TlcPrints::Unavailable), _) => {
+                Err("the prints changed, and no run of TLC shows which are right".into())
+            }
+        }
     }
 }
 
@@ -949,7 +1009,8 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
 /// stop may replace a wrong answer. Without an oracle a candidate may only repeat the
 /// baseline's answer, replace a refuted counterexample with a confirmed one or a narrow
 /// refusal, or give a reviewed refusal ([`refusals::accepts`]) in place of an unsound answer.
-/// None of these changes count as evidence
+/// None of these changes count as evidence. With or without an oracle, prints that differ from
+/// the baseline's pass only when TLC's own run printed exactly the candidate's
 pub(super) fn judge_pair(
     model: &str,
     config: CorpusConfig,
@@ -967,6 +1028,7 @@ pub(super) fn judge_pair(
     if pair.candidate.answer().is_some_and(Answer::refuted) {
         return Err("TLC refutes the candidate's counterexample".into());
     }
+    let corrects_prints = pair.corrects_prints()?;
     let expected = match (oracle, pair.baseline.answer()) {
         // TLC's answer, once given, must stay
         (Some(tlc), Some(b)) if tlc.agrees(b) => oracle::Expected::MatchTlc(tlc.clone()),
@@ -974,7 +1036,8 @@ pub(super) fn judge_pair(
         (Some(tlc), _) => oracle::Expected::NarrowRefusal(Some(tlc.clone())),
         (None, _) => oracle::Expected::Unjudged,
     };
-    let same = |b: &Answer| pair.candidate.answer().is_some_and(|c| b.equivalent(c));
+    let same =
+        |b: &Answer| corrects_prints || pair.candidate.answer().is_some_and(|c| b.equivalent(c));
     match expected.judge(&pair.candidate.observed()) {
         Judgment::Failed(f) => Err(f.to_string()),
         // where both releases gave TLC's answer, the prints, failure and witness must hold too
