@@ -91,7 +91,7 @@ jobs:
           find .continuous -maxdepth 1 -type f ! -name "$PARENT" ! -name "$GITHUB_SHA" -delete
           mkdir -p ".continuous/probes/$GITHUB_SHA"
           find .continuous/probes -mindepth 1 -maxdepth 1 ! -name "$GITHUB_SHA" -exec rm -rf -- {} +
-          cargo test --locked --manifest-path xtask/Cargo.toml --bin xtask continuous::
+          cargo test --locked --manifest-path xtask/Cargo.toml --lib continuous::
       - name: Compare admission, execution and scaling
         env:
           PARENT: ${{ steps.inputs.outputs.parent }}

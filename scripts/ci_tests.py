@@ -33,6 +33,7 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
+  ci_tests.py kani-matrix                   the crates with Kani harnesses, as `matrix=<json>`
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
@@ -136,6 +137,9 @@ WINDOWS_TLC_SMOKE = {
     "view_prints_the_states_as_tlc_does",
     "the_config_record_is_the_runs",
 }
+
+# crates whose harnesses leave out the default features, which link the whole front end
+KANI_FLAGS = {"tableau": "--no-default-features"}
 
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
 # a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time
@@ -249,6 +253,33 @@ def validate_audit(root: Path) -> None:
                 fail(f"{path}:{line}: remove #[ignore] from {suite}")
 
 
+def kani_crates(root: Path) -> list[str]:
+    """The directories under crates/ with a Kani harness, each of which kani.yml must cover"""
+    harness = re.compile(r"^\s*#\[kani::proof", re.M)
+    found = {path.relative_to(root / "crates").parts[0]
+             for path in (root / "crates").rglob("*.rs")
+             if "target" not in path.relative_to(root).parts and harness.search(path.read_text())}
+    if not found:
+        fail("no Kani harnesses under crates/")
+    return sorted(found)
+
+
+def validate_kani(crates: list[str], workflow: str) -> None:
+    """A change to a crate with a harness must start the workflow on a push and a pull request"""
+    for crate in crates:
+        if workflow.count(f"\n      - 'crates/{crate}/**'\n") != 2:
+            fail(f"kani.yml must list crates/{crate}/** under both paths filters")
+
+
+def kani_matrix(root: Path) -> None:
+    import tomllib
+
+    jobs = [{"package": tomllib.loads((root / "crates" / crate / "Cargo.toml").read_text())
+             ["package"]["name"], "flags": KANI_FLAGS.get(crate, "")}
+            for crate in kani_crates(root)]
+    print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")))
+
+
 def validate():
     validate_groups()
     for suite in ("check", "cli", "soundness_audit", "windows-tlc"):
@@ -256,6 +287,7 @@ def validate():
             fail(f"missing timings for {suite}")
     validate_audit(ROOT / "tests")
     validate_workflow((ROOT / ".github/workflows/ci.yml").read_text())
+    validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
 def cli_suites():
@@ -1131,6 +1163,8 @@ def dispatch(argv: list[str]) -> None:
             windows_matrix()
         case ["windows-matrix", "--pull-request"] if not extra:
             windows_matrix(pull_request=True)
+        case ["kani-matrix"] if not extra:
+            kani_matrix(ROOT)
         case ["run", part]:
             run(part, None, extra, full)
         case ["run", part, shard]:

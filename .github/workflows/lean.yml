@@ -1,13 +1,30 @@
+# Builds every proof under formal/, checks the axioms each one uses, compares the boundary
+# vectors and replays the symmetry witnesses. Lean comes from formal/lean-toolchain
+
 name: Lean proofs
 
 on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml']
+    paths:
+      - 'formal/**/*.lean'
+      - 'formal/check-proofs.sh'
+      - 'formal/lake-manifest.json'
+      - 'formal/lakefile.toml'
+      - 'formal/lean-toolchain'
+      - 'formal/vectors/**'
+      - '.github/workflows/lean.yml'
   pull_request:
     branches: [master]
-    paths: ['formal/**/*.lean', 'formal/**/lean-toolchain', '.github/workflows/lean.yml']
+    paths:
+      - 'formal/**/*.lean'
+      - 'formal/check-proofs.sh'
+      - 'formal/lake-manifest.json'
+      - 'formal/lakefile.toml'
+      - 'formal/lean-toolchain'
+      - 'formal/vectors/**'
+      - '.github/workflows/lean.yml'
 
 concurrency:
   group: lean-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -19,38 +36,38 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    env:
-      ELAN_TOOLCHAIN: leanprover/lean4:v4.37.1
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Install Lean
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o elan.tar.gz
           echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz" | sha256sum -c -
           tar -xzf elan.tar.gz elan-init
-          ./elan-init -y --default-toolchain "$ELAN_TOOLCHAIN"
+          ./elan-init -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Check proofs and replay witnesses
+          "$HOME/.elan/bin/elan" toolchain install "$(cat "$GITHUB_WORKSPACE/formal/lean-toolchain")"
+      - name: Check proofs, axioms and boundary vectors
         run: |
           set -euo pipefail
-          lean --version
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          sym=formal/sym-liveness/lean
-          (
-            cd "$sym"
-            export LEAN_PATH="$tmp"
-            for module in SymLiveness Fairness Examples Models Search Check; do
-              lean -DwarningAsError=true -o "$tmp/$module.olean" "$module.lean"
-            done
-            lean -DwarningAsError=true --run Check.lean
-          )
-          shopt -s globstar
-          for file in formal/**/*.lean; do
-            relative=${file#"$sym/"}
-            if [[ "$relative" != "$file" && -f "$tmp/${relative%.lean}.olean" ]]; then
-              continue
+          (cd formal && lean --version)
+          formal/check-proofs.sh | tee "$RUNNER_TEMP/proofs.log"
+      - name: Require every proof file in the audit
+        run: |
+          set -euo pipefail
+          missing=0
+          while read -r file; do
+            module=$(basename "$file" .lean)
+            if ! grep -qE "^$module: [1-9][0-9]* declarations$" "$RUNNER_TEMP/proofs.log"; then
+              echo "::error file=$file::add $module to formal/lakefile.toml and formal/CheckAxioms.lean"
+              missing=1
             fi
-            lean -DwarningAsError=true "$file"
-          done
+          done < <(git ls-files 'formal/**/*.lean' ':!formal/CheckAxioms.lean')
+          exit "$missing"
+      - name: Replay the symmetry witnesses
+        working-directory: formal
+        run: lake env lean --run sym-liveness/lean/Check.lean
