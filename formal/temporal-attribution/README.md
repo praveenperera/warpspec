@@ -35,9 +35,9 @@ The code keeps the action apart as `AtomKind::Bare`. `assemble` refuses a check 
 A translation numbers every atom it meets. A plan keeps the atoms its checks read and numbers them
 again, so a mistake here would test the wrong predicate and still return a verdict.
 
-- **The order is exact.** `atomOrder_exact` shows that the plan lists each atom it reads once and
-  nothing else. `atomOrder_leads` shows that the leading atoms come first, in the configuration's
-  order. `number_names` and `number_injective` show that a number names one atom.
+- **A number names one atom.** `number_names` and `number_injective` show that each atom the plan
+  lists has its own number, which gives the atom back. The plan lists its atoms from a `BTreeSet`,
+  so each appears once, in ascending order.
 - **A check keeps its meaning.** `sat_numbered` proves that a renumbered formula, read from the
   plan's atoms alone, holds exactly when the translated one does.
 - **Guards stay with their steps.** Weak fairness tests `ENABLED A` before the step `A`.
@@ -48,8 +48,7 @@ again, so a mistake here would test the wrong predicate and still return a verdi
 - **The guard changes no value.** `weakCheck_exact` shows that it removes only the faults of a step
   that its state disables.
 
-These follow `push_uniq` in [tf.rs](../../crates/tableau/src/tf.rs), `renumber` and `step_guards` in
-`assemble` in [frontend.rs](../../crates/tableau/src/frontend.rs), and `ActionCheck::Wf` in
+These follow `renumber` and `step_guards` in `assemble` in [frontend.rs](../../crates/tableau/src/frontend.rs), and `ActionCheck::Wf` in
 [tlc_schedule.rs](../../crates/tableau/src/tlc_schedule.rs). The interpreter reads the guards in
 [formula.rs](../../crates/interp/src/live/formula.rs).
 

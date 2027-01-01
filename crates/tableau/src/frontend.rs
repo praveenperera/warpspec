@@ -1008,18 +1008,13 @@ pub struct PlanInput<'a, X, E> {
     pub assume: &'a [Tf],
     /// The SPECIFICATION's WF and SF
     pub fair: &'a [Fair],
-    /// State atoms read beside the checks, first and in this order: the PROPERTIES' initial
-    /// predicates, in the cfg's order
-    pub leading_state: &'a [usize],
-    /// Step atoms read beside the checks: the PROPERTIES' `[][A]_v` conjuncts
-    pub extra_step: &'a [usize],
 }
 
 /// The liveness checks of a model, over a numbering of only the atoms they read
 #[derive(Debug)]
 pub struct PropertyPlan {
-    /// The translation's number of each state atom the plan reads, in the plan's order: the
-    /// leading atoms, then the rest in the order the translation met them
+    /// The translation's number of each state atom the plan reads, ascending, which is the
+    /// order the translation met them
     pub state_order: Vec<usize>,
     /// The translation's number of each step atom the plan reads, ascending
     pub step_order: Vec<usize>,
@@ -1111,8 +1106,7 @@ pub fn assemble<X, E>(
             checks_tf.push((name.clone(), conj));
         }
     }
-    // the atoms the plan reads: those of the checks, then the fairness where a check exists,
-    // then the leading and extra atoms, which keep their values checked
+    // the atoms the plan reads: those of the checks, then the fairness where a check exists
     let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
     for (_, f) in &checks_tf {
         f.atoms(&mut used_st, &mut used_sp);
@@ -1127,18 +1121,13 @@ pub fn assemble<X, E>(
         used_sp.insert(f.step);
     }
     let graph_st = used_st.clone();
-    used_st.extend(input.leading_state);
-    used_sp.extend(input.extra_step);
     // reading a weak fairness step reads its ENABLED guard first
     used_st.extend(
         used_sp
             .iter()
             .filter_map(|&k| input.step_atoms[k].kind.guard()),
     );
-    let mut state_order = Vec::with_capacity(used_st.len());
-    for &k in input.leading_state.iter().chain(&used_st) {
-        crate::tf::push_uniq(&mut state_order, k);
-    }
+    let state_order: Vec<usize> = used_st.into_iter().collect();
     let step_order: Vec<usize> = used_sp.into_iter().collect();
     let renumber = |order: &[usize], n: usize| -> Vec<Result<usize, bool>> {
         let mut re = vec![Err(false); n];
@@ -1247,8 +1236,6 @@ mod tests {
                 temporal: &temporal,
                 assume: &[],
                 fair: &[],
-                leading_state: &[],
-                extra_step: &[],
             },
             &mut || Ok(()),
         )
@@ -1297,8 +1284,6 @@ mod tests {
                     temporal: &[("P".into(), f.simplified())],
                     assume: &[],
                     fair: &[],
-                    leading_state: &[],
-                    extra_step: &[],
                 },
                 &mut || Ok(()),
             )
@@ -1349,8 +1334,6 @@ mod tests {
                     temporal,
                     assume: &[],
                     fair: &[],
-                    leading_state: &[],
-                    extra_step: &[],
                 },
                 &mut || Ok(()),
             )
@@ -1370,8 +1353,8 @@ mod tests {
         assert_eq!(both.state_order, [0, 1]);
     }
 
-    /// Checks follow the cfg's order of PROPERTIES and atoms the order the translation met them,
-    /// after the initial predicates; an atom no check reads has no number
+    /// Checks follow the cfg's order of PROPERTIES and atoms the order the translation met them;
+    /// an atom no check reads has no number
     #[test]
     fn checks_and_atoms_keep_the_order_they_were_written_in() {
         let mut atoms = Atoms::<(), ()>::default();
@@ -1395,21 +1378,19 @@ mod tests {
                 temporal: &temporal,
                 assume: &[],
                 fair: &[],
-                leading_state: &[4, 2],
-                extra_step: &[],
             },
             &mut || Ok(()),
         )
         .unwrap();
-        assert_eq!(plan.state_order, [4, 2, 0, 3]);
+        assert_eq!(plan.state_order, [0, 2, 3]);
         let checks: Vec<(&str, &[usize])> = plan
             .checks
             .iter()
             .map(|c| (c.property.as_str(), c.tableau_atoms.as_slice()))
             .collect();
-        assert_eq!(checks, [("Z", &[3][..]), ("A", &[1]), ("A", &[2])]);
+        assert_eq!(checks, [("Z", &[2][..]), ("A", &[1]), ("A", &[0])]);
         assert_eq!(plan.tableau_props, ["Z", "A"]);
-        assert_eq!(plan.graph_state, [1, 2, 3]);
+        assert_eq!(plan.graph_state, [0, 1, 2]);
     }
 
     #[test]
@@ -1430,8 +1411,6 @@ mod tests {
                     temporal: &temporal,
                     assume,
                     fair: &[],
-                    leading_state: &[],
-                    extra_step: &[],
                 },
                 &mut || Ok(()),
             )
@@ -1489,8 +1468,6 @@ mod tests {
                     temporal: &[("P".into(), f)],
                     assume: &[],
                     fair: &[],
-                    leading_state: &[],
-                    extra_step: &[],
                 },
                 &mut || Ok(()),
             )

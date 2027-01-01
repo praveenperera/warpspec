@@ -2008,50 +2008,9 @@ end Tf
 
 section Numbering
 
-/-- `push_uniq` over a list of numbers -/
-def pushUniq (out : List Nat) (k : Nat) : List Nat := if k ∈ out then out else out ++ [k]
-
-/-- `assemble`'s order of the atoms a plan reads: the leading ones in the cfg's order, then the
-rest ascending. `used` is already ascending, as a `BTreeSet` lists it. A step order leads with
-none -/
-def atomOrder (leading used : List Nat) : List Nat := (leading ++ used).foldl pushUniq []
-
-/-- The plan's number of an atom -/
+/-- The plan's number of an atom. `order` lists the atoms the plan reads, ascending and each once, as
+`assemble`'s `BTreeSet` does -/
 def number (order : List Nat) (k : Nat) : Nat := order.idxOf k
-
-theorem pushes {ks : List Nat} : ∀ {out : List Nat}, out.Nodup →
-    (ks.foldl pushUniq out).Nodup ∧ (∀ k, k ∈ ks.foldl pushUniq out ↔ k ∈ out ∨ k ∈ ks) ∧
-      out <+: ks.foldl pushUniq out := by
-  induction ks with
-  | nil => intro out h; exact ⟨h, by simp, List.prefix_refl _⟩
-  | cons k ks ih =>
-    intro out h
-    by_cases hk : k ∈ out
-    · simp only [List.foldl_cons, pushUniq, hk, ite_true]
-      obtain ⟨d, m, p⟩ := ih h
-      refine ⟨d, fun j => ?_, p⟩
-      rw [m, List.mem_cons]
-      exact ⟨Or.imp_right .inr, fun o => o.elim .inl (Or.elim · (· ▸ .inl hk) .inr)⟩
-    · simp only [List.foldl_cons, pushUniq, hk, ite_false]
-      obtain ⟨d, m, p⟩ := ih (out := out ++ [k])
-        (List.nodup_append.2 ⟨h, by simp, fun a ha b hb e => by
-          rw [List.mem_singleton] at hb; subst e; subst hb; exact hk ha⟩)
-      refine ⟨d, fun j => ?_, (List.prefix_append _ _).trans p⟩
-      rw [m, List.mem_append, List.mem_singleton, List.mem_cons, or_assoc]
-
-/-- The order lists every atom the plan reads once, and nothing else -/
-theorem atomOrder_exact (leading used : List Nat) :
-    (atomOrder leading used).Nodup ∧
-      ∀ k, k ∈ atomOrder leading used ↔ k ∈ leading ∨ k ∈ used := by
-  obtain ⟨d, m, _⟩ := pushes (ks := leading ++ used) (out := []) .nil
-  exact ⟨d, fun k => by rw [atomOrder, m]; simp⟩
-
-/-- The leading atoms come first, so the cfg's initial predicates keep their places whatever the
-checks read -/
-theorem atomOrder_leads (leading used : List Nat) :
-    atomOrder leading [] <+: atomOrder leading used := by
-  rw [atomOrder, atomOrder, List.append_nil, List.foldl_append]
-  exact (pushes (pushes .nil).1).2.2
 
 /-- The plan's number names the atom it was given to, within the plan -/
 theorem number_names {order : List Nat} {k : Nat} (h : k ∈ order) :
@@ -2165,7 +2124,6 @@ namespace Vectors
 
 structure Case where
   name : String
-  leading : List Nat
   states : List Nat
   steps : List Nat
   /-- `AtomKind::guard` of each translated step atom -/
@@ -2174,25 +2132,21 @@ structure Case where
 def Case.guard (c : Case) (k : Nat) : Option Nat := c.guards[k]?.join
 
 def cases : List Case := [
-  ⟨"nothing read", [], [], [], [some 0, none]⟩,
-  ⟨"folded fairness leaves no guard", [], [1, 2], [1, 2], [some 0, some 1, none]⟩,
-  ⟨"leading atoms first, in cfg order", [5, 0, 5], [0, 1, 2, 7], [3], [none, none, none, some 7]⟩,
-  ⟨"dropped atoms shift every number", [], [9], [4], [none, none, none, none, some 9]⟩,
-  ⟨"two steps share a guard", [], [0, 3], [0, 1, 2], [some 3, none, some 3]⟩,
-  ⟨"a guard that is also a leading atom", [6], [2, 6], [0, 1], [some 2, some 6]⟩]
+  ⟨"nothing read", [], [], [some 0, none]⟩,
+  ⟨"folded fairness leaves no guard", [1, 2], [1, 2], [some 0, some 1, none]⟩,
+  ⟨"a guard after the atoms of the checks", [0, 1, 2, 7], [3], [none, none, none, some 7]⟩,
+  ⟨"dropped atoms shift every number", [9], [4], [none, none, none, none, some 9]⟩,
+  ⟨"two steps share a guard", [0, 3], [0, 1, 2], [some 3, none, some 3]⟩,
+  ⟨"guards in the other order than their steps", [2, 6], [0, 1], [some 6, some 2]⟩]
 
 def nat (o : Option Nat) : String := match o with
   | none => "null"
   | some n => toString n
 def list (xs : List String) : String := "[" ++ ", ".intercalate xs ++ "]"
 def Case.render (c : Case) : String :=
-  let states := atomOrder c.leading c.states
-  let steps := atomOrder [] c.steps
-  "{\"name\": \"" ++ c.name ++ "\", \"leading_state\": " ++ toString c.leading ++
-    ", \"used_state\": " ++ toString c.states ++ ", \"used_step\": " ++ toString c.steps ++
-    ", \"atom_guard\": " ++ list (c.guards.map nat) ++ ", \"state_order\": " ++ toString states ++
-    ", \"step_order\": " ++ toString steps ++ ", \"step_guards\": " ++
-    list ((stepGuards states steps c.guard).map nat) ++ "}"
+  "{\"name\": \"" ++ c.name ++ "\", \"atom_guard\": " ++ list (c.guards.map nat) ++
+    ", \"state_order\": " ++ toString c.states ++ ", \"step_order\": " ++ toString c.steps ++
+    ", \"step_guards\": " ++ list ((stepGuards c.states c.steps c.guard).map nat) ++ "}"
 
 def outcome : Except Fault Bool → String
   | .ok b => toString b
@@ -2203,7 +2157,7 @@ def weakRows : List String := readings.flatMap fun e => readings.map fun a =>
     outcome (weakCheck e a) ++ "}"
 
 /-- The case `folded_fairness_leaves_no_guard_on_an_unrelated_step` tests in frontend.rs -/
-theorem folded : atomOrder [] [1, 2] = [1, 2] ∧
+theorem folded :
     stepGuards [1, 2] [1, 2] ([some 0, some 1, none][·]?.join) = [some 0, none] := by decide
 
 def rows (xs : List String) := "[\n    " ++ ",\n    ".intercalate xs ++ "\n  ]"

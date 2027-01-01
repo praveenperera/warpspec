@@ -560,8 +560,6 @@ impl<'m, 'p> Build<'m, 'p> {
                 temporal: &self.temporal,
                 assume: &assume,
                 fair: &fair,
-                leading_state: &[],
-                extra_step: &[],
             },
             &mut tick,
         )
