@@ -21,9 +21,10 @@ use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
 };
 
-/// No compiled search takes an ENABLED inside an action
-const NESTED_ENABLED: Decline =
-    Decline::Generation("unsupported feature: an ENABLED outside a predicate over a stored state");
+/// No compiled search evaluates an argument that prints again at each use
+const PRINTING_ARGUMENT: Decline = Decline::Generation(
+    "unsupported effect: an argument with effects, which TLC evaluates at each use",
+);
 /// No compiled search reads the level
 const LEVEL: Decline = Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
 
@@ -102,9 +103,14 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
         "NestedEnabledParamThunk",
         "NestedEnabledPartial",
     ] {
-        assert_tier0_only(module, NESTED_ENABLED, &Tlc::Deadlock(&deadlock));
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Deadlock(&deadlock)));
     }
     // an argument the ENABLED reads twice is evaluated once there, printing once
+    assert_tier0_only(
+        "NestedEnabledReuse",
+        PRINTING_ARGUMENT,
+        &Tlc::Passed((1, 2, 1)),
+    );
     for backend in ["interp", "auto"] {
         let v = assert_tlc("NestedEnabledReuse", backend, &Tlc::Passed((1, 2, 1)));
         assert_eq!(v["prints"], json!(["<<\"p\", 1>>"]), "{backend}: {v}");
