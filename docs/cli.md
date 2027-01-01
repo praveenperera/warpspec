@@ -104,7 +104,9 @@ On Linux, the generator checks the process address-space limit before it expands
 
 The automatic CPU backend tries the JIT and can use the interpreter when the model cannot be compiled. `--cpu-backend jit` and `--cpu-backend rustc` require the selected compiler. The interpreter compares whole states. It accepts `--slots`, `--fp128` and `--no-dense-bitmap`. A compact index, a fixed frontier or a spill budget needs a compiled CPU search. If a register read prevents compilation, the interpreter can still report an initial invariant failure before any successor search. Otherwise, if no compatible engine can run, the check stops without an answer.
 
-When the initial check finds an error or violation before a search backend runs, the JSON report leaves `cpu_backend` null.
+When the initial check finds an error or violation before a search backend runs, the JSON report leaves `cpu_backend` null. If the interpreter made that check because the compiler refused the spec, `notes` says `The interpreter checked the initial states alone` and gives the compiler's reason.
+
+When a compiled search stops on a value or construct it cannot handle, the message names the check in the compiled model that stopped it, such as `a sequence longer than its register`. If the model has several that stop the same way, the message lists them as possible causes.
 
 TLC orders strings by first use. A compiled search can compare a new string with a string known at startup. If it needs the order of two different strings created after startup, automatic selection uses the interpreter. A forced compiler stops without an answer. This rule also applies to record field names, traces and final checks.
 

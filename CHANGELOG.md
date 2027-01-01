@@ -25,6 +25,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
 - These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
+- An action can test `ENABLED`, as in `Next == ENABLED A /\ B`, and a set of strings can be compared with a set that may also hold model values.
+- When a compiled check is refused or stops, the message says more of why. It names the definition that holds a lazy function and the code that reads it whole, and the places in the model that could have stopped the search.
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.
 - `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.
@@ -40,6 +42,10 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - The interpreter checks a parameterized `INSTANCE` of a module that declares variables, such as `I(y) == INSTANCE M WITH x <- y`, and computes `Any`.
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order where `T` may fail on a member.
+- An operator written in two modules that a bare `INSTANCE` brings together is one operator when both texts and everything they read are alike, recursive operators included.
+- A replacement scoped to a module, such as `Init <- [Z] P`, may print or write a file when it reads the state.
+- A definition that nothing uses no longer changes how others are computed.
+- A filter over a set that TLC keeps lazy, such as `{x \in S : P}` where listing `S` divides by zero, takes `Head(<<>>)` or fails an `Assert`, raises the error only when the filter is listed.
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
 - `SYMMETRY` with a `VIEW` that leaves out a stored function is refused where the answer depends on the order TLC compares variables in.
@@ -60,6 +66,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Temporal properties with deeply nested `~>` and `[]<>` start without a long expansion before `Init`.
 - `--dfid` starts each depth with fresh worker registers, and when TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error. An error on an initial state that TLC's second pass over `Init` misses stops the check with exit 1, where TLC exits 0.
 - With `--continue`, checks report invariant violations in discovery order and stop at the first deadlock or error in TLC's order.
+- With `--continue`, a `CONSTRAINT` that fails on an initial state after an earlier violation is reported with that state.
 - `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends.
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
 - `CounterExample` in a `POSTCONDITION` includes each action's name and location, and `console |-> FALSE` after an evaluation error.

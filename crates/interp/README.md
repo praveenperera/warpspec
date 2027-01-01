@@ -31,6 +31,8 @@ What it cannot evaluate as TLC does stops the check with `Stop::Unsupported`.
 | Decide whether a search may use workers | [src/par.rs](src/par.rs) | [tests/parallel_search.rs](tests/parallel_search.rs) |
 | Encode states that cross threads | [src/par/wire.rs](src/par/wire.rs) | [src/par/wire.rs](src/par/wire.rs) |
 | Start workers and give them jobs | [src/par/pool.rs](src/par/pool.rs) | [src/par/pool.rs](src/par/pool.rs) |
+| Share one job at a time between the threads, and end them together | [src/par/crew.rs](src/par/crew.rs) | [src/par/crew.rs](src/par/crew.rs) |
+| Give each item of a job one result | [src/par/board.rs](src/par/board.rs) | [src/par/board.rs](src/par/board.rs) |
 | Run a worker's jobs in batches | [src/par/worker.rs](src/par/worker.rs) | [tests/parallel_search.rs](tests/parallel_search.rs) |
 | Carry what a worker found | [src/par/results.rs](src/par/results.rs) | [tests/parallel_search.rs](tests/parallel_search.rs) |
 | Commit workers' results in one thread's order | [src/check/parallel.rs](src/check/parallel.rs) | [tests/parallel_search.rs](tests/parallel_search.rs) |
