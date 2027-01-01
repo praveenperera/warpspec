@@ -22,4 +22,5 @@ name = "intern"
 harness = false
 
 # inherits nothing: `warpspec check` builds this manifest as written, outside the workspace
-[lints]
+[lints.clippy]
+fn_params_excessive_bools = "warn"

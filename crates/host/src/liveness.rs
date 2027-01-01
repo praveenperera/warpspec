@@ -134,6 +134,21 @@ impl<St, K: FpKey> Expansion<St, K> {
     }
 }
 
+/// Whether an atom raises on a state of `fresh`, each of which the search met first as a successor,
+/// where TLC evaluates it as it finds the state. `words` is the width of the state atoms' bits
+fn raises_where_found<P: Spec>(fresh: &[P::St], words: usize) -> bool {
+    if fresh.is_empty() {
+        return false;
+    }
+    let mut values = vec![0u64; words];
+    fresh.iter().any(|state| {
+        values.fill(0);
+        let error = P::live_state(state, false, &mut values);
+        let bit = |a: u32| values[a as usize / 64] >> (a % 64) & 1 == 1;
+        P::meta().live.atom_at(error, false, bit) == Some(AtomAt::Found)
+    })
+}
+
 /// Whether the failure an ordered search halted at while expanding `s` from registers `from`,
 /// as `out` records it, is one TLC records with `keepCallStack` set, so it would replay `s`:
 /// an error computing a successor or in a constraint, an invariant's, or a `[][A]_v`
@@ -1727,19 +1742,7 @@ fn explore<P: Spec>(
                         // moving on to the next source state in the level, keeping each
                         // solution's action, source-state and tableau checks together
                         if ordered && !crate::rt::halted() {
-                            let mut fresh_found = false;
-                            if sink.out.atom_err == 0 && src_here.is_none() && !sink.ordered_fresh.is_empty() {
-                                let mut sbits = vec![0u64; sw];
-                                for t in &sink.ordered_fresh {
-                                    sbits.fill(0);
-                                    let e = P::live_state(t, false, &mut sbits);
-                                    let bit = |a: u32| sbits[a as usize / 64] >> (a % 64) & 1 == 1;
-                                    if P::meta().live.atom_at(e, false, bit) == Some(AtomAt::Found) {
-                                        fresh_found = true;
-                                        break;
-                                    }
-                                }
-                            }
+                            let fresh_found = sink.out.atom_err == 0 && src_here.is_none() && raises_where_found::<P>(&sink.ordered_fresh, sw);
                             if !ordered_safety && (sink.out.atom_err != 0 || sink.out.succ_err != 0 || src_here.is_some() || fresh_found) {
                                 let fp0 = if P::meta().view { state_key::<P::Fp>(s.as_ref()) } else { nodes.fp::<P>(&s) };
                                 if sink.ordered_next_fps.insert(fp0) {

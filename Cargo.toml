@@ -100,6 +100,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(warpspec_gpu_pruned_checks)",
 ] }
 
+[workspace.lints.clippy]
+fn_params_excessive_bools = "warn"
+
 # What the release archives ship: no symbols and no line tables. ThinLTO with one codegen unit
 # per crate speeds up the interpreter and cold checks
 [profile.release]

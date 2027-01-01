@@ -8,6 +8,9 @@ publish = false
 # standalone, so `cargo xtask` builds without the root workspace
 [workspace]
 
+[lints.clippy]
+fn_params_excessive_bools = "warn"
+
 [dependencies]
 ciborium = "0.2"
 clap = { version = "4.6", features = ["derive", "env"] }

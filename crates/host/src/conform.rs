@@ -263,6 +263,66 @@ struct FoundMatch<St> {
     failures: Vec<(FalsePredicate, String)>,
 }
 
+/// A step of Next in `advance`, by what the state it steps from hands on
+struct ReachStep<'a> {
+    /// The clean half of the source, and the check this step is the first to fail
+    clean: Option<(CleanRef, Option<CheckFail>)>,
+    /// The violated half of the source, and its failures
+    violated: Option<&'a (ViolRef, Vec<(FalsePredicate, String)>)>,
+}
+
+impl ReachStep<'_> {
+    /// Adds the failures of the behaviors that take this step. The source's come before the
+    /// step's own, as on the interpreter
+    fn merge_into(&self, failures: &mut Vec<(FalsePredicate, String)>) {
+        if let Some((_, inherited)) = self.violated {
+            merge_failures(failures, inherited);
+        }
+        if let Some((_, Some(fail))) = &self.clean {
+            push_failure(failures, fail.kind, &fail.name);
+        }
+    }
+}
+
+impl<St> FoundMatch<St> {
+    /// Keeps the first clean and the first violating witness over all steps
+    fn reach(&mut self, slot: u32, step: &ReachStep<'_>) {
+        let via = Via::Slot(slot);
+        step.merge_into(&mut self.failures);
+        match &step.clean {
+            Some((parent, None)) => {
+                self.clean.get_or_insert((*parent, via));
+            }
+            Some((parent, Some(fail))) => {
+                self.violated.get_or_insert_with(|| FoundViol::Here { parent: *parent, via, fail: fail.clone() });
+            }
+            None => {}
+        }
+        if let Some((parent, _)) = step.violated {
+            self.violated.get_or_insert_with(|| FoundViol::Inherited { parent: parent.clone(), via });
+        }
+    }
+}
+
+impl<St> Tmp<St> {
+    /// Keeps the first clean and the first violating witness over all steps
+    fn reach(&mut self, slot: u32, step: &ReachStep<'_>) {
+        step.merge_into(&mut self.failures);
+        match &step.clean {
+            Some((parent, None)) => {
+                self.clean.get_or_insert((*parent, slot));
+            }
+            Some((parent, Some(fail))) => {
+                self.violated.get_or_insert_with(|| TmpViol::Here { parent: *parent, slot, fail: fail.clone() });
+            }
+            None => {}
+        }
+        if let Some((parent, _)) = step.violated {
+            self.violated.get_or_insert_with(|| TmpViol::Inherited { parent: parent.clone(), slot });
+        }
+    }
+}
+
 /// A state a diagnosis walk reached: a node already kept, or a hidden state the walk holds
 #[derive(Clone, Copy, Debug)]
 enum Ref {
@@ -917,33 +977,16 @@ impl Engine<'_> {
                     if !matches_obs && !need_hidden {
                         continue;
                     }
-                    let step_fail = if clean_ref.is_some() { self.check_step(&s, &t, level, step_bits)? } else { None };
+                    let step = ReachStep {
+                        clean: match clean_ref {
+                            Some(parent) => Some((parent, self.check_step(&s, &t, level, step_bits)?)),
+                            None => None,
+                        },
+                        violated: viol_src.as_ref(),
+                    };
                     if matches_obs {
                         let idx = ensure_found(&mut found, &mut found_at, t.clone(), next_level)?;
-                        // the source's failures come before this step's, as on the interpreter
-                        if let Some((_, ref v_fails)) = viol_src {
-                            merge_failures(&mut found[idx].failures, v_fails);
-                        }
-                        if let Some(c_ref) = clean_ref {
-                            match &step_fail {
-                                None => {
-                                    if found[idx].clean.is_none() {
-                                        found[idx].clean = Some((c_ref, Via::Slot(k)));
-                                    }
-                                }
-                                Some(cf) => {
-                                    push_failure(&mut found[idx].failures, cf.kind, &cf.name);
-                                    if found[idx].violated.is_none() {
-                                        found[idx].violated = Some(FoundViol::Here { parent: c_ref, via: Via::Slot(k), fail: cf.clone() });
-                                    }
-                                }
-                            }
-                        }
-                        if let Some((ref v_ref, _)) = viol_src
-                            && found[idx].violated.is_none()
-                        {
-                            found[idx].violated = Some(FoundViol::Inherited { parent: v_ref.clone(), via: Via::Slot(k) });
-                        }
+                        found[idx].reach(k, &step);
                     }
                     if need_hidden {
                         let tk = key(ops, &t, next_level);
@@ -966,29 +1009,7 @@ impl Engine<'_> {
                             }
                         };
                         let slot_tmp = tmp[ti].as_mut().expect("streaming hidden state is populated");
-                        if let Some((_, ref v_fails)) = viol_src {
-                            merge_failures(&mut slot_tmp.failures, v_fails);
-                        }
-                        if let Some(c_ref) = clean_ref {
-                            match step_fail {
-                                None => {
-                                    if slot_tmp.clean.is_none() {
-                                        slot_tmp.clean = Some((c_ref, k));
-                                    }
-                                }
-                                Some(cf) => {
-                                    push_failure(&mut slot_tmp.failures, cf.kind, &cf.name);
-                                    if slot_tmp.violated.is_none() {
-                                        slot_tmp.violated = Some(TmpViol::Here { parent: c_ref, slot: k, fail: cf });
-                                    }
-                                }
-                            }
-                        }
-                        if let Some((ref v_ref, _)) = viol_src
-                            && slot_tmp.violated.is_none()
-                        {
-                            slot_tmp.violated = Some(TmpViol::Inherited { parent: v_ref.clone(), slot: k });
-                        }
+                        slot_tmp.reach(k, &step);
                     }
                 }
             }

@@ -214,18 +214,17 @@ impl<P: Spec> Search<'_, P> {
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
-        let can_fast_bitmap = bitmap::eligible(
-            matches!(route, Route::Parallel(_)),
-            self.table.bitmap().is_some(),
-            checks.plain,
-            self.live.is_none(),
-            self.full_states,
-            keep_all,
-            self.seen.checkpoint.is_some(),
-            dfid.is_some(),
-            sizes.is_some(),
-            self.storage,
-        );
+        // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
+        let can_fast_bitmap = matches!(route, Route::Parallel(_))
+            && self.table.bitmap().is_some()
+            && checks.plain
+            && self.live.is_none()
+            && !self.full_states
+            && !keep_all
+            && self.seen.checkpoint.is_none()
+            && dfid.is_none()
+            && sizes.is_none()
+            && bitmap::in_memory(self.storage);
         let mut fast_bitmap_tried = false;
         let start_expanded = self.seen.states.dropped();
         let mut expanded = start_expanded;
