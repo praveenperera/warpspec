@@ -448,7 +448,10 @@ impl Loader<'_> {
             .plan
             .replaced_outside_root()
             .map(|(n, m, w)| (n, m, self.written_ops[&w].ordinary))
-            .find(|&(_, _, by)| repeat_shows[by.index()])
+            .find(|&(_, _, by)| {
+                let startup = ops[by.index()].startup;
+                repeat_shows[by.index()] && (startup.keeps_value() || startup.keeps_domain())
+            })
         {
             return Err(unsupported(format!(
                 "the cfg replaces {name}, which {module} defines, by {}, which prints, sets TLC's registers, writes a file or reads one the spec may change, and which TLC computes once more at startup for {module}",

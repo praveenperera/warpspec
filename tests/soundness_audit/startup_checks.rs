@@ -550,6 +550,73 @@ fn a_replaced_definition_outside_the_root_that_shows_is_refused() {
     }
 }
 
+/// TLC computes only constant definitions at startup, so a replacement that reads a variable
+/// runs where the replaced name is used and nowhere else. `Init` and `Good` are written in `Z`,
+/// and each replacement prints once for the one initial state. A false ASSUME is reported
+/// before either runs (TLC 2026.11, exit 10)
+#[test]
+fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
+    let z =
+        "---- MODULE Z ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 5\nGood == x < 9\n====\n";
+    let tla =
+        |p: &str| format!("---- MODULE M ----\nEXTENDS TLC, Z\n{p}\nNext == UNCHANGED x\n====\n");
+    let init = "INIT Init\nNEXT Next\nCONSTANT Init <- P\n";
+    let scoped = "INIT Init\nNEXT Next\nCONSTANT Init <- [Z] P\n";
+    let good = "INIT Init\nNEXT Next\nINVARIANT Good\nCONSTANT Good <- P\n";
+    for (what, p, cfg, prints) in [
+        (
+            "Init prints",
+            r#"P == x = 1 /\ PrintT("p")"#,
+            init,
+            &["\"p\""][..],
+        ),
+        (
+            "[Z] Init prints",
+            r#"P == x = 1 /\ PrintT("p")"#,
+            scoped,
+            &["\"p\""],
+        ),
+        (
+            "Init sets a register",
+            r"P == x = 1 /\ TLCSet(1, 7)",
+            init,
+            &[],
+        ),
+        (
+            "Good prints",
+            r#"P == x < 7 /\ PrintT("p")"#,
+            good,
+            &["\"p\""],
+        ),
+    ] {
+        assert_tlc_or_stop_showing(
+            what,
+            &tla(p),
+            cfg,
+            &[("Z", z)],
+            Answer::Ok(1, 2),
+            Shown {
+                prints,
+                message: None,
+            },
+        );
+    }
+    assert_tlc_or_stop_showing(
+        "a false ASSUME",
+        &tla("ASSUME 1 = 2\nP == x = 1 /\\ PrintT(\"p\")"),
+        init,
+        &[("Z", z)],
+        Answer::Error {
+            exit: 10,
+            trace: &[],
+        },
+        Shown {
+            prints: &[],
+            message: Some("Assumption"),
+        },
+    );
+}
+
 /// TLC reads INIT and NEXT after startup has computed the constant definitions and after the
 /// INVARIANTs: it refuses an entry startup folded to a value ("cannot be a constant", exit
 /// 151, after startup's prints), but reads the written body of a definition a module-scoped
