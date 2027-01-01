@@ -100,7 +100,7 @@ impl Gate {
 }
 
 /// Workers a pool holds at most, as many as a gate counts
-const MOST: usize = Gate::INSIDE as usize;
+const MOST: NonZeroUsize = NonZeroUsize::new(Gate::INSIDE as usize).unwrap();
 
 /// The gate on its own pair of cache lines, as every waiting thread reads it
 #[repr(align(128))]
@@ -145,11 +145,11 @@ unsafe impl Send for Shared {}
 /// thread stack and allocator arena overhead
 pub(crate) struct Pool<'s, 'e> {
     scope: &'s Scope<'s, 'e>,
-    max_workers: usize,
+    /// The caller and the threads that may help it: what the search asked for, until a thread
+    /// cannot be spawned, and from then on those that were
+    workers: NonZeroUsize,
     shared: Arc<Shared>,
     threads: Vec<(ScopedJoinHandle<'s, ()>, Arc<Sleeper>)>,
-    /// Set once a thread spawn fails so later batches stop retrying
-    capped: bool,
     pub(super) dispatch: Dispatch,
 }
 
@@ -165,13 +165,13 @@ impl<'s, 'e> Pool<'s, 'e> {
             panic: Mutex::new(None),
             caller,
         });
-        Self { scope, max_workers: workers.get().min(MOST), shared, threads: Vec::new(), capped: false, dispatch: Dispatch::Serial }
+        Self { scope, workers: workers.min(MOST), shared, threads: Vec::new(), dispatch: Dispatch::Serial }
     }
 
-    /// Ensures at least `want` helper threads are running, bounded by `max_workers - 1`
+    /// Ensures at least `want` helper threads are running, or all there may be
     fn ensure_threads(&mut self, want: usize) {
-        let want = want.min(self.max_workers.saturating_sub(1));
-        if self.capped || self.threads.len() >= want {
+        let want = want.min(self.workers.get() - 1);
+        if self.threads.len() >= want {
             return;
         }
         self.threads.reserve(want - self.threads.len());
@@ -187,7 +187,7 @@ impl<'s, 'e> Pool<'s, 'e> {
                     }
                 });
             let Ok(handle) = started else {
-                self.capped = true;
+                self.workers = NonZeroUsize::MIN.saturating_add(self.threads.len());
                 break;
             };
             let own = Arc::new(Sleeper { asleep: AtomicBool::new(false), thread: handle.thread().clone() });
@@ -205,18 +205,14 @@ impl<'s, 'e> Pool<'s, 'e> {
 
     /// Workers available to run a piece of work, the caller included
     pub(crate) fn workers(&self) -> NonZeroUsize {
-        if self.capped {
-            NonZeroUsize::MIN.saturating_add(self.threads.len())
-        } else {
-            NonZeroUsize::new(self.max_workers).unwrap_or(NonZeroUsize::MIN)
-        }
+        self.workers
     }
 
     /// Runs `f` on the caller and on up to `most - 1` other workers, those that begin before the
     /// caller is done. So `f` has to take its work in parts until none is left, and may count on
     /// no worker but the caller. Returns once each that began is done, resuming a panic of any
     pub(crate) fn run(&mut self, most: usize, f: &(dyn Fn(WorkerId) + Sync)) {
-        let target = most.min(self.max_workers);
+        let target = most.min(self.workers.get());
         if target <= 1 {
             f(WorkerId::CALLER);
             return;
