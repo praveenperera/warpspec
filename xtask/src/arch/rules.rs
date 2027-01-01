@@ -1,0 +1,860 @@
+//! The typed rule tables. A rule changes here, and the checks beside this module read it
+
+use std::path::Path;
+
+/// The manifests whose packages make up the dependency graph: the workspace and the host
+/// crate it excludes, which `warpspec check` builds against each generated model
+pub const MANIFESTS: &[&str] = &["Cargo.toml", "crates/host/Cargo.toml"];
+
+/// Production dependencies a crate must not have, directly or through other crates
+#[derive(Clone, Copy, Debug)]
+pub struct ForbiddenEdges {
+    /// The crate the rule constrains
+    pub from: &'static str,
+    /// The crates it must not reach
+    pub to: &'static [&'static str],
+}
+
+/// The layering below the compiler: values, then resolution, then the interpreter and LIR,
+/// none of which may reach the generator or a backend
+pub const FORBIDDEN_EDGES: &[ForbiddenEdges] = &[
+    ForbiddenEdges {
+        from: "warpspec-gen",
+        to: &["warpspec-tlc-value"],
+    },
+    ForbiddenEdges {
+        from: "warpspec-value",
+        to: &[
+            "warpspec-intern",
+            "warpspec-tlc-value",
+            "warpspec-gen",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-sema",
+            "warpspec-host",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-sema",
+        to: &[
+            "warpspec-tlc-value",
+            "warpspec-gen",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-interp",
+        to: &[
+            "warpspec-gen",
+            "warpspec-lir",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-lir",
+        to: &[
+            "warpspec-gen",
+            "warpspec-interp",
+            "warpspec-cranelift",
+            "warpspec-ptx",
+        ],
+    },
+    ForbiddenEdges {
+        from: "warpspec-intern",
+        to: &["warpspec-gen", "warpspec-interp", "warpspec-tlc-value"],
+    },
+    ForbiddenEdges {
+        from: "warpspec-tlc-value",
+        to: &[
+            "warpspec-interp",
+            "warpspec-gen",
+            "warpspec-lir",
+            "warpspec-host",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gpu",
+            "warpspec-metal",
+            "warpspec-ptx",
+        ],
+    },
+    // the finalization schedule and the other shared encodings are a leaf every engine reads
+    ForbiddenEdges {
+        from: "warpspec-abi",
+        to: &[
+            "warpspec",
+            "warpspec-cachefile",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gen",
+            "warpspec-gpu",
+            "warpspec-host",
+            "warpspec-intern",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-metal",
+            "warpspec-modules",
+            "warpspec-pcal",
+            "warpspec-ptx",
+            "warpspec-sema",
+            "warpspec-store",
+            "warpspec-syntax",
+            "warpspec-tableau",
+            "warpspec-tlc-value",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+    },
+];
+
+/// A direct normal dependency a crate must have
+#[derive(Clone, Copy, Debug)]
+pub struct RequiredEdge {
+    /// The crate that needs the dependency
+    pub from: &'static str,
+    /// The crate it must depend on
+    pub to: &'static str,
+    /// Why, for the report
+    pub why: &'static str,
+}
+
+/// Edges that keep one owner for a job
+pub const REQUIRED_EDGES: &[RequiredEdge] = &[RequiredEdge {
+    from: "warpspec-intern",
+    to: "warpspec-value",
+    why: "the arena stores warpspec-value's values and leaves TLC order, operations and \
+          formatting to it, so value semantics have one owner",
+}];
+
+/// A module whose job moved to another owner
+#[derive(Clone, Copy, Debug)]
+pub struct RetiredModule {
+    /// The crate's directory, relative to the checkout
+    pub crate_dir: &'static str,
+    /// The module's name at the crate root
+    pub module: &'static str,
+    /// Who owns the job now, for the report
+    pub owner: &'static str,
+}
+
+pub(super) const fn retired_gen(module: &'static str) -> RetiredModule {
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module,
+        owner: "use the verified compiler pipeline instead",
+    }
+}
+
+/// Modules that must stay deleted
+pub const RETIRED_MODULES: &[RetiredModule] = &[
+    retired_gen("act"),
+    retired_gen("alias"),
+    retired_gen("bundled"),
+    retired_gen("catalog"),
+    retired_gen("cbor"),
+    retired_gen("cfg"),
+    retired_gen("compile"),
+    retired_gen("const_eval"),
+    retired_gen("ctx"),
+    retired_gen("direct_lir"),
+    retired_gen("explain"),
+    retired_gen("fp64"),
+    retired_gen("frontend"),
+    retired_gen("gpu"),
+    retired_gen("layout"),
+    retired_gen("level"),
+    retired_gen("liveness"),
+    retired_gen("locate"),
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "main",
+        owner: "the standalone warpspec-gen CLI was retired; use the warpspec CLI and verified \
+                compiler pipeline instead",
+    },
+    retired_gen("meta"),
+    retired_gen("model"),
+    retired_gen("plan"),
+    retired_gen("possible"),
+    retired_gen("postcondition"),
+    retired_gen("rt"),
+    retired_gen("shadow"),
+    retired_gen("stage"),
+    retired_gen("startup"),
+    retired_gen("subst"),
+    retired_gen("sym"),
+    retired_gen("text"),
+    retired_gen("ty"),
+    retired_gen("univ"),
+    retired_gen("view"),
+    RetiredModule {
+        crate_dir: "crates/gen",
+        module: "emit",
+        owner: "Rust emission belongs to warpspec-lir's rust_emit, the one lowering every \
+                compiled backend shares",
+    },
+    RetiredModule {
+        crate_dir: "crates/intern",
+        module: "order",
+        owner: "TLC value order belongs to warpspec-value",
+    },
+    RetiredModule {
+        crate_dir: "crates/intern",
+        module: "ops",
+        owner: "TLC value operations belong to warpspec-value",
+    },
+    RetiredModule {
+        crate_dir: "crates/intern",
+        module: "fmt",
+        owner: "TLC value formatting belongs to warpspec-value",
+    },
+    RetiredModule {
+        crate_dir: ".",
+        module: "zero_rustc",
+        owner: "compiled CPU models run through src/runner, in process by the JIT or as a \
+                standalone rustc runner, and settle through the host's claim search and the \
+                reference machine",
+    },
+    RetiredModule {
+        crate_dir: "crates/interp",
+        module: "ir",
+        owner: "the interpreter evaluates warpspec-sema's resolved HIR, the one name \
+                resolution every engine shares",
+    },
+];
+
+/// The compiled backends, which run what `warpspec-lir` lowers and never walk a model's
+/// slots themselves
+pub const BACKEND_CRATES: &[&str] = &[
+    "crates/cranelift",
+    "crates/cuda",
+    "crates/gpu",
+    "crates/metal",
+    "crates/ptx",
+];
+
+/// The per-slot functions of a lowered model, which only the traced lowering in
+/// `warpspec-lir` drives one by one; a backend's search runs the whole `successors`, so a
+/// backend's production code never names one
+pub const SLOT_FUNCTIONS: &[&str] = &["build", "cursor_done", "enabled", "fault", "pruned"];
+
+/// The names that decode `build`'s packed `(count << 2) | outcome` result
+pub const BUILD_DECODERS: &[&str] = &["COUNT_SHIFT", "OUTCOME_MASK", "PACKING", "build_raw_count"];
+
+/// The generator's sources, scanned for [`Legacy`] mechanisms
+pub const GEN_SRC: &str = "crates/gen/src";
+
+/// Compiler pipeline stages under `crates/gen/src/pipeline/` that sit before `pipeline::lower`
+/// and must not import or reference it
+pub const PRE_LOWER_STAGES: &[&str] = &["analysis", "schema", "specialize"];
+
+/// The lattices that tried to track TLC's Java heap history inside the stager. `OrderLog` is
+/// the retired warpspec-value journal; warpspec-tlc-value's order module keeps a crate-private
+/// one of that name, which the generator cannot name
+pub const HEAP_LATTICES: &[&str] = &[
+    "warpspec_tlc_value",
+    "DeepFingerprint",
+    "JavaSetCache",
+    "RetainedSetClass",
+    "CacheHistory",
+    "EvalHistory",
+    "HeapHistory",
+    "NormHistory",
+    "NormalizationHistory",
+    "AssignedSet",
+    "GlobalNorm",
+    "LocalNorm",
+    "NormStatus",
+    "OrderLog",
+    "OriginTree",
+    "VarSetRep",
+    "ViewNorm",
+];
+
+/// A mechanism of the old one-pass stager that must not come back to the generator
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Legacy {
+    /// `temp::refs` and the other `temp` helpers that find temps by scanning code text
+    CodeTextScan,
+    /// `ExprKind::Runtime`, an expression that carries its Rust text
+    RuntimeRustText,
+    /// `StoredSets`, the table counterexample traces replay sets from
+    StoredSets,
+    /// `Feedback`, the side channel that reruns staging with what the last run learned
+    FeedbackRetry,
+    /// One of [`HEAP_LATTICES`]
+    HeapLattice(&'static str),
+    /// `thread_local!` state
+    ThreadLocal,
+    /// A compiled model or slot type that holds a staging context
+    ContextInModel,
+}
+
+impl Legacy {
+    /// What the mechanism is and what replaced it
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Legacy::CodeTextScan => {
+                "temps found by scanning code text; staged code names temps through typed IR"
+            }
+            Legacy::RuntimeRustText => {
+                "Rust text inside a staged expression; lowering owns every emitted form"
+            }
+            Legacy::StoredSets => {
+                "a stored-set table traces replay from; traces replay through the interpreter"
+            }
+            Legacy::FeedbackRetry => {
+                "a side channel that reruns staging; layout is a fixpoint computed once"
+            }
+            Legacy::HeapLattice(_) => {
+                "TLC's Java heap history tracked in the compiler; identity-sensitive checks \
+                 decline to the interpreter"
+            }
+            Legacy::ThreadLocal => "ambient state; pass its owner explicitly",
+            Legacy::ContextInModel => {
+                "a staging context inside a compiled model; lowering reads typed IR only"
+            }
+        }
+    }
+}
+
+/// The binaries of this checkout that integration tests run
+pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
+
+/// A way an integration test goes on without the binary it is meant to run
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OptionalBinary {
+    /// `CARGO_BIN_EXE_*` read by anything but `env!`
+    RuntimeVariable,
+    /// One of [`TEST_BINARIES`] looked up in a `release` or `debug` build directory
+    BuildDirectory,
+    /// A helper that names one of [`TEST_BINARIES`] and returns an `Option`
+    OptionalHelper,
+    /// A test that returns when one of [`TEST_BINARIES`] is missing
+    SkippedTest,
+}
+
+impl OptionalBinary {
+    /// What the lookup is and what replaces it
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            OptionalBinary::RuntimeVariable => {
+                "reads the binary's path at run time, where it can be unset; name it with \
+                 `env!(\"CARGO_BIN_EXE_..\")` in a test of the package that builds it"
+            }
+            OptionalBinary::BuildDirectory => {
+                "looks for the binary in a build directory, which can hold none or a stale \
+                 one; name it with `env!(\"CARGO_BIN_EXE_..\")` in a test of the package that \
+                 builds it"
+            }
+            OptionalBinary::OptionalHelper => {
+                "returns the binary as an `Option`, so a caller can skip its checks; return \
+                 the path `env!(\"CARGO_BIN_EXE_..\")` names"
+            }
+            OptionalBinary::SkippedTest => {
+                "returns early without the binary, so the test passes having checked nothing; \
+                 run the path `env!(\"CARGO_BIN_EXE_..\")` names and fail if it does not start"
+            }
+        }
+    }
+}
+
+/// Which sources a [`SingleOwner`] rule reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// The CLI's `src` and every `crates/*/src`
+    Workspace,
+    /// One crate's `src`, by the crate's directory relative to the checkout (`.` for the CLI)
+    Crate(&'static str),
+}
+
+/// A token shape a [`SingleOwner`] rule looks for in production code
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    /// A decision type definition, excluding imports and variant uses
+    Enum(&'static str),
+    /// A function or method definition, excluding calls
+    Function(&'static str),
+    /// The identifier, as code rather than a literal or comment
+    Ident(&'static str),
+    /// `a::b`, including `a::{.., b, ..}` in a use tree
+    Path(&'static str, &'static str),
+    /// `a::` followed by any name
+    PathFrom(&'static str),
+    /// A read of field `field` on `base` (`base.field`), unless only one of the `presence`
+    /// methods is called on it, which asks whether it is there without reading it
+    Field {
+        /// The value the field is read from, by its last name
+        base: &'static str,
+        /// The field
+        field: &'static str,
+        /// Methods that only test presence
+        presence: &'static [&'static str],
+    },
+    /// A call of one of `methods` on `receiver` (`receiver.method(`)
+    Method {
+        /// The receiver, by its last name
+        receiver: &'static str,
+        /// The methods
+        methods: &'static [&'static str],
+    },
+    /// A collection length installed as the global distinct count
+    DistinctFromLength,
+    /// A call of the macro `name!`
+    Macro(&'static str),
+}
+
+/// A job exactly one module does, so a second owner cannot drift from it: no production
+/// file in `scope` but the `owners` may match any of `patterns`
+#[derive(Clone, Copy, Debug)]
+pub struct SingleOwner {
+    /// The job, for the report
+    pub job: &'static str,
+    /// The sources the rule reads
+    pub scope: Scope,
+    /// The files that own the job, relative to the checkout
+    pub owners: &'static [&'static str],
+    /// What doing the job looks like
+    pub patterns: &'static [Pattern],
+    /// Why the owner alone does it
+    pub why: &'static str,
+}
+
+/// The jobs one module owns
+pub const SINGLE_OWNERS: &[SingleOwner] = &[
+    SingleOwner {
+        job: "completion",
+        scope: Scope::Crate("xtask"),
+        owners: &["xtask/src/completion.rs"],
+        patterns: &[
+            Pattern::Enum("Completion"),
+            Pattern::Enum("Cause"),
+            Pattern::Function("coverage"),
+            Pattern::Function("compare_completion"),
+        ],
+        why: "compare forced search receipts through bench::cli::completion",
+    },
+    SingleOwner {
+        job: "ordered-event",
+        scope: Scope::Workspace,
+        owners: &["crates/abi/src/trace_recovery.rs"],
+        patterns: &[
+            Pattern::Path("TracedBuild", "from_wire"),
+            Pattern::Function("of_event"),
+            Pattern::Function("decode_ordered_event"),
+        ],
+        why: "decode ordered builds through BuildOutcome::of_event",
+    },
+    SingleOwner {
+        job: "record-order",
+        scope: Scope::Workspace,
+        owners: &["crates/tlc-value/src/order.rs"],
+        patterns: &[
+            Pattern::Path("Order", "Written"),
+            Pattern::Ident("NormFlag"),
+            Pattern::Ident("mark_normalized"),
+        ],
+        why: "TLC's mutable normalization flag and the order a list was built in belong to \
+              warpspec-tlc-value's order module; everything else asks it through its methods",
+    },
+    SingleOwner {
+        job: "state-settle",
+        scope: Scope::Workspace,
+        owners: &[
+            "crates/interp/src/fingerprint.rs",
+            "crates/tlc-value/src/order.rs",
+        ],
+        patterns: &[
+            Pattern::Path("order", "settle"),
+            Pattern::Path("order", "settle_listed"),
+        ],
+        why: "the interpreter's fingerprint module alone settles the states TLC keeps, as \
+              TLCStateMut.fingerPrint does; the order module defines settling",
+    },
+    SingleOwner {
+        job: "view-keys",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/fingerprint.rs"],
+        patterns: &[Pattern::Field {
+            base: "plan",
+            field: "view",
+            presence: &["is_some", "is_none"],
+        }],
+        why: "the fingerprint module alone evaluates the VIEW for a state's key; elsewhere \
+              only whether there is a VIEW may be asked",
+    },
+    SingleOwner {
+        job: "finalizer-call",
+        scope: Scope::Crate("crates/interp"),
+        owners: &[
+            "crates/interp/src/eval/call.rs",
+            "crates/interp/src/eval/node.rs",
+            "crates/interp/src/eval/startup.rs",
+            "crates/interp/src/finalize.rs",
+        ],
+        patterns: &[Pattern::Ident("call_global")],
+        why: "the evaluator calls definitions, and the finalizer alone calls the ALIAS and \
+              POSTCONDITION definitions, when and where TLC's executor does",
+    },
+    SingleOwner {
+        job: "finalizer-names",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/finalize.rs"],
+        patterns: &[
+            Pattern::Field {
+                base: "plan",
+                field: "alias",
+                presence: &["is_some", "is_none"],
+            },
+            Pattern::Field {
+                base: "plan",
+                field: "postconditions",
+                presence: &["is_empty"],
+            },
+        ],
+        why: "the finalizer alone resolves the cfg's ALIAS and POSTCONDITION names, lazily as \
+              TLC does; elsewhere only whether the cfg names any may be asked",
+    },
+    SingleOwner {
+        job: "print-order",
+        scope: Scope::Crate("."),
+        owners: &["src/report/transcript.rs"],
+        patterns: &[Pattern::Method {
+            receiver: "prints",
+            methods: &[
+                "append",
+                "drain",
+                "extend",
+                "insert",
+                "retain",
+                "splice",
+                "split_off",
+                "truncate",
+            ],
+        }],
+        why: "the transcript places every print by its phase and TLC's output events; the CLI never \
+              splices print lists to reorder them",
+    },
+    SingleOwner {
+        job: "active-level",
+        scope: Scope::Crate("crates/interp"),
+        owners: &["crates/interp/src/eval/levels.rs"],
+        patterns: &[
+            Pattern::Method {
+                receiver: "level",
+                methods: &["set", "replace", "take", "update"],
+            },
+            Pattern::Method {
+                receiver: "next_level",
+                methods: &["set", "replace", "take", "update"],
+            },
+            Pattern::Method {
+                receiver: "levels",
+                methods: &["set", "replace", "take", "update"],
+            },
+        ],
+        why: "evaluator scopes restore both levels together on every exit",
+    },
+    SingleOwner {
+        job: "global-distinct",
+        scope: Scope::Crate("crates/interp"),
+        owners: &[],
+        patterns: &[Pattern::DistinctFromLength],
+        why: "a replay retains only local nodes; global totals come from admissions or a checked claim",
+    },
+    SingleOwner {
+        job: "host-access",
+        scope: Scope::Crate("crates/interp"),
+        owners: &[
+            "crates/interp/src/host.rs",
+            "crates/interp/src/load/modules.rs",
+            "crates/interp/src/diag.rs",
+        ],
+        patterns: &[
+            Pattern::Path("std", "env"),
+            Pattern::Path("std", "fs"),
+            Pattern::Path("std", "net"),
+            Pattern::Path("std", "process"),
+            Pattern::PathFrom("fs"),
+            Pattern::Path("env", "args"),
+            Pattern::Path("env", "current_dir"),
+            Pattern::Path("env", "remove_var"),
+            Pattern::Path("env", "set_var"),
+            Pattern::Path("env", "var"),
+            Pattern::Path("env", "var_os"),
+            Pattern::Path("env", "vars"),
+            Pattern::Path("File", "create"),
+            Pattern::Path("File", "open"),
+            Pattern::Ident("OpenOptions"),
+            Pattern::Path("Command", "new"),
+            Pattern::Path("io", "stderr"),
+            Pattern::Path("io", "stdin"),
+            Pattern::Path("io", "stdout"),
+            Pattern::Macro("dbg"),
+            Pattern::Macro("eprint"),
+            Pattern::Macro("eprintln"),
+            Pattern::Macro("print"),
+            Pattern::Macro("println"),
+        ],
+        why: "every read or change of the host goes through the host adapter, which only a \
+              live authority reaches, so a machine with no host cannot reach one; load/modules.rs \
+              reads the spec and cfg before any evaluation, and diag.rs writes the dump its \
+              caller asks for",
+    },
+    SingleOwner {
+        job: "cpu-claim-search",
+        scope: Scope::Crate("."),
+        owners: &["src/runner/native.rs"],
+        patterns: &[
+            Pattern::Ident("claim_alone"),
+            Pattern::Ident("install_with"),
+        ],
+        why: "the host's claim search is the one search a compiled CPU model runs, and the \
+              native runner alone starts it; the CLI never searches a model itself",
+    },
+    SingleOwner {
+        job: "cpu-successors",
+        scope: Scope::Crate("."),
+        owners: &["src/runner/jit.rs"],
+        patterns: &[
+            Pattern::Ident("successors"),
+            Pattern::Ident("successors_batch"),
+            Pattern::Method {
+                receiver: "traced",
+                methods: &["walk"],
+            },
+        ],
+        why: "the JIT's model table alone hands a compiled model's successors and ordered \
+              walk to the host's search; a CLI loop over successors would be a second search",
+    },
+    SingleOwner {
+        job: "runner-result",
+        scope: Scope::Crate("."),
+        owners: &["src/runner.rs"],
+        patterns: &[
+            Pattern::Path("ExitClaim", "decode"),
+            Pattern::Path("HostExit", "admit"),
+            Pattern::Ident("EXIT_REQUEST_ENV"),
+            Pattern::Ident("split_whitespace"),
+            Pattern::Path("str", "parse"),
+        ],
+        why: "a runner answers only with the claim envelope the runner module decodes against \
+              its request; the CLI never reads a runner's output as numbers or text",
+    },
+    SingleOwner {
+        job: "cpu-slot-walk",
+        scope: Scope::Crate("."),
+        owners: &[],
+        patterns: &[
+            Pattern::Ident("cursor_done"),
+            Pattern::Ident("COUNT_SHIFT"),
+            Pattern::Ident("OUTCOME_MASK"),
+            Pattern::Ident("PACKING"),
+            Pattern::Ident("build_raw_count"),
+        ],
+        why: "the CPU runners consume the ordered trace walk warpspec-lir lowers once; the CLI \
+              never drives a model's slots or decodes build's packed result",
+    },
+];
+
+/// The crates whose every `pub fn` production code must reach, by directory
+///
+/// The compiler reports an unused private function but not an unused public one
+pub const REACHABLE_CRATES: &[&str] = &["crates/abi", "crates/tlc-value"];
+
+/// A `pub fn` of a crate in [`REACHABLE_CRATES`] kept only for another crate's tests or proofs
+pub struct TestHelper {
+    /// The function as the rule names it, `name` or `Type::name`
+    pub function: &'static str,
+    /// A test or proof that uses it. The entry fails once this file stops naming the function,
+    /// production reaches the function, or the function is gone
+    pub used_by: &'static str,
+}
+
+/// The reference decoder of a packed `build` result, which backend tests and proofs compare
+/// generated code with, a predicate a host test applies to reported records, and the small caps
+/// and readings of the memory gate, which the interpreter's tests check its graph charges by
+pub const TEST_HELPERS: &[TestHelper] = &[
+    TestHelper {
+        function: "decode_build",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "DecodedBuild::stops_search",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "DecodedBuild::overflow_site",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "saturating_copies_add",
+        used_by: "crates/ptx/src/tests/trace_sim.rs",
+    },
+    TestHelper {
+        function: "build_is_fork_overflow",
+        used_by: "crates/lir/tests/build_api.rs",
+    },
+    TestHelper {
+        function: "PropertyStatus::placed_failure",
+        used_by: "crates/host/src/generated.rs",
+    },
+    TestHelper {
+        function: "Gate::with_byte_cap",
+        used_by: "crates/interp/src/live/graph.rs",
+    },
+    TestHelper {
+        function: "Gate::readings",
+        used_by: "crates/interp/src/live/graph.rs",
+    },
+    TestHelper {
+        function: "Gate::tracked_bytes",
+        used_by: "crates/interp/src/live/graph.rs",
+    },
+];
+
+// Direct normal edges, including target-specific and optional dependencies.
+// No crate may take a workspace build dependency.
+pub(super) const LAYERS: &[(&str, &[&str])] = &[
+    (
+        "warpspec",
+        &[
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gen",
+            "warpspec-gpu",
+            "warpspec-host",
+            "warpspec-intern",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-metal",
+            "warpspec-modules",
+            "warpspec-pcal",
+            "warpspec-store",
+            "warpspec-syntax",
+            "warpspec-tableau",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+    ),
+    ("warpspec-abi", &[]),
+    ("warpspec-cachefile", &[]),
+    (
+        "warpspec-cranelift",
+        &["warpspec-abi", "warpspec-intern", "warpspec-lir"],
+    ),
+    (
+        "warpspec-cuda",
+        &[
+            "warpspec-cachefile",
+            "warpspec-gpu",
+            "warpspec-lir",
+            "warpspec-ptx",
+            "warpspec-store",
+            "warpspec-trace",
+        ],
+    ),
+    (
+        "warpspec-gen",
+        &[
+            "warpspec-abi",
+            "warpspec-intern",
+            "warpspec-lir",
+            "warpspec-sema",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+    ),
+    (
+        "warpspec-gpu",
+        &[
+            "warpspec-abi",
+            "warpspec-lir",
+            "warpspec-store",
+            "warpspec-trace",
+        ],
+    ),
+    (
+        "warpspec-host",
+        &[
+            "warpspec-abi",
+            "warpspec-intern",
+            "warpspec-store",
+            "warpspec-tableau",
+            "warpspec-trace",
+        ],
+    ),
+    ("warpspec-intern", &["warpspec-value"]),
+    (
+        "warpspec-interp",
+        &[
+            "warpspec-abi",
+            "warpspec-modules",
+            "warpspec-sema",
+            "warpspec-syntax",
+            "warpspec-tableau",
+            "warpspec-tlc-value",
+            "warpspec-value",
+        ],
+    ),
+    ("warpspec-lir", &["warpspec-abi", "warpspec-trace"]),
+    (
+        "warpspec-metal",
+        &[
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-gpu",
+            "warpspec-lir",
+            "warpspec-store",
+            "warpspec-trace",
+        ],
+    ),
+    ("warpspec-modules", &["warpspec-syntax"]),
+    ("warpspec-pcal", &[]),
+    ("warpspec-ptx", &["warpspec-abi", "warpspec-lir"]),
+    (
+        "warpspec-sema",
+        &[
+            "warpspec-abi",
+            "warpspec-modules",
+            "warpspec-syntax",
+            "warpspec-value",
+        ],
+    ),
+    ("warpspec-store", &[]),
+    ("warpspec-syntax", &[]),
+    ("warpspec-tableau", &["warpspec-sema"]),
+    (
+        "warpspec-tlc-value",
+        &["warpspec-modules", "warpspec-sema", "warpspec-value"],
+    ),
+    ("warpspec-trace", &["warpspec-abi"]),
+    ("warpspec-value", &[]),
+];
+
+pub(super) const COMPLETION_DECISIONS: &[&str] = &["Completion", "Cause", "Change"];
+
+pub(super) const REPORT_DECISIONS: &[&str] = &["Verdict", "ContinueFailure", "ContinueKind"];
+
+/// Register decision surfaces by owner. Host search has a different Cause,
+/// and a replay equality test does not select a verdict or a failure order.
+pub(super) fn decision_names(path: &Path) -> &'static [&'static str] {
+    if path.starts_with("xtask/src") {
+        COMPLETION_DECISIONS
+    } else if path.starts_with("src/report")
+        || path == Path::new("src/report.rs")
+        || path == Path::new("crates/interp/src/finalize.rs")
+        || path == Path::new("crates/interp/src/check/verdict.rs")
+        || path == Path::new("crates/interp/src/check/failure.rs")
+    {
+        REPORT_DECISIONS
+    } else {
+        &[]
+    }
+}

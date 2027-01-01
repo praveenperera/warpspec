@@ -29,7 +29,7 @@ Run these commands from the checkout root.
 | `cargo fetch-corpus` | Fetch the pinned Examples, CommunityModules and TLAPM checkouts. |
 | `cargo xtask check-sweep WARPSPEC [FLAGS...]` | Compare each regression model with TLC and report GPU blockers. A documented TLC soundness bug (`soundResult` in the manifest) must report its sound verdict and TLC's counts; TLC's known-wrong verdict fails. Use `--cpu` for a CPU run. |
 | `cargo xtask check-internal-ids` | Check tracked files. Use `--commit-range BASE..HEAD` for commits or `--check-env LABEL VARIABLE` for a title. |
-| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, and ownership of slot walks and ordered event decoding. The rules live in `xtask/src/arch.rs`. |
+| `cargo xtask check-arch` | Check the allowed direct normal and build dependencies for each workspace and host crate, forbidden dependency paths, required edges, retired modules, compiler heap history, and ownership of slot walks and ordered event decoding. The rules live in `xtask/src/arch/rules.rs`. |
 | `cargo xtask homebrew TAG [SHA256SUMS.txt]` | Write the formula to standard output. Without a file, download checksums from the release. |
 | `cargo xtask pcal-regen [JAR]` | Rebuild the PlusCal translation fixtures. |
 | `cargo xtask pcal-oracle SPEC OUTPUT` | Write the explode fixture from a copy of the input. Set `FORCE_OMIT_PC=1` for the omitted program counter. |
