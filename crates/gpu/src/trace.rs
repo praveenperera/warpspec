@@ -17,7 +17,7 @@ use warpspec_trace::search::RecoveryCounts;
 use warpspec_trace::twopass::{
     Counted, Emitted, NO_SITE, NO_SLOT, Offsets, OrderedOffsets, SATURATED,
 };
-use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States, trapped};
+use warpspec_trace::{Build, Candidate, Expand, Expansion, Row, States, row};
 
 /// Maximum states one trace expansion takes.
 pub const MAX_RUN: usize = 1 << 18;
@@ -43,7 +43,7 @@ impl TraceCounts {
             return false;
         }
         let generated = self.generated[i] as usize;
-        let cut = row.len() < generated && row.last().is_some_and(ends_the_search);
+        let cut = row.len() < generated && row.last().is_some_and(Build::ends_row);
         if row.len() != generated && !cut {
             return false;
         }
@@ -100,21 +100,6 @@ impl TraceCounts {
             .and_then(|k| k.checked_add((self.npruned[i] as usize).checked_sub(failed_prunes)?));
         hidden.is_some_and(|n| cut || n <= forks)
             && (unread || failure.unwrap_or((NO_SLOT, NO_SITE)) == (self.over[i], self.site[i]))
-    }
-}
-
-/// Whether a serial search stops at `b` whatever states it has met, so nothing after it is
-/// ever read. A failed check on a kept or pruned successor stops only some searches
-fn ends_the_search(b: &Build) -> bool {
-    match b.result {
-        Candidate::Overflow { .. }
-        | Candidate::Fault { .. }
-        | Candidate::BeforeInsertion { .. }
-        | Candidate::Trapped(_) => true,
-        Candidate::Intermediate
-        | Candidate::Kept { .. }
-        | Candidate::Pruned { .. }
-        | Candidate::Incomplete(_) => false,
     }
 }
 
@@ -327,7 +312,7 @@ impl OrderedRecords {
                 Err(_) if !rows.is_empty() => break,
                 Err(e) => return Err(e),
             };
-            let stops = row.last().is_some_and(ends_the_search);
+            let stops = row.last().is_some_and(Build::ends_row);
             rows.push(row);
             if stops {
                 break;
@@ -372,8 +357,8 @@ impl OrderedRecords {
         cursor_words: usize,
     ) -> Result<Row, OrderedRecordError> {
         let first = records.start;
-        let mut out: Row = Vec::with_capacity(records.len());
-        for at in records {
+
+        row::decode_ordered(records, |at, previous| {
             let cursor = self.cursor[at * cursor_words..(at + 1) * cursor_words].to_vec();
             let (slot, copy) = (self.slot[at], self.copy[at]);
             // copies of one build are consecutive, numbered from 0, from the same cursor
@@ -382,7 +367,7 @@ impl OrderedRecords {
                 self.slot[before] == slot
                     && self.copy[before].checked_add(1) == Some(copy)
                     && self.outcome[before] == self.outcome[at]
-                    && out.last().is_some_and(|b: &Build| b.cursor == cursor)
+                    && previous.is_some_and(|b| b.cursor == cursor)
             };
             if copy != 0 && !follows {
                 return Err(OrderedRecordError::Copy { at });
@@ -392,12 +377,7 @@ impl OrderedRecords {
                 .ok_or(OrderedRecordError::Outcome { at })?;
             let result = match outcome {
                 Outcome::Intermediate => Candidate::Intermediate,
-                Outcome::Kept if trapped(self.inv[at]) => Candidate::Trapped(state),
-                Outcome::Kept => Candidate::Kept {
-                    state,
-                    key: self.key[at].into(),
-                    code: self.inv[at],
-                },
+                Outcome::Kept => Candidate::evaluated(state, self.inv[at], || self.key[at].into()),
                 Outcome::Pruned { code } => Candidate::Pruned { state, code },
                 Outcome::Fork => Candidate::Overflow {
                     state: vec![None; words],
@@ -406,17 +386,13 @@ impl OrderedRecords {
                 },
                 Outcome::Failed { fault, site } => failed(at, fault, site, words)?,
             };
-            out.push(Build {
+            Ok(Build {
                 slot,
                 cursor,
                 copy,
                 result,
-            });
-            if out.last().is_some_and(ends_the_search) {
-                break;
-            }
-        }
-        Ok(out)
+            })
+        })
     }
 }
 
@@ -545,11 +521,6 @@ impl<D: TraceDevice> Tracer<D> {
                 )));
             }
         }
-        for ((&generated, &kept), &slot) in c.generated.iter().zip(&c.kids).zip(&c.over) {
-            self.recovery.maximum = self.recovery.maximum.max(generated);
-            self.recovery.pruned |= generated > kept;
-            self.recovery.failed |= slot != NO_SLOT;
-        }
         Ok((uploaded, c))
     }
     /// Build a tracer only after checking model eligibility and parsing the initial state tables
@@ -625,11 +596,11 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             if at as usize != roots.len() {
                 return Err(D::stopped_error("invalid Init ordinal".into()));
             }
-            roots.push(Candidate::Kept {
-                state: states.words[i * self.words..(i + 1) * self.words].to_vec(),
-                key: states.fingerprints[i],
-                code: states.codes[i],
-            });
+            roots.push(
+                states
+                    .initial(i, self.words)
+                    .ok_or(OrderedRecordError::Length)?,
+            );
         }
         Ok(Some(roots))
     }
@@ -658,14 +629,21 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 "ordered stream has the wrong number of rows".into(),
             ));
         }
-        for (i, row) in rows.iter().enumerate() {
-            if !c.agrees(i, row, self.flags) {
+        let mut prefix = Vec::with_capacity(rows.len());
+        for (i, row) in row::ordered_rows(rows, self.check_deadlock).enumerate() {
+            if !c.agrees(i, row.checked(), self.flags) {
                 return Err(D::stopped_error(
                     "ordered stream contradicts count pass".into(),
                 ));
             }
+            self.recovery.record(
+                c.generated[i],
+                c.kids[i],
+                !row.trapped() && c.over[i] != NO_SLOT,
+            );
+            prefix.push(row.into_builds());
         }
-        Ok(Some(rows))
+        Ok(Some(prefix))
     }
 
     fn recovery_counts(&self) -> Option<RecoveryCounts> {
@@ -725,8 +703,8 @@ impl<D: TraceDevice> Expand for Tracer<D> {
             e = self.dev.emit(&uploaded, &o, w, cw)?;
         }
         // Counted::expansion indexes every column using the count pass's offsets
-        if [e.kids.len(), e.kids.codes.len(), e.slots.len()] != [o.total_kids; 3]
-            || o.total_kids.checked_mul(w) != Some(e.kids.words.len())
+        if !e.kids.fits(o.total_kids, w)
+            || e.slots.len() != o.total_kids
             || [
                 e.pruned_codes.len(),
                 e.pruned_slots.len(),
@@ -738,7 +716,9 @@ impl<D: TraceDevice> Expand for Tracer<D> {
                 "trace emit length differs from count".into(),
             ));
         }
-        Ok(counted.expansion(&o, self.check_deadlock, cw, e))
+        let out = counted.expansion(&o, self.check_deadlock, cw, e);
+        counted.record_recovery(&out, &mut self.recovery);
+        Ok(out)
     }
 }
 
@@ -1618,5 +1598,349 @@ mod tests {
         ] {
             assert!(!damaged.is_unsupported(), "{damaged:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod permutations {
+    use super::*;
+    use warpspec_abi::{TracedBuild, search_counts::WorkerStop};
+    use warpspec_trace::{
+        Admission, End, OrderedEnd, Target, label, reconstruct, reconstruct_first_invariant,
+        reconstruct_ordered, search::Error,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Op {
+        Seen,
+        Fresh,
+        Violation,
+        Trap,
+        Goal,
+        Collision,
+        Deadlock,
+        Overflow,
+    }
+    use Op::*;
+
+    impl Op {
+        fn code(self) -> u32 {
+            match self {
+                Violation => 1,
+                Goal => 2,
+                Collision => 3,
+                Trap => warpspec_abi::INV_OVERFLOW,
+                _ => 0,
+            }
+        }
+
+        fn key(self, state: u64) -> u64 {
+            match self {
+                Seen | Collision | Trap => 0,
+                _ => state,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct Script {
+        parents: Vec<Vec<Op>>,
+        breaks: Vec<usize>,
+    }
+
+    impl Script {
+        fn run<'a>(&self, states: &'a [u64]) -> &'a [u64] {
+            let first = states[0] as usize;
+            let len = self
+                .breaks
+                .iter()
+                .find(|&&end| end > first)
+                .map_or(states.len(), |end| states.len().min(end - first));
+            &states[..len]
+        }
+
+        fn row(&self, parent: u64) -> &[Op] {
+            self.parents
+                .get(parent as usize)
+                .map_or(&[Seen], Vec::as_slice)
+        }
+    }
+
+    fn word(parent: u64, slot: usize) -> u64 {
+        10 + 4 * parent + slot as u64
+    }
+
+    impl Expand for Script {
+        type Error = OrderedRecordError;
+        fn words(&self) -> usize {
+            1
+        }
+        fn max_run(&self) -> usize {
+            4
+        }
+        fn action_ids(&self) -> &[u32] {
+            &[0, 1, 2, 3]
+        }
+        fn check_deadlock(&self) -> bool {
+            true
+        }
+        fn init_pruned(&self) -> &[u32] {
+            &[]
+        }
+        fn init(&mut self) -> Result<States, Self::Error> {
+            let mut roots = States::default();
+            for id in 0..self.parents.len() as u64 {
+                roots.push(&[id], id.into(), 0);
+            }
+            Ok(roots)
+        }
+        fn ordered_init(&mut self) -> Result<Option<Vec<Candidate>>, Self::Error> {
+            Ok(Some(
+                (0..self.parents.len() as u64)
+                    .map(|id| Candidate::Kept {
+                        state: vec![id],
+                        key: id.into(),
+                        code: 0,
+                    })
+                    .collect(),
+            ))
+        }
+        fn expand(&mut self, states: &[u64]) -> Result<Expansion, Self::Error> {
+            let mut out = Expansion::default();
+            for (i, &p) in self.run(states).iter().enumerate() {
+                let row = self.row(p);
+                let mut overflow = None;
+                for (slot, &op) in row.iter().enumerate() {
+                    if op == Overflow {
+                        overflow.get_or_insert(row::Overflow {
+                            slot: slot as u32,
+                            site: Some(5),
+                        });
+                    } else {
+                        let state = word(p, slot);
+                        out.push_kept(
+                            i as u32,
+                            slot as u32,
+                            &[state],
+                            op.key(state).into(),
+                            op.code(),
+                        );
+                    }
+                }
+                out.finish_parent(i, row.is_empty(), overflow);
+            }
+            Ok(out)
+        }
+        fn ordered_expand(&mut self, states: &[u64]) -> Result<Option<Vec<Row>>, Self::Error> {
+            let run = self.run(states);
+            let sizes = run
+                .iter()
+                .map(|&p| self.row(p).len() as u32)
+                .collect::<Vec<_>>();
+            let offsets = OrderedOffsets::new(&sizes, usize::MAX).unwrap();
+            let mut r = OrderedRecords::zeroed(offsets.total(), 1, 1);
+            let mut at = 0;
+            for &p in run {
+                for (slot, &op) in self.row(p).iter().enumerate() {
+                    r.slot[at] = slot as u32;
+                    r.words[at] = word(p, slot);
+                    if op == Overflow {
+                        r.outcome[at] = TracedBuild::Failed.as_wire();
+                        r.code[at] = FaultKind::EncodingLimit.to_code();
+                        r.site[at] = 5;
+                    } else {
+                        r.outcome[at] = TracedBuild::Kept.as_wire();
+                        r.inv[at] = op.code();
+                        r.key[at] = op.key(r.words[at]);
+                        r.site[at] = NO_SITE;
+                    }
+                    at += 1;
+                }
+            }
+            r.rows(&offsets, 1, 1).map(Some)
+        }
+    }
+
+    fn check(mut script: Script) {
+        let roots = script.parents.len() as u64;
+        let mut counts = WorkerStop {
+            initial: roots,
+            generated: roots,
+            distinct: roots,
+            queue: roots,
+            diameter: 1,
+        };
+        let mut lookups = Vec::new();
+        let mut stop = None;
+        'parents: for (i, row) in script.parents.iter().enumerate() {
+            counts.queue -= 1;
+            if row.is_empty() {
+                stop = Some((i, 0, Deadlock));
+                break;
+            }
+            for (slot, &op) in row.iter().enumerate() {
+                counts.generated += u64::from(op != Overflow);
+                match op {
+                    Seen | Collision => lookups.push((i, slot, Admission::Seen(0))),
+                    Fresh | Violation | Goal => {
+                        lookups.push((i, slot, Admission::New));
+                        counts.distinct += 1;
+                        counts.diameter = 2;
+                        counts.queue += u64::from(op == Fresh);
+                    }
+                    Trap | Overflow => {}
+                    Deadlock => unreachable!(),
+                }
+                if matches!(op, Violation | Goal | Trap | Overflow) {
+                    stop = Some((i, slot, op));
+                    break 'parents;
+                }
+            }
+        }
+        let ordered = reconstruct_ordered(&mut script, 100);
+        let Some((i, slot, op)) = stop else {
+            assert!(matches!(ordered, Err(Error::Unreached(n)) if n == counts.distinct));
+            assert!(
+                matches!(reconstruct_first_invariant(&mut script, &|_| true, 100),
+                Err(Error::Unreached(n)) if n == counts.distinct)
+            );
+            return;
+        };
+        let path = ordered.unwrap();
+        assert_eq!(path.counts, counts, "{script:?}");
+        assert_eq!(path.initial(), i);
+        assert_eq!(path.rows().len(), i + 1);
+        let got: Vec<_> = path
+            .rows()
+            .iter()
+            .flatten()
+            .filter_map(|e| match e.result {
+                Candidate::Kept { key, .. } => Some((e.parent as usize, e.slot as usize, key)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, lookups, "{script:?}");
+        let states = vec![vec![i as u64]];
+        if op == Deadlock {
+            assert_eq!(path.end, OrderedEnd::Deadlock);
+            assert!(path.steps().is_empty());
+        } else {
+            assert_eq!(path.end, OrderedEnd::Successor);
+            assert_eq!(path.steps(), [(i, slot)]);
+        }
+        let target = match op {
+            Deadlock => Target::Deadlock,
+            Overflow => {
+                assert!(matches!(
+                    path.edges().last().unwrap().result,
+                    Candidate::Overflow { site: 5, .. }
+                ));
+                Target::Overflow
+            }
+            Trap => {
+                assert_eq!(
+                    path.edges().last().unwrap().result,
+                    Candidate::Trapped(vec![word(i as u64, slot)])
+                );
+                for target in [
+                    Target::Deadlock,
+                    Target::Overflow,
+                    Target::Invariant(1),
+                    Target::Invariant(2),
+                ] {
+                    assert!(
+                        matches!(
+                            reconstruct(&mut script, target, 100),
+                            Err(Error::Evidence(_))
+                        ),
+                        "{script:?}"
+                    );
+                    if target != Target::Deadlock {
+                        assert!(matches!(
+                            label(&mut script, states.clone(), target),
+                            Err(Error::Evidence(_))
+                        ));
+                    }
+                }
+                return;
+            }
+            Violation | Goal => Target::Invariant(op.code()),
+            _ => unreachable!(),
+        };
+        let displayed = match target {
+            Target::Invariant(code) => {
+                let hit = reconstruct_first_invariant(&mut script, &|_| true, 100).unwrap();
+                assert_eq!(hit.code, code);
+                assert_eq!(hit.path.slots, [slot as u32]);
+                assert_eq!(hit.path.states[1], [word(i as u64, slot)]);
+                hit.path
+            }
+            Target::Overflow | Target::Deadlock => {
+                let hit = reconstruct(&mut script, target, 100).unwrap();
+                assert_eq!(
+                    hit.end,
+                    if op == Overflow {
+                        End::Overflow(slot as u32, Some(5))
+                    } else {
+                        End::Last
+                    }
+                );
+                assert_eq!(hit.states, states);
+                hit
+            }
+        };
+        assert_eq!(
+            label(&mut script, states, target).unwrap(),
+            displayed,
+            "{script:?}"
+        );
+    }
+
+    #[test]
+    fn every_short_stream_across_slots_parents_and_batches() {
+        const OPS: [Op; 8] = [
+            Seen, Fresh, Violation, Trap, Goal, Collision, Deadlock, Overflow,
+        ];
+        let mut checked = 0;
+        for len in 1..=4 {
+            for mut digits in 0..OPS.len().pow(len) {
+                let stream: Vec<_> = (0..len)
+                    .map(|_| {
+                        let op = OPS[digits % OPS.len()];
+                        digits /= OPS.len();
+                        op
+                    })
+                    .collect();
+                'layout: for mut layout in 0..3usize.pow(len - 1) {
+                    let mut script = Script {
+                        parents: vec![vec![]],
+                        breaks: vec![],
+                    };
+                    for (i, &op) in stream.iter().enumerate() {
+                        if i > 0 {
+                            match layout % 3 {
+                                0 if op == Deadlock || stream[i - 1] == Deadlock => {
+                                    continue 'layout;
+                                }
+                                0 => {}
+                                boundary => {
+                                    if boundary == 2 {
+                                        script.breaks.push(script.parents.len());
+                                    }
+                                    script.parents.push(vec![]);
+                                }
+                            }
+                            layout /= 3;
+                        }
+                        if op != Deadlock {
+                            script.parents.last_mut().unwrap().push(op);
+                        }
+                    }
+                    check(script);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 92723);
     }
 }

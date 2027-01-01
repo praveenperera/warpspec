@@ -7,7 +7,8 @@
 
 use std::fmt;
 
-use crate::search::{Build, Expansion, PrunedKid, Row, States};
+use crate::row::{Ends, Overflow};
+use crate::search::{Build, Expansion, PrunedKid, RecoveryCounts, Row, States};
 
 /// The slot a count pass writes for a state none of whose builds overflows
 pub const NO_SLOT: u32 = warpspec_abi::NO_SLOT;
@@ -207,6 +208,15 @@ impl Counted {
         }
     }
 
+    /// Only parents actually emitted through the first failed key contribute
+    /// to bounds. A count pass can cover much more than the emit budget.
+    pub fn record_recovery(&self, out: &Expansion, recovery: &mut RecoveryCounts) {
+        for i in 0..out.done {
+            recovery.record(self.generated[i], self.kids[i], false);
+        }
+        recovery.failed |= out.overflowed();
+    }
+
     /// The expansion of the run's first `o.done` states from what the emit pass wrote; a state
     /// whose `successors` returns 0 is dead only when the model checks deadlock
     pub fn expansion(
@@ -226,7 +236,10 @@ impl Counted {
             .iter()
             .enumerate()
             .find(|&(_, &k)| k != NO_SLOT)
-            .map(|(i, &k)| (i, k, Some(self.site[i]).filter(|&s| s != NO_SITE)));
+            .map(|(i, &slot)| {
+                let site = Some(self.site[i]).filter(|&s| s != NO_SITE);
+                (i, Overflow { slot, site })
+            });
         let parents = self.kids[..done]
             .iter()
             .enumerate()
@@ -246,21 +259,37 @@ impl Counted {
                 it: e.pruned_its[p * cw..(p + 1) * cw].to_vec(),
             })
             .collect();
-        Expansion {
-            done,
-            dead,
-            over,
-            pruned,
-            kids: e.kids,
-            parents,
-            slots: e.slots,
-        }
+        Expansion::emitted(e.kids, parents, e.slots, pruned, Ends { done, dead, over })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::row::{Cut, Event, RowEnd};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Read {
+        Kept(u32, u64),
+        Pruned(u32, u32, Vec<u64>),
+    }
+
+    /// Every row of a three-parent expansion of one-word states, as a search reads it
+    fn read(x: Expansion) -> Vec<(Vec<Read>, RowEnd)> {
+        let mut batch = x.rows(1, 3).unwrap();
+        let mut rows = Vec::new();
+        while let Some(mut row) = batch.next_row() {
+            let events = row
+                .events()
+                .map(|event| match event {
+                    Event::Kept { slot, kid } => Read::Kept(slot, kid.state[0]),
+                    Event::Pruned(p) => Read::Pruned(p.code, p.after_kids, p.it.clone()),
+                })
+                .collect();
+            rows.push((events, row.finish().unwrap()));
+        }
+        rows
+    }
 
     /// A state whose kept successors or failed pruned ones reached the saturated count is
     /// refused before the host lays anything out, wherever it is in the run
@@ -349,18 +378,38 @@ mod tests {
             pruned_its: vec![5, 6, 7, 8, 9, 10],
         };
         let x = c.expansion(&all, true, 2, e);
-        assert_eq!(x.dead, Some(1));
-        assert_eq!(x.over, Some((2, 1, Some(4))));
-        assert_eq!(x.parents, vec![0, 0, 2, 2, 2]);
+        let over = Overflow {
+            slot: 1,
+            site: Some(4),
+        };
+        let failed = |code, after_kids, it: [u64; 2]| Read::Pruned(code, after_kids, it.to_vec());
         assert_eq!(
-            x.pruned
-                .iter()
-                .map(|p| (p.parent, p.code, p.after_kids, p.it.clone()))
-                .collect::<Vec<_>>(),
+            read(x),
             vec![
-                (0, 1, 1, vec![5, 6]),
-                (2, 2, 0, vec![7, 8]),
-                (2, 3, 2, vec![9, 10])
+                (
+                    vec![Read::Kept(0, 10), failed(1, 1, [5, 6]), Read::Kept(1, 11)],
+                    RowEnd::Complete {
+                        dead: false,
+                        overflow: None
+                    }
+                ),
+                (
+                    vec![],
+                    RowEnd::Complete {
+                        dead: true,
+                        overflow: None
+                    }
+                ),
+                (
+                    vec![
+                        failed(2, 0, [7, 8]),
+                        Read::Kept(0, 30),
+                        Read::Kept(0, 31),
+                        failed(3, 2, [9, 10]),
+                        Read::Kept(1, 32),
+                    ],
+                    RowEnd::Cut(Cut::Overflow(over))
+                ),
             ]
         );
         let quiet = c.expansion(
@@ -380,7 +429,16 @@ mod tests {
                 pruned_its: vec![0; 6],
             },
         );
-        assert_eq!(quiet.dead, None);
+        assert_eq!(
+            read(quiet)[1],
+            (
+                vec![],
+                RowEnd::Complete {
+                    dead: false,
+                    overflow: None
+                }
+            )
+        );
     }
 }
 
