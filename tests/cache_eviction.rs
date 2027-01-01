@@ -151,11 +151,13 @@ fn racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt() {
     assert_eq!(code, Some(0), "{rebuilt}");
     assert_eq!(rebuilt["cache"]["hit"], false, "{rebuilt}");
     assert_eq!(rebuilt["stats"]["distinct"], 20, "{rebuilt}");
-    assert!(fs::read(&exe).unwrap() == bytes);
-    assert_eq!(
-        fs::read_to_string(entry.join(".warpspec-runner")).unwrap(),
-        stamp
-    );
+    // linkers that timestamp their output give the new runner other bytes, so the check that its
+    // stamp names them is a later check taking it from the cache
+    let (code, kept) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
+    assert_eq!(code, Some(0), "{kept}");
+    assert_eq!(kept["cache"]["hit"], true, "{kept}");
+    assert_eq!(kept["cache"]["dir"], reports[0]["cache"]["dir"]);
+    assert_eq!(kept["stats"]["distinct"], 20, "{kept}");
 }
 
 /// Only an answer names the cache entry its code came from: a check stopped after the JIT

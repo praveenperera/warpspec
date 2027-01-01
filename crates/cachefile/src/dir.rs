@@ -44,11 +44,12 @@ impl CacheDir {
         }
     }
 
-    /// Anchors operations at `rel` beneath the cache `root`
-    pub fn under(root: impl Into<PathBuf>, rel: impl Into<PathBuf>) -> Self {
+    /// Anchors operations at `rel` beneath the cache `root`. A `/` in `rel` becomes the
+    /// platform's separator, so a reported path reads as the filesystem lists it
+    pub fn under(root: impl Into<PathBuf>, rel: impl AsRef<Path>) -> Self {
         Self {
             root: root.into(),
-            rel: rel.into(),
+            rel: rel.as_ref().components().collect(),
         }
     }
 
