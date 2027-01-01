@@ -558,16 +558,10 @@ impl<'a> WireReader<'a> {
                 }
                 intern(Value::set_sorted(budget.items(out)?))?
             }
-            TAG_SEQ => {
-                let dom = u8_to_dom(self.u8());
-                let len = self.u32() as usize;
-                let order = self.order(len, budget)?;
-                let mut out = budget.vec(len)?;
-                for _ in 0..len {
-                    out.push(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?);
-                }
-                pooled(Value::Seq(budget.entries(out, order)?, dom), intern)?
-            }
+            TAG_SEQ => pooled(
+                self.seq(atoms, interner, budget, succ_vars, intern)?,
+                intern,
+            )?,
             TAG_REC => {
                 let form = u8_to_form(self.u8());
                 let len = self.u32() as usize;
@@ -761,6 +755,25 @@ impl<'a> WireReader<'a> {
         })
     }
 
+    /// The sequence after its tag, each part the one `intern` holds
+    fn seq(
+        &mut self,
+        atoms: &[Atom],
+        interner: &Interner,
+        budget: Budget<'_>,
+        succ_vars: Option<&[Value]>,
+        intern: &mut dyn FnMut(Value) -> R<Value>,
+    ) -> R<Value> {
+        let dom = u8_to_dom(self.u8());
+        let len = self.u32() as usize;
+        let order = self.order(len, budget)?;
+        let mut out = budget.vec(len)?;
+        for _ in 0..len {
+            out.push(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?);
+        }
+        Ok(Value::Seq(budget.entries(out, order)?, dom))
+    }
+
     /// A state of `vars` variables, those unchanged taken from `parent`
     fn state(
         &mut self,
@@ -930,6 +943,8 @@ pub(crate) fn decode_value(
     WireReader::new(wire).value(atoms, interner, budget)
 }
 
+/// The encoded key of a state whose variables are `succ_vars`, each part the one `intern`
+/// holds. No two kept states have one key, so a tuple is not interned whole
 pub(crate) fn decode_key_pooled(
     wire: &[u8],
     succ_vars: &[Value],
@@ -938,7 +953,12 @@ pub(crate) fn decode_key_pooled(
     budget: Budget<'_>,
     intern: &mut dyn FnMut(Value) -> R<Value>,
 ) -> R<Value> {
-    WireReader::new(wire).value_with_refs(atoms, interner, budget, Some(succ_vars), intern)
+    let mut r = WireReader::new(wire);
+    if r.data[r.pos] == TAG_SEQ {
+        r.pos += 1;
+        return r.seq(atoms, interner, budget, Some(succ_vars), intern);
+    }
+    r.value_with_refs(atoms, interner, budget, Some(succ_vars), intern)
 }
 
 pub(crate) fn decode_state(
