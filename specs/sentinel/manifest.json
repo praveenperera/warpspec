@@ -1,0 +1,21 @@
+{
+  "models": [
+    {"name":"Triple", "owner":"crates/gen/specialize", "area":"core", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":4, "generated":9, "depth":3}}},
+    {"name":"Status", "owner":"crates/gen/specialize", "area":"core", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":6, "generated":9, "depth":5}}},
+    {"name":"Eager", "owner":"crates/gen/analysis", "area":"core", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":136, "generated":545, "depth":9}}},
+    {"name":"Empty", "owner":"crates/gen/specialize", "area":"core", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":2, "generated":3, "depth":2}}},
+    {"name":"ViewAction", "owner":"src/dispatch", "area":"projection", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":2, "generated":17, "depth":2}}},
+    {"name":"ViewAlias", "owner":"src/report", "area":"projection", "max_state_words":1, "expected":{"result":"violation", "totals":{"distinct":3, "generated":3, "depth":3}, "property":"Safe", "trace":[{"action":"Initial predicate", "tla":{"step":"10"}}, {"action":"Next", "tla":{"step":"11"}}, {"action":"Next", "tla":{"step":"12"}}]}},
+    {"name":"Orbit", "owner":"crates/interp/symmetry", "area":"symmetry", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":1, "generated":2, "depth":1}}},
+    {"name":"Live", "owner":"crates/tableau", "area":"temporal", "max_state_words":1, "expected":{"result":"ok", "totals":{"distinct":2, "generated":7, "depth":2}}},
+    {"name":"Post", "owner":"src/dispatch", "area":"finalize", "max_state_words":1, "expected":{"result":"violation", "totals":{"distinct":3, "generated":3, "depth":3}, "property":"Safe", "trace":[{"action":"Initial predicate", "tla":{"x":"0"}}, {"action":"Next", "tla":{"x":"1"}}, {"action":"Next", "tla":{"x":"2"}}], "postcondition":"Done"}}
+  ],
+  "scaling": {
+    "name":"Closures",
+    "owner":"crates/interp/closures",
+    "small":{"cfg":"Closures250", "totals":{"distinct":251, "generated":251, "depth":251}},
+    "large":{"cfg":"Closures2000", "totals":{"distinct":2001, "generated":2001, "depth":2001}},
+    "max_time_ratio":16,
+    "max_rss_growth_kib":24576
+  }
+}

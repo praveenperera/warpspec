@@ -22,6 +22,7 @@ pub mod package_smoke;
 pub mod ptx_sweep;
 pub mod publish;
 pub mod scan;
+mod sentinel;
 pub mod tlc;
 pub mod tlc_cache;
 pub mod util;
