@@ -4,10 +4,10 @@ Four models of how the interpreter shares a search among workers and still repor
 
 | Model | Source |
 | --- | --- |
-| `ParallelInterpLiveness` | [par.rs](../../../crates/interp/src/par.rs), [graph.rs](../../../crates/interp/src/live/graph.rs), [product.rs](../../../crates/interp/src/live/product.rs) and the tableau graph in [tlc_graph.rs](../../../crates/tableau/src/tlc_graph.rs) |
+| `ParallelInterpLiveness` | [par/worker.rs](../../../crates/interp/src/par/worker.rs), [par/pool.rs](../../../crates/interp/src/par/pool.rs), [graph.rs](../../../crates/interp/src/live/graph.rs), [product.rs](../../../crates/interp/src/live/product.rs) and the tableau graph in [tlc_graph.rs](../../../crates/tableau/src/tlc_graph.rs) |
 | `SharedTableauWitness` | [check/parallel.rs](../../../crates/interp/src/check/parallel.rs) and [ahead.rs](../../../crates/interp/src/live/ahead.rs) |
-| `WorkerPlan` | `worker_main` in [par.rs](../../../crates/interp/src/par.rs) and `resolve_props` in [formula.rs](../../../crates/interp/src/live/formula.rs) |
-| `WorkerClosureReclaim` | `reclaim_closures` and `evaluator_roots` in [closures.rs](../../../crates/interp/src/eval/closures.rs), and `run_expand_job` in [par.rs](../../../crates/interp/src/par.rs) |
+| `WorkerPlan` | `WorkerPlan::freeze` and `WorkerPlan::install` in [startup/transport.rs](../../../crates/interp/src/startup/transport.rs), and `worker_main` in [par/worker.rs](../../../crates/interp/src/par/worker.rs) |
+| `WorkerClosureReclaim` | `open_batch`, `reclaim_closures` and `evaluator_roots` in [closures.rs](../../../crates/interp/src/eval/closures.rs), and `Worker::open` in [par/worker.rs](../../../crates/interp/src/par/worker.rs) |
 
 - **`ParallelInterpLiveness`** runs a whole breadth-first search over five graphs of six states. One to three workers claim rows in chunks of one or two. The coordinator waits for every worker, commits the rows in order, and adds each row's edges, atoms and tableau pairs to the shared graph. A new pair of an expanded state gets an expansion of its own. The component search then reads only the recorded graph. Its verdict must match a definition of a fair cycle that uses no tableau, and an answer written by hand.
 - **`SharedTableauWitness`** runs one window of four rows over eight cases. They cover broken invariants, broken action properties, a deadlock, a `Next` error, an error in the liveness step, rows handed back to one worker, and two equally short fair cycles. Invariants are checked either by the worker that expands the row or by a second job on the states that are new. The report, the parent of each kept state and the generated count must match those of one worker.
@@ -17,12 +17,10 @@ Four models of how the interpreter shares a search among workers and still repor
 
 `ParallelInterpLiveness` and `SharedTableauWitness` also check that every run ends, under weak fairness of `Next`.
 
-## Where the code differs today
+## How the code follows the worker models
 
-The last two models state rules for work that is not finished, so a passing model is not a claim about the code.
-
-- Each worker calls `resolve_props` again instead of reading the coordinator's result. `WorkerPlan` counts that as a fault, `ResolveInWorker`. Workers have no authority to cause effects, so a repeated resolution cannot print.
-- Workers do not collect closures. Only simulation calls `reclaim_closures`, between behaviors. `ReaderNeverCollects` shows that a worker with a temporal reader must collect too, or its arena grows with the search. `ScanForEmptySlots` shows that the threshold must count live closures. Counting the arena's length makes one closure in a high slot trigger a scan at every batch.
+- Workers never resolve the configuration. `WorkerPlan::freeze` copies the coordinator's resolved checks, and refuses a plan another thread cannot hold exactly, before any worker starts. The search then runs on one thread. `WorkerPlan::install` compares the plan each worker holds with the coordinator's. A mismatch is an internal fault and gives no answer.
+- A worker may collect closures each time it opens a batch, with or without a temporal reader. It collects when it holds at least 256 live closures and has made one since the last collection. The count is of occupied slots, not the arena's length, so one closure in a high slot does not trigger a scan at every batch.
 
 ## Limits
 
