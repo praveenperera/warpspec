@@ -1,0 +1,26 @@
+# Each key names fixtures/<key>.tla. Counts are distinct, generated and depth.
+[Live2]
+counts = [2, 3, 2]
+
+[Eager]
+counts = [2, 3, 2]
+
+[Key2]
+counts = [2, 3, 2]
+
+[Key3]
+counts = [2, 3, 2]
+
+[BlockingQueueFair]
+config = "Fair.cfg"
+counts = [1369, 4237, 12]
+
+[BlockingQueueSplit]
+counts = [24, 56, 6]
+
+[ScaleConst]
+config = "Scale.cfg"
+counts = [144, 289, 23]
+
+[MCBakery]
+counts = [3, 4, 3]

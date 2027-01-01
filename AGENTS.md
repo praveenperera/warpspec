@@ -129,14 +129,14 @@ Classify every TLC difference before changing code or test expectations:
   `soundness_audit` modules), then review the whole diff afresh, without the reasoning that
   produced it.
 - Before implementing a TLC-semantics fix or changing a test expectation, run a minimal repro
-  through `cargo xtask tlc probe` against `tools/tla2tools.jar` so exit code, counts and
+  through `cargo xtask tlc probe` against the pinned TLC jar so exit code, counts and
   formatted output are confirmed first. A TLC probe establishes what the tested TLC version
   did; it does not establish mathematical correctness. Investigate conflicts with TLA+
   semantics before adopting the result. Missing output, timeouts and JVM failures provide no
   verdict evidence.
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
-  formulas), inspect TLC's actual Java implementation in `tools/tla2tools.jar` (`javap -c`
+  formulas), inspect TLC's actual Java implementation in the pinned TLC jar (`javap -c`
   on `SpecProcessor`, `Liveness`, `LiveCheck`, etc.). For supported semantics (category 1),
   implement TLC's whole rule or a complete, narrow refusal rule for that bug class rather
   than special-casing a single AST shape. For a documented TLC soundness bug (category 3),
@@ -156,6 +156,12 @@ Classify every TLC difference before changing code or test expectations:
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse (replacing a documented TLC
   soundness-bug verdict with the sound result is an improvement, not a regression).
+- Run `cargo xtask bench jit-coverage --completion-diff --baseline OLD --candidate NEW`.
+  Each model in `specs/completion/cases.toml` must give its expected automatic answer.
+  Compare forced JIT builds and searches separately from the automatic engine, wall time
+  and peak RSS. Missing evidence fails. Record each accepted loss or wider state in
+  `specs/completion/accepted-losses.toml` with its exact cause or word counts, owner,
+  evidence and first excluded release. The panel always gates and ignores no failed row.
 - Run the representation × storage × feature cross-product: packed, interned and sparse
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
   liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
@@ -193,6 +199,13 @@ Classify every TLC difference before changing code or test expectations:
   runners' claim search, successor table and result decoding, with no slot walk in the CLI). The
   typed rule tables live in `xtask/src/arch.rs`, each with a regression test. Never narrow a
   rule to make a change pass; move the code to its owner instead.
+
+Use `xtask::bench::cli::completion` in `xtask/src/completion.rs` for completion comparisons.
+Parse each binary's three reports with `Receipts::parse`, pass both sides to
+`compare_completion` and apply `Ledger::accepts`. Match every variant of `Completion`,
+`Cause`, `Change`, `Verdict` and `ContinueKind` explicitly. The architecture check rejects
+wildcard arms in these decisions and checks the repository paths cited here and in
+`SINGLE_OWNERS`. Cite repository paths in backticks.
 
 ## Rewrites and retiring old code
 
