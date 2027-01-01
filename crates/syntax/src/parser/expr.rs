@@ -15,6 +15,35 @@ use super::opstack::{Elem, OpOcc};
 use super::{Junction, PResult, ParseError, Parser, span};
 
 impl<'a> Parser<'a> {
+    /// Whether the next token can start an expression, as JavaCC's choice for an optional
+    /// expression decides it
+    pub(super) fn starts_expression(&self) -> bool {
+        matches!(
+            self.kind(),
+            Tk::Ident
+                | Tk::Number
+                | Tk::Str
+                | Tk::LParen
+                | Tk::LBc
+                | Tk::LSb
+                | Tk::Lab
+                | Tk::Op { .. }
+                | Tk::Kw(
+                    Kw::Case
+                        | Kw::Choose
+                        | Kw::Exists
+                        | Kw::Forall
+                        | Kw::If
+                        | Kw::Let
+                        | Kw::TExists
+                        | Kw::TForall
+                        | Kw::Wf
+                        | Kw::Sf,
+                )
+                | Tk::Step(StepKind::Numbered | StepKind::Implicit)
+        )
+    }
+
     fn is_prefix_op_token(kind: Tk) -> bool {
         matches!(
             kind,
@@ -930,7 +959,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `OpArgs`: `( OpOrExpr, ... )`
-    pub(super) fn op_args(&mut self) -> PResult<(OpArgs, Range)> {
+    fn op_args(&mut self) -> PResult<(OpArgs, Range)> {
         let open = self.expect(Tk::LParen, "(")?;
         let items = self.comma_list(Self::op_or_expr)?;
         let close = self.expect(Tk::RParen, ")")?.range();
