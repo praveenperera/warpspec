@@ -23,6 +23,15 @@ pub(super) fn trap<'de, D: Deserializer<'de>>(d: D) -> Result<TrapReason, D::Err
         .ok_or_else(|| serde::de::Error::custom("unknown trap reason"))
 }
 
+pub(super) fn class<'de, D: Deserializer<'de>>(d: D) -> Result<TrapClass, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "encoding" => Ok(TrapClass::Encoding),
+        "unsupported" => Ok(TrapClass::Unsupported),
+        "unsettled" => Ok(TrapClass::Unsettled),
+        _ => Err(serde::de::Error::custom("unknown stop class")),
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 enum Outcome {
@@ -151,7 +160,7 @@ fn build_receipt(raw: RawReport, process: &Exited, version: Release) -> Result<B
     match refusal(typed, version, &stop, true)? {
         Cause::Declined(kind) => Ok(BuildReceipt::Declined(kind)),
         Cause::Limit => Ok(BuildReceipt::Limit),
-        Cause::Trapped(_) => bail!("a build cannot trap during execution"),
+        Cause::Trapped(_) | Cause::Stopped(_) => bail!("a build cannot trap during execution"),
     }
 }
 
@@ -180,23 +189,45 @@ fn run_receipt(raw: RawReport, process: &Exited, version: Release) -> Result<Run
             let cause = match stop.tag {
                 StopTag::Reason(StopDisposition::Unsupported | StopDisposition::Unsettled)
                 | StopTag::Kind(StopKind::EncodingOverflow) => {
-                    let reason = if legacy {
-                        TrapReason::ALL.into_iter().find(|reason| {
-                            stop.message == format!("the JIT runner stopped: {reason}")
-                        })
-                    } else if let Some(Outcome::Trapped { reason }) = typed {
-                        Some(reason)
-                    } else {
+                    let (cause, class) = match typed {
+                        Some(Outcome::Trapped { reason }) => {
+                            (Cause::Trapped(reason), reason.class())
+                        }
+                        Some(Outcome::Encoding) => {
+                            (Cause::Stopped(TrapClass::Encoding), TrapClass::Encoding)
+                        }
+                        Some(Outcome::Unsupported) => (
+                            Cause::Stopped(TrapClass::Unsupported),
+                            TrapClass::Unsupported,
+                        ),
+                        Some(Outcome::Unsettled) => {
+                            (Cause::Stopped(TrapClass::Unsettled), TrapClass::Unsettled)
+                        }
+                        None if legacy => {
+                            let reason = TrapReason::ALL
+                                .into_iter()
+                                .find(|reason| {
+                                    stop.message == format!("the JIT runner stopped: {reason}")
+                                })
+                                .ok_or_else(|| eyre!("unknown runner trap"))?;
+                            (Cause::Trapped(reason), reason.class())
+                        }
                         None
-                    }
-                    .ok_or_else(|| eyre!("unknown runner trap"))?;
-                    let tag = match reason.class() {
+                        | Some(
+                            Outcome::Compiled
+                            | Outcome::Declined { .. }
+                            | Outcome::Limit
+                            | Outcome::NotAttempted
+                            | Outcome::Routed,
+                        ) => bail!("the runner stopped with no typed outcome"),
+                    };
+                    let tag = match class {
                         TrapClass::Unsupported => StopTag::Reason(StopDisposition::Unsupported),
                         TrapClass::Unsettled => StopTag::Reason(StopDisposition::Unsettled),
                         TrapClass::Encoding => StopTag::Kind(StopKind::EncodingOverflow),
                     };
                     ensure!(stop.tag == tag, "trap class disagrees with stop");
-                    Cause::Trapped(reason)
+                    cause
                 }
                 _ => refusal(typed, version, &stop, false)?,
             };

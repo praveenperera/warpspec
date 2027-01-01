@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 use serde::{Deserialize, Serialize};
-use warpspec_abi::TrapReason;
+use warpspec_abi::{TrapClass, TrapReason};
 
 use super::{
     Answer, Backend, Bytes, Check, Coverage, CpuEngine, Exited, InterpRole, JitCoverageArgs,
@@ -221,6 +221,8 @@ pub enum DeclineKind {
 pub enum Cause {
     Declined(DeclineKind),
     Trapped(#[serde(deserialize_with = "wire::trap")] TrapReason),
+    /// The compiled run stopped with a class but no reason
+    Stopped(#[serde(deserialize_with = "wire::class")] TrapClass),
     Limit,
 }
 
@@ -317,7 +319,7 @@ impl Receipts {
         match &self.run.completion {
             Completion::Compiled { words, .. } => matches!(self.build, BuildReceipt::Built)
                 .then_some(Admission::Compiled(Some(*words))),
-            Completion::Fallback(Cause::Trapped(_)) => {
+            Completion::Fallback(Cause::Trapped(_) | Cause::Stopped(_)) => {
                 matches!(self.build, BuildReceipt::Built).then_some(Admission::Off)
             }
             Completion::Fallback(Cause::Declined(kind)) => match self.build {

@@ -1,5 +1,6 @@
 # Each [[loss]] requires case, owner, evidence, expires (first excluded
 # release, e.g. "0.6.0") and the exact cause. Examples of cause values
-# are { declined = "lazy_startup" }, { trapped = "mixed_kinds" } and
-# { wider = { from = 1, to = 2 } }. An empty ledger accepts no losses.
+# are { declined = "lazy_startup" }, { trapped = "mixed_kinds" },
+# { stopped = "encoding" } and { wider = { from = 1, to = 2 } }. An empty
+# ledger accepts no losses.
 loss = []

@@ -113,6 +113,43 @@ fn typed_refusals_use_the_reported_reason_and_require_a_matching_stop() {
 }
 
 #[test]
+fn a_runner_stop_with_only_a_class_is_a_loss_and_not_missing_evidence() {
+    for (class, error) in [
+        (
+            "encoding",
+            json!({"kind":"encoding_overflow","message":"opaque"}),
+        ),
+        (
+            "unsupported",
+            json!({"kind":"runner","reason":"unsupported","message":"opaque"}),
+        ),
+        (
+            "unsettled",
+            json!({"kind":"runner","reason":"unsettled","message":"opaque"}),
+        ),
+    ] {
+        let mut r = build();
+        r["result"] = json!("stopped");
+        r["exit_code"] = json!(1);
+        r["compile"] = json!({"outcome":class,"reason":null,"state":{"words":1,"actions":1}});
+        r["error"] = error;
+        let stopped = parse(build(), r.clone(), automatic());
+        rejected(&stopped, Change::Lost);
+        let ledger = format!(
+            "[[loss]]\ncase = \"x\"\nowner = \"o\"\nevidence = \"e\"\nexpires = \"0.6.0\"\n\
+             cause = {{ stopped = \"{class}\" }}"
+        );
+        let ledger = Ledger::parse(&ledger).unwrap();
+        assert!(ledger.accepts("x", Change::Lost, Some(&stopped)), "{class}");
+        r["error"] = json!({"kind":"capacity","message":"opaque"});
+        assert!(
+            Receipts::parse(&process(&build()), &process(&r), &process(&automatic())).is_err(),
+            "{class}"
+        );
+    }
+}
+
+#[test]
 fn forced_decline_is_lost_even_if_the_automatic_answer_matches() {
     let r = parse(refusal(true), refusal(false), automatic());
     assert_eq!(
