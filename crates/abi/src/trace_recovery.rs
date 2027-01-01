@@ -138,10 +138,12 @@ impl TraceSlots {
         lowered: bool,
         callback: bool,
     ) -> Result<Self, &'static str> {
-        match (checks && lowered, callback) {
-            (true, false) => Err("trace recovery needs the missing pruned successor callback"),
-            (_, true) if lowered => Ok(Self::WithPruned),
-            _ => Ok(Self::Kept),
+        match (checks, lowered, callback) {
+            (true, true, false) => {
+                Err("trace recovery needs the missing pruned successor callback")
+            }
+            (true | false, true, true) => Ok(Self::WithPruned),
+            (false, true, false) | (true | false, false, true | false) => Ok(Self::Kept),
         }
     }
 
@@ -1415,27 +1417,39 @@ impl DecidedRecovery {
     /// A failed printer does not prove that the worker also missed the successor
     pub fn with_worker(mut self, worker: PassEvidence) -> Option<Self> {
         use RecoveryFailureKind as K;
-        use StepEvidence::{Clean, FailsLikeTlc, NotRequired};
+        use StepEvidence::{Clean, FailsLikeTlc, NotGathered, NotRequired, Undetermined};
         if !matches!(worker.prefix, Clean | NotRequired)
             || !matches!(worker.last_state, Clean | NotRequired)
         {
             return None;
         }
         match (&mut self.outcome, worker.final_step) {
-            (TraceRecoveryOutcome::FailedLikeTlc(f), step) if f.kind == K::NullSuccessor => {
-                match step {
-                    Clean => f.kind = K::RecoveredNull,
-                    FailsLikeTlc(K::NoMatchingTransition | K::NullSuccessor) => {}
-                    _ => return None,
+            (
+                TraceRecoveryOutcome::FailedLikeTlc(RecoveryFailure {
+                    kind: kind @ K::NullSuccessor,
+                    ..
+                }),
+                Clean,
+            ) => *kind = K::RecoveredNull,
+            (TraceRecoveryOutcome::FailedLikeTlc(f), FailsLikeTlc(kind)) => {
+                let same_state_missing = f.kind == K::NullSuccessor
+                    && matches!(kind, K::NoMatchingTransition | K::NullSuccessor);
+                // the worker stops at the same action error before calling any finalizer
+                let same_action_error = f.kind != K::NullSuccessor
+                    && f.phase == RecoveryPhase::FinalActionRebuild
+                    && f.kind == kind
+                    && kind.blocks_finalizers();
+                if !(same_state_missing || same_action_error) {
+                    return None;
                 }
             }
-            // the worker stops at the same action error before calling any finalizer
-            (TraceRecoveryOutcome::FailedLikeTlc(f), FailsLikeTlc(kind))
-                if f.phase == RecoveryPhase::FinalActionRebuild
-                    && f.kind == kind
-                    && kind.blocks_finalizers() => {}
             (TraceRecoveryOutcome::Succeeded, Clean | NotRequired) => {}
-            _ => return None,
+            (
+                TraceRecoveryOutcome::FailedLikeTlc(_),
+                Clean | NotRequired | NotGathered | Undetermined(_),
+            )
+            | (TraceRecoveryOutcome::Succeeded, NotGathered | FailsLikeTlc(_) | Undetermined(_))
+            | (TraceRecoveryOutcome::Unresolved(_), _) => return None,
         }
         Some(self)
     }
