@@ -209,14 +209,15 @@ enum Found {
 }
 
 impl Found {
-    /// What `result` finds, none where it leaves the check to its compiled pipeline or its own
-    /// run
-    #[cfg(test)]
-    fn of(result: Result<Probe, ProbeFailure>) -> Option<Self> {
+    /// What `result` finds, or why it leaves the check to its compiled pipeline or its own run
+    fn of(result: Result<Probe, ProbeFailure>) -> Result<Self, Left> {
         match result {
-            Ok(probe) => Some(Self::Answer(Box::new(probe))),
-            Err(ProbeFailure::Reuse(_) | ProbeFailure::Cancelled) => None,
-            Err(ProbeFailure::Stopped { stop, sources }) => Self::of_stop(stop, sources),
+            Ok(probe) => Ok(Self::Answer(Box::new(probe))),
+            Err(ProbeFailure::Reuse(_)) => Err(Left::HadEffects),
+            Err(ProbeFailure::Cancelled) => Err(Left::GivenUp),
+            Err(ProbeFailure::Stopped { stop, sources }) => {
+                Self::of_stop(stop, sources).ok_or(Left::OutOfReach)
+            }
         }
     }
 
@@ -293,6 +294,13 @@ pub(crate) enum Ended {
     Answered,
     /// The probe met an evaluation error TLC may raise where a compiled pass would stand
     Disputed,
+    /// The probe decided nothing
+    Left(Left),
+}
+
+/// Why a probe that ended left the check to another engine
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
     /// The check gave the probe up before it answered
     GivenUp,
     /// The probe needed an effect or the check's own machine already owned the effect gate
@@ -301,6 +309,18 @@ pub(crate) enum Ended {
     SourcesChanged,
     /// The probe hit a limit, memory cap, unsupported construct, fault or ended without an answer
     OutOfReach,
+}
+
+impl Left {
+    /// Which engine answers a check whose compilation ran out of time beside this probe. What
+    /// the check's own machine must do or read again, the interpreter does; a probe that only
+    /// fell short says nothing against the compiled search
+    fn after_deadline(self) -> DeadlineOutcome {
+        match self {
+            Self::HadEffects | Self::SourcesChanged => DeadlineOutcome::FallbackToInterp,
+            Self::GivenUp | Self::OutOfReach => DeadlineOutcome::RetryCompiled,
+        }
+    }
 }
 
 /// The lifecycle of a check's tier-0 probe
@@ -387,15 +407,7 @@ impl Race {
     fn running(&self) -> Option<&Running> {
         match &self.state {
             State::Running { probe, .. } => Some(probe),
-            State::Idle
-            | State::Ended(
-                Ended::Answered
-                | Ended::Disputed
-                | Ended::GivenUp
-                | Ended::HadEffects
-                | Ended::SourcesChanged
-                | Ended::OutOfReach,
-            ) => None,
+            State::Idle | State::Ended(_) => None,
         }
     }
 
@@ -412,23 +424,15 @@ impl Race {
         }
     }
 
-    /// Transitions a running probe into `State::Ended(next)` and returns its handle, with the
+    /// Ends a running probe as one that left the check for `left`, giving its handle and the
     /// sources the check's own run loaded
-    fn take_running(&mut self, next: Ended) -> Option<(Box<Running>, Arc<SourceDeps>)> {
-        if !self.is_running() {
-            return None;
-        }
-        match std::mem::replace(&mut self.state, State::Ended(next)) {
+    fn leave(&mut self, left: Left) -> Option<(Box<Running>, Arc<SourceDeps>)> {
+        match std::mem::replace(&mut self.state, State::Ended(Ended::Left(left))) {
             State::Running { probe, sources } => Some((probe, sources)),
-            State::Idle
-            | State::Ended(
-                Ended::Answered
-                | Ended::Disputed
-                | Ended::GivenUp
-                | Ended::HadEffects
-                | Ended::SourcesChanged
-                | Ended::OutOfReach,
-            ) => unreachable!("checked by is_running"),
+            other @ (State::Idle | State::Ended(_)) => {
+                self.state = other;
+                None
+            }
         }
     }
 
@@ -438,9 +442,9 @@ impl Race {
     pub(crate) fn look(&mut self, path: Path, output: &mut report::Output) -> Option<Settled> {
         let running = self.running()?;
         match running.answer.try_recv() {
-            Ok(result) => self.settle(result, path, output),
+            Ok(result) => self.settle(Some(result), path, output).ok(),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => self.lost(output),
+            Err(TryRecvError::Disconnected) => self.settle(None, path, output).ok(),
         }
     }
 
@@ -450,12 +454,12 @@ impl Race {
         let running = self.running()?;
         let left = running.head_start.saturating_sub(running.started.elapsed());
         let result = match running.answer.recv_timeout(left) {
-            Ok(result) => result,
+            Ok(result) => Some(result),
             // still running past its head start, it races the native build
             Err(RecvTimeoutError::Timeout) => return None,
-            Err(RecvTimeoutError::Disconnected) => return self.lost(output),
+            Err(RecvTimeoutError::Disconnected) => None,
         };
-        self.settle(result, Path::Interpreter, output)
+        self.settle(result, Path::Interpreter, output).ok()
     }
 
     /// The native code is built: what the probe found if it already ended, else the probe is
@@ -477,18 +481,19 @@ impl Race {
         output: &mut report::Output,
     ) -> Option<Settled> {
         let running = self.running()?;
-        let ended = match output.first_report() {
-            Some(first) => running.answer.recv_timeout(first),
-            None => (running.answer.recv()).map_err(|_| RecvTimeoutError::Disconnected),
+        let result = match output.first_report() {
+            Some(first) => match running.answer.recv_timeout(first) {
+                Ok(result) => Some(result),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.give_up();
+                    return None;
+                }
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+            None => running.answer.recv().ok(),
         };
-        match ended {
-            Ok(result) => self.settle(result, Path::Fallback(reason.clone()), output),
-            Err(RecvTimeoutError::Timeout) => {
-                self.give_up();
-                None
-            }
-            Err(RecvTimeoutError::Disconnected) => self.lost(output),
-        }
+        self.settle(result, Path::Fallback(reason.clone()), output)
+            .ok()
     }
 
     /// Automatic compilation exceeded an explicit `WARPSPEC_COMPILE_MAX_MS` ceiling for `reason`
@@ -499,102 +504,78 @@ impl Race {
         reason: &report::Fallback,
         output: &mut report::Output,
     ) -> DeadlineOutcome {
-        let Some(running) = self.running() else {
-            return DeadlineOutcome::RetryCompiled;
-        };
-        let settled = match running.answer.recv() {
-            Ok(result) => self.settle(result, Path::Fallback(reason.clone()), output),
-            Err(_) => self.lost(output),
-        };
-        if let Some(settled) = settled {
-            return DeadlineOutcome::Settled(Box::new(settled));
-        }
-        match self.state {
-            State::Ended(Ended::HadEffects | Ended::SourcesChanged) => {
-                DeadlineOutcome::FallbackToInterp
+        let running = match &self.state {
+            State::Running { probe, .. } => probe,
+            State::Ended(Ended::Left(left)) => return left.after_deadline(),
+            State::Idle | State::Ended(Ended::Answered | Ended::Disputed) => {
+                return DeadlineOutcome::RetryCompiled;
             }
-            State::Ended(
-                Ended::OutOfReach | Ended::GivenUp | Ended::Answered | Ended::Disputed,
-            )
-            | State::Idle
-            | State::Running { .. } => DeadlineOutcome::RetryCompiled,
+        };
+        let result = running.answer.recv().ok();
+        match self.settle(result, Path::Fallback(reason.clone()), output) {
+            Ok(settled) => DeadlineOutcome::Settled(Box::new(settled)),
+            Err(left) => left.after_deadline(),
         }
     }
 
-    /// The check's result where `result` decides it, on the input the check's own run read:
-    /// the probe's answer adopted through the check's gate, or the stop a dispute leaves. Any
-    /// other result ends the race with no part of an answer
+    /// Ends the race with what the probe's thread sent, nothing where it ended without an
+    /// answer: the check's result where that decides it, else why it left the check to another
+    /// engine. This is the one way a probe's finding reaches the check
     fn settle(
         &mut self,
-        result: Result<Probe, ProbeFailure>,
+        result: Option<Result<Probe, ProbeFailure>>,
         path: Path,
         output: &mut report::Output,
-    ) -> Option<Settled> {
-        let (probe, sources) = self.take_running(Ended::OutOfReach)?;
+    ) -> Result<Settled, Left> {
+        let (probe, sources) = self.leave(Left::OutOfReach).ok_or(Left::OutOfReach)?;
         let started = probe.started;
         // stands unless the check adopts the probe's answer
         output.outrun(
             match &result {
-                Ok(_) => Outrun::Declined("the check could not adopt the probe's answer".into()),
-                Err(why) => outrun(why),
+                Some(Ok(_)) => {
+                    Outrun::Declined("the check could not adopt the probe's answer".into())
+                }
+                Some(Err(why)) => outrun(why),
+                None => Outrun::Declined("the probe ended without an answer".into()),
             },
             started,
         );
-        let found = match result {
-            Ok(probe) => Found::Answer(Box::new(probe)),
-            Err(ProbeFailure::Reuse(_)) => {
-                self.state = State::Ended(Ended::HadEffects);
-                return None;
-            }
-            Err(ProbeFailure::Cancelled) => {
-                self.state = State::Ended(Ended::GivenUp);
-                return None;
-            }
-            Err(ProbeFailure::Stopped { stop, sources }) => match Found::of_stop(stop, sources) {
-                Some(found) => found,
-                None => {
-                    self.state = State::Ended(Ended::OutOfReach);
-                    return None;
-                }
-            },
-        };
-        // the probe loaded the spec apart from the check's own run, so its finding stands only
-        // where both loaded the same text
-        if found.sources() != Some(&sources) {
-            self.state = State::Ended(Ended::SourcesChanged);
-            return None;
+        let decided = result
+            .ok_or(Left::OutOfReach)
+            .and_then(Found::of)
+            .and_then(|found| self.decide(found, &sources));
+        self.state = State::Ended(match &decided {
+            Ok(Ok(_)) => Ended::Answered,
+            Ok(Err(_)) => Ended::Disputed,
+            Err(left) => Ended::Left(*left),
+        });
+        if let Ok(Ok(_)) = &decided {
+            output.adopt_at(path, started);
         }
-        match found {
-            Found::Dispute(stop, _) => {
-                self.state = State::Ended(Ended::Disputed);
-                Some(Err(stop))
-            }
-            Found::Answer(probe) => {
-                let Ok(answer) = self.effects.adopt(*probe) else {
-                    self.state = State::Ended(Ended::HadEffects);
-                    return None;
-                };
-                self.state = State::Ended(Ended::Answered);
-                output.adopt_at(path, started);
-                Some(Ok(match answer {
-                    ProbeAnswer::Settled(done) => Completion::settled(*done),
-                    ProbeAnswer::Finished(done) => Completion::finished(*done),
-                }))
-            }
-        }
+        decided
     }
 
-    /// The probe's thread ended without an answer
-    fn lost(&mut self, output: &mut report::Output) -> Option<Settled> {
-        let (running, _) = self.take_running(Ended::OutOfReach)?;
-        let why = "the probe ended without an answer".into();
-        output.outrun(Outrun::Declined(why), running.started);
-        None
+    /// The result `found` gives a check whose own run loaded `sources`: a probe's answer
+    /// adopted through the check's gate, or the stop a dispute leaves
+    fn decide(&self, found: Found, sources: &Arc<SourceDeps>) -> Result<Settled, Left> {
+        // the probe loaded the spec apart from the check's own run, so its finding stands only
+        // where both loaded the same text
+        if found.sources() != Some(sources) {
+            return Err(Left::SourcesChanged);
+        }
+        match found {
+            Found::Dispute(stop, _) => Ok(Err(stop)),
+            Found::Answer(probe) => match self.effects.adopt(*probe) {
+                Ok(ProbeAnswer::Settled(done)) => Ok(Ok(Completion::settled(*done))),
+                Ok(ProbeAnswer::Finished(done)) => Ok(Ok(Completion::finished(*done))),
+                Err(_) => Err(Left::HadEffects),
+            },
+        }
     }
 
     /// Gives the probe up as the search that answers the check starts, compiled or on a GPU
     pub(crate) fn promote(&mut self, output: &mut report::Output) {
-        if let Some((running, _)) = self.take_running(Ended::GivenUp) {
+        if let Some((running, _)) = self.leave(Left::GivenUp) {
             let why = "still searching when the compiled model was ready".into();
             output.outrun(Outrun::Promoted(why), running.started);
         }
@@ -602,7 +583,7 @@ impl Race {
 
     /// Gives up a probe the check has no use for, whatever it would find
     pub(crate) fn give_up(&mut self) {
-        self.take_running(Ended::GivenUp);
+        self.leave(Left::GivenUp);
     }
 }
 
@@ -827,7 +808,7 @@ mod tests {
         };
         assert!(matches!(
             stopped(Stop::MaybeEval("unsettled".into())),
-            Some(Found::Dispute(Stop::MaybeEval(why), None)) if why == "unsettled"
+            Ok(Found::Dispute(Stop::MaybeEval(why), None)) if why == "unsettled"
         ));
         assert!(matches!(
             stopped(Stop::Startup {
@@ -835,7 +816,7 @@ mod tests {
                 prints: Vec::new(),
                 warned: vec!["Inv".into()],
             }),
-            Some(Found::Dispute(Stop::MaybeEval(why), None)) if why == "unsettled"
+            Ok(Found::Dispute(Stop::MaybeEval(why), None)) if why == "unsettled"
         ));
         for stop in [
             Stop::Limit("limit".into()),
@@ -853,11 +834,17 @@ mod tests {
             Stop::Config("cfg".into()),
         ] {
             let shown = format!("{stop:?}");
-            assert!(stopped(stop).is_none(), "{shown}");
+            assert!(matches!(stopped(stop), Err(Left::OutOfReach)), "{shown}");
         }
-        assert!(Found::of(Err(ProbeFailure::Cancelled)).is_none());
+        assert!(matches!(
+            Found::of(Err(ProbeFailure::Cancelled)),
+            Err(Left::GivenUp)
+        ));
         let refused = warpspec_abi::ReuseBlockedReason::Denied(warpspec_abi::DeniedEffect::Print);
-        assert!(Found::of(Err(ProbeFailure::Reuse(refused))).is_none());
+        assert!(matches!(
+            Found::of(Err(ProbeFailure::Reuse(refused))),
+            Err(Left::HadEffects)
+        ));
     }
 
     fn probe_config() -> RunConfig<NoEffects> {
@@ -936,7 +923,7 @@ mod tests {
             ),
         ] {
             let ended = raced(paths, || write(name, &edited), || write(name, original));
-            assert_eq!(ended, Some(Ended::SourcesChanged), "{name}");
+            assert_eq!(ended, Some(Ended::Left(Left::SourcesChanged)), "{name}");
         }
     }
 
@@ -961,7 +948,7 @@ mod tests {
         };
         let remove = |module: &str| std::fs::remove_file(at(&format!("{module}.tla"))).unwrap();
         let ended = raced((&spec, &cfg), || copy("Naturals"), || remove("Naturals"));
-        assert_eq!(ended, Some(Ended::SourcesChanged));
+        assert_eq!(ended, Some(Ended::Left(Left::SourcesChanged)));
 
         let before = loaded(&spec, &possible);
         for module in ["Naturals", "_TLCTrace", "_Possible"] {
@@ -989,7 +976,7 @@ mod tests {
                 .unwrap();
             let mut output = test_output(&spec);
             assert!(race.look(Path::Interpreter, &mut output).is_none());
-            assert_eq!(race.ended(), Some(Ended::SourcesChanged));
+            assert_eq!(race.ended(), Some(Ended::Left(Left::SourcesChanged)));
         }
     }
 
@@ -1178,7 +1165,7 @@ mod tests {
         assert_eq!(watch.poll(), ControlFlow::Continue(()));
         assert_eq!(watch.poll(), ControlFlow::Continue(()));
         assert!(watch.into_settled().is_none());
-        assert_eq!(race.ended(), Some(Ended::HadEffects));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::HadEffects)));
         assert!(!race.is_running());
     }
 
@@ -1204,7 +1191,7 @@ mod tests {
         let watch = CompileWatch::new(&mut race, &mut output, Path::Interpreter, expired);
         assert_eq!(watch.poll(), ControlFlow::Continue(()));
         assert!(watch.into_settled().is_none());
-        assert_eq!(race.ended(), Some(Ended::HadEffects));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::HadEffects)));
         assert!(!race.is_running());
     }
 
@@ -1232,7 +1219,7 @@ mod tests {
         let watch = CompileWatch::new(&mut race, &mut output, Path::Interpreter, expired);
         assert_eq!(watch.poll(), ControlFlow::Continue(()));
         assert!(watch.into_settled().is_none());
-        assert_eq!(race.ended(), Some(Ended::SourcesChanged));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::SourcesChanged)));
         assert!(!race.is_running());
     }
 
@@ -1305,7 +1292,7 @@ mod tests {
         .unwrap();
         let outcome = race.wait_after_deadline(&ceiling(), &mut output);
         assert!(matches!(outcome, DeadlineOutcome::RetryCompiled));
-        assert_eq!(race.ended(), Some(Ended::OutOfReach));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::OutOfReach)));
         assert!(!race.is_running());
 
         // step 3: once ended as OutOfReach, a watch never fires Halt::Deadline again
@@ -1335,7 +1322,7 @@ mod tests {
         let watch = CompileWatch::new(&mut race, &mut output, Path::Interpreter, expired);
         assert_eq!(watch.poll(), ControlFlow::Continue(()));
         assert!(watch.into_settled().is_none());
-        assert_eq!(race.ended(), Some(Ended::OutOfReach));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::OutOfReach)));
         assert!(!race.is_running());
     }
 
@@ -1352,7 +1339,7 @@ mod tests {
 
         // warm cache path gives up tier 0 before compilation starts
         race.give_up();
-        assert_eq!(race.ended(), Some(Ended::GivenUp));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::GivenUp)));
         assert!(!race.is_running());
 
         let expired = Some(Instant::now() - Duration::from_secs(1));
@@ -1416,7 +1403,7 @@ mod tests {
             .unwrap();
             let outcome = race.wait_after_deadline(&ceiling(), &mut output);
             assert!(matches!(outcome, DeadlineOutcome::RetryCompiled));
-            assert_eq!(race.ended(), Some(Ended::OutOfReach));
+            assert_eq!(race.ended(), Some(Ended::Left(Left::OutOfReach)));
         }
 
         // disconnected channel and idle race also retry compiled
@@ -1428,7 +1415,7 @@ mod tests {
             race.wait_after_deadline(&ceiling(), &mut output),
             DeadlineOutcome::RetryCompiled
         ));
-        assert_eq!(race.ended(), Some(Ended::OutOfReach));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::OutOfReach)));
 
         let mut idle = Race::without_probe(&effects);
         assert!(matches!(
@@ -1464,7 +1451,7 @@ mod tests {
             race.wait_after_deadline(&ceiling(), &mut output),
             DeadlineOutcome::FallbackToInterp
         ));
-        assert_eq!(race.ended(), Some(Ended::HadEffects));
+        assert_eq!(race.ended(), Some(Ended::Left(Left::HadEffects)));
 
         // SourcesChanged -> FallbackToInterp
         let dir2 = tempfile::tempdir().unwrap();
@@ -1496,6 +1483,6 @@ mod tests {
             race2.wait_after_deadline(&ceiling(), &mut output2),
             DeadlineOutcome::FallbackToInterp
         ));
-        assert_eq!(race2.ended(), Some(Ended::SourcesChanged));
+        assert_eq!(race2.ended(), Some(Ended::Left(Left::SourcesChanged)));
     }
 }
