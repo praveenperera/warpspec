@@ -1000,12 +1000,21 @@ impl Inventory {
         })
     }
 
+    /// The audit module `path` is a source of, either its own file or one in its directory
+    fn module_of(&self, path: &str) -> Option<&str> {
+        Path::new(path)
+            .ancestors()
+            .filter(|_| path.ends_with(".rs"))
+            .find_map(|p| self.modules.get(p.with_extension("rs").to_str()?))
+            .map(String::as_str)
+    }
+
     fn select<'a>(&self, paths: impl IntoIterator<Item = Change<'a>>) -> Result<BTreeSet<&str>> {
         let mut selected = BTreeSet::new();
         for change in paths {
             let (Change::Present(path) | Change::Deleted(path)) = change;
-            if let Some(name) = self.modules.get(path) {
-                selected.insert(name.as_str());
+            if let Some(name) = self.module_of(path) {
+                selected.insert(name);
                 continue;
             }
             if path.ends_with(".md") {
@@ -1375,6 +1384,18 @@ mod tests {
             );
         }
         assert!(submodules > 300, "only {submodules} submodules read");
+    }
+
+    #[test]
+    fn a_nested_audit_source_selects_its_module() {
+        let inventory = inventory();
+        let path = "tests/soundness_audit/lazy_apply/stored.rs";
+        for change in [Change::Present(path), Change::Deleted(path)] {
+            assert_eq!(inventory.select([change]).unwrap(), ["lazy_apply"].into());
+        }
+        let orphan = "tests/soundness_audit/bogus/stored.rs";
+        let error = inventory.select([Change::Present(orphan)]).unwrap_err();
+        assert!(error.to_string().contains(orphan));
     }
 
     #[test]

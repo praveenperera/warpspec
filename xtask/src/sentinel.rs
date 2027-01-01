@@ -93,7 +93,7 @@ impl Area {
             {
                 continue;
             }
-            if file.starts_with("crates/tableau/") || file.starts_with("crates/live/") {
+            if file.starts_with("crates/tableau/") {
                 areas.insert(Temporal);
                 continue;
             }

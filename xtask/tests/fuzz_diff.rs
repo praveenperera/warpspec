@@ -747,11 +747,10 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                     tally.record(result.terminal());
                 }
             }
-            // startup keeps the lazy function, which no backend can load; the infinite set
-            // value traps inside the backend's own run
-            let (outcome, loads) = match (t, seed) {
-                (Template::LazyFunction, 0) => (Outcome::EvalError(Some(75)), false),
-                (Template::InfiniteCompare, 1) => (Outcome::Pass, true),
+            // the lazy function and the infinite set value trap inside the backend's own run
+            let outcome = match (t, seed) {
+                (Template::LazyFunction, 0) => Outcome::EvalError(Some(75)),
+                (Template::InfiniteCompare, 1) => Outcome::Pass,
                 _ => continue,
             };
             expect(&mut failures, reference.outcome == outcome, || {
@@ -763,7 +762,7 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 (Check::Jit, CpuBackend::Jit),
             ] {
                 let run = own_run(&s, check);
-                let stopped_in = loads.then(|| backend.name());
+                let stopped_in = Some(backend.name());
                 expect(
                     &mut failures,
                     run.backend.as_deref() == stopped_in
