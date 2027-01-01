@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Failed tools, unsupported startup operations and genuine specification errors
 use serde_json::Value;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
