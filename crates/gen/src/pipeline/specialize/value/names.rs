@@ -204,7 +204,7 @@ impl<'a> Spec<'a> {
         };
         if let Bound::Val(v) = b {
             return match d {
-                Demand::Value | Demand::Assignment => Ok(v),
+                Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
                 Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
@@ -220,7 +220,10 @@ impl<'a> Spec<'a> {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-            (Demand::Value | Demand::Truth(_) | Demand::Invariant, Some(frame)) => Some(frame),
+            (
+                Demand::Value | Demand::Listed | Demand::Truth(_) | Demand::Invariant,
+                Some(frame),
+            ) => Some(frame),
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)

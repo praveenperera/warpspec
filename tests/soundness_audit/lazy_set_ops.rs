@@ -1,6 +1,7 @@
 //! Soundness regressions for lazy set emptiness (`SetCupValue`/`SetCapValue`/`SetDiffValue`/
 //! `UnionValue`) across the interpreter, cold automatic selection, JIT and rustc
 
+use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, counts};
 use crate::support::{check, modes, write_spec};
 
@@ -186,6 +187,180 @@ F == {{s \in SUBSET {{x}} : IF s = {{}} THEN TRUE ELSE 1 \div 0 = 0}}
                /\ x' \in ((({{2}} \X (F \X U)) \cup (SUBSET {{1}})) \X {{}})
 Next == Check(UNION SUBSET {{x, x + 1}})"#
             ),
+        );
+    }
+}
+
+/// Where a spec tests its predicate `T`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tested {
+    Init,
+    Next,
+    Constraint,
+    Invariant,
+}
+
+/// Checks `test`, whose `W` and the variable `w` are the model value `None` where `x` is 0 and a
+/// set elsewhere, and `N` the integer 5 or a set. A forced compiled backend refuses for
+/// `compiled` where it has no answer
+fn check_operand(
+    name: &str,
+    test: &str,
+    tested: &[Tested],
+    inv: &str,
+    compiled: Option<Decline>,
+    want: Answer,
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let at = |place| match tested.contains(&place) {
+        true => "T",
+        false => "TRUE",
+    };
+    let (init, next, constraint) = (at(Tested::Init), at(Tested::Next), at(Tested::Constraint));
+    let tla = format!(
+        r"---- MODULE {name} ----
+EXTENDS Integers, Sequences
+CONSTANT None
+VARIABLES x, k, w
+C == {{2}}
+Set(i) == CASE i = 0 -> None [] i = 1 -> {{1, 2}} [] OTHER -> {{3}}
+W == Set(x)
+N == IF x = 0 THEN 5 ELSE {{x}}
+T == {test}
+Init == x \in 0..2 /\ k = 0 /\ w = Set(x) /\ {init}
+Next == {next} /\ k < 2 /\ k' = k + 1 /\ x' \in 0..2 /\ w' = Set(x')
+Con == {constraint}
+Inv == {inv}
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT None = None\nINVARIANT Inv\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n";
+    let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg);
+    for backend in ALL_BACKENDS {
+        for mode in modes(dir.path(), name) {
+            if backend == "interp" && !mode.is_empty() {
+                continue;
+            }
+            let (code, v) = check(&tla, &cfg, backend, &mode);
+            let at = format!("{name} {backend} {mode:?}");
+            let forced = forces_compiled(backend) || !mode.is_empty();
+            match compiled.filter(|_| forced) {
+                Some(why) => assert_declined(&at, code, &v, why),
+                None => assert_answer(&at, code, &v, &want),
+            }
+        }
+    }
+}
+
+fn state(x: u32, k: u32, w: &str) -> serde_json::Value {
+    serde_json::json!({"x": x.to_string(), "k": k.to_string(), "w": w})
+}
+
+/// `\cup`, `\cap` and `\` are computed at once only where an operand is `Reducible`
+/// (`SetEnumValue`, `IntervalValue`). A model value or an integer is not, so `None \cup {2}` is
+/// a `SetCupValue` that tests `{2}` first and never asks `None`
+#[test]
+fn a_member_found_first_never_asks_an_operand_that_is_no_set() {
+    let test = r"
+  /\ 2 \in (W \cup C)
+  /\ 2 \in (C \cup W)
+  /\ 2 \in (w \cup C)
+  /\ 2 \in (N \cup C)
+  /\ 2 \in ([a |-> W].a \cup C)
+  /\ 2 \in ((W \cup C) \cup {7})
+  /\ 2 \in (C \cup (W \cup {7}))
+  /\ 2 \in (C \cup (w \cap W))
+  /\ 2 \in (C \cup (W \ C))
+  /\ 2 \in ((C \cup W) \cap ({2, 7} \cup W))
+  /\ 1 \notin (({1} \cup W) \ ({1, 7} \cup W))
+  /\ LET S == W \cup C IN 2 \in S";
+    let trace = [0, 1, 2].map(|k| state(0, k, "None"));
+    check_operand(
+        "NonSetSkipped",
+        test,
+        &[Tested::Init, Tested::Next, Tested::Constraint],
+        "k # 2",
+        None,
+        Answer::violated("Inv", (7, 13, 3), &trace),
+    );
+}
+
+/// A test that reaches the operand fails there in every position, `{2}` of `None \cup {2}` and
+/// `SUBSET {2}` of `(SUBSET {2}) \cup {1, 2}` having been asked first or last as TLC orders them
+#[test]
+fn a_member_asked_of_an_operand_that_is_no_set_is_tlcs_error() {
+    let none = [state(0, 0, "None")];
+    let pair = [state(1, 0, "{1, 2}")];
+    for (name, test) in [
+        ("CupLeft", r"1 \in (W \cup C)"),
+        ("CupRight", r"1 \in (C \cup W)"),
+        ("Cap", r"2 \in (W \cap w)"),
+        ("Minus", r"2 \in (W \ C)"),
+        ("EmptyCup", r"2 \in ((C \ C) \cup W)"),
+    ] {
+        for (at, inv, want) in [
+            (
+                Tested::Init,
+                "TRUE",
+                Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
+            ),
+            (
+                Tested::Next,
+                "TRUE",
+                Answer::error(75, "next_evaluation", (3, 3, 1), &none),
+            ),
+            (
+                Tested::Constraint,
+                "TRUE",
+                Answer::error(75, "init_evaluation", (0, 3, 1), &none),
+            ),
+            (
+                Tested::Invariant,
+                "T => k # 1",
+                Answer::invariant_error(75, "Inv", (1, 3, 1), &none),
+            ),
+        ] {
+            let name = format!("{name}{at:?}");
+            check_operand(&name, test, &[at], inv, None, want);
+        }
+    }
+    let test = r"{2} \in ((SUBSET C) \cup w)";
+    check_operand(
+        "PowerInvariant",
+        test,
+        &[Tested::Invariant],
+        "T => k # 1",
+        None,
+        Answer::invariant_error(75, "Inv", (2, 3, 1), &pair),
+    );
+    check_operand(
+        "PowerNext",
+        test,
+        &[Tested::Next],
+        "TRUE",
+        None,
+        Answer::error(75, "next_evaluation", (6, 6, 2), &pair),
+    );
+}
+
+/// TLC never lists a set no test asks for, and a compiled search that would list it stops
+/// without an answer rather than reporting the error of doing so
+#[test]
+fn an_unlisted_set_of_an_operand_that_is_no_set_raises_nothing() {
+    let trace = [0, 1].map(|k| state(0, k, "None"));
+    for (name, test) in [
+        ("InTuple", r"Len(<<W \cup C>>) = 1"),
+        ("InUnion", r"2 \in (C \cup UNION {W, C})"),
+        ("InSubset", r"C \subseteq (W \cup C)"),
+        ("InEmptySubset", r"{} \subseteq (W \cup C)"),
+    ] {
+        check_operand(
+            name,
+            test,
+            &[Tested::Invariant],
+            "T => k # 1",
+            Some(Decline::Runner("unsupported")),
+            Answer::violated("Inv", (4, 4, 2), &trace),
         );
     }
 }

@@ -7,7 +7,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
 use super::super::sets::TupleWidth;
-use super::super::value::comparable;
+use super::super::value::{Demand, comparable};
 use super::super::{R, Spec, St, members, sorts, unsupported};
 use super::Listing;
 use crate::pipeline::analysis::{Application, application};
@@ -41,7 +41,7 @@ impl<'a> Spec<'a> {
             && self.form(st, &bind.set, env).reduces().is_none()
         {
             let id = Some(a.id());
-            let sets = self.bind_sets(binds, env, st, id)?;
+            let sets = self.bind_sets(binds, env, st, Demand::Listed, id)?;
             let charge = self.contexts_charge(st, binds, &sets, env, id)?;
             self.materialization(charge, false, id)?;
             return self.collect_set(
@@ -62,10 +62,11 @@ impl<'a> Spec<'a> {
         sets: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let v = self.union_operand(sets, env, st)?;
-        self.big_union(v, sets, env, st, id)
+        self.big_union(v, sets, env, st, d, id)
     }
 
     /// A lazy UNION can repeat both entire component sets and members within each one.
@@ -75,6 +76,7 @@ impl<'a> Spec<'a> {
         sets: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let walk = self.union_walk(sets, env, st);
@@ -102,10 +104,16 @@ impl<'a> Spec<'a> {
                     | Node::Rec(_)
                     | Node::Fun(_) => None,
                 };
+                // TLC keeps a UNION lazily where a member is no set
+                let raising = match sizes {
+                    None if !d.lists() => self.raising.entry(),
+                    Some(_) | None => self.raising,
+                };
                 let charge = sizes.and_then(|sizes| walk.charge_each(&sizes));
                 let listed = self.charge_union(walk, charge, id)?;
                 let r = ops::big_union::<_, OpError>(self.tree, &s);
-                (CoreVal::Static(self.op(r, id)?), listed)
+                let all = self.raising(raising, |s| s.op(r, id))?;
+                (CoreVal::Static(all), listed)
             }
             v @ CoreVal::Dynamic(_, Sort::Set(_))
                 if matches!(sorts::elem(&sorts::of(&v)), Sort::Set(_)) =>
@@ -121,7 +129,13 @@ impl<'a> Spec<'a> {
             }
             v @ CoreVal::Dynamic(_, Sort::Dynamic) => {
                 let outer = self.listed_most(&v, id)?;
-                let all = self.on_arena(ArenaOp::Flatten, [v], id)?;
+                let shape = self.shape(&v);
+                let member = self.shapes.elem(shape);
+                let fails = d.lists() || self.holds_sets(member) == Some(true);
+                let all = match fails {
+                    true => self.on_arena(ArenaOp::Flatten, [v], id)?,
+                    false => self.on_arena_or_trap(ArenaOp::Flatten, [v], id)?,
+                };
                 let each = self.listed_most(&all, id)?;
                 let charge = outer.zip(each).and_then(|(n, m)| walk.charge(n, m));
                 let listed = self.charge_union(walk, charge, id)?;

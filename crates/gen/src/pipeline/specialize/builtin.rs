@@ -99,24 +99,26 @@ impl<'a> Spec<'a> {
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
         }
-        // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
-        // order of its own, walks the left set's members one at a time in TLC's order through
+        // a subset test against a set TLC may not hold reduced, an interval, or of a set TLC
+        // lists in an order of its own, walks the left set's members one at a time in TLC's order through
         // the single SetForm owner
         if let (B::Subseteq, [left, right]) = (b, args) {
             let right_class = self.form(st, right, env);
             if right_class.reduces() != Some(true)
                 || right_class == SetClass::Interval
                 || !self.form(st, left, env).lists_canonically()
+                || self.may_stay_lazy(right, env, st)?
             {
                 return self.subset_of(left, right, env, st, id);
             }
         }
         let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            vals.push(if b == B::BigUnion {
-                self.union_operand(a, env, st)?
-            } else {
-                self.value(a, env, st)?
+        for (i, a) in args.iter().enumerate() {
+            vals.push(match b {
+                B::BigUnion => self.union_operand(a, env, st)?,
+                B::Cardinality => self.listed(a, env, st)?,
+                B::Subseteq if i == 0 => self.listed(a, env, st)?,
+                _ => self.value(a, env, st)?,
             });
         }
         self.builtin_of(b, args, vals, env, st, id)
@@ -232,7 +234,7 @@ impl<'a> Spec<'a> {
                 CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
             },
             B::BigUnion => self
-                .big_union(arg(0), &args[0], env, st, id)
+                .big_union(arg(0), &args[0], env, st, Demand::Value, id)
                 .map(|v| v.value),
             B::Domain => self.domain(arg(0), id),
             B::Cardinality => match arg(0) {
@@ -525,7 +527,7 @@ impl<'a> Spec<'a> {
                     .iter()
                     .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
             {
-                let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
+                let mut sets = self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
                 return Ok(sets.remove(0));
             }
             if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {

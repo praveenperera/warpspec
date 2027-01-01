@@ -662,11 +662,44 @@ impl<'p> Machine<'p> {
     }
 
     /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
-    /// tells of it, else what the expression does ([`Self::built_by`])
+    /// tells of it, else what the expression does ([`Self::built_by`]). A scalar tells of none,
+    /// but `{} \cup v` gives `v` back and its own source to it, and nothing says whether an
+    /// `IF` or a `CASE` chose such a union
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
         match self.source_of(v) {
             ValueSource::Unknown => self.built_by(e, env, cx),
+            known if is_scalar(v) => match self.built_by(e, env, cx) {
+                built @ ValueSource::Built(_) => built,
+                ValueSource::Unknown if self.may_choose_union(e, env, cx) => ValueSource::Unknown,
+                ValueSource::Unsourced
+                | ValueSource::Decoded
+                | ValueSource::Closure(_)
+                | ValueSource::Unknown => known,
+            },
             known => known,
+        }
+    }
+
+    /// Whether `e` passes on the value of an `IF` or a `CASE` one branch of which is a `\cup`
+    fn may_choose_union(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> bool {
+        let Ok(Origin { e, env, cx }) = self.origin(e, env, cx) else {
+            return true;
+        };
+        let union = |branch: &'p Expr| match self.origin(branch, &env, &cx) {
+            Ok(at) => {
+                matches!(at.e.kind, ExprKind::Builtin(BuiltinId::Union, _))
+                    || self.may_choose_union(at.e, &at.env, &at.cx)
+            }
+            Err(ChainTooLong) => true,
+        };
+        match &e.kind {
+            ExprKind::If(_, yes, no) => union(yes) || union(no),
+            ExprKind::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| x)
+                .chain(other.as_deref())
+                .any(union),
+            _ => false,
         }
     }
 

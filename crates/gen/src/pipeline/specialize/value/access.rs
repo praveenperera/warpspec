@@ -271,7 +271,7 @@ impl<'a> Spec<'a> {
     /// An unselected constructor still evaluates its bounds in order
     pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
         if let Some(c) = self.constructor(e, env) {
-            self.bind_sets(c.binds, &c.env, st, Some(e.id()))?;
+            self.bind_sets(c.binds, &c.env, st, Demand::Value, Some(e.id()))?;
         } else {
             self.value(e, env, st)?;
         }

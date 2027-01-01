@@ -51,6 +51,9 @@ enum Made {
 pub(super) enum Demand {
     /// The value as it is
     Value,
+    /// A set TLC lists as soon as it has it, which fails where it kept the set lazily for an
+    /// operand that is no set
+    Listed,
     /// A set whose canonical members must preserve the assignment stream
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
@@ -63,6 +66,22 @@ pub(super) enum Demand {
 }
 
 impl Demand {
+    /// Whether TLC lists the set as soon as it has it
+    pub(super) fn lists(self) -> bool {
+        match self {
+            Self::Listed | Self::Assignment => true,
+            Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => false,
+        }
+    }
+
+    /// What an operand TLC lists only to list the set made of it is asked for
+    pub(super) fn of_operand(self) -> Self {
+        match self.lists() {
+            true => Self::Listed,
+            false => Self::Value,
+        }
+    }
+
     /// Whether a value already evaluated on a dominating path under `self` (yielding `val`)
     /// satisfies a later use with demand `needed`
     pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
@@ -71,11 +90,15 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            (
+                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Listed,
+            ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
+            (
+                Self::Value | Self::Listed | Self::Truth(_) | Self::Invariant,
+                Self::Truth(_) | Self::Invariant,
+            ) => self == needed || sorts::of(val) == Sort::Bool,
         }
     }
 }
@@ -84,6 +107,11 @@ impl<'a> Spec<'a> {
     /// Specializes the value of `e` in `env`, reading the state as `st` says
     pub(super) fn value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
         self.value_by(e, env, st, Demand::Value)
+    }
+
+    /// Specializes the set `e` where TLC lists it at once
+    pub(super) fn listed(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        self.value_by(e, env, st, Demand::Listed)
     }
 
     /// Specializes `e` as a Boolean, TLC's error where it is not one, naming the use `what`
@@ -171,7 +199,7 @@ impl<'a> Spec<'a> {
             ExprKind::SetEnum(xs) => return self.set_literal(xs, env, st, d, id),
             ExprKind::SetFilter(b, p) => {
                 return self
-                    .filter_value(b, p, env, st, e)
+                    .filter_value(b, p, env, st, d, e)
                     .and_then(|v| self.demanded(Evaluated::new(v, RawEntries::Distinct), d, id));
             }
             ExprKind::SetMap(body, binds) => {
@@ -266,9 +294,9 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let made = match (b, args) {
             (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
-                self.combine_sets(b, [x, y], env, st, id)
+                self.combine_sets(b, [x, y], env, st, d, id)
             }
-            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, id),
+            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d, id),
             _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
             (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
@@ -328,7 +356,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Assignment => Ok(v),
+            Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),

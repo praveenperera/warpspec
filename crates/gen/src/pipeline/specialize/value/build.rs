@@ -170,7 +170,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<Evaluated> {
         let id = Some(e.id());
-        let sets = self.bind_sets(binds, env, st, id)?;
+        let sets = self.bind_sets(binds, env, st, Demand::Listed, id)?;
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
         let charge = self.contexts_charge(st, binds, &sets, env, id)?;
@@ -278,7 +278,7 @@ impl<'a> Spec<'a> {
                 });
             }
         }
-        let sets = self.bind_sets(binds, env, st, id)?;
+        let sets = self.bind_sets(binds, env, st, Demand::Value, id)?;
         // The canonical empty graph is a sequence. A multi-argument lambda
         // never is, even after conversion, and EXCEPT still checks its arity.
         if binds.len() > 1

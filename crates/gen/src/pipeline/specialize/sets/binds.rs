@@ -1,10 +1,11 @@
 //! The domains a binder ranges over and the locals each of its members opens
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
+use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
@@ -44,12 +45,13 @@ impl TupleWidth {
 
 impl<'a> Spec<'a> {
     /// Each bound's domain, evaluated once in source order, each checked enumerable before
-    /// the next is evaluated
+    /// the next is evaluated. TLC lists them at once where demand `d` says so
     pub(in crate::pipeline::specialize) fn bind_sets(
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
@@ -57,17 +59,36 @@ impl<'a> Spec<'a> {
         for b in binds {
             let s = match sets.last() {
                 Some(prev) if b.shares_set => prev.clone(),
-                Some(_) | None => {
-                    let v = match self.kept_domains.get(&b.set.id()) {
-                        Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
-                    };
-                    self.enumerable(v, id)?
-                }
+                Some(_) | None => match self.kept_domains.get(&b.set.id()) {
+                    Some(kept) => {
+                        let kept = CoreVal::Static(kept.clone());
+                        self.enumerable(kept, id)?
+                    }
+                    None => self.domain_set(&b.set, env, st, d, id)?,
+                },
             };
             sets.push(s);
         }
         Ok(sets)
+    }
+
+    /// The value of the domain `set`, TLC's error for one it cannot list. Where demand `d` does
+    /// not say that TLC lists it, one that is no set stops the run
+    pub(in crate::pipeline::specialize) fn domain_set(
+        &mut self,
+        set: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let class = self.value_class(st, set, env);
+        let v = self.value_by(set, env, st, d.of_operand())?;
+        if class.class.reduces() == Some(true) {
+            let is_set = self.reduces(&v, class.basis, id)?;
+            self.kept_at_once(is_set, d, id)?;
+        }
+        self.enumerable(v, id)
     }
 
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,
@@ -107,10 +128,7 @@ impl<'a> Spec<'a> {
                     let hi = self.value(&args[1], env, st)?;
                     self.walked_interval(lo, hi, at)?
                 }
-                _ => {
-                    let v = self.value(&b.set, env, st)?;
-                    Domain::Set(self.enumerable(v, id)?)
-                }
+                _ => Domain::Set(self.domain_set(&b.set, env, st, Demand::Listed, id)?),
             };
             domains.push(domain);
         }

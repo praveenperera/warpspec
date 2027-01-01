@@ -33,10 +33,11 @@ pub(super) struct SpecMark {
 }
 
 /// A proof describes a walk that will run separately. A folded result
-/// replaces the walk, so its argument reads still count
+/// replaces the walk, so its argument reads still count. A kept walk is the evaluation itself
 pub(super) enum Trial<T> {
     Proof(T),
     Folded(T),
+    Kept(T),
 }
 
 impl<'a> Spec<'a> {
@@ -61,9 +62,11 @@ impl<'a> Spec<'a> {
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         self.open();
         let r = f(self);
-        self.names.truncate(names);
-        self.levels.truncate(levels);
-        self.entries = entries;
+        if !matches!(r, Ok(Trial::Kept(_))) {
+            self.names.truncate(names);
+            self.levels.truncate(levels);
+            self.entries = entries;
+        }
         match r {
             Ok(Trial::Folded(value)) => {
                 self.discard_code(mark);
@@ -71,6 +74,11 @@ impl<'a> Spec<'a> {
             }
             Ok(Trial::Proof(value)) => {
                 self.forget(mark);
+                Ok(value)
+            }
+            Ok(Trial::Kept(value)) => {
+                self.keep(mark);
+                self.merge_scope();
                 Ok(value)
             }
             Err(h) => {

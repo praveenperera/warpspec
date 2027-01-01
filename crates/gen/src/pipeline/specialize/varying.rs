@@ -13,6 +13,7 @@ use warpspec_sema::order::model_type;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::{R, Spec, sorts, unsupported};
+use crate::pipeline::analysis::{ProvenShape, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, Sort, Stmt,
 };
@@ -194,6 +195,59 @@ impl Spec<'_> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.raising(self.raising.entry(), |s| s.on_arena(op, args, id))
+    }
+
+    /// Whether the value `v` is a set
+    pub(super) fn is_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        let known = match v {
+            CoreVal::Static(c) => Some(matches!(c.node(), Node::Set(_))),
+            CoreVal::Dynamic(_, Sort::Set(_) | Sort::Bottom) => Some(true),
+            CoreVal::Dynamic(
+                _,
+                Sort::Bool
+                | Sort::Int
+                | Sort::Str
+                | Sort::Symbol
+                | Sort::Model
+                | Sort::Seq(_)
+                | Sort::Tuple(_)
+                | Sort::Variants(_)
+                | Sort::Record(_)
+                | Sort::Function { .. },
+            ) => Some(false),
+            CoreVal::Dynamic(_, Sort::Dynamic) => {
+                let shape = self.shape(v);
+                self.holds_sets(shape)
+            }
+        };
+        match known {
+            Some(known) => Ok(self.bool(known)),
+            None => self.on_arena(ArenaOp::IsSet, [v.clone()], id),
+        }
+    }
+
+    /// Whether the values of `shape` are sets, none where some may be and others not
+    pub(super) fn holds_sets(&mut self, shape: ProvenShape) -> Option<bool> {
+        let open = self.shapes.open(shape);
+        match self.shapes.get(open) {
+            Shape::Set { .. } => Some(true),
+            Shape::Value(c) => Some(matches!(c.node(), Node::Set(_))),
+            Shape::Atoms(all) => {
+                let sets = all.iter().filter(|c| matches!(c.node(), Node::Set(_)));
+                match sets.count() {
+                    0 => Some(false),
+                    n if n == all.len() => Some(true),
+                    _ => None,
+                }
+            }
+            Shape::Int(_)
+            | Shape::Seq { .. }
+            | Shape::Tuple(_)
+            | Shape::Records(_)
+            | Shape::Fun { .. }
+            | Shape::Map { .. } => Some(false),
+            Shape::Bottom | Shape::Dynamic => None,
+        }
     }
 
     /// How many members TLC may list of the set `v`, which a run holding more than the room

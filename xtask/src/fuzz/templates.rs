@@ -1985,7 +1985,9 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
         ("mixed_cup", r"W \cup C"),
         ("mixed_cup_right", r"C \cup W"),
         ("mixed_cap", r"W \cap (C \cup {1})"),
+        ("mixed_cap_right", r"(C \cup {1}) \cap W"),
         ("mixed_minus", r"W \ C"),
+        ("mixed_minus_right", r"(C \cup {1}) \ W"),
         ("mixed_flatten", "UNION {W, C}"),
         ("mixed_plain", "W"),
     ]);
@@ -2003,6 +2005,18 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
         false => ("mixed_guarded", "x # 0"),
     };
     let (used, next, inv, deadlock) = *rng.pick(&[
+        (
+            "mixed_init",
+            r"k < 2 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
+            "TRUE",
+            false,
+        ),
+        (
+            "mixed_constraint",
+            r"k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
+            "TRUE",
+            false,
+        ),
         (
             "mixed_invariant",
             r"k < 3 /\ k' = k + 1 /\ x' \in 0..Top /\ UNCHANGED m",
@@ -2023,6 +2037,14 @@ fn model_or_set(rng: &mut Rng) -> TextSpec {
             false,
         ),
     ]);
+    let init = match used {
+        "mixed_init" => r" /\ Held",
+        _ => "",
+    };
+    let constraint = match used {
+        "mixed_constraint" => "CONSTRAINT Held\n",
+        _ => "",
+    };
     let mut spec = small_case(
         "",
         format!(
@@ -2035,11 +2057,11 @@ T == {{{b}, {c}}}
 W == {set}
 V == {value}
 Held == {guard} /\ ({test})
-Init == x \in 0..Top /\ k = 0 /\ m = 0
+Init == x \in 0..Top /\ k = 0 /\ m = 0{init}
 Next == {next}
 Inv == {inv}"
         ),
-        "CONSTANT None = None\nINVARIANT Inv\n",
+        &format!("CONSTANT None = None\nINVARIANT Inv\n{constraint}"),
         deadlock,
         made,
     );
@@ -6852,7 +6874,9 @@ mod tests {
                     "mixed_cup",
                     "mixed_cup_right",
                     "mixed_cap",
+                    "mixed_cap_right",
                     "mixed_minus",
+                    "mixed_minus_right",
                     "mixed_flatten",
                     "mixed_plain",
                     "mixed_eq",
@@ -6863,6 +6887,8 @@ mod tests {
                     "mixed_superset",
                     "mixed_guarded",
                     "mixed_unguarded",
+                    "mixed_init",
+                    "mixed_constraint",
                     "mixed_invariant",
                     "mixed_deadlock",
                     "mixed_update",

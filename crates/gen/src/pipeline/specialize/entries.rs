@@ -7,10 +7,10 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use warpspec_value::entries::{self, Allocation};
 
 use super::env::{Callable, Env};
-use super::sets::SetVal;
+use super::sets::{Arm, Choice, SetVal};
 use super::value::{Demand, all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
-use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
+use crate::pipeline::analysis::{Basis, FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
 use crate::pipeline::types::{ArenaOp, DeclineReason, TrapReason};
 
@@ -736,7 +736,17 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
-        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        self.operand_by(expr, env, st, Demand::Value)
+    }
+
+    pub(super) fn operand_by(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let v = self.evaluated(expr, env, st, d)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
             let bound = match &expr.kind {
@@ -851,6 +861,7 @@ impl<'a> Spec<'a> {
         [left, right]: [&'a Expr; 2],
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let op = match op {
@@ -859,11 +870,37 @@ impl<'a> Spec<'a> {
             BuiltinId::SetMinus => SetOp::Difference,
             _ => unreachable!("not a set combination"),
         };
-        let ca = self.form(st, left, env).reduces();
-        let cb = self.form(st, right, env).reduces();
+        let forms = [left, right].map(|x| self.value_class(st, x, env));
+        let [ca, cb] = forms.map(|f| f.class.reduces());
         let reduces = [ca, cb].map(|c| c == Some(true));
-        if op != SetOp::Union && reduces[0] && !reduces[1] {
-            let a = self.operand(left, env, st)?;
+        if op == SetOp::Intersect && reduces[1] && self.may_stay_lazy(left, env, st)? {
+            let target = self.set_val(left, env, st)?;
+            let first = self.reducible(&target, id)?;
+            return self.conditional_value(
+                first,
+                |s| {
+                    let a = s.operand(left, env, st)?;
+                    s.narrow_by(a, right, (left, env, st), op, id)
+                },
+                |s| {
+                    let b = s.operand(right, env, st)?;
+                    s.computed_at_once(op, [None, Some((&b.value, forms[1].basis))], d, id)?;
+                    s.narrow_receiver(b, target, (right, env, st), op, id)
+                },
+            );
+        }
+        // TLC lists a union's operands and a difference's left one to list the set, and takes
+        // the members of an intersection from either
+        let inner = match op {
+            SetOp::Union | SetOp::Difference => d.of_operand(),
+            SetOp::Intersect => Demand::Value,
+        };
+        if op != SetOp::Union
+            && reduces[0]
+            && (!reduces[1] || self.may_stay_lazy(right, env, st)?)
+        {
+            let a = self.operand_by(left, env, st, inner)?;
+            self.computed_at_once(op, [Some((&a.value, forms[0].basis)), None], d, id)?;
             return self.narrow_by(a, right, (left, env, st), op, id);
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
@@ -874,16 +911,33 @@ impl<'a> Spec<'a> {
                 self.require_distinct(left, env, st, id)?;
                 self.require_distinct(right, env, st, id)?;
             }
+            self.computed_at_once(op, [None, Some((&b.value, forms[1].basis))], d, id)?;
             return self.narrow_receiver(b, target, (right, env, st), op, id);
         }
-        let a = self.operand(left, env, st)?;
-        let b = self.operand(right, env, st)?;
+        let a = self.operand_by(left, env, st, inner)?;
+        let b = match op {
+            SetOp::Union => self.operand_by(right, env, st, inner)?,
+            SetOp::Intersect | SetOp::Difference => self.operand(right, env, st)?,
+        };
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
         let reduces = [ca, cb].map(|c| c == Some(true));
         let known = self.computed_val(st, left, env, &a.value)
             && self.computed_val(st, right, env, &b.value);
         let (sa, sb) = (sorts::of(&a.value), sorts::of(&b.value));
+        let claimed = match op {
+            SetOp::Union => reduces == [true, true],
+            SetOp::Intersect => reduces != [false, false],
+            SetOp::Difference => reduces[0],
+        };
+        if claimed {
+            let [x, y] = forms.map(|f| f.basis);
+            let operands = [
+                reduces[0].then_some((&a.value, x)),
+                reduces[1].then_some((&b.value, y)),
+            ];
+            self.computed_at_once(op, operands, d, id)?;
+        }
         self.compared(&sa, &sb, id, |_| !known)?;
         if op == SetOp::Union && reduces[0] && empty_set(&a.value) {
             return Ok(b);
@@ -1028,6 +1082,67 @@ impl<'a> Spec<'a> {
         Ok(built.reducible(true))
     }
 
+    /// Checks that TLC computes `op` at once, which it does not where an operand whose class
+    /// says so is no set. Only the operands a class says it computes are given
+    fn computed_at_once(
+        &mut self,
+        op: SetOp,
+        operands: [Option<(&CoreVal, Basis)>; 2],
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let [a, b] = operands;
+        let mut reducible = |x: Option<(&CoreVal, Basis)>| match x {
+            Some((v, basis)) => self.reduces(v, basis, id),
+            None => Ok(self.bool(false)),
+        };
+        let [x, y] = [reducible(a)?, reducible(b)?];
+        let mut at_once = self.at_once(op, [x.clone(), y.clone()])?;
+        // an empty enumeration gives the other operand of a union back as it is
+        if op == SetOp::Union {
+            for (set, v) in [(x, a), (y, b)] {
+                let Some((v, _)) = v else { continue };
+                at_once = self.short(false, at_once, |s| {
+                    s.short(true, set, |s| s.is_empty_set(v, id))
+                })?;
+            }
+        }
+        self.kept_at_once(at_once, d, id)
+    }
+
+    /// Whether `v`, whose class says TLC holds it reduced, is so
+    pub(super) fn reduces(&mut self, v: &CoreVal, basis: Basis, id: Option<ExprId>) -> R<CoreVal> {
+        match basis {
+            Basis::Set => Ok(self.bool(true)),
+            Basis::IfSet => self.is_set(v, id),
+        }
+    }
+
+    /// Goes on only where TLC computes a set `at_once`, having otherwise kept it lazily for an
+    /// operand that is no set. Listing that set fails, and a compiled value is listed, so a run
+    /// stops without an answer where nothing says that TLC lists it here
+    pub(super) fn kept_at_once(
+        &mut self,
+        at_once: CoreVal,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        match d.lists() {
+            true => self.check(
+                at_once,
+                FaultCause::EvalError,
+                "Attempted to enumerate a set operation on an operand that is no set".into(),
+                id,
+            ),
+            false => self.trap_unless(
+                at_once,
+                TrapReason::Unsupported,
+                "a set operation on an operand that is no set, which TLC keeps lazily",
+                id,
+            ),
+        }
+    }
+
     /// Stops the run where listing `receiver` and the operand added to it might pass
     /// `-maxSetSize`, or declines where nothing bounds their entries. TLC walks an `added`
     /// operand that implements Reducible in normalized order, without its repeats
@@ -1113,18 +1228,48 @@ impl<'a> Spec<'a> {
         op: SetOp,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let (_, env, st) = at;
-        if let Some([c, yes, no]) = self.unsettled_choice(other, env, st) {
-            let c = self.truth(c, env, st, "an IF condition")?;
-            let kept = base.clone();
-            return self.conditional_value(
-                c,
-                |s| s.narrow_by(kept, yes, at, op, id),
-                |s| s.narrow_by(base, no, at, op, id),
-            );
+        let (_, env, _) = at;
+        self.narrow_by_set(base, (other, env), at, op, id)
+    }
+
+    /// [`Self::narrow_by`] for the operand `other` in its own frames
+    fn narrow_by_set(
+        &mut self,
+        base: Evaluated,
+        (other, env): (&'a Expr, &Env<'a>),
+        at: (&'a Expr, &Env<'a>, &St),
+        op: SetOp,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        let (_, _, st) = at;
+        if let Some(choice) = self.unsettled_choice(other, env, st)? {
+            return self.narrow_by_choice(base, &choice, at, op, id);
         }
         let target = self.set_val(other, env, st)?;
         self.narrow_receiver(base, target, at, op, id)
+    }
+
+    fn narrow_by_choice(
+        &mut self,
+        base: Evaluated,
+        choice: &Choice<'a>,
+        at: (&'a Expr, &Env<'a>, &St),
+        op: SetOp,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, at.2, choice.what())?;
+                let kept = base.clone();
+                self.conditional_value(
+                    test,
+                    |s| s.narrow_by_set(kept, (set, &choice.env), at, op, id),
+                    |s| s.narrow_by_choice(base, &rest, at, op, id),
+                )
+            }
+            Arm::Other(set) => self.narrow_by_set(base, (set, &choice.env), at, op, id),
+            Arm::None(case) => self.no_case(case),
+        }
     }
 
     fn narrow_receiver(

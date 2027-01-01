@@ -39,10 +39,11 @@ pub(super) use self::callgraph::{kept, private_union};
 pub(crate) use self::effects::EffectFacts;
 pub use self::effects::EffectSummary;
 pub(crate) use self::forms::{
-    Assignment, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, LazyForm,
-    MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, ValueForm, VarForms,
-    WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
-    lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
+    Assignment, Basis, ExceptUpdate, FormScope, FrozenVars, FuncKind, Given, GraphKeys, IfSets,
+    LazyForm, LazySet, MAX_REPEATS, Origin, SetClass, SetForm, ShapeFrames, UnionOrder, ValueClass,
+    ValueForm, VarForms, WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at,
+    inspect_set, lists_tuples, member_func_kind, over_interval, scan_target, unwrap_set,
+    value_class,
 };
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};

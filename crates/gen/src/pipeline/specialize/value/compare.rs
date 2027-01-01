@@ -11,6 +11,7 @@ use super::super::sets::TupleWidth;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
+use super::Demand;
 use super::build::{all_static, module_set};
 use crate::pipeline::analysis::{FuncKind, GraphKeys};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
@@ -206,7 +207,7 @@ impl<'a> Spec<'a> {
                 && model_member(&x, self.types.typed()) == Some(false)
                 && let Some(c) = self.unbuilt(b, env, st)
             {
-                self.bind_sets(c.binds, &c.env, st, id)?;
+                self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
                 return Ok(self.bool(false));
             }
             (x, self.value(b, env, st)?)
@@ -244,7 +245,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<(CoreVal, CoreVal)> {
-        let sets = self.bind_sets(c.binds, &c.env, st, id)?;
+        let sets = self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;
         let y = self.value(b, env, st)?;
         if !sorts::of(&y).is_function() {
             return unsupported("a lazy function compared to a possible non-function");

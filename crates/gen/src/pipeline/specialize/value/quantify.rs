@@ -7,6 +7,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::env::Env;
 use super::super::sets::TupleWidth;
 use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
@@ -143,7 +144,7 @@ impl<'a> Spec<'a> {
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
             self.func_set(d, r, Some(b.set.id()), env, st, true)?
         } else {
-            self.value(&b.set, env, st)?
+            self.domain_set(&b.set, env, st, Demand::Listed, id)?
         };
         let sets = [self.enumerable(domain, id)?];
         let Some(statics) = all_static(&sets) else {
@@ -214,9 +215,10 @@ impl<'a> Spec<'a> {
         p: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        d: Demand,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let computed = self.form(st, &b.set, env).reduces() == Some(true);
-        self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, e))
+        self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, d, e))
     }
 }

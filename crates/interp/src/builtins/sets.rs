@@ -6,7 +6,7 @@ use warpspec_tlc_value::stdlib::{self, ModelUpdate};
 use warpspec_tlc_value::{contains_failed_filter, tlc_enumerable};
 
 use super::unlisted;
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::{Ctx, Elements, Env, Machine, Members};
 use crate::value::{
@@ -319,6 +319,8 @@ impl<'p> Machine<'p> {
             _ => false,
         };
         let source = || match (listed, sa) {
+            // TLC refuses it in `\subseteq` itself, before asking any value
+            _ if is_scalar(a) => ValueSource::Unsourced,
             (true, ValueSource::Unsourced) => sb,
             _ => self.between(sa, sb),
         };

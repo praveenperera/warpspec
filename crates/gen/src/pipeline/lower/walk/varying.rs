@@ -98,6 +98,10 @@ impl Ctx<'_> {
                 self.needs_arena()?;
                 return Ok(xs[0].clone().eq(xs[1].clone())?);
             }
+            ArenaOp::IsSet => {
+                self.needs_arena()?;
+                return Ok(StagedVal::arena(ArenaFn::Card, xs)?.field(1)?);
+            }
             ArenaOp::First => {
                 let set = self.arena(b, ArenaFn::Members, xs, site)?;
                 self.guard_fail(b, set.clone().field(1)?.ne(u64v(0))?, site)?;

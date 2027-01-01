@@ -8,8 +8,9 @@ use warpspec_value::canon::CanonValue;
 use super::super::effects::EffectFacts;
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
+use crate::pipeline::core_ir::SetOp;
 
-/// How TLC holds a set
+/// How TLC holds a value, where that value is a set
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SetClass {
     /// A `SetEnumValue`
@@ -22,6 +23,86 @@ pub(crate) enum SetClass {
     Lazy(LazyForm),
     /// The syntax does not tell
     Unknown,
+}
+
+/// Whether a [`SetClass`] says how TLC holds every value of its expression
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Basis {
+    /// Every value is a set held so
+    Set,
+    /// The value, or an operand that decides how TLC holds it, may be no set. TLC's
+    /// `Reducible` tests find none there, so it keeps an operation on it lazily
+    IfSet,
+}
+
+/// The class of an expression's value and what it rests on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValueClass {
+    pub class: SetClass,
+    pub basis: Basis,
+}
+
+impl From<SetClass> for ValueClass {
+    fn from(class: SetClass) -> Self {
+        ValueClass {
+            class,
+            basis: Basis::Set,
+        }
+    }
+}
+
+impl ValueClass {
+    /// Whether every value of the expression is a set TLC computes at once
+    pub(super) fn always_reduces(self) -> bool {
+        self.class.reduces() == Some(true) && self.basis == Basis::Set
+    }
+
+    fn join(self, o: ValueClass) -> ValueClass {
+        ValueClass {
+            class: self.class.join(o.class),
+            basis: self.basis.and(o.basis),
+        }
+    }
+}
+
+impl Basis {
+    fn and(self, o: Basis) -> Basis {
+        match (self, o) {
+            (Basis::Set, Basis::Set) => Basis::Set,
+            (Basis::IfSet, _) | (_, Basis::IfSet) => Basis::IfSet,
+        }
+    }
+}
+
+/// How the operands of a set operation decide what TLC makes of it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Operands {
+    /// Every run finds the operands as their classes say
+    Settled,
+    /// The classes hold only where the operands are sets, which a run has to test
+    ToTest,
+    /// The syntax does not tell one that decides
+    Unknown,
+}
+
+impl Operands {
+    pub(super) fn of(op: SetOp, [a, b]: [ValueClass; 2]) -> Operands {
+        let conditional = |x: ValueClass| x.class.reduces() == Some(true) && !x.always_reduces();
+        let settled = match op {
+            SetOp::Union => !conditional(a) && !conditional(b),
+            SetOp::Intersect => {
+                a.always_reduces() || b.always_reduces() || !conditional(a) && !conditional(b)
+            }
+            SetOp::Difference => !conditional(a),
+        };
+        if settled {
+            Operands::Settled
+        } else if a.class.reduces().is_some() && b.class.reduces().is_some() {
+            Operands::ToTest
+        } else {
+            Operands::Unknown
+        }
+    }
 }
 
 /// The order a union TLC keeps lazily tests its operands in for membership. `Tool` hands
@@ -108,30 +189,46 @@ impl<'a, 'v> Forms<'a, 'v> {
         matches!(&e.kind, ExprKind::SetEnum(xs) if xs.is_empty())
     }
 
+    /// The class of `e` where its value is a set
     pub(super) fn class<F: ShapeFrames<'a>>(
         &self,
         e: &'a Expr,
         frames: &F,
         depth: u32,
     ) -> SetClass {
+        self.value_class(e, frames, depth).class
+    }
+
+    pub(super) fn value_class<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> ValueClass {
         let Some(next) = self.next(depth) else {
-            return SetClass::Unknown;
+            return SetClass::Unknown.into();
         };
         if let Some((e, frames)) = self.follow(e, frames) {
-            return self.class(e, &frames, next);
+            return self.value_class(e, &frames, next);
         }
-        let of = |x: &'a Expr| self.class(x, frames, next);
-        let lazy = SetClass::Lazy;
+        let of = |x: &'a Expr| self.value_class(x, frames, next);
+        let lazy = |form| SetClass::Lazy(form).into();
         match &e.kind {
-            ExprKind::SetEnum(_) | ExprKind::SetMap(..) => SetClass::Enumerated,
+            ExprKind::SetEnum(_) | ExprKind::SetMap(..) => SetClass::Enumerated.into(),
             ExprKind::FuncSet(..) | ExprKind::RecordSet(_) | ExprKind::Product(_) => {
                 lazy(LazyForm::Product)
             }
-            ExprKind::SetFilter(b, _) => match of(&b.set).reduces() {
-                Some(true) => SetClass::Enumerated,
-                Some(false) => lazy(LazyForm::Filter),
-                None => SetClass::Unknown,
-            },
+            ExprKind::SetFilter(b, _) => {
+                let base = of(&b.set);
+                match base.class.reduces() {
+                    Some(true) => ValueClass {
+                        class: SetClass::Enumerated,
+                        ..base
+                    },
+                    Some(false) => lazy(LazyForm::Filter),
+                    None => SetClass::Unknown.into(),
+                }
+            }
             ExprKind::If(c, a, b) => match &c.kind {
                 ExprKind::Lit(Literal::Bool(true)) => of(a),
                 ExprKind::Lit(Literal::Bool(false)) => of(b),
@@ -142,8 +239,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 .map(|(_, x)| x)
                 .chain(other.as_deref())
                 .map(of)
-                .reduce(SetClass::join)
-                .unwrap_or(SetClass::Unknown),
+                .reduce(ValueClass::join)
+                .unwrap_or(SetClass::Unknown.into()),
             ExprKind::Builtin(b, args) => self.builtin_class(e, (*b, args), frames, next),
             _ => self.held(e, frames, next),
         }
@@ -157,16 +254,16 @@ impl<'a, 'v> Forms<'a, 'v> {
         (b, args): (BuiltinId, &'a [Expr]),
         frames: &F,
         next: u32,
-    ) -> SetClass {
+    ) -> ValueClass {
         use BuiltinId as B;
-        let of = |x: &'a Expr| self.class(x, frames, next);
-        let lazy = SetClass::Lazy;
+        let of = |x: &'a Expr| self.value_class(x, frames, next);
+        let lazy = |form| SetClass::Lazy(form).into();
         let held = || self.held(e, frames, next);
         match b {
-            B::Range => SetClass::Interval,
-            B::Boolean => SetClass::Enumerated,
+            B::Range => SetClass::Interval.into(),
+            B::Boolean => SetClass::Enumerated.into(),
             B::Permutations => match args {
-                [x] if self.is_empty_enum(x, frames, next) => SetClass::Enumerated,
+                [x] if self.is_empty_enum(x, frames, next) => SetClass::Enumerated.into(),
                 _ => held(),
             },
             B::Subset => lazy(LazyForm::Subset),
@@ -177,48 +274,75 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             // the first operand TLC computes at once takes the other and builds a SetEnumValue
             B::Intersect => match args {
-                [a, b] => match (of(a).reduces(), of(b).reduces()) {
-                    (Some(true), _) | (_, Some(true)) => SetClass::Enumerated,
-                    (Some(false), Some(false)) => lazy(LazyForm::Intersect),
-                    (None, _) | (_, None) => SetClass::Unknown,
-                },
+                [a, b] => {
+                    let (a, b) = (of(a), of(b));
+                    match (a.class.reduces(), b.class.reduces()) {
+                        (Some(true), _) | (_, Some(true)) => ValueClass {
+                            class: SetClass::Enumerated,
+                            basis: match a.always_reduces() || b.always_reduces() {
+                                true => Basis::Set,
+                                false => Basis::IfSet,
+                            },
+                        },
+                        (Some(false), Some(false)) => lazy(LazyForm::Intersect),
+                        (None, _) | (_, None) => SetClass::Unknown.into(),
+                    }
+                }
                 _ => held(),
             },
             B::SetMinus => match args {
-                [a, _] => match of(a).reduces() {
-                    Some(true) => SetClass::Enumerated,
-                    Some(false) => lazy(LazyForm::Difference),
-                    None => SetClass::Unknown,
-                },
+                [a, _] => {
+                    let a = of(a);
+                    match a.class.reduces() {
+                        Some(true) => ValueClass {
+                            class: SetClass::Enumerated,
+                            ..a
+                        },
+                        Some(false) => lazy(LazyForm::Difference),
+                        None => SetClass::Unknown.into(),
+                    }
+                }
                 _ => held(),
             },
             // UNION is computed at once only over an enumeration of enumerations
             B::BigUnion => match args {
-                [x] if self.enumerates_sets(x, frames, next) => SetClass::Enumerated,
+                [x] if self.enumerates_sets(x, frames, next) => SetClass::Enumerated.into(),
                 _ => held(),
             },
             B::Domain => match args {
-                [f] => self.domain_class(f, frames, next),
+                [f] => self.domain_class(f, frames, next).into(),
                 _ => held(),
             },
             // `toSetEnum` converts every set but one with no enumeration
             B::TlcEval => match args {
-                [x] => match of(x) {
-                    SetClass::Lazy(LazyForm::Infinite) => lazy(LazyForm::Infinite),
-                    SetClass::Unknown => SetClass::Unknown,
-                    SetClass::Enumerated
-                    | SetClass::Interval
-                    | SetClass::Reduced
-                    | SetClass::Lazy(_) => SetClass::Enumerated,
-                },
+                [x] => {
+                    let x = of(x);
+                    match x.class {
+                        SetClass::Lazy(LazyForm::Infinite) => lazy(LazyForm::Infinite),
+                        SetClass::Unknown => SetClass::Unknown.into(),
+                        SetClass::Enumerated
+                        | SetClass::Interval
+                        | SetClass::Reduced
+                        | SetClass::Lazy(_) => ValueClass {
+                            class: SetClass::Enumerated,
+                            ..x
+                        },
+                    }
+                }
                 _ => held(),
             },
             B::BagMethod(check) => match (check, args) {
                 // BagToSet converts the bag, which keeps an interval and lists any other domain
-                (BagCheck::Function, [_, body]) => match of(body) {
-                    SetClass::Lazy(_) => SetClass::Enumerated,
-                    class => class,
-                },
+                (BagCheck::Function, [_, body]) => {
+                    let body = of(body);
+                    match body.class {
+                        SetClass::Lazy(_) => SetClass::Enumerated.into(),
+                        SetClass::Enumerated
+                        | SetClass::Interval
+                        | SetClass::Reduced
+                        | SetClass::Unknown => body,
+                    }
+                }
                 // a bag or a Boolean
                 _ => held(),
             },
@@ -283,27 +407,37 @@ impl<'a, 'v> Forms<'a, 'v> {
         b: &'a Expr,
         frames: &F,
         next: u32,
-    ) -> SetClass {
-        let of = |x: &'a Expr| self.class(x, frames, next);
+    ) -> ValueClass {
+        let of = |x: &'a Expr| self.value_class(x, frames, next);
         // TLC's `SetEnumValue.EmptySet.cup(b)` returns `b` unchanged
         if self.is_empty_enum(a, frames, next) {
             return of(b);
         }
         let (ca, cb) = (of(a), of(b));
         if self.is_empty_enum(b, frames, next) {
-            return match ca.reduces() {
-                Some(true) => SetClass::Enumerated,
-                Some(false) => SetClass::Lazy(LazyForm::Union),
-                None => SetClass::Unknown,
+            return match ca.class.reduces() {
+                Some(true) => ValueClass {
+                    class: SetClass::Enumerated,
+                    ..ca
+                },
+                Some(false) => SetClass::Lazy(LazyForm::Union).into(),
+                None => SetClass::Unknown.into(),
             };
         }
-        match (ca, cb) {
-            (SetClass::Enumerated, SetClass::Enumerated) => SetClass::Enumerated,
-            (x, y) if x.reduces() == Some(true) && y.reduces() == Some(true) => SetClass::Reduced,
+        let basis = ca.basis.and(cb.basis);
+        match (ca.class, cb.class) {
+            (SetClass::Enumerated, SetClass::Enumerated) => ValueClass {
+                class: SetClass::Enumerated,
+                basis,
+            },
+            (x, y) if x.reduces() == Some(true) && y.reduces() == Some(true) => ValueClass {
+                class: SetClass::Reduced,
+                basis,
+            },
             (x, y) if x.reduces() == Some(false) || y.reduces() == Some(false) => {
-                SetClass::Lazy(LazyForm::Union)
+                SetClass::Lazy(LazyForm::Union).into()
             }
-            _ => SetClass::Unknown,
+            _ => SetClass::Unknown.into(),
         }
     }
 
@@ -469,8 +603,10 @@ impl<'a, 'v> Forms<'a, 'v> {
             }
             let inspect = |b: &'a Bind| self.inspect(&b.set, effects, frames, false, next);
             return match binds.as_slice() {
-                [b] if self.class(&b.set, frames, next).reduces() == Some(true) => None,
-                [b] => Some(inspect(b)),
+                [b] => match (self.class(&b.set, frames, next).reduces(), inspect(b)) {
+                    (Some(true), form) if !matches!(form, SetForm::IfSets(_)) => None,
+                    (_, form) => Some(form),
+                },
                 _ => Some(SetForm::Product(binds.iter().map(inspect).collect())),
             };
         }

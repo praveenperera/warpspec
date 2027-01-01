@@ -13,6 +13,7 @@ use super::super::{
     unsupported,
 };
 use super::SetVal;
+use super::choice::{Arm, Choice};
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
@@ -35,7 +36,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let left_val = self.value(left, env, st)?;
+        let left_val = self.listed(left, env, st)?;
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, env, st)?;
@@ -176,52 +177,74 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<CoreVal> {
         let xv = self.value(x, env, st)?;
-        self.value_member_of((x, xv), s, env, st)
+        self.value_member_of((x, env, xv), s, env, st)
     }
 
-    /// The condition and branches of an `IF` between sets TLC holds in forms that differ in how
-    /// they test a member
+    /// The `IF` or `CASE` the set `s` names between sets TLC holds in forms that differ in how
+    /// they test a member, or that may
     pub(in crate::pipeline::specialize) fn unsettled_choice(
-        &self,
+        &mut self,
         s: &'a Expr,
         env: &Env<'a>,
         st: &St,
-    ) -> Option<[&'a Expr; 3]> {
-        if let ExprKind::Label(x) = &s.kind {
-            return self.unsettled_choice(x, env, st);
-        }
-        let ExprKind::If(c, yes, no) = &s.kind else {
-            return None;
+    ) -> R<Option<Choice<'a>>> {
+        let Some((s, env)) = self.unwrap_set_tracked(st, s, env) else {
+            return Ok(None);
         };
-        let settled = self.form(st, s, env).reduces().is_some();
-        (!settled).then_some([&**c, &**yes, &**no])
+        let Some(choice) = Choice::of(s, env) else {
+            return Ok(None);
+        };
+        if self.form(st, s, &choice.env).reduces().is_none() {
+            return Ok(Some(choice));
+        }
+        for set in choice.sets() {
+            if self.may_stay_lazy(set, &choice.env, st)? {
+                return Ok(Some(choice));
+            }
+        }
+        Ok(None)
     }
 
-    /// [`Self::member_of`] for the value `xv` of `x`
+    fn member_of_choice(
+        &mut self,
+        (x, x_env, xv): (&'a Expr, &Env<'a>, CoreVal),
+        choice: &Choice<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        match choice.first() {
+            Arm::Tested { test, set, rest } => {
+                let test = self.truth(test, &choice.env, st, choice.what())?;
+                self.cond(
+                    test,
+                    |s| s.value_member_of((x, x_env, xv.clone()), set, &choice.env, st),
+                    |s| s.member_of_choice((x, x_env, xv.clone()), &rest, st),
+                )
+            }
+            Arm::Other(set) => self.value_member_of((x, x_env, xv), set, &choice.env, st),
+            Arm::None(case) => self.no_case(case),
+        }
+    }
+
+    /// [`Self::member_of`] for the value `xv` of `x` in `x_env`
     fn value_member_of(
         &mut self,
-        (x, xv): (&'a Expr, CoreVal),
+        (x, x_env, xv): (&'a Expr, &Env<'a>, CoreVal),
         s: &'a Expr,
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        if let Some([c, yes, no]) = self.unsettled_choice(s, env, st) {
-            let c = self.truth(c, env, st, "an IF condition")?;
-            return self.cond(
-                c,
-                |sp| sp.value_member_of((x, xv.clone()), yes, env, st),
-                |sp| sp.value_member_of((x, xv.clone()), no, env, st),
-            );
+        if let Some(choice) = self.unsettled_choice(s, env, st)? {
+            return self.member_of_choice((x, x_env, xv), &choice, st);
         }
         let id = Some(s.id());
         let form = self.inspected(s, env, st);
-        let x_kind = self.func_kind(st, x, env);
+        let x_kind = self.func_kind(st, x, x_env);
         // a fresh enumeration has not been normalized. TLC evaluates all
         // elements, then tests them left to right until the first hit
         if let ExprKind::SetEnum(items) = &s.kind
             && items.len() <= MAX_UNROLL
             && !super::super::value::contains_model(&sorts::of(&xv))
-            && !self.may_be_unlisted(st, x, env, &xv)
+            && !self.may_be_unlisted(st, x, x_env, &xv)
         {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
@@ -233,9 +256,9 @@ impl<'a> Spec<'a> {
             }
             return Ok(found);
         }
-        let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
+        let known = !form.tests_subsets() || self.computed_val(st, x, x_env, &xv);
         let sv = self.form_val(form, st)?;
-        let unlisted = self.may_be_unlisted(st, x, env, &xv);
+        let unlisted = self.may_be_unlisted(st, x, x_env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
         let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));
         self.unlisted = outer;
@@ -423,6 +446,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::Union(_)
+                    | SetVal::Either { .. }
                     | SetVal::Intersect(..)
                     | SetVal::Difference(..)
                     | SetVal::RecordSet(_)
@@ -534,6 +558,7 @@ impl<'a> Spec<'a> {
                     | SetVal::Subset(_)
                     | SetVal::FuncSet(..)
                     | SetVal::Union(_)
+                    | SetVal::Either { .. }
                     | SetVal::Intersect(..)
                     | SetVal::Difference(..)
                     | SetVal::RecordSet(_)
@@ -568,6 +593,14 @@ impl<'a> Spec<'a> {
                 let have = self.domain(x.clone(), id)?;
                 let dom_ok = self.eq(have, dom.clone(), id)?;
                 self.short(true, dom_ok, |s| s.ranged(&x, keys, dom, r, st, id))
+            }
+            SetVal::Either { test, yes, no } => {
+                let other = x.clone();
+                self.cond(
+                    test.clone(),
+                    |s| s.member(x, yes, x_kind, st, id),
+                    |s| s.member(other, no, x_kind, st, id),
+                )
             }
             SetVal::Union(parts) => {
                 // SetCupValue.member tests its operands in order, stopping at one that holds

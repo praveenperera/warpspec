@@ -7,7 +7,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::recursion::constant;
-use super::class::{SetClass, bound};
+use super::class::{Basis, SetClass, ValueClass, bound};
 use super::scope::Slots;
 use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
 
@@ -485,14 +485,24 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
-    /// The class of a set taken out of another value
-    pub(super) fn held<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> SetClass {
-        if self.settled_as(Asked::EnumSets, e, frames, depth) {
+    /// The class of a value taken out of another one. What is asked of every set in a value
+    /// holds of one that is no set too
+    pub(super) fn held<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> ValueClass {
+        let class = if self.settled_as(Asked::EnumSets, e, frames, depth) {
             SetClass::Enumerated
         } else if self.settled_as(Asked::Computed, e, frames, depth) {
             SetClass::Reduced
         } else {
             SetClass::Unknown
+        };
+        ValueClass {
+            class,
+            basis: Basis::IfSet,
         }
     }
 
