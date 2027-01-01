@@ -28,6 +28,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `SYMMETRY` over sets of model values and larger permutation groups runs on packed states.
 - `--cpu-backend jit` and `--cpu-backend rustc` check models whose startup draws a random value, such as `C == RandomElement(1..3)`. They keep the value startup drew, as the interpreter does.
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.
+- Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
+- When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
 - A GPU check that cannot order a failure within 2^26 states, or lacks the memory to, goes to the CPU. `--gpu` stops with the reason.
 
 ### Interpreter
@@ -62,6 +64,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
 - `CounterExample` in a `POSTCONDITION` includes each action's name and location, and `console |-> FALSE` after an evaluation error.
 - A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module.
+- `-maxSetSize` counts the repeats TLC lists while it walks a nested lazy set, as well as its members. `UNION {(SUBSET {1, 2}) \cup (SUBSET {1, 2}), {{5}, {6}, {7}}}` has 7 members but lists 11 entries, so a check with `-maxSetSize 10` exits 75, as in TLC.
 - PlusCal macros can return inside a procedure, also when a procedure is named `null`. A bound name that shadows a recursive function is no longer read as a call to it.
 
 [TLC compatibility](docs/tlc-compatibility.md) lists the known TLC soundness bugs and each case WarpSpec refuses.
@@ -90,6 +93,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - The CPU search runs in parallel in the order of a single worker, so its counts, first violation and trace do not depend on the number of threads.
 - Searches drop each breadth-first level once it is expanded and rebuild counterexamples from a compressed log, which reduces memory use.
 - A model with many initial states needs less memory.
+- The interpreter frees temporary functions during a search and stores values repeated across states and `VIEW` keys once. Models that build many functions, such as `MCNanoMedium`, peak at much less memory.
 - A repeated check of an unchanged model can start from a verified cache entry without parsing the spec again.
 - Release binaries are built with ThinLTO.
 

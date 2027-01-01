@@ -6,11 +6,12 @@ call the production function on each row and compare. Then a change to either si
 | File | Proof | Rust functions to call |
 | --- | --- | --- |
 | [packed-abi.json](packed-abi.json) | [PackedAbi.lean](../packed-abi/lean/PackedAbi.lean) | `pack_build`, `decode_build`, `multiply_copies`, `saturating_copies_add`, `check_code`, `decode_inv_code`, `decode_pruned_code` in [packed.rs](../../crates/abi/src/packed.rs) |
-| [lir-arithmetic.json](lir-arithmetic.json) | [LirTrapParity.lean](../lir-trap-parity/lean/LirTrapParity.lean) | One LIR function for each operation and type, through [the trap cases](../../crates/lir/tests/support/trap_cases.rs) on every backend |
+| [lir-arithmetic.json](lir-arithmetic.json) | [LirTrapParity.lean](../lir-trap-parity/lean/LirTrapParity.lean) | One LIR function for each operation and type, through [the arithmetic rules' test](../../crates/lir/src/analysis/arith/vectors.rs), and [the trap cases](../../crates/lir/tests/support/trap_cases.rs) on every backend |
 | [state-layout.json](state-layout.json) | [StateLayout.lean](../state-layout/lean/StateLayout.lean) | `IntegerPolicy` in [startup.rs](../../crates/sema/src/startup.rs), `try_decode_var` in [reader.rs](../../crates/trace/src/layout/reader.rs), a compiled `\E` over intervals for `product` |
 | [temporal-numbering.json](temporal-numbering.json) | [TemporalAttribution.lean](../temporal-attribution/lean/TemporalAttribution.lean) | `assemble` in [frontend.rs](../../crates/tableau/src/frontend.rs), and `build_solutions` in [tlc_schedule.rs](../../crates/tableau/src/tlc_schedule.rs) for `weak_fairness_check` |
 
-No Rust test reads these files yet.
+`crates/lir/src/analysis/arith/vectors.rs` checks every row of `lir-arithmetic.json`. No Rust test
+reads the other files yet.
 
 ## Format
 

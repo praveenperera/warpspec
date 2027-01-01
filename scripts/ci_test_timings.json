@@ -253,6 +253,8 @@
     "forced_backends": 25.94,
     "fp128": 59.66,
     "function_domain_error_parity": 13.98,
+    "fv_parallel_interp_liveness": 23.09,
+    "fv_speculation_adoption": 1.86,
     "gen_outputs": 0.25,
     "generate_mode": 881.25,
     "gpu_report": 0.97,
