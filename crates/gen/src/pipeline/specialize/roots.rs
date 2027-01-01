@@ -5,18 +5,19 @@ use std::collections::HashMap;
 use env::Env;
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
+use warpspec_value::canon::Node;
 
 use super::super::analysis;
 use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
-    Action, AtomEval, AtomSource, Block, End, Invariant, LiveProgram, Slot, StateAtom, StateValue,
-    StepAtom, action_raises,
+    Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
+    StateValue, StepAtom, action_raises,
 };
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
 use super::sites::Raising;
-use super::{Mode, Phase, R, Spec, St, env, static_bool};
+use super::{Mode, R, Spec, St, env, static_bool};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
 /// different subsets of the slots. Index each result by exactly the inputs
@@ -77,13 +78,18 @@ impl<'a> InitTest<'a> {
 impl<'a> Spec<'a> {
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
-        self.phase = Phase::Init;
+        self.phase = EffectPhase::Init;
         let st = St {
             mode: Mode::Init,
             primed: vec![None; self.vars()],
         };
         let r = self.action_root(init, &None, st).map_err(refused);
-        self.regs = None;
+        let left = self.regs.take().unwrap_or_default();
+        self.int_registers = left
+            .into_iter()
+            .filter(|(_, v)| matches!(v, Ok(c) if matches!(c.node(), Node::Int(_))))
+            .map(|(k, _)| k)
+            .collect();
         r
     }
 
@@ -92,7 +98,7 @@ impl<'a> Spec<'a> {
         search: &SearchPlan<'a>,
         can_expand: bool,
     ) -> Result<Vec<Slot>, ControlledError> {
-        self.phase = Phase::Successor;
+        self.phase = EffectPhase::Successor;
         let mut slots = Vec::with_capacity(search.actions.len());
         let mut can_raise = false;
         for action in &search.actions {
@@ -133,7 +139,7 @@ impl<'a> Spec<'a> {
         &mut self,
         search: &SearchPlan<'a>,
     ) -> Result<Vec<Invariant>, ControlledError> {
-        self.phase = Phase::State;
+        self.phase = EffectPhase::State;
         let mut out = Vec::with_capacity(search.invariants.len());
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
@@ -161,7 +167,7 @@ impl<'a> Spec<'a> {
         if !analysis::has_properties(self.input) {
             return Ok(None);
         }
-        self.phase = Phase::State;
+        self.phase = EffectPhase::State;
         let mut state = Vec::new();
         for atom in &search.state_atoms {
             state.push(StateAtom {
@@ -312,7 +318,7 @@ impl<'a> Spec<'a> {
         let Some(e) = &self.input.plan.view else {
             return Ok(None);
         };
-        self.phase = Phase::State;
+        self.phase = EffectPhase::State;
         let st = St {
             mode: Mode::View,
             primed: vec![None; self.vars()],
@@ -322,6 +328,13 @@ impl<'a> Spec<'a> {
                 s.block(|s| s.value(e, &None, &st))
             })
             .map_err(refused)?;
+        if super::super::core_ir::block_needs_runtime(&block) {
+            return Err(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "a VIEW key cannot use the checker's runtime".into(),
+            }
+            .into());
+        }
         Ok(Some(block))
     }
 

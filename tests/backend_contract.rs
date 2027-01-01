@@ -6,7 +6,7 @@ use std::{fs, process::Command, sync::LazyLock};
 use warpspec_abi::wire::claim::{
     BfsExit, ClaimError, ExitClaim, ExpansionFault, SearchExit, SuccessorCheck,
 };
-use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
+use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, EffectGrant};
 use warpspec_interp::{
     CompiledRegisters, CompiledSeenStates, RunConfig, StartupOutcome, Stop, startup,
 };
@@ -605,7 +605,9 @@ fn damaged_evidence_never_settles() {
             };
             let snap = ready.snapshot().unwrap().clone();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                    EffectGrant::Denied,
+                )))
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             let bound = ready.bind_input(&input).unwrap();
@@ -679,7 +681,7 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
     let dir = fixture("INVARIANT Inv");
     let spec = dir.path().join("Cut.tla");
     let cfg = dir.path().join("Cut.cfg");
-    let cpu = CompileRequest::verdict(CompileTarget::Cpu);
+    let cpu = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let gpu = CompileRequest::verdict(CompileTarget::Gpu);
     let config = || RunConfig::recorded(Default::default(), Default::default());
     // even the module name, invariant name and state decoder agree

@@ -39,13 +39,12 @@ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_fra
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
-    Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, Phase, R, Spec, St, UnionOrder,
-    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large,
-    unsupported,
+    Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
+    WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, FoldSource, Generated,
-    IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
+    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
+    Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -1447,7 +1446,7 @@ impl<'a> Spec<'a> {
             .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
             .collect();
         let phase = match st.mode {
-            Mode::Init => Phase::InitCheck,
+            Mode::Init => EffectPhase::InitCheck,
             Mode::Next
             | Mode::Witness
             | Mode::State
@@ -1465,7 +1464,7 @@ impl<'a> Spec<'a> {
                         .iter()
                         .map(|c| (c.expr, FaultStage::ActionConstraint, Mode::Step)),
                 );
-                Phase::Successor
+                EffectPhase::Successor
             }
         };
         let before = std::mem::replace(&mut self.phase, phase);
@@ -1505,7 +1504,7 @@ impl<'a> Spec<'a> {
         let guarded = stmts_may_raise(&check_stmts);
         // successful constant predicates disappear, so the residual tree cannot
         // recover a raising predicate's place by counting preceding checks
-        let init_check = self.phase == Phase::InitCheck && (guarded || r.is_err());
+        let init_check = self.phase == EffectPhase::InitCheck && (guarded || r.is_err());
         let j = match r {
             Ok(v) => match static_bool(&v) {
                 Some(true) if guarded => self.conditional(|s| s.judge(rest, state)),
@@ -1544,7 +1543,7 @@ fn stmts_may_raise(stmts: &[Stmt]) -> bool {
         Stmt::If { then, els, .. } => block_may_raise(then) || block_may_raise(els),
         Stmt::Fold { body, .. } => block_may_raise(body),
         Stmt::Witness { .. } => true,
-        Stmt::Let { .. } => false,
+        Stmt::Let { .. } | Stmt::Effect { .. } => false,
     })
 }
 

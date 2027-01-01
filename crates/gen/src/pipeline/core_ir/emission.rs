@@ -8,8 +8,8 @@ use warpspec_abi::wire::claim;
 use warpspec_sema::startup::ExpansionPolicy;
 
 use super::{
-    Action, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Domain, Generated, Judge, LoopPlan,
-    Node, Slot, Sort, Stmt, TempId,
+    Action, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Domain, Generated, Judge,
+    LoopPlan, Node, Slot, Sort, Stmt, TempId, needs_runtime,
 };
 use crate::pipeline::SuccessorSink;
 
@@ -35,36 +35,41 @@ pub(crate) fn check_guards(program: &CoreProgram) -> Result<(), UnpackedGuard> {
     Ok(())
 }
 
-/// Split static alternatives under pure guards in TLC order. A dynamic iteration must keep its cursor across alternatives
+/// Split static alternatives under pure guards in TLC order. A runtime effect must
+/// execute only once, and a dynamic iteration must keep its cursor across alternatives
 pub(crate) fn executable_slots(
     program: &CoreProgram,
     packed: bool,
 ) -> Result<Vec<ExecutableSlot<'_>>, UnpackedGuard> {
+    let runtime = needs_runtime(program);
     let plan = |body| Emission::plan(body, packed && program.view.is_none());
     let mut slots = Vec::new();
     for source in &program.next {
         let mut prefix = Vec::new();
         let mut action = &source.body;
-        loop {
-            match action {
-                Action::Do(stmts, rest) => {
-                    prefix.push(Prefix::Statements(stmts));
-                    action = rest;
+        if !runtime {
+            loop {
+                match action {
+                    Action::Do(stmts, rest) => {
+                        prefix.push(Prefix::Statements(stmts));
+                        action = rest;
+                    }
+                    Action::If { cond, then, els } if **els == Action::Disabled => {
+                        prefix.push(Prefix::Guard(cond));
+                        action = then;
+                    }
+                    Action::Disabled
+                    | Action::Raise(_)
+                    | Action::Choose(_)
+                    | Action::If { .. }
+                    | Action::ForEach { .. }
+                    | Action::Generate(_)
+                    | Action::Found => break,
                 }
-                Action::If { cond, then, els } if **els == Action::Disabled => {
-                    prefix.push(Prefix::Guard(cond));
-                    action = then;
-                }
-                Action::Disabled
-                | Action::Raise(_)
-                | Action::Choose(_)
-                | Action::If { .. }
-                | Action::ForEach { .. }
-                | Action::Generate(_)
-                | Action::Found => break,
             }
         }
-        if let Action::Choose(xs) = action
+        if !runtime
+            && let Action::Choose(xs) = action
             && xs.len() > 1
         {
             let prefix: Rc<[_]> = prefix.into();
@@ -182,7 +187,7 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
             let (stmt, before) = stmts.split_last()?;
             let Stmt::Let {
                 dst,
-                def: CoreExpr::Binary(op, left, right),
+                def: Def::Expr(CoreExpr::Binary(op, left, right)),
                 ..
             } = stmt
             else {
@@ -202,7 +207,7 @@ fn repeated(mut body: &Action) -> Option<Repeated<'_>> {
             for read in before {
                 let Stmt::Let {
                     sort: Sort::Int,
-                    def: CoreExpr::ReadVar(_),
+                    def: Def::Expr(CoreExpr::ReadVar(_)),
                     ..
                 } = read
                 else {
@@ -271,6 +276,8 @@ pub(crate) enum Batch {
     Unchecked,
     /// Ordered replay can measure the row before restarting the walk
     Measure(Storage, Replay),
+    /// Runtime effects cannot run ahead of the requested ordinal
+    Inline(Storage),
 }
 
 /// When the host needs an ordered row, independently of its normal sink
@@ -287,7 +294,8 @@ impl Batch {
     pub(crate) fn search_storage(self) -> Option<Storage> {
         match self {
             Self::Unchecked | Self::Measure(_, Replay::ArenaFirst) => None,
-            Self::Measure(storage, Replay::AfterOverflow | Replay::Record) => Some(storage),
+            Self::Measure(storage, Replay::AfterOverflow | Replay::Record)
+            | Self::Inline(storage) => Some(storage),
         }
     }
 
@@ -297,7 +305,7 @@ impl Batch {
         match self {
             Self::Measure(_, Replay::Record) => (slot == 0).then_some(0),
             Self::Measure(_, Replay::AfterOverflow | Replay::ArenaFirst) => Some(1),
-            Self::Unchecked => None,
+            Self::Unchecked | Self::Inline(_) => None,
         }
     }
 
@@ -306,12 +314,13 @@ impl Batch {
         words: u64,
         sink: SuccessorSink,
         expansion: ExpansionPolicy,
+        pure: bool,
         arena: bool,
     ) -> Self {
         let replay = match (expansion, sink) {
             (ExpansionPolicy::Continue, _) => Replay::Record,
             (ExpansionPolicy::StopOnViolation, SuccessorSink::Buffered) => Replay::AfterOverflow,
-            (ExpansionPolicy::StopOnViolation, SuccessorSink::Streaming) if arena => {
+            (ExpansionPolicy::StopOnViolation, SuccessorSink::Streaming) if arena && pure => {
                 Replay::ArenaFirst
             }
             (ExpansionPolicy::StopOnViolation, SuccessorSink::Streaming) => return Self::Unchecked,
@@ -345,8 +354,10 @@ impl Batch {
         });
         if total.is_some_and(|n| n <= limit) {
             Self::Unchecked
-        } else {
+        } else if pure {
             Self::Measure(storage, replay)
+        } else {
+            Self::Inline(storage)
         }
     }
 }

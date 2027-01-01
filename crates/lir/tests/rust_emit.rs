@@ -605,6 +605,25 @@ fn emitted_rust_host_arena_visitor_and_features() {
     mb.func("exercise_ext", Ty::Int(Int::I64), false, |fb| {
         let x = fb.param_typed::<i64>("x", Pass::Value)?;
         let mut b = fb.body();
+        let lvl = b.let_val("lvl", StagedVal::host(HostFn::Level, vec![])?)?;
+        let tok = b.let_val(
+            "tok",
+            StagedVal::host(
+                HostFn::PrBegin,
+                vec![StagedVal::bool(true), StagedVal::u64(1)],
+            )?,
+        )?;
+        let tok2 = b.let_val(
+            "tok2",
+            StagedVal::host(
+                HostFn::PrInt,
+                vec![tok.get(), StagedVal::bool(true), x.get().into_val()],
+            )?,
+        )?;
+        let _ = b.let_val(
+            "end",
+            StagedVal::host(HostFn::PrEnd, vec![tok2.get(), StagedVal::bool(true)])?,
+        )?;
         let h_bool = b.let_val(
             "hb",
             StagedVal::arena(ArenaFn::Boolean, vec![StagedVal::bool(true)])?,
@@ -619,7 +638,8 @@ fn emitted_rust_host_arena_visitor_and_features() {
         )?;
         b.host_stmt(HostFn::VisitInt, vec![x.get().into_val()])?;
         b.host_stmt(HostFn::VisitBool, vec![eq_res.get().field(0)?])?;
-        b.ret(x.get().into_val())
+        let sum = lvl.get().wrapping_add(x.get().into_val())?;
+        b.ret(sum)
     })
     .unwrap();
     let m = mb.finish().unwrap();
@@ -636,7 +656,10 @@ fn emitted_rust_host_arena_visitor_and_features() {
     assert!(!emitted.features.uses_sink);
     assert!(!emitted.features.uses_live);
     assert_eq!(emitted.features.widest_int, 64);
-    assert_eq!(emitted.features.host_fns, BTreeSet::new());
+    assert_eq!(
+        emitted.features.host_fns,
+        BTreeSet::from([HostFn::Level, HostFn::PrBegin, HostFn::PrInt, HostFn::PrEnd])
+    );
     assert_eq!(
         emitted.features.arena_fns,
         BTreeSet::from([ArenaFn::Boolean, ArenaFn::Int, ArenaFn::Eq])
@@ -2650,6 +2673,36 @@ fn runner_rejects_incomplete_models_before_execution() {
     assert!(verify(bad_init_pruned).is_err());
     assert!(pruned.pruned_trace.take().is_some());
     assert!(verify(pruned).is_err());
+    // runtime models with pruned checks omit pruned decoders so effects are not repeated
+    let runtime_fixture = pipeline::Fixture::load(
+        "Swap",
+        r"---- MODULE Swap ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \/ (PrintT(99) /\ x' = 0)
+I == x = 0
+Keep == x = 0
+====",
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n",
+    )
+    .unwrap();
+    let runtime_pruned = runner(
+        "Swap",
+        runtime_fixture
+            .compile(
+                warpspec_gen::pipeline::CompileRequest::verdict(
+                    warpspec_gen::pipeline::CompileTarget::Cpu(
+                        warpspec_gen::pipeline::EffectGrant::Runtime,
+                    ),
+                ),
+                Default::default(),
+            )
+            .unwrap(),
+    );
+    assert!(runtime_pruned.module.meta.runtime);
+    assert!(runtime_pruned.module.meta.pruned_lowered);
+    assert!(matches!(runtime_pruned.module.pruned_trace, Some(Err(_))));
     let mut dropped = original;
     dropped.meta.dropped_checks = true;
     assert_eq!(

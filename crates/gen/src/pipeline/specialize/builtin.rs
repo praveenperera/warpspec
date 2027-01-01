@@ -32,7 +32,7 @@ use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, un
 use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{BagCall, BitCall, FoldMethod, SetClass, unplanned_builtin};
 use crate::pipeline::core_ir::{
-    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldSource, IterPlan,
+    ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Effect, FoldSource, IterPlan,
     SetSource, Sort, Stmt,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
@@ -273,18 +273,27 @@ impl<'a> Spec<'a> {
             }),
             B::SubSeq => self.sub_seq(arg(0), arg(1), arg(2), id),
             B::Print => {
+                // TLC prints both arguments and returns the second
                 self.printable(&vals[0])?;
                 self.printable(&vals[1])?;
-                self.no_effect()
+                self.effect(Effect::Print {
+                    label: arg(0),
+                    value: arg(1),
+                })?;
+                Ok(arg(1))
             }
             B::PrintT => {
                 self.printable(&vals[0])?;
-                self.no_effect()
+                self.effect(Effect::PrintT { value: arg(0) })?;
+                Ok(self.bool(true))
             }
             B::Assert => self.assert(arg(0), &vals[1], id),
             B::TlcGet => self.tlc_get(arg(0), id),
-            B::TlcSet => self.tlc_set(&vals[0], &vals[1], st),
-            B::RandomElement => self.no_effect(),
+            B::TlcSet => self.tlc_set(arg(0), arg(1), st, id),
+            B::RandomElement => Err(Halt::from(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "RandomElement draws from the run's random stream".into(),
+            })),
             B::Nat | B::IntSet | B::Real | B::Strings | B::Seq => Err(unplanned(b, id)),
             B::JavaTime
             | B::TlcEval

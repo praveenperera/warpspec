@@ -3,13 +3,14 @@
 use std::path::Path;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    DeclineReason, ProbePlatform, lower::LowerError,
+    DeclineReason, EffectGrant, ProbePlatform, lower::LowerError,
 };
 use warpspec_interp::{CompileDecline, Limits, Options, RunConfig, StartupOutcome, startup};
 use warpspec_lir::{Dialect, Lowered, ProbeModule, VerifiedModule};
 
 /// Compile all checks for the CPU
-pub const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
+pub const VERDICT: CompileRequest =
+    CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
 
 const GPU_VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Gpu);
 const GPU_PROBE: CompileRequest = CompileRequest::probe(ProbePlatform::Gpu);

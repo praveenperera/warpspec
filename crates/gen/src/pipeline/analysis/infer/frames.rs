@@ -360,7 +360,7 @@ mod tests {
     use crate::pipeline::analysis::infer::rounds::steps;
     use crate::pipeline::analysis::shape::Span;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
-    use crate::pipeline::types::{CompileRequest, CompileTarget};
+    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
 
     fn load_input(name: &str, body: &str, cfg: &str) -> Arc<StartupSnapshot> {
         let dir = tempfile::tempdir().unwrap();
@@ -418,7 +418,7 @@ Next == UNCHANGED f
 Inv == \A p \in 1..2, q \in 1..2 : Helper(p) \/ f[p][q] = 0"#,
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        let req = CompileRequest::verdict(CompileTarget::Cpu);
+        let req = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
         let input = snap.compiler_input(req).unwrap();
         let state = PollState::default();
         let mut run = new_infer(&input, Polling::new(&Unbounded, &state));
@@ -479,7 +479,7 @@ Next == UNCHANGED f
 Inv == \A p \in 1..2 : \A i \in DOMAIN f[p] : \A q \in 1..2 : f[p][i] <= 5 /\ f[q][i] <= 5"#,
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        let req = CompileRequest::verdict(CompileTarget::Cpu);
+        let req = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
         let input = snap.compiler_input(req).unwrap();
         let state = PollState::default();
         let mut run = new_infer(&input, Polling::new(&Unbounded, &state));

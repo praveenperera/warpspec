@@ -6,7 +6,9 @@
 //! operands; no Init or constraint reads a state it has no access to, and only an atom over a
 //! step reads the successor through a primed read; an ENABLED's search ends in witnesses alone
 //! and a successor's walk in none; every fault site exists and belongs to the stage of the
-//! region that raises it; every candidate has one value per variable; and every code the ABI packs fits its field
+//! region that raises it; every effect carries the phase of its region, and the successor
+//! effects are numbered 1, 2, ... in walk order with none inside a run-time loop; every
+//! candidate has one value per variable; and every code the ABI packs fits its field
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -14,7 +16,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use warpspec_abi::FaultStage;
+use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
+use warpspec_abi::{CHECK_EFFECT, FaultStage};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
@@ -22,9 +25,9 @@ use warpspec_sema::startup::{
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 
 use super::{
-    Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal,
-    Domain, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource,
-    SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
+    Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
+    Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
+    Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
@@ -85,6 +88,20 @@ pub enum CoreVerifyError {
         site: FaultSiteId,
         stage: FaultStage,
     },
+    /// An effect or register read of a phase other than its region's
+    WrongPhase {
+        expected: EffectPhase,
+        found: EffectPhase,
+    },
+    /// A print or register write in an invariant or the VIEW, which TLC does on every check of
+    /// a state: neither the runtime's numbered effects nor a trace's recovery replays it
+    StateEffect,
+    /// A successor effect whose number is not the next in walk order, or a number where the
+    /// runtime counts none
+    EffectNumber {
+        expected: Option<u64>,
+        found: Option<u64>,
+    },
     /// A candidate with another number of values than the state has variables, or an
     /// incomplete one that assigns every variable
     Candidate(String),
@@ -110,6 +127,7 @@ impl std::error::Error for CoreVerifyError {}
 #[derive(Clone, Debug)]
 pub struct VerifiedProgram {
     program: CoreProgram,
+    effect_cuts: Vec<u64>,
 }
 
 impl VerifiedProgram {
@@ -118,8 +136,8 @@ impl VerifiedProgram {
         &self.program
     }
 
-    /// Visit Init in TLC order after verification has established candidate widths and fault
-    /// sites for every branch
+    /// Visit Init in TLC order after verification has established effect phases,
+    /// candidate widths and fault sites for every branch
     pub(crate) fn init_events(
         &self,
         control: super::Polling<'_>,
@@ -127,9 +145,15 @@ impl VerifiedProgram {
     ) -> Result<(), super::ControlledError> {
         super::init_events(&self.program.init, control, emit)
     }
+
+    /// The number of the last successor effect through each slot, in slot order, 0 before
+    /// any
+    pub fn effect_cuts(&self) -> &[u64] {
+        &self.effect_cuts
+    }
 }
 
-/// Which part of the program a region belongs to, which decides its stage and reads
+/// Which part of the program a region belongs to, which decides its stage, phase and reads
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Region {
     InitBody,
@@ -144,6 +168,15 @@ enum Region {
 }
 
 impl Region {
+    fn phase(self) -> EffectPhase {
+        match self {
+            Region::InitBody => EffectPhase::Init,
+            Region::InitJudge(_) => EffectPhase::InitCheck,
+            Region::NextBody | Region::NextJudge => EffectPhase::Successor,
+            Region::State | Region::Edge | Region::Witness => EffectPhase::State,
+        }
+    }
+
     fn stage_ok(self, stage: FaultStage) -> bool {
         match self {
             Region::InitBody
@@ -189,6 +222,10 @@ struct Verifier<'p> {
     /// The node each pure temporary binds, which a guard is read through
     defs: HashMap<TempId, CoreExpr>,
     scopes: Vec<HashSet<TempId>>,
+    /// The number of the last successor effect met in walk order
+    effects: u64,
+    /// How many run-time loops enclose the point
+    loops: u32,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -197,7 +234,7 @@ struct Verifier<'p> {
 /// key being in the set given with it
 type Total<'p> = &'p mut dyn FnMut(&CoreExpr, Option<&CanonValue>) -> bool;
 
-/// Verifies the region program `p` alone: its regions, temporaries and sites
+/// Verifies the region program `p` alone: its regions, temporaries, sites and effects
 pub fn verify_program(p: CoreProgram) -> Result<VerifiedProgram, CoreVerifyError> {
     p.verify_order()?;
     verify_regions(p, &mut |_, _| false)
@@ -209,6 +246,8 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defined: HashSet::new(),
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
+        effects: 0,
+        loops: 0,
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -223,8 +262,10 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         ));
     }
     v.scoped(|v| v.action(&p.init, Region::InitBody))?;
+    let mut effect_cuts = Vec::with_capacity(p.next.len());
     for slot in &p.next {
         v.scoped(|v| v.action(&slot.body, Region::NextBody))?;
+        effect_cuts.push(v.effects);
     }
     for inv in &p.invariants {
         v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::State))?;
@@ -258,7 +299,10 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
     }
     drop(v);
     super::emission::check_guards(&p).map_err(|_| CoreVerifyError::FactoredGuard)?;
-    Ok(VerifiedProgram { program: p })
+    Ok(VerifiedProgram {
+        program: p,
+        effect_cuts,
+    })
 }
 
 /// A specialized check whose program passed [`verify_program`], with the layout it was
@@ -588,28 +632,68 @@ impl Verifier<'_> {
         Ok(())
     }
 
+    fn effect_site(&mut self, site: EffectSite, r: Region) -> V {
+        if site.phase != r.phase() {
+            return Err(CoreVerifyError::WrongPhase {
+                expected: r.phase(),
+                found: site.phase,
+            });
+        }
+        let expected =
+            (site.phase == EffectPhase::Successor && self.loops == 0).then_some(self.effects + 1);
+        if site.number != expected {
+            return Err(CoreVerifyError::EffectNumber {
+                expected,
+                found: site.number,
+            });
+        }
+        if let Some(n) = expected {
+            if n >= CHECK_EFFECT || n >= u64::from(ALL_NUMBERED_EFFECTS) {
+                return Err(CoreVerifyError::AbiRange(format!(
+                    "effect number {n} past the runtime's"
+                )));
+            }
+            self.effects = n;
+        }
+        Ok(())
+    }
+
     fn stmts(&mut self, stmts: &[Stmt], r: Region) -> V {
         for (i, s) in stmts.iter().enumerate() {
             match s {
                 Stmt::Let { dst, sort, def } => {
-                    self.expr(def, r)?;
-                    self.set_expr(*dst, sort, def, r)?;
-                    // the check just before must prove the operation's own condition
-                    // on its own operands
-                    let cond = match i.checked_sub(1).map(|j| &stmts[j]) {
-                        Some(Stmt::Check { cond, .. }) => Some(cond),
-                        _ => None,
-                    };
-                    let guarded = cond.is_some_and(|cond| self.proves(cond, def));
-                    let keys = cond.and_then(|cond| self.tested_keys(cond, def));
-                    if partial(def)
-                        && !guarded
-                        && !total_on(def)
-                        && !(self.total)(def, keys.as_ref())
-                    {
-                        return Err(CoreVerifyError::UnguardedPartial(*dst));
+                    match def {
+                        Def::Expr(e) => {
+                            self.expr(e, r)?;
+                            self.set_expr(*dst, sort, e, r)?;
+                            // the check just before must prove the operation's own condition
+                            // on its own operands
+                            let cond = match i.checked_sub(1).map(|j| &stmts[j]) {
+                                Some(Stmt::Check { cond, .. }) => Some(cond),
+                                _ => None,
+                            };
+                            let guarded = cond.is_some_and(|cond| self.proves(cond, e));
+                            let keys = cond.and_then(|cond| self.tested_keys(cond, e));
+                            if partial(e)
+                                && !guarded
+                                && !total_on(e)
+                                && !(self.total)(e, keys.as_ref())
+                            {
+                                return Err(CoreVerifyError::UnguardedPartial(*dst));
+                            }
+                            self.defs.insert(*dst, e.clone());
+                        }
+                        Def::ReadRegister { site, .. } => {
+                            self.effect_site(*site, r)?;
+                            if *sort != Sort::Int {
+                                return Err(CoreVerifyError::SortMismatch {
+                                    temp: *dst,
+                                    declared: sort.clone(),
+                                    used: Sort::Int,
+                                });
+                            }
+                        }
                     }
-                    self.defs.insert(*dst, def.clone());
                     self.define(*dst, sort)?;
                 }
                 Stmt::Check { cond, site } => {
@@ -618,6 +702,22 @@ impl Verifier<'_> {
                     if known_bool(cond) == Some(false) {
                         return Err(CoreVerifyError::KnownFailure(*site));
                     }
+                }
+                Stmt::Effect { effect, site } => {
+                    if r.phase() == EffectPhase::State {
+                        return Err(CoreVerifyError::StateEffect);
+                    }
+                    match effect {
+                        super::Effect::Print { label, value } => {
+                            self.operand(label)?;
+                            self.operand(value)?;
+                        }
+                        super::Effect::PrintT { value }
+                        | super::Effect::WriteRegister { value, .. } => {
+                            self.operand(value)?;
+                        }
+                    }
+                    self.effect_site(*site, r)?;
                 }
                 Stmt::If {
                     cond,
@@ -663,7 +763,9 @@ impl Verifier<'_> {
                                 sort
                             }
                         };
+                        v.loops += 1;
                         let res = v.block(body, sort, r);
+                        v.loops -= 1;
                         res.map(|()| sort)
                     })?;
                     self.define(*acc, sort)?;
@@ -878,7 +980,9 @@ impl Verifier<'_> {
                         };
                         self.scoped(|v| {
                             v.plan(plan)?;
+                            v.loops += 1;
                             let result = v.block(body, want, r);
+                            v.loops -= 1;
                             result
                         })?;
                         true
@@ -1066,7 +1170,9 @@ impl Verifier<'_> {
                     return Err(CoreVerifyError::FactoredGuard);
                 }
                 v.plan(plan)?;
+                v.loops += 1;
                 let res = v.action(body, r);
+                v.loops -= 1;
                 res
             }),
             Action::Generate(Generated::Intermediate) if r == Region::NextBody => Ok(()),

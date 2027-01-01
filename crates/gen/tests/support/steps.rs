@@ -27,7 +27,9 @@ use warpspec_lir::ir::{ArenaFn, HostFn};
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
 use warpspec_trace::Layout;
 
-use crate::parity::{Case, Collect, Compiled, Counts, with_hosts, words};
+use crate::parity::{
+    Case, Collect, Compiled, Counts, on_scratch_runtime, take_prints, with_runtime, words,
+};
 
 /// States one model may reach
 const STATE_LIMIT: usize = 64;
@@ -118,6 +120,7 @@ pub struct Expansion {
     /// In the order Next generates them, repeats and all
     pub successors: Vec<Successor>,
     pub ending: Ending,
+    pub prints: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +129,7 @@ pub struct Step {
     /// What tells the state apart from others: its VIEW, else itself
     key: String,
     pub check: Check,
+    check_prints: Vec<Vec<String>>,
     /// None for a state that fails its check, where TLC's search ends
     pub expansion: Option<Expansion>,
 }
@@ -136,6 +140,7 @@ pub struct Reference {
     /// The initial states a CONSTRAINT keeps, repeats and all
     init: Vec<Concrete>,
     init_generated: u64,
+    init_prints: Vec<Vec<String>>,
     pub steps: Vec<Step>,
     /// How the interpreter's own search of the unchanged check ends
     pub verdict: Verdict,
@@ -187,6 +192,11 @@ pub enum StepDiff {
     InvariantMismatch {
         expected: Check,
         found: Check,
+    },
+    PrintMismatch {
+        ordinal: usize,
+        expected: Option<Vec<String>>,
+        found: Option<Vec<String>>,
     },
     /// Two states share a key on one side alone, so the next state each side has not met before
     /// differs
@@ -260,6 +270,7 @@ pub struct Tally {
     pub violated: usize,
     pub check_raised: usize,
     pub faults: usize,
+    pub prints: usize,
     pub withheld: usize,
 }
 
@@ -274,6 +285,7 @@ impl AddAssign for Tally {
         self.violated += other.violated;
         self.check_raised += other.check_raised;
         self.faults += other.faults;
+        self.prints += other.prints;
         self.withheld += other.withheld;
     }
 }
@@ -285,11 +297,12 @@ enum Ask<'a> {
     Check(&'a Concrete),
 }
 
-/// The probe's answer: the states printed under each tag
+/// The probe's answer: the states printed under each tag and what the model itself printed
 struct Told {
     generated: Vec<Concrete>,
     kept: Vec<Concrete>,
     key: Option<String>,
+    prints: Vec<Vec<String>>,
     report: Report,
 }
 
@@ -385,12 +398,14 @@ impl Model {
                 state,
                 key: checked.key,
                 check: checked.check,
+                check_prints: checked.prints,
                 expansion,
             });
         }
         let reference = Reference {
             init_generated: init.generated.len() as u64,
             init: init.kept,
+            init_prints: init.prints,
             steps,
             verdict: whole.verdict,
             counts: (
@@ -428,6 +443,7 @@ impl Model {
         Checked {
             check,
             key: told.key.unwrap_or_else(|| format!("{:?}", state.0)),
+            prints: told.prints,
         }
     }
 
@@ -457,9 +473,11 @@ impl Model {
             }
         }
         if rejected_failing {
+            assert!(told.prints.is_empty(), "{}: prints past its end", self.name);
             return Expansion {
                 successors,
                 ending: Ending::RejectedFailing,
+                prints: Vec::new(),
             };
         }
         assert_eq!(kept.next(), None, "{}: kept but not generated", self.name);
@@ -468,7 +486,11 @@ impl Model {
             Verdict::NextError { action, cause, .. } => Ending::Raised(Fault::of(action, cause)),
             other => panic!("{}: expanding {state:?} gives {other:?}", self.name),
         };
-        Expansion { successors, ending }
+        Expansion {
+            successors,
+            ending,
+            prints: told.prints,
+        }
     }
 
     /// Runs one probe module on the interpreter
@@ -539,6 +561,7 @@ impl Model {
             generated: Vec::new(),
             kept: Vec::new(),
             key: None,
+            prints: Vec::new(),
             report,
         };
         let phases: &[PrintPhase] = match ask {
@@ -558,7 +581,7 @@ impl Model {
                 Some((GENERATED, i, value)) => push_value(&mut told.generated, i, value),
                 Some((KEPT, i, value)) => push_value(&mut told.kept, i, value),
                 Some((_, _, value)) => told.key = Some(value.into()),
-                None => panic!("{}: the model prints {:?}", self.name, entry.values),
+                None => told.prints.push(entry.values.clone()),
             }
         }
         told
@@ -568,6 +591,7 @@ impl Model {
 struct Checked {
     check: Check,
     key: String,
+    prints: Vec<Vec<String>>,
 }
 
 fn push_names(cfg: &mut String, what: &str, names: &[&str]) {
@@ -894,7 +918,7 @@ pub fn compare(
             diff,
         })
     };
-    let walked = with_hosts(m, |hosts| {
+    let walked = with_runtime(m, |hosts| {
         let runner = Runner::new(engine, m, hosts);
         let mut queue = comparison
             .init(reference)
@@ -950,7 +974,8 @@ pub fn compare(
                 ),
             )),
         }
-    });
+    })
+    .0;
     walked.map(|()| comparison.tally)
 }
 
@@ -966,6 +991,7 @@ impl Comparison<'_> {
         let found: Vec<Concrete> = init.iter().map(|s| self.decode.state(s)).collect();
         self.states(&reference.init, &found)?;
         same_count(reference.init_generated, meta.init_generated)?;
+        self.prints(&reference.init_prints)?;
         Ok(init)
     }
 
@@ -986,6 +1012,7 @@ impl Comparison<'_> {
                 found: check,
             }));
         }
+        self.prints(&step.check_prints).map_err(plain)?;
         match check {
             Check::Holds => {}
             Check::Violated(_) => self.tally.violated += 1,
@@ -996,7 +1023,8 @@ impl Comparison<'_> {
             return Ok(Vec::new());
         };
 
-        let builds = runner.builds(hosts, s);
+        // the trace walk names the actions, on effects the search never sees
+        let builds = on_scratch_runtime(|| runner.builds(hosts, s));
         let searched = runner.successors(hosts, s);
         let walked = self.walked(&builds);
         let named = |diff: StepDiff| (action_of(&diff, &walked), diff);
@@ -1028,6 +1056,9 @@ impl Comparison<'_> {
             }));
         }
         walked.is(&searched, &found).map_err(named)?;
+        if !withheld {
+            self.prints(&expected.prints).map_err(plain)?;
+        }
         self.tally.faults += usize::from(matches!(walked.ending, Ending::Raised(_)));
         self.tally.kept += found.len();
         self.tally.repeated += found.len() - found.iter().collect::<HashSet<_>>().len();
@@ -1108,6 +1139,22 @@ impl Comparison<'_> {
             variable: (*variable).into(),
             expected: expected.clone(),
             found: found.clone(),
+        })
+    }
+
+    /// Compares what the model printed since the last comparison
+    fn prints(&mut self, expected: &[Vec<String>]) -> Result<(), StepDiff> {
+        let found = take_prints();
+        let same = expected.iter().zip(&found).take_while(|(a, b)| a == b);
+        let ordinal = same.count();
+        self.tally.prints += ordinal;
+        if ordinal == expected.len() && ordinal == found.len() {
+            return Ok(());
+        }
+        Err(StepDiff::PrintMismatch {
+            ordinal,
+            expected: expected.get(ordinal).cloned(),
+            found: found.get(ordinal).cloned(),
         })
     }
 
@@ -1216,6 +1263,7 @@ fn action_of(diff: &StepDiff, walked: &Walked) -> Option<String> {
         StepDiff::MissingSuccessor { .. }
         | StepDiff::GeneratedMismatch { .. }
         | StepDiff::InvariantMismatch { .. }
+        | StepDiff::PrintMismatch { .. }
         | StepDiff::KeyMismatch { .. }
         | StepDiff::WalkMismatch { .. } => None,
     }

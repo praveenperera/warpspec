@@ -67,7 +67,7 @@ fn a_constraint_error_after_a_violating_initial_state_reports_the_violation() {
 
 /// Prints emitted inside a CONSTRAINT before an assertion error on the first or a later
 /// initial state must be preserved alongside exit 75 (`init_evaluation`), as TLC prints them.
-/// A compiled search asked for by name performs no effect, so it declines
+/// A compiled search asked for by name is granted no effects, so it declines
 #[test]
 fn a_constraint_error_preserves_pre_error_prints() {
     let first = "---- MODULE CP1 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 1\nNext == UNCHANGED x\nCon == PrintT(x) /\\ Assert(FALSE, \"constraint failed\")\n====\n";

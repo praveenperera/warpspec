@@ -1699,7 +1699,7 @@ fn completed_depths_and_initial_failures_match_the_interpreter() {
 fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
     use runner::jit::JitRun;
     use warpspec_abi::wire::claim::{ExitClaim, ExpansionFault, SearchExit, WalkEnd};
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, compile};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant, compile};
     use warpspec_interp::{
         RunConfig, SimOptions, StartupOutcome, Stop, Verdict, WalkKind, WalkPlan, startup_walk,
     };
@@ -1759,7 +1759,9 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                 };
                 let snapshot = ready.snapshot().unwrap().clone();
                 let input = snapshot
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
+                        EffectGrant::Denied,
+                    )))
                     .unwrap();
                 let package = compile(&input, Default::default()).unwrap();
                 let bound = ready.bind_input(&input).unwrap();

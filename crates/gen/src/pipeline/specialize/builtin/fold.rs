@@ -6,13 +6,14 @@ use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, Repeats};
 use super::super::env::{Bound, Env};
-use super::super::{Halt, Phase, R, Spec, St, sorts, static_int, unsupported};
+use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
 use super::sequence::is_sequence;
 use crate::pipeline::analysis::{
     FoldMethod, FuncKind, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval,
 };
 use crate::pipeline::core_ir::{
-    ArenaOp, CoreBinOp, CoreVal, Domain, End, FoldPlan, FoldSource, IterPlan, Sort, Stmt,
+    ArenaOp, CoreBinOp, CoreVal, Domain, EffectPhase, End, FoldPlan, FoldSource, IterPlan, Sort,
+    Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -173,7 +174,7 @@ impl<'a> Spec<'a> {
         // Init has no run-time locals. Static keys also let numbered effects and
         // heterogeneous record fields use their ordinary straight-line paths
         if let CoreVal::Static(d) = &domain
-            && (matches!(self.phase, Phase::Init | Phase::InitCheck)
+            && (matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
                 || matches!(&shape, Sort::Record(_) if sorts::has_dynamic(&sorts::apply(&shape)))
                 || matches!(&shape, Sort::Tuple(parts) if parts.windows(2).any(|p| p[0] != p[1]))
                 || self.facts.effects.at(body.id()).any())

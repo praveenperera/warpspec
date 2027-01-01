@@ -138,7 +138,7 @@ impl JitRun {
         image: impl FnOnce() -> Option<warpspec_cranelift::wscode::Artifact>,
     ) -> Result<Self, JitError> {
         let target = package.request().target();
-        if target.is_gpu() {
+        if !matches!(target, CompileTarget::Cpu(_)) {
             return Err(JitError::Target(target));
         }
         if package.request().purpose() != ModelPurpose::VerdictReady {

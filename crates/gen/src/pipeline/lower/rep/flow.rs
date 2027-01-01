@@ -10,8 +10,8 @@ use super::capacity::Rooms;
 use super::sequence::collection_sorts;
 use crate::pipeline::core_ir::visit::{Seen, Use, Visit};
 use crate::pipeline::core_ir::{
-    Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Domain, End, FoldPlan,
-    FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
+    Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
+    FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
 };
 use crate::pipeline::schema::{Stored, StoredLayout};
 use crate::pipeline::specialize::sorts;
@@ -92,7 +92,13 @@ impl Visit<'_> for Bounds<'_> {
     fn stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             let (id, sort, info) = match s {
-                Stmt::Let { dst, sort, def } => (*dst, sort, self.evaluate(def, sort)),
+                Stmt::Let { dst, sort, def } => {
+                    let value = match def {
+                        Def::Expr(expr) => self.evaluate(expr, sort),
+                        Def::ReadRegister { .. } => ValInfo::Unknown,
+                    };
+                    (*dst, sort, value)
+                }
                 Stmt::If {
                     join,
                     sort,
@@ -122,7 +128,7 @@ impl Visit<'_> for Bounds<'_> {
                     self.infos.insert(*dst, ValInfo::Unknown);
                     continue;
                 }
-                Stmt::Check { .. } => continue,
+                Stmt::Check { .. } | Stmt::Effect { .. } => continue,
             };
             self.rooms.widen_from_info(sort, &info);
             self.infos.insert(id, info);

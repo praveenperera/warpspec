@@ -7,7 +7,7 @@
 #![allow(dead_code, reason = "each suite uses its own part of the harness")]
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -25,14 +25,14 @@ use warpspec_gen::pipeline::passes::{analyze, finish, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage,
-    DeclineReason, LayoutPlan, TrapReason,
+    DeclineReason, EffectGrant, LayoutPlan, TrapReason,
 };
 use warpspec_interp::{
     InitStep, InitTotals, InvariantErrorAt, Limits, NextCause, Options, Pruner, Report, RunConfig,
     StartupOutcome, StartupSnapshot, Stop, Verdict, startup,
 };
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
-use warpspec_lir::ir::{ArenaFn, Int};
+use warpspec_lir::ir::{ArenaFn, HostFn, Int, Ty};
 use warpspec_lir::meta::Liveness;
 use warpspec_lir::traced::TRACE_FAULT_FN;
 use warpspec_lir::{Dialect, RunnerSource, VerifiedModule, emit_runner};
@@ -41,8 +41,8 @@ use warpspec_sema::hir::IdSpace;
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::TlcException;
 
-/// The CPU verdict request every case compiles for
-pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
+/// The CPU verdict request every case compiles for, with the checker's runtime granted
+pub const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
 /// States one case may reach, which keeps the LIR interpreter's walk short
 const STATE_LIMIT: usize = 4096;
@@ -641,7 +641,7 @@ impl Compiled {
         [&self.raw, self.lir()]
     }
 
-    /// Walks the four engines, which must give the same states and checks
+    /// Walks the four engines, which must give the same states, checks and prints
     #[track_caller]
     pub fn engines_agree(&self) {
         self.engines_agree_over(STATE_LIMIT);
@@ -662,6 +662,7 @@ impl Compiled {
             for (a, b) in raw.steps.iter().zip(&other.steps) {
                 assert_eq!(a, b, "{name} {engine:?}");
             }
+            assert_eq!(raw.prints, other.prints, "{name} {engine:?}");
         }
     }
 
@@ -688,7 +689,7 @@ impl Compiled {
     fn answers(&self, reference: &Reference) {
         let name = &self.name;
         for m in self.modules() {
-            let (found, stopped_init) = with_hosts(m, |hosts| {
+            let ((found, stopped_init), _) = with_runtime(m, |hosts| {
                 let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
                 (bfs::search(&jit), init_view_stop(m, &jit))
             });
@@ -849,7 +850,7 @@ impl Compiled {
 
     fn searched(&self) -> Searched {
         let m = self.lir();
-        with_hosts(m, |hosts| {
+        with_runtime(m, |hosts| {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
             let found = bfs::search(&jit);
             let arena = hosts.arena.as_ref();
@@ -858,6 +859,7 @@ impl Compiled {
                 false => Searched::Answered(found),
             }
         })
+        .0
     }
 
     /// Whether the model's own search stops where `reference` goes on, with no answer
@@ -923,7 +925,7 @@ impl Compiled {
     /// Each initial state Init lists, repeats and all, with the pair of fingerprints that keys it
     pub fn keyed_initial_states(&self) -> Vec<(Vec<u64>, (u64, u64))> {
         let m = self.lir();
-        with_hosts(m, |hosts| {
+        with_runtime(m, |hosts| {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles the module");
             m.meta
                 .init
@@ -936,6 +938,7 @@ impl Compiled {
                 })
                 .collect()
         })
+        .0
     }
 
     /// States reached, states that fail an invariant and successors that leave the encoding or
@@ -947,6 +950,11 @@ impl Compiled {
             steps.iter().filter(|s| s.invariants != 0).count(),
             steps.iter().map(|s| s.overflow).sum(),
         )
+    }
+
+    /// What the search printed, Init's prints first
+    pub fn prints(&self) -> Vec<Vec<String>> {
+        walk(self.lir(), Engine::Cranelift).prints
     }
 
     /// The same check compiled for the GPU lowers to both shader dialects with the CPU's
@@ -1002,6 +1010,7 @@ struct Step {
 #[derive(Debug, Default)]
 struct Walk {
     steps: Vec<Step>,
+    prints: Vec<Vec<String>>,
 }
 
 /// Expands every state `m` reaches on `engine`, past failures too, so each engine shows
@@ -1011,7 +1020,7 @@ fn walk(m: &VerifiedModule, engine: Engine) -> Walk {
 }
 
 fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
-    let steps = with_hosts(m, |hosts| match engine {
+    let (steps, prints) = with_runtime(m, |hosts| match engine {
         Engine::Interp => {
             let it = Interp::new(m)
                 .expect("an interpretable module")
@@ -1058,7 +1067,11 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
                 // a failed check on a pruned successor ends the search there, and so does a state
                 // that fails an invariant, whose successors may leave the range the invariant gives
                 // a variable, so a trace walks neither
-                if invariants == 0 && buf.pruned().is_empty() && m.intern.is_none() {
+                if invariants == 0
+                    && buf.pruned().is_empty()
+                    && !m.meta.runtime
+                    && m.intern.is_none()
+                {
                     let mut edges = Vec::new();
                     traced.traced_successors(s, &mut |_, t| edges.push(t.to_vec()));
                     assert_eq!(
@@ -1079,7 +1092,7 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
             })
         }
     });
-    Walk { steps }
+    Walk { steps, prints }
 }
 
 /// The counts of a check that ends where a VIEW fails on an initial state, unless a state kept
@@ -1113,7 +1126,7 @@ fn expand(m: &VerifiedModule, limit: usize, mut step: impl FnMut(&[u64]) -> Step
     let (mut met, mut seen) = (HashSet::new(), HashSet::new());
     let mut steps = Vec::new();
     while let Some(s) = queue.pop_front() {
-        // a state met again is never expanded
+        // a state met again is never expanded, so it prints nothing
         if !met.insert(s.clone()) {
             continue;
         }
@@ -1173,6 +1186,9 @@ impl Sink for Collect<'_> {
     fn pruned(&mut self, code: u32) {
         self.pruned.push(code);
     }
+    fn runtime(&mut self, f: HostFn, args: &[Value]) -> Result<Value, Error> {
+        Ok(RT.with_borrow_mut(|rt| rt.call(f, args)))
+    }
     fn arena(&mut self, f: ArenaFn, args: &[Value]) -> Result<Value, Error> {
         self.arena
             .expect("a model that calls its arena has one")
@@ -1181,13 +1197,179 @@ impl Sink for Collect<'_> {
     }
 }
 
-/// Runs `search` with the arena `m` needs
-pub fn with_hosts<T>(m: &VerifiedModule, search: impl FnOnce(&Hosts) -> T) -> T {
-    search(&Hosts::new(m, None))
+/// The checker's runtime as the host keeps it for one worker: a numbered print or register
+/// write is done once per state expanded, and a numbered read is read once
+#[derive(Clone, Default)]
+struct TestRuntime {
+    starting: bool,
+    regs: BTreeMap<i64, i64>,
+    done: HashSet<u64>,
+    reads: BTreeMap<u64, Option<i64>>,
+    on: bool,
+    parts: Vec<String>,
+    cur: Vec<u8>,
+    prints: Vec<Vec<String>>,
+}
+
+impl TestRuntime {
+    fn fresh(&mut self, fx: u64) -> bool {
+        self.starting || fx == 0 || self.done.insert(fx)
+    }
+
+    fn read(&mut self, fx: u64, i: i64) -> Option<i64> {
+        let now = self.regs.get(&i).copied();
+        if fx == 0 {
+            return now;
+        }
+        *self.reads.entry(fx).or_insert(now)
+    }
+
+    fn call(&mut self, f: HostFn, args: &[Value]) -> Value {
+        let a = |i: usize| args[i].bits().expect("a scalar argument") as u64;
+        match f {
+            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1) as i64).is_some()),
+            HostFn::RegGet => {
+                let v = self.read(a(0), a(1) as i64).unwrap_or(0);
+                return Value::int(Int::I64, v.into());
+            }
+            HostFn::RegSet => {
+                if a(0) != 0 && self.fresh(a(1)) {
+                    self.regs.insert(a(2) as i64, a(3) as i64);
+                }
+            }
+            HostFn::PrBegin => {
+                self.on = a(0) != 0 && self.fresh(a(1));
+                self.parts.clear();
+                self.cur.clear();
+            }
+            HostFn::PrText => {
+                if self.on && a(1) != 0 {
+                    let n = (a(3) as usize).min(8);
+                    self.cur.extend_from_slice(&a(2).to_le_bytes()[..n]);
+                }
+            }
+            HostFn::PrInt => {
+                if self.on && a(1) != 0 {
+                    self.cur
+                        .extend_from_slice((a(2) as i64).to_string().as_bytes());
+                }
+            }
+            HostFn::PrNext | HostFn::PrEnd => {
+                let cur = std::mem::take(&mut self.cur);
+                self.parts
+                    .push(String::from_utf8(cur).expect("a print in UTF-8"));
+                if f == HostFn::PrEnd && std::mem::take(&mut self.on) {
+                    let parts = std::mem::take(&mut self.parts);
+                    self.prints.push(parts);
+                }
+            }
+            HostFn::ExpandBegin => {
+                self.done.clear();
+                self.reads.clear();
+            }
+            other => panic!("rt::{}: a call no case expects", other.name()),
+        }
+        Value::int(Int::U64, 0)
+    }
+}
+
+thread_local! {
+    static RT: RefCell<TestRuntime> = RefCell::default();
+}
+
+/// What the model printed since the last call, for a walk that compares prints step by step
+pub fn take_prints() -> Vec<Vec<String>> {
+    RT.with_borrow_mut(|rt| std::mem::take(&mut rt.prints))
+}
+
+/// Runs `walk` on a copy of the runtime that is then dropped, so a second walk of a state
+/// repeats no effect the first one had
+pub fn on_scratch_runtime<T>(walk: impl FnOnce() -> T) -> T {
+    let kept = RT.with_borrow(TestRuntime::clone);
+    let out = walk();
+    RT.with_borrow_mut(|rt| *rt = kept);
+    out
+}
+
+/// Readies the runtime and an arena for one search of `m`, does Init's effects and gives what
+/// the search printed
+pub fn with_runtime<T>(
+    m: &VerifiedModule,
+    search: impl FnOnce(&Hosts) -> T,
+) -> (T, Vec<Vec<String>>) {
+    let hosts = Hosts::new(m, m.meta.runtime.then(jit_runtime));
+    RT.with_borrow_mut(|rt| *rt = TestRuntime::default());
+    if m.meta.runtime {
+        RT.with_borrow_mut(|rt| rt.starting = true);
+        Interp::new(m)
+            .expect("an interpretable module")
+            .call("rt_start", &mut [], Some(&mut Collect::new(&hosts)))
+            .expect("rt_start");
+        RT.with_borrow_mut(|rt| rt.starting = false);
+    }
+    let found = search(&hosts);
+    (
+        found,
+        RT.with_borrow_mut(|rt| std::mem::take(&mut rt.prints)),
+    )
+}
+
+/// The test runtime behind the C ABI Cranelift's code calls, Booleans passed as bytes
+fn jit_runtime() -> warpspec_cranelift::Runtime {
+    macro_rules! entry {
+        ($name:ident, $op:ident, $ret:ty, $($x:ident: $ty:ty),*) => {
+            extern "C" fn $name($($x: $ty),*) -> $ret {
+                let op = HostFn::$op;
+                let args = op
+                    .sig()
+                    .0
+                    .into_iter()
+                    .zip([$($x as i128),*] as [i128; _])
+                    .map(|(ty, n)| match ty {
+                        Ty::Bool => Value::Bool(n != 0),
+                        Ty::Int(i) => Value::int(i, n),
+                        other => panic!("a scalar argument, not {other:?}"),
+                    })
+                    .collect::<Vec<_>>();
+                RT.with_borrow_mut(|rt| rt.call(op, &args).bits().expect("a scalar") as $ret)
+            }
+        };
+    }
+    entry!(level, Level, i64,);
+    entry!(has, RegHas, u8, x: u64, i: i64);
+    entry!(get, RegGet, i64, x: u64, i: i64);
+    entry!(set, RegSet, u64, on: u8, x: u64, i: i64, v: i64);
+    entry!(begin, PrBegin, u64, on: u8, x: u64);
+    entry!(text, PrText, u64, t: u64, on: u8, w: u64, n: u32);
+    entry!(int, PrInt, u64, t: u64, on: u8, v: i64);
+    entry!(next, PrNext, u64, t: u64, on: u8);
+    entry!(end, PrEnd, u64, t: u64, on: u8);
+    entry!(expand_begin, ExpandBegin, u64,);
+    entry!(draw, Draw, u32, x: u64, bound: u32);
+    // SAFETY: each function above has the C ABI HostFn::sig gives its HostFn, in
+    // HostFn::ALL's order, and lives for the whole test binary
+    unsafe {
+        warpspec_cranelift::Runtime::new(
+            [
+                level as *const (),
+                has as *const (),
+                get as *const (),
+                set as *const (),
+                begin as *const (),
+                text as *const (),
+                int as *const (),
+                next as *const (),
+                end as *const (),
+                expand_begin as *const (),
+                draw as *const (),
+            ]
+            .map(|p| p as usize),
+        )
+    }
 }
 
 /// Compiles the generated Rust of `models` in one rustc run and searches each, which must
-/// reach the states Cranelift does. A model that calls an arena needs the
+/// reach the states Cranelift does. A model that calls the runtime or an arena needs the
 /// runner's host, so it takes no part
 #[track_caller]
 pub fn rustc_agrees(models: &[&Compiled]) {
@@ -1197,7 +1379,7 @@ pub fn rustc_agrees(models: &[&Compiled]) {
     let mut expected = String::new();
     for (i, c) in models.iter().enumerate() {
         let m = c.lir();
-        assert!(m.intern.is_none(), "{}", c.name);
+        assert!(!m.meta.runtime && m.intern.is_none(), "{}", c.name);
         std::fs::write(dir.path().join(format!("m{i}.rs")), c.rust()).expect("write the model");
         mods.push_str(&format!("mod m{i};\n"));
         calls.push_str(&format!("    search!(m{i});\n"));
@@ -1414,9 +1596,7 @@ fn walk_cranelift_with(
     jit: &CompiledModel,
     limit: usize,
 ) -> Vec<Step> {
-    let traced = m
-        .intern
-        .is_none()
+    let traced = (!m.meta.runtime && m.intern.is_none())
         .then(|| TracedModel::compile_with(m, hosts).expect("the trace walks compile"));
     expand(m, limit, |s| {
         let mut buf = StateBuf::new(jit.words());
@@ -1480,10 +1660,10 @@ fn check_module_strict(
     walk_engines: bool,
 ) -> (Outcome, Option<Vec<Step>>) {
     let check = std::panic::AssertUnwindSafe(|| {
-        with_hosts(m, |hosts| {
+        with_runtime(m, |hosts| {
             let jit = CompiledModel::compile_in(m, hosts).expect("Cranelift compiles");
             let outcome = verify_compiled_bfs(name, stage, m, hosts, &jit, reference, verdict);
-            if !matches!(outcome, Outcome::Agrees) || !walk_engines {
+            if !matches!(outcome, Outcome::Agrees) || !walk_engines || m.meta.runtime {
                 return (outcome, None);
             }
             let jit_steps = walk_cranelift_with(m, hosts, &jit, STATE_LIMIT);
@@ -1498,6 +1678,7 @@ fn check_module_strict(
             }
             (Outcome::Agrees, Some(jit_steps))
         })
+        .0
     });
     match std::panic::catch_unwind(check) {
         Ok(res) => res,

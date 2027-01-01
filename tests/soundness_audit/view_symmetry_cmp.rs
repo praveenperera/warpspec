@@ -1017,7 +1017,7 @@ Prop == <>[](phase = 0)
 fn symmetry_lir_uses_values_not_handle_order() {
     use std::sync::Arc;
     use warpspec_cranelift::Arena;
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
     use warpspec_intern::DynVal::{Bool, Func, Int, Model, Seq};
     use warpspec_lir::interp::{Error, Interp, Sink, Value};
     use warpspec_lir::ir::{ArenaFn, Int as Width};
@@ -1050,7 +1050,7 @@ fn symmetry_lir_uses_values_not_handle_order() {
         &std::fs::read_to_string(root.join(cfg)).unwrap(),
     )
     .unwrap();
-    let request = CompileRequest::verdict(CompileTarget::Cpu);
+    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
     let package = fixture.compile(request, Default::default()).unwrap();
     let module = package.lir().expect("verdict module");
     let report = json(&run(&["check", spec, cfg, "--gpu-report", "--json"]));

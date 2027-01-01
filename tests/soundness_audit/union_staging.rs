@@ -89,13 +89,12 @@ fn assert_union_case(
 }
 
 /// A union's left operand runs before the right operand's condition, which reads the
-/// register it sets: TLC stops on `"a" \in Nat` (exit 75, trace `x = 0`) where reading the
+/// register it sets: TLC stops on `"a" \in Nat` (exit 75, naming no state) where reading the
 /// stale register would pass, and passes (2 distinct, 3 generated) where it would stop.
 /// Compiled searches may decline effectful invariants before searching.
 #[test]
 fn a_union_runs_its_left_operand_before_the_right_condition() {
-    let trace = [state_json!({"x": "0"})];
-    let first_error = evaluation_order::Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    let first_error = evaluation_order::Answer::invariant_error(75, "Inv", (1, 1, 1), &[]);
     let pass = evaluation_order::Answer::passed((2, 3, 2));
     let registers = Some(evaluation_order::Decline::Generation(
         "unsupported feature: TLCSet in an invariant, a PROPERTY or the VIEW",

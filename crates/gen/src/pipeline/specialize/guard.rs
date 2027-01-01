@@ -13,7 +13,7 @@ use warpspec_sema::hir::{Expr, ExprKind, OpId};
 use super::action::{Cont, one_path};
 use super::env::{Bound, Callable, Env, FrameId};
 use super::{Halt, Mode, R, Spec, St};
-use crate::pipeline::core_ir::{Action, CoreVal, Seek, action_raises};
+use crate::pipeline::core_ir::{Action, CoreVal, Seek, action_needs_runtime, action_raises};
 
 /// The number of unconditional paths, only when no statement, test or fault intervenes
 fn copies(action: &Action) -> Option<i32> {
@@ -122,7 +122,9 @@ impl<'a> Spec<'a> {
     fn one_test(&self, search: &Action, mode: Mode) -> bool {
         // past the first alternative that holds, TLC evaluates another only where the rest
         // failed after it, so an error in one shows only then
-        ends(search) > 1 && (one_path(search) || mode == Mode::Witness && !action_raises(search))
+        ends(search) > 1
+            && !action_needs_runtime(search)
+            && (one_path(search) || mode == Mode::Witness && !action_raises(search))
     }
 
     /// Whether `e` reads no part of a successor, so it assigns no variable: false also where
@@ -155,7 +157,9 @@ impl<'a> Spec<'a> {
             let walk = self.trial(|s| s.scoped(e, env, Rc::new(Cont::Passed(0)), current))?;
             let value = self
                 .trial(|s| s.region(|s| s.truth(e, env, st, "an action").map(|_| Action::Found)))?;
-            return Ok([walk, value].iter().all(|a| !action_raises(a)));
+            return Ok([walk, value]
+                .iter()
+                .all(|a| !action_raises(a) && !action_needs_runtime(a)));
         }
         Ok(true)
     }

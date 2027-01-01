@@ -7,14 +7,16 @@ use warpspec_gen::pipeline::core_ir::{
 use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
-use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, DeclineReason};
+use warpspec_gen::pipeline::{
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
+};
 use warpspec_interp::{
     AfterAssigned, CompilerInput, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot,
     startup,
 };
 use warpspec_sema::evaluation::Startup;
 
-const REQUEST: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
+const REQUEST: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
 
 fn frozen(body: &str, after_assigned: AfterAssigned) -> Arc<StartupSnapshot> {
     let dir = tempfile::tempdir().unwrap();
@@ -266,6 +268,37 @@ fn java_operands_at_one_forwarding_site_are_checked_for_each_caller() {
     let test = "LAMBDA a : a = 1";
     accepts(&caller("<<>>, Op", &format!("<<1>>, {test}")));
     declines(&caller("<<>>, Op", "<<1>>, Op"));
+}
+
+#[test]
+fn the_domain_precedes_the_eager_key_and_only_one_entry_runs() {
+    use warpspec_gen::pipeline::core_ir::{Effect, Stmt};
+
+    let snap = frozen(
+        r"Init == x = 0
+Next == x' = [i \in {Print(10,1),2} |-> Print(30,0)][Print(20,1)]",
+        AfterAssigned::Test,
+    );
+    let input = snap.compiler_input(REQUEST).unwrap();
+    let core = compiled(&input).unwrap();
+    let Action::Do(stmts, end) = &core.program().next[0].body else {
+        panic!()
+    };
+    let labels: Vec<_> = stmts
+        .iter()
+        .map(|stmt| match stmt {
+            Stmt::Effect {
+                effect: Effect::Print { label, .. },
+                ..
+            } => label.clone(),
+            _ => panic!("unexpected statement {stmt:?}"),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [10, 20, 30].map(|n| CoreVal::Static(input.startup.tree.int(n)))
+    );
+    generates(&input, end, 0);
 }
 
 /// Asserts that the pipeline declines `body` for a reason `why` accepts

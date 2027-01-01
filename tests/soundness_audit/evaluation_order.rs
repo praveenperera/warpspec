@@ -74,7 +74,7 @@ impl Decline {
                 ))
             }
             Decline::UnnamedJavaMethod => one(": a Java method without a proven operand plan"),
-            Decline::Effects => one("compiled code performs no print, register or random effect"),
+            Decline::Effects => one("the compilation is granted no effects"),
         }
     }
 }
