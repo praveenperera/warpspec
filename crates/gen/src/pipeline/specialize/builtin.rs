@@ -442,16 +442,17 @@ impl<'a> Spec<'a> {
                             return Ok(s.bool(true));
                         }
                         for to in &nodes {
-                            if !reached.contains(to) {
-                                let linked = linked(
-                                    s,
-                                    CoreVal::Static(from.clone()),
-                                    CoreVal::Static(to.clone()),
-                                )?;
-                                if static_bool(&linked).expect("membership of static values") {
-                                    reached.insert(to.clone());
-                                    queue.push_back(to.clone());
-                                }
+                            if reached.contains(to) {
+                                continue;
+                            }
+                            let linked = linked(
+                                s,
+                                CoreVal::Static(from.clone()),
+                                CoreVal::Static(to.clone()),
+                            )?;
+                            if static_bool(&linked).expect("membership of static values") {
+                                reached.insert(to.clone());
+                                queue.push_back(to.clone());
                             }
                         }
                     }
@@ -465,16 +466,13 @@ impl<'a> Spec<'a> {
                     let plan = IterPlan {
                         bounds: vec![bound],
                     };
-                    let body = s.looped(|s| {
-                        s.block(|s| {
-                            let known = s.contains(to.clone(), seen.clone(), id)?;
-                            s.short(false, known, |s| {
-                                s.test_members(false, Domain::Set(seen), |s, from| {
-                                    linked(s, from, to)
-                                })
-                            })
+                    let reachable = |s: &mut Self| {
+                        let known = s.contains(to.clone(), seen.clone(), id)?;
+                        s.short(false, known, |s| {
+                            s.test_members(false, Domain::Set(seen), |s, from| linked(s, from, to))
                         })
-                    })?;
+                    };
+                    let body = s.looped(|s| s.block(reachable))?;
                     s.produce(
                         SetSource::Comprehension {
                             kind: Collect::Filter,
