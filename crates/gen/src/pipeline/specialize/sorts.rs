@@ -65,32 +65,85 @@ pub fn of(v: &CoreVal) -> Sort {
     }
 }
 
-/// The least sort both `a` and `b` belong to: `Dynamic` where their shapes differ
+/// Why a register holds the values of two sorts as handles into the run's arena
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyInterned {
+    /// The values of one of the two are handles already
+    Held,
+    /// No packed register tells the values of the two kinds apart, such as an integer and a
+    /// model value
+    Kinds,
+    /// A string and a model value, where the layout has not proved that every model value is
+    /// untyped. TLC may fail to compare the two
+    TypedAtoms,
+    /// Tuples of two lengths, or a tuple and a sequence or function that no array of one
+    /// element form holds
+    Lengths,
+    /// The members of a set or the keys of a function would be handles, which no packed
+    /// register lists
+    Members,
+}
+
+/// The register sort of the values of two sorts
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// A sort both belong to. Parts of a tuple, record, sequence or function range may still
+    /// be handles
+    Shared(Sort),
+    Interned(WhyInterned),
+}
+
+impl Joined {
+    pub fn sort(self) -> Sort {
+        match self {
+            Self::Shared(sort) => sort,
+            Self::Interned(_) => Sort::Dynamic,
+        }
+    }
+
+    /// `sort`, whose members or keys are listed in a register
+    fn listing(sort: Sort) -> Self {
+        match sort {
+            Sort::Dynamic => Self::Interned(WhyInterned::Members),
+            sort => Self::Shared(sort),
+        }
+    }
+}
+
+/// The least sort both `a` and `b` belong to: `Dynamic` where a register holds the two only as
+/// handles
 pub fn join(a: &Sort, b: &Sort) -> Sort {
-    combine(a, b, false)
+    joined(a, b, false).sort()
 }
 
 /// Joins a closed list after the layout has proved that every model value is untyped
 pub fn listed(values: &[CanonValue], symbols: bool) -> Sort {
-    values
-        .iter()
-        .fold(Sort::Bottom, |a, v| combine(&a, &of_value(v), symbols))
+    values.iter().fold(Sort::Bottom, |a, v| {
+        joined(&a, &of_value(v), symbols).sort()
+    })
 }
 
-fn combine(a: &Sort, b: &Sort, symbols: bool) -> Sort {
-    let join = |a: &Sort, b: &Sort| combine(a, b, symbols);
-    match (a, b) {
+/// The one rule for the sort two values share, `symbols` where every model value is proved
+/// untyped
+pub fn joined(a: &Sort, b: &Sort, symbols: bool) -> Joined {
+    let join = |a: &Sort, b: &Sort| joined(a, b, symbols).sort();
+    Joined::Shared(match (a, b) {
+        (Sort::Dynamic, _) | (_, Sort::Dynamic) => return Joined::Interned(WhyInterned::Held),
+        (Sort::Bottom, x) | (x, Sort::Bottom) => x.clone(),
+        (x, y) if x == y => x.clone(),
         (Sort::Symbol, Sort::Str | Sort::Model) | (Sort::Str | Sort::Model, Sort::Symbol) => {
             Sort::Symbol
         }
-        (Sort::Str, Sort::Model) | (Sort::Model, Sort::Str) if symbols => Sort::Symbol,
-        (Sort::Bottom, x) | (x, Sort::Bottom) => x.clone(),
-        (x, y) if x == y => x.clone(),
-        (Sort::Set(x), Sort::Set(y)) => set(join(x, y)),
+        (Sort::Str, Sort::Model) | (Sort::Model, Sort::Str) => match symbols {
+            true => Sort::Symbol,
+            false => return Joined::Interned(WhyInterned::TypedAtoms),
+        },
+        (Sort::Set(x), Sort::Set(y)) => return Joined::listing(set(join(x, y))),
         (Sort::Seq(x), Sort::Seq(y)) => Sort::Seq(Box::new(join(x, y))),
-        (Sort::Tuple(xs), Sort::Tuple(ys)) if xs.len() == ys.len() => {
-            Sort::Tuple(xs.iter().zip(ys).map(|(x, y)| join(x, y)).collect())
-        }
+        (Sort::Tuple(xs), Sort::Tuple(ys)) => match xs.len() == ys.len() {
+            true => Sort::Tuple(xs.iter().zip(ys).map(|(x, y)| join(x, y)).collect()),
+            false => return Joined::Interned(WhyInterned::Lengths),
+        },
         (Sort::Record(xs), Sort::Record(ys)) if xs.keys().eq(ys.keys()) => Sort::Record(
             xs.iter()
                 .zip(ys.values())
@@ -124,22 +177,49 @@ fn combine(a: &Sort, b: &Sort, symbols: bool) -> Sort {
         // a tuple is a sequence of one length, of elements of one sort where its positions agree
         (Sort::Seq(e), Sort::Tuple(xs)) | (Sort::Tuple(xs), Sort::Seq(e)) => {
             match xs.iter().fold((**e).clone(), |all, x| join(&all, x)) {
-                all if has_dynamic(&all) => Sort::Dynamic,
+                all if has_dynamic(&all) => return Joined::Interned(WhyInterned::Lengths),
                 all => Sort::Seq(Box::new(all)),
             }
         }
         // the empty function is a sequence and a function on any keys, and TLC compares it
         // with either by its size before any key
-        (Sort::Seq(e), f @ Sort::Function { .. }) | (f @ Sort::Function { .. }, Sort::Seq(e))
-            if **e == Sort::Bottom =>
-        {
-            f.clone()
+        (Sort::Seq(e), f @ Sort::Function { .. }) | (f @ Sort::Function { .. }, Sort::Seq(e)) => {
+            match **e == Sort::Bottom {
+                true => f.clone(),
+                false => return Joined::Interned(WhyInterned::Lengths),
+            }
+        }
+        (Sort::Tuple(_), Sort::Function { .. }) | (Sort::Function { .. }, Sort::Tuple(_)) => {
+            return Joined::Interned(WhyInterned::Lengths);
         }
         (Sort::Function { dom: d1, range: r1 }, Sort::Function { dom: d2, range: r2 }) => {
-            function(join(d1, d2), join(r1, r2))
+            return Joined::listing(function(join(d1, d2), join(r1, r2)));
         }
-        _ => Sort::Dynamic,
-    }
+        (
+            Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Symbol
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. },
+            Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Model
+            | Sort::Symbol
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. },
+        ) => return Joined::Interned(WhyInterned::Kinds),
+    })
 }
 
 /// The record rows of a record or variant sort, none for another sort
@@ -172,7 +252,14 @@ pub fn domain(f: &Sort) -> Sort {
         Sort::Seq(_) | Sort::Tuple(_) => Sort::Int,
         Sort::Record(_) | Sort::Variants(_) => Sort::Str,
         Sort::Function { dom, .. } => (**dom).clone(),
-        _ => Sort::Dynamic,
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Dynamic => Sort::Dynamic,
     }
 }
 
@@ -183,7 +270,16 @@ pub fn apply(f: &Sort) -> Sort {
         Sort::Function { range, .. } => (**range).clone(),
         Sort::Tuple(xs) => join_all(xs.iter().cloned()),
         Sort::Record(fs) => join_all(fs.values().cloned()),
-        _ => Sort::Dynamic,
+        // which row a key reads depends on the value
+        Sort::Variants(_)
+        | Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Set(_)
+        | Sort::Dynamic => Sort::Dynamic,
     }
 }
 
@@ -191,7 +287,18 @@ pub fn apply(f: &Sort) -> Sort {
 pub fn elem(s: &Sort) -> Sort {
     match s {
         Sort::Set(e) => (**e).clone(),
-        _ => Sort::Dynamic,
+        Sort::Bottom
+        | Sort::Bool
+        | Sort::Int
+        | Sort::Str
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Variants(_)
+        | Sort::Function { .. }
+        | Sort::Dynamic => Sort::Dynamic,
     }
 }
 
@@ -247,6 +354,62 @@ mod tests {
             .iter()
             .map(|(n, s)| ((*n).to_owned(), s.clone()))
             .collect()
+    }
+
+    #[test]
+    fn two_sorts_share_one_or_say_why_no_register_holds_both() {
+        use WhyInterned::{Held, Kinds, Lengths, Members, TypedAtoms};
+        let set = |elem: Sort| Sort::Set(Box::new(elem));
+        let seq = |elem: Sort| Sort::Seq(Box::new(elem));
+        let map = |dom: Sort| Sort::Function {
+            dom: Box::new(dom),
+            range: Box::new(Sort::Int),
+        };
+        let ints = |n: usize| Sort::Tuple(vec![Sort::Int; n]);
+        let interned = |why| Joined::Interned(why);
+        let cases = [
+            (Sort::Int, Sort::Model, true, interned(Kinds)),
+            (Sort::Int, Sort::Str, true, interned(Kinds)),
+            (set(Sort::Int), seq(Sort::Int), true, interned(Kinds)),
+            (Sort::Str, Sort::Model, false, interned(TypedAtoms)),
+            (Sort::Str, Sort::Model, true, Joined::Shared(Sort::Symbol)),
+            (Sort::Str, Sort::Symbol, false, Joined::Shared(Sort::Symbol)),
+            (Sort::Int, Sort::Dynamic, true, interned(Held)),
+            (ints(2), ints(3), true, interned(Lengths)),
+            (ints(2), seq(Sort::Str), true, interned(Lengths)),
+            (ints(2), map(Sort::Int), true, interned(Lengths)),
+            (seq(Sort::Int), map(Sort::Int), true, interned(Lengths)),
+            (set(Sort::Int), set(Sort::Model), true, interned(Members)),
+            (map(Sort::Int), map(Sort::Model), true, interned(Members)),
+            (
+                set(Sort::Str),
+                set(Sort::Model),
+                true,
+                Joined::Shared(set(Sort::Symbol)),
+            ),
+            (
+                seq(Sort::Bottom),
+                map(Sort::Str),
+                true,
+                Joined::Shared(map(Sort::Str)),
+            ),
+            (
+                ints(2),
+                seq(Sort::Int),
+                true,
+                Joined::Shared(seq(Sort::Int)),
+            ),
+            (
+                seq(Sort::Int),
+                seq(Sort::Model),
+                true,
+                Joined::Shared(seq(Sort::Dynamic)),
+            ),
+        ];
+        for (a, b, symbols, want) in cases {
+            assert_eq!(joined(&a, &b, symbols), want, "{a:?} with {b:?}");
+            assert_eq!(joined(&b, &a, symbols), want, "{b:?} with {a:?}");
+        }
     }
 
     #[test]
