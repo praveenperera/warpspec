@@ -1,0 +1,411 @@
+//! The checks of a simulated state or step in TLC's simulator order, and the verdict and trace
+//! of the one that failed
+
+use serde_json::json;
+
+use crate::action::Label;
+use crate::check::{
+    Breach, CheckError, InvariantErrorAt, NextCause, PropertyKind, Pruner, Replay, Trace, Verdict,
+};
+use crate::constraints::Asked;
+use crate::error::{Fault, R};
+use crate::eval::{Ctx, Machine, St};
+use crate::render::show_state;
+use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks};
+use crate::value::Value;
+use warpspec_abi::check_order::{InitChecks, KeepCallStack, SuccChecks};
+
+pub(super) enum SimBreach {
+    False,
+    Error(CheckError),
+}
+
+/// How a `[][A]_v` conjunct failed on a simulated step
+pub(super) enum PropBreach {
+    False,
+    /// Its value is not a Boolean
+    NotBoolean(String),
+    /// Evaluating it raised this error
+    Raised(Fault),
+}
+
+/// Why a simulated state's checks stopped the walk
+pub(super) enum SimFail<K = ActionPart, P = PropBreach> {
+    /// The CONSTRAINT or ACTION_CONSTRAINT raised an error
+    Constraint(Pruner, Fault),
+    /// This invariant is false or raised an error
+    Invariant(Ordinal<Invariant>, SimBreach),
+    /// An initial or action property is false or raised an error
+    Property(Ordinal<K>, P),
+    /// The interpreter cannot decide the check, which stops the simulation
+    Fault(Fault),
+}
+
+impl<K, P> SimFail<K, P> {
+    /// A constraint's error, or the fault that stops the simulation when the interpreter
+    /// cannot evaluate it
+    pub(super) fn constraint(by: Pruner, f: Fault) -> Self {
+        match f {
+            f if f.is_refusal() => Self::Fault(f),
+            f => Self::Constraint(by, f),
+        }
+    }
+}
+
+/// An initial state's checks, which [`walk_init`] runs in the simulator's order
+pub(super) struct SimInit<'a, 'm> {
+    pub(super) m: &'a Machine<'m>,
+    pub(super) props: &'a ResolvedChecks<'m>,
+    pub(super) state: &'a [Value],
+}
+
+impl InitChecks for SimInit<'_, '_> {
+    type Fail = SimFail<InitialPart, Breach>;
+
+    fn constraint(&mut self) -> Result<bool, Self::Fail> {
+        check_constraint(self.m, self.state, 1).map_err(|(by, f)| SimFail::constraint(by, f))
+    }
+
+    fn seen(&mut self) -> Result<bool, Self::Fail> {
+        unreachable!("TLC's simulator puts no state in a fingerprint set")
+    }
+
+    fn temporal_init_atoms(&mut self) -> Result<(), Self::Fail> {
+        unreachable!("TLC's simulator builds no liveness tableau as it walks")
+    }
+
+    fn invariants(&mut self) -> Result<(), Self::Fail> {
+        match check_invariants(self.m, self.props, self.state, 1) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
+    }
+
+    fn initial_properties(&mut self) -> Result<(), Self::Fail> {
+        match self.m.init_properties(self.props, St::Full(self.state)) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::Property(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
+    }
+}
+
+/// A successor's checks, which [`walk_successor`] runs in the simulator's order; `level` is
+/// the level of the state `cur` the step leaves
+pub(super) struct SimStep<'a, 'm> {
+    pub(super) m: &'a Machine<'m>,
+    pub(super) props: &'a ResolvedChecks<'m>,
+    pub(super) cur: &'a [Value],
+    pub(super) next: &'a [Value],
+    pub(super) level: u64,
+}
+
+impl SuccChecks for SimStep<'_, '_> {
+    type Fail = SimFail;
+
+    fn constraint(&mut self) -> Result<bool, SimFail> {
+        check_constraint(self.m, self.next, self.level + 1)
+            .map_err(|(by, f)| SimFail::constraint(by, f))
+    }
+
+    fn action_constraint(&mut self) -> Result<bool, SimFail> {
+        check_action_constraint(self.m, self.cur, self.next, self.level)
+            .map_err(|(by, f)| SimFail::constraint(by, f))
+    }
+
+    fn seen(&mut self) -> Result<bool, SimFail> {
+        unreachable!("TLC's simulator puts no state in a fingerprint set")
+    }
+
+    fn invariants(&mut self) -> Result<(), SimFail> {
+        match check_invariants(self.m, self.props, self.next, self.level + 1) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
+    }
+
+    fn action_properties(&mut self) -> Result<(), SimFail> {
+        match check_action_props(self.m, self.props, self.cur, self.next, self.level) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::Property(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
+    }
+}
+
+/// The verdict and trace of a step whose check `fail` stopped the behavior `path`, the
+/// failing successor of action `act` last
+pub(super) fn step_failure(
+    m: &Machine<'_>,
+    props: &ResolvedChecks<'_>,
+    act: &crate::action::Act,
+    fail: SimFail,
+    path: &[(Vec<Value>, Option<Label>)],
+) -> R<(Verdict, Trace)> {
+    Ok(match fail {
+        SimFail::Constraint(by, f) => {
+            let cause = match f {
+                Fault::Assert(_) => NextCause::ConstraintAssert(by),
+                Fault::Module(_) | Fault::Arithmetic(_, _) | Fault::EmptySequence(_) => {
+                    NextCause::ConstraintModule(by)
+                }
+                Fault::Overflow(_) => NextCause::ConstraintOverflow(by),
+                _ => NextCause::ConstraintEval(by),
+            };
+            (
+                Verdict::NextError {
+                    action: Some(act.name.to_string()),
+                    message: CheckError::raised(f.clone())?,
+                    cause,
+                    keep_call_stack: KeepCallStack::Kept,
+                    then_deadlocked: false,
+                },
+                render_sim_trace(
+                    m,
+                    path,
+                    "next evaluation",
+                    Some(&act.name),
+                    &format!("Error: Evaluating constraint failed: {}", f.message()),
+                )?,
+            )
+        }
+        SimFail::Invariant(k, breach) => {
+            let name = props.invariants[k].name.clone();
+            match breach {
+                SimBreach::False => (
+                    Verdict::Violated {
+                        invariant: name.clone(),
+                    },
+                    render_sim_trace(
+                        m,
+                        path,
+                        "invariant",
+                        Some(&name),
+                        &format!("Error: Invariant {name} is violated."),
+                    )?,
+                ),
+                SimBreach::Error(message) => (
+                    Verdict::InvariantError {
+                        invariant: name.clone(),
+                        message,
+                        at: InvariantErrorAt::Successor(Replay::Quiet),
+                    },
+                    render_sim_trace(
+                        m,
+                        path,
+                        "invariant evaluation error",
+                        Some(&name),
+                        &format!("Error: Evaluating invariant {name} failed."),
+                    )?,
+                ),
+            }
+        }
+        SimFail::Property(k, breach) => {
+            let name = props.action_props[k].name.clone();
+            match breach {
+                PropBreach::False => (
+                    Verdict::PropertyViolated {
+                        kind: PropertyKind::Action,
+                        property: name.clone(),
+                    },
+                    render_sim_trace(
+                        m,
+                        path,
+                        "action",
+                        Some(&name),
+                        &format!("Error: Action property {name} is violated."),
+                    )?,
+                ),
+                PropBreach::NotBoolean(message) => {
+                    action_property_error(m, path, name, CheckError::NonBoolean(message), false)?
+                }
+                PropBreach::Raised(f) => {
+                    let assert = matches!(f, Fault::Assert(_));
+                    action_property_error(m, path, name, CheckError::raised(f)?, assert)?
+                }
+            }
+        }
+        SimFail::Fault(_) => {
+            unreachable!("refusal faults stop before step reporting")
+        }
+    })
+}
+
+/// The verdict and trace of a `[][A]_v` conjunct `name` whose evaluation raised `message`
+/// on the last step of `path`
+fn action_property_error(
+    m: &Machine<'_>,
+    path: &[(Vec<Value>, Option<Label>)],
+    name: String,
+    message: CheckError,
+    assert: bool,
+) -> R<(Verdict, Trace)> {
+    let trace = render_sim_trace(
+        m,
+        path,
+        "action property evaluation",
+        Some(&name),
+        &format!("Error: Evaluating action property {name} failed."),
+    )?;
+    Ok((
+        Verdict::ActionPropertyError {
+            property: name,
+            message,
+            cause: if assert {
+                crate::check::NextCause::Assert
+            } else {
+                crate::check::NextCause::Eval
+            },
+            keep_call_stack: warpspec_abi::check_order::KeepCallStack::Kept,
+        },
+        trace,
+    ))
+}
+
+/// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
+pub(super) fn check_constraint(
+    m: &Machine<'_>,
+    next: &[Value],
+    level: u64,
+) -> Result<bool, (Pruner, Fault)> {
+    let _level = m.at_level(level);
+    for c in m.state_constraints() {
+        match m.eval(c, &None, &Ctx::succ(None, St::Full(next))) {
+            Ok(Value::Bool(true)) => {}
+            Ok(Value::Bool(false)) => return Ok(false),
+            Ok(v) => {
+                return Err((
+                    Pruner::Constraint,
+                    Fault::eval(format!("CONSTRAINT evaluated to non-Boolean {v}")),
+                ));
+            }
+            Err(f) => return Err((Pruner::Constraint, f)),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the ACTION_CONSTRAINT keeps the step `cur -> next`, read at the level `level` of
+/// the state the step leaves
+pub(super) fn check_action_constraint(
+    m: &Machine<'_>,
+    cur: &[Value],
+    next: &[Value],
+    level: u64,
+) -> Result<bool, (Pruner, Fault)> {
+    let _level = m.at_level(level);
+    let cx = Ctx::succ(Some(cur), St::Full(next));
+    for c in m.action_constraints(Asked::All) {
+        match m.eval(c, &None, &cx) {
+            Ok(Value::Bool(true)) => {}
+            Ok(Value::Bool(false)) => return Ok(false),
+            Ok(v) => {
+                return Err((
+                    Pruner::ActionConstraint,
+                    Fault::eval(format!("ACTION_CONSTRAINT evaluated to non-Boolean {v}")),
+                ));
+            }
+            Err(f) => return Err((Pruner::ActionConstraint, f)),
+        }
+    }
+    Ok(true)
+}
+
+fn check_invariants<'a>(
+    m: &Machine<'a>,
+    props: &ResolvedChecks<'a>,
+    state: &[Value],
+    level: u64,
+) -> Result<Option<(Ordinal<Invariant>, SimBreach)>, Fault> {
+    let _level = m.at_level(level);
+    for (idx, inv) in props.invariants.ordered() {
+        match m.invariant(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
+            Ok(Value::Bool(true)) => {}
+            Ok(Value::Bool(false)) => return Ok(Some((idx, SimBreach::False))),
+            Ok(v) => {
+                return Ok(Some((
+                    idx,
+                    SimBreach::Error(CheckError::NonBoolean(format!(
+                        "Invariant evaluated to non-Boolean {v}"
+                    ))),
+                )));
+            }
+            Err(f) if f.is_refusal() => return Err(f),
+            Err(f) => return Ok(Some((idx, SimBreach::Error(CheckError::raised(f)?)))),
+        }
+    }
+    Ok(None)
+}
+
+fn check_action_props<'a>(
+    m: &Machine<'a>,
+    props: &ResolvedChecks<'a>,
+    cur: &[Value],
+    next: &[Value],
+    level: u64,
+) -> Result<Option<(Ordinal<ActionPart>, PropBreach)>, Fault> {
+    let _level = m.at_level(level);
+    let cx = Ctx::succ(Some(cur), St::Full(next));
+    for (idx, prop) in props.action_props.ordered() {
+        match m.eval(prop.expr, &prop.env, &cx) {
+            Ok(Value::Bool(true)) => {}
+            Ok(Value::Bool(false)) => return Ok(Some((idx, PropBreach::False))),
+            Ok(v) => {
+                return Ok(Some((
+                    idx,
+                    PropBreach::NotBoolean(format!("Action property evaluated to non-Boolean {v}")),
+                )));
+            }
+            Err(f) if f.is_refusal() => return Err(f),
+            Err(f) => return Ok(Some((idx, PropBreach::Raised(f)))),
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn render_sim_trace(
+    m: &Machine<'_>,
+    path: &[(Vec<Value>, Option<Label>)],
+    kind: &str,
+    name: Option<&str>,
+    heading: &str,
+) -> R<Trace> {
+    let mut text = String::from(heading);
+    text.push('\n');
+    // TLC prints a lone initial state that fails a check as that state alone, but traces a
+    // deadlock or an error computing a successor as a behavior, even of one state
+    let behavior = path.len() > 1 || matches!(kind, "deadlock" | "next evaluation");
+    if behavior {
+        text.push_str("Error: The behavior up to this point is:\n");
+    }
+    let mut steps = Vec::with_capacity(path.len());
+    for (i, (st, label)) in path.iter().enumerate() {
+        let action = label.as_ref().map_or("Initial predicate", |l| &*l.name);
+        if behavior {
+            text.push_str(&format!("State {}: <{action}>\n", i + 1));
+        }
+        let (shown, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
+        text.push_str(&shown);
+        text.push_str("\n\n");
+        let mut step = json!({
+            "action": action,
+            "state": i + 1,
+            "tla": tla,
+            "vars": vars,
+        });
+        if let Some(call) = label.as_ref().and_then(Label::call) {
+            step["call"] = json!(call);
+        }
+        steps.push(step);
+    }
+    Ok(Trace {
+        recovery: None,
+        text: text.trim_end().to_string(),
+        json: json!({
+            "trace": steps,
+            "violation": {"kind": kind, "name": name},
+        }),
+    })
+}

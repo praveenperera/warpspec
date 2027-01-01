@@ -9,10 +9,11 @@ use warpspec_sema::startup::UnderSymmetry;
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
 use crate::finalize::LassoStates;
-use crate::live::{self, Recorder, ResolvedProps};
+use crate::live::{self, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
 use crate::par;
+use crate::startup::ResolvedChecks;
 use crate::startup::Started;
 use crate::value::Cancel;
 
@@ -38,7 +39,7 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) init_rng: u64,
     pub(super) m: &'m Machine<'p>,
     pub(super) prog: &'p Program,
-    pub(super) props: &'m ResolvedProps<'p>,
+    pub(super) props: &'m ResolvedChecks<'p>,
     /// The initial predicate
     pub(super) init: &'p Expr,
     pub(super) nodes: BudgetedVec<Node>,

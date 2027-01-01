@@ -22,7 +22,7 @@ use crate::fingerprint::{self, State};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::render::show_state;
-use crate::startup::{Begun, Started, run_startup};
+use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::{Budget, Value};
 
 fn hash_state(vals: &[Value]) -> u64 {
@@ -136,10 +136,11 @@ pub(crate) fn run<'p>(
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, authority, cutoff, limits.memory, stack);
-    let started = match run_startup(&m, &mut Vec::new()).map_err(ConformStop::Stop)? {
-        Begun::Searching(started) => started,
-        Begun::Settled { verdict, .. } => return Err(ConformStop::settled(verdict)),
-    };
+    let started =
+        match run_startup(&m, StartupMode::Search, &mut Vec::new()).map_err(ConformStop::Stop)? {
+            Begun::Searching(started) => started,
+            Begun::Settled { verdict, .. } => return Err(ConformStop::settled(verdict)),
+        };
     let options = ConformOptions {
         log_text: RawLog::parse(&opts.log_text)?,
         hidden: opts.hidden,
@@ -1122,7 +1123,7 @@ fn advance_paths(
 
 fn check_predicates<'p>(
     m: &Machine<'p>,
-    props: &crate::live::ResolvedProps<'p>,
+    props: &crate::startup::ResolvedChecks<'p>,
     source: Option<(&[Value], u64)>,
     state: St<'_>,
     level: u64,
@@ -1153,7 +1154,7 @@ fn check_predicates<'p>(
 
 fn check_init_state<'p>(
     m: &Machine<'p>,
-    props: &crate::live::ResolvedProps<'p>,
+    props: &crate::startup::ResolvedChecks<'p>,
     temporal_plan: Option<&crate::live::Plan<'p>>,
     state: &[Value],
 ) -> R<Option<(FalsePredicate, String)>> {

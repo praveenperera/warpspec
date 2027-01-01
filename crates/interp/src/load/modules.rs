@@ -8,18 +8,12 @@ use std::sync::Arc;
 
 use warpspec_sema::binding::{Binding, DeclSource};
 use warpspec_sema::cfg::cfg_names;
-use warpspec_sema::hir::{BuiltinId, JavaNative};
 use warpspec_sema::scopes::{Scopes, local_names, parameterized_with, sany_levels, unkept_modules};
-use warpspec_sema::shadow::{
-    JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD, is_java_bundled,
-    modified_java_bundled_in, source_only_copy,
-};
+use warpspec_sema::shadow::{JAVA_STANDARD, ModuleResolutions, PROOF_OR_REALS as PROOF, STANDARD};
 use warpspec_sema::{LoadedModules, PlanError, SpecProcessor, TLC_TRACE_MODULE};
 use warpspec_syntax::cfg;
 use warpspec_syntax::lower::{self, Ast, Def, Module};
-use warpspec_syntax::{
-    Checked, Diagnostic, Library, ReadPolicy, SearchDir, Snapshot, same_module_text,
-};
+use warpspec_syntax::{Checked, Diagnostic, Library, ReadPolicy, SearchDir, Snapshot};
 
 use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
@@ -279,44 +273,8 @@ pub(crate) fn load_under(
     if !checked.accepted() {
         return Err(Inputs::rejected(checked.errors()));
     }
-    // standard and proof modules follow the same shared rule as `warpspec-gen` (`Loaded::of`):
-    // unmodified copies (per `same_module_text`) are built-in, local proof modules holding only
-    // theorems and non-shadowing definitions (`Loaded::Theorems`, e.g. an older `TLAPS.tla`)
-    // are accepted, and any other local copy of a standard/proof module is refused
-    let is_native_op = |op: &str| {
-        op == "Range"
-            || BuiltinId::named(op).is_some()
-            || JavaNative::has_op_name(op)
-            || warpspec_sema::resolve::is_java_override_name(op)
-    };
-    for f in checked.sources() {
-        if let Loaded::Ignored(why) = Loaded::of(f, is_native_op) {
-            return Err(unsupported(format!(
-                "the local copy of the standard module {}: {why}",
-                f.name
-            )));
-        }
-    }
-    // TLC binds the Java of Bags and Java-backed CommunityModules by module and operator name,
-    // whatever a local copy or its transitive dependencies define, so modified copies of those
-    // modules (or of any non-standard module they extend/instantiate) are refused unless the
-    // local copy defines none of the operators TLC computes in Java (`source_only_copy`); pure
-    // TLA+ bundled modules (such as `Relation`) not depended on by any loaded Java-backed module
-    // are lowered from their actual local source, matching TLC
-    if let Some((owner, dep)) =
-        modified_java_bundled_in(checked.sources(), bundled::source, JavaNative::overrides)
-    {
-        let msg = if owner == dep {
-            format!(
-                "the local copy of the module {owner}, which differs from the built-in one whose operators TLC computes in Java"
-            )
-        } else {
-            format!(
-                "the local copy of the module {dep}, which {owner} depends on and differs from the built-in one whose operators TLC computes in Java"
-            )
-        };
-        return Err(unsupported(msg));
-    }
+    let resolutions =
+        ModuleResolutions::of(checked.sources()).map_err(|why| unsupported(why.to_string()))?;
     if let Some(index) = opts.jvm.custom_override_index() {
         return Err(unsupported(format!(
             "custom Java module override property -D{}={index:?} changes the default override index, which the interpreter does not execute",
@@ -467,21 +425,10 @@ pub(crate) fn load_under(
     );
     let fresh = unkept_modules(&sources);
     let standard = StandardScope {
-        library: checked
-            .sources()
+        library: resolutions
             .iter()
-            .filter(|f| {
-                let name = &*f.name;
-                !STANDARD.contains(&name)
-                    && !PROOF.contains(&name)
-                    && (name == POSSIBLE_MODULE
-                        || bundled::source(name).is_some_and(|src| {
-                            // TLC binds its Java methods to a rewritten copy that defines them
-                            same_module_text(src, &f.text)
-                                || is_java_bundled(name) && !source_only_copy(f, bundled::source)
-                        }))
-            })
-            .map(|f| f.name.to_string())
+            .filter(|module| module.is_library())
+            .map(|module| module.name().to_string())
             .collect(),
     };
     let mut loader = Loader::new(

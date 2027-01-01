@@ -5,6 +5,7 @@ use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Env, LetFrom, Machine, Members, bind_slots, let_frame, lookup, push,
 };
+use crate::list::List;
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -68,6 +69,31 @@ impl<'p> Planned<'p> {
     /// The action's predicate and the scope startup resolved it in, as a compiler reads them
     pub(crate) fn predicate(&self) -> (&'p Expr, &Env<'p>) {
         (self.pred, &self.env)
+    }
+
+    /// An action startup split on another machine, with the predicate and scope this one has
+    pub(crate) fn thawed(
+        pred: &'p Expr,
+        env: Env<'p>,
+        (name, naming): (&str, Naming),
+        args: Option<LabelArgs<List<Value>, Rc<str>>>,
+        split: u64,
+    ) -> Self {
+        let act = Act {
+            name: Rc::from(name),
+            args,
+            split,
+        };
+        Self {
+            pred,
+            env,
+            act,
+            naming,
+        }
+    }
+
+    pub(crate) fn naming(&self) -> Naming {
+        self.naming
     }
 
     /// The name TLC's messages give the action
@@ -464,6 +490,18 @@ impl<'p> Machine<'p> {
                 })
                 .or_insert(at);
         }
+    }
+
+    /// Takes over the split another machine of the run made, each action in its own place,
+    /// before this one splits Next itself
+    pub(crate) fn install_actions(&self, actions: Vec<Planned<'p>>) -> R<()> {
+        let placed = actions.iter().zip(0..).all(|(a, at)| a.act.split == at);
+        if !placed || self.actions.set(actions).is_err() {
+            return Err(Fault::Internal(
+                "a split of Next whose actions are out of place".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn next_actions(&self) -> std::result::Result<&[Planned<'p>], SplitFailure> {

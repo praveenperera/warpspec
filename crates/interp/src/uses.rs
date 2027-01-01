@@ -17,8 +17,8 @@ use warpspec_sema::builtin::{GetKey, Replay};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Literal, Names, OpDef, OpId};
 
 use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
-use crate::live::ResolvedProps;
 use crate::load::Program;
+use crate::startup::ResolvedChecks;
 
 /// How the evaluations of a phase reach TLC's registers
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -426,7 +426,7 @@ impl std::fmt::Display for PlanRefusal {
 impl ExecutionPlan {
     /// The plan of the check on `m` once startup decided its constraints and resolved its
     /// PROPERTIES to `props`
-    pub(crate) fn new(m: &Machine<'_>, props: &ResolvedProps<'_>) -> Self {
+    pub(crate) fn new(m: &Machine<'_>, props: &ResolvedChecks<'_>) -> Self {
         let prog = m.prog;
         let a = &prog.uses;
         let plan = &prog.plan;

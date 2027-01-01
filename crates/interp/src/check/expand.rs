@@ -14,10 +14,10 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::live::{AtomFault, Expansion, StepRow};
 use crate::memory::BudgetedVec;
-use crate::par::{self, Carried, Judging, ParPool};
+use crate::par::{self, Handoff, Judging, ParPool};
 use crate::value::Value;
 
-use crate::check::failure::{At, Broken, Failure};
+use crate::check::failure::{At, Broken, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks, InModel};
 use crate::check::limits::Progress;
 use crate::check::parallel::{ParStep, Window};
@@ -27,7 +27,7 @@ use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
-use crate::check::verdict::{CheckError, NextCause, PropertyKind, Raised, Replay, Verdict};
+use crate::check::verdict::{CheckError, NextCause, Raised, Replay, Verdict};
 use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -74,14 +74,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
 
             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
             if use_par && pool.is_none() {
-                pool = ParPool::new(
-                    self.m,
-                    self.prog,
-                    &self.perms,
-                    &self.limits,
-                    self.m.deadline(),
-                    Carried::of(self.live.as_ref()),
-                );
+                // a plan no worker can hold leaves every level to this thread
+                let handoff = Handoff::of(self.m, self.props, &self.perms, self.live.as_ref());
+                pool = handoff.ok().and_then(|handoff| {
+                    ParPool::new(self.m, self.prog, handoff, &self.limits, self.m.deadline())
+                });
                 if pool.is_none() {
                     par_eligible = false;
                 }
@@ -733,7 +730,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     // Under --continue, TLC stops at the first false invariant of a successor
                     // (`CheckMode::Continue.invariant_scan`) and keeps exploring
                     let scan = CheckMode::Continue.invariant_scan(false);
-                    for (k, inv) in self.props.invariants.iter().enumerate() {
+                    for (k, inv) in self.props.invariants.ordered() {
                         let _level = self.m.at_level(depth);
                         let name = &inv.name;
                         match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, eff_st)) {
@@ -801,7 +798,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             };
             let prop_res = self.action_properties(s, eff_st, depth - 1).map(|opt| {
                 opt.map(|(k, breach)| match breach {
-                    Breach::False => Failure::Property(PropertyKind::Action, k, at(&went)),
+                    Breach::False => Failure::Property(FailedPart::Action(k), at(&went)),
                     Breach::Error { message, raised } => Failure::ActionPropertyError {
                         k,
                         at: at(&went),

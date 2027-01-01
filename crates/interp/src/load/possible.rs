@@ -13,7 +13,7 @@ use crate::constraints::WrittenConstraints;
 
 /// TLC's module of the `_POSSIBLE` operators, which it loads beside the root module when the
 /// cfg names a predicate
-pub(super) const POSSIBLE_MODULE: &str = "_Possible";
+pub(super) use warpspec_sema::shadow::POSSIBLE_MODULE;
 
 /// The operator of [`POSSIBLE_MODULE`] that counts where a predicate held
 const POSSIBLE_TRACK: &str = "_Track";

@@ -26,6 +26,7 @@ use crate::value::Value;
 use warpspec_sema::hir::{Expr, ExprKind, OpDef, OpId, VarId};
 
 /// One conjunct of the active CONSTRAINTs, in the order TLC asks them
+#[derive(Debug, PartialEq)]
 pub(crate) struct Conjunct {
     /// Position of the active constraint before splitting its conjunction
     pub predicate: usize,
@@ -37,7 +38,7 @@ pub(crate) struct Conjunct {
 /// Where a conjunct's expression is: the whole CONSTRAINT lowered at `j`, or conjunct `k` of
 /// the conjunction that is a CONSTRAINT's whole body, which evaluating the call evaluates in
 /// turn with no frame
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ConjunctAt {
     Whole(usize),
     Part(OpId, usize),

@@ -117,11 +117,11 @@ use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
 
 use crate::load::{LoadMode, Options, Program, SourceDeps, load, load_under};
-use crate::par::{expr_reaches_pred, ops_reaching_pred};
+use crate::reach;
 use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
-use crate::startup::{Begun, Started, run_startup};
+use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::{Cutoff, Value};
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
@@ -483,11 +483,11 @@ fn begin<'run, C: RunGrant, T>(
             depth: plan.options.depth,
             completed: None,
         }));
-    let begun = if walk.is_some() {
-        crate::simulate::begin(&m, &mut notes)
-    } else {
-        run_startup(&m, &mut notes)
+    let mode = match walk {
+        Some(_) => StartupMode::RandomWalk,
+        None => StartupMode::Search,
     };
+    let begun = run_startup(&m, mode, &mut notes);
     let started = match settle_result(&m, &limits, begun)? {
         Begun::Settled {
             verdict,
@@ -774,15 +774,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         {
             return true;
         }
-        let runtime = |e: &Expr| match &e.kind {
-            ExprKind::Builtin(b, _) => b.impure(),
-            _ => false,
-        };
-        let hit = ops_reaching_pred(self.prog.hir.ops.defs(), &runtime);
-        self.m
-            .checked_exprs()
-            .chain(self.prog.prop_parts.iter().map(|p| p.expr()))
-            .any(|e| expr_reaches_pred(e, &hit, &runtime))
+        reach::observes_runtime(&self.m)
     }
 
     /// Bind a detached projection only if this machine ran its startup
@@ -819,13 +811,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 .is_some_and(|id| <K as sealed::Kind>::makes(id) || unknown(id)),
             _ => false,
         };
-        let hit = ops_reaching_pred(prog.hir.ops.defs(), &makes);
         let mut roots = Finalizers::resolved_roots(prog)?;
         roots.extend(self.m.recovery_reads());
-        roots
-            .into_iter()
-            .all(|e| !expr_reaches_pred(e, &hit, &makes))
-            .then_some(proof)
+        (!reach::roots_reach(prog.hir.ops.defs(), roots, makes)).then_some(proof)
     }
 
     /// TLC's search from where startup ended, on the run's own machine
@@ -1427,7 +1415,8 @@ mod tests {
             eval::stack_for(None),
         );
         let mut notes = prog.notes.clone();
-        let Begun::Searching(started) = run_startup(&m, &mut notes).unwrap() else {
+        let Begun::Searching(started) = run_startup(&m, StartupMode::Search, &mut notes).unwrap()
+        else {
             panic!("expected a search");
         };
         m.enter_stage(Stage::Search);

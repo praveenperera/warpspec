@@ -17,12 +17,12 @@ use crate::fingerprint::State;
 use crate::list::List;
 use crate::load::Program;
 use crate::memory::BudgetedVec;
-use crate::par::{self, Carried, ParPool};
+use crate::par::{self, Handoff, ParPool};
 use crate::render::show_state;
 use crate::value::{self, Value};
 
 use crate::check::dfid;
-use crate::check::failure::{At, Failure};
+use crate::check::failure::{At, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks, ConstraintError};
 use crate::check::limits::{Limits, Progress};
 use crate::check::recovery::RecoverFrom;
@@ -31,18 +31,17 @@ use crate::check::recovery::render::Head;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
-use crate::check::symmetry::Permutations;
 use crate::check::verdict::{
-    CheckError, InitStep, InitTotals, InitialContext, InvariantErrorAt, PropertyKind, Raised,
-    Verdict,
+    CheckError, InitStep, InitTotals, InitialContext, InvariantErrorAt, Raised, Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
+use crate::startup::{InitialPart, Invariant, Ordinal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InitialSite {
     Admission,
-    Invariant(usize),
-    Property(usize),
+    Invariant(Ordinal<Invariant>),
+    Property(Ordinal<InitialPart>),
 }
 
 pub(super) struct InitAtomError {
@@ -63,10 +62,9 @@ const FAN_CHUNK: usize = 1024;
 struct InitFan<'a, 'm, 'p> {
     pub(super) m: &'m Machine<'p>,
     pub(super) prog: &'p Program,
-    /// The SYMMETRY's permutations, for the pool this may leave to Next
-    pub(super) perms: Permutations,
     pub(super) limits: Limits,
-    pub(super) carried: Carried,
+    /// What the workers take over, none once the pool has it or where they cannot
+    pub(super) handoff: Option<Handoff>,
     /// Whether the workers may evaluate the invariants: they read no `TLCGet("level")`
     pub(super) check_invs: bool,
     /// When the walk reached the choice
@@ -92,14 +90,9 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
             return false;
         }
         if self.pool.is_none() {
-            *self.pool = ParPool::new(
-                self.m,
-                self.prog,
-                &self.perms,
-                &self.limits,
-                self.m.deadline(),
-                self.carried.clone(),
-            );
+            *self.pool = self.handoff.take().and_then(|handoff| {
+                ParPool::new(self.m, self.prog, handoff, &self.limits, self.m.deadline())
+            });
             self.no_pool = self.pool.is_none();
         }
         self.pool.is_some()
@@ -228,9 +221,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .then(|| InitFan {
                 m,
                 prog,
-                perms: self.perms.clone(),
+                handoff: Handoff::of(m, self.props, &self.perms, self.live.as_ref()).ok(),
                 limits: self.limits.clone(),
-                carried: Carried::of(self.live.as_ref()),
                 check_invs: self.checks == Checks::All && !par::inv_uses_level(prog),
                 started: None,
                 pool: &mut init_pool,
@@ -597,7 +589,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             // Under --continue, TLC checks every invariant of an initial state past a false
             // one (`CheckMode::Continue.invariant_scan`) and keeps going
             let scan = CheckMode::Continue.invariant_scan(true);
-            for (k, inv) in self.props.invariants.iter().enumerate() {
+            for (k, inv) in self.props.invariants.ordered() {
                 let _level = self.m.at_level(1);
                 let name = &inv.name;
                 match self.m.initial_invariant(|| {
@@ -655,7 +647,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(
             |(k, breach)| match breach {
-                Breach::False => Failure::Property(PropertyKind::Initial, k, at),
+                Breach::False => Failure::Property(FailedPart::Initial(k), at),
                 Breach::Error { message, raised } => Failure::InitPropertyError {
                     k,
                     at,
