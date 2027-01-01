@@ -1,10 +1,9 @@
 //! TLC's translation of temporal PROPERTY conjuncts and the SPECIFICATION's fairness into
 //! liveness checks (`Liveness.astToLive`, `Liveness.processLiveness`), once for every engine
 //!
-//! Each engine reads a formula in its own representation and scope: the generator a lowered
-//! syntax tree under its staging scope, tier 0 its compiled expressions under a runtime
-//! environment of values, thunks and closures. Through [`PropertyHost`] each only says what a
-//! node is ([`Shape`]), what level it has, what a name or call stands for, what a constant
+//! An engine reads a formula in its own representation and scope, such as resolved expressions
+//! under a runtime environment of values, thunks and closures. Through [`PropertyHost`] it
+//! only says what a node is ([`Shape`]), what level it has, what a name or call stands for, what a constant
 //! domain holds, and what a part evaluates to where this module asks. Every rule is here:
 //!
 //! - which atom a part becomes, numbered per occurrence and never merged with an equal one;
@@ -1130,6 +1129,12 @@ pub fn assemble<X, E>(
     let graph_st = used_st.clone();
     used_st.extend(input.leading_state);
     used_sp.extend(input.extra_step);
+    // reading a weak fairness step reads its ENABLED guard first
+    used_st.extend(
+        used_sp
+            .iter()
+            .filter_map(|&k| input.step_atoms[k].kind.guard()),
+    );
     let mut state_order = Vec::with_capacity(used_st.len());
     for &k in input.leading_state.iter().chain(&used_st) {
         crate::tf::push_uniq(&mut state_order, k);
@@ -1192,7 +1197,10 @@ pub fn assemble<X, E>(
     tableau_atoms.extend((0..schedule.compounds.len()).map(|i| schedule.first_compound + i));
     Ok(PropertyPlan {
         step_guards,
-        graph_state: graph_st.iter().map(|&k| at(&st_re, k)).collect(),
+        graph_state: (graph_st.iter().map(|&k| at(&st_re, k)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
         state_order,
         step_order,
         fair,
@@ -1264,6 +1272,64 @@ mod tests {
         assert_eq!(solution.state, [1]);
     }
 
+    /// A weak fairness step and its ENABLED guard are kept or folded away together wherever the
+    /// formula stands, so a plan numbers both or neither
+    #[test]
+    fn a_weak_fairness_step_and_its_guard_are_kept_together() {
+        let mut atoms = Atoms::default();
+        for _ in 0..2 {
+            atoms.state_atom(AtomKind::Pred(()), &(), String::new());
+        }
+        atoms.step_atom(
+            AtomKind::Angle {
+                act: (),
+                sub: (),
+                enabled: Some(0),
+            },
+            &(),
+            String::new(),
+        );
+        let plan = |f: Tf| {
+            assemble(
+                &PlanInput {
+                    state_atoms: 2,
+                    step_atoms: &atoms.step,
+                    temporal: &[("P".into(), f.simplified())],
+                    assume: &[],
+                    fair: &[],
+                    leading_state: &[],
+                    extra_step: &[],
+                },
+                &mut || Ok(()),
+            )
+        };
+        let weak = || Tf::fairness(false, 0, 0);
+        let other = || Tf::eventually(Tf::State(1, true));
+        for (f, kept) in [
+            (weak(), true),
+            (weak().ordered_neg(), true),
+            (Tf::And(vec![weak(), other()]), true),
+            (Tf::Or(vec![other(), weak().ordered_neg()]), true),
+            (Tf::And(vec![weak(), Tf::Bool(true)]), true),
+            (
+                Tf::And(vec![other(), Tf::Or(vec![weak(), Tf::Bool(true)])]),
+                false,
+            ),
+            (Tf::And(vec![weak(), Tf::Bool(false)]), false),
+        ] {
+            let plan = plan(f.clone()).unwrap();
+            assert_eq!(plan.state_order.contains(&0), kept, "{f:?}");
+            assert_eq!(plan.step_order, vec![0; usize::from(kept)], "{f:?}");
+            assert_eq!(plan.step_guards, vec![Some(0); usize::from(kept)], "{f:?}");
+        }
+
+        let unpaired = Tf::always(Tf::eventually(Tf::Step(0, true)));
+        assert_eq!(
+            plan(unpaired).unwrap_err(),
+            AssembleError::Refused("weak fairness action without its ENABLED guard".into())
+        );
+    }
+
     #[test]
     fn a_conjunct_that_folds_to_false_is_the_only_one_checked() {
         let mut atoms = Atoms::<(), ()>::default();
@@ -1302,6 +1368,48 @@ mod tests {
         let both = plan(&[temporal[0].clone(), temporal[2].clone()]);
         assert_eq!(checked(&both), ["Q", "R"]);
         assert_eq!(both.state_order, [0, 1]);
+    }
+
+    /// Checks follow the cfg's order of PROPERTIES and atoms the order the translation met them,
+    /// after the initial predicates; an atom no check reads has no number
+    #[test]
+    fn checks_and_atoms_keep_the_order_they_were_written_in() {
+        let mut atoms = Atoms::<(), ()>::default();
+        for _ in 0..5 {
+            atoms.state_atom(AtomKind::Pred(()), &(), String::new());
+        }
+        let temporal = [
+            ("Z".into(), Tf::eventually(Tf::State(3, true))),
+            (
+                "A".into(),
+                Tf::and(vec![
+                    Tf::eventually(Tf::State(2, true)),
+                    Tf::eventually(Tf::State(0, true)),
+                ]),
+            ),
+        ];
+        let plan = assemble(
+            &PlanInput {
+                state_atoms: 5,
+                step_atoms: &atoms.step,
+                temporal: &temporal,
+                assume: &[],
+                fair: &[],
+                leading_state: &[4, 2],
+                extra_step: &[],
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(plan.state_order, [4, 2, 0, 3]);
+        let checks: Vec<(&str, &[usize])> = plan
+            .checks
+            .iter()
+            .map(|c| (c.property.as_str(), c.tableau_atoms.as_slice()))
+            .collect();
+        assert_eq!(checks, [("Z", &[3][..]), ("A", &[1]), ("A", &[2])]);
+        assert_eq!(plan.tableau_props, ["Z", "A"]);
+        assert_eq!(plan.graph_state, [1, 2, 3]);
     }
 
     #[test]
