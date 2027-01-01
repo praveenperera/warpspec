@@ -1896,6 +1896,34 @@ mod permutations {
         );
     }
 
+    /// `stream` cut before each later op by a digit of `layout`, base 3: no cut, a new parent, or a
+    /// new parent in a new batch. Nothing where a parent would hold a deadlock beside another op
+    fn lay_out(stream: &[Op], mut layout: usize) -> Option<Script> {
+        let mut script = Script {
+            parents: vec![vec![]],
+            breaks: vec![],
+        };
+        for (i, &op) in stream.iter().enumerate() {
+            if i > 0 {
+                match layout % 3 {
+                    0 if op == Deadlock || stream[i - 1] == Deadlock => return None,
+                    0 => {}
+                    boundary => {
+                        if boundary == 2 {
+                            script.breaks.push(script.parents.len());
+                        }
+                        script.parents.push(vec![]);
+                    }
+                }
+                layout /= 3;
+            }
+            if op != Deadlock {
+                script.parents.last_mut().unwrap().push(op);
+            }
+        }
+        Some(script)
+    }
+
     #[test]
     fn every_short_stream_across_slots_parents_and_batches() {
         const OPS: [Op; 8] = [
@@ -1911,33 +1939,11 @@ mod permutations {
                         op
                     })
                     .collect();
-                'layout: for mut layout in 0..3usize.pow(len - 1) {
-                    let mut script = Script {
-                        parents: vec![vec![]],
-                        breaks: vec![],
-                    };
-                    for (i, &op) in stream.iter().enumerate() {
-                        if i > 0 {
-                            match layout % 3 {
-                                0 if op == Deadlock || stream[i - 1] == Deadlock => {
-                                    continue 'layout;
-                                }
-                                0 => {}
-                                boundary => {
-                                    if boundary == 2 {
-                                        script.breaks.push(script.parents.len());
-                                    }
-                                    script.parents.push(vec![]);
-                                }
-                            }
-                            layout /= 3;
-                        }
-                        if op != Deadlock {
-                            script.parents.last_mut().unwrap().push(op);
-                        }
+                for layout in 0..3usize.pow(len - 1) {
+                    if let Some(script) = lay_out(&stream, layout) {
+                        check(script);
+                        checked += 1;
                     }
-                    check(script);
-                    checked += 1;
                 }
             }
         }
