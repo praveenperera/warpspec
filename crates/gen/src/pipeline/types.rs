@@ -1,6 +1,8 @@
 //! The names callers and passes share, each re-exported from the module that owns it
 
-pub use super::admission::{Budget, DeclineReason, EncodingLimit, LowerError, TrapReason};
+pub use super::admission::{
+    Budget, DeclineReason, DeclineScope, EncodingLimit, LowerError, TrapReason,
+};
 pub use super::analysis::BoundProof;
 pub use super::core_ir::{
     ArenaOp, BitOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSite, FaultSiteId,
