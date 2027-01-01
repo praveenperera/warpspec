@@ -935,9 +935,7 @@ mod interrupted {
 
     #[test]
     fn speculative_startup_keeps_the_print_private_on_decline() {
-        use warpspec_gen::pipeline::{
-            self, CompileRequest, CompileTarget, EffectGrant, lower::LowerError,
-        };
+        use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget, lower::LowerError};
         use warpspec_interp::{
             Limits, NoEffects, Options, RunConfig, StartupOutcome, Stop, startup,
         };
@@ -969,7 +967,7 @@ mod interrupted {
                     panic!("expected a search")
                 };
                 let snapshot = ready.snapshot().unwrap();
-                let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+                let request = CompileRequest::verdict(CompileTarget::Cpu);
                 let input = snapshot.compiler_input(request).unwrap();
                 let err = pipeline::compile(&input, Default::default())
                     .expect_err("the generator refuses the arms' shapes");

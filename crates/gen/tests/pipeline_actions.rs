@@ -10,8 +10,7 @@ use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::passes::{self, lower, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
-    Bounds, CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
-    ProbePlatform,
+    Bounds, CompileOptions, CompileRequest, CompileTarget, DeclineReason, ProbePlatform,
 };
 use warpspec_interp::{
     CompilerInput, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
@@ -20,7 +19,7 @@ use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::Int;
 use warpspec_sema::startup::{ActionArgs, CapturedBinding, CapturedScope, DeferredBinding};
 
-const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 fn frozen(body: &str, checks: &str) -> Arc<StartupSnapshot> {
     let dir = tempfile::tempdir().unwrap();

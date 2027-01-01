@@ -22,7 +22,7 @@ use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
 use crate::pipeline::core_ir::visit::Visit;
 use crate::pipeline::core_ir::{
-    Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, Domain, End,
+    Action, Block, Bound, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Domain, End,
     FaultSite, FaultSiteId, FoldPlan, FoldSource, IterPlan, SetSource, Sort, Stmt, TempId,
 };
 
@@ -256,7 +256,7 @@ fn binds(s: &Stmt) -> Option<(TempId, Sort)> {
             },
         )),
         Stmt::Witness { dst, search } => Some((*dst, search.seek.sort())),
-        Stmt::Check { .. } | Stmt::Effect { .. } => None,
+        Stmt::Check { .. } => None,
     }
 }
 
@@ -296,7 +296,7 @@ impl Visit<'_> for Finder<'_> {
         for s in stmts {
             if let Stmt::Let {
                 dst,
-                def: Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, sort))),
+                def: CoreExpr::Unary(CoreUnOp::Domain, CoreVal::Dynamic(_, sort)),
                 ..
             } = s
                 && self.tested.contains(dst)
@@ -339,7 +339,7 @@ impl Finder<'_> {
         let known = matches!(
             s,
             Stmt::Let {
-                def: Def::Expr(CoreExpr::Val(_) | CoreExpr::First(_)),
+                def: CoreExpr::Val(_) | CoreExpr::First(_),
                 ..
             }
         );
@@ -446,17 +446,13 @@ impl Names<'_> {
     fn stmt(&mut self, s: &mut Stmt) {
         match s {
             Stmt::Let { dst, def, .. } => {
-                if let Def::Expr(e) = def {
-                    self.expr(e);
-                }
+                self.expr(def);
                 self.bind(dst);
             }
             Stmt::Check { cond, site } => {
                 self.val(cond);
                 self.site(site);
             }
-            // a statement with an effect inside is no region
-            Stmt::Effect { .. } => {}
             Stmt::If {
                 cond,
                 join,
@@ -633,21 +629,8 @@ impl Size<'_> {
 
     fn stmt(&self, s: &Stmt) -> Option<usize> {
         Some(match s {
-            Stmt::Let {
-                dst,
-                def: Def::Expr(_),
-                ..
-            } if self.parts.stays_packed(*dst) => 0,
-            Stmt::Let {
-                sort,
-                def: Def::Expr(e),
-                ..
-            } => self.expr(e, sort)?,
-            Stmt::Let {
-                def: Def::ReadRegister { .. },
-                ..
-            }
-            | Stmt::Effect { .. } => return None,
+            Stmt::Let { dst, .. } if self.parts.stays_packed(*dst) => 0,
+            Stmt::Let { sort, def, .. } => self.expr(def, sort)?,
             Stmt::Check { .. } => 6,
             Stmt::If { then, els, .. } => 6 + self.block(then)? + self.block(els)?,
             Stmt::Fold { body, .. } => 15 + self.block(body)?,

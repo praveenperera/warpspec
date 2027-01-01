@@ -18,7 +18,7 @@ use super::state::{Entry, Field};
 use super::stop::LR;
 use super::walk::u64v;
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def, End, Sort, Stmt, TempId,
+    Block, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, End, Sort, Stmt, TempId,
 };
 
 /// What a temporary is of a state variable
@@ -294,7 +294,7 @@ impl Parts {
             match stmt {
                 Stmt::Let {
                     dst,
-                    def: Def::Expr(CoreExpr::Binary(CoreBinOp::Eq, x, y)),
+                    def: CoreExpr::Binary(CoreBinOp::Eq, x, y),
                     ..
                 } if last.is_none() => {
                     let Compared::Edge(bits) = self.compared(vars, x, y)? else {
@@ -313,7 +313,7 @@ impl Parts {
                     let [
                         Stmt::Let {
                             dst,
-                            def: Def::Expr(CoreExpr::Binary(CoreBinOp::Eq, x, y)),
+                            def: CoreExpr::Binary(CoreBinOp::Eq, x, y),
                             ..
                         },
                     ] = then.stmts.as_slice()
@@ -341,11 +341,11 @@ impl Parts {
                 Stmt::Let {
                     dst,
                     def:
-                        Def::Expr(CoreExpr::Select {
+                        CoreExpr::Select {
                             cond: CoreVal::Dynamic(t, Sort::Bool),
                             then_val: CoreVal::Static(yes),
                             else_val: CoreVal::Static(no),
-                        }),
+                        },
                     ..
                 } if last == Some(*t)
                     && matches!(yes.node(), Node::Bool(true))

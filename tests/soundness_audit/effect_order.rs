@@ -297,7 +297,7 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
         .expect("run the generator");
     let refusal = LowerError::Declined(DeclineReason::UnsupportedEffect {
         op: None,
-        why: "the compilation is granted no effects".into(),
+        why: "compiled code performs no print, register or random effect".into(),
     });
     assert_eq!(generated.status.code(), Some(1), "{generated:?}");
     assert_eq!(

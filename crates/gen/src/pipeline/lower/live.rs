@@ -35,8 +35,8 @@ use super::stop::{LR, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
 use super::{U32, words_ty};
 use crate::pipeline::core_ir::{
-    Block, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, End, LiveProgram, Sort, StateValue,
-    Stmt, TempId, each_block_stmt,
+    Block, CoreBinOp, CoreExpr, CoreProgram, CoreVal, End, LiveProgram, Sort, StateValue, Stmt,
+    TempId, each_block_stmt,
 };
 
 /// A sequence used only to compare a single replacement with the current or next state
@@ -90,11 +90,11 @@ pub(super) fn edits(
             }
             let Stmt::Let {
                 def:
-                    Def::Expr(CoreExpr::Binary(
+                    CoreExpr::Binary(
                         CoreBinOp::Eq | CoreBinOp::Ne,
                         CoreVal::Dynamic(a, left @ Sort::Seq(_)),
                         CoreVal::Dynamic(b, right @ Sort::Seq(_)),
-                    )),
+                    ),
                 ..
             } = s
             else {

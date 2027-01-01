@@ -209,7 +209,7 @@ fn gpu_calls_cannot_reach_cpu_services() {
     for (ty, value, kind) in [
         (
             Int::I64,
-            StagedVal::host(HostFn::Level, vec![]).unwrap(),
+            StagedVal::host(HostFn::VisitInt, vec![StagedVal::i64(1)]).unwrap(),
             Kind::CpuOnlyBuiltin,
         ),
         (

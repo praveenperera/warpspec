@@ -5,10 +5,7 @@
 //! (the search keeps the first), and how the walk ended ([`InitEnd`]). An Init that generates
 //! nothing is [`InitEmission::Empty`], never a state of zero words; an Init that stops with an
 //! error after generating some states keeps them, and the fault names its site, kind, stage
-//! and how many states came before it. Init's prints and register writes are kept, each
-//! numbered by how many states Init generated before it, for the run to do again; one the
-//! CONSTRAINT makes on a state is numbered as `InitEffect::Check` at that state's place. A
-//! state the CONSTRAINT prunes is generated and dropped, kept with its place for the
+//! and how many states came before it. A state the CONSTRAINT prunes is generated and dropped, kept with its place for the
 //! invariants TLC still checks on it. An Init that computes a value only a run would know is
 //! declined rather than modelled
 
@@ -16,14 +13,14 @@
 
 use std::collections::HashSet;
 
-use warpspec_abi::{FaultKind, InitEffect};
+use warpspec_abi::FaultKind;
 pub use warpspec_lir::meta::InitEmission;
 use warpspec_value::canon::CanonValue;
 
 use super::rep::Universes;
 use super::state::Field;
 use crate::pipeline::control::{ControlledError, Polling};
-use crate::pipeline::core_ir::{InitAction, InitDecision, InitEvent, VerifiedProgram};
+use crate::pipeline::core_ir::{InitDecision, InitEvent, VerifiedProgram};
 use crate::pipeline::types::{DeclineReason, FaultSite, FaultSiteId};
 
 /// Init's states, packed, with how many TLC generates and how the walk ended
@@ -33,9 +30,6 @@ pub struct InitStates {
     pub words: Vec<u64>,
     /// Every state Init generated before it ended, pruned, repeated and constraint-faulted ones too
     pub generated: u64,
-    /// Init's prints and register writes in TLC's order, each numbered by how many initial
-    /// states Init generated before it, which is when a run does it again
-    pub start: Vec<(InitEffect, InitAction)>,
     /// The place in Init's order of each kept state: how many states Init generated before it
     pub at: Vec<u32>,
     /// The states the CONSTRAINT prunes, which TLC counts as generated and still checks the
@@ -106,13 +100,6 @@ impl InitEntry {
 }
 
 impl InitStates {
-    /// Whether a later register read could observe a write in the generated prefix
-    pub fn writes_registers(&self) -> bool {
-        self.start
-            .iter()
-            .any(|(_, action)| matches!(action, InitAction::WriteRegister { .. }))
-    }
-
     /// Whether Init generated any state
     pub fn emission(&self) -> InitEmission {
         InitEmission::of(self.generated)
@@ -172,18 +159,10 @@ impl Packer<'_> {
             why: "more initial states than a place holds".into(),
         })?;
         match event {
-            InitEvent::Effect(action) => self.out.start.push((InitEffect::Own(at), action)),
             InitEvent::Raise(site) => self.raise(site, at, InitStage::Init),
-            InitEvent::Generated {
-                values,
-                checks,
-                decision,
-            } => {
+            InitEvent::Generated { values, decision } => {
                 // TLC counts the occurrence before checking its constraint, even on a fault
                 self.out.generated = u64::from(at) + 1;
-                self.out
-                    .start
-                    .extend(checks.into_iter().map(|e| (InitEffect::Check(at), e)));
                 match decision {
                     InitDecision::Keep => {
                         let words =
@@ -263,7 +242,6 @@ pub(crate) fn states(
         out: InitStates {
             words: Vec::new(),
             generated: 0,
-            start: Vec::new(),
             at: Vec::new(),
             pruned: Vec::new(),
             end: InitEnd::Complete,

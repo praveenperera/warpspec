@@ -20,7 +20,7 @@ use warpspec_abi::wire::NonEmpty;
 use warpspec_abi::wire::claim::{BfsExit, Request, Search, SearchExit};
 use warpspec_cuda::{CacheDir, Model, compile_direct, search::Options};
 use warpspec_gen::pipeline::{
-    self as compiler, CompileRequest, CompileTarget, CompiledPackage, EffectGrant, ProbePlatform,
+    self as compiler, CompileRequest, CompileTarget, CompiledPackage, ProbePlatform,
 };
 use warpspec_interp::{
     CompiledRegisters, CompiledSeenStates, FinalReport, Limits, RunConfig, StartupOutcome, Verdict,
@@ -140,7 +140,7 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
     let fixture = pipeline::Fixture::load("Ring", RING, CFG).unwrap();
     for target in [
         CompileRequest::probe(ProbePlatform::Gpu),
-        CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
+        CompileRequest::verdict(CompileTarget::Cpu),
     ] {
         let package = fixture.compile(target, Default::default()).unwrap();
         assert!(matches!(

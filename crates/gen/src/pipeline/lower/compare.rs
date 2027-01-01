@@ -663,7 +663,7 @@ mod tests {
     use warpspec_lir::interp::{Interp, Value};
     use warpspec_lir::ir::Int;
 
-    use crate::pipeline::types::{CompileRequest, CompileTarget, EffectGrant};
+    use crate::pipeline::types::{CompileRequest, CompileTarget};
     use crate::pipeline::{CompileOptions, compile};
 
     /// A record compared with one built in the step is equal only on the same fields holding the
@@ -700,7 +700,7 @@ Never == m # [tag |-> "c", x |-> n, z |-> n]
             },
         )
         .unwrap();
-        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let request = CompileRequest::verdict(CompileTarget::Cpu);
         let input = snapshot.compiler_input(request).unwrap();
         let package = compile(&input, CompileOptions::default()).unwrap();
         let module = package.lir().unwrap();

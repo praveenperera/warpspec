@@ -5,7 +5,7 @@
 #[path = "../../../tests/support/pipeline.rs"]
 mod pipeline;
 
-use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
 
 use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
@@ -210,7 +210,7 @@ fn compiles_a_generated_model_with_a_view() {
          Next == x < 2 /\\ x' = x + 1 /\\ y' = (y + 1) % 2\n\
          View == x\n\
          ====\n";
-    let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let request = CompileRequest::verdict(CompileTarget::Cpu);
     let view_pkg = pipeline::Fixture::load("CounterView", tla, "INIT Init\nNEXT Next\nVIEW View\n")
         .unwrap()
         .compile(request, Default::default())
@@ -435,7 +435,7 @@ fn compiles_a_model_that_checks_its_pruned_states() {
             "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\n",
         )
         .unwrap();
-        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let request = CompileRequest::verdict(CompileTarget::Cpu);
         let package = fixture
             .compile(request, Default::default())
             .unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -153,8 +153,8 @@ fn a_violation_mid_growth_prints_nothing_after_it() {
     }
 }
 
-/// Asserts both compiled backends decline the model with no answer and no print: they are
-/// granted no effects, and a table past its memory budget would check a chunk's successors
+/// Asserts both compiled backends decline the model with no answer and no print: they
+/// perform no effects, and a table past its memory budget would check a chunk's successors
 /// only after expanding its states
 fn assert_compiled_declines(spec: &Path, conf: &Path) {
     for b in ["jit", "rustc"] {

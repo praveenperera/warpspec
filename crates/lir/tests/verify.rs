@@ -158,8 +158,10 @@ fn check_gpu(m: warpspec_lir::VerifiedModule) {
     let gpu = GpuModule::try_from(m).expect("a GPU module");
     assert!(gpu.func(TraceWalk::Full.name()).is_some());
     let mut b = ModuleBuilder::new();
-    b.func("level", Ty::Int(Int::I64), false, |f| {
-        f.body().ret(V::host(HostFn::Level, vec![])?)
+    b.func("visit", Ty::Unit, false, |f| {
+        let mut b = f.body();
+        b.host_stmt(HostFn::VisitInt, vec![V::i64(1)])?;
+        b.ret_unit()
     })
     .unwrap();
     let m = verify_probe(b.finish().unwrap()).expect("a well-formed module");

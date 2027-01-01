@@ -5,7 +5,7 @@
 mod pipeline;
 
 use pipeline::Fixture;
-use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
 use warpspec_lir::{Dialect, lower_module};
 use warpspec_metal::{
     Model, Stop,
@@ -28,7 +28,7 @@ fn ring(config: &str) -> (Model, warpspec_trace::Layout) {
     let package = Fixture::load("Ring", RING, &cfg)
         .unwrap()
         .compile(
-            CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
+            CompileRequest::verdict(CompileTarget::Cpu),
             Default::default(),
         )
         .unwrap();

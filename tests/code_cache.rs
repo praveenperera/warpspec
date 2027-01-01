@@ -181,7 +181,7 @@ fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
 #[test]
 fn format_14_module_digest_rejects_stale_wscode_with_identical_metadata() {
     use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -220,9 +220,7 @@ Inv == x # 5
                 };
                 let snap = ready.snapshot().unwrap().clone();
                 let input = snap
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                        EffectGrant::Denied,
-                    )))
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                     .unwrap();
                 let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                 let module = package.lir().expect("verdict LIR");

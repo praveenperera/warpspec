@@ -239,9 +239,7 @@ fn repeated_elements_place_a_billion_slots_without_expansion() {
 
 #[test]
 fn constant_state_round_trips_through_one_zero_word() {
-    use warpspec_gen::pipeline::{
-        CompileOptions, CompileRequest, CompileTarget, EffectGrant, compile,
-    };
+    use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, compile};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
@@ -263,9 +261,7 @@ fn constant_state_round_trips_through_one_zero_word() {
             };
             let snap = ready.snapshot().unwrap();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                 .unwrap();
             let package = compile(&input, CompileOptions::default()).unwrap();
             let schema = &package.plan().schema;
@@ -283,9 +279,7 @@ fn constant_state_round_trips_through_one_zero_word() {
 
 #[test]
 fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
-    use warpspec_gen::pipeline::{
-        CompileOptions, CompileRequest, CompileTarget, EffectGrant, compile,
-    };
+    use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, compile};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
     let tuple = Placement::of(&VarRepr::Tuple(vec![int(64), int(0)]), Width::ZERO, None).unwrap();
@@ -318,9 +312,7 @@ fn trailing_zero_bit_leaf_at_word_boundary_decodes_in_one_word() {
             };
             let snap = ready.snapshot().unwrap();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                 .unwrap();
             let package = compile(&input, CompileOptions::default()).unwrap();
             let schema = &package.plan().schema;
@@ -342,7 +334,7 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
     use warpspec_gen::pipeline::core_ir::verify_core;
     use warpspec_gen::pipeline::lower::{LowerError, check_fixture_layout};
     use warpspec_gen::pipeline::schema::infer_schema;
-    use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget};
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
@@ -364,9 +356,7 @@ fn stored_placement_detects_mutated_repr_in_lowering() {
             };
             let snap = ready.snapshot().unwrap();
             let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                 .unwrap();
             let solved = analyze(&input, CompileOptions::default()).unwrap();
             let layout = infer_schema(solved).unwrap();

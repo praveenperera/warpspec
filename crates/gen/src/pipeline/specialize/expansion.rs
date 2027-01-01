@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::super::control::{ControlledError, Polling};
-use super::super::core_ir::{Action, CoreParts, needs_runtime};
+use super::super::core_ir::{Action, CoreParts};
 use super::super::schema::Layout;
 use super::super::types::{DeclineReason, LowerError};
 use super::outcome::Halt;
@@ -200,7 +200,6 @@ fn specialize_search<'i, 's>(
     };
     s.fold_spent = 0;
     let live = s.live(search)?;
-    let init_reads = s.init_reads;
     let budget = s.budget;
     let unrolled = s.unrolled;
     let (builder, stored) = s.into_stored(&input.startup.tree);
@@ -215,15 +214,6 @@ fn specialize_search<'i, 's>(
     // an otherwise valid guard may have a continuation that needs ordinary
     // enumeration. Decline it before handing the program to the verifier
     super::super::core_ir::emission::check_guards(&program).map_err(DeclineReason::from)?;
-    // a run replays Init's effects, and recovering a trace replays them again from the
-    // registers startup left, which an Init that reads one would see differently
-    if init_reads && needs_runtime(&program) {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "an Init that reads a register, with effects the run replays".into(),
-        }
-        .into());
-    }
     Ok(Specialized {
         budget,
         layout,

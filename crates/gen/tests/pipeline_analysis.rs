@@ -11,22 +11,22 @@ use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::types::{BoundProof, Loss, LossKind, Reason};
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant, LayoutDecision,
-    LayoutPlan, ProbePlatform, VarRepr, Width,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, LayoutDecision, LayoutPlan,
+    ProbePlatform, VarRepr, Width,
 };
 use warpspec_interp::{ConfigError, ConfigFault, Limits, Options, RunConfig, Stop, startup};
 use warpspec_value::canon::CanonValue;
 
 const PLAIN: &str = "INIT Init\nNEXT Next\n";
 
-/// A probe for a GPU, which grants no runtime effect
+/// A probe for a GPU
 const GPU: CompileRequest = CompileRequest::probe(ProbePlatform::Gpu);
 
 /// A CPU probe, which runs with no effects as a speculative run does
 const PURE: CompileRequest = CompileRequest::probe(ProbePlatform::Cpu);
 
 /// A verdict model for a CPU backend granted the runtime's effects
-const RUNTIME: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
+const RUNTIME: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 /// Specs with the answer TLC 2026.11.28 gives each (`-workers 1 -fp 0`), one after another as
 ///

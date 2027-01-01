@@ -13,8 +13,8 @@ use super::binds::TupleWidth;
 use super::structure::ranked_fields;
 use crate::pipeline::analysis::{FuncKind, UnionOrder};
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
-    Sort, Stmt,
+    Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, End, IterPlan, SetOp, SetSource, Sort,
+    Stmt,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -297,7 +297,7 @@ impl<'a> Spec<'a> {
                 }
                 if let Stmt::Let {
                     dst,
-                    def: Def::Expr(CoreExpr::Unary(CoreUnOp::Domain, f)),
+                    def: CoreExpr::Unary(CoreUnOp::Domain, f),
                     ..
                 } = stmt
                 {
@@ -307,7 +307,7 @@ impl<'a> Spec<'a> {
                 }
                 let Stmt::Let {
                     dst,
-                    def: Def::Expr(CoreExpr::Binary(op, a, b)),
+                    def: CoreExpr::Binary(op, a, b),
                     ..
                 } = stmt
                 else {
@@ -504,19 +504,8 @@ pub(super) fn union<'a>(order: Option<UnionOrder>, parts: Vec<SetVal<'a>>) -> Se
 /// its enclosing membership test folds to a constant Boolean
 pub(super) fn stmts_pure(stmts: &[Stmt]) -> bool {
     stmts.iter().all(|stmt| match stmt {
-        Stmt::Let {
-            def: Def::Expr(expr),
-            ..
-        } => expr_pure(expr),
-        Stmt::Let {
-            def: Def::ReadRegister { .. },
-            ..
-        }
-        | Stmt::Check { .. }
-        | Stmt::Effect { .. }
-        | Stmt::If { .. }
-        | Stmt::Fold { .. }
-        | Stmt::Witness { .. } => false,
+        Stmt::Let { def, .. } => expr_pure(def),
+        Stmt::Check { .. } | Stmt::If { .. } | Stmt::Fold { .. } | Stmt::Witness { .. } => false,
     })
 }
 

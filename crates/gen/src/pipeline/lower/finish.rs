@@ -73,8 +73,8 @@ pub(in crate::pipeline) fn optimized(
     Ok((optimized, decoder, weight))
 }
 
-/// Declines a module a GPU target cannot run as compiled: one whose kernels reach the
-/// checker's runtime, the interned-value arena or a CPU-only function, or whose metadata
+/// Declines a module a GPU target cannot run as compiled: one whose kernels reach
+/// the interned-value arena or a CPU-only function, or whose metadata
 /// leaves out a check TLC makes. A GPU target never runs a module with fewer checks than its
 /// purpose needs, so what the GPU refuses is declined here rather than dropped
 pub(in crate::pipeline) fn gpu_admitted(artifact: &CompiledArtifact) -> Result<(), DeclineReason> {

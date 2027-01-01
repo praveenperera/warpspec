@@ -12,7 +12,7 @@ use warpspec_cranelift::{
     bfs::{self, Counts, ProbeCounts, ProbeEnd},
 };
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, EffectGrant, ProbePlatform,
+    CompileRequest, CompileTarget, CompiledArtifact, DeclineReason, ProbePlatform,
     lower::LowerError,
 };
 use warpspec_interp::{Stop, Verdict};
@@ -27,7 +27,7 @@ Small == x < 2
 ====
 "#;
 const CFG: &str = "CONSTANT N = 3\nINIT Init\nNEXT Next\n";
-const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 const PROBE: CompileRequest = CompileRequest::probe(ProbePlatform::Cpu);
 
 #[test]
@@ -188,12 +188,8 @@ fn a_gpu_probe_compiles_a_model_that_prints_nothing() {
 }
 
 #[test]
-fn runtime_grants_do_not_carry_over_to_later_requests() {
+fn no_request_compiles_a_model_that_prints() {
     let fixture = Fixture::load("Effects", PRINTS, "INIT Init\nNEXT Next\n").unwrap();
-    let runtime = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
-    let package = fixture.compile(runtime, Default::default()).unwrap();
-    assert_eq!(package.request(), runtime);
-    assert!(matches!(package.artifact(), CompiledArtifact::Verdict(_)));
     for request in [PROBE, VERDICT] {
         assert_effects_declined(&fixture, request);
     }

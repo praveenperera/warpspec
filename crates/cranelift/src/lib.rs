@@ -1002,8 +1002,7 @@ pub struct CompiledProbe {
 }
 
 impl CompiledProbe {
-    /// Compiles the probe `m` with no runtime and a new arena for a model that calls one. A
-    /// probe performs no effect, so a model that calls the checker's runtime is refused
+    /// Compiles the probe `m` with a new arena for a model that calls one
     pub fn compile(m: &ProbeModule) -> Result<Self, Error> {
         let start = Instant::now();
         let image = ProbeImage::compile(m)?;
@@ -1216,15 +1215,8 @@ pub struct ProbeImage {
 }
 
 impl ProbeImage {
-    /// [`CompiledProbe::compile`]'s compilation: no runtime, as a probe performs no effect,
-    /// so a model that calls the checker's runtime is refused
+    /// [`CompiledProbe::compile`]'s compilation
     pub fn compile(m: &ProbeModule) -> Result<Self, Error> {
-        if m.meta.runtime {
-            return Err(Error::new(
-                "module",
-                "a probe performs no effect, and the model calls the checker's runtime",
-            ));
-        }
         Ok(ProbeImage {
             parts: ImageParts::compile(m, false)?,
         })

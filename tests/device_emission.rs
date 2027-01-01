@@ -8,7 +8,7 @@ mod pipeline;
 use pipeline::{CompileError, Fixture};
 use warpspec_gen::pipeline::lower::LowerError;
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, CompiledPackage, DeclineReason, EffectGrant, ProbePlatform,
+    CompileRequest, CompileTarget, CompiledPackage, DeclineReason, ProbePlatform,
 };
 use warpspec_lir::meta::{ChecksRefusal, InitEmission, Pruned, check_model_checks};
 use warpspec_lir::{Dialect, RunnableGpu};
@@ -178,7 +178,7 @@ fn a_scalar_counter_emits_every_dialect_without_pruned_checks() {
         "Counter",
         COUNTER,
         cfg,
-        CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied)),
+        CompileRequest::verdict(CompileTarget::Cpu),
     );
     assert_eq!(cpu.lir().unwrap().meta.init, m.meta.init);
     assert!(cpu.gpu_module().is_none());
@@ -200,7 +200,7 @@ fn a_gpu_target_refuses_what_it_cannot_run_rather_than_dropping_it() {
     let d = declined("Counter", &printed, cfg, GPU);
     assert!(
         matches!(&d, DeclineReason::UnsupportedEffect { why, .. }
-            if why == "a GPU target performs no print, register or random effect"),
+            if why == "compiled code performs no print, register or random effect"),
         "{d:?}"
     );
     // a liveness property beside an invariant TLC checks on the states the CONSTRAINT prunes,

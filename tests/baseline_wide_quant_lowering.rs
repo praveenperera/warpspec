@@ -164,7 +164,7 @@ fn a_new_assignment_in_the_tail_can_fall_back() {
 #[test]
 fn wide_universal_actions_in_the_lir_interpreter() {
     use warpspec_abi::FaultCause;
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
+    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
     use warpspec_lir::interp::{Error, Interp, Sink, Value};
     use warpspec_lir::ir::Int;
     use warpspec_lir::traced::{Event, Outcome, TraceWalk};
@@ -202,7 +202,7 @@ fn wide_universal_actions_in_the_lir_interpreter() {
     }
 
     for action in [FORALL_WIDE, HIDDEN_FAULT, REACHED_FAULT] {
-        let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+        let request = CompileRequest::verdict(CompileTarget::Cpu);
         let package = pipeline::Fixture::load("ForallWide", &module("ForallWide", action), CFG)
             .unwrap()
             .compile(request, Default::default())

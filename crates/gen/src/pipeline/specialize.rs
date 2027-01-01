@@ -8,8 +8,8 @@
 //!
 //! - every TLC runtime error the walk can reach is an explicit [`Stmt::Check`] at the point
 //!   TLC raises it, or a raise that ends its region, never folded away or reordered;
-//! - every effect (`Print`, `PrintT`, `TLCSet`, `TLCGet`) is an explicit statement in
-//!   evaluation order, tagged with its phase and numbered by the builder;
+//! - no region has an effect: a `Print`, `PrintT`, `TLCSet` or draw the walk reaches declines
+//!   the check, and a `TLCGet` has a value only where startup fixed it;
 //! - every disjunction and existential of an action is an [`Action::Choose`] (or an
 //!   [`Action::ForEach`] over sets known only at run time) in TLC's order, in Init as in Next,
 //!   and every generated successor an [`Action::Generate`] judged by the constraints in order.
@@ -54,7 +54,7 @@ mod value;
 mod varying;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use outcome::{admission, decline, too_large, unsupported};
@@ -73,11 +73,9 @@ use super::admission::order_sensitive;
 use super::analysis;
 use super::analysis::{Capture, FrozenVars, ProgramFacts, ShapeId, Shapes};
 use super::control::{ControlledError, Polling};
-use super::core_ir::{
-    Action, Block, CoreBuilder, CoreProgram, EffectPhase, End, SiteCause, Stmt, TempId,
-};
+use super::core_ir::{Action, Block, CoreBuilder, CoreProgram, End, SiteCause, Stmt, TempId};
 use super::schema::Layout;
-use super::types::{CoreVal, DeclineReason, EffectGrant, LayoutPlan, Sort};
+use super::types::{CoreVal, DeclineReason, LayoutPlan, Sort};
 
 pub use env::Env;
 pub use expansion::specialize;
@@ -279,6 +277,19 @@ impl Assignment<'_> {
     }
 }
 
+/// What the walk evaluates, which decides what TLC has fixed when it gets there
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Phase {
+    /// Init's own formula
+    Init,
+    /// A CONSTRAINT on an initial state
+    InitCheck,
+    /// An action of Next or a constraint on its successor
+    Successor,
+    /// An invariant, a PROPERTY's atom or the VIEW on one state
+    State,
+}
+
 type RegisterValue = Result<CanonValue, AdmissionError>;
 
 /// One specialization run: the immutable input, the builder it writes and the small state of
@@ -329,15 +340,13 @@ pub(crate) struct Spec<'a> {
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
     entries: entries::LazyListings,
-    /// The effects the target grants, from the input's request
-    effects: EffectGrant,
     b: CoreBuilder,
     /// The check stage faults are raised in now
     stage: FaultStage,
     /// How TLC reports an error raised now
     raising: Raising,
-    /// The phase of the effects written now
-    phase: EffectPhase,
+    /// What the walk evaluates now
+    phase: Phase,
     /// The guards whose branches the walk has to go on from one by one
     branching: HashSet<ExprId>,
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
@@ -350,8 +359,7 @@ pub(crate) struct Spec<'a> {
     order: OperandOrder,
     /// TLC leaves constructors in the target of a function application lazy
     target: FunctionTarget,
-    /// How many run-time loops enclose the current point, inside which an effect has no
-    /// number
+    /// How many run-time loops enclose the current point
     loops: u32,
     /// Operator calls unfolded around the current point
     depth: u32,
@@ -360,15 +368,9 @@ pub(crate) struct Spec<'a> {
     models: Option<CanonValue>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
-    /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
-    /// Init and its constraints, where registers are read at run time
+    /// The registers startup left, which Init and its constraints read, as no Init that writes
+    /// one is compiled; none outside them, where the compiler does not know a register's value
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
-    /// The registers that hold an integer once Init is done, which Next may read at run time:
-    /// Next writes only integers, so a read of one of these is an integer
-    int_registers: BTreeSet<StartupRegister>,
-    /// Whether Init read a register, which a run replaying Init would have to read from the
-    /// registers startup left
-    init_reads: bool,
 }
 
 impl<'a> Spec<'a> {
@@ -424,11 +426,10 @@ impl<'a> Spec<'a> {
             guards: 0,
             order: OperandOrder::OnDemand,
             target: FunctionTarget::Reduce,
-            effects: input.request.target().effects(),
             b: CoreBuilder::new(),
             stage: FaultStage::Next,
             raising: Raising::Own,
-            phase: EffectPhase::Init,
+            phase: Phase::Init,
             branching: HashSet::new(),
             changing: false,
             in_method: false,
@@ -438,8 +439,6 @@ impl<'a> Spec<'a> {
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,
-            int_registers: BTreeSet::new(),
-            init_reads: false,
         };
         for v in &layout.schema.vars {
             let shape = s.stored(&v.repr);
@@ -477,8 +476,8 @@ impl<'a> Spec<'a> {
         }
         match mode {
             Mode::Next | Mode::Step | Mode::Edge => true,
-            Mode::Witness if self.phase == EffectPhase::Successor => true,
-            Mode::Witness if self.phase != EffectPhase::State => false,
+            Mode::Witness if self.phase == Phase::Successor => true,
+            Mode::Witness if self.phase != Phase::State => false,
             Mode::State | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
                 self.raising == Raising::Liveness

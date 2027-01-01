@@ -108,7 +108,7 @@ fn stopped(out: &Output, backend: &str, why: Decline) {
         Decline::Effects => (
             "generation",
             "unsupported",
-            "the compilation is granted no effects",
+            "compiled code performs no print, register or random effect",
         ),
     };
     let v = harness::json(out);

@@ -9,9 +9,9 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
-use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
+use warpspec_abi::{FaultCause, FaultKind, TrapReason};
 use warpspec_gen::pipeline::core_ir::{
-    Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
+    Action, Block, CoreExpr, End as CoreEnd, SetOp, SetSource, Stmt, verify_core,
 };
 use warpspec_gen::pipeline::lower::init::{
     InitEmission, InitEnd, InitEntry, InitStage, InitStates,
@@ -21,7 +21,7 @@ use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, CoreVal, DeclineReason,
-    EffectGrant, VarRepr, compile,
+    VarRepr, compile,
 };
 use warpspec_interp::{
     CompileDecline, Limits, Options, RunConfig, StartupOutcome, StartupSnapshot, startup,
@@ -30,11 +30,9 @@ use warpspec_lir::ModelMeta;
 use warpspec_lir::interp::{Interp, Value as LirValue};
 use warpspec_lir::ir::Int;
 use warpspec_lir::meta::{InitCutoff, InitError, InitItem, InitStop, Stop};
-use warpspec_sema::startup::StartupRegister;
-use warpspec_value::canon::{Reader, ops::as_int};
 
 /// Both targets a verdict compiles for: each must give the same evidence
-const TARGETS: [CompileTarget; 2] = [CompileTarget::Cpu(EffectGrant::Denied), CompileTarget::Gpu];
+const TARGETS: [CompileTarget; 2] = [CompileTarget::Cpu, CompileTarget::Gpu];
 
 /// A spec, its cfg, and TLC's answer for it
 struct Case<'a> {
@@ -83,14 +81,6 @@ const FIRST_FAULT: Case = Case {
 const CONSTRAINT_FAULT: Case = Case {
     name: "ConstraintFault",
     body: "VARIABLE x\nInit == x \\in 0..2\nNext == x' = x\nKeep == 10 \\div (2 - x) > 0",
-    cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
-};
-
-/// CONSTRAINT prints on each candidate before faulting on the third: each check effect stays at
-/// its candidate's ordinal (`InitEffect::Check(at)`)
-const CONSTRAINT_PRINT_FAULT: Case = Case {
-    name: "ConstraintPrintFault",
-    body: "VARIABLE x\nInit == x \\in 0..2\nNext == x' = x\nKeep == PrintT(x) /\\ 10 \\div (2 - x) > 0",
     cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
 };
 
@@ -276,55 +266,6 @@ fn repeated_initial_states_are_generated_twice_and_counted_once() {
 }
 
 #[test]
-fn a_duplicate_keeps_its_own_write_and_constraint() {
-    let case = Case {
-        name: "RepeatedWrites",
-        body: r"VARIABLE x
-ASSUME TLCSet(1, 2)
-Init == (TLCSet(1, 3) \/ TLCSet(1, 4)) /\ x = 0
-Keep == TLCSet(2, x)
-Next == UNCHANGED x",
-        cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep",
-    };
-    let target = CompileTarget::Cpu(EffectGrant::Runtime);
-    let init = evidence(&case, target).unwrap();
-    assert_eq!(init.end, InitEnd::Complete);
-    assert_eq!(init.generated, 2);
-    assert_eq!(init.at, [0, 1]);
-    assert_eq!(init.distinct(), 1);
-    assert_eq!(
-        init.start
-            .iter()
-            .map(|(place, action)| {
-                let InitAction::WriteRegister {
-                    key: StartupRegister::Index(i),
-                    value,
-                } = action
-                else {
-                    panic!("expected a register write")
-                };
-                (*place, *i, as_int(&Reader, value).unwrap())
-            })
-            .collect::<Vec<_>>(),
-        [
-            (InitEffect::Own(0), 1, 3),
-            (InitEffect::Check(0), 2, 0),
-            (InitEffect::Own(1), 1, 4),
-            (InitEffect::Check(1), 2, 0),
-        ]
-    );
-    let pkg = package(&case, target).unwrap();
-    let m = &pkg.lir().unwrap().meta;
-    assert!(m.runtime && m.one_worker && !m.prints);
-    assert_eq!(m.recovery.as_ref().unwrap().seeds, 1);
-    assert_eq!(m.init_generated, 2);
-    assert_eq!(m.init, init.words);
-    let fps = fingerprints(&pkg);
-    assert_eq!(fps.len(), 2);
-    assert_eq!(fps[0], fps[1]);
-}
-
-#[test]
 fn a_view_let_keeps_separate_fault_sites_inside_and_outside_tlc_eval() {
     use FaultCause::{EvalError, ModuleError};
 
@@ -345,9 +286,7 @@ V == LET a == 12 \div x IN <<{pair}>>"
             cfg: "INIT Init\nNEXT Next\nVIEW V",
         };
         let snap = frozen(&case);
-        let input = snap
-            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
-            .unwrap();
+        let input = snap.compiler_input(request(CompileTarget::Cpu)).unwrap();
         let solved = analyze(&input, CompileOptions::default()).unwrap();
         let spec = specialize(infer_schema(solved).unwrap()).unwrap();
         let causes: Vec<_> = spec
@@ -575,41 +514,6 @@ fn a_constraint_fault_counts_its_candidate_before_raising() {
             assert_eq!(raised.site, u64::from(fault.site.0) + 1);
         }
     }
-
-    let printed = evidence(
-        &CONSTRAINT_PRINT_FAULT,
-        CompileTarget::Cpu(EffectGrant::Runtime),
-    );
-    let printed = printed.unwrap();
-    assert_eq!(printed.generated, 3);
-    assert_eq!(
-        printed
-            .start
-            .iter()
-            .map(|(place, action)| {
-                let InitAction::PrintT { value } = action else {
-                    panic!("expected PrintT")
-                };
-                (*place, as_int(&Reader, value).unwrap())
-            })
-            .collect::<Vec<_>>(),
-        [
-            (InitEffect::Check(0), 0),
-            (InitEffect::Check(1), 1),
-            (InitEffect::Check(2), 2),
-        ]
-    );
-    let InitEnd::Fault(fault) = &printed.end else {
-        panic!("expected a fault, got {:?}", printed.end)
-    };
-    assert_eq!(fault.after, 2);
-    assert_eq!(
-        fault.stage,
-        InitStage::Constraint {
-            index: 0,
-            state: vec![2]
-        }
-    );
 }
 
 #[test]
@@ -817,7 +721,7 @@ fn collect_set_sources_in_block(block: &Block, out: &mut Vec<SetSource>) {
 fn collect_set_sources_in_stmt(stmt: &Stmt, out: &mut Vec<SetSource>) {
     match stmt {
         Stmt::Let {
-            def: Def::Expr(CoreExpr::Set(set)),
+            def: CoreExpr::Set(set),
             ..
         } => {
             out.push(set.source.clone());
@@ -873,9 +777,7 @@ Inv == s \in SUBSET M",
     // assert directly on the specialized CoreProgram that both folds fired
     {
         let snap = frozen(&folded);
-        let input = snap
-            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
-            .unwrap();
+        let input = snap.compiler_input(request(CompileTarget::Cpu)).unwrap();
         let solved = analyze(&input, CompileOptions::default()).unwrap();
         let layout = infer_schema(solved).unwrap();
         assert!(
@@ -927,9 +829,7 @@ Next == /\ b' = b \cup {2}
     };
     {
         let snap = frozen(&mixed_sparse);
-        let input = snap
-            .compiler_input(request(CompileTarget::Cpu(EffectGrant::Denied)))
-            .unwrap();
+        let input = snap.compiler_input(request(CompileTarget::Cpu)).unwrap();
         let solved = analyze(&input, CompileOptions::default()).unwrap();
         let layout = infer_schema(solved).unwrap();
         assert!(
@@ -968,7 +868,7 @@ Next == /\ x' = x /\ y' = y /\ b' = b
         cfg: "INIT Init\nNEXT Next",
     };
     {
-        let pkg = package(&tight_card, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+        let pkg = package(&tight_card, CompileTarget::Cpu).unwrap();
         assert!(pkg.lir().is_some());
     }
     // fault-raising filter predicate: member 0 faults at runtime and must NOT be folded away
@@ -1076,7 +976,7 @@ V == f",
     };
     // verify the sorting network fired for `orbits` (no SYMMETRY_IMAGES table) and fell back to
     // the TLC-ordered inverse-permutation path for `with_view` (emits SYMMETRY_IMAGES)
-    let orbits_pkg = package(&orbits, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    let orbits_pkg = package(&orbits, CompileTarget::Cpu).unwrap();
     assert!(
         !orbits_pkg
             .lir()
@@ -1087,7 +987,7 @@ V == f",
             .any(|c| c.name == "SYMMETRY_IMAGES"),
         "expected S_3 sorting network without SYMMETRY_IMAGES table"
     );
-    let view_pkg = package(&with_view, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    let view_pkg = package(&with_view, CompileTarget::Cpu).unwrap();
     assert!(
         view_pkg
             .lir()
@@ -1228,7 +1128,7 @@ TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
 Next == UNCHANGED <<x, y, z>>",
         cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK",
     };
-    let target = CompileTarget::Cpu(EffectGrant::Denied);
+    let target = CompileTarget::Cpu;
     let init = evidence(&case, target).unwrap();
     assert_eq!(init.generated, 81_448);
     assert_eq!(init.distinct(), 81_446);
@@ -1256,43 +1156,6 @@ Next == UNCHANGED <<x, y, z>>",
 }
 
 #[test]
-fn each_initial_write_precedes_the_print_of_its_value() {
-    let case = Case {
-        name: "WritePrint",
-        body: r"VARIABLE x
-ASSUME TLCSet(1, 0)
-Init == x \in 1..3 /\ TLCSet(1, x) /\ PrintT(x)
-Next == UNCHANGED x",
-        cfg: "INIT Init\nNEXT Next",
-    };
-    let init = evidence(&case, CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
-    assert_eq!(init.end, InitEnd::Complete);
-    assert_eq!(init.generated, 3);
-    assert_eq!(init.start.len(), 6);
-    for ((at, expected), actions) in [(0, 1), (1, 2), (2, 3)]
-        .into_iter()
-        .zip(init.start.as_chunks::<2>().0)
-    {
-        let [
-            (
-                write,
-                InitAction::WriteRegister {
-                    key: StartupRegister::Index(1),
-                    value,
-                },
-            ),
-            (print, InitAction::PrintT { value: shown }),
-        ] = actions
-        else {
-            panic!("expected a write and print at {at}")
-        };
-        assert_eq!((*write, *print), (InitEffect::Own(at), InitEffect::Own(at)));
-        assert_eq!(as_int(&Reader, value).unwrap(), expected);
-        assert_eq!(shown, value);
-    }
-}
-
-#[test]
 fn unreachable_writes_leave_every_initial_row_at_the_startup_value() {
     let case = Case {
         name: "DiscardedRegWritePass",
@@ -1303,53 +1166,19 @@ Next == UNCHANGED <<x, y>>
 Inv == y = 1",
         cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
     };
-    for grant in [EffectGrant::Denied, EffectGrant::Runtime] {
-        let target = CompileTarget::Cpu(grant);
-        let init = evidence(&case, target).unwrap();
-        assert_eq!(init.end, InitEnd::Complete);
-        assert!(init.start.is_empty());
-        assert_eq!(init.generated, 257);
-        assert_eq!(init.distinct(), 257);
-        let pkg = package(&case, target).unwrap();
-        let mut rows = init.words.chunks_exact(init.state_words);
-        for x in 1..=257 {
-            let row = rows.next().unwrap();
-            let values = [0, 1].map(|i| pkg.layout().decode_var(row, i).unwrap());
-            assert_eq!(values, [x, 0].map(warpspec_trace::Val::Int));
-        }
-        assert_eq!(rows.next(), None);
+    let target = CompileTarget::Cpu;
+    let init = evidence(&case, target).unwrap();
+    assert_eq!(init.end, InitEnd::Complete);
+    assert_eq!(init.generated, 257);
+    assert_eq!(init.distinct(), 257);
+    let pkg = package(&case, target).unwrap();
+    let mut rows = init.words.chunks_exact(init.state_words);
+    for x in 1..=257 {
+        let row = rows.next().unwrap();
+        let values = [0, 1].map(|i| pkg.layout().decode_var(row, i).unwrap());
+        assert_eq!(values, [x, 0].map(warpspec_trace::Val::Int));
     }
-}
-
-#[test]
-fn unreachable_register_reads_allow_runtime_effects_in_next() {
-    for case in [
-        Case {
-            name: "DiscardedRead",
-            body: r"VARIABLES x, y
-ASSUME TLCSet(1, 0)
-Init == x \in 1..257 /\ y = IF x = 0 THEN TLCGet(1) ELSE 0
-Next == TLCSet(1, 1) /\ UNCHANGED <<x, y>>
-Inv == y = 0",
-            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
-        },
-        Case {
-            name: "DeadConstraint",
-            body: r"VARIABLES x, y
-ASSUME TLCSet(1, 0)
-Init == x \in 1..257 /\ y = 0
-Keep == IF x = 0 THEN TLCGet(1) = 0 ELSE TRUE
-Next == PrintT(x) /\ FALSE /\ UNCHANGED <<x, y>>
-Inv == y = 0",
-            cfg: "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE",
-        },
-    ] {
-        let pkg = package(&case, CompileTarget::Cpu(EffectGrant::Runtime)).unwrap();
-        let meta = &pkg.lir().unwrap().meta;
-        assert!(meta.runtime);
-        assert_eq!(meta.init_generated, 257);
-        assert!(!meta.recovery.as_ref().unwrap().init_reads);
-    }
+    assert_eq!(rows.next(), None);
 }
 
 #[test]
@@ -1365,7 +1194,7 @@ TypeOK == x \in 1..193 /\ y \in 1..211 /\ z \in 0..2
 Next == UNCHANGED <<x, y, z>>",
         cfg: "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT TypeOK",
     };
-    let result = evidence(&case, CompileTarget::Cpu(EffectGrant::Runtime));
+    let result = evidence(&case, CompileTarget::Cpu);
     assert!(
         matches!(
             result,

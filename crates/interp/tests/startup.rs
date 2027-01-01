@@ -4,9 +4,9 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use warpspec_interp::{
-    CompileRequest, CompileTarget, ConfigError, ConfigFault, EffectGrant, InitStep, Limits,
-    Options, PossibleRegisters, Postconditions, Recorded, Report, RunConfig, StartupOutcome, Stop,
-    Verdict, check, startup,
+    CompileRequest, CompileTarget, ConfigError, ConfigFault, InitStep, Limits, Options,
+    PossibleRegisters, Postconditions, Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict,
+    check, startup,
 };
 
 fn model(body: &str, z: &str, binding: &str) -> Result<Report, Stop> {
@@ -253,7 +253,7 @@ fn compiled_names(spec: &str, cfg: &str) -> [Vec<Option<String>>; 2] {
             let StartupOutcome::Ready(ready) = outcome else {
                 panic!("startup settled the check")
             };
-            let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Runtime));
+            let request = CompileRequest::verdict(CompileTarget::Cpu);
             let input = (ready.snapshot().unwrap().compiler_input(request)).unwrap();
             let owned = |names: Vec<Option<&str>>| {
                 names.into_iter().map(|n| n.map(str::to_owned)).collect()

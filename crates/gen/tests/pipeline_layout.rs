@@ -4,14 +4,14 @@ mod pipeline;
 
 use pipeline::Fixture;
 use warpspec_gen::pipeline::{
-    CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, EffectGrant, ProbePlatform,
+    CompileRequest, CompileTarget, CompiledArtifact, CompiledPackage, ProbePlatform,
 };
 use warpspec_lir::{
     RunnerSource, VerifyError, emit_runner, ir::LayoutId, opt::optimize, verify, verify::MetaFault,
 };
 use warpspec_trace::{Layout, Val};
 
-const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+const VERDICT: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu);
 
 fn compile(body: &str) -> CompiledPackage {
     Fixture::load(

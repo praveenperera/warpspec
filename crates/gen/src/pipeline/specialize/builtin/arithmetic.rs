@@ -6,10 +6,10 @@ use warpspec_value::canon::{CanonValue, OpError, ops};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::super::{Halt, R, Spec, static_int, unsupported};
+use super::super::{Halt, Phase, R, Spec, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
+    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, IterPlan, SetSource, Sort,
 };
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
@@ -265,7 +265,7 @@ impl<'a> Spec<'a> {
                 Err(_) => Err(DeclineReason::IntegerWidth.into()),
             },
             Err(f) if f.is_refusal() => Err(DeclineReason::IntegerWidth.into()),
-            Err(Fault::Overflow(_)) if self.phase == EffectPhase::State => {
+            Err(Fault::Overflow(_)) if self.phase == Phase::State => {
                 Err(DeclineReason::StateArithmetic.into())
             }
             Err(f) => match f.class() {

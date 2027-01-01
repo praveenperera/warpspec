@@ -19,8 +19,8 @@ use warpspec_abi::wire::claim::{
     SuccessorCheck, TemporalStatus, Visit,
 };
 use warpspec_interp::{
-    CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, EffectGrant, FinalReport,
-    Limits, Options, PackedModel, RunConfig, StartupOutcome, Stop, Verdict, startup,
+    CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, FinalReport, Limits,
+    Options, PackedModel, RunConfig, StartupOutcome, Stop, Verdict, startup,
 };
 use warpspec_sema::startup::StartupIdentity;
 use warpspec_value::canon::{CanonValue, Tree};
@@ -114,9 +114,7 @@ fn confirm(
             };
             let snapshot = ready.snapshot().unwrap().clone();
             let input = snapshot
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Runtime,
-                )))
+                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu))
                 .unwrap();
             let bound = ready.bind_input(&input).unwrap();
             let model = packed.map(|decode| Words {
