@@ -124,3 +124,57 @@ Inv == Cardinality(UNION {((SUBSET s) \cup (SUBSET s)), {{5}, {6}, {7}}}) = 7
         every_run_ends(limit, (tla, cfg, &extra), want, refused);
     }
 }
+
+/// TLC keeps `s \cup s` lazily for a set `s` of sets, so a product, a set of records or a set
+/// of functions over it lists each copy. The eight subsets of `1..3`, each listed twice, give
+/// 32 pairs with `{0, 1}` and 256 functions on it, though only 16 and 64 differ. The generator
+/// once charged the products only their distinct members and passed a check TLC stops
+#[test]
+fn a_product_over_a_lazy_union_counts_each_copy_toward_the_limit() {
+    let twice = r"(SUBSET s) \cup (SUBSET s)";
+    for (what, inv, listed) in [
+        (
+            "a product",
+            format!(r"Cardinality(TLCEval(({twice}) \X {{0, 1}})) = 16"),
+            32,
+        ),
+        (
+            "a product of a product",
+            format!(r"Cardinality(TLCEval((({twice}) \X {{0}}) \X {{0, 1}})) = 16"),
+            32,
+        ),
+        (
+            "a set of records",
+            format!("Cardinality(TLCEval([a : {twice}, b : {{0, 1}}])) = 16"),
+            32,
+        ),
+        (
+            "a set of functions",
+            format!("Cardinality(TLCEval([{{0, 1}} -> {twice}])) = 64"),
+            256,
+        ),
+        (
+            "a map over a product",
+            format!(r"Cardinality({{p[1] : p \in ({twice}) \X {{0, 1}}}}) = 8"),
+            32,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE s\n\
+             Init == s = 1..3\nNext == s' = s\nInv == {inv}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        for (limit, want) in [
+            (listed - 1, Ends::Raises(1, 1, 1)),
+            (listed, Ends::Passes(1, 2, 1)),
+        ] {
+            let extra = ["--max-set-size", &limit.to_string()];
+            every_run_ends(
+                &format!("{what} at {limit}"),
+                (&tla, cfg, &extra),
+                want,
+                None,
+            );
+        }
+    }
+}

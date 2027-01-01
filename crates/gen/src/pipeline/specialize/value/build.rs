@@ -5,7 +5,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, Local
 use warpspec_value::canon::ops::FunctionParts;
 use warpspec_value::canon::{CanonValue, Decline, Node, OpError, Tree, ops};
 
-use super::super::entries::{Evaluated, RawEntries, Repeats};
+use super::super::entries::{Evaluated, RawEntries, Repeats, SetWalk};
 use super::super::env::{Bound, Env};
 use super::super::sets::{TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
@@ -581,7 +581,8 @@ impl<'a> Spec<'a> {
                     self.check_listed(count, id)?;
                 }
             }
-            let choices = vec![rc.clone(); keys.len()];
+            let walk = self.set_walk(r, env, st);
+            let choices = vec![(rc.clone(), walk); keys.len()];
             return self
                 .build_static_product(keys, choices, "a set of functions", id)
                 .map(CoreVal::Static);
@@ -614,7 +615,8 @@ impl<'a> Spec<'a> {
                 pairs.push((di.clone(), rj.clone()));
             }
         }
-        self.func_set_cases(&dom, &rng, &pairs, id)
+        let walk = self.set_walk(r, env, st);
+        self.func_set_cases((&dom, &rng), walk, &pairs, id)
     }
 
     /// A set of records `[f1: S1, ...]`, evaluating each field set once in order
@@ -628,14 +630,15 @@ impl<'a> Spec<'a> {
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
             let name = self.ranked_name(self.input.program.names.text(*n))?;
-            raw.push((name, (*n, self.value(x, env, st)?)));
+            let value = self.value(x, env, st)?;
+            raw.push((name, (*n, x, value)));
         }
         // TLC evaluates the expressions as written, then checks the product in name order
         let fields = ranked_fields(raw)?;
         let mut names = Vec::with_capacity(fields.len());
         let mut keys = Vec::with_capacity(fields.len());
         let mut vals = Vec::with_capacity(fields.len());
-        for (_, (n, value)) in fields.iter() {
+        for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
             keys.push(self.string(*n)?);
             let v = self.enumerable(value.clone(), id)?;
@@ -645,9 +648,9 @@ impl<'a> Spec<'a> {
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
-            vals.push(v);
+            vals.push((v, self.set_walk(x, env, st)));
         }
-        if let Some(choices) = all_static(&vals) {
+        if let Some(choices) = static_factors(&vals) {
             return self
                 .build_static_product(keys, choices, "a set of records", id)
                 .map(CoreVal::Static);
@@ -676,7 +679,7 @@ impl<'a> Spec<'a> {
             raw.push(self.value(x, env, st)?);
         }
         let mut vals = Vec::with_capacity(raw.len());
-        for v in raw {
+        for (v, x) in raw.into_iter().zip(xs) {
             let v = self.enumerable(v, id)?;
             // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
             if let CoreVal::Static(c) = &v
@@ -684,9 +687,9 @@ impl<'a> Spec<'a> {
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
-            vals.push(v);
+            vals.push((v, self.set_walk(x, env, st)));
         }
-        if let Some(choices) = all_static(&vals) {
+        if let Some(choices) = static_factors(&vals) {
             return self
                 .build_static_product(keys, choices, "a product of sets", id)
                 .map(CoreVal::Static);
@@ -698,18 +701,19 @@ impl<'a> Spec<'a> {
     fn build_static_product(
         &mut self,
         keys: Vec<CanonValue>,
-        choices: Vec<CanonValue>,
+        choices: Vec<(CanonValue, SetWalk)>,
         what: &'static str,
         id: Option<ExprId>,
     ) -> R<CanonValue> {
         let factors = choices
             .iter()
-            .map(|set| self.set_members(set, id))
+            .map(|(set, _)| self.set_members(set, id))
             .collect::<R<Vec<_>>>()?;
-        // listing the product grows a vector by every member it enumerates
-        let listed =
-            (factors.iter()).try_fold(1u64, |n, xs| n.checked_mul(u64::try_from(xs.len()).ok()?));
-        self.lists(listed, id)?;
+        let sizes = factors
+            .iter()
+            .zip(&choices)
+            .map(|(xs, (_, walk))| Some((u64::try_from(xs.len()).ok()?, *walk)));
+        self.lists_product(sizes, id)?;
         let most = match self.phase {
             EffectPhase::Init | EffectPhase::InitCheck => INIT_LISTED,
             EffectPhase::Successor | EffectPhase::State => super::super::MAX_UNROLL,
@@ -727,15 +731,16 @@ impl<'a> Spec<'a> {
     /// Builds a Cartesian product or record set whose factors include a dynamic set
     fn dynamic_product(
         &mut self,
-        vals: Vec<CoreVal>,
+        vals: Vec<(CoreVal, SetWalk)>,
         id: Option<ExprId>,
         build: impl FnOnce(&mut Self, Vec<CoreVal>) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let listed = vals
+        let sizes: Vec<_> = vals
             .iter()
-            .try_fold(1u64, |n, v| n.checked_mul(self.most(v).map(u64::from)?));
-        self.lists(listed, id)?;
-        let (plan, members) = self.plan(vals.into_iter().map(Domain::Set).collect());
+            .map(|(v, walk)| Some((u64::from(self.most(v)?), *walk)))
+            .collect();
+        self.lists_product(sizes, id)?;
+        let (plan, members) = self.plan(vals.into_iter().map(|(v, _)| Domain::Set(v)).collect());
         let body = self.looped(|s| {
             s.block(|s| {
                 let v = build(s, members)?;
@@ -767,8 +772,8 @@ impl<'a> Spec<'a> {
     /// trapping if a run-time value lies outside the inferred shape
     fn func_set_cases(
         &mut self,
-        dom: &CoreVal,
-        rng: &CoreVal,
+        (dom, rng): (&CoreVal, &CoreVal),
+        walk: SetWalk,
         pairs: &[(CanonValue, CanonValue)],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
@@ -799,11 +804,11 @@ impl<'a> Spec<'a> {
             hit,
             |s| {
                 let keys = s.set_members(di, id)?.to_vec();
-                let choices = vec![rj.clone(); keys.len()];
+                let choices = vec![(rj.clone(), walk); keys.len()];
                 s.build_static_product(keys, choices, "a set of functions", id)
                     .map(CoreVal::Static)
             },
-            |s| s.func_set_cases(dom, rng, rest, id),
+            |s| s.func_set_cases((dom, rng), walk, rest, id),
         )
     }
 }
@@ -831,6 +836,16 @@ pub(in crate::pipeline::specialize) fn all_static(vs: &[CoreVal]) -> Option<Vec<
     vs.iter()
         .map(|v| match v {
             CoreVal::Static(c) => Some(c.clone()),
+            CoreVal::Dynamic(..) => None,
+        })
+        .collect()
+}
+
+/// The sets of `vs` with how TLC walks each, when every one is known at compile time
+fn static_factors(vs: &[(CoreVal, SetWalk)]) -> Option<Vec<(CanonValue, SetWalk)>> {
+    vs.iter()
+        .map(|(v, walk)| match v {
+            CoreVal::Static(c) => Some((c.clone(), *walk)),
             CoreVal::Dynamic(..) => None,
         })
         .collect()

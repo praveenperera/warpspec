@@ -53,12 +53,8 @@ impl<'a> Spec<'a> {
             let Some(most) = self.listed_most(set, id)? else {
                 return Ok(None);
             };
-            // a set TLC keeps may list repeats, no more than its parts listed
-            let most = match self.form(st, &b.set, env).lists_canonically() {
-                true => most,
-                false => self.entries.including(most),
-            };
-            n = n.and_then(|n| n.checked_mul(most));
+            let walk = self.set_walk(&b.set, env, st);
+            n = n.and_then(|n| n.checked_mul(walk.entries(most)));
         }
         Ok(n)
     }

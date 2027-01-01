@@ -36,6 +36,25 @@ impl LazyListings {
     }
 }
 
+/// How TLC walks a set to list what it builds from the set's members
+#[derive(Clone, Copy)]
+pub(super) enum SetWalk {
+    /// Each member once
+    Canonical,
+    /// A set TLC may keep lazily, whose repeats no listing on the path passes
+    Lazy(LazyListings),
+}
+
+impl SetWalk {
+    /// The most entries the walk gives of a set with `distinct` members
+    pub(super) fn entries(self, distinct: u64) -> u64 {
+        match self {
+            Self::Canonical => distinct,
+            Self::Lazy(listings) => listings.including(distinct),
+        }
+    }
+}
+
 /// The canonical value and what a Reducible operation can copy before normalization.
 #[derive(Clone)]
 pub(super) struct Evaluated {
@@ -306,6 +325,36 @@ impl<'a> Spec<'a> {
             self.entries.join(LazyListings(n));
         }
         Ok(())
+    }
+
+    /// How TLC walks the set `expr` gives, once the set is evaluated
+    pub(super) fn set_walk(&self, expr: &'a Expr, env: &Env<'a>, st: &St) -> SetWalk {
+        match self.form(st, expr, env).lists_canonically() {
+            true => SetWalk::Canonical,
+            false => SetWalk::Lazy(self.entries),
+        }
+    }
+
+    /// Charges listing the product of `factors`, each a cardinality and how TLC walks the set.
+    /// TLC keeps the product lazily, so its own walk gives every combination of their entries
+    pub(super) fn lists_product(
+        &mut self,
+        factors: impl IntoIterator<Item = Option<(u64, SetWalk)>>,
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let sizes = factors
+            .into_iter()
+            .try_fold((1u64, 1u64), |(members, listed), factor| {
+                let (distinct, walk) = factor?;
+                Some((
+                    members.checked_mul(distinct)?,
+                    listed.checked_mul(walk.entries(distinct))?,
+                ))
+            });
+        match sizes {
+            Some((members, listed)) if listed > members => self.lists_lazy(Some(listed), id),
+            _ => self.lists(sizes.map(|(_, listed)| listed), id),
+        }
     }
 
     pub(super) fn check_listed(&mut self, n: u64, id: Option<ExprId>) -> R<()> {
