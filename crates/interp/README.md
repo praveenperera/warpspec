@@ -95,6 +95,8 @@ The model is [WorkerClosureReclaim](../../formal/tla/parallel-interp-liveness/Wo
   through `Pool::intern`. `kept_form` in `crates/tlc-value/src/order.rs` decides what a settled
   value becomes: a listed literal its sorted set, a built function its graph. Values that only
   compare equal stay apart.
+  Every step of an action holds the one `Label` its `Act` in
+  [src/action.rs](src/action.rs) was built with.
 - **On failure:** an allocation past the memory limit stops the check through its `Gate`, with no
   answer.
 - **A change reaches:** every search that keeps states, the edges of the liveness graph under a

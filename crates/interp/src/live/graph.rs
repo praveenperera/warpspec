@@ -1151,6 +1151,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::action::Called;
     use crate::eval::stack_for;
     use crate::load::{LoadMode, Options, Program, load};
     use crate::memory::{Gate, MemoryLimit};
@@ -1312,11 +1313,11 @@ mod tests {
                     order.push(to);
                     graph.admit_state(m, id, &state(to), false)?;
                 }
-                let label = Label {
+                let label = Label::new(Called {
                     name: name.into(),
                     args: None,
                     split,
-                };
+                });
                 graph.edge(m, from as u32, id, label, None, StepRow::default())?;
             }
             let level = (x + y + 1) as u64;

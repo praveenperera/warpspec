@@ -10,6 +10,7 @@
 pub(crate) mod split;
 
 use std::cell::Cell;
+use std::ops::Deref;
 use std::rc::Rc;
 
 use crate::check::NonBooleanInit;
@@ -42,24 +43,48 @@ pub(crate) enum LabelArgs<T, S> {
 /// The action a successor comes from, as TLC splits Next into actions: the innermost
 /// operator applied to constant arguments, with those arguments
 #[derive(Clone, Debug)]
-pub(crate) struct Act {
-    pub name: Rc<str>,
-    args: Option<LabelArgs<List<Value>, Rc<str>>>,
-    /// Index in the ordered startup split
-    split: u64,
-}
+pub(crate) struct Act(Label);
 
-/// A step's action as a trace names it: the operator, and the arguments TLC lists as its
-/// context
-#[derive(Clone, Debug)]
-pub(crate) struct Label {
+/// What a [`Label`] names
+#[derive(Debug)]
+pub(crate) struct Called {
     pub name: Rc<str>,
     pub args: Option<LabelArgs<List<Value>, Rc<str>>>,
-    /// Which of TLC's actions it is, among those Next splits into
+    /// Which of TLC's actions it is, its index in the ordered startup split of Next
     pub split: u64,
 }
 
+/// A step's action as a trace names it: the operator, and the arguments TLC lists as its
+/// context. Every step an action takes shares one, as a search keeps a label for each state
+#[derive(Clone, Debug)]
+pub(crate) struct Label(Rc<Called>);
+
+impl Deref for Label {
+    type Target = Called;
+
+    fn deref(&self) -> &Called {
+        &self.0
+    }
+}
+
+impl Deref for Act {
+    type Target = Called;
+
+    fn deref(&self) -> &Called {
+        &self.0
+    }
+}
+
 impl Label {
+    pub fn new(called: Called) -> Self {
+        Self(Rc::new(called))
+    }
+
+    /// Whether both are the one label of an action's steps
+    pub fn shared(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     /// The application, `Send(p1, <<0, 1>>)`, when the operator has parameters
     pub fn call(&self) -> Option<String> {
         let args = match self.args.as_ref()? {
@@ -73,11 +98,15 @@ impl Label {
 
 impl Act {
     pub fn new(name: &str) -> Self {
-        Act {
+        Self::called(Called {
             name: Rc::from(name),
             args: None,
             split: 0,
-        }
+        })
+    }
+
+    pub fn called(called: Called) -> Self {
+        Self(Label::new(called))
     }
 
     /// Which of TLC's actions this is, among those Next splits into
@@ -100,11 +129,7 @@ impl Act {
 
     /// The label a successor from this action is traced under
     pub fn label(&self) -> Label {
-        Label {
-            name: self.name.clone(),
-            args: self.args.clone(),
-            split: self.split,
-        }
+        self.0.clone()
     }
 }
 

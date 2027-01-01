@@ -1,6 +1,6 @@
 //! Pair split sites with their resolved expressions while the machine borrows the program
 
-use super::{Act, LabelArgs};
+use super::{Act, Called, LabelArgs};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Env, LetFrom, Machine, Members, bind_slots, let_frame, lookup, push,
@@ -79,11 +79,11 @@ impl<'p> Planned<'p> {
         args: Option<LabelArgs<List<Value>, Rc<str>>>,
         split: u64,
     ) -> Self {
-        let act = Act {
+        let act = Act::called(Called {
             name: Rc::from(name),
             args,
             split,
-        };
+        });
         Self {
             pred,
             env,
@@ -592,11 +592,11 @@ impl<'p> Machine<'p> {
                     Some(name) => (name, Naming::Defined),
                     None => ("Next", Naming::Unnamed),
                 };
-                let act = Act {
+                let act = Act::called(Called {
                     name: Rc::from(name),
                     args,
                     split: i as u64,
-                };
+                });
                 let pred = host
                     .sites
                     .get(a.pred)

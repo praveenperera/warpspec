@@ -582,7 +582,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Box::new(Failure::Next(Broken {
                     from: i,
                     in_compose: b.in_compose,
-                    action: action.map(|a| a.name),
+                    action: action.map(|a| a.name.clone()),
                     message: b.message,
                     cause: b.cause,
                     successor,
