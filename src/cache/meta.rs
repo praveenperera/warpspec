@@ -1,14 +1,13 @@
 //! The `.wsmeta` metadata that lets a warm check run a cached code image without compiling
 
 use super::{
-    entry::EntryFile,
+    entry::{Encoded, EntryFile},
     frame::Frame,
     key::Key,
-    lease::{PublishPermit, SharedLayout},
+    lease::SharedLayout,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
 use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
@@ -85,7 +84,7 @@ impl JitMeta {
     }
 
     /// Whether this is the metadata of exactly the encoded `image`
-    pub(super) fn describes(&self, image: &[u8]) -> bool {
+    fn describes(&self, image: &[u8]) -> bool {
         self.wscode_sha256 == <[u8; 32]>::from(Sha256::digest(image))
     }
 
@@ -98,49 +97,18 @@ impl JitMeta {
     }
 
     /// None when the metadata is too large to keep
-    pub(super) fn encode(&self, key: &Key) -> Option<Vec<u8>> {
+    pub(super) fn encode<'k>(&self, key: &'k Key) -> Option<Encoded<'k>> {
         let payload = serde_json::to_vec(self).ok()?;
-        let encoded = Frame::Meta.encode(key, &payload).ok()?;
-        EntryFile::Meta.admits(&encoded).then_some(encoded)
+        EntryFile::Meta.encoded(key, Frame::Meta.encode(key, &payload).ok()?)
     }
 
     pub(super) fn decode(key: &Key, bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(Frame::Meta.payload(key, bytes)?).ok()
     }
 
-    /// The intact metadata the cache holds under `key`
-    pub(super) fn read(root: &Path, key: &Key) -> Option<Self> {
-        Self::decode(key, &EntryFile::Meta.read(root, key).ok()?)
+    /// The intact metadata the cache holds of exactly the encoded `image` under `key`
+    pub(super) fn paired(layout: &SharedLayout, key: &Key, image: &[u8]) -> Option<Self> {
+        Self::decode(key, &EntryFile::Meta.read(layout.root(), key).ok()?)
+            .filter(|meta| meta.describes(image))
     }
-}
-
-/// Whether the cache holds the metadata of exactly `image`, marking it as used when so
-pub(super) fn is_current(layout: &SharedLayout, key: &Key, image: &[u8]) -> bool {
-    let current = JitMeta::read(layout.root(), key).is_some_and(|meta| meta.describes(image));
-    if current {
-        EntryFile::Meta.touch(layout, key);
-    }
-    current
-}
-
-/// Publishes metadata for `image`, the code image the cache holds under `key`, unless it is
-/// there already. Whether this wrote any
-pub(super) fn repair(
-    layout: &SharedLayout,
-    permit: PublishPermit<'_>,
-    key: &Key,
-    package: &CompiledPackage,
-    image: &[u8],
-) -> bool {
-    if is_current(layout, key, image) {
-        return false;
-    }
-    JitMeta::of(package, image)
-        .and_then(|meta| meta.encode(key))
-        .and_then(|bytes| EntryFile::Meta.stage(layout, key, &bytes).ok())
-        .is_some_and(|staged| {
-            permit
-                .publish(super::entry::StagedEntry::Meta(staged))
-                .is_ok()
-        })
 }

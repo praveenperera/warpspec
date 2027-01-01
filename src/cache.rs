@@ -6,17 +6,18 @@
 //! written in four steps, each a type the next one needs:
 //!
 //! 1. [`lease::SharedLayout`] holds the layout, so nothing is removed meanwhile
-//! 2. [`entry::StagedEntry`] holds complete files no reader can see
-//! 3. [`lease::PublishPermit`] publishes one staged entry, and is consumed by it
-//! 4. [`lease::ArtifactLease`] keeps a runner in place while it runs
+//! 2. `PublishPermit` keeps every other writer out, and is consumed by staging one entry
+//! 3. `StagedEntry` holds complete files no reader can see, and is consumed by publishing them
+//! 4. `Released` is the hold given up again, and is consumed by the trim that follows a write
 //!
-//! Removing entries takes an [`lease::ExclusiveLayout`], which no live reader or writer allows,
-//! and [`eviction`] skips a leased entry
+//! A runner is leased as well while it runs, which takes a `CompleteRunner`, found or published
+//! whole. Removing entries takes an [`lease::ExclusiveLayout`], which no live reader or writer
+//! allows, and [`eviction`] skips a leased entry
 //!
 //! What a failure leaves, by where it happens:
 //!
-//! - before the permit is spent, dropping the staged entry removes its files and the permit
-//!   lets the next writer in, so no reader sees any of it
+//! - before an entry is published, dropping it removes its files and then lets the next writer
+//!   in, so no reader sees any of it
 //! - a process killed there leaves its staged files, which no reader looks for and the next
 //!   trim removes as [`eviction`]'s abandoned entries
 //! - between the renames of one entry, a reader finds files whose checksum or stamp does not
@@ -78,16 +79,20 @@ pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
     resolve(dir.map(|(path, _)| path))
 }
 
+/// The cache root, `dir` or the one of the OS, in the platform's own separators and without
+/// redundant ones. Every path of an entry starts with it, so one entry has one spelling however
+/// the user wrote the directory
 fn resolve(dir: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(dir) = dir {
-        return Ok(dir);
-    }
-    Ok(env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|p| p.join(".cache")))
-        .ok_or_else(|| eyre!("no cache directory"))?
-        .join("warpspec"))
+    let dir = match dir {
+        Some(dir) => dir,
+        None => env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::home_dir().map(|p| p.join(".cache")))
+            .ok_or_else(|| eyre!("no cache directory"))?
+            .join("warpspec"),
+    };
+    Ok(dir.components().collect())
 }
 
 /// The encoded code image the cache at `root` holds under `key`

@@ -1,10 +1,10 @@
 //! Native code images: reading, compiling, publishing and upgrading `.wscode` entries
 
 use super::{
-    entry::{EntryFile, StagedEntry},
+    entry::{Encoded, EntryFile},
     key::Key,
     lease::{PublishPermit, Published, SharedLayout},
-    meta::{self, JitMeta},
+    meta::JitMeta,
     policy::Limits,
 };
 use color_eyre::eyre::{Result, eyre};
@@ -24,19 +24,45 @@ pub(super) enum TraceCode {
 }
 
 /// The encoded image the cache holds under a key, whose bytes came from nowhere else
-pub(super) struct StoredImage<'k> {
-    key: &'k Key,
+pub(super) struct StoredImage<'l> {
+    layout: &'l SharedLayout,
+    key: &'l Key,
     bytes: Vec<u8>,
 }
 
-impl<'k> StoredImage<'k> {
-    pub(super) fn read(layout: &SharedLayout, key: &'k Key) -> Option<Self> {
+impl<'l> StoredImage<'l> {
+    pub(super) fn read(layout: &'l SharedLayout, key: &'l Key) -> Option<Self> {
         let bytes = EntryFile::Code.read(layout.root(), key).ok()?;
-        Some(Self { key, bytes })
+        Some(Self { layout, key, bytes })
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// The metadata the cache holds of exactly this image, which is the only one it may be
+    /// run by
+    pub(super) fn meta(&self) -> Option<JitMeta> {
+        JitMeta::paired(self.layout, self.key, &self.bytes)
+    }
+
+    /// Marks the image as used
+    pub(super) fn touch(&self) {
+        EntryFile::Code.touch(self.layout, self.key);
+    }
+
+    /// Marks the image's metadata as used
+    pub(super) fn touch_meta(&self) {
+        EntryFile::Meta.touch(self.layout, self.key);
+    }
+
+    /// Publishes the image's metadata, made from its `package`, unless it is there already.
+    /// Whether this wrote any
+    fn repair_meta(&self, permit: PublishPermit<'_>, package: &CompiledPackage) -> bool {
+        if self.meta().is_some() {
+            self.touch_meta();
+            return false;
+        }
+        JitMeta::of(package, &self.bytes)
+            .and_then(|meta| meta.encode(self.key))
+            .and_then(|meta| permit.stage(&meta).ok())
+            .is_some_and(|staged| staged.publish().is_ok())
     }
 
     /// Whether the image is intact and runs on this CPU target, without loading it
@@ -73,6 +99,21 @@ impl<'p> VerdictPackage<'p> {
     }
 }
 
+/// What one request for a code image did with the cache
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CacheOutcome {
+    /// The cache held the image, so nothing was compiled
+    Hit,
+    /// Compiled, and now in the cache
+    Published,
+    /// Compiled, but another check published the image meanwhile, which is the one given
+    LostRace,
+    /// Compiled, and too large to keep
+    TooLarge,
+    /// Compiled, as the limits keep no image
+    Disabled,
+}
+
 /// One verdict package's code image in the cache at `root`
 pub(super) struct ImageEntry<'a> {
     pub(super) root: &'a Path,
@@ -81,7 +122,7 @@ pub(super) struct ImageEntry<'a> {
     pub(super) limits: Limits,
 }
 
-impl<'a> ImageEntry<'a> {
+impl ImageEntry<'_> {
     /// The image the cache already holds, none on a miss. A hit writes the image's metadata
     /// when it has none
     pub(super) fn cached(&self, trace: TraceCode) -> Result<Option<Artifact>> {
@@ -92,27 +133,23 @@ impl<'a> ImageEntry<'a> {
         let Some((image, artifact)) = self.usable(&layout, trace) else {
             return Ok(None);
         };
-        EntryFile::Code.touch(&layout, self.key);
-        let wrote_meta = self.sync_meta(&layout, &image);
-        drop(layout);
-        if wrote_meta {
-            self.limits.trim(self.root);
+        image.touch();
+        if self.sync_meta(&layout, &image) {
+            self.limits.trim(layout.release());
         }
         Ok(Some(artifact))
     }
 
-    /// The image and whether the cache already held it, compiling and publishing it on a miss
-    pub(super) fn cached_or_compiled(&self, trace: TraceCode) -> Result<(Artifact, bool)> {
+    /// The image, compiled and published on a miss, and what that did with the cache
+    pub(super) fn cached_or_compiled(&self, trace: TraceCode) -> Result<(Artifact, CacheOutcome)> {
         if let Some(artifact) = self.cached(trace)? {
-            return Ok((artifact, true));
+            return Ok((artifact, CacheOutcome::Hit));
         }
         let artifact = self.compile(trace)?;
         if !self.limits.keeps_images() {
-            return Ok((artifact, false));
+            return Ok((artifact, CacheOutcome::Disabled));
         }
-        let published = self.publish(artifact, trace)?;
-        self.limits.trim(self.root);
-        Ok((published, false))
+        self.publish(artifact, trace)
     }
 
     pub(super) fn compile(&self, trace: TraceCode) -> Result<Artifact> {
@@ -128,11 +165,11 @@ impl<'a> ImageEntry<'a> {
     }
 
     /// The stored image of exactly this module, with the trace code `trace` asks for
-    fn usable(
-        &self,
-        layout: &SharedLayout,
+    fn usable<'l>(
+        &'l self,
+        layout: &'l SharedLayout,
         trace: TraceCode,
-    ) -> Option<(StoredImage<'a>, Artifact)> {
+    ) -> Option<(StoredImage<'l>, Artifact)> {
         let image = StoredImage::read(layout, self.key)?;
         let artifact = image.load()?;
         let has_trace = trace == TraceCode::Lazy
@@ -144,62 +181,47 @@ impl<'a> ImageEntry<'a> {
     /// Publishes metadata for the stored image when its own is missing or another image's. A
     /// full hit takes no permit
     fn sync_meta(&self, layout: &SharedLayout, image: &StoredImage<'_>) -> bool {
-        if meta::is_current(layout, self.key, image.bytes()) {
+        if image.meta().is_some() {
+            image.touch_meta();
             return false;
         }
         let Ok(permit) = layout.publish_permit() else {
             return false;
         };
-        let Some((image, _)) = self.usable(layout, TraceCode::Lazy) else {
-            return false;
-        };
-        meta::repair(
-            layout,
-            permit,
-            self.key,
-            self.verdict.package,
-            image.bytes(),
-        )
+        // another check may have replaced the image before this one got the permit
+        self.usable(layout, TraceCode::Lazy)
+            .is_some_and(|(image, _)| image.repair_meta(permit, self.verdict.package))
     }
 
     /// Publishes the freshly compiled `artifact`, or gives the image another check published
     /// meanwhile, so an image without trace code never replaces one with it
-    pub(super) fn publish(&self, artifact: Artifact, trace: TraceCode) -> Result<Artifact> {
-        let encoded = artifact.encode(self.key.bytes()).map_err(|e| eyre!(e))?;
-        if !EntryFile::Code.admits(&encoded) {
-            return Ok(artifact);
-        }
+    pub(super) fn publish(
+        &self,
+        artifact: Artifact,
+        trace: TraceCode,
+    ) -> Result<(Artifact, CacheOutcome)> {
+        let bytes = artifact.encode(self.key.bytes()).map_err(|e| eyre!(e))?;
+        let Some(encoded) = EntryFile::Code.encoded(self.key, bytes) else {
+            return Ok((artifact, CacheOutcome::TooLarge));
+        };
         let layout = SharedLayout::hold(self.root)?;
         let permit = layout.publish_permit()?;
-        if let Some((image, winner)) = self.usable(&layout, trace) {
-            EntryFile::Code.touch(&layout, self.key);
-            meta::repair(
-                &layout,
-                permit,
-                self.key,
-                self.verdict.package,
-                image.bytes(),
-            );
-            return Ok(winner);
-        }
-        let meta = JitMeta::of(self.verdict.package, &encoded).and_then(|m| m.encode(self.key));
-        publish_pair(&layout, permit, self.key, &encoded, meta.as_deref())?;
-        Ok(artifact)
+        let published = match self.usable(&layout, trace) {
+            Some((image, winner)) => {
+                image.touch();
+                image.repair_meta(permit, self.verdict.package);
+                (winner, CacheOutcome::LostRace)
+            }
+            None => {
+                let meta = JitMeta::of(self.verdict.package, encoded.bytes())
+                    .and_then(|meta| meta.encode(self.key));
+                permit.stage_image(&encoded, meta.as_ref())?.publish()?;
+                (artifact, CacheOutcome::Published)
+            }
+        };
+        self.limits.trim(layout.release());
+        Ok(published)
     }
-}
-
-fn publish_pair(
-    layout: &SharedLayout,
-    permit: PublishPermit<'_>,
-    key: &Key,
-    image: &[u8],
-    meta: Option<&[u8]>,
-) -> Result<Published> {
-    let entry = StagedEntry::Image {
-        image: EntryFile::Code.stage(layout, key, image)?,
-        meta: meta.and_then(|bytes| EntryFile::Meta.stage(layout, key, bytes).ok()),
-    };
-    Ok(permit.publish(entry)?)
 }
 
 /// What a trace code upgrade did to an entry that now holds trace code and its metadata
@@ -220,14 +242,14 @@ pub(super) fn persist_traced(
     if !limits.keeps_images() {
         return false;
     }
-    let upgrade = SharedLayout::hold(root)
-        .ok()
-        .and_then(|layout| upgrade(&layout, limits, key, traced, package));
-    match upgrade {
+    let Ok(layout) = SharedLayout::hold(root) else {
+        return false;
+    };
+    match upgrade(&layout, limits, key, traced, package) {
         None => false,
         Some(Upgrade::AlreadyWhole) => true,
         Some(Upgrade::Wrote) => {
-            limits.trim(root);
+            limits.trim(layout.release());
             SharedLayout::hold(root).is_ok_and(|layout| {
                 EntryFile::Code.exists(&layout, key) && EntryFile::Meta.exists(&layout, key)
             })
@@ -252,32 +274,38 @@ fn upgrade(
     {
         return None;
     }
-    let old_meta = JitMeta::read(layout.root(), key).filter(|m| m.describes(stored.bytes()));
-    let fits = |image: &[u8], meta: &[u8]| {
-        limits.fits_budget((image.len() as u64).saturating_add(meta.len() as u64))
+    let old_meta = stored.meta();
+    let fits = |image: &[u8], meta: &Encoded<'_>| {
+        limits.fits_budget((image.len() as u64).saturating_add(meta.bytes().len() as u64))
     };
     if artifact.model.has_traced() {
         if old_meta.is_some() {
             return Some(Upgrade::AlreadyWhole);
         }
-        let meta = JitMeta::of(package?, stored.bytes())?.encode(key)?;
-        if !fits(stored.bytes(), &meta) {
+        let meta = JitMeta::of(package?, &stored.bytes)?.encode(key)?;
+        if !fits(&stored.bytes, &meta) {
             return None;
         }
-        let staged = EntryFile::Meta.stage(layout, key, &meta).ok()?;
-        permit.publish(StagedEntry::Meta(staged)).ok()?;
+        permit.stage(&meta).ok()?.publish().ok()?;
         return Some(Upgrade::Wrote);
     }
     artifact.model = artifact.model.with_traced(traced).ok()?;
-    let image = artifact.encode(key.bytes()).ok()?;
+    let image = EntryFile::Code.encoded(key, artifact.encode(key.bytes()).ok()?)?;
     let meta = match old_meta {
-        Some(old) => old.for_image(&image),
-        None => JitMeta::of(package?, &image)?,
+        Some(old) => old.for_image(image.bytes()),
+        None => JitMeta::of(package?, image.bytes())?,
     }
     .encode(key)?;
-    if !EntryFile::Code.admits(&image) || !fits(&image, &meta) {
+    if !fits(image.bytes(), &meta) {
         return None;
     }
-    let published = publish_pair(layout, permit, key, &image, Some(&meta)).ok()?;
-    (published == Published::Whole).then_some(Upgrade::Wrote)
+    match permit
+        .stage_image(&image, Some(&meta))
+        .ok()?
+        .publish()
+        .ok()?
+    {
+        Published::Whole => Some(Upgrade::Wrote),
+        Published::ImageOnly => None,
+    }
 }

@@ -16,7 +16,8 @@ pub(crate) fn code_build() -> &'static str {
 /// every path that must stay absent for the same modules to load, and the options
 pub(crate) struct Sources(Sha256);
 
-#[derive(Clone, Debug)]
+/// What an entry is stored under: 64 lowercase hex digits, so equal keys have one spelling
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key(String);
 
 impl std::fmt::Display for Key {
@@ -25,9 +26,10 @@ impl std::fmt::Display for Key {
     }
 }
 impl Key {
-    /// The key a cache file name gives, when it is one: 64 hex digits
+    /// The key a cache file name gives, when it is one
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        (name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self(name.into()))
+        let is_digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        (name.len() == 64 && name.bytes().all(is_digit)).then(|| Self(name.into()))
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         self.0.as_bytes()
