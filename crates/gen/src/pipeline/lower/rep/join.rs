@@ -1,3 +1,6 @@
+//! Which register form holds the values of two, decided from the kinds and sizes alone, and how
+//! the members of one universe map to another. `meet.rs` applies each decision to real forms
+
 use super::Kind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

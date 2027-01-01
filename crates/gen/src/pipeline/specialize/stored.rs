@@ -224,6 +224,60 @@ fn compared(shapes: &ProvenShapes<'_>, a: ProvenShape, b: ProvenShape) -> Compar
     }
 }
 
+/// Whether TLC compares any value of `a` with any of `b` without an error, proven part by part,
+/// so the answer is no more than whether the two are one value
+fn always_compares(shapes: &ProvenShapes<'_>, a: ProvenShape, b: ProvenShape) -> bool {
+    match (shapes.get(a), shapes.get(b)) {
+        (Shape::Int(_), Shape::Int(_)) => true,
+        (Shape::Tuple(xs), Shape::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| always_compares(shapes, *x, *y))
+        }
+        (Shape::Records(xs), Shape::Records(ys)) => match (&**xs, &**ys) {
+            ([x], [y]) => {
+                x.0.len() == y.0.len()
+                    && (x.0.iter().zip(y.0.iter()))
+                        .all(|((n, x), (m, y))| n == m && always_compares(shapes, *x, *y))
+            }
+            _ => false,
+        },
+        (
+            Shape::Fun { keys, range: x },
+            Shape::Fun {
+                keys: same,
+                range: y,
+            },
+        ) => keys == same && always_compares(shapes, *x, *y),
+        // TLC also compares the members of one set with each other
+        (Shape::Set { elem: x, .. }, Shape::Set { elem: y, .. }) => {
+            always_compares(shapes, *x, *y)
+                && always_compares(shapes, *x, *x)
+                && always_compares(shapes, *y, *y)
+        }
+        (Shape::Seq { elem: x, .. }, Shape::Seq { elem: y, .. }) => always_compares(shapes, *x, *y),
+        (
+            Shape::Bottom
+            | Shape::Value(_)
+            | Shape::Atoms(_)
+            | Shape::Int(_)
+            | Shape::Set { .. }
+            | Shape::Seq { .. }
+            | Shape::Tuple(_)
+            | Shape::Records(_)
+            | Shape::Fun { .. }
+            | Shape::Map { .. }
+            | Shape::Dynamic,
+            _,
+        ) => match compared(shapes, a, b) {
+            Compared::Never | Compared::Sometimes => true,
+            Compared::Unknown => false,
+        },
+    }
+}
+
 /// Whether every value of `elem` is in the known `set`, or none is
 fn all_in(shapes: &ProvenShapes<'_>, elem: ProvenShape, set: &CanonValue) -> Option<bool> {
     let xs = shapes.list(elem, MAX_SET_BITS)?;
@@ -536,6 +590,19 @@ impl Spec<'_> {
     pub(super) fn compares(&mut self, a: &CoreVal, b: &CoreVal) -> Compared {
         let (a, b) = (self.shape(a), self.shape(b));
         compared(&self.shapes, a, b)
+    }
+
+    /// Whether two temporaries are equal exactly where their registers are: they have one form,
+    /// and TLC fails to compare no two values they may hold
+    pub(super) fn same_register(&mut self, a: &CoreVal, b: &CoreVal) -> bool {
+        let (CoreVal::Dynamic(_, x), CoreVal::Dynamic(_, y)) = (a, b) else {
+            return false;
+        };
+        if x != y {
+            return false;
+        }
+        let (a, b) = (self.shape(a), self.shape(b));
+        always_compares(&self.shapes, a, b)
     }
 
     /// Whether every value `x` may take is in the known `set`, or none is

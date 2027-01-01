@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 /// The Java property that makes TLC evaluate action composition (`Tool.CDOT_KEY`).
-pub const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
+const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
 
 /// The Java property TLC reads to discover custom `ITLCOverrides` classes
 /// (`SpecProcessor.processModuleOverrides`).
@@ -31,7 +31,7 @@ const TLC_OWNED_PREFIXES: &[&str] = &["tlc2.", "tla2sany.", "util."];
 
 /// Whether `name` is a JVM-owned system property whose effective runtime value the JVM sets or
 /// overrides itself regardless of `-D<name>=VALUE`.
-pub fn is_jvm_owned_property(name: &str) -> bool {
+fn is_jvm_owned_property(name: &str) -> bool {
     JVM_OWNED_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 

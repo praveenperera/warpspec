@@ -159,7 +159,7 @@ impl NameTable {
     }
 }
 
-/// A global operator: its index in [`Ops`]
+/// A global operator: its index in [`Ops`](super::Ops)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpId(u32);
 
@@ -205,7 +205,7 @@ impl VarId {
     }
 
     /// The variable's slot in a state, below the slots an ENABLED's witness gives the variables
-    /// it primes apart ([`FreshVar::slot`])
+    /// it primes apart ([`FreshVar::slot`](super::FreshVar::slot))
     pub fn slot(self) -> u32 {
         self.0
     }

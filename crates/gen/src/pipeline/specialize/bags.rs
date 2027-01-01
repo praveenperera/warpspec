@@ -148,11 +148,11 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let operand = |s: &mut Self, e| {
             s.ordered_operand(|s| s.value(e, env, st))
-                .map_err(|mut halt| {
-                    if let Halt::Decline(doubt) = &mut halt {
-                        call.operand_declined(&mut doubt.reason);
+                .map_err(|halt| match halt {
+                    Halt::Decline(decline) => {
+                        Halt::Decline(decline.explained(|reason| call.operand_declined(reason)))
                     }
-                    halt
+                    halt @ (Halt::Fails(_) | Halt::Halted(_)) => halt,
                 })
         };
         let query = match call.query {

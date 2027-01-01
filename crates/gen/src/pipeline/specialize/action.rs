@@ -21,7 +21,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::pipeline::analysis::{
-    Application, Given, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
+    Application, Assignment, Given, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
+    kept, scan_target,
 };
 use warpspec_abi::{FaultCause, FaultStage};
 use warpspec_sema::alias::{
@@ -38,9 +39,8 @@ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_fra
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
-    Binding, DeclineReason, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder,
-    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large,
-    unsupported,
+    Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
+    WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -111,7 +111,7 @@ pub(super) enum Cont<'a> {
     /// has assigned it, than in the current state
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The parts of an `UNCHANGED` from this one on, stated by the expression
-    Unchanged(Rc<[Same<'a>]>, usize, &'a Expr, Rc<Cont<'a>>),
+    Unchanged(Unchanged<'a>, usize, &'a Expr, Rc<Cont<'a>>),
 }
 
 impl<'a> Cont<'a> {
@@ -190,90 +190,20 @@ impl<'a> Cont<'a> {
     }
 }
 
-/// A part of `UNCHANGED x`
-#[derive(Clone)]
-pub(super) enum Same<'a> {
-    Var(VarId),
-    /// A variable an ENABLED primes apart, by its slot in the witness, whose value in the
-    /// current state is its substitution's
-    Apart(VarId, &'a Expr, Env<'a>),
-    /// An expression TLC compares with its primed value
-    Whole(&'a Expr, Env<'a>),
-}
+type Unchanged<'a> = Rc<[Part<'a, Env<'a>>]>;
 
 enum ForallDomains {
     Unordered(Vec<Domain>),
     IntervalTail { first: i32, last: i32 },
 }
 
-const ALIAS_DEPTH: u32 = warpspec_sema::MAX_UNFOLD_DEPTH;
-
-fn is_kept_op(input: &CompilerInput<'_>, op: OpId) -> bool {
-    input.program.ops[op].params.is_empty()
-        && matches!(input.startup.memos.get(op.index()), Some(Some(Ok(_))))
-}
-
-struct TargetHost<'a> {
-    input: &'a CompilerInput<'a>,
-    init: bool,
-    slots: usize,
-}
-
-impl<'a> AliasHost<'a> for TargetHost<'a> {
-    type Frames = Env<'a>;
-    type Error = std::convert::Infallible;
-
-    fn ops(&self) -> &'a Ops {
-        &self.input.program.ops
-    }
-
-    fn max_depth(&self) -> u32 {
-        ALIAS_DEPTH
-    }
-
-    fn global(&self) -> Self::Frames {
-        None
-    }
-
-    fn let_group(
-        &mut self,
-        frames: &Self::Frames,
-        _site: ExprId,
-        group: &'a LetGroup,
-    ) -> Self::Frames {
-        frames.let_group(group)
-    }
-
-    fn arguments(
-        &mut self,
-        callee: &Self::Frames,
-        _site: ExprId,
-        _arities: &[u32],
-        args: &'a [Expr],
-        caller: &Self::Frames,
-    ) -> Result<Self::Frames, Self::Error> {
-        Ok(callee.arguments(args, caller))
-    }
-
-    fn local(&self, frames: &Self::Frames, slot: LocalSlot) -> Local<'a, Self::Frames> {
-        frames.local(slot)
-    }
-
-    fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
-        Ok(is_kept_op(self.input, op))
-    }
-
-    fn is_apart(&self, fresh: &FreshVar) -> bool {
-        !self.init && (fresh.slot as usize) < self.slots
-    }
-}
-
+// UNCHANGED retains the frames of expressions compared later, so allocate
+// tracked frames here. Assignment targets only need the shared shape walk.
 struct UnchangedHost<'a, 'f> {
     loops: u32,
     input: &'a CompilerInput<'a>,
     frames: &'f mut FrameAlloc,
-    init: bool,
-    slots: usize,
+    assignment: Assignment,
 }
 
 impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
@@ -285,7 +215,7 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     }
 
     fn max_depth(&self) -> u32 {
-        ALIAS_DEPTH
+        warpspec_sema::MAX_UNFOLD_DEPTH
     }
 
     fn global(&self) -> Self::Frames {
@@ -321,11 +251,11 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     }
 
     fn is_kept(&self, op: OpId) -> Result<bool, Self::Error> {
-        Ok(is_kept_op(self.input, op))
+        Ok(kept(self.input, op))
     }
 
     fn is_apart(&self, fresh: &FreshVar) -> bool {
-        !self.init && (fresh.slot as usize) < self.slots
+        self.assignment.is_apart(fresh)
     }
 }
 
@@ -790,9 +720,11 @@ impl<'a> Spec<'a> {
     /// The variable `lhs` assigns where it stands left of `=`, `\in` or `\subseteq`: `x'` in
     /// Next, `x` in Init, through labels, aliases and the argument a parameter names
     pub(super) fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Option<VarId>> {
-        let init = match st.mode {
-            Mode::Init => true,
-            Mode::Next | Mode::Witness => false,
+        let assignment = match st.mode {
+            Mode::Init => Assignment::Init,
+            Mode::Next | Mode::Witness => Assignment::Next {
+                slots: st.primed.len(),
+            },
             Mode::State
             | Mode::View
             | Mode::Candidate
@@ -803,13 +735,7 @@ impl<'a> Spec<'a> {
             | Mode::Edge
             | Mode::Post => return Ok(None),
         };
-        let mut host = TargetHost {
-            input: self.input,
-            init,
-            slots: st.primed.len(),
-        };
-        let Ok(found) = alias::target(&mut host, lhs, init, env.clone());
-        match found {
+        match scan_target(self.input, lhs, assignment, env) {
             Target::Variable(v) => Ok(Some(v)),
             Target::Apart(f, _) => Ok(Some(VarId::from_index(f.slot as usize))),
             Target::Argument | Target::NotAVariable => Ok(None),
@@ -1046,7 +972,7 @@ impl<'a> Spec<'a> {
                     if can_loop
                         && self.init_expansion == InitExpansion::Standard
                         && let Err(Halt::Decline(d)) = &branch
-                        && matches!(d.reason, DeclineReason::Expansion(_))
+                        && d.ran_out()
                         && !k.mentions(self, v)?
                     {
                         self.init_expansion = InitExpansion::CanShare;
@@ -1139,6 +1065,21 @@ impl<'a> Spec<'a> {
                     alts.push(self.region(|s| {
                         let benv = s.bind_context(binds, &ctx, env, id)?;
                         s.act(body, &benv, k.clone(), st.clone())
+                    })?);
+                }
+                Ok(choose(alts))
+            }
+            None if let ([bind], [Domain::Set(set)]) = (binds, domains.as_slice())
+                && !bind.tuple
+                && let Some(members) = self.narrowed_members(set) =>
+            {
+                let mut alts = Vec::with_capacity(members.len());
+                for x in members.iter() {
+                    alts.push(self.region(|s| {
+                        let present = s.contains(CoreVal::Static(x.clone()), set.clone(), id)?;
+                        let benv = s.bind_context(binds, std::slice::from_ref(x), env, id)?;
+                        let body = Rc::new(Cont::Then(body, benv, k.clone()));
+                        s.guarded(present, body, st.clone())
                     })?);
                 }
                 Ok(choose(alts))
@@ -1339,7 +1280,7 @@ impl<'a> Spec<'a> {
     /// The parts of `UNCHANGED x` in TLC's order (`Order::Enabled` while searching an `ENABLED`
     /// witness, `Order::Next` otherwise): each variable, and each other expression, which TLC
     /// compares with its primed value
-    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Rc<[Same<'a>]>> {
+    fn unchanged_parts(&mut self, x: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Unchanged<'a>> {
         let order = if st.mode == Mode::Witness {
             Order::Enabled
         } else {
@@ -1350,8 +1291,13 @@ impl<'a> Spec<'a> {
             loops: self.loops,
             input: self.input,
             frames: &mut self.frames,
-            init: st.mode == Mode::Init,
-            slots: st.primed.len(),
+            assignment: if st.mode == Mode::Init {
+                Assignment::Init
+            } else {
+                Assignment::Next {
+                    slots: st.primed.len(),
+                }
+            },
         };
         match alias::unchanged_parts(&mut host, x, env.clone(), order, &mut parts) {
             Ok(()) => {}
@@ -1360,15 +1306,7 @@ impl<'a> Spec<'a> {
             }
             Err(UnchangedError::Host(never)) => match never {},
         }
-        let out: Vec<Same<'a>> = parts
-            .into_iter()
-            .map(|part| match part {
-                Part::Variable(v) => Same::Var(v),
-                Part::Apart(f, env) => Same::Apart(VarId::from_index(f.slot as usize), f.sub, env),
-                Part::Whole(expr, env) => Same::Whole(expr, env),
-            })
-            .collect();
-        Ok(out.into())
+        Ok(parts.into())
     }
 
     /// An ENABLED witness comparison reads its successor with TLC's Primed control.
@@ -1384,7 +1322,7 @@ impl<'a> Spec<'a> {
     /// value, and any other part has to equal its own for TLC to look at the next
     fn unchanged(
         &mut self,
-        parts: Rc<[Same<'a>]>,
+        parts: Unchanged<'a>,
         at: usize,
         e: &'a Expr,
         k: Rc<Cont<'a>>,
@@ -1395,7 +1333,7 @@ impl<'a> Spec<'a> {
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
-                Same::Var(v) if let Some(mid) = &self.intermediate => (
+                Part::Variable(v) if let Some(mid) = &self.intermediate => (
                     *v,
                     mid.primed[v.index()]
                         .as_ref()
@@ -1403,7 +1341,7 @@ impl<'a> Spec<'a> {
                         .value
                         .clone(),
                 ),
-                Same::Var(v) => {
+                Part::Variable(v) => {
                     let sort = self.var_sort(*v);
                     let now = match self.fixed.get(v) {
                         Some(x) => CoreVal::Static(x.clone()),
@@ -1411,8 +1349,11 @@ impl<'a> Spec<'a> {
                     };
                     (*v, now)
                 }
-                Same::Apart(v, sub, env) => (*v, self.value(sub, env, &st)?),
-                Same::Whole(x, env) => {
+                Part::Apart(f, env) => (
+                    VarId::from_index(f.slot as usize),
+                    self.value(f.sub, env, &st)?,
+                ),
+                Part::Whole(x, env) => {
                     if self.intermediate.is_some() {
                         return unsupported("UNCHANGED of an expression on an intermediate state");
                     }
@@ -1424,15 +1365,15 @@ impl<'a> Spec<'a> {
             match st.primed[slot.index()].clone() {
                 None => {
                     let binding = match part {
-                        Same::Var(v) if st.mode == Mode::Witness => {
+                        Part::Variable(v) if st.mode == Mode::Witness => {
                             Binding::Witness(Rc::new(WitnessValue {
                                 form: self.facts.forms.current(*v),
                                 union: None,
                             }))
                         }
-                        Same::Var(_) => Binding::Stored,
-                        Same::Apart(_, sub, env) => self.binding(Given::Value, sub, env, &st),
-                        Same::Whole(..) => unreachable!(),
+                        Part::Variable(_) => Binding::Stored,
+                        Part::Apart(f, env) => self.binding(Given::Value, f.sub, env, &st),
+                        Part::Whole(..) => unreachable!(),
                     };
                     st.primed[slot.index()] = Some(binding.bind(now));
                 }

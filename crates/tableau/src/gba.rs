@@ -52,9 +52,9 @@ pub fn tableau(f: &Tf) -> R<Tableau> {
 
 /// [`tableau`], calling `tick` at each step of the build, which a caller with a deadline
 /// stops through by returning its error. A temporal formula TLC checks without a tableau
-/// ([`Tf::tableau_free`]) gets [`promise_automaton`], which accepts the same behaviors in
-/// nodes linear in its `[]<>` and `<>[]` parts where the expansion takes one node per subset
-/// of its pending `<>`s
+/// ([`Tf::tableau_free`]) gets the one `promise_automaton` builds, which accepts
+/// the same behaviors in nodes linear in its `[]<>` and `<>[]` parts where the expansion takes
+/// one node per subset of its pending `<>`s
 pub fn tableau_with(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
     // a constant keeps the expansion, whose empty accepting sink the safety tracker reads
     if f.tableau_free() && !f.non_temporal() {
@@ -491,6 +491,35 @@ mod tests {
 
     /// A position of a lasso: whether P holds there, and whether the step after it is A
     type Pos = (bool, bool);
+
+    #[test]
+    fn fairness_tracks_enablement_only_on_the_repeated_suffix() {
+        let weak = tableau(&Tf::fairness(false, 0, 0)).unwrap();
+        let strong = tableau(&Tf::fairness(true, 0, 0)).unwrap();
+        let mut distinguished = false;
+        for len in 1..=4 {
+            for mut code in 0..3usize.pow(len) {
+                let cycle: Vec<_> = (0..len)
+                    .map(|_| {
+                        let letter = [(false, false), (true, false), (true, true)][code % 3];
+                        code /= 3;
+                        letter
+                    })
+                    .collect();
+                let taken = cycle.iter().any(|&(_, a)| a);
+                let wf = taken || cycle.iter().any(|&(enabled, _)| !enabled);
+                let sf = taken || cycle.iter().all(|&(enabled, _)| !enabled);
+                let stem = [(true, true), (false, false)];
+                assert_eq!(accepts(&weak, &stem, &cycle), wf, "{cycle:?}");
+                assert_eq!(accepts(&strong, &stem, &cycle), sf, "{cycle:?}");
+                if wf != sf {
+                    assert_ne!(accepts(&strong, &stem, &cycle), wf);
+                    distinguished = true;
+                }
+            }
+        }
+        assert!(distinguished);
+    }
 
     #[test]
     fn tableaux_accept_exactly_their_lassos() {

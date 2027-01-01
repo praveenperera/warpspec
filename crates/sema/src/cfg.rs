@@ -8,7 +8,7 @@
 //! looks up: the first entry for the arguments gives the value, and a call with arguments no
 //! entry names is an error.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -401,42 +401,6 @@ pub fn cfg_names(cfg: &Config) -> Vec<String> {
         }
     }
     names
-}
-
-/// Every model value named in a [`CfgBase`] and its [`ScopedValue`]s.
-pub fn cfg_models(cfg: &CfgBase, scoped: &[ScopedValue]) -> BTreeSet<String> {
-    fn walk(v: &Value, out: &mut BTreeSet<String>) {
-        match v {
-            Value::Model(m) => {
-                out.insert(m.clone());
-            }
-            Value::Set(xs) | Value::Tuple(xs) => xs.iter().for_each(|x| walk(x, out)),
-            Value::Int(_) | Value::Str(_) | Value::Bool(_) => {}
-        }
-    }
-    let mut out = BTreeSet::new();
-    for (_, v) in &cfg.constants {
-        walk(v, &mut out);
-    }
-    let tables = scoped
-        .iter()
-        .filter_map(|s| match &s.value {
-            ScopedAssignment::Scalar(v) => {
-                walk(v, &mut out);
-                None
-            }
-            ScopedAssignment::Table(t) => Some(t),
-        })
-        .collect::<Vec<_>>();
-    for t in cfg.tables.iter().chain(tables) {
-        for (args, v) in &t.rows {
-            for a in args {
-                walk(a, &mut out);
-            }
-            walk(v, &mut out);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

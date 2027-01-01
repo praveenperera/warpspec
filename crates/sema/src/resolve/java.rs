@@ -56,7 +56,7 @@ pub fn is_java_override_name(name: &str) -> bool {
 
 /// The body of a definition TLC overrides with the Java method `bi`: the method applied to
 /// the definition's `n` parameters, which a call binds as it binds any definition's
-pub fn java_body(bi: BuiltinId, n: usize) -> Expr {
+fn java_body(bi: BuiltinId, n: usize) -> Expr {
     mk(ExprKind::Builtin(
         bi,
         (0..n as u32)

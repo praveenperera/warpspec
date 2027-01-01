@@ -629,7 +629,7 @@ pub enum OverrideClasses {
     /// The TLC and CommunityModules classes modeled by the catalog
     #[default]
     BuiltIn,
-    /// A module class or override index found by [`shadow::user_module_override`]
+    /// A module class or override index found by [`shadow::check_user_module_overrides`]
     Local,
     /// A JVM property that changes the override index
     CustomIndex,

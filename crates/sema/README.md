@@ -35,6 +35,7 @@ same resolved program and plan through `src/startup.rs`. The crate runs no model
 | The actions of a next-state relation | `src/actions.rs` |
 | The split of PROPERTY and SPECIFICATION conjuncts | `src/liveness.rs` |
 | The order of strings and model values | `src/order.rs` |
+| Whether a VIEW can tell a state's SYMMETRY images apart (`ViewProjection`) | `src/projection.rs` |
 | What startup hands the compiler | `src/startup.rs` |
 
 A file named as a directory beside it, such as `src/resolve.rs` and `src/resolve/`, holds the
@@ -66,4 +67,5 @@ takes a parameter for any operator passed on. Pick by the question, not by the e
 `tests/startup_plan.rs` the cfg fields and the startup order; `tests/actions.rs`,
 `tests/liveness.rs` and `tests/overrides.rs` the modules of those names. Module identity is
 tested in `src/shadow/tests.rs` and `src/shadow/resolution/tests.rs`, and the call walk in
-`src/builtin/reach/tests.rs`.
+`src/builtin/reach/tests.rs`. `cargo kani -p warpspec-sema` runs the proofs in
+`src/projection.rs` and `src/startup.rs`.

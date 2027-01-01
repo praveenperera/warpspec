@@ -7,17 +7,17 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use warpspec_abi::FaultStage;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind, LocalSlot, PathEl};
+use warpspec_sema::hir::{ConstId, Expr, ExprId, ExprKind, Literal, LocalSlot, PathEl};
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::env::{Bound, Env, FrameId, Source, lookup};
+use super::env::{Bound, Env, FrameId, LazyArgument, Source, lookup};
 use super::sets::TupleWidth;
-use super::{Mode, Raising, St};
+use super::{Mode, R, Raising, Spec, St};
 use crate::pipeline::types::{Collect, CoreVal, Sort};
 
 /// Everything a probe's answer depends on besides its universe
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Probe {
+struct Key {
     kind: Collect,
     width: TupleWidth,
     body: ExprId,
@@ -27,21 +27,42 @@ pub(super) struct Probe {
     captured: Vec<Captured>,
 }
 
+/// A probe and the arguments it reads its captures through
+pub(super) struct Probe<'a> {
+    key: Key,
+    passed: Vec<LazyArgument<'a>>,
+}
+
 /// A local the body reads from outside. How TLC holds a set or a function is not in its
 /// value, so one is told apart by where it was bound too
 #[derive(Clone, PartialEq, Eq)]
 enum Captured {
     Scalar(CoreVal),
+    /// An argument written as a literal or a constant where the operator is applied
+    Literal(Literal),
+    Constant(ConstId),
     /// A member of a set written with no local of its own, which every frame evaluates alike
     MemberOf(ExprId, u32, CoreVal),
     Bound(FrameId, u32),
 }
 
 impl Captured {
-    fn at(env: &Env<'_>, slot: LocalSlot) -> Option<Self> {
-        // reading an argument passed unevaluated, or a definition that reads one, marks it
-        let (Bound::Val(v), at) = lookup(env, slot)? else {
-            return None;
+    /// What `slot` holds in `env`. Each argument it is read through joins `passed`, since the
+    /// walk remembers which arguments were read
+    fn at<'a>(env: &Env<'a>, slot: LocalSlot, passed: &mut Vec<LazyArgument<'a>>) -> Option<Self> {
+        let (v, at) = match lookup(env, slot)? {
+            (Bound::Val(v), at) => (v, at),
+            (Bound::Lazy(arg), _) => {
+                let held = match &arg.expr.kind {
+                    ExprKind::Local(slot) => Self::at(&arg.env, *slot, passed)?,
+                    ExprKind::Lit(literal) => Self::Literal(literal.clone()),
+                    ExprKind::Const(constant) => Self::Constant(*constant),
+                    _ => return None,
+                };
+                passed.push(arg);
+                return Some(held);
+            }
+            (Bound::Let(_) | Bound::Op(_), _) => return None,
         };
         if is_scalar(&v.value) {
             return Some(Self::Scalar(v.value));
@@ -63,7 +84,9 @@ impl Captured {
 pub(super) type Values = Option<Rc<[CanonValue]>>;
 
 struct Answer {
-    probe: Probe,
+    key: Key,
+    /// Which of the probe's arguments its evaluation read
+    read: Vec<bool>,
     universe: Vec<CanonValue>,
     values: Values,
 }
@@ -76,7 +99,7 @@ pub(super) struct Probes {
 
 impl Probes {
     /// The probe of `body`, which a member of the set opens one more frame than `env` for, or
-    /// none where it captures more than values
+    /// none where it captures more than values or a read of an argument could stop the walk
     pub(super) fn probe<'a>(
         &mut self,
         (kind, width, body): (Collect, TupleWidth, &'a Expr),
@@ -84,41 +107,72 @@ impl Probes {
         st: &St,
         stage: FaultStage,
         raising: Raising,
-    ) -> Option<Probe> {
+    ) -> Option<Probe<'a>> {
         let free = self.free.entry(body.id()).or_insert_with(|| {
             let mut slots = Vec::new();
             free_slots(body, 1, &mut slots);
             slots.into()
         });
+        let mut passed = Vec::new();
         let captured = free
             .iter()
-            .map(|slot| Captured::at(env, *slot))
+            .map(|slot| Captured::at(env, *slot, &mut passed))
             .collect::<Option<Vec<_>>>()?;
+        if passed.iter().any(LazyArgument::walked_in_loop) {
+            return None;
+        }
         Some(Probe {
-            kind,
-            width,
-            body: body.id(),
-            mode: st.mode,
-            stage,
-            raising,
-            captured,
+            key: Key {
+                kind,
+                width,
+                body: body.id(),
+                mode: st.mode,
+                stage,
+                raising,
+                captured,
+            },
+            passed,
         })
     }
 
-    pub(super) fn answer(&self, probe: &Probe, universe: &[CanonValue]) -> Option<Values> {
-        self.answers
-            .get(&probe.body)?
-            .iter()
-            .find(|a| a.probe == *probe && a.universe == universe)
-            .map(|a| a.values.clone())
+    fn answer(&self, probe: &Probe<'_>, universe: &[CanonValue]) -> Option<&Answer> {
+        (self.answers.get(&probe.key.body)?.iter())
+            .find(|a| a.key == probe.key && a.universe == universe)
     }
 
-    pub(super) fn record(&mut self, probe: Probe, universe: Vec<CanonValue>, values: Values) {
-        self.answers.entry(probe.body).or_default().push(Answer {
-            probe,
+    /// Keeps what `probe` gave, once its evaluation has ended
+    pub(super) fn record(&mut self, probe: Probe<'_>, universe: Vec<CanonValue>, values: Values) {
+        let read = probe.passed.iter().map(LazyArgument::may_have_value);
+        let answer = Answer {
+            read: read.collect(),
+            key: probe.key,
             universe,
             values,
-        });
+        };
+        self.answers
+            .entry(answer.key.body)
+            .or_default()
+            .push(answer);
+    }
+}
+
+impl<'a> Spec<'a> {
+    /// The values an earlier evaluation of `probe` gave, leaving the arguments it read as that
+    /// evaluation left them
+    pub(super) fn answered(
+        &mut self,
+        probe: &Probe<'a>,
+        universe: &[CanonValue],
+        st: &St,
+    ) -> R<Option<Values>> {
+        let Some(answer) = self.probes.answer(probe, universe) else {
+            return Ok(None);
+        };
+        let (values, read) = (answer.values.clone(), answer.read.clone());
+        for (arg, _) in probe.passed.iter().zip(read).filter(|(_, read)| *read) {
+            arg.read(self, st)?;
+        }
+        Ok(Some(values))
     }
 }
 

@@ -9,9 +9,10 @@ use std::path::Path;
 use parity::{Case, Decline, End, Outcome, on_checker_stack};
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::infer_schema;
+use warpspec_gen::pipeline::types::{BoundProof, Loss, LossKind, Reason};
 use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant, LayoutPlan,
-    ProbePlatform, VarLayout, VarRepr, Width,
+    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant, LayoutDecision,
+    LayoutPlan, ProbePlatform, VarRepr, Width,
 };
 use warpspec_interp::{ConfigError, ConfigFault, Limits, Options, RunConfig, Stop, startup};
 use warpspec_value::canon::CanonValue;
@@ -183,7 +184,7 @@ fn plan_with(case: Case) -> LayoutPlan {
     compiled.package.plan().clone()
 }
 
-fn var<'p>(plan: &'p LayoutPlan, name: &str) -> &'p VarLayout {
+fn var<'p>(plan: &'p LayoutPlan, name: &str) -> &'p LayoutDecision {
     let mut vars = plan.schema.vars.iter();
     vars.find(|v| v.name == name)
         .unwrap_or_else(|| panic!("no variable {name}"))
@@ -312,7 +313,7 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
         panic!("{:?}", fields[1]);
     };
     assert_eq!((b.as_str(), shown(values)), ("b", vec!["\"x\"".into()]));
-    assert_eq!((*bits, r.bit_width), (Width::ZERO, Width::new(2)));
+    assert_eq!((*bits, r.bit_width()), (Width::ZERO, Width::new(2)));
     let fun = plan_of(
         "Fun",
         "EXTENDS Naturals\nCONSTANT P\nVARIABLE f\nInit == f = [p \\in P |-> 0]\n\
@@ -324,7 +325,7 @@ fn records_functions_and_strings_pack_and_mixed_shapes_intern() {
         panic!("{:?}", f.repr);
     };
     assert_eq!(shown(keys), ["p1", "p2"]);
-    assert_eq!((&**range, f.bit_width), (&int(0, 1, 1), Width::new(2)));
+    assert_eq!((&**range, f.bit_width()), (&int(0, 1, 1), Width::new(2)));
     let strs = plan_of(
         "Strs",
         "VARIABLE s\nInit == s = \"a\"\nNext == s' = IF s = \"a\" THEN \"b\" ELSE \"a\"",
@@ -384,7 +385,7 @@ fn layouts_keep_every_leaf_within_one_word() {
     );
     let plan = plan_with(wide.tlc_ints());
     let placed: Vec<_> = (plan.schema.vars.iter())
-        .map(|v| (v.name.as_str(), v.bit_offset.bits(), v.bit_width.bits()))
+        .map(|v| (v.name.as_str(), v.bit_offset().bits(), v.bit_width().bits()))
         .collect();
     assert_eq!(placed, [("b", 0, 1), ("x", 1, 32), ("y", 33, 63)]);
     assert_eq!(
@@ -397,11 +398,93 @@ fn layouts_keep_every_leaf_within_one_word() {
         "VARIABLE x\nInit == x = \"only\"\nNext == x' = x",
         PLAIN,
     );
-    assert_eq!(var(&single, "x").bit_width, Width::ZERO);
+    assert_eq!(var(&single, "x").bit_width(), Width::ZERO);
     assert_eq!(
         (single.schema.total_bits, single.schema.state_words),
         (Width::ZERO, 1)
     );
+}
+
+/// The first bit of each variable of `plan`, and the state's words
+fn places(plan: &LayoutPlan) -> (Vec<(&str, u32)>, u64) {
+    let at = (plan.schema.vars.iter()).map(|v| (v.name.as_str(), v.bit_offset().bits()));
+    (at.collect(), plan.schema.state_words)
+}
+
+#[test]
+fn a_wide_set_goes_first_only_where_that_saves_a_word() {
+    let body = |last: u32| {
+        format!(
+            "EXTENDS Naturals\nVARIABLES a, sent, b\n\
+             All == (0..9) \\X (0..{last})\n\
+             Init == a = FALSE /\\ sent = {{}} /\\ b = FALSE\n\
+             Next == \\E m \\in All : sent' = sent \\cup {{m}} /\\ a' = ~a /\\ b' = ~b"
+        )
+    };
+    // 130 members end 2 bits into their third word, which has room for the Booleans
+    let moved = plan_of("WideFirst", &body(12), PLAIN);
+    assert_eq!(
+        places(&moved),
+        (vec![("a", 130), ("sent", 0), ("b", 131)], 3)
+    );
+    // 150 members leave room too, and the variables keep their order in the schema
+    let more = plan_of("WideMore", &body(14), PLAIN);
+    assert_eq!(
+        places(&more),
+        (vec![("a", 150), ("sent", 0), ("b", 151)], 3)
+    );
+    // 70 members with both Booleans after them: as declared, `a` would need a word of its own
+    let small = plan_of("WideSmall", &body(6), PLAIN);
+    assert_eq!(places(&small), (vec![("a", 70), ("sent", 0), ("b", 71)], 2));
+}
+
+#[test]
+fn a_layout_that_saves_no_word_keeps_the_declared_order() {
+    let declared = plan_of(
+        "WideLast",
+        "EXTENDS Naturals\nVARIABLES sent, a\n\
+         All == (0..9) \\X (0..12)\n\
+         Init == a = FALSE /\\ sent = {}\n\
+         Next == \\E m \\in All : sent' = sent \\cup {m} /\\ a' = ~a",
+        PLAIN,
+    );
+    assert_eq!(places(&declared), (vec![("sent", 0), ("a", 130)], 3));
+}
+
+#[test]
+fn a_decision_says_what_its_bounds_rest_on_and_what_they_lose() {
+    let plan = plan_of(
+        "Evidence",
+        "EXTENDS Naturals, Sequences\nVARIABLES on, n, q\n\
+         Init == on = FALSE /\\ n = 0 /\\ q = <<>>\n\
+         Next == on' = ~on /\\ n' = n + 1 /\\ q' = Append(q, on)",
+        PLAIN,
+    );
+    let on = var(&plan, "on");
+    assert_eq!(
+        (on.proof, on.reason, on.losses()),
+        (BoundProof::Settled, Reason::Packed, vec![])
+    );
+    let n = var(&plan, "n");
+    let VarRepr::Int { min, max, .. } = n.repr else {
+        panic!("{n:?}")
+    };
+    assert_eq!((n.proof, n.reason), (BoundProof::Widened, Reason::Packed));
+    let open = Loss {
+        at: vec![],
+        kind: LossKind::OpenInteger { min, max },
+    };
+    assert_eq!(n.losses(), [open]);
+    let q = var(&plan, "q");
+    let VarRepr::Seq { max_len: room, .. } = q.repr else {
+        panic!("{q:?}")
+    };
+    assert_eq!(q.proof, BoundProof::Widened);
+    let open = Loss {
+        at: vec![],
+        kind: LossKind::OpenSequence { room },
+    };
+    assert_eq!(q.losses(), [open]);
 }
 
 /// The decline of `case` for `request`

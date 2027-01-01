@@ -71,7 +71,7 @@ pub const PROOF_OR_REALS: &[&str] = &[
 ];
 
 /// Operators of the modules in [`STANDARD`] evaluated natively rather than from source.
-pub const STANDARD_OPS: &[&str] = &[
+const STANDARD_OPS: &[&str] = &[
     "Nat",
     "Int",
     "Real",
@@ -117,7 +117,7 @@ pub fn is_proof_module(name: &str) -> bool {
     PROOF.contains(&name)
 }
 
-/// Whether `name` is one of [`STANDARD_OPS`].
+/// Whether `name` is one of `STANDARD_OPS`.
 #[inline]
 pub fn is_standard_op(name: &str) -> bool {
     STANDARD_OPS.contains(&name)
@@ -328,18 +328,6 @@ pub fn check_user_module_overrides(
         }
     }
     Ok(absent_paths)
-}
-
-/// Checks whether any loaded module in `files` has a local Java override class
-/// (`<Module>.class`) or `tlc2/overrides/TLCOverrides.class` in `search_dirs` (or beside
-/// any loaded module's `.tla` file), which TLC's `TLAClass.loadClass` loads in place of
-/// TLA+ operator definitions. Returns `Some((module_or_class, class_path))` for the first
-/// local `.class` override found.
-pub fn user_module_override(
-    files: &[SourceFile],
-    search_dirs: &[PathBuf],
-) -> Option<(String, PathBuf)> {
-    check_user_module_overrides(files, search_dirs).err()
 }
 
 /// What an evaluator does with a module the spec loads, decided once from its source.

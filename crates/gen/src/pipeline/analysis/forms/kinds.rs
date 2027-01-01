@@ -1,0 +1,591 @@
+//! How TLC holds the function an expression gives
+
+use warpspec_sema::alias::Local;
+use warpspec_sema::evaluation::Constructor;
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, PathEl, VarId};
+use warpspec_sema::overrides::BagCheck;
+use warpspec_value::canon::{CanonValue, Node};
+
+use super::super::recursion::constant;
+use super::class::{SetClass, bound};
+use super::scope::Slots;
+use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
+
+/// How TLC represents a function's domain for `EXCEPT` key checks and `toRcd()` conversion
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FuncKind {
+    /// A `TupleValue` (`<<...>>`): integer-indexed; empty `<<>>` converts via `toRcd()`
+    Tuple,
+    /// A `RecordValue` (`[a |-> ...]`): string-indexed; converts via `toRcd()`
+    Record,
+    /// A `FcnRcdValue` with a listed domain (`[i \in {..} |-> ..]`, `:>`, `@@`, multi-bound):
+    /// compares EXCEPT keys against domain members; empty converts via `toRcd()`
+    Listed,
+    /// A `FcnRcdValue` with an `IntervalValue` domain (`[i \in a..b |-> ..]`):
+    /// requires integer EXCEPT keys even when empty; empty does not convert via `toRcd()`
+    Interval,
+    /// Built, but the key check depends on the selected arm
+    BuiltNonInterval,
+    Built,
+    /// Single ordinary bound over a SetEnumValue. Its membership and graph key tests agree.
+    LazyListed,
+    /// An unconverted constructor over an interval
+    LazyInterval,
+    /// A `FcnLambdaValue` with a lazy domain (`[i \in SUBSET S |-> ..]`):
+    /// tests EXCEPT keys against the lazy domain; empty converts via `toRcd()`
+    Lazy,
+    /// A mix of non-interval function forms (tuples, records, listed or lazy functions):
+    /// empty always converts via `toRcd()`, while `EXCEPT` key rules vary by arm
+    NonInterval,
+    /// Proven not to be any function (literal, set, boolean, etc.): ignored when joining arms
+    NotFunction,
+    /// The syntax does not determine the function's TLC representation
+    Unknown,
+}
+
+/// The key test of an already built function. Mixed forms require a key
+/// accepted by every possible receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphKeys {
+    Tuple,
+    Record,
+    Listed,
+    Interval,
+    Mixed,
+}
+
+impl FuncKind {
+    pub(crate) fn graph_keys(self) -> Option<GraphKeys> {
+        match self {
+            Self::Tuple => Some(GraphKeys::Tuple),
+            Self::Record => Some(GraphKeys::Record),
+            Self::Listed => Some(GraphKeys::Listed),
+            Self::Interval => Some(GraphKeys::Interval),
+            Self::BuiltNonInterval | Self::Built => Some(GraphKeys::Mixed),
+            Self::Lazy
+            | Self::LazyListed
+            | Self::LazyInterval
+            | Self::NonInterval
+            | Self::Unknown
+            | Self::NotFunction => None,
+        }
+    }
+
+    pub(crate) fn is_built(self) -> bool {
+        self.graph_keys().is_some()
+    }
+
+    pub(crate) fn converts_empty_to_record(self) -> Option<bool> {
+        match self {
+            Self::Tuple
+            | Self::Record
+            | Self::Listed
+            | Self::BuiltNonInterval
+            | Self::Lazy
+            | Self::LazyListed
+            | Self::NonInterval => Some(true),
+            Self::Interval | Self::LazyInterval => Some(false),
+            Self::Built | Self::NotFunction | Self::Unknown => None,
+        }
+    }
+
+    /// This where a later use of the value cannot change it: a lambda is converted in place
+    pub(crate) fn lasting(self) -> Self {
+        match self.is_built() || self == Self::NotFunction {
+            true => self,
+            false => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn join(self, other: Self) -> Self {
+        if self == other || other == Self::NotFunction {
+            return self;
+        }
+        if self == Self::NotFunction {
+            return other;
+        }
+        let non_interval = self.converts_empty_to_record() == Some(true)
+            && other.converts_empty_to_record() == Some(true);
+        match (self.is_built() && other.is_built(), non_interval) {
+            (true, true) => Self::BuiltNonInterval,
+            (true, false) => Self::Built,
+            (false, true) => Self::NonInterval,
+            (false, false) => Self::Unknown,
+        }
+    }
+}
+
+impl<'a, 'v> Forms<'a, 'v> {
+    pub(super) fn func_cons_builds<F: ShapeFrames<'a>>(
+        &self,
+        e: &Expr,
+        binds: &'a [Bind],
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        Constructor::of(
+            self.vars.recursion.recursive_function(e.id()),
+            binds
+                .iter()
+                .map(|b| self.class(&b.set, frames, depth).reduces() == Some(true)),
+        )
+        .builds(self.vars.target)
+    }
+
+    /// Fallback function kind inferred from `VarForms` when syntax does not identify one constructor
+    fn fallback_func_kind<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> FuncKind {
+        if self.settled_as(Asked::Listed, e, frames, depth) {
+            FuncKind::Listed
+        } else if self.settled_as(Asked::Records, e, frames, depth) {
+            FuncKind::Record
+        } else if self.settled_as(Asked::Graph, e, frames, depth) {
+            if self.settled_as(Asked::NonInterval, e, frames, depth) {
+                FuncKind::BuiltNonInterval
+            } else {
+                FuncKind::Built
+            }
+        } else if self.settled_as(Asked::NonInterval, e, frames, depth) {
+            FuncKind::NonInterval
+        } else {
+            FuncKind::Unknown
+        }
+    }
+
+    /// How TLC represents the function `e` evaluates to in `frames`
+    pub(super) fn func_kind<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> FuncKind {
+        use BuiltinId as B;
+        let Some(next) = self.next(depth) else {
+            return FuncKind::Unknown;
+        };
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
+        }
+        match &e.kind {
+            ExprKind::Lit(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Product(_)
+            | ExprKind::And(_)
+            | ExprKind::Or(_)
+            | ExprKind::Not(_)
+            | ExprKind::Implies(..)
+            | ExprKind::Equiv(..)
+            | ExprKind::Eq(..)
+            | ExprKind::Neq(..)
+            | ExprKind::In(..)
+            | ExprKind::NotIn(..)
+            | ExprKind::Quant(..) => FuncKind::NotFunction,
+            ExprKind::Const(c) => match self.input.startup.cfg.get(c.index()) {
+                Some(Ok(v))
+                    if matches!(
+                        v.node(),
+                        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) | Node::Set(_)
+                    ) =>
+                {
+                    FuncKind::NotFunction
+                }
+                _ => FuncKind::Unknown,
+            },
+            ExprKind::Tuple(_) => FuncKind::Tuple,
+            ExprKind::Record(_) => FuncKind::Record,
+            ExprKind::FuncCons(binds, _) => {
+                let built = self.func_cons_builds(e, binds, frames, next);
+                match binds.as_slice() {
+                    [b] => match (built, self.class(&b.set, frames, next)) {
+                        (true, SetClass::Enumerated) => FuncKind::Listed,
+                        (true, SetClass::Interval) => FuncKind::Interval,
+                        (true, SetClass::Reduced) => FuncKind::Built,
+                        (false, SetClass::Interval) => FuncKind::LazyInterval,
+                        (false, SetClass::Enumerated) if !b.tuple => FuncKind::LazyListed,
+                        (false, SetClass::Enumerated | SetClass::Lazy(_)) => FuncKind::Lazy,
+                        (true, SetClass::Lazy(_))
+                        | (false, SetClass::Reduced)
+                        | (_, SetClass::Unknown) => FuncKind::Unknown,
+                    },
+                    _ if built => FuncKind::Listed,
+                    _ => FuncKind::Lazy,
+                }
+            }
+            ExprKind::Except(f, _) => self.func_kind(f, frames, next),
+            ExprKind::If(c, a, b) => match &c.kind {
+                ExprKind::Lit(Literal::Bool(true)) => self.func_kind(a, frames, next),
+                ExprKind::Lit(Literal::Bool(false)) => self.func_kind(b, frames, next),
+                _ => self
+                    .func_kind(a, frames, next)
+                    .join(self.func_kind(b, frames, next)),
+            },
+            ExprKind::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| self.func_kind(x, frames, next))
+                .chain(other.as_deref().map(|x| self.func_kind(x, frames, next)))
+                .reduce(FuncKind::join)
+                .unwrap_or(FuncKind::Unknown),
+            ExprKind::Choose(b, _) => self.member_func_kind(&b.set, frames, next),
+            ExprKind::Builtin(B::AtAt | B::ColonGt, _) => FuncKind::Listed,
+            ExprKind::Builtin(B::Tail | B::Append | B::Concat | B::SubSeq | B::SelectSeq, _) => {
+                FuncKind::Tuple
+            }
+            ExprKind::Builtin(B::TlcEval, args) if args.len() == 1 => {
+                self.func_kind(&args[0], frames, next)
+            }
+            // the Java methods list the domain of the bag they build, even one of an interval
+            ExprKind::Builtin(B::BagMethod(check), _) => match check {
+                BagCheck::Set | BagCheck::Image | BagCheck::Difference => FuncKind::Listed,
+                // BagUnion returns a sole bag unchanged
+                BagCheck::Union => FuncKind::Unknown,
+                BagCheck::Function | BagCheck::Subset => FuncKind::NotFunction,
+            },
+            ExprKind::Builtin(
+                B::Plus
+                | B::Minus
+                | B::Times
+                | B::Div
+                | B::Mod
+                | B::Pow
+                | B::Neg
+                | B::Lt
+                | B::Gt
+                | B::Le
+                | B::Ge
+                | B::Range
+                | B::Boolean
+                | B::Union
+                | B::Intersect
+                | B::SetMinus
+                | B::Subseteq
+                | B::Subset
+                | B::BigUnion
+                | B::Domain
+                | B::Cardinality
+                | B::IsFiniteSet
+                | B::Len
+                | B::Nat
+                | B::IntSet
+                | B::Real
+                | B::Strings
+                | B::Seq
+                | B::PrintT
+                | B::Assert,
+                _,
+            ) => FuncKind::NotFunction,
+            ExprKind::Local(slot) if let Some(kind) = frames.func_kind(*slot) => kind,
+            ExprKind::Local(slot) => match frames.origin(*slot) {
+                Origin::MemberOf(set, at) => self.member_func_kind(set, &at, next),
+                Origin::PartOf(u, at) => {
+                    let inside = Inside {
+                        depth: u.path.len(),
+                        path: u.path,
+                    };
+                    self.kind_after(u.base, u.earlier, &at, inside, next)
+                }
+                Origin::Settled
+                | Origin::Functionless
+                | Origin::Constant(_)
+                | Origin::Unknown
+                | Origin::Parameter(..) => self.fallback_func_kind(e, frames, next),
+            },
+            _ => self.fallback_func_kind(e, frames, next),
+        }
+    }
+
+    /// How TLC represents the function reached `path_depth` applications inside `e`
+    pub(super) fn func_kind_at<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        path_depth: usize,
+        depth: u32,
+    ) -> FuncKind {
+        if path_depth == 0 {
+            return self.func_kind(e, frames, depth);
+        }
+        let Some(next) = self.next(depth) else {
+            return FuncKind::Unknown;
+        };
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.through_alias(e, body, frames, |s| {
+                s.func_kind_at(body, &inner, path_depth, next)
+            });
+        }
+        match &e.kind {
+            ExprKind::FuncCons(binds, body) => {
+                let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
+                self.func_kind_at(body, &inner, path_depth - 1, next)
+            }
+            ExprKind::Record(fs) => fs
+                .iter()
+                .map(|(_, x)| self.func_kind_at(x, frames, path_depth - 1, next))
+                .reduce(FuncKind::join)
+                .unwrap_or(FuncKind::Unknown),
+            ExprKind::Tuple(xs) => xs
+                .iter()
+                .map(|x| self.func_kind_at(x, frames, path_depth - 1, next))
+                .reduce(FuncKind::join)
+                .unwrap_or(FuncKind::Unknown),
+            ExprKind::If(c, a, b) => match &c.kind {
+                ExprKind::Lit(Literal::Bool(true)) => {
+                    self.func_kind_at(a, frames, path_depth, next)
+                }
+                ExprKind::Lit(Literal::Bool(false)) => {
+                    self.func_kind_at(b, frames, path_depth, next)
+                }
+                _ => self
+                    .func_kind_at(a, frames, path_depth, next)
+                    .join(self.func_kind_at(b, frames, path_depth, next)),
+            },
+            ExprKind::Case(arms, other) => arms
+                .iter()
+                .map(|(_, x)| self.func_kind_at(x, frames, path_depth, next))
+                .chain(
+                    other
+                        .as_deref()
+                        .map(|x| self.func_kind_at(x, frames, path_depth, next)),
+                )
+                .reduce(FuncKind::join)
+                .unwrap_or(FuncKind::Unknown),
+            ExprKind::Except(f, ups) => {
+                let inside = Inside {
+                    depth: path_depth,
+                    path: &[],
+                };
+                self.kind_after(f, ups, frames, inside, next)
+            }
+            _ => self.fallback_func_kind(e, frames, next),
+        }
+    }
+
+    /// An update can replace the selected function or an ancestor. Keep the original
+    /// possibility too, since the keys can differ or lie outside the domain. One at another
+    /// field replaces neither
+    pub(super) fn kind_after<F: ShapeFrames<'a>>(
+        &self,
+        base: &'a Expr,
+        updates: &'a [(Vec<PathEl>, Expr)],
+        frames: &F,
+        inside: Inside<'a>,
+        depth: u32,
+    ) -> FuncKind {
+        let mut kind = self.func_kind_at(base, frames, inside.depth, depth);
+        if inside.depth == 0 {
+            return kind;
+        }
+        for u in ExceptUpdate::walk(base, updates) {
+            if kind == FuncKind::Unknown {
+                break;
+            }
+            if u.misses(inside.path) {
+                continue;
+            }
+            if let Some(rest) = inside.depth.checked_sub(u.path.len()) {
+                kind = kind.join(self.func_kind_at(u.value, &frames.updated(u), rest, depth));
+            }
+        }
+        kind
+    }
+
+    /// TLC's Tool calls cap on the first reducible operand. Otherwise SetCapValue
+    /// enumerates the first Enumerable. Losing a proof of reducibility must expand
+    /// the possible sources to both operands, never imply that an operand is lazy
+    pub(super) fn intersection_sources<F: ShapeFrames<'a>>(
+        &self,
+        left: &'a Expr,
+        right: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> impl Iterator<Item = &'a Expr> {
+        let a = self.class(left, frames, depth);
+        let (first, other) = match (a.reduces(), self.class(right, frames, depth).reduces()) {
+            (Some(true), _) => (left, None),
+            (Some(false), Some(true)) => (right, None),
+            (Some(false), Some(false)) if a != SetClass::Lazy(LazyForm::Infinite) => (left, None),
+            _ => (left, Some(right)),
+        };
+        std::iter::once(first).chain(other)
+    }
+
+    /// How TLC represents every function member of the set `set` in `frames`
+    pub(super) fn member_func_kind<F: ShapeFrames<'a>>(
+        &self,
+        set: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> FuncKind {
+        use BuiltinId as B;
+        let Some(next) = self.next(depth) else {
+            return FuncKind::Unknown;
+        };
+        if let Some((body, inner)) = self.follow(set, frames) {
+            return self.through_alias(set, body, frames, |s| {
+                s.member_func_kind(body, &inner, next)
+            });
+        }
+        match &set.kind {
+            ExprKind::SetEnum(xs) => xs
+                .iter()
+                .map(|x| self.func_kind(x, frames, next))
+                .reduce(FuncKind::join)
+                .unwrap_or(FuncKind::NotFunction),
+            ExprKind::SetMap(body, binds) => {
+                let inner = bound(frames, binds);
+                self.func_kind(body, &inner, next)
+            }
+            ExprKind::FuncSet(d, _) => match self.class(d, frames, next) {
+                SetClass::Enumerated => FuncKind::Listed,
+                SetClass::Interval => FuncKind::Interval,
+                SetClass::Reduced | SetClass::Lazy(_) | SetClass::Unknown => FuncKind::Built,
+            },
+            ExprKind::RecordSet(_) => FuncKind::Record,
+            ExprKind::Product(_) => FuncKind::Tuple,
+            ExprKind::SetFilter(b, _) => self.member_func_kind(&b.set, frames, next),
+            ExprKind::If(c, a, b) => match &c.kind {
+                ExprKind::Lit(Literal::Bool(true)) => self.member_func_kind(a, frames, next),
+                ExprKind::Lit(Literal::Bool(false)) => self.member_func_kind(b, frames, next),
+                _ => self
+                    .member_func_kind(a, frames, next)
+                    .join(self.member_func_kind(b, frames, next)),
+            },
+            ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
+                (B::Permutations, [x]) if self.is_empty_enum(x, frames, next) => FuncKind::Listed,
+                (B::Seq, _) => FuncKind::Tuple,
+                (B::Intersect, [a, b]) => self
+                    .intersection_sources(a, b, frames, next)
+                    .map(|x| self.member_func_kind(x, frames, next))
+                    // adding a possible source must never turn a non-function into
+                    // evidence for a particular domain in an enclosing DOMAIN
+                    .reduce(|a, b| match (a, b) {
+                        (FuncKind::NotFunction, FuncKind::NotFunction) => FuncKind::NotFunction,
+                        (FuncKind::NotFunction, _) | (_, FuncKind::NotFunction) => {
+                            FuncKind::Unknown
+                        }
+                        _ => a.join(b),
+                    })
+                    .unwrap_or(FuncKind::Unknown),
+                // `\` always keeps members from its left operand
+                (B::SetMinus, [a, _]) => self.member_func_kind(a, frames, next),
+                (B::Union, [a, b]) => self
+                    .member_func_kind(a, frames, next)
+                    .join(self.member_func_kind(b, frames, next)),
+                (B::TlcEval, [x]) => self.member_func_kind(x, frames, next),
+                _ => self.fallback_func_kind(set, frames, next),
+            },
+            _ => self.fallback_func_kind(set, frames, next),
+        }
+    }
+
+    /// The class of a set taken out of another value
+    pub(super) fn held<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> SetClass {
+        if self.settled_as(Asked::EnumSets, e, frames, depth) {
+            SetClass::Enumerated
+        } else if self.settled_as(Asked::Computed, e, frames, depth) {
+            SetClass::Reduced
+        } else {
+            SetClass::Unknown
+        }
+    }
+
+    /// The value of a literal or a name for a constant
+    pub(super) fn written(&self, x: &'a Expr) -> Option<CanonValue> {
+        let tree = &self.input.startup.tree;
+        match &x.kind {
+            ExprKind::Lit(Literal::Int(n)) => Some(tree.int(i32::try_from(*n).ok()?)),
+            ExprKind::Lit(Literal::Bool(b)) => Some(tree.bool(*b)),
+            ExprKind::Lit(Literal::Str(name)) => {
+                let name = tree.names().get(self.input.program.names.text(*name))?;
+                tree.str(name).ok()
+            }
+            _ => constant(self.input, x),
+        }
+    }
+
+    pub(super) fn receiver<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, next: u32) -> bool {
+        use BuiltinId as B;
+        let of = |x: &'a Expr| self.settled(x, frames, next);
+        match &e.kind {
+            ExprKind::Except(f, _) => of(f),
+            ExprKind::If(c, a, b) => match &c.kind {
+                ExprKind::Lit(Literal::Bool(true)) => of(a),
+                ExprKind::Lit(Literal::Bool(false)) => of(b),
+                _ => of(a) && of(b),
+            },
+            ExprKind::Case(arms, other) => {
+                arms.iter().all(|(_, x)| of(x)) && other.as_deref().is_none_or(of)
+            }
+            ExprKind::FuncCons(binds, _) => {
+                (self.asked == Asked::WholeKey
+                    && matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && self.plain_domain(&b.set, frames, next)))
+                    || self.func_cons_builds(e, binds, frames, next)
+            }
+            ExprKind::Var(v) => self.vars.holds(*v, false, self.asked),
+            ExprKind::Primed(v) => self.vars.holds(*v, true, self.asked),
+            ExprKind::Fresh(f) => {
+                self.vars
+                    .holds(VarId::from_index(f.slot as usize), true, self.asked)
+            }
+            ExprKind::Prime(x) if matches!(self.vars.slots, Slots::Stored) => of(x),
+            ExprKind::Local(slot) => match frames.graph_origin(*slot) {
+                Origin::Functionless => true,
+                Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),
+                Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
+                _ => self.settled_as(Asked::Built, e, frames, next),
+            },
+            ExprKind::Call(op, _) => {
+                let def = &self.input.program.ops[*op];
+                !def.rec_fn && !self.holders().results.contains(&def.body.id())
+            }
+            ExprKind::CallLocal(slot, _) => match frames.local(*slot) {
+                Local::Let(d, _) => !self.holders().results.contains(&d.body.id()),
+                _ => false,
+            },
+            ExprKind::Tuple(_)
+            | ExprKind::Record(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::FuncSet(..)
+            | ExprKind::RecordSet(_)
+            | ExprKind::Product(_)
+            | ExprKind::Builtin(
+                B::AtAt
+                | B::ColonGt
+                | B::BagMethod(_)
+                | B::Tail
+                | B::Append
+                | B::Concat
+                | B::SubSeq
+                | B::SelectSeq
+                | B::SortSeq
+                | B::Union
+                | B::Intersect
+                | B::SetMinus
+                | B::Subset
+                | B::BigUnion
+                | B::Range
+                | B::Domain
+                | B::Seq
+                | B::Permutations,
+                _,
+            ) => true,
+            _ => self.settled_as(Asked::Built, e, frames, next),
+        }
+    }
+
+    /// Whether no function on `keys` is one TLA+ calls a sequence
+    pub(super) fn no_sequence(&self, keys: &Expr) -> bool {
+        let one = |x: &CanonValue| matches!(x.node(), Node::Int(1));
+        constant(self.input, keys)
+            .is_some_and(|k| matches!(k.node(), Node::Set(xs) if !xs.iter().any(one)))
+    }
+}
