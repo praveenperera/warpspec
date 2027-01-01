@@ -13,7 +13,7 @@ use super::classify::{
 };
 use super::identity::interval_len;
 use super::items::{Items, no_values};
-use super::iterate::{Parts, first_empty, step_odometer, union_outer_members, walk};
+use super::iterate::{first_empty, step_odometer, walk};
 use super::lazy::{Lazy, LazySet, Origin, Walk};
 use super::member::{member, walkable};
 use super::receiver::Raised;
@@ -288,7 +288,7 @@ fn product_repeats<'a>(
     let mut raw: u128 = 1;
     let mut distinct: u128 = 1;
     for s in factors {
-        let walked = union_outer_members(s, budget)?.len() as u128;
+        let walked = walk(s, budget)?.len() as u128;
         let listed = s.members_for_enum(budget)?.len() as u128;
         raw = raw.saturating_mul(walked);
         distinct = distinct.saturating_mul(listed);
@@ -351,7 +351,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
             (b, a)
         };
         // SetCapValue.toSetEnum walks one side's elements(), repeats included
-        let ms = union_outer_members(small, budget)?;
+        let ms = walk(small, budget)?;
         let mut out = Vec::new();
         for x in ms.iter() {
             budget.tick()?;
@@ -386,7 +386,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 "listing {a} \\ {b}, which contains a lazy filtered set whose predicate fails"
             )));
         }
-        let ms = union_outer_members(a, budget)?;
+        let ms = walk(a, budget)?;
         let mut out = Vec::new();
         for x in ms.iter() {
             budget.tick()?;
@@ -434,8 +434,8 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
         }
         // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
         // repeats included
-        let ma = union_outer_members(a, budget)?;
-        let mb = union_outer_members(b, budget)?;
+        let ma = walk(a, budget)?;
+        let mb = walk(b, budget)?;
         let total = (ma.len() as u64).saturating_add(mb.len() as u64);
         if check_bound {
             budget.check_set_size(total)?;
@@ -462,7 +462,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 "Attempted to enumerate the non-enumerable set UNION {s}"
             )));
         }
-        let ms = union_outer_members(s, budget)?;
+        let ms = walk(s, budget)?;
         let mut xs = Vec::new();
         for m in ms.iter() {
             budget.tick()?;
@@ -472,7 +472,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                         .into(),
                 ));
             }
-            let mm = union_outer_members(m, budget)?;
+            let mm = walk(m, budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);
             if check_bound {
                 budget.check_set_size(next_total)?;
@@ -584,7 +584,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
             } else {
                 d.members_for_enum(budget)?
             };
-            let rng = union_outer_members(r, budget)?;
+            let rng = walk(r, budget)?;
             let mut out = Vec::new();
             let mut idx = budget.collect(std::iter::repeat_n(0usize, dom.len()))?;
             loop {
@@ -693,7 +693,7 @@ pub(super) fn normalized(v: &Value, budget: Budget<'_>) -> R<Items<Value>> {
     match v {
         Value::Set(xs) => Ok(xs.clone()),
         Value::Lazy(l) => {
-            let walked = walk(v, Parts::Walked, budget)?;
+            let walked = walk(v, budget)?;
             if lists_into_vector(l) {
                 budget.check_set_size(walked.len() as u64)?;
             }
@@ -759,7 +759,7 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) if !cached => return Ok(v),
         _ => {}
     }
-    let walked = walk(&v, Parts::Walked, budget)?;
+    let walked = walk(&v, budget)?;
     if lists_into_vector(l) {
         budget.check_set_size(walked.len() as u64)?;
     }

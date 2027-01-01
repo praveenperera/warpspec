@@ -481,7 +481,7 @@ pub fn fingerprinted(v: &Value) {
     let _ = v
         .order()
         .map_or(Ok(()), |order| Normalizer::permanent().normalize(order));
-    crate::val::mark_union_listed(v);
+    crate::val::mark_converted(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
@@ -491,22 +491,11 @@ pub fn fingerprinted(v: &Value) {
             fingerprinted(x);
         }),
         Value::Lazy(l) => match &**l {
-            Lazy::Held(xs, held) => {
-                crate::val::mark_union_listed(held);
+            Lazy::Held(xs, _) => {
                 l.mark_permutations_listed();
-                if let Value::Lazy(h) = held
-                    && let Lazy::Unreduced(_, _, Origin::Filter(_, listed)) = &**h
-                {
-                    listed.set();
-                }
                 xs.iter().for_each(fingerprinted);
             }
-            Lazy::Unreduced(xs, _, origin) => {
-                if let Origin::Filter(_, listed) = origin {
-                    listed.set();
-                }
-                xs.iter().for_each(fingerprinted);
-            }
+            Lazy::Unreduced(xs, ..) => xs.iter().for_each(fingerprinted),
             // TLC lists none of these to fingerprint the state, so none holds a listing to mark
             Lazy::Any
             | Lazy::Perms(_)
@@ -871,7 +860,7 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
         }
     }
     let mut members = crate::val::Listing::ValueOperation.list(l, b)?;
-    crate::val::mark_union_listed(v);
+    crate::val::mark_converted(v);
     listed(&mut members, n, b)?;
     let Value::Set(xs) = members else {
         unreachable!("a lazy set lists to a set");

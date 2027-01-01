@@ -49,6 +49,22 @@ every public path.
 `src/order.rs` alone changes a list from written to normalized, and `src/val/lazy.rs` alone
 changes what a set's listing has come to. Other modules ask them.
 
+## When TLC converts a lazy set
+
+- **Must hold:** until TLC converts a set in place, a walk of it meets every entry its parts
+  walk, repeats included, and `-maxSetSize` bounds those entries rather than the set's members.
+  After, every alias walks the sorted listing.
+- **Enforced by:** `LazySet::conversion`, `converted` and `mark_converted` in `src/val/lazy.rs`. A
+  held set answers for the set TLC holds. `walk` in `src/val/iterate.rs` is the only walk, for
+  nested parts and for the set itself. Only sizing a set, fingerprinting it or comparing it as
+  the receiver marks it, as `convertAndCache` does.
+- **On failure:** too many entries are `Fault::Method`, TLC's exit 75. A speculative budget marks
+  nothing.
+- **A change reaches:** `src/val/convert.rs`, `src/val/size.rs`, `src/val/compare.rs`, the
+  evaluator's own walks in `crates/interp/src/eval/members.rs`, and the flag a worker sends in
+  `crates/interp/src/par/wire.rs`. The tests are in `src/val/tests.rs` and
+  `crates/interp/tests/baseline_interp_core.rs`.
+
 What a class does with a key or a set is `warpspec-value`'s `operation` table.
 `src/function.rs` applies it to a value: `Value::fcn_kind` names the class,
 `Value::key_refusal` gives the reason it rejects a key by kind, and `Value::select_slot`

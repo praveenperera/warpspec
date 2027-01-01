@@ -5,7 +5,7 @@ use super::compare::{cmp, eq};
 use super::convert::materialize;
 use super::first::first_element_of;
 use super::items::Items;
-use super::iterate::union_outer_members;
+use super::iterate::walk;
 use super::lazy::{Lazy, LazySet, Listed, Origin};
 use super::member::{member, subseteq};
 use super::report::{check_diagnostic, tlc_prints};
@@ -955,16 +955,16 @@ fn a_set_operation_cannot_skip_its_inputs_read_ahead() {
         ));
     }
 
-    // TLC steps the last factor to a member that no sort can place beside the first
+    // TLC steps the last factor to a member no sort can place beside the first, and sorts none
     let interner = Interner::default();
     let mixed = lazy(Lazy::cup(
         Value::enumeration(vec![Value::Int(1)], B).unwrap(),
         Value::enumeration(vec![Value::Str(interner.atom("a"))], B).unwrap(),
     ));
-    assert!(matches!(
+    assert_eq!(
         tlc_is_empty(&diff(lazy(Lazy::Product(vec![mixed]))), B),
-        Err(Fault::MaybeEval(_))
-    ));
+        Ok(false)
+    );
 
     // the constructor of an empty product already normalizes a powerset's mixed base
     let mixed_base =
@@ -995,9 +995,9 @@ fn subset_membership_caches_the_union_in_the_compared_tuple() {
 
     // the unsorted literal asks its own tuple for equality. UnionValue.equals
     // converts the receiver, so subsequent walks see two distinct members
-    assert_eq!(union_outer_members(&union, B).unwrap().len(), 4);
+    assert_eq!(walk(&union, B).unwrap().len(), 4);
     assert_eq!(subseteq(&product, &rhs, B), Ok(true));
-    assert_eq!(union_outer_members(&union, B).unwrap().len(), 2);
+    assert_eq!(walk(&union, B).unwrap().len(), 2);
 }
 
 #[test]
@@ -1059,4 +1059,62 @@ fn tlc_is_empty_opens_both_cup_enumerators_and_short_circuits_left() {
         Value::enumeration(vec![sub_mixed], B).unwrap(),
     )));
     assert!(is_eval_fault(tlc_is_empty(&union_bad, B)));
+}
+
+/// `SUBSET S \cup SUBSET S` holds each subset twice, and TLC's walks meet both until something
+/// converts the union in place
+fn twice_the_subsets() -> Value {
+    let powerset = || Value::Lazy(LazySet::new(Lazy::Subset(interval(1, 2))));
+    Value::Lazy(LazySet::new(Lazy::cup(powerset(), powerset())))
+}
+
+#[test]
+fn a_set_built_from_a_union_walks_every_repeat_the_union_walks() {
+    let lazy = |set| Value::Lazy(LazySet::new(set));
+    let union = twice_the_subsets();
+    let one = interval(1, 1);
+    let others = Value::enumeration(vec![interval(5, 5), interval(6, 6), interval(7, 7)], B);
+    let others = others.unwrap();
+    for (set, walked) in [
+        (union.clone(), 8),
+        (lazy(Lazy::Cap(union.clone(), union.clone())), 8),
+        (lazy(Lazy::Diff(union.clone(), Value::empty_set())), 8),
+        (lazy(Lazy::Product(vec![one.clone(), union.clone()])), 8),
+        (lazy(Lazy::FunSet(one, union.clone())), 8),
+        (lazy(Lazy::cup(union.clone(), others.clone())), 11),
+        (
+            lazy(Lazy::Union(
+                Value::enumeration(vec![union.clone(), others.clone()], B).unwrap(),
+            )),
+            11,
+        ),
+    ] {
+        assert_eq!(walk(&set, B).unwrap().len(), walked, "{set}");
+    }
+}
+
+#[test]
+fn a_union_too_long_to_list_stops_at_the_set_size_limit_until_it_is_sized() {
+    let mut ten = B;
+    ten.max_set_size = 10;
+    let others = Value::enumeration(vec![interval(5, 5), interval(6, 6), interval(7, 7)], ten);
+    let others = others.unwrap();
+    let flattened = |union: &Value| {
+        let sets = Value::enumeration(vec![union.clone(), others.clone()], ten).unwrap();
+        tlc_size(&Value::Lazy(LazySet::new(Lazy::Union(sets))), ten)
+    };
+    // eight walked entries and three more pass ten, though the set has seven members
+    let union = Value::Lazy(LazySet::new(Lazy::cup(
+        twice_the_subsets(),
+        Value::empty_set(),
+    )));
+    let error = flattened(&union).unwrap_err();
+    assert!(
+        error.to_string().contains("too many elements (>10)"),
+        "{error:?}"
+    );
+    // sizing the union converts it, and every walk after meets its four members once
+    assert_eq!(tlc_size(&union, ten), Ok(4));
+    assert_eq!(walk(&union, ten).unwrap().len(), 4);
+    assert_eq!(flattened(&union), Ok(7));
 }

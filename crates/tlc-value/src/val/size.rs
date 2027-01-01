@@ -89,16 +89,21 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> Raised<u64> {
                 raise(unlisted_error(v, error, budget))
             } else {
                 let len = materialize(l, budget)?.members(budget)?.len() as u64;
-                budget.cache_union(v);
+                budget.convert(v);
                 Ok(len)
             }
         }
         // a literal already owns its vector. size forces its deferred comparison errors
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) => Ok(v.members(budget)?.len() as u64),
         // TLC normalizes the set to size it, which -maxSetSize bounds
-        Lazy::Unreduced(..) => Ok(v.members(budget)?.len() as u64),
+        Lazy::Unreduced(..) => {
+            let n = v.members(budget)?.len() as u64;
+            budget.convert(v);
+            Ok(n)
+        }
         Lazy::Held(xs, _) => {
             l.list_permutations(budget);
+            budget.convert(v);
             Ok(xs.len() as u64)
         }
         Lazy::FailedFilter(_, _, err) => raise(err.raise(budget)),
@@ -137,7 +142,7 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> Raised<u64> {
                 raise(unlisted_error(v, error, budget))
             } else {
                 let n = materialize(l, budget)?.members(budget)?.len() as u64;
-                budget.cache_union(v);
+                budget.convert(v);
                 Ok(n)
             }
         }
@@ -148,7 +153,9 @@ fn size_inner(v: &Value, budget: Budget<'_>) -> Raised<u64> {
                 ));
                 raise(unlisted_error(v, error, budget))
             } else {
-                Ok(materialize(l, budget)?.members(budget)?.len() as u64)
+                let n = materialize(l, budget)?.members(budget)?.len() as u64;
+                budget.convert(v);
+                Ok(n)
             }
         }
         Lazy::Filter(id) => Ok(budget

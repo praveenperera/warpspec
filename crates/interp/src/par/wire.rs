@@ -30,6 +30,7 @@ const TAG_HELD: u8 = 13; // u32 len + values + held value
 const TAG_LAZY_OTHER: u8 = 14; // subtag + payload
 const TAG_SAME_AS_PARENT: u8 = 15; // top-level variable slot identical to parent
 const TAG_VAR_REF: u8 = 16; // u8 var index referencing the successor state's own variable (e.g. VIEW)
+const TAG_CONVERTED: u8 = 17; // a lazy set TLC replaced by its sorted listing in place
 
 #[inline]
 fn form_to_u8(form: RecordForm) -> u8 {
@@ -219,6 +220,9 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, held, base_ranked, fresh);
             }
             other => {
+                if l.converted() {
+                    buf.push(TAG_CONVERTED);
+                }
                 buf.push(TAG_LAZY_OTHER);
                 match other {
                     Lazy::Any => buf.push(LAZY_ANY),
@@ -260,12 +264,10 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                     }
                     Lazy::Union(s) => {
                         buf.push(LAZY_UNION);
-                        buf.push(u8::from(l.union_listing().is_some_and(Listed::known)));
                         encode_value(buf, s, base_ranked, fresh);
                     }
-                    Lazy::Cup(a, b, listed) => {
+                    Lazy::Cup(a, b, _) => {
                         buf.push(LAZY_CUP);
-                        buf.push(u8::from(listed.known()));
                         encode_value(buf, a, base_ranked, fresh);
                         encode_value(buf, b, base_ranked, fresh);
                     }
@@ -593,6 +595,14 @@ impl<'a> WireReader<'a> {
                     held,
                 ))))?
             }
+            TAG_CONVERTED => {
+                let set = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                let Value::Lazy(l) = &set else {
+                    unreachable!("only a lazy set is converted in place")
+                };
+                l.mark_converted();
+                set
+            }
             TAG_LAZY_OTHER => {
                 let lazy = match self.u8() {
                     LAZY_ANY => Lazy::Any,
@@ -641,18 +651,15 @@ impl<'a> WireReader<'a> {
                     LAZY_SEQ => {
                         Lazy::Seq(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?)
                     }
-                    LAZY_UNION => {
-                        let known = self.u8() != 0;
-                        let s = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
-                        // unions have object identity: pooling a fresh handle would retain
-                        // every decoded copy without ever finding an identical entry
-                        return Ok(Value::Lazy(LazySet::union(s, Listed::of(known))));
-                    }
+                    // unions have object identity: pooling a fresh handle would retain every
+                    // decoded copy without ever finding an identical entry
+                    LAZY_UNION => Lazy::Union(
+                        self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
+                    ),
                     LAZY_CUP => {
-                        let listed = Listed::of(self.u8() != 0);
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                         let b = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
-                        Lazy::Cup(a, b, listed)
+                        Lazy::cup(a, b)
                     }
                     LAZY_CAP => {
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
@@ -867,7 +874,7 @@ impl<'a> WireReader<'a> {
             (TAG_REC, Value::Fun(..)) | (TAG_FUN, Value::Rec(..)) => None,
             // lazy literals need the decoder to restore both written and listed order
             (TAG_HELD, _)
-            | (TAG_LAZY_OTHER, _)
+            | (TAG_CONVERTED | TAG_LAZY_OTHER, _)
             | (TAG_INTERVAL, Value::Set(_))
             | (_, Value::Lazy(_)) => None,
             _ => Some(false),
@@ -1112,19 +1119,15 @@ fn skip_value(r: &mut WireReader<'_>) {
             }
             skip_value(r);
         }
+        TAG_CONVERTED => skip_value(r),
         TAG_LAZY_OTHER => match r.u8() {
             LAZY_ANY | LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
-            LAZY_SUBSET | LAZY_SEQ => skip_value(r),
-            LAZY_UNION | LAZY_PERMS => {
+            LAZY_SUBSET | LAZY_SEQ | LAZY_UNION => skip_value(r),
+            LAZY_PERMS => {
                 r.u8();
                 skip_value(r);
             }
-            LAZY_CUP => {
-                let _ = r.u8();
-                skip_value(r);
-                skip_value(r);
-            }
-            LAZY_FUNSET | LAZY_CAP | LAZY_DIFF => {
+            LAZY_CUP | LAZY_FUNSET | LAZY_CAP | LAZY_DIFF => {
                 skip_value(r);
                 skip_value(r);
             }
@@ -1698,13 +1701,17 @@ mod tests {
     }
 
     #[test]
-    fn wire_preserves_symbolic_sets_and_union_listing() {
+    fn wire_preserves_symbolic_sets_and_their_listings() {
         for known in [false, true] {
             let permutations = LazySet::new(Lazy::Perms(Value::Lazy(Lazy::Any.into())));
             if known {
                 permutations.permutation_listing().unwrap().set();
             }
-            let v = Value::Lazy(LazySet::union(Value::Lazy(permutations), Listed::of(known)));
+            let union = LazySet::new(Lazy::Union(Value::Lazy(permutations)));
+            if known {
+                union.mark_converted();
+            }
+            let v = Value::Lazy(union);
             let mut buf = Vec::new();
             let mut fresh = false;
             encode_value(&mut buf, &v, 0, &mut fresh);
@@ -1713,7 +1720,7 @@ mod tests {
                 decode_value(&buf, &[], &Interner::default(), Budget::TLC32_TEST).unwrap();
             assert_eq!(decoded, v);
             let Value::Lazy(l) = decoded else { panic!() };
-            assert_eq!(l.union_listing().unwrap().known(), known);
+            assert_eq!(l.converted(), known);
             let Lazy::Union(Value::Lazy(p)) = &*l else {
                 panic!()
             };

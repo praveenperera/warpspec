@@ -69,7 +69,7 @@ pub use convert::{fun_sorted, materialize, subset_at, to_set_enum};
 pub(crate) use graph::IntervalCheck;
 pub(crate) use identity::interval_len;
 pub use items::Items;
-pub(crate) use lazy::mark_union_listed;
+pub(crate) use lazy::mark_converted;
 pub use lazy::{Lazy, LazySet, Listed, Origin, SetOrder, Walk};
 pub use member::{member, search_set, subseteq, union_finite, walkable};
 pub use report::{

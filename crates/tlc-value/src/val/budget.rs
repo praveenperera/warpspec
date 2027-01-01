@@ -17,7 +17,7 @@ use warpspec_value::kind::value_vec_limit;
 use super::Value;
 use super::closure::LazyEval;
 use super::items::Items;
-use super::lazy::mark_union_listed;
+use super::lazy::mark_converted;
 
 /// Evaluation steps between deadline / cancellation clock checks.
 pub const TICKS_PER_CLOCK: u32 = 4096;
@@ -229,9 +229,9 @@ impl<'a> Budget<'a> {
         }
     }
 
-    pub(super) fn cache_union(self, v: &Value) {
+    pub(super) fn convert(self, v: &Value) {
         if self.publishes_listings() {
-            mark_union_listed(v);
+            mark_converted(v);
         }
     }
 
