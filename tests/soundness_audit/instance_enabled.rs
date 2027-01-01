@@ -337,3 +337,37 @@ fn fairness_an_instance_states_primes_its_own_variables_apart() {
         assert_tlc(what, FAIRNESS, &cfg, &[("Fair", FAIR)], want);
     }
 }
+
+/// TLC: an ENABLED inside an action whose own ENABLED weak fairness asks starts from no
+/// assigned variable, so `Shut` may assign `x` again though `Move` has assigned it. `Done`
+/// holds where both actions are fair (exit 0, 6 distinct, 6 generated, depth 6), and fails
+/// where `Move` is not (exit 13)
+#[test]
+fn an_enabled_inside_a_fair_action_forgets_what_the_action_assigned() {
+    let tla = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\\ y = 0
+Open == y = 0 /\\ y' = 1 /\\ x' = x
+Shut == ENABLED (y = 0 /\\ x' = 9 /\\ y' = 7)
+Move == x < 2 /\\ x' = x + 1 /\\ ~Shut /\\ ~ENABLED Open /\\ y' = 0
+Next == Open \\/ Move
+Fair == Init /\\ [][Next]_vars /\\ WF_vars(Open) /\\ WF_vars(Move)
+Half == Init /\\ [][Next]_vars /\\ WF_vars(Open)
+Done == <>(x = 2)
+====
+";
+    for (spec, want) in [
+        ("Fair", Tlc::Passes(6, 6, 6)),
+        ("Half", Tlc::Live("Done", 6, 6)),
+    ] {
+        assert_tlc(
+            &format!("a nested ENABLED under {spec}"),
+            tla,
+            &format!("SPECIFICATION {spec}\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n"),
+            &[],
+            want,
+        );
+    }
+}
