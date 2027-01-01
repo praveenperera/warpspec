@@ -104,10 +104,11 @@ echo '{"tool":"warpspec","version":"0.5.0","exit_code":0,"result":"ok","backend"
         &bin,
         "gh",
         r#"
-case "$2" in
-    view) echo '{"headSha":"'"$CANDIDATE"'","attempt":1,"conclusion":"success","workflowName":"FuzzTLA stock matrix"}' ;;
-    download) cp "$ROOT/matrix.json" "$7/summary.json" ;;
-    *) exit 1 ;;
+case "$*" in
+    'api repos/{owner}/{repo}/actions/runs/13')
+        echo '{"id":13,"name":"FuzzTLA stock matrix","run_attempt":'"${RUN_ATTEMPT:-1}"',"head_sha":"'"$CANDIDATE"'","status":"completed","conclusion":"success"}' ;;
+    'run download 13 '*) cp "$ROOT/matrix.json" "$7/summary.json" ;;
+    *) echo "unexpected gh $*" >&2; exit 1 ;;
 esac"#,
     );
 
@@ -238,6 +239,17 @@ fn release_record_reuses_only_complete_unchanged_captures() {
         saved["checks"]["jit"]["rows"][cfg]["candidate"]["answer"]["totals"]
     );
     assert_eq!(assembled.stdout, fresh.stdout);
+    // a later attempt on GitHub than the recorded one
+    let rerun = run_with(
+        &root,
+        &["--reuse-corpus", "inputs/corpus.json"],
+        &[("RUN_ATTEMPT", "2")],
+    );
+    assert_eq!(rerun.status.code(), Some(1), "{rerun:?}");
+    assert!(
+        String::from_utf8_lossy(&rerun.stderr).contains("wrong FuzzTLA workflow attempt"),
+        "{rerun:?}"
+    );
 
     // the same bytes no longer describe what this host would build
     let changed = |envs: &[(&str, &str)]| {

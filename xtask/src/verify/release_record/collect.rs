@@ -750,6 +750,30 @@ struct Metadata {
     workflows: WorkflowRuns,
 }
 
+/// Holds a recorded workflow run to GitHub's REST report of it, whose latest attempt must be
+/// the recorded one. `gh run view --json` cannot be used, as gh 2.46 has no `attempt` field
+fn check_run(recorded: &WorkflowRun, report: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Actual {
+        id: NonZeroU64,
+        name: Label,
+        run_attempt: NonZeroU32,
+        head_sha: CommitSha,
+        conclusion: Option<Conclusion>,
+    }
+    let actual: Actual = serde_json::from_str(report)
+        .wrap_err_with(|| format!("reading workflow run {}", recorded.run_id))?;
+    ensure!(
+        actual.id == recorded.run_id
+            && actual.name == recorded.name
+            && actual.run_attempt == recorded.attempt
+            && actual.head_sha == recorded.head_sha
+            && actual.conclusion == Some(Conclusion::Success),
+        "wrong FuzzTLA workflow attempt"
+    );
+    Ok(())
+}
+
 fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvidence> {
     let head = revision(root)?;
     let reused = reuse
@@ -792,20 +816,14 @@ fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvide
         .iter()
         .find(|r| r.name.as_str() == "FuzzTLA stock matrix")
         .ok_or_else(|| eyre!("missing stock matrix"))?;
+    check_run(
+        run,
+        &output(Command::new("gh").current_dir(root).arg("api").arg(format!(
+            "repos/{{owner}}/{{repo}}/actions/runs/{}",
+            run.run_id
+        )))?,
+    )?;
     let id = run.run_id.to_string();
-    let actual: Value =
-        serde_json::from_str(&output(Command::new("gh").current_dir(root).args([
-            "run",
-            "view",
-            &id,
-            "--json",
-            "headSha,attempt,conclusion,workflowName",
-        ]))?)?;
-    ensure!(
-        actual
-            == json!({"headSha":run.head_sha,"attempt":run.attempt,"conclusion":"success","workflowName":run.name}),
-        "wrong FuzzTLA workflow attempt"
-    );
     let work = tempfile::tempdir_in(dir)?;
     util::run_checked(
         Command::new("gh")
@@ -958,6 +976,41 @@ mod tests {
             raw["exit_code"] = json!(exit);
             assert_eq!(refused(raw, exit), "missing search backend", "{result}");
         }
+    }
+
+    #[test]
+    fn a_workflow_run_must_match_githubs_report_of_its_latest_attempt() {
+        let recorded: WorkflowRun = serde_json::from_value(json!({
+            "name": "FuzzTLA stock matrix", "run_id": 42, "attempt": 2,
+            "head_sha": "a".repeat(40), "conclusion": "success",
+        }))
+        .unwrap();
+        // the REST fields of `gh api repos/{owner}/{repo}/actions/runs/42`, and others
+        let report = json!({
+            "id": 42, "name": "FuzzTLA stock matrix", "run_attempt": 2, "run_number": 9,
+            "head_sha": "a".repeat(40), "status": "completed", "conclusion": "success",
+        });
+        check_run(&recorded, &report.to_string()).unwrap();
+        for (field, bad) in [
+            ("id", json!(43)),
+            ("name", json!("CI")),
+            ("run_attempt", json!(3)),
+            ("head_sha", json!("b".repeat(40))),
+            ("conclusion", json!("failure")),
+            ("conclusion", Value::Null),
+        ] {
+            let mut report = report.clone();
+            report[field] = bad.clone();
+            let error = check_run(&recorded, &report.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "wrong FuzzTLA workflow attempt",
+                "{field} {bad}"
+            );
+        }
+        let mut report = report;
+        report.as_object_mut().unwrap().remove("run_attempt");
+        assert!(check_run(&recorded, &report.to_string()).is_err());
     }
 
     #[test]
