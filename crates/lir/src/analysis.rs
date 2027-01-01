@@ -4,11 +4,14 @@
 //! written or read through an index not known when compiling. Cranelift and the direct PTX
 //! emitter keep every other local in registers, one per scalar leaf
 
+#![deny(clippy::struct_excessive_bools, clippy::too_many_lines)]
+
 use std::collections::HashMap;
 
 use crate::ir::{
-    Arg, BinOp, Block, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place, Stmt, Ty,
+    BinOp, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place, Stmt, Ty,
 };
+use crate::walk::{Access, Node, Walk};
 
 /// Scalar leaves in a value of type `t`
 pub fn leaf_count(t: &Ty) -> u64 {
@@ -44,7 +47,7 @@ pub fn in_memory(m: &Module, pick_limit: u64) -> HashMap<&str, Vec<bool>> {
                 alias: (0..f.locals.len()).collect(),
                 cur,
             };
-            a.block(&f.body);
+            a.analyze(Node::Block(&f.body));
             if a.cur != mem[f.name.as_str()] {
                 let cur = a.cur;
                 mem.insert(f.name.as_str(), cur);
@@ -114,7 +117,7 @@ impl Analysis<'_, '_> {
         match p {
             Place::Local(l) => (*l, false),
             Place::Index(b, i) => {
-                self.expr(i);
+                self.analyze(Node::Expr(i));
                 let (r, d) = self.place_root(b);
                 (r, d || !is_const_index(i))
             }
@@ -137,100 +140,49 @@ impl Analysis<'_, '_> {
         }
     }
 
-    fn block(&mut self, b: &Block) {
-        b.stmts.iter().for_each(|s| self.stmt(s));
-    }
-
-    fn stmt(&mut self, s: &Stmt) {
-        match s {
-            Stmt::Let { init, .. } => self.expr(init),
-            Stmt::LetRef { local, place, .. } => {
+    fn analyze(&mut self, node: Node<'_>) {
+        match node {
+            Node::Stmt(Stmt::LetRef { local, place, .. }) => {
                 let r = self.place(place);
                 let root = self.root(r);
                 if let Some(a) = self.alias.get_mut(local.0 as usize) {
                     *a = root;
                 }
+                return;
             }
-            Stmt::Assign { place, value } => {
-                self.expr(value);
+            Node::Stmt(Stmt::Assign { place, value }) => {
+                self.analyze(Node::Expr(value));
                 self.place(place);
+                return;
             }
-            Stmt::Expr(e) => self.expr(e),
-            Stmt::If { cond, then, els } => {
-                self.expr(cond);
-                self.block(then);
-                if let Some(e) = els {
-                    self.block(e);
-                }
-            }
-            Stmt::While { cond, body } => {
-                self.expr(cond);
-                self.block(body);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                self.block(body)
-            }
-            Stmt::Break | Stmt::Continue => {}
-            Stmt::Return(v) | Stmt::Exit { value: v, .. } => {
-                if let Some(v) = v {
-                    self.expr(v);
-                }
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                self.expr(scrutinee);
-                arms.iter().for_each(|a| self.block(&a.body));
-            }
-        }
-    }
-
-    fn expr(&mut self, e: &Expr) {
-        match &e.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
-            ExprKind::Index(a, i) => {
-                if let Some((r, true)) = self.expr_root(e) {
+            Node::Place(p, access) => {
+                let r = self.place(p);
+                if let Access::Argument { function, index } = access
+                    && let Some(c) = self.funcs.get(function)
+                    && let Some(param) = c.params.get(index)
+                    && param.pass != Pass::Value
+                    && self
+                        .all
+                        .get(function)
+                        .is_some_and(|m| m[param.local.0 as usize])
+                {
                     self.mark(r);
                 }
-                self.expr(a);
-                self.expr(i);
+                return;
             }
-            ExprKind::Field(b, _) => self.expr(b),
-            ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Fill(x) => self.expr(x),
-            ExprKind::Binary(_, l, r) => {
-                self.expr(l);
-                self.expr(r);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| self.expr(x)),
-            ExprKind::Select(c, a, b) => {
-                self.expr(c);
-                self.expr(a);
-                self.expr(b);
-            }
-            ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| self.expr(x)),
-            ExprKind::Block { body, .. } => self.block(body),
-            ExprKind::Call { func, args, .. } => {
-                let callee = self.funcs.get(func.as_str()).copied();
-                for (k, a) in args.iter().enumerate() {
-                    match a {
-                        Arg::Value(x) => self.expr(x),
-                        Arg::Place(p) => {
-                            let r = self.place(p);
-                            let param_mem = callee.and_then(|c| {
-                                let p = c.params.get(k)?;
-                                let m = self.all.get(c.name.as_str())?;
-                                Some(p.pass != Pass::Value && m[p.local.0 as usize])
-                            });
-                            if param_mem == Some(true) {
-                                self.mark(r);
-                            }
-                        }
-                    }
+            Node::Expr(e) => {
+                if matches!(e.kind, ExprKind::Index(..))
+                    && let Some((r, true)) = self.expr_root(e)
+                {
+                    self.mark(r);
                 }
             }
+            Node::Stmt(_) | Node::Block(_) => {}
         }
+        let Ok(()) = node.children(Walk::All, |child| {
+            self.analyze(child);
+            Ok::<_, std::convert::Infallible>(())
+        });
     }
 }
 
@@ -305,7 +257,7 @@ pub fn call_modes(m: &Module) -> HashMap<&str, CallMode> {
     let mut callers = vec![Vec::new(); n];
     let mut size = vec![0usize; n];
     for (i, f) in m.funcs.iter().enumerate() {
-        crate::opt::on_exprs(&f.body, |e| {
+        Walk::All.expressions(&f.body, |e| {
             size[i] += 1;
             if let ExprKind::Call { func, .. } = &e.kind
                 && let Some(&j) = index.get(func.as_str())

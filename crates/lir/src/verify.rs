@@ -23,13 +23,13 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
-use crate::build::visit_reachable;
 use crate::gpu::{Blocker, Kind, PRUNED_HINT};
 use crate::ir::{
     Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Liveness, Module,
     Pass, Place, SinkCall, SinkProtocol, Stmt, Ty, UnOp,
 };
 use crate::traced::{self, SlotShape, TraceWalk};
+use crate::walk::Walk;
 
 /// Why a module is not an executable model
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -513,7 +513,7 @@ fn check_runner(m: &Module, shape: &SlotShape) -> Result<(), VerifyError> {
     let hold_state = hold.params[0].local;
     let mut hold_calls = Vec::new();
     let mut hold_args_ok = true;
-    visit_block(&hold.body, &mut |expr| {
+    Walk::All.expressions(&hold.body, |expr| {
         if let ExprKind::Call { func, args, .. } = &expr.kind {
             hold_calls.push(func.as_str());
             if args != &[Arg::Place(Place::Local(hold_state))] {
@@ -744,7 +744,7 @@ impl<P: Purpose> TryFrom<Verified<P>> for GpuModule<P> {
         while let Some(f) = stack.pop() {
             let mut bad = None;
             let mut calls = Vec::new();
-            visit_reachable(&f.body, &mut |e| match &e.kind {
+            Walk::Reachable.expressions(&f.body, |e| match &e.kind {
                 ExprKind::Arena(g, _) => {
                     bad.get_or_insert_with(|| {
                         interned(&format!(
@@ -795,81 +795,6 @@ fn runtime(why: &str) -> Blocker {
         format!("{why}, which only the CPU backends run"),
         "check it on the CPU (--cpu)",
     )
-}
-
-/// Visit the entire dispatcher for structural validation, including unreachable statements
-fn visit_block<'a>(b: &'a Block, f: &mut impl FnMut(&'a Expr)) {
-    for s in &b.stmts {
-        match s {
-            Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e)) => visit_expr(e, f),
-            Stmt::Exit { value: Some(e), .. } => visit_expr(e, f),
-            Stmt::LetRef { place, .. } => visit_place(place, f),
-            Stmt::Assign { place, value } => {
-                visit_place(place, f);
-                visit_expr(value, f);
-            }
-            Stmt::If { cond, then, els } => {
-                visit_expr(cond, f);
-                visit_block(then, f);
-                if let Some(e) = els {
-                    visit_block(e, f);
-                }
-            }
-            Stmt::While { cond, body } => {
-                visit_expr(cond, f);
-                visit_block(body, f);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                visit_block(body, f)
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                visit_expr(scrutinee, f);
-                arms.iter().for_each(|a| visit_block(&a.body, f));
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-}
-
-fn visit_place<'a>(p: &'a Place, f: &mut impl FnMut(&'a Expr)) {
-    match p {
-        Place::Local(_) => {}
-        Place::Index(b, i) => {
-            visit_place(b, f);
-            visit_expr(i, f);
-        }
-        Place::Field(b, _) => visit_place(b, f),
-    }
-}
-
-fn visit_expr<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
-    f(e);
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            visit_expr(x, f)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            visit_expr(a, f);
-            visit_expr(b, f);
-        }
-        ExprKind::Select(c, a, b) => {
-            visit_expr(c, f);
-            visit_expr(a, f);
-            visit_expr(b, f);
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| visit_expr(x, f)),
-        ExprKind::Call { args, .. } => args.iter().for_each(|a| match a {
-            Arg::Value(x) => visit_expr(x, f),
-            Arg::Place(p) => visit_place(p, f),
-        }),
-        ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| visit_expr(x, f)),
-        ExprKind::Block { body, .. } => visit_block(body, f),
-    }
 }
 
 /// The sink protocol of a sink-taking function named `name`: a trace walk's for the walks

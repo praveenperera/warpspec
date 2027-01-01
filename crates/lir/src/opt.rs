@@ -19,18 +19,21 @@
 //! a call naming it. Locals are unique within a function and scoped as in the Rust they came
 //! from, so every read of such a local follows its `let` and sees the value it bound
 
+#![deny(clippy::struct_excessive_bools, clippy::too_many_lines)]
+
 mod masks;
 mod table;
 
 use std::collections::HashMap;
 
-use crate::analysis::index_in_bounds;
-use crate::build::{reachable_stmts, visit_reachable};
+use crate::analysis::{index_in_bounds, safe_divisor};
+use crate::build::reachable_stmts;
 use crate::interp::{self, Value};
 use crate::ir::{
     Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Local, Module, Pass, Place,
     Stmt, Ty, UnOp,
 };
+use crate::walk::{Access, Node, Walk};
 
 pub use table::truth_tables;
 
@@ -56,7 +59,7 @@ pub fn optimize_reachable(m: &Module, roots: &[&str]) -> Module {
     let funcs: HashMap<&str, &Func> = m.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     while let Some(name) = todo.pop() {
         let Some(f) = funcs.get(name) else { continue };
-        let mut follow = |e: &Expr| {
+        let follow = |e: &Expr| {
             if let ExprKind::Call { func, .. } = &e.kind
                 && let Some((&callee, _)) = funcs.get_key_value(func.as_str())
                 && keep.insert(callee)
@@ -66,9 +69,9 @@ pub fn optimize_reachable(m: &Module, roots: &[&str]) -> Module {
         };
         if m.meta.optimized {
             // without a sweep, even a dead call in previously optimized IR needs its definition
-            on_exprs(&f.body, follow);
+            Walk::All.expressions(&f.body, follow);
         } else {
-            visit_reachable(&f.body, &mut follow);
+            Walk::Reachable.expressions(&f.body, follow);
         }
     }
     let pruned = Module {
@@ -140,11 +143,13 @@ pub fn simplify(m: &Module) -> Module {
     for f in &mut out.funcs {
         for _ in 0..ROUNDS {
             let before = f.body.clone();
-            let info = Info::of(f);
+            let info = Info {
+                bindings: Binding::of(f),
+                tys: f.locals.iter().map(|l| l.ty.clone()).collect(),
+            };
             let mut fw = Forward {
                 consts: &consts,
                 info: &info,
-                tys: &info.tys,
                 subst: HashMap::new(),
             };
             fw.block(&mut f.body);
@@ -159,78 +164,62 @@ pub fn simplify(m: &Module) -> Module {
     out
 }
 
-/// How each local of a function is bound and written
-struct Info {
-    /// Bound by a `let` or a parameter passed by value, and written by nothing else
-    fixed: Vec<bool>,
-    /// Bound by a `let` or a parameter passed by value: its own storage, whose writes nothing
-    /// else sees
-    owned: Vec<bool>,
-    /// Each local's type
-    tys: Vec<Ty>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    Unbound,
+    Fixed,
+    Shared,
+    Variable,
+    Indirect,
 }
 
-impl Info {
-    fn of(f: &Func) -> Self {
-        let n = f.locals.len();
-        let mut defs = vec![0u32; n];
-        let mut written = vec![false; n];
-        let mut owned = vec![false; n];
-        for p in &f.params {
-            let k = p.local.0 as usize;
-            defs[k] += 1;
-            match p.pass {
-                Pass::Value => owned[k] = true,
-                Pass::Ref => {}
-                Pass::RefMut => written[k] = true,
-            }
-        }
-        on_stmts(&f.body, |s| match s {
-            Stmt::Let { local, .. } => {
-                defs[local.0 as usize] += 1;
-                owned[local.0 as usize] = true;
-            }
-            Stmt::LetRef {
-                local,
-                place,
-                mutable,
-            } => {
-                defs[local.0 as usize] += 1;
-                // a reference is not its own storage, and a mutable one writes its target
-                written[local.0 as usize] = true;
-                if *mutable {
-                    written[place.root().0 as usize] = true;
-                }
-            }
-            Stmt::Assign { place, .. } => written[place.root().0 as usize] = true,
-            _ => {}
-        });
-        on_exprs(&f.body, |e| {
-            if let ExprKind::Call { args, .. } = &e.kind {
-                for a in args {
-                    if let Arg::Place(p) = a {
-                        written[p.root().0 as usize] = true;
-                    }
-                }
-            }
-        });
-        let fixed = (0..n)
-            .map(|k| owned[k] && defs[k] == 1 && !written[k])
-            .collect();
-        Info {
-            fixed,
-            owned,
-            tys: f.locals.iter().map(|l| l.ty.clone()).collect(),
-        }
+impl Binding {
+    fn owned(self) -> bool {
+        matches!(self, Self::Fixed | Self::Variable)
     }
+
+    fn define(&mut self, binding: Self) {
+        *self = if *self == Self::Unbound {
+            binding
+        } else if self.owned() || binding.owned() {
+            Self::Variable
+        } else {
+            Self::Indirect
+        };
+    }
+
+    fn of(f: &Func) -> Vec<Self> {
+        let mut bindings = vec![Self::Unbound; f.locals.len()];
+        for p in &f.params {
+            bindings[p.local.0 as usize].define(match p.pass {
+                Pass::Value => Self::Fixed,
+                Pass::Ref => Self::Shared,
+                Pass::RefMut => Self::Indirect,
+            });
+        }
+        Node::Block(&f.body).visit(Walk::All, |node| match node {
+            Node::Stmt(Stmt::Let { local, .. }) => bindings[local.0 as usize].define(Self::Fixed),
+            Node::Stmt(Stmt::LetRef { local, .. }) => {
+                bindings[local.0 as usize].define(Self::Indirect)
+            }
+            Node::Place(p, Access::Assign | Access::MutableBorrow | Access::Argument { .. }) => {
+                bindings[p.root().0 as usize].define(Self::Indirect);
+            }
+            Node::Place(_, Access::Shared) | Node::Block(_) | Node::Expr(_) | Node::Stmt(_) => {}
+        });
+        bindings
+    }
+}
+
+struct Info {
+    bindings: Vec<Binding>,
+    tys: Vec<Ty>,
 }
 
 /// The forwarding and folding pass, in program order
 struct Forward<'a> {
     consts: &'a HashMap<&'a str, Expr>,
     info: &'a Info,
-    /// Each local's type
-    tys: &'a [Ty],
     /// What a read of each forwarded local becomes: a literal or another local
     subst: HashMap<u32, Expr>,
 }
@@ -274,10 +263,12 @@ impl Forward<'_> {
             Stmt::Let { local, init } => {
                 self.expr(init);
                 let k = local.0 as usize;
-                if self.info.fixed[k] && init.ty == self.tys[k] {
+                if self.info.bindings[k] == Binding::Fixed && init.ty == self.info.tys[k] {
                     let fwd = match &init.kind {
                         ExprKind::Int(_) | ExprKind::Bool(_) => true,
-                        ExprKind::Local(b) => self.info.fixed[b.0 as usize] && b.0 as usize != k,
+                        ExprKind::Local(b) => {
+                            self.info.bindings[b.0 as usize] == Binding::Fixed && b.0 as usize != k
+                        }
                         _ => false,
                     };
                     if fwd {
@@ -520,42 +511,33 @@ fn droppable(e: &Expr) -> bool {
         | ExprKind::Arena(..)
         | ExprKind::Sink(_)
         | ExprKind::Block { .. } => true,
-        ExprKind::Binary(BinOp::Div | BinOp::Rem, a, d) => !safe_divisor(a, d),
+        ExprKind::Binary(BinOp::Div | BinOp::Rem, a, d) => !safe_divisor(d, a.ty.int()),
         ExprKind::Intrinsic(Intrinsic::DivEuclid | Intrinsic::RemEuclid, xs) => {
-            !matches!(xs.as_slice(), [a, d] if safe_divisor(a, d))
+            !matches!(xs.as_slice(), [a, d] if safe_divisor(d, a.ty.int()))
         }
         ExprKind::Index(a, i) => !index_in_bounds(a, i),
         _ => false,
     })
 }
 
-/// Whether `a / d` cannot panic: `d` a literal neither 0 nor, for a signed type, -1
-fn safe_divisor(a: &Expr, d: &Expr) -> bool {
-    match (&d.kind, a.ty.int()) {
-        (ExprKind::Int(v), Some(i)) => *v != 0 && !(i.signed() && *v == -1),
-        _ => false,
-    }
-}
-
 /// How many times each local is read: as a value, or as the root of a place a reference or a
 /// call argument names
 fn reads(f: &Func) -> Vec<u32> {
     let mut n = vec![0u32; f.locals.len()];
-    on_exprs(&f.body, |e| match &e.kind {
-        ExprKind::Local(l) => n[l.0 as usize] += 1,
-        ExprKind::Call { args, .. } => {
-            for a in args {
-                if let Arg::Place(p) = a {
-                    n[p.root().0 as usize] += 1;
-                }
+    Node::Block(&f.body).visit(Walk::All, |node| {
+        let local = match node {
+            Node::Expr(Expr {
+                kind: ExprKind::Local(l),
+                ..
+            }) => *l,
+            Node::Place(p, Access::MutableBorrow | Access::Shared | Access::Argument { .. }) => {
+                p.root()
             }
-        }
-        _ => {}
-    });
-    on_stmts(&f.body, |s| {
-        if let Stmt::LetRef { place, .. } = s {
-            n[place.root().0 as usize] += 1;
-        }
+            Node::Block(_) | Node::Stmt(_) | Node::Expr(_) | Node::Place(_, Access::Assign) => {
+                return;
+            }
+        };
+        n[local.0 as usize] += 1;
     });
     n
 }
@@ -563,13 +545,15 @@ fn reads(f: &Func) -> Vec<u32> {
 /// Removes `let`s and assignments of owned locals nothing reads, whose values (and indices)
 /// can be skipped, expression statements that can be, and code after a jump
 fn sweep(b: &mut Block, info: &Info, reads: &[u32]) {
-    let dead = |l: Local| info.owned[l.0 as usize] && reads[l.0 as usize] == 0;
+    let dead = |l: Local| info.bindings[l.0 as usize].owned() && reads[l.0 as usize] == 0;
     b.stmts.truncate(reachable_stmts(b).len());
     b.stmts.retain_mut(|s| {
         match s {
             // only a local nothing else writes, so no assignment is left without its `let`
             Stmt::Let { local, init }
-                if info.fixed[local.0 as usize] && dead(*local) && droppable(init) =>
+                if info.bindings[local.0 as usize] == Binding::Fixed
+                    && dead(*local)
+                    && droppable(init) =>
             {
                 return false;
             }
@@ -687,121 +671,6 @@ fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
     }
 }
 
-/// What a traversal does at each statement and each expression
-trait Visit {
-    fn stmt(&mut self, _: &Stmt) {}
-    fn expr(&mut self, _: &Expr) {}
-}
-
-/// A traversal from two closures
-struct Fns<S, E>(S, E);
-
-impl<S: FnMut(&Stmt), E: FnMut(&Expr)> Visit for Fns<S, E> {
-    fn stmt(&mut self, s: &Stmt) {
-        (self.0)(s)
-    }
-    fn expr(&mut self, e: &Expr) {
-        (self.1)(e)
-    }
-}
-
-fn on_stmts(b: &Block, f: impl FnMut(&Stmt)) {
-    visit_block(b, &mut Fns(f, |_: &Expr| {}));
-}
-
-pub(crate) fn on_exprs(b: &Block, f: impl FnMut(&Expr)) {
-    visit_block(b, &mut Fns(|_: &Stmt| {}, f));
-}
-
-/// Visits every statement and expression in `b`, at every depth: nested statements, the
-/// statements of expression blocks and the index expressions of places
-fn visit_block(b: &Block, v: &mut impl Visit) {
-    for s in &b.stmts {
-        visit_stmt(s, v, visit_block);
-    }
-}
-
-fn visit_stmt<V: Visit>(s: &Stmt, v: &mut V, child: fn(&Block, &mut V)) {
-    v.stmt(s);
-    match s {
-        Stmt::Let { init: e, .. } | Stmt::Expr(e) => visit_expr(e, v),
-        Stmt::Assign { place, value } => {
-            visit_place(place, v);
-            visit_expr(value, v);
-        }
-        Stmt::LetRef { place, .. } => visit_place(place, v),
-        Stmt::If { cond, then, els } => {
-            visit_expr(cond, v);
-            child(then, v);
-            if let Some(e) = els {
-                child(e, v);
-            }
-        }
-        Stmt::While { cond, body } => {
-            visit_expr(cond, v);
-            child(body, v);
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => child(body, v),
-        Stmt::Return(e) | Stmt::Exit { value: e, .. } => {
-            if let Some(e) = e {
-                visit_expr(e, v);
-            }
-        }
-        Stmt::Break | Stmt::Continue => {}
-        Stmt::Switch { scrutinee, arms } => {
-            visit_expr(scrutinee, v);
-            for a in arms {
-                child(&a.body, v);
-            }
-        }
-    }
-}
-
-fn visit_place(p: &Place, v: &mut impl Visit) {
-    match p {
-        Place::Local(_) => {}
-        Place::Index(b, i) => {
-            visit_place(b, v);
-            visit_expr(i, v);
-        }
-        Place::Field(b, _) => visit_place(b, v),
-    }
-}
-
-fn visit_expr(e: &Expr, v: &mut impl Visit) {
-    v.expr(e);
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Local(_) | ExprKind::Const(_) => {}
-        ExprKind::Sink(s) => s.operands().into_iter().for_each(|x| visit_expr(x, v)),
-        ExprKind::Block { body, .. } => visit_block(body, v),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            visit_expr(x, v)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            visit_expr(a, v);
-            visit_expr(b, v);
-        }
-        ExprKind::Select(c, a, b) => {
-            visit_expr(c, v);
-            visit_expr(a, v);
-            visit_expr(b, v);
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| visit_expr(x, v)),
-        ExprKind::Call { args, .. } => {
-            for a in args {
-                match a {
-                    Arg::Value(x) => visit_expr(x, v),
-                    Arg::Place(p) => visit_place(p, v),
-                }
-            }
-        }
-    }
-}
-
 /// Count all expression and statement nodes, including nested blocks and place indices
 pub fn node_counts(m: &Module) -> (usize, usize) {
     let (mut exprs, mut stmts) = (0usize, 0usize);
@@ -812,24 +681,27 @@ pub fn node_counts(m: &Module) -> (usize, usize) {
         .into_iter()
         .flat_map(|t| &t.funcs);
     for f in m.all_funcs().chain(decoders) {
-        visit_block(
-            &f.body,
-            &mut Fns(|_: &Stmt| stmts += 1, |_: &Expr| exprs += 1),
-        );
+        Node::Block(&f.body).visit(Walk::All, |n| match n {
+            Node::Expr(_) => exprs += 1,
+            Node::Stmt(_) => stmts += 1,
+            Node::Block(_) | Node::Place(..) => {}
+        });
     }
     (exprs, stmts)
 }
 
 /// Child blocks paid as they were built. Expression blocks can be copied, so each use pays again
 pub(crate) fn statement_cost(s: &Stmt) -> u64 {
-    let (mut exprs, mut stmts) = (0u64, 0u64);
-    visit_stmt(
-        s,
-        &mut Fns(
-            |_: &Stmt| stmts = stmts.saturating_add(1),
-            |_: &Expr| exprs = exprs.saturating_add(1),
-        ),
-        |_, _| {},
-    );
-    exprs.saturating_add(stmts)
+    let mut cost = 1u64;
+    let Ok(()) = Node::Stmt(s).children(Walk::All, |child| {
+        if !matches!(child, Node::Block(_)) {
+            child.visit(Walk::All, |n| {
+                if matches!(n, Node::Stmt(_) | Node::Expr(_)) {
+                    cost = cost.saturating_add(1);
+                }
+            });
+        }
+        Ok::<_, std::convert::Infallible>(())
+    });
+    cost
 }

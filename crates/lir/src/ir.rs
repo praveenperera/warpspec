@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::build::visit_reachable;
+use crate::walk::{Node, Walk};
 
 /// An integer type
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1004,32 +1004,7 @@ impl Expr {
 
     /// Whether `f` holds for it or any expression inside it, a block's statements aside
     pub(crate) fn any(&self, f: &impl Fn(&Expr) -> bool) -> bool {
-        if f(self) {
-            return true;
-        }
-        match &self.kind {
-            ExprKind::Int(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Local(_)
-            | ExprKind::Const(_)
-            | ExprKind::Block { .. } => false,
-            ExprKind::Sink(s) => s.operands().into_iter().any(|x| x.any(f)),
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => x.any(f),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => a.any(f) || b.any(f),
-            ExprKind::Select(c, a, b) => c.any(f) || a.any(f) || b.any(f),
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().any(|x| x.any(f)),
-            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-                Arg::Value(x) => x.any(f),
-                Arg::Place(p) => p.any(f),
-            }),
-        }
+        Node::Expr(self).any(Walk::Operands, |node| matches!(node, Node::Expr(e) if f(e)))
     }
 }
 
@@ -1047,11 +1022,8 @@ impl Func {
 impl Place {
     /// Whether `f` holds for any of its index expressions
     pub(crate) fn any(&self, f: &impl Fn(&Expr) -> bool) -> bool {
-        match self {
-            Place::Local(_) => false,
-            Place::Index(b, i) => b.any(f) || i.any(f),
-            Place::Field(b, _) => b.any(f),
-        }
+        self.indices(&mut |i| if i.any(f) { Err(()) } else { Ok(()) })
+            .is_err()
     }
 
     /// The local it lies in
@@ -1531,7 +1503,7 @@ impl Func {
                 bits = bits.max(local.ty.widest_int());
             }
         }
-        visit_reachable(&self.body, &mut |e| bits = bits.max(e.ty.widest_int()));
+        Walk::Reachable.expressions(&self.body, |e| bits = bits.max(e.ty.widest_int()));
         bits
     }
 }

@@ -16,8 +16,8 @@ use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Module, Pass, Ty};
 use warpspec_lir::traced::{Event, TraceWalk};
 use warpspec_lir::{
-    ProbeModule, RunnerSource, RustOptions, VerifiedModule, emit_runner, emit_rust, emit_rust_with,
-    verify, verify_probe,
+    ProbeModule, PrunedTraceMode, RunnerSource, RustOptions, VerifiedModule, emit_runner,
+    emit_rust, emit_rust_with, verify, verify_probe,
 };
 
 /// `m` verified, as the emitter takes it
@@ -256,7 +256,7 @@ fn every_checked_in_model_emits_warning_free_rust() {
                     };
                     let opts = RustOptions {
                         // Some checked-in pruned models have trace decoders outside the subset.
-                        emit_pruned_trace: matches!(m.pruned_trace, Some(Ok(_))),
+                        pruned_trace: match m.pruned_trace {Some(Ok(_))=>PrunedTraceMode::Inline,None|Some(Err(_))=>PrunedTraceMode::Omit},
                         ..RustOptions::default()
                     };
                     let emitted = match emit_rust_with(&m, &opts) {
@@ -393,7 +393,7 @@ fn main() {
             &m,
             &RustOptions {
                 crate_attrs: false,
-                emit_pruned_trace: false,
+                pruned_trace: PrunedTraceMode::Omit,
                 ..RustOptions::default()
             },
         )
@@ -1736,6 +1736,25 @@ fn emitted_rust_pruned_round_trip() {
         let orig = module(name);
         let emitted_pt = emit_rust_with(&orig, &RustOptions::default()).expect("emit with trace");
         assert!(emitted_pt.features.uses_pruned_trace, "{name}");
+        assert!(emitted_pt.pruned_trace.is_none());
+        for mode in [PrunedTraceMode::Detached, PrunedTraceMode::Omit] {
+            let result = emit_rust_with(
+                &orig,
+                &RustOptions {
+                    pruned_trace: mode,
+                    ..RustOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                result.features.uses_pruned_trace,
+                mode == PrunedTraceMode::Detached
+            );
+            assert_eq!(
+                result.pruned_trace.is_some(),
+                mode == PrunedTraceMode::Detached
+            );
+        }
 
         let rs_path = dir.join(format!("{name}_pt.rs"));
         let rlib_path = dir.join(format!("lib{name}_pt.rlib"));
@@ -2104,7 +2123,7 @@ fn main() {
             &m,
             &RustOptions {
                 crate_attrs: false,
-                emit_pruned_trace: false,
+                pruned_trace: PrunedTraceMode::Omit,
                 ..RustOptions::default()
             },
         )

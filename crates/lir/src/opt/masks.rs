@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::analysis::index_in_bounds;
 use crate::interp::{self, Value};
-use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Pass, Stmt, Ty, UnOp};
+use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Stmt, Ty, UnOp};
 
 /// Local lookups a field or a test is followed through, so a pathological chain cannot recurse
 /// without bound
@@ -141,7 +141,10 @@ impl Test {
 
 /// Rewrites `f`'s field comparisons and joins of tests as masked tests, in place
 pub(super) fn masked_tests(f: &mut Func) {
-    let stable = stable_locals(f);
+    let stable = super::Binding::of(f)
+        .into_iter()
+        .map(|binding| matches!(binding, super::Binding::Fixed | super::Binding::Shared))
+        .collect();
     let mut cx = Cx {
         stable,
         defs: HashMap::new(),
@@ -150,48 +153,6 @@ pub(super) fn masked_tests(f: &mut Func) {
     let mut body = std::mem::take(&mut f.body);
     cx.block(&mut body);
     f.body = body;
-}
-
-/// The locals a word may be read from anywhere they are in scope with one value: bound once
-/// and never written, by a `let`, a by-value parameter, or a shared reference parameter
-fn stable_locals(f: &Func) -> Vec<bool> {
-    let n = f.locals.len();
-    let mut defs = vec![0u32; n];
-    let mut written = vec![false; n];
-    for p in &f.params {
-        let k = p.local.0 as usize;
-        defs[k] += 1;
-        if p.pass == Pass::RefMut {
-            written[k] = true;
-        }
-    }
-    super::on_stmts(&f.body, |s| match s {
-        Stmt::Let { local, .. } => defs[local.0 as usize] += 1,
-        Stmt::LetRef {
-            local,
-            place,
-            mutable,
-        } => {
-            defs[local.0 as usize] += 1;
-            // a reference names another place, which this pass does not follow
-            written[local.0 as usize] = true;
-            if *mutable {
-                written[place.root().0 as usize] = true;
-            }
-        }
-        Stmt::Assign { place, .. } => written[place.root().0 as usize] = true,
-        _ => {}
-    });
-    super::on_exprs(&f.body, |e| {
-        if let ExprKind::Call { args, .. } = &e.kind {
-            for a in args {
-                if let crate::ir::Arg::Place(p) = a {
-                    written[p.root().0 as usize] = true;
-                }
-            }
-        }
-    });
-    (0..n).map(|k| defs[k] == 1 && !written[k]).collect()
 }
 
 struct Cx {

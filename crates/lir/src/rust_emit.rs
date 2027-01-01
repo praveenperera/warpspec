@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use crate::analysis::{index_below, safe_divisor};
 use crate::build::{
     const_val_matches_ty, func_has_sink_pruned, is_reserved_meta_item, is_rust_keyword,
-    is_valid_ident, reachable_stmts, validate_meta_consts, visit_reachable,
+    is_valid_ident, reachable_stmts, validate_meta_consts,
 };
 use crate::gpu::Blocker;
 use crate::ir::{
@@ -25,6 +25,7 @@ use crate::ir::{
     UnOp, VisitOp,
 };
 use crate::verify::{Purpose, Verified};
+use crate::walk::{Access, Node, Walk};
 
 #[cfg(feature = "runner")]
 mod decode;
@@ -42,6 +43,15 @@ const SINK_PARAM: &str = "ws_sink";
 /// Name of the visitor parameter in emitted pruned-state trace decoder functions.
 const VISIT_PARAM: &str = "ws_v";
 
+/// Where to emit the variable decoders for pruned states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrunedTraceMode {
+    Omit,
+    Inline,
+    /// Return the decoders for a runner that supplies its own trace module.
+    Detached,
+}
+
 /// Configuration controlling what surrounding module items [`emit_rust_with`] emits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustOptions {
@@ -55,12 +65,7 @@ pub struct RustOptions {
     /// Emit `pub mod live { ... }` when `Module::live` is [`Liveness::Lowered`], and refuse
     /// [`Liveness::Unsupported`] unless disabled for intentional safety-only emission.
     pub emit_live_module: bool,
-    /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
-    /// `Some(Err(..))` unless disabled.
-    pub emit_pruned_trace: bool,
-    /// With `emit_pruned_trace`, return the pruned trace decoders apart, in
-    /// [`EmittedRust::pruned_trace`], for a caller that writes the `trace` module around them
-    pub detach_pruned_trace: bool,
+    pub pruned_trace: PrunedTraceMode,
     /// Allow emitting a module carrying `Module::intern` seed/lazy/permutation data without
     /// serializing that arena initializer. Defaults to `false` so interned arena data is never
     /// silently dropped.
@@ -83,8 +88,7 @@ impl Default for RustOptions {
             emit_meta_consts: true,
             emit_sink_trait: true,
             emit_live_module: true,
-            emit_pruned_trace: true,
-            detach_pruned_trace: false,
+            pruned_trace: PrunedTraceMode::Inline,
             allow_omitted_intern: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
@@ -113,7 +117,7 @@ pub struct EmittedFeatures {
 pub struct EmittedRust {
     pub code: String,
     pub features: EmittedFeatures,
-    /// The pruned trace decoders, when [`RustOptions::detach_pruned_trace`] asked for them apart
+    /// The pruned trace decoders, when [`PrunedTraceMode::Detached`] asked for them apart
     pub pruned_trace: Option<PrunedDecoders>,
 }
 
@@ -404,39 +408,34 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         }
     }
 
-    // Emit pruned-state trace decoders if present and enabled; refuse silently dropping errors.
     let mut trace_out = String::new();
-    let mut detached = None;
-    if opts.emit_pruned_trace
-        && let Some(pt_res) = &m.pruned_trace
-    {
-        match pt_res {
-            Ok(pt) => {
-                features.uses_pruned_trace = true;
-                for f in &pt.funcs {
-                    features.widest_int = features.widest_int.max(f.widest_int());
-                }
-                let decoders = pruned_decoders(
-                    pt,
-                    &top_fn_passes,
-                    &const_names,
-                    &reserved_globals,
-                    opts,
-                    &mut features,
-                )?;
-                if opts.detach_pruned_trace {
-                    detached = Some(decoders);
-                } else {
-                    pruned_trace_module(&decoders, &mut trace_out);
-                }
-            }
-            Err(why) => {
-                return Err(format!(
-                    "cannot emit unsupported pruned trace decoders (set emit_pruned_trace=false to omit them): {why}"
-                ));
-            }
+    let decoders = |pt: &PrunedTrace, features: &mut EmittedFeatures| {
+        features.uses_pruned_trace = true;
+        for f in &pt.funcs {
+            features.widest_int = features.widest_int.max(f.widest_int());
         }
-    }
+        pruned_decoders(
+            pt,
+            &top_fn_passes,
+            &const_names,
+            &reserved_globals,
+            opts,
+            features,
+        )
+    };
+    let detached = match (opts.pruned_trace, &m.pruned_trace) {
+        (PrunedTraceMode::Omit, _) | (_, None) => None,
+        (PrunedTraceMode::Inline, Some(Ok(pt))) => {
+            pruned_trace_module(&decoders(pt, &mut features)?, &mut trace_out);
+            None
+        }
+        (PrunedTraceMode::Detached, Some(Ok(pt))) => Some(decoders(pt, &mut features)?),
+        (PrunedTraceMode::Inline | PrunedTraceMode::Detached, Some(Err(why))) => {
+            return Err(format!(
+                "cannot emit unsupported pruned trace decoders (use PrunedTraceMode::Omit to omit them): {why}"
+            ));
+        }
+    };
 
     // Assemble final output.
     let mut out = String::from("// emitted from warpspec-lir\n");
@@ -533,7 +532,7 @@ fn is_valid_module_path(path: &str) -> bool {
 
 fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
     let mut result = Ok(());
-    visit_reachable(b, &mut |e| {
+    Walk::Reachable.expressions(b, |e| {
         if let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
             && !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == expected)
             && result.is_ok()
@@ -549,7 +548,7 @@ fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
 
 fn find_sink_emit_words(b: &Block) -> Option<u64> {
     let mut words = None;
-    visit_reachable(b, &mut |e| {
+    Walk::Reachable.expressions(b, |e| {
         if words.is_none()
             && let ExprKind::Sink(SinkCall::Emit(s)) = &e.kind
         {
@@ -899,7 +898,7 @@ fn inline_policy(m: &Module) -> HashMap<&str, Inline> {
     /// The functions `f` calls
     fn callees(f: &Func) -> Vec<&str> {
         let mut out = Vec::new();
-        visit_reachable(&f.body, &mut |e: &Expr| {
+        Walk::Reachable.expressions(&f.body, |e: &Expr| {
             if let ExprKind::Call { func, .. } = &e.kind {
                 out.push(func.as_str());
             }
@@ -1432,6 +1431,7 @@ fn fmt_const_val(v: &ConstVal, t: &Ty) -> R<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BindingKind {
     Owned,
+    Mutable,
     Ref,
     RefMut,
 }
@@ -1533,8 +1533,6 @@ struct FnEmitter<'a> {
     kinds: Vec<BindingKind>,
     /// Target place of each `Stmt::LetRef` local for alias-aware borrow conflict detection.
     ref_aliases: HashMap<u32, Place>,
-    /// Whether each `Owned` local requires `mut`.
-    needs_mut: Vec<bool>,
     out: String,
     ind: usize,
     temp_counter: u32,
@@ -1598,15 +1596,31 @@ impl<'a> FnEmitter<'a> {
             };
         }
         let mut ref_aliases = HashMap::new();
-        collect_let_ref_kinds(&f.body, &mut kinds, &mut ref_aliases)?;
-
-        let mut needs_mut = vec![false; n];
-        collect_mutability(&f.body, fn_passes, &mut needs_mut);
-        for (idx, kind) in kinds.iter().enumerate() {
-            if *kind != BindingKind::Owned {
-                needs_mut[idx] = false;
+        Node::Block(&f.body).try_visit(Walk::Reachable, &mut |node| -> R<()> {
+            if let Node::Stmt(Stmt::LetRef {
+                local,
+                mutable,
+                place,
+            }) = node
+            {
+                let kind = kinds
+                    .get_mut(local.0 as usize)
+                    .ok_or_else(|| format!("unknown local {}", local.0))?;
+                *kind = if *mutable {
+                    BindingKind::RefMut
+                } else {
+                    BindingKind::Ref
+                };
+                ref_aliases.insert(local.0, place.clone());
             }
-        }
+            if let Node::Place(place, access) = node
+                && writes(access, fn_passes)
+                && let Some(kind @ BindingKind::Owned) = kinds.get_mut(place.root().0 as usize)
+            {
+                *kind = BindingKind::Mutable;
+            }
+            Ok(())
+        })?;
 
         Ok(Self {
             f,
@@ -1623,7 +1637,6 @@ impl<'a> FnEmitter<'a> {
             used_names: used,
             kinds,
             ref_aliases,
-            needs_mut,
             out: String::new(),
             ind: 1,
             temp_counter: 0,
@@ -1654,7 +1667,11 @@ impl<'a> FnEmitter<'a> {
             let ty = fmt_ty(&self.f.locals[idx].ty);
             let decl = match p.pass {
                 Pass::Value => {
-                    let m = if self.needs_mut[idx] { "mut " } else { "" };
+                    let m = if self.kinds[idx] == BindingKind::Mutable {
+                        "mut "
+                    } else {
+                        ""
+                    };
                     format!("{m}{name}: {ty}")
                 }
                 Pass::Ref => format!("{name}: &{ty}"),
@@ -1756,7 +1773,11 @@ impl<'a> FnEmitter<'a> {
                 let idx = local.0 as usize;
                 let name = self.local_name(*local)?.to_string();
                 let ty = fmt_ty(self.local_ty(*local)?);
-                let m = if self.needs_mut[idx] { "mut " } else { "" };
+                let m = if self.kinds[idx] == BindingKind::Mutable {
+                    "mut "
+                } else {
+                    ""
+                };
                 let val = self.expr(init)?;
                 self.line(&format!("let {m}{name}: {ty} = {val};"));
             }
@@ -1831,7 +1852,7 @@ impl<'a> FnEmitter<'a> {
                     && arms.iter().all(|a| {
                         !arm_without_exit(a, *label)
                             .iter()
-                            .any(|s| label_used_in_stmt(*label, s))
+                            .any(|s| label_used(*label, Node::Stmt(s)))
                     })
                 {
                     let stripped: Vec<Arm> = arms
@@ -1846,7 +1867,7 @@ impl<'a> FnEmitter<'a> {
                         .collect();
                     return self.switch(scrutinee, &stripped);
                 }
-                let open = if label_used_in_block(*label, body) {
+                let open = if label_used(*label, Node::Block(body)) {
                     format!("'l{}: {{", label.0)
                 } else {
                     "{".into()
@@ -1914,7 +1935,7 @@ impl<'a> FnEmitter<'a> {
             Place::Local(l) => {
                 let name = self.local_name(*l)?;
                 Ok(match self.local_kind(*l)? {
-                    BindingKind::Owned => name.to_string(),
+                    BindingKind::Owned | BindingKind::Mutable => name.to_string(),
                     BindingKind::Ref | BindingKind::RefMut => format!("*{name}"),
                 })
             }
@@ -1983,7 +2004,7 @@ impl<'a> FnEmitter<'a> {
             Place::Local(l) => {
                 let name = self.local_name(*l)?;
                 Ok(match (self.local_kind(*l)?, mutable) {
-                    (BindingKind::Owned, _) => format!("{prefix}{name}"),
+                    (BindingKind::Owned | BindingKind::Mutable, _) => format!("{prefix}{name}"),
                     (BindingKind::Ref, false) => name.to_string(),
                     (BindingKind::RefMut, false) => format!("&*{name}"),
                     (BindingKind::RefMut, true) => format!("&mut *{name}"),
@@ -2026,7 +2047,7 @@ impl<'a> FnEmitter<'a> {
             ExprKind::Local(l) => {
                 let name = self.local_name(*l)?;
                 match self.local_kind(*l)? {
-                    BindingKind::Owned => (name.to_string(), true),
+                    BindingKind::Owned | BindingKind::Mutable => (name.to_string(), true),
                     BindingKind::Ref | BindingKind::RefMut => (format!("*{name}"), false),
                 }
             }
@@ -2161,7 +2182,7 @@ impl<'a> FnEmitter<'a> {
                     SinkCall::ChecksPruned => "S::PRUNED".to_string(),
                     SinkCall::Emit(x) => {
                         let c = self.expr(x)?;
-                        if expr_may_have_effects(x) {
+                        if x.has_call() {
                             let t = self.fresh_temp("emit")?;
                             let ty = fmt_ty(&x.ty);
                             format!("{{ let {t}: {ty} = {c}; {sp}.emit(&{t}); }}")
@@ -2173,7 +2194,7 @@ impl<'a> FnEmitter<'a> {
                     // this call reports what that check found
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
-                        if expr_may_have_effects(x) {
+                        if x.has_call() {
                             let t = self.fresh_temp("pruned")?;
                             format!("{{ let {t}: u32 = {c}; {sp}.pruned({t}); }}")
                         } else {
@@ -2278,7 +2299,7 @@ impl<'a> FnEmitter<'a> {
                 let inner = std::mem::replace(&mut self.out, saved);
                 res?;
                 let pad = "    ".repeat(saved_ind);
-                let prefix = if label_used_in_block(*label, body) {
+                let prefix = if label_used(*label, Node::Block(body)) {
                     format!("'l{}: ", label.0)
                 } else {
                     String::new()
@@ -2364,7 +2385,7 @@ impl<'a> FnEmitter<'a> {
                 // `&lhs`, which holds a shared borrow of `lhs` while evaluating `rhs`. When `rhs`
                 // can mutate locals (via a block or call), bind `lhs` by value first so we match
                 // LIR's value-snapshot semantics without triggering E0506.
-                if op.is_cmp() && !l.ty.is_scalar() && expr_may_have_effects(r) {
+                if op.is_cmp() && !l.ty.is_scalar() && r.has_call() {
                     let tl = self.fresh_temp("cmp_l")?;
                     let tr = self.fresh_temp("cmp_r")?;
                     let ty = fmt_ty(&l.ty);
@@ -2597,69 +2618,58 @@ pub(crate) fn check_call_arg_borrows(
     fn_passes: &HashMap<&str, Vec<Pass>>,
     ref_aliases: &HashMap<u32, Place>,
 ) -> Result<(), (usize, &'static str)> {
-    let mut active_borrows: Vec<(&Place, bool)> = Vec::new();
+    let mut active = Vec::<Borrow<'_>>::new();
     for (idx, (arg, &pass)) in args.iter().zip(passes).enumerate() {
-        match (arg, pass) {
-            (Arg::Place(p), Pass::Ref | Pass::RefMut) => {
-                let is_mut = pass == Pass::RefMut;
-                for &(prev, prev_mut) in &active_borrows {
-                    if (is_mut || prev_mut) && places_conflict_in_rust(prev, p, ref_aliases) {
-                        return Err((
-                            idx,
-                            "overlapping borrows across call arguments violate non-aliasing rules",
-                        ));
+        for &borrow in &active {
+            let check = |e| borrow.check(Node::Expr(e), fn_passes, ref_aliases);
+            let reason = match (arg, pass) {
+                (Arg::Value(_), Pass::RefMut) => continue,
+                (Arg::Value(e), Pass::Value | Pass::Ref) => {
+                    if check(e).is_ok() {
+                        continue;
                     }
-                    if prev_mut && place_indices_conflict(p, prev, ref_aliases) {
-                        return Err((
-                            idx,
-                            "reading a mutably borrowed place inside a later argument index",
-                        ));
-                    }
-                    if !prev_mut && place_indices_mutably_borrow(p, prev, fn_passes, ref_aliases) {
-                        return Err((
-                            idx,
-                            "mutably borrowing a borrowed place inside a later argument index",
-                        ));
+                    match borrow {
+                        Borrow::Exclusive(_) => {
+                            "evaluating a place while mutably borrowed by an earlier argument"
+                        }
+                        Borrow::Shared(_) => {
+                            "mutably borrowing a place while borrowed by an earlier argument"
+                        }
                     }
                 }
-                active_borrows.push((p, is_mut));
-            }
-            (Arg::Place(p), Pass::Value) => {
-                for &(prev, prev_mut) in &active_borrows {
-                    if prev_mut
-                        && (places_conflict_in_rust(prev, p, ref_aliases)
-                            || place_indices_conflict(p, prev, ref_aliases))
-                    {
-                        return Err((
-                            idx,
-                            "reading a place while mutably borrowed by an earlier argument",
-                        ));
-                    }
-                    if !prev_mut && place_indices_mutably_borrow(p, prev, fn_passes, ref_aliases) {
-                        return Err((
-                            idx,
-                            "mutably borrowing a borrowed place inside a later argument index",
-                        ));
-                    }
-                }
-            }
-            (Arg::Value(x), Pass::Value | Pass::Ref) => {
-                for &(prev, prev_mut) in &active_borrows {
-                    if prev_mut && expr_reads_conflicting_place(x, prev, ref_aliases) {
-                        return Err((
-                            idx,
-                            "evaluating a place while mutably borrowed by an earlier argument",
-                        ));
-                    }
-                    if !prev_mut && expr_mutably_borrows_conflict(x, prev, fn_passes, ref_aliases) {
-                        return Err((
-                            idx,
-                            "mutably borrowing a place while borrowed by an earlier argument",
-                        ));
+                (Arg::Place(p), _) => {
+                    let exclusive = matches!(borrow, Borrow::Exclusive(_));
+                    if (exclusive || pass == Pass::RefMut) && borrow.conflicts(p, ref_aliases) {
+                        if pass == Pass::Value {
+                            "reading a place while mutably borrowed by an earlier argument"
+                        } else {
+                            "overlapping borrows across call arguments violate non-aliasing rules"
+                        }
+                    } else if p.indices(&mut |i| check(i)).is_err() {
+                        match borrow {
+                            Borrow::Exclusive(_) if pass == Pass::Value => {
+                                "reading a place while mutably borrowed by an earlier argument"
+                            }
+                            Borrow::Exclusive(_) => {
+                                "reading a mutably borrowed place inside a later argument index"
+                            }
+                            Borrow::Shared(_) => {
+                                "mutably borrowing a borrowed place inside a later argument index"
+                            }
+                        }
+                    } else {
+                        continue;
                     }
                 }
+            };
+            return Err((idx, reason));
+        }
+        if let Arg::Place(p) = arg {
+            match pass {
+                Pass::Ref => active.push(Borrow::Shared(p)),
+                Pass::RefMut => active.push(Borrow::Exclusive(p)),
+                Pass::Value => {}
             }
-            (Arg::Value(_), Pass::RefMut) => {}
         }
     }
     Ok(())
@@ -2728,14 +2738,14 @@ fn places_conflict_in_rust(a: &Place, b: &Place, aliases: &HashMap<u32, Place>) 
     false
 }
 
-fn place_indices_conflict(p: &Place, borrowed: &Place, aliases: &HashMap<u32, Place>) -> bool {
-    match p {
-        Place::Local(_) => false,
-        Place::Index(b, i) => {
-            place_indices_conflict(b, borrowed, aliases)
-                || expr_reads_conflicting_place(i, borrowed, aliases)
-        }
-        Place::Field(b, _) => place_indices_conflict(b, borrowed, aliases),
+fn writes(access: Access<'_>, passes: &HashMap<&str, Vec<Pass>>) -> bool {
+    match access {
+        Access::Assign | Access::MutableBorrow => true,
+        Access::Shared => false,
+        Access::Argument { function, index } => passes
+            .get(function)
+            .and_then(|ps| ps.get(index))
+            .is_none_or(|&pass| pass == Pass::RefMut),
     }
 }
 
@@ -2748,201 +2758,49 @@ fn try_expr_place(e: &Expr) -> Option<Place> {
     }
 }
 
-fn expr_reads_conflicting_place(e: &Expr, borrowed: &Place, aliases: &HashMap<u32, Place>) -> bool {
-    if let Some(p) = try_expr_place(e) {
-        return places_conflict_in_rust(borrowed, &p, aliases)
-            || place_indices_conflict(&p, borrowed, aliases);
-    }
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => false,
-        ExprKind::Sink(s) => s
-            .operands()
-            .into_iter()
-            .any(|x| expr_reads_conflicting_place(x, borrowed, aliases)),
-        ExprKind::Local(l) => places_conflict_in_rust(borrowed, &Place::Local(*l), aliases),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            expr_reads_conflicting_place(x, borrowed, aliases)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            expr_reads_conflicting_place(a, borrowed, aliases)
-                || expr_reads_conflicting_place(b, borrowed, aliases)
-        }
-        ExprKind::Select(c, a, b) => {
-            expr_reads_conflicting_place(c, borrowed, aliases)
-                || expr_reads_conflicting_place(a, borrowed, aliases)
-                || expr_reads_conflicting_place(b, borrowed, aliases)
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs
-            .iter()
-            .any(|x| expr_reads_conflicting_place(x, borrowed, aliases)),
-        ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-            Arg::Value(x) => expr_reads_conflicting_place(x, borrowed, aliases),
-            Arg::Place(p) => {
-                places_conflict_in_rust(borrowed, p, aliases)
-                    || place_indices_conflict(p, borrowed, aliases)
+#[derive(Clone, Copy)]
+enum Borrow<'a> {
+    Shared(&'a Place),
+    Exclusive(&'a Place),
+}
+
+impl Borrow<'_> {
+    fn conflicts(self, place: &Place, aliases: &HashMap<u32, Place>) -> bool {
+        match self {
+            Self::Shared(prev) | Self::Exclusive(prev) => {
+                places_conflict_in_rust(prev, place, aliases)
             }
-        }),
-        ExprKind::Block { body, .. } => block_reads_conflicting_place(body, borrowed, aliases),
+        }
     }
-}
 
-fn block_reads_conflicting_place(
-    b: &Block,
-    borrowed: &Place,
-    aliases: &HashMap<u32, Place>,
-) -> bool {
-    reachable_stmts(b).iter().any(|s| match s {
-        Stmt::Let { init: e, .. }
-        | Stmt::Expr(e)
-        | Stmt::Return(Some(e))
-        | Stmt::Exit { value: Some(e), .. } => expr_reads_conflicting_place(e, borrowed, aliases),
-        Stmt::Assign { place, value } => {
-            places_conflict_in_rust(borrowed, place, aliases)
-                || place_indices_conflict(place, borrowed, aliases)
-                || expr_reads_conflicting_place(value, borrowed, aliases)
-        }
-        Stmt::LetRef { place, .. } => {
-            places_conflict_in_rust(borrowed, place, aliases)
-                || place_indices_conflict(place, borrowed, aliases)
-        }
-        Stmt::If { cond, then, els } => {
-            expr_reads_conflicting_place(cond, borrowed, aliases)
-                || block_reads_conflicting_place(then, borrowed, aliases)
-                || els
-                    .as_ref()
-                    .is_some_and(|e| block_reads_conflicting_place(e, borrowed, aliases))
-        }
-        Stmt::While { cond, body } => {
-            expr_reads_conflicting_place(cond, borrowed, aliases)
-                || block_reads_conflicting_place(body, borrowed, aliases)
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            block_reads_conflicting_place(body, borrowed, aliases)
-        }
-        Stmt::Switch { scrutinee, arms } => {
-            expr_reads_conflicting_place(scrutinee, borrowed, aliases)
-                || arms
-                    .iter()
-                    .any(|a| block_reads_conflicting_place(&a.body, borrowed, aliases))
-        }
-        Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => false,
-    })
-}
-
-fn expr_mutably_borrows_conflict(
-    e: &Expr,
-    borrowed: &Place,
-    fn_passes: &HashMap<&str, Vec<Pass>>,
-    aliases: &HashMap<u32, Place>,
-) -> bool {
-    match &e.kind {
-        ExprKind::Call { func, args, .. } => {
-            let passes = fn_passes.get(func.as_str());
-            args.iter().enumerate().any(|(k, a)| match a {
-                Arg::Value(x) => expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases),
-                Arg::Place(p) => {
-                    let is_mut = passes
-                        .and_then(|ps| ps.get(k))
-                        .is_none_or(|&pass| pass == Pass::RefMut);
-                    (is_mut && places_conflict_in_rust(borrowed, p, aliases))
-                        || place_indices_mutably_borrow(p, borrowed, fn_passes, aliases)
+    fn check(
+        self,
+        node: Node<'_>,
+        passes: &HashMap<&str, Vec<Pass>>,
+        aliases: &HashMap<u32, Place>,
+    ) -> Result<(), ()> {
+        match node {
+            Node::Expr(e) => {
+                if let Self::Exclusive(_) = self
+                    && let Some(p) = try_expr_place(e)
+                {
+                    if self.conflicts(&p, aliases) {
+                        return Err(());
+                    }
+                    return p.indices(&mut |i| self.check(Node::Expr(i), passes, aliases));
                 }
-            })
+            }
+            Node::Place(p, access) => {
+                if (matches!(self, Self::Exclusive(_)) || writes(access, passes))
+                    && self.conflicts(p, aliases)
+                {
+                    return Err(());
+                }
+            }
+            Node::Stmt(_) | Node::Block(_) => {}
         }
-        ExprKind::Block { body, .. } => {
-            block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
-        }
-        ExprKind::Sink(s) => s
-            .operands()
-            .into_iter()
-            .any(|x| expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            expr_mutably_borrows_conflict(a, borrowed, fn_passes, aliases)
-                || expr_mutably_borrows_conflict(b, borrowed, fn_passes, aliases)
-        }
-        ExprKind::Select(c, a, b) => {
-            expr_mutably_borrows_conflict(c, borrowed, fn_passes, aliases)
-                || expr_mutably_borrows_conflict(a, borrowed, fn_passes, aliases)
-                || expr_mutably_borrows_conflict(b, borrowed, fn_passes, aliases)
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs
-            .iter()
-            .any(|x| expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)),
-        _ => false,
+        node.children(Walk::Reachable, |child| self.check(child, passes, aliases))
     }
-}
-
-fn place_indices_mutably_borrow(
-    p: &Place,
-    borrowed: &Place,
-    fn_passes: &HashMap<&str, Vec<Pass>>,
-    aliases: &HashMap<u32, Place>,
-) -> bool {
-    match p {
-        Place::Local(_) => false,
-        Place::Index(b, i) => {
-            place_indices_mutably_borrow(b, borrowed, fn_passes, aliases)
-                || expr_mutably_borrows_conflict(i, borrowed, fn_passes, aliases)
-        }
-        Place::Field(b, _) => place_indices_mutably_borrow(b, borrowed, fn_passes, aliases),
-    }
-}
-
-fn block_mutably_borrows_conflict(
-    b: &Block,
-    borrowed: &Place,
-    fn_passes: &HashMap<&str, Vec<Pass>>,
-    aliases: &HashMap<u32, Place>,
-) -> bool {
-    reachable_stmts(b).iter().any(|s| match s {
-        Stmt::Assign { place, value } => {
-            places_conflict_in_rust(borrowed, place, aliases)
-                || place_indices_mutably_borrow(place, borrowed, fn_passes, aliases)
-                || expr_mutably_borrows_conflict(value, borrowed, fn_passes, aliases)
-        }
-        Stmt::LetRef { place, mutable, .. } => {
-            (*mutable && places_conflict_in_rust(borrowed, place, aliases))
-                || place_indices_mutably_borrow(place, borrowed, fn_passes, aliases)
-        }
-        Stmt::Let { init: e, .. }
-        | Stmt::Expr(e)
-        | Stmt::Return(Some(e))
-        | Stmt::Exit { value: Some(e), .. } => {
-            expr_mutably_borrows_conflict(e, borrowed, fn_passes, aliases)
-        }
-        Stmt::If { cond, then, els } => {
-            expr_mutably_borrows_conflict(cond, borrowed, fn_passes, aliases)
-                || block_mutably_borrows_conflict(then, borrowed, fn_passes, aliases)
-                || els.as_ref().is_some_and(|e| {
-                    block_mutably_borrows_conflict(e, borrowed, fn_passes, aliases)
-                })
-        }
-        Stmt::While { cond, body } => {
-            expr_mutably_borrows_conflict(cond, borrowed, fn_passes, aliases)
-                || block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
-        }
-        Stmt::Switch { scrutinee, arms } => {
-            expr_mutably_borrows_conflict(scrutinee, borrowed, fn_passes, aliases)
-                || arms
-                    .iter()
-                    .any(|a| block_mutably_borrows_conflict(&a.body, borrowed, fn_passes, aliases))
-        }
-        Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => false,
-    })
 }
 
 fn sanitize_ident(name: &str) -> String {
@@ -2975,117 +2833,6 @@ fn sanitize_ident(name: &str) -> String {
     }
 }
 
-fn collect_let_ref_kinds(
-    b: &Block,
-    kinds: &mut [BindingKind],
-    aliases: &mut HashMap<u32, Place>,
-) -> R<()> {
-    for s in reachable_stmts(b) {
-        match s {
-            Stmt::LetRef {
-                local,
-                mutable,
-                place,
-            } => {
-                let idx = local.0 as usize;
-                let slot = kinds
-                    .get_mut(idx)
-                    .ok_or_else(|| format!("unknown local {}", local.0))?;
-                *slot = if *mutable {
-                    BindingKind::RefMut
-                } else {
-                    BindingKind::Ref
-                };
-                aliases.insert(local.0, place.clone());
-                collect_let_ref_place(place, kinds, aliases)?;
-            }
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => collect_let_ref_expr(e, kinds, aliases)?,
-            Stmt::Assign { place, value } => {
-                collect_let_ref_place(place, kinds, aliases)?;
-                collect_let_ref_expr(value, kinds, aliases)?;
-            }
-            Stmt::If { cond, then, els } => {
-                collect_let_ref_expr(cond, kinds, aliases)?;
-                collect_let_ref_kinds(then, kinds, aliases)?;
-                if let Some(e) = els {
-                    collect_let_ref_kinds(e, kinds, aliases)?;
-                }
-            }
-            Stmt::While { cond, body } => {
-                collect_let_ref_expr(cond, kinds, aliases)?;
-                collect_let_ref_kinds(body, kinds, aliases)?;
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                collect_let_ref_kinds(body, kinds, aliases)?;
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                collect_let_ref_expr(scrutinee, kinds, aliases)?;
-                for a in arms {
-                    collect_let_ref_kinds(&a.body, kinds, aliases)?;
-                }
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-    Ok(())
-}
-
-fn collect_let_ref_place(
-    p: &Place,
-    kinds: &mut [BindingKind],
-    aliases: &mut HashMap<u32, Place>,
-) -> R<()> {
-    match p {
-        Place::Local(_) => Ok(()),
-        Place::Index(b, i) => {
-            collect_let_ref_place(b, kinds, aliases)?;
-            collect_let_ref_expr(i, kinds, aliases)
-        }
-        Place::Field(b, _) => collect_let_ref_place(b, kinds, aliases),
-    }
-}
-
-fn collect_let_ref_expr(
-    e: &Expr,
-    kinds: &mut [BindingKind],
-    aliases: &mut HashMap<u32, Place>,
-) -> R<()> {
-    match &e.kind {
-        ExprKind::Block { body, .. } => collect_let_ref_kinds(body, kinds, aliases),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            collect_let_ref_expr(x, kinds, aliases)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            collect_let_ref_expr(a, kinds, aliases)?;
-            collect_let_ref_expr(b, kinds, aliases)
-        }
-        ExprKind::Select(c, a, b) => {
-            collect_let_ref_expr(c, kinds, aliases)?;
-            collect_let_ref_expr(a, kinds, aliases)?;
-            collect_let_ref_expr(b, kinds, aliases)
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs
-            .iter()
-            .try_for_each(|x| collect_let_ref_expr(x, kinds, aliases)),
-        ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
-            Arg::Value(x) => collect_let_ref_expr(x, kinds, aliases),
-            Arg::Place(p) => collect_let_ref_place(p, kinds, aliases),
-        }),
-        ExprKind::Sink(s) => s
-            .operands()
-            .into_iter()
-            .try_for_each(|x| collect_let_ref_expr(x, kinds, aliases)),
-        _ => Ok(()),
-    }
-}
-
 /// A trailing unit exit from a switch arm is implicit in a Rust match
 fn arm_without_exit(arm: &Arm, label: Label) -> &[Stmt] {
     match reachable_stmts(&arm.body) {
@@ -3100,220 +2847,16 @@ fn arm_without_exit(arm: &Arm, label: Label) -> &[Stmt] {
     }
 }
 
-fn collect_mutability(b: &Block, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
-    for s in reachable_stmts(b) {
-        match s {
-            Stmt::Assign { place, value } => {
-                if let Some(m) = needs_mut.get_mut(place.root().0 as usize) {
-                    *m = true;
-                }
-                collect_mut_place(place, fn_passes, needs_mut);
-                collect_mut_expr(value, fn_passes, needs_mut);
-            }
-            Stmt::LetRef { place, mutable, .. } => {
-                if *mutable && let Some(m) = needs_mut.get_mut(place.root().0 as usize) {
-                    *m = true;
-                }
-                collect_mut_place(place, fn_passes, needs_mut);
-            }
-            Stmt::Let { init: e, .. }
-            | Stmt::Expr(e)
-            | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => collect_mut_expr(e, fn_passes, needs_mut),
-            Stmt::If { cond, then, els } => {
-                collect_mut_expr(cond, fn_passes, needs_mut);
-                collect_mutability(then, fn_passes, needs_mut);
-                if let Some(e) = els {
-                    collect_mutability(e, fn_passes, needs_mut);
-                }
-            }
-            Stmt::While { cond, body } => {
-                collect_mut_expr(cond, fn_passes, needs_mut);
-                collect_mutability(body, fn_passes, needs_mut);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                collect_mutability(body, fn_passes, needs_mut);
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                collect_mut_expr(scrutinee, fn_passes, needs_mut);
-                for a in arms {
-                    collect_mutability(&a.body, fn_passes, needs_mut);
-                }
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-}
-
-fn collect_mut_place(p: &Place, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
-    match p {
-        Place::Local(_) => {}
-        Place::Index(b, i) => {
-            collect_mut_place(b, fn_passes, needs_mut);
-            collect_mut_expr(i, fn_passes, needs_mut);
-        }
-        Place::Field(b, _) => collect_mut_place(b, fn_passes, needs_mut),
-    }
-}
-
-fn collect_mut_expr(e: &Expr, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
-    match &e.kind {
-        ExprKind::Block { body, .. } => collect_mutability(body, fn_passes, needs_mut),
-        ExprKind::Call { func, args, .. } => {
-            let passes = fn_passes.get(func.as_str());
-            for (k, arg) in args.iter().enumerate() {
-                match arg {
-                    Arg::Value(x) => collect_mut_expr(x, fn_passes, needs_mut),
-                    Arg::Place(p) => {
-                        let pass = passes
-                            .and_then(|ps| ps.get(k))
-                            .copied()
-                            .unwrap_or(Pass::RefMut);
-                        if pass == Pass::RefMut
-                            && let Some(m) = needs_mut.get_mut(p.root().0 as usize)
-                        {
-                            *m = true;
-                        }
-                        collect_mut_place(p, fn_passes, needs_mut);
-                    }
-                }
-            }
-        }
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            collect_mut_expr(x, fn_passes, needs_mut);
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            collect_mut_expr(a, fn_passes, needs_mut);
-            collect_mut_expr(b, fn_passes, needs_mut);
-        }
-        ExprKind::Select(c, a, b) => {
-            collect_mut_expr(c, fn_passes, needs_mut);
-            collect_mut_expr(a, fn_passes, needs_mut);
-            collect_mut_expr(b, fn_passes, needs_mut);
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => {
-            for x in xs {
-                collect_mut_expr(x, fn_passes, needs_mut);
-            }
-        }
-        ExprKind::Sink(s) => {
-            for x in s.operands() {
-                collect_mut_expr(x, fn_passes, needs_mut);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn label_used_in_block(label: Label, b: &Block) -> bool {
-    reachable_stmts(b)
-        .iter()
-        .any(|s| label_used_in_stmt(label, s))
-}
-
-fn label_used_in_stmt(label: Label, s: &Stmt) -> bool {
-    match s {
-        Stmt::Exit { label: l, value } => {
-            *l == label || value.as_ref().is_some_and(|e| label_used_in_expr(label, e))
-        }
-        Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
-            label_used_in_expr(label, e)
-        }
-        Stmt::Assign { place, value } => {
-            label_used_in_place(label, place) || label_used_in_expr(label, value)
-        }
-        Stmt::LetRef { place, .. } => label_used_in_place(label, place),
-        Stmt::If { cond, then, els } => {
-            label_used_in_expr(label, cond)
-                || label_used_in_block(label, then)
-                || els.as_ref().is_some_and(|e| label_used_in_block(label, e))
-        }
-        Stmt::While { cond, body } => {
-            label_used_in_expr(label, cond) || label_used_in_block(label, body)
-        }
-        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            label_used_in_block(label, body)
-        }
-        Stmt::Switch { scrutinee, arms } => {
-            label_used_in_expr(label, scrutinee)
-                || arms.iter().any(|a| label_used_in_block(label, &a.body))
-        }
-        Stmt::Break | Stmt::Continue | Stmt::Return(None) => false,
-    }
-}
-
-fn label_used_in_place(label: Label, p: &Place) -> bool {
-    match p {
-        Place::Local(_) => false,
-        Place::Index(b, i) => label_used_in_place(label, b) || label_used_in_expr(label, i),
-        Place::Field(b, _) => label_used_in_place(label, b),
-    }
-}
-
-fn label_used_in_expr(label: Label, e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Block { body, .. } => label_used_in_block(label, body),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            label_used_in_expr(label, x)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            label_used_in_expr(label, a) || label_used_in_expr(label, b)
-        }
-        ExprKind::Select(c, a, b) => {
-            label_used_in_expr(label, c)
-                || label_used_in_expr(label, a)
-                || label_used_in_expr(label, b)
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().any(|x| label_used_in_expr(label, x)),
-        ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-            Arg::Value(x) => label_used_in_expr(label, x),
-            Arg::Place(p) => label_used_in_place(label, p),
-        }),
-        ExprKind::Sink(s) => s
-            .operands()
-            .into_iter()
-            .any(|x| label_used_in_expr(label, x)),
-        _ => false,
-    }
+fn label_used(label: Label, node: Node<'_>) -> bool {
+    node.any(
+        Walk::Reachable,
+        |n| matches!(n, Node::Stmt(Stmt::Exit {label:l,..}) if *l == label),
+    )
 }
 
 fn func_uses_visit_handle(f: &Func) -> bool {
-    let mut found = false;
-    visit_reachable(&f.body, &mut |e| {
-        found |= matches!(e.kind, ExprKind::Host(HostFn::VisitHandle, _));
-    });
-    found
-}
-
-/// Whether evaluating `e` can mutate locals or invoke side effects (via an expression block,
-/// function call, host/arena call, or sink call).
-fn expr_may_have_effects(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Block { .. }
-        | ExprKind::Call { .. }
-        | ExprKind::Host(_, _)
-        | ExprKind::Arena(_, _)
-        | ExprKind::Sink(_) => true,
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            expr_may_have_effects(x)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            expr_may_have_effects(a) || expr_may_have_effects(b)
-        }
-        ExprKind::Select(c, a, b) => {
-            expr_may_have_effects(c) || expr_may_have_effects(a) || expr_may_have_effects(b)
-        }
-        ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-            xs.iter().any(expr_may_have_effects)
-        }
-        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Local(_) | ExprKind::Const(_) => false,
-    }
+    Node::Block(&f.body).any(
+        Walk::Reachable,
+        |n| matches!(n, Node::Expr(e) if matches!(e.kind, ExprKind::Host(HostFn::VisitHandle, _))),
+    )
 }
