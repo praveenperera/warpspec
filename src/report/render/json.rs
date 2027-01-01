@@ -240,7 +240,6 @@ pub(super) fn alias_warnings(alias: &AliasedTrace) -> Vec<String> {
 
 fn error(v: &Verdict, message: &str) -> Value {
     use warpspec_interp::{CheckError, NextCause};
-    use warpspec_trace::gen_meta::IntError;
     use warpspec_value::ArithmeticFault;
     let mut e = json!({"invariant":null,"message":message,"hint":null});
     let kind = match v {
@@ -291,7 +290,7 @@ fn error(v: &Verdict, message: &str) -> Value {
             e["action"] = json!(action);
             if let CheckError::Raised(TlcError::Overflow(detail)) = message {
                 e["site"] = json!("next");
-                if let Some(IntError::Overflow { computing }) = IntError::parse(detail) {
+                if let Some(computing) = warpspec_trace::int_error::overflowed_operation(detail) {
                     e["computing"] = json!(computing);
                 }
             }

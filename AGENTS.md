@@ -123,7 +123,7 @@ Classify every TLC difference before changing code or test expectations:
 - Assert the required verdict, exit code, counts and witness validity, not just "no error".
   Require an exact witness where the supported execution order determines it; accept any
   valid witness for a documented arbitrary tie.
-- Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
+- Assert typed metadata (such as `CoreProgram.sites` and the LIR `Meta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
   gates, `actionlint` for workflow changes, touched crate `--lib` suites, and affected
