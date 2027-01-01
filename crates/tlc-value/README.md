@@ -19,6 +19,45 @@ compiles links only the core, through `warpspec-intern`.
   `ResourceStop`, such as a full table or the time limit. Only a `TlcError` may
   be caught as TLC's fault. A refusal or a stop never becomes a verdict.
 
+## Source map
+
+Start from the facade (`src/val.rs`, `src/formats.rs`), which lists its modules and holds
+every public path.
+
+| To change | Read |
+|---|---|
+| The forms a value has, and how each is built | `src/val.rs` |
+| `=` and `<` as TLC's objects answer them | `src/val/compare.rs` |
+| Equality, order and hashing of states and keys | `src/val/identity.rs` |
+| `\in` and `\subseteq` | `src/val/member.rs` |
+| The order `elements()` walks a set in | `src/val/iterate.rs`, `src/val/first.rs` |
+| Listing a set or building a function | `src/val/convert.rs` |
+| Sets kept unlisted, and what their listing has come to | `src/val/lazy.rs` |
+| What TLC can tell about a set without listing it | `src/val/classify.rs` |
+| `Cardinality` and the size TLC counts | `src/val/size.rs` |
+| Sorting whose comparisons can fail | `src/val/sort.rs` |
+| `DOMAIN` and application | `src/val/graph.rs`, `src/function.rs` |
+| Time, memory and `-maxSetSize` limits | `src/val/budget.rs` |
+| Printed text and JSON of a value | `src/val/write.rs` |
+| Errors TLC defers until it prints or fingerprints | `src/val/report.rs` |
+| The source a fault picks up as it leaves a value | `src/val/receiver.rs` |
+| Functions and filters the evaluator owns | `src/val/closure.rs` |
+| When a list TLC holds as written becomes sorted | `src/order.rs` |
+| The class a call dispatches on | `src/runtime.rs` |
+| JSON, CSV, SVG, ChiSquare and `Print` layout | `src/formats.rs`, `src/formats/` |
+
+`src/order.rs` alone changes a list from written to normalized, and `src/val/lazy.rs` alone
+changes what a set's listing has come to. Other modules ask them.
+
+What a class does with a key or a set is `warpspec-value`'s `operation` table.
+`src/function.rs` applies it to a value: `Value::fcn_kind` names the class,
+`Value::key_refusal` gives the reason it rejects a key by kind, and `Value::select_slot`
+looks the key up. A tuple and a record raise their refusal inside `select_slot`. A function on
+an interval does not, because an evaluator may have built early a function TLC holds unbuilt,
+so the evaluator asks `key_refusal` itself.
+
+## Use
+
 Use one interner and evaluation budget for all values in a check.
 
 Use `Value::normalize_constant` before caching a definition. If a nested
@@ -57,7 +96,7 @@ update copies the current order and keeps its own normalization state.
   module fault has exit code 255. A refusal supplies no verdict.
 - `bags` evaluates Bags and FoldBag. `stdlib` supplies set, sequence, function,
   bitwise and vector clock operators. Callbacks receive arguments in TLC order.
-  `formats` handles JSON, CSV, SVG, ChiSquare and pretty printing.
+  `formats` handles JSON, CSV, SVG, ChiSquare and pretty printing, one module each.
   `tlc_ext` supplies fingerprints, model values, AssertError and ToTrace.
   The caller owns file access and the evaluation of expressions.
 

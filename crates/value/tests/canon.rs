@@ -582,6 +582,13 @@ fn except_declines_keys_whose_answer_depends_on_how_tlc_holds_the_function() {
             "[{f} EXCEPT ![{x}] = 2]: {got:?}"
         );
     }
+    // a typed model value compares with no key, so it fails on a function with those keys too
+    for f in [&tup, &rec] {
+        assert!(matches!(
+            ops::except::<_, OpError>(&t, f, &v.model("p_1"), &two),
+            Err(OpError::Tlc(OpFault::TypeMismatch { .. }))
+        ));
+    }
     // every form fails on a string key of a tuple, and none on an integer outside it
     assert!(matches!(
         ops::except::<_, OpError>(&t, &tup, &v.str("a"), &two),

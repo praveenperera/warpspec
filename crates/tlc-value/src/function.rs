@@ -20,36 +20,14 @@ use std::hash::{Hash, Hasher};
 
 use crate::order::{Order, Slots};
 use crate::{
-    Budget, Dom, Items, RecordForm, RuntimeClass, Value, cmp, eq, model_type, try_sort_by,
+    Budget, Dom, Items, Lazy, RecordForm, RuntimeClass, Value, cmp, eq, model_type, try_sort_by,
 };
+use warpspec_value::kind::Top;
+pub use warpspec_value::operation::{
+    DomainOrder, FcnKind, KeyRefusal, LINEAR_SEARCH_THRESHOLD, LookupStrategy,
+};
+use warpspec_value::operation::{DomainRead, Keys};
 use warpspec_value::{Fault, R};
-
-/// What is known about the order of a function graph's domain, independent of its layout
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DomainOrder {
-    /// TLC holds the domain normalized and the storage order was checked against TLC's
-    /// comparisons
-    Normalized,
-    /// TLC still holds the construction order, and normalizing it succeeds
-    Insertion,
-    /// Normalizing the construction order raises a deferred comparison error
-    Failed,
-    /// The keys came from a domain TLC normalized, but no comparison checked the layout
-    Unchecked,
-}
-
-/// The Java class that receives equality, comparison and conversion calls
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum FcnKind {
-    /// `TupleValue`: `toTuple()` always succeeds, `toRcd()` only when empty
-    Tuple,
-    /// `RecordValue`: `equals` and `compareTo` convert the other operand with `toRcd()` first
-    Record,
-    /// `FcnRcdValue` with an interval domain: `toRcd()` fails even when empty
-    IntervalFcn,
-    /// `FcnRcdValue` with an explicit key array
-    DomainFcn,
-}
 
 /// The receiver class of a function and the evidence about its domain order
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -88,75 +66,8 @@ impl FcnDomain {
         ints.sort_unstable();
         Self {
             tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
-            record: kind != FcnKind::IntervalFcn && all_strs,
+            record: kind.converts_to_record() && all_strs,
             ints: all_ints,
-        }
-    }
-}
-
-/// `FcnRcdValue.selectBinarySearch` searches linearly below this many keys
-pub const LINEAR_SEARCH_THRESHOLD: usize = 32;
-
-/// How `FcnRcdValue.select` visits a domain
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LookupStrategy {
-    /// `selectLinearSearch`: `domain[i].equals(arg)` in snapshot order until the first match
-    Linear,
-    /// `Arrays.binarySearch` with `domain[mid].compareTo(arg)`, then `domain[mid].equals(arg)`
-    Binary,
-}
-
-impl LookupStrategy {
-    /// The strategy TLC takes for `len` keys whose order is `order`: binary search only on a
-    /// normalized domain of at least [`LINEAR_SEARCH_THRESHOLD`] keys
-    pub fn of(len: usize, order: DomainOrder) -> Self {
-        match order {
-            DomainOrder::Normalized | DomainOrder::Unchecked if len >= LINEAR_SEARCH_THRESHOLD => {
-                Self::Binary
-            }
-            DomainOrder::Normalized
-            | DomainOrder::Unchecked
-            | DomainOrder::Insertion
-            | DomainOrder::Failed => Self::Linear,
-        }
-    }
-
-    /// The canonical index TLC's `select` finds `arg` at among `len` keys, `key(i)` giving the
-    /// key at canonical slot `i` and `snapshot` the canonical slots in iteration order
-    pub fn find<'k>(
-        self,
-        len: usize,
-        snapshot: Option<&[usize]>,
-        key: impl Fn(usize) -> Cow<'k, Value>,
-        arg: &Value,
-        b: Budget<'_>,
-    ) -> R<Option<usize>> {
-        match self {
-            Self::Linear => {
-                for i in 0..len {
-                    b.tick()?;
-                    let slot = snapshot.map_or(i, |s| s[i]);
-                    if eq(&key(slot), arg, b)? {
-                        return Ok(Some(slot));
-                    }
-                }
-                Ok(None)
-            }
-            Self::Binary => {
-                let (mut lo, mut hi) = (0, len);
-                while lo < hi {
-                    b.tick()?;
-                    // Arrays.binarySearch keeps an inclusive upper bound
-                    let mid = lo + (hi - lo - 1) / 2;
-                    let k = key(mid);
-                    match cmp(&k, arg, b)? {
-                        Ordering::Less => lo = mid + 1,
-                        Ordering::Greater => hi = mid,
-                        Ordering::Equal => return Ok(eq(&k, arg, b)?.then_some(mid)),
-                    }
-                }
-                Ok(None)
-            }
         }
     }
 }
@@ -165,6 +76,41 @@ impl<T> Items<T> {
     /// The evidence this graph carries about its domain order
     pub fn domain_order(&self) -> DomainOrder {
         self.order().domain_order()
+    }
+}
+
+/// The keys of a function held in storage order, met in the order TLC visits them
+struct Search<'a, F> {
+    snapshot: Option<&'a [usize]>,
+    key: F,
+    arg: &'a Value,
+    budget: Budget<'a>,
+}
+
+impl<'a, 'k, F: Fn(usize) -> Cow<'k, Value>> Search<'a, F> {
+    fn slot(&self, i: usize) -> usize {
+        self.snapshot.map_or(i, |s| s[i])
+    }
+
+    /// The storage slot among `len` keys that TLC's `select` finds the argument at
+    fn find(mut self, strategy: LookupStrategy, len: usize) -> R<Option<usize>> {
+        Ok(strategy.find(len, &mut self)?.map(|i| self.slot(i)))
+    }
+}
+
+impl<'k, F: Fn(usize) -> Cow<'k, Value>> Keys for Search<'_, F> {
+    type Error = Fault;
+
+    fn visit(&mut self) -> R<()> {
+        self.budget.tick()
+    }
+
+    fn equals(&mut self, i: usize) -> R<bool> {
+        eq(&(self.key)(self.slot(i)), self.arg, self.budget)
+    }
+
+    fn compare(&mut self, i: usize) -> R<Ordering> {
+        cmp(&(self.key)(self.slot(i)), self.arg, self.budget)
     }
 }
 
@@ -177,13 +123,13 @@ impl<T: Clone> Items<(Value, T)> {
     /// TLC's `select` of `key`: the storage position of the entry it finds, None outside the
     /// domain, and the error TLC raises comparing `key` with the keys it visits
     pub fn lookup_slot(&self, key: &Value, b: Budget<'_>) -> R<Option<usize>> {
-        self.lookup_strategy().find(
-            self.len(),
-            self.order().visiting(),
-            |i| Cow::Borrowed(&self[i].0),
-            key,
-            b,
-        )
+        Search {
+            snapshot: self.order().visiting(),
+            key: |i: usize| Cow::Borrowed(&self[i].0),
+            arg: key,
+            budget: b,
+        }
+        .find(self.lookup_strategy(), self.len())
     }
 }
 
@@ -300,39 +246,63 @@ pub enum SelectMiss {
 }
 
 impl Value {
-    /// The receiver class and domain evidence of a materialized function, None otherwise
-    pub fn fcn_spec(&self) -> Option<FcnSpec> {
-        let normalized = |kind| FcnSpec {
-            kind,
-            order: DomainOrder::Normalized,
-        };
+    /// The class TLC dispatches a materialized function's operations on, None otherwise
+    #[inline]
+    pub fn fcn_kind(&self) -> Option<FcnKind> {
         Some(match self {
-            Self::Seq(_, Dom::Tuple) | Self::Fun(_, Dom::Tuple) => normalized(FcnKind::Tuple),
-            Self::Seq(_, Dom::Interval) | Self::Fun(_, Dom::Interval) => {
-                normalized(FcnKind::IntervalFcn)
-            }
-            Self::Rec(fs, RecordForm::Record) => FcnSpec {
-                kind: FcnKind::Record,
-                order: match fs.domain_order() {
-                    // record fields are ordered by name rank, which needs no key comparison
-                    DomainOrder::Unchecked => DomainOrder::Normalized,
-                    order => order,
-                },
-            },
-            Self::Seq(xs, Dom::Listed | Dom::Unbuilt) => FcnSpec {
-                kind: FcnKind::DomainFcn,
-                order: xs.domain_order(),
-            },
-            Self::Rec(fs, RecordForm::Function) => FcnSpec {
-                kind: FcnKind::DomainFcn,
-                order: fs.domain_order(),
-            },
-            Self::Fun(kv, Dom::Listed | Dom::Unbuilt) => FcnSpec {
-                kind: FcnKind::DomainFcn,
-                order: kv.domain_order(),
-            },
+            Self::Seq(_, Dom::Tuple) | Self::Fun(_, Dom::Tuple) => FcnKind::Tuple,
+            Self::Seq(_, Dom::Interval) | Self::Fun(_, Dom::Interval) => FcnKind::IntervalFcn,
+            Self::Rec(_, RecordForm::Record) => FcnKind::Record,
+            Self::Seq(_, Dom::Listed | Dom::Unbuilt)
+            | Self::Rec(_, RecordForm::Function)
+            | Self::Fun(_, Dom::Listed | Dom::Unbuilt) => FcnKind::DomainFcn,
             _ => return None,
         })
+    }
+
+    /// The receiver class and domain evidence of a materialized function, None otherwise
+    pub fn fcn_spec(&self) -> Option<FcnSpec> {
+        let kind = self.fcn_kind()?;
+        let held = match self {
+            Self::Seq(xs, _) => xs.domain_order(),
+            Self::Rec(fs, _) => fs.domain_order(),
+            Self::Fun(kv, _) => kv.domain_order(),
+            _ => return None,
+        };
+        let order = match (kind, held) {
+            (FcnKind::Tuple | FcnKind::IntervalFcn, _)
+            // record fields are ordered by name rank, which needs no key comparison
+            | (FcnKind::Record, DomainOrder::Unchecked) => DomainOrder::Normalized,
+            (_, order) => order,
+        };
+        Some(FcnSpec { kind, order })
+    }
+
+    /// The value's kind, as TLC's equality tells kinds apart
+    #[inline]
+    pub fn top(&self) -> Top {
+        match self {
+            Self::Bool(_) => Top::Bool,
+            Self::Int(_) => Top::Int,
+            Self::Str(_) => Top::Str,
+            Self::Model(m) => Top::Model(model_type(m)),
+            Self::Lazy(l) if matches!(**l, Lazy::Any) => Top::Any,
+            Self::Set(_) | Self::Lazy(_) => Top::Set,
+            Self::Seq(..) | Self::Rec(..) | Self::Fun(..) | Self::LazyFun(_) => Top::Fcn,
+        }
+    }
+
+    /// Why TLC rejects a lookup at `arg` by its kind alone, where this built function is the
+    /// object TLC holds
+    #[inline]
+    pub fn key_refusal(&self, arg: &Value) -> Option<KeyRefusal> {
+        self.fcn_kind()?.refuses(arg.top())
+    }
+
+    /// Whether `DOMAIN` sorts the function in place, for every alias of it
+    pub(crate) fn domain_sorts(&self) -> bool {
+        self.fcn_kind()
+            .is_none_or(|kind| kind.domain_read() != DomainRead::Copied)
     }
 
     /// TLC's `select` of `arg` on a function-like value, as the position of the entry it finds
@@ -359,13 +329,13 @@ impl Value {
                     .ok()
                     .and_then(|i| i.checked_sub(1))
                     .filter(|&i| i < xs.len())),
-                (_, Some(order)) => LookupStrategy::of(xs.len(), order).find(
-                    xs.len(),
-                    xs.order().visiting(),
-                    |i| Cow::Owned(Value::Int(i as i64 + 1)),
+                (_, Some(order)) => Search {
+                    snapshot: xs.order().visiting(),
+                    key: |i: usize| Cow::Owned(Value::Int(i as i64 + 1)),
                     arg,
-                    b,
-                ),
+                    budget: b,
+                }
+                .find(LookupStrategy::of(xs.len(), order), xs.len()),
                 _ if xs.is_empty() => Ok(None),
                 (Value::Model(m), _) if model_type(m).is_none() => Ok(None),
                 _ => Err(Fault::eval(format!(
@@ -376,13 +346,13 @@ impl Value {
             Self::Rec(fs, _) => match (arg, listed) {
                 // names meet a string without error in any order
                 (Value::Str(a), _) => Ok(fs.binary_search_by(|(f, _)| f.cmp(a)).ok()),
-                (_, Some(order)) => LookupStrategy::of(fs.len(), order).find(
-                    fs.len(),
-                    fs.order().visiting(),
-                    |i| Cow::Owned(Value::Str(fs[i].0.clone())),
+                (_, Some(order)) => Search {
+                    snapshot: fs.order().visiting(),
+                    key: |i: usize| Cow::Owned(Value::Str(fs[i].0.clone())),
                     arg,
-                    b,
-                ),
+                    budget: b,
+                }
+                .find(LookupStrategy::of(fs.len(), order), fs.len()),
                 (_, None) => {
                     unreachable!("receiver_kind_error rejects non-string record lookups")
                 }
@@ -398,16 +368,15 @@ impl Value {
     /// the argument's kind before any lookup: an integer for a tuple, a string for a record,
     /// whatever the tuple holds and whatever else the argument is
     fn receiver_kind_error(&self, arg: &Value) -> Option<String> {
-        let what = match (self.runtime_class(), arg) {
-            (RuntimeClass::Tuple, Value::Int(_)) | (RuntimeClass::Record, Value::Str(_)) => {
-                return None;
-            }
-            (RuntimeClass::Tuple, _) => "tuple at a non integral index",
-            (RuntimeClass::Record, _) => "record by a non-string argument",
-            _ => return None,
+        let refusal = match self.key_refusal(arg)? {
+            refusal @ (KeyRefusal::TupleIndex | KeyRefusal::RecordField) => refusal,
+            // the evaluator may have built early a function TLC holds unbuilt, which tests the
+            // key against its set instead. Only the evaluator knows, so it asks `key_refusal`
+            KeyRefusal::IntervalArgument => return None,
         };
         Some(format!(
-            "Attempted to access {what}: {}",
+            "Attempted to {} {}",
+            refusal.attempted(),
             crate::formats::ppr(&arg.to_string())
         ))
     }
