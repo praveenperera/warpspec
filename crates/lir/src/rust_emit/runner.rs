@@ -223,9 +223,9 @@ pub mod gm {
         ARENA.get_or_init(|| CompiledArena::new(seed()))
     }
 
-    /// The arena's contents, for a checkpoint
-    pub fn export() -> Vec<u8> {
-        arena().export()
+    /// The arena's contents, for a checkpoint, refused where they cannot stand for the run
+    pub fn checkpoint() -> Result<Vec<u8>, ::warpspec_intern::CheckpointError> {
+        arena().checkpoint().map(|saved| saved.to_bytes())
     }
 
     /// Restores a checkpoint's arena before the model first uses its own
@@ -301,10 +301,10 @@ pub mod gm {
 /// The state holds handles into the model's arena, so a checkpoint saves the arena along with
 /// the states, and a run reads what the arena could not answer once it ends
 pub const INTERN_HOOKS: Option<(
-    fn() -> Vec<u8>,
+    fn() -> Result<Vec<u8>, ::warpspec_intern::CheckpointError>,
     fn(&[u8]) -> Result<(), String>,
     fn() -> Option<::warpspec_intern::Unanswered>,
-)> = Some((gm::export, gm::install, gm::unanswered));
+)> = Some((gm::checkpoint, gm::install, gm::unanswered));
 
 "#,
     );

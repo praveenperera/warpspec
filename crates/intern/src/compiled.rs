@@ -92,12 +92,6 @@ impl CompiledArena {
         self.model.get()
     }
 
-    /// The arena's bytes as they are, for a runner whose boundary passes bytes and reads
-    /// [`CompiledArena::unanswered`] after them. Whoever installs them checks them
-    pub fn export(&self) -> Vec<u8> {
-        self.get().export_arena().to_bytes()
-    }
-
     /// The arena's contents for another run of the model, refused where the arena never held
     /// the seed or could not answer an operation
     pub fn checkpoint(&self) -> Result<Snapshot, CheckpointError> {

@@ -351,6 +351,19 @@ impl ArenaUnanswered {
         }
     }
 
+    /// Classifies why an arena could not be checkpointed. A seed fails as an operation does, and
+    /// an arena that does not extend its own image is a fault
+    pub fn from_checkpoint(why: &warpspec_intern::CheckpointError) -> Self {
+        match why {
+            warpspec_intern::CheckpointError::Unanswered(why) => Self::from_intern(why),
+            warpspec_intern::CheckpointError::Seed(seed) => match seed.unanswered() {
+                Some(why) => Self::from_intern(&why),
+                None => Self::Unsettled(why.to_string()),
+            },
+            warpspec_intern::CheckpointError::Mismatch(_) => Self::Internal(why.to_string()),
+        }
+    }
+
     /// Converts this arena failure into the matching claim stop
     pub(crate) fn into_stop(
         self,
@@ -368,9 +381,10 @@ impl ArenaUnanswered {
 /// checkpoint saves the arena with the states and restores it before the model first runs
 #[derive(Clone, Copy)]
 pub struct InternHooks {
-    /// The arena's bytes as they are, which preserve every handle. Only
-    /// [`InternHooks::checkpoint`] reads them, as an operation can fail while they are copied
-    pub export: fn() -> Vec<u8>,
+    /// The arena's bytes, which preserve every handle, or why they cannot stand for the run.
+    /// Only [`InternHooks::checkpoint`] reads them, as an operation can fail while they are
+    /// copied
+    pub export: fn() -> Result<Vec<u8>, ArenaUnanswered>,
     /// Restores a snapshot, which fails once the model has used its arena
     pub install: fn(&[u8]) -> Result<(), String>,
     /// Why an operation the model asked of its arena got neither a value nor TLC's error.
@@ -383,7 +397,7 @@ impl InternHooks {
     /// The arena's snapshot, refused where the arena left an operation unanswered by the time
     /// it was copied, as a value may then be missing from it
     pub(crate) fn checkpoint(&self) -> Result<Vec<u8>, ArenaUnanswered> {
-        let bytes = (self.export)();
+        let bytes = (self.export)()?;
         match (self.unanswered)() {
             Some(why) => Err(why),
             None => Ok(bytes),

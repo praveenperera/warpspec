@@ -64,7 +64,7 @@ macro_rules! intern_of {
     ($name:ident) => {{
         #[allow(dead_code)]
         const INTERN_HOOKS: Option<(
-            fn() -> Vec<u8>,
+            fn() -> Result<Vec<u8>, ::warpspec_intern::CheckpointError>,
             fn(&[u8]) -> Result<(), String>,
             fn() -> Option<::warpspec_intern::Unanswered>,
         )> = None;
@@ -72,17 +72,21 @@ macro_rules! intern_of {
             #[allow(unused_imports)]
             use $name::*;
             const HOOKS: Option<(
-                fn() -> Vec<u8>,
+                fn() -> Result<Vec<u8>, ::warpspec_intern::CheckpointError>,
                 fn(&[u8]) -> Result<(), String>,
                 fn() -> Option<::warpspec_intern::Unanswered>,
             )> = INTERN_HOOKS;
+            fn read_checkpoint() -> Result<Vec<u8>, $crate::generated::ArenaUnanswered> {
+                let (checkpoint, _, _) = HOOKS.expect("only a module's hooks name this function");
+                checkpoint().map_err(|why| $crate::generated::ArenaUnanswered::from_checkpoint(&why))
+            }
             fn read_unanswered() -> Option<$crate::generated::ArenaUnanswered> {
                 let (_, _, unanswered) = HOOKS?;
                 unanswered().as_ref().map($crate::generated::ArenaUnanswered::from_intern)
             }
             match HOOKS {
-                Some((export, install, _)) => Some($crate::generated::InternHooks {
-                    export,
+                Some((_, install, _)) => Some($crate::generated::InternHooks {
+                    export: read_checkpoint,
                     install,
                     unanswered: read_unanswered,
                 }),

@@ -31,9 +31,9 @@ image. `Model::install` restores a snapshot before the run first uses its arena.
 `SeedMismatch` says which differs. `install` then replays the seed and requires the snapshot to
 extend it without renumbering an entry.
 
-`CompiledArena::export` writes the bytes without these checks, for the byte tables of the
-generated runner and the Cranelift JIT. Their reader in `crates/host`,
-`InternHooks::checkpoint`, asks for unanswered operations after the copy.
+The generated runner and the Cranelift JIT hand `crates/host` the bytes of a checkpoint or its
+refusal. `InternHooks::checkpoint` there asks for unanswered operations once more after the copy,
+for a model library whose own export does not.
 
 ## Counters
 

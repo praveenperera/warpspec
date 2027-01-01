@@ -15,7 +15,9 @@ use memo::{Literal, Part};
 use std::sync::Arc;
 
 use warpspec_intern::compiled::{CompiledArena, Seed};
-use warpspec_intern::{ArenaConfig, InternArena, RestoreError, Unanswered, gm};
+use warpspec_intern::{
+    ArenaConfig, CheckpointError, InternArena, RestoreError, Snapshot, Unanswered, gm,
+};
 use warpspec_lir::interp::Value;
 use warpspec_lir::ir::{ArenaFn, Int, Intern, LazySet, Ty};
 
@@ -52,9 +54,9 @@ impl Arena {
         self.inner.get()
     }
 
-    /// The arena's contents, for a checkpoint
-    pub fn export(&self) -> Vec<u8> {
-        self.inner.export()
+    /// The arena's contents, for a checkpoint ([`CompiledArena::checkpoint`])
+    pub fn checkpoint(&self) -> Result<Snapshot, CheckpointError> {
+        self.inner.checkpoint()
     }
 
     /// Restores a checkpoint's arena; fails once the model has used its own

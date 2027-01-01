@@ -1491,12 +1491,12 @@ mod tests {
         use std::sync::atomic::AtomicU8;
         type P = crate::generated::trace_diehard::Params;
         static MODE: AtomicU8 = AtomicU8::new(0);
-        fn export_sets_unanswered() -> Vec<u8> {
+        fn export_sets_unanswered() -> std::result::Result<Vec<u8>, ArenaUnanswered> {
             // simulate an arena recording an unanswered state by the time export completes
             if MODE.load(Ordering::SeqCst) == 3 {
                 MODE.store(1, Ordering::SeqCst);
             }
-            vec![1, 2, 3]
+            Ok(vec![1, 2, 3])
         }
         fn noop_install(_: &[u8]) -> Result<(), String> {
             Ok(())
