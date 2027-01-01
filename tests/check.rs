@@ -10522,6 +10522,51 @@ fn a_vacuous_constraint_keeps_enabled_checkable() {
     assert_eq!(v["stats"]["distinct"], 1, "{v}");
 }
 
+/// TLC checks every temporal property on each walk: fairness makes all four hold (exit 0), and
+/// without it the first walk fails (exit 13)
+#[test]
+fn random_walks_check_several_temporal_properties() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let cfg = |behavior: &str| {
+        let path = dir.path().join(format!("{behavior}.cfg"));
+        let text = format!(
+            "CONSTANT N = 3\nSPECIFICATION {behavior}\nPROPERTIES ReachesN InfOftenZero ZeroLeadsToN Steps\n"
+        );
+        std::fs::write(&path, text).expect("a configuration");
+        path.to_str().expect("a UTF-8 path").to_string()
+    };
+    for backend in ["auto", "cranelift"] {
+        for walk in ["--simulate", "--generate"] {
+            for (behavior, code, result) in [("Fair", 0, "ok"), ("Unfair", 13, "violation")] {
+                let out = run(&[
+                    "check",
+                    "specs/regress/LiveCounter.tla",
+                    &cfg(behavior),
+                    walk,
+                    "--num-traces",
+                    "200",
+                    "--depth",
+                    "40",
+                    "--seed",
+                    "1",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ]);
+                let v = json(&out);
+                let at = format!("{behavior} {walk} on {backend}: {v}");
+                assert_eq!(out.status.code(), Some(code), "{at}");
+                assert_eq!(v["result"], result, "{at}");
+                if code == 0 {
+                    assert_eq!(v["simulation"]["traces_completed"], 200, "{at}");
+                    assert_eq!(v["simulation"]["states_generated"], 8001, "{at}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn simulate_safe_spec_walks_every_trace() {
     let args = [
@@ -15815,17 +15860,6 @@ fn variant_records_and_set_folds_match_tlc() {
     let v = check("SeqFunctionModelKey");
     assert_eq!(v["result"], "ok", "{v}");
     assert_eq!(counts(&v), (2, 3, 2), "{v}");
-    // an initial state's value whose build the interpreter does not track, with more initial
-    // states after it: TLC stops (exit 75) and counts them only where its second pass built
-    // the value, so the run stops without an answer
-    let v = check("RuntimeTupleModelKey");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["exit_code"], 1, "{v}");
-    assert_eq!(v["error"]["kind"], "generation", "{v}");
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    for part in ["stats", "stopped_bfs", "compiled_bfs", "violation", "trace"] {
-        assert!(v[part].is_null(), "{part}: {v}");
-    }
     // a tuple stored through an operator's parameter, an INSTANCE's substitution or another
     // variable is what the EXCEPT updates, where TLC stops (exit 76) on the first successor
     for spec in [
@@ -15840,6 +15874,35 @@ fn variant_records_and_set_folds_match_tlc() {
         assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
         assert_eq!(counts(&v), (2, 2, 2), "{spec}: {v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{spec}: {v}");
+    }
+}
+
+/// TLC fails the EXCEPT on the first of two initial states, which its second pass over Init built
+/// as a tuple, and counts both (exit 75)
+#[test]
+fn a_model_value_key_on_an_initial_tuple_is_tlcs_error() {
+    for backend in ["auto", "cranelift"] {
+        let out = run(&[
+            "check",
+            "specs/regress/RuntimeTupleModelKey.tla",
+            "specs/regress/RuntimeTupleModelKey.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["trace"][0]["tla"]["k"], "A", "{backend}: {v}");
+        assert_eq!(v["trace"][0]["tla"]["s"], "<<0>>", "{backend}: {v}");
     }
 }
 
