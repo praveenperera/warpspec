@@ -209,7 +209,10 @@ impl DecodedBuild {
     pub const fn overflow_site(self, first_word: u64) -> u64 {
         match self.outcome {
             BuildOutcome::Overflow => first_word,
-            _ => FORK_SITE,
+            BuildOutcome::Built
+            | BuildOutcome::Constrained
+            | BuildOutcome::Intermediate
+            | BuildOutcome::Disabled => FORK_SITE,
         }
     }
 }
@@ -222,15 +225,14 @@ impl DecodedBuild {
 ///   encoded as `0` (the fork-overflow sentinel).
 #[inline]
 pub const fn pack_build(outcome: BuildOutcome, count: u32) -> u32 {
+    let packed = if count > MULT_MAX { 0 } else { count };
     match outcome {
         BuildOutcome::Disabled => DISABLED,
-        BuildOutcome::Intermediate if count == 0 || count > MULT_MAX => BUILT,
-        _ => {
-            let packed = if count == 0 || count > MULT_MAX {
-                0
-            } else {
-                count
-            };
+        BuildOutcome::Intermediate if packed == 0 => BUILT,
+        BuildOutcome::Built
+        | BuildOutcome::Constrained
+        | BuildOutcome::Overflow
+        | BuildOutcome::Intermediate => {
             (packed << COUNT_SHIFT) | (outcome.to_bits() & OUTCOME_MASK)
         }
     }
@@ -251,7 +253,7 @@ pub const fn build_raw_count(raw: u32) -> u32 {
 /// Returns `true` when an enabled `build` encoded a multiplicity past [`MULT_MAX`] as `0`.
 #[inline]
 pub const fn build_is_fork_overflow(raw: u32) -> bool {
-    !matches!(build_outcome(raw), BuildOutcome::Disabled) && build_raw_count(raw) == 0
+    decode_build(raw).fork_overflow
 }
 
 /// Decodes a packed `(count << 2) | outcome` `build` return value.
@@ -260,11 +262,7 @@ pub const fn decode_build(raw: u32) -> DecodedBuild {
     let outcome = build_outcome(raw);
     let raw_count = build_raw_count(raw);
     let fork_overflow = !matches!(outcome, BuildOutcome::Disabled) && raw_count == 0;
-    let copies = match outcome {
-        BuildOutcome::Disabled => 0,
-        _ if fork_overflow => 1,
-        _ => raw_count,
-    };
+    let copies = if fork_overflow { 1 } else { raw_count };
     DecodedBuild {
         outcome,
         copies,
@@ -352,21 +350,10 @@ pub enum InvFailureKind {
 }
 
 impl InvFailureKind {
-    pub const fn as_wire(self) -> &'static str {
-        match self {
-            Self::Violated => "violated",
-            Self::EvalError => "eval_error",
-            Self::Overflow => "overflow",
-        }
-    }
-
-    pub fn from_wire(s: &str) -> Option<Self> {
-        match s {
-            "violated" => Some(Self::Violated),
-            "eval_error" => Some(Self::EvalError),
-            "overflow" => Some(Self::Overflow),
-            _ => None,
-        }
+    wire_tags! {
+        Violated => "violated",
+        EvalError => "eval_error",
+        Overflow => "overflow",
     }
 }
 
@@ -475,50 +462,41 @@ impl PrunedCodes {
         overflow: INV_OVERFLOW,
     };
 
-    /// Decodes a nonzero `invariants_hold` code using `self`'s flag masks.
-    /// Returns `None` for `0`, codes carrying pruned-state flags, codes whose 1-based index
-    /// is `0`, or codes with invalid or misplaced [`INV_TRAP_MASK`] bits.
-    #[inline]
-    pub const fn decode_inv(self, code: u32) -> Option<DecodedInvCode> {
-        if code == 0 || (code & (self.property | self.truncated)) != 0 {
-            return None;
-        }
-        let trap_mask = if (self.property | self.truncated | self.eval_error | self.overflow)
-            & INV_TRAP_MASK
-            == 0
-        {
+    // Custom masks may reuse the canonical trap field.
+    const fn trap_mask(self) -> u32 {
+        let flags = self.property | self.truncated | self.eval_error | self.overflow;
+        if flags & INV_TRAP_MASK == 0 {
             INV_TRAP_MASK
         } else {
             0
-        };
-        let idx = code & !(self.eval_error | self.overflow | trap_mask);
+        }
+    }
+
+    /// Decodes a nonzero invariant failure, rejecting pruned flags and misplaced traps.
+    #[inline]
+    pub const fn decode_inv(self, code: u32) -> Option<DecodedInvCode> {
+        if code & (self.property | self.truncated) != 0 {
+            return None;
+        }
+        let mask = self.trap_mask();
+        let idx = code & !(self.eval_error | self.overflow | mask);
         if idx == 0 {
             return None;
         }
-        let overflow = self.overflow != 0 && code & self.overflow != 0;
-        let eval_error = self.eval_error != 0 && code & self.eval_error != 0;
-        let trap_id = if trap_mask != 0 {
-            (code & INV_TRAP_MASK) >> INV_TRAP_SHIFT
-        } else {
-            0
-        };
-        let trap = if trap_id == 0 {
-            None
-        } else if overflow && !eval_error {
-            match crate::TrapReason::from_code(trap_id) {
-                Some(reason) => Some(reason),
+        let (kind, trap) = match (
+            code & self.overflow != 0,
+            code & self.eval_error != 0,
+            code & mask,
+        ) {
+            (false, false, 0) => (InvFailureKind::Violated, None),
+            (false, true, 0) => (InvFailureKind::EvalError, None),
+            // Overflow wins when both flags are set, but only a pure overflow can trap.
+            (true, _, 0) => (InvFailureKind::Overflow, None),
+            (true, false, bits) => match TrapReason::from_inv_bits(bits) {
+                Some(reason) => (InvFailureKind::Overflow, Some(reason)),
                 None => return None,
-            }
-        } else {
-            return None;
-        };
-        let kind = if overflow {
-            // Overflow takes precedence when both flags are set.
-            InvFailureKind::Overflow
-        } else if eval_error {
-            InvFailureKind::EvalError
-        } else {
-            InvFailureKind::Violated
+            },
+            _ => return None,
         };
         Some(DecodedInvCode {
             index: (idx - 1) as usize,
@@ -527,35 +505,23 @@ impl PrunedCodes {
         })
     }
 
-    /// Decodes a nonzero pruned-state failure code using `self`'s flag masks.
+    /// Decodes a nonzero pruned-state failure code using the configured masks.
     #[inline]
     pub const fn decode_pruned(self, code: u32) -> Option<DecodedPrunedCode> {
-        if code == 0 {
-            return None;
-        }
-        if self.truncated != 0 && code == self.truncated {
+        if code != 0 && code == self.truncated {
             return Some(DecodedPrunedCode::Truncated);
         }
-        if self.property != 0 && code & self.property != 0 {
-            if self.truncated != 0 && code & self.truncated != 0 {
+        if code & self.property != 0 {
+            if code & self.truncated != 0 {
                 return None;
             }
-            let trap_mask = if (self.property | self.truncated | self.eval_error | self.overflow)
-                & INV_TRAP_MASK
-                == 0
-            {
-                INV_TRAP_MASK
-            } else {
-                0
-            };
-            let mask =
-                !(self.eval_error | self.overflow | self.property | self.truncated | trap_mask);
-            let idx = code & mask;
+            let trap_mask = self.trap_mask();
+            let idx = code & !(self.eval_error | self.overflow | self.property | trap_mask);
             if idx == 0 || (self.property == PRUNED_PROPERTY && idx > PRUNED_PROPERTY_INDEX_MASK) {
                 return None;
             }
-            let eval_error = self.eval_error != 0 && code & self.eval_error != 0;
-            let overflow = self.overflow != 0 && code & self.overflow != 0;
+            let eval_error = code & self.eval_error != 0;
+            let overflow = code & self.overflow != 0;
             let error = match (eval_error, overflow, code & trap_mask) {
                 (false, false, 0) => None,
                 (true, false, 0) => Some(FaultCause::EvalError),
@@ -574,9 +540,6 @@ impl PrunedCodes {
                 index: (idx - 1) as usize,
                 error,
             });
-        }
-        if self.truncated != 0 && code & self.truncated != 0 {
-            return None;
         }
         match self.decode_inv(code) {
             Some(inv) => Some(DecodedPrunedCode::Invariant(inv)),
