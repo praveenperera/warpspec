@@ -4,7 +4,7 @@
 //! These types depend only on `warpspec-abi`, `warpspec-sema`, `warpspec-value`, and
 //! `warpspec-lir`. They never reference `warpspec-tlc-value` or any staging context
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::NonZeroU64;
 
@@ -14,8 +14,12 @@ use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::ir::LayoutId;
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_lir::{ProbeModule, VerifiedModule};
-use warpspec_sema::hir::{ExprId, OpId, VarId};
-use warpspec_sema::startup::{CheckerOptions, PackedModel};
+use warpspec_sema::hir::{self, ExprId, OpId, VarId};
+use warpspec_sema::startup::{
+    ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
+    CapturedScope, CheckerOptions, CompilerView, DeferredBinding, PackedModel, Permutation,
+    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
+};
 use warpspec_trace::{Layout, Val};
 use warpspec_value::canon::{AdmissionError, CanonValue};
 use warpspec_value::canon::{MadeStrings, Tree};
@@ -1301,567 +1305,6 @@ pub fn feed_compiler_input(
     plan: CompilePlan,
     sink: &mut impl FnMut(&[u8]),
 ) {
-    use warpspec_sema::startup::{
-        ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
-        CapturedScope, CompilerView, DeferredBinding, StartupAction, TemporalAtom, TemporalPlan,
-        TemporalReplay, TemporalTest,
-    };
-
-    fn bytes(sink: &mut impl FnMut(&[u8]), b: &[u8]) {
-        sink(&(b.len() as u64).to_le_bytes());
-        sink(b);
-    }
-
-    fn tag(sink: &mut impl FnMut(&[u8]), t: u8) {
-        sink(&[t]);
-    }
-
-    fn num(sink: &mut impl FnMut(&[u8]), n: u64) {
-        sink(&n.to_le_bytes());
-    }
-
-    fn opt_str(sink: &mut impl FnMut(&[u8]), s: Option<&str>) {
-        match s {
-            None => tag(sink, 0),
-            Some(s) => {
-                tag(sink, 1);
-                bytes(sink, s.as_bytes());
-            }
-        }
-    }
-
-    fn canon_name(sink: &mut impl FnMut(&[u8]), name: &warpspec_value::canon::Name) {
-        num(sink, u64::from(name.rank()));
-        bytes(sink, name.as_str().as_bytes());
-        match name.model_type() {
-            None => tag(sink, 0),
-            Some(c) => {
-                tag(sink, 1);
-                num(sink, u64::from(c as u32));
-            }
-        }
-    }
-
-    fn canon_value(sink: &mut impl FnMut(&[u8]), v: &CanonValue) {
-        use warpspec_value::canon::Node;
-        match v.node() {
-            Node::Bool(b) => {
-                tag(sink, 1);
-                tag(sink, u8::from(b));
-            }
-            Node::Int(i) => {
-                tag(sink, 2);
-                sink(&i.to_le_bytes());
-            }
-            Node::Str(name) => {
-                tag(sink, 3);
-                canon_name(sink, name);
-            }
-            Node::Model(name) => {
-                tag(sink, 4);
-                canon_name(sink, name);
-            }
-            Node::Set(xs) => {
-                tag(sink, 5);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    canon_value(sink, x);
-                }
-            }
-            Node::Seq(xs) => {
-                tag(sink, 6);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    canon_value(sink, x);
-                }
-            }
-            Node::Rec(fs) => {
-                tag(sink, 7);
-                num(sink, fs.len() as u64);
-                for (k, x) in fs {
-                    canon_name(sink, k);
-                    canon_value(sink, x);
-                }
-            }
-            Node::Fun(kv) => {
-                tag(sink, 8);
-                num(sink, kv.len() as u64);
-                for (k, x) in kv {
-                    canon_value(sink, k);
-                    canon_value(sink, x);
-                }
-            }
-        }
-    }
-
-    fn canon_result(sink: &mut impl FnMut(&[u8]), r: &Result<CanonValue, AdmissionError>) {
-        match r {
-            Ok(v) => {
-                tag(sink, 1);
-                canon_value(sink, v);
-            }
-            Err(e) => {
-                tag(sink, 0);
-                bytes(sink, e.to_string().as_bytes());
-            }
-        }
-    }
-
-    fn bind(sink: &mut impl FnMut(&[u8]), b: &warpspec_sema::hir::Bind) {
-        num(sink, u64::from(b.n));
-        tag(sink, u8::from(b.tuple));
-        tag(sink, u8::from(b.shares_set));
-        expr(sink, &b.set);
-    }
-
-    fn let_group(sink: &mut impl FnMut(&[u8]), group: &warpspec_sema::hir::LetGroup) {
-        num(sink, group.defs.len() as u64);
-        for d in &group.defs {
-            bytes(sink, d.name.as_bytes());
-            tag(sink, u8::from(d.literal_body));
-            num(sink, d.params.len() as u64);
-            for &p in &d.params {
-                num(sink, u64::from(p));
-            }
-            expr(sink, &d.body);
-            tag(sink, u8::from(d.memo));
-            tag(sink, u8::from(d.uses_cfg_replace));
-            tag(sink, u8::from(d.recursive));
-            bytes(sink, format!("{:?}", d.instance).as_bytes());
-        }
-    }
-
-    fn expr(sink: &mut impl FnMut(&[u8]), e: &warpspec_sema::hir::Expr) {
-        use warpspec_sema::hir::{ExprKind, Literal, PathEl};
-        tag(sink, u8::from(e.named_as_variable));
-        tag(sink, u8::from(e.let_private));
-        match e.reference() {
-            None => tag(sink, 0),
-            Some(r) => {
-                tag(sink, 1);
-                tag(
-                    sink,
-                    match r.entry {
-                        warpspec_sema::hir::Entry::Direct => 0,
-                        warpspec_sema::hir::Entry::Substituted => 1,
-                    },
-                );
-                num(sink, u64::from(r.synthetic_args));
-            }
-        }
-        match &e.level_body {
-            None => tag(sink, 0),
-            Some(lb) => {
-                tag(sink, 1);
-                expr(sink, lb);
-            }
-        }
-        match &e.kind {
-            ExprKind::Lit(lit) => {
-                tag(sink, 1);
-                match lit {
-                    Literal::Int(i) => {
-                        tag(sink, 1);
-                        sink(&i.to_le_bytes());
-                    }
-                    Literal::Str(n) => {
-                        tag(sink, 2);
-                        num(sink, n.index() as u64);
-                    }
-                    Literal::Bool(b) => {
-                        tag(sink, 3);
-                        tag(sink, u8::from(*b));
-                    }
-                }
-            }
-            ExprKind::Const(c) => {
-                tag(sink, 2);
-                num(sink, c.index() as u64);
-            }
-            ExprKind::EvalError(msg) => {
-                tag(sink, 3);
-                bytes(sink, msg.as_bytes());
-            }
-            ExprKind::Unsupported(msg) => {
-                tag(sink, 4);
-                bytes(sink, msg.as_bytes());
-            }
-            ExprKind::Local(slot) => {
-                tag(sink, 5);
-                num(sink, u64::from(slot.depth));
-                num(sink, u64::from(slot.idx));
-            }
-            ExprKind::Label(inner) => {
-                tag(sink, 6);
-                expr(sink, inner);
-            }
-            ExprKind::Var(v) => {
-                tag(sink, 7);
-                num(sink, v.index() as u64);
-            }
-            ExprKind::Primed(v) => {
-                tag(sink, 8);
-                num(sink, v.index() as u64);
-            }
-            ExprKind::Prime(inner) => {
-                tag(sink, 9);
-                expr(sink, inner);
-            }
-            ExprKind::Fresh(f) => {
-                tag(sink, 10);
-                num(sink, u64::from(f.slot));
-                expr(sink, &f.sub);
-            }
-            ExprKind::Call(op, args) => {
-                tag(sink, 11);
-                num(sink, op.index() as u64);
-                num(sink, args.len() as u64);
-                for a in args {
-                    expr(sink, a);
-                }
-            }
-            ExprKind::CallLocal(slot, args) => {
-                tag(sink, 12);
-                num(sink, u64::from(slot.depth));
-                num(sink, u64::from(slot.idx));
-                num(sink, args.len() as u64);
-                for a in args {
-                    expr(sink, a);
-                }
-            }
-            ExprKind::Lambda(lam) => {
-                tag(sink, 13);
-                num(sink, u64::from(lam.params));
-                tag(sink, u8::from(lam.literal_body));
-                expr(sink, &lam.body);
-            }
-            ExprKind::OpRef(op) => {
-                tag(sink, 14);
-                num(sink, op.index() as u64);
-            }
-            ExprKind::Builtin(b, args) => {
-                tag(sink, 15);
-                bytes(sink, format!("{b:?}").as_bytes());
-                num(sink, args.len() as u64);
-                for a in args {
-                    expr(sink, a);
-                }
-            }
-            ExprKind::And(xs) => {
-                tag(sink, 16);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    expr(sink, x);
-                }
-            }
-            ExprKind::Or(xs) => {
-                tag(sink, 17);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    expr(sink, x);
-                }
-            }
-            ExprKind::Not(x) => {
-                tag(sink, 18);
-                expr(sink, x);
-            }
-            ExprKind::Implies(a, b) => {
-                tag(sink, 19);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::Equiv(a, b) => {
-                tag(sink, 20);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::Eq(a, b) => {
-                tag(sink, 21);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::Neq(a, b) => {
-                tag(sink, 22);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::In(a, b) => {
-                tag(sink, 23);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::NotIn(a, b) => {
-                tag(sink, 24);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::If(c, t, f) => {
-                tag(sink, 25);
-                expr(sink, c);
-                expr(sink, t);
-                expr(sink, f);
-            }
-            ExprKind::Case(arms, other) => {
-                tag(sink, 26);
-                num(sink, arms.len() as u64);
-                for (g, b) in arms {
-                    expr(sink, g);
-                    expr(sink, b);
-                }
-                match other {
-                    None => tag(sink, 0),
-                    Some(o) => {
-                        tag(sink, 1);
-                        expr(sink, o);
-                    }
-                }
-            }
-            ExprKind::Let(group, body) => {
-                tag(sink, 27);
-                let_group(sink, group);
-                expr(sink, body);
-            }
-            ExprKind::Quant(all, binds, body) => {
-                tag(sink, 28);
-                tag(sink, u8::from(*all));
-                num(sink, binds.len() as u64);
-                for b in binds {
-                    bind(sink, b);
-                }
-                expr(sink, body);
-            }
-            ExprKind::Choose(b, body) => {
-                tag(sink, 29);
-                bind(sink, b);
-                expr(sink, body);
-            }
-            ExprKind::SetEnum(xs) => {
-                tag(sink, 30);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    expr(sink, x);
-                }
-            }
-            ExprKind::SetFilter(b, body) => {
-                tag(sink, 31);
-                bind(sink, b);
-                expr(sink, body);
-            }
-            ExprKind::SetMap(body, binds) => {
-                tag(sink, 32);
-                expr(sink, body);
-                num(sink, binds.len() as u64);
-                for b in binds {
-                    bind(sink, b);
-                }
-            }
-            ExprKind::FuncCons(binds, body) => {
-                tag(sink, 33);
-                num(sink, binds.len() as u64);
-                for b in binds {
-                    bind(sink, b);
-                }
-                expr(sink, body);
-            }
-            ExprKind::FuncSet(a, b) => {
-                tag(sink, 34);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::Record(fs) => {
-                tag(sink, 35);
-                num(sink, fs.len() as u64);
-                for (n, v) in fs {
-                    num(sink, n.index() as u64);
-                    expr(sink, v);
-                }
-            }
-            ExprKind::RecordSet(fs) => {
-                tag(sink, 36);
-                num(sink, fs.len() as u64);
-                for (n, v) in fs {
-                    num(sink, n.index() as u64);
-                    expr(sink, v);
-                }
-            }
-            ExprKind::Except(base, specs) => {
-                tag(sink, 37);
-                expr(sink, base);
-                num(sink, specs.len() as u64);
-                for (path, v) in specs {
-                    num(sink, path.len() as u64);
-                    for el in path {
-                        match el {
-                            PathEl::Idx(xs) => {
-                                tag(sink, 1);
-                                num(sink, xs.len() as u64);
-                                for x in xs {
-                                    expr(sink, x);
-                                }
-                            }
-                            PathEl::Field(n) => {
-                                tag(sink, 2);
-                                num(sink, n.index() as u64);
-                            }
-                        }
-                    }
-                    expr(sink, v);
-                }
-            }
-            ExprKind::App(f, args) => {
-                tag(sink, 38);
-                expr(sink, f);
-                num(sink, args.len() as u64);
-                for a in args {
-                    expr(sink, a);
-                }
-            }
-            ExprKind::Field(base, n) => {
-                tag(sink, 39);
-                expr(sink, base);
-                num(sink, n.index() as u64);
-            }
-            ExprKind::Tuple(xs) => {
-                tag(sink, 40);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    expr(sink, x);
-                }
-            }
-            ExprKind::Product(xs) => {
-                tag(sink, 41);
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    expr(sink, x);
-                }
-            }
-            ExprKind::Unchanged(x) => {
-                tag(sink, 42);
-                expr(sink, x);
-            }
-            ExprKind::SquareAct(a, v) => {
-                tag(sink, 43);
-                expr(sink, a);
-                expr(sink, v);
-            }
-            ExprKind::AngleAct(a, v) => {
-                tag(sink, 44);
-                expr(sink, a);
-                expr(sink, v);
-            }
-            ExprKind::Compose(a, b) => {
-                tag(sink, 45);
-                expr(sink, a);
-                expr(sink, b);
-            }
-            ExprKind::Enabled(x) => {
-                tag(sink, 46);
-                expr(sink, x);
-            }
-            ExprKind::Temporal(t, xs) => {
-                tag(sink, 47);
-                bytes(sink, format!("{t:?}").as_bytes());
-                num(sink, xs.len() as u64);
-                for x in xs {
-                    expr(sink, x);
-                }
-            }
-        }
-    }
-
-    fn scope(
-        sink: &mut impl FnMut(&[u8]),
-        sc: &CapturedScope,
-        let_groups: &std::collections::HashMap<ExprId, &warpspec_sema::hir::LetGroup>,
-    ) {
-        num(sink, sc.frames.len() as u64);
-        for frame in &sc.frames {
-            num(sink, frame.len() as u64);
-            for slot in frame {
-                match slot {
-                    CapturedBinding::Value(r) => {
-                        tag(sink, 1);
-                        canon_result(sink, r);
-                    }
-                    CapturedBinding::Deferred(DeferredBinding::Argument) => tag(sink, 2),
-                    CapturedBinding::Deferred(DeferredBinding::Operator) => tag(sink, 3),
-                    CapturedBinding::Deferred(DeferredBinding::Definition(id)) => {
-                        tag(sink, 4);
-                        match let_groups.get(id) {
-                            None => tag(sink, 0),
-                            Some(group) => {
-                                tag(sink, 1);
-                                let_group(sink, group);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn active_check(
-        sink: &mut impl FnMut(&[u8]),
-        c: &ActiveCheck<'_>,
-        let_groups: &std::collections::HashMap<ExprId, &warpspec_sema::hir::LetGroup>,
-    ) {
-        bytes(sink, c.source.property.as_bytes());
-        bytes(sink, c.source.name.as_bytes());
-        expr(sink, c.expr);
-        scope(sink, &c.scope, let_groups);
-    }
-
-    fn active_constraint(sink: &mut impl FnMut(&[u8]), c: &ActiveConstraint<'_>) {
-        opt_str(sink, c.name);
-        expr(sink, c.expr);
-    }
-
-    fn temporal_atom(
-        sink: &mut impl FnMut(&[u8]),
-        a: &TemporalAtom<'_>,
-        let_groups: &std::collections::HashMap<ExprId, &warpspec_sema::hir::LetGroup>,
-    ) {
-        bytes(sink, a.label.as_bytes());
-        match a.test {
-            TemporalTest::Pred(e) => {
-                tag(sink, 1);
-                expr(sink, e);
-            }
-            TemporalTest::Enabled { act, sub } => {
-                tag(sink, 2);
-                expr(sink, act);
-                expr(sink, sub);
-            }
-            TemporalTest::Angle { act, sub, enabled } => {
-                tag(sink, 3);
-                expr(sink, act);
-                expr(sink, sub);
-                match enabled {
-                    None => tag(sink, 0),
-                    Some(i) => {
-                        tag(sink, 1);
-                        num(sink, i as u64);
-                    }
-                }
-            }
-            TemporalTest::Square { act, sub } => {
-                tag(sink, 4);
-                expr(sink, act);
-                expr(sink, sub);
-            }
-            TemporalTest::Implied { act, sub } => {
-                tag(sink, 5);
-                expr(sink, act);
-                expr(sink, sub);
-            }
-            TemporalTest::Bare(act) => {
-                tag(sink, 6);
-                expr(sink, act);
-            }
-        }
-        scope(sink, &a.scope, let_groups);
-    }
-
     let CompilerView {
         jvm,
         identity,
@@ -1881,176 +1324,627 @@ pub fn feed_compiler_input(
         request,
     } = &**input;
 
-    bytes(sink, identity.name.as_bytes());
-    sink(&[u8::from(jvm.cdot_disabled().is_some())]);
-    let CanonStartup {
-        tree,
-        cfg,
-        memos,
-        rec_doms,
-        registers,
-        had_effects,
-    } = startup;
-    tag(sink, u8::from(*had_effects));
-    num(sink, names.len() as u64);
-    for name in *names {
-        bytes(sink, name.as_bytes());
-        if let Some(ranked) = tree.names().get(name) {
-            tag(sink, 1);
-            canon_name(sink, &ranked);
-        } else {
-            tag(sink, 0);
+    let mut key = InputEncoder { sink, let_groups };
+    key.bytes(identity.name.as_bytes());
+    key.tag(u8::from(jvm.cdot_disabled().is_some()));
+    key.startup(startup, names, made_models);
+    key.options(config, *request, plan);
+    key.checks(checks);
+    key.list(actions, InputEncoder::action);
+    key.symmetry(permutations, *under_symmetry);
+    key.temporal(temporal.as_ref());
+}
+
+struct InputEncoder<'a, F> {
+    sink: &'a mut F,
+    let_groups: &'a HashMap<ExprId, &'a hir::LetGroup>,
+}
+
+impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
+    fn startup(&mut self, startup: &CanonStartup, names: &[String], made_models: &[String]) {
+        let CanonStartup {
+            tree,
+            cfg,
+            memos,
+            rec_doms,
+            registers,
+            had_effects,
+        } = startup;
+        self.tag(u8::from(*had_effects));
+        self.names(tree, names);
+        self.names(tree, made_models);
+        self.num(cfg.len() as u64);
+        for entry in cfg {
+            self.canon_result(entry);
         }
-    }
-    num(sink, made_models.len() as u64);
-    for name in *made_models {
-        bytes(sink, name.as_bytes());
-        if let Some(ranked) = tree.names().get(name) {
-            tag(sink, 1);
-            canon_name(sink, &ranked);
-        } else {
-            tag(sink, 0);
-        }
-    }
-    num(sink, cfg.len() as u64);
-    for entry in cfg {
-        canon_result(sink, entry);
-    }
-    num(sink, memos.len() as u64);
-    for entry in memos {
-        match entry {
-            None => tag(sink, 0),
-            Some(r) => {
-                tag(sink, 1);
-                canon_result(sink, r);
-            }
-        }
-    }
-    num(sink, rec_doms.len() as u64);
-    for entry in rec_doms {
-        match entry {
-            None => tag(sink, 0),
-            Some(xs) => {
-                tag(sink, 1);
-                num(sink, xs.len() as u64);
-                for r in xs {
-                    canon_result(sink, r);
+        self.num(memos.len() as u64);
+        for entry in memos {
+            match entry {
+                None => self.tag(0),
+                Some(r) => {
+                    self.tag(1);
+                    self.canon_result(r);
                 }
             }
         }
-    }
-    num(sink, registers.len() as u64);
-    for (reg, val) in registers.iter() {
-        bytes(sink, format!("{reg:?}").as_bytes());
-        canon_result(sink, val);
-    }
-    bytes(sink, format!("{:?}", cache_config(config)).as_bytes());
-    bytes(sink, format!("{request:?}").as_bytes());
-    bytes(sink, format!("{:?}", plan.cache_projection()).as_bytes());
-
-    let ActiveChecks {
-        invariants,
-        init,
-        action,
-        temporal: temporal_checks,
-        constraints,
-        action_constraints,
-    } = checks;
-    for list in [invariants, init, action, temporal_checks] {
-        num(sink, list.len() as u64);
-        for c in list {
-            active_check(sink, c, let_groups);
+        self.num(rec_doms.len() as u64);
+        for entry in rec_doms {
+            match entry {
+                None => self.tag(0),
+                Some(xs) => {
+                    self.tag(1);
+                    self.list(xs, Self::canon_result);
+                }
+            }
         }
-    }
-    for list in [constraints, action_constraints] {
-        num(sink, list.len() as u64);
-        for c in list {
-            active_constraint(sink, c);
+        self.num(registers.len() as u64);
+        for (reg, val) in registers.iter() {
+            self.bytes(format!("{reg:?}").as_bytes());
+            self.canon_result(val);
         }
     }
 
-    num(sink, actions.len() as u64);
-    for StartupAction {
-        name,
-        args,
-        split,
-        expr: act_expr,
-        scope: act_scope,
-    } in actions
-    {
-        bytes(sink, name.as_bytes());
+    fn names(&mut self, tree: &Tree, names: &[String]) {
+        self.num(names.len() as u64);
+        for name in names {
+            self.bytes(name.as_bytes());
+            if let Some(ranked) = tree.names().get(name) {
+                self.tag(1);
+                self.canon_name(&ranked);
+            } else {
+                self.tag(0);
+            }
+        }
+    }
+
+    fn options(&mut self, config: &CheckerOptions, request: CompileRequest, plan: CompilePlan) {
+        self.bytes(format!("{:?}", cache_config(config)).as_bytes());
+        self.bytes(format!("{request:?}").as_bytes());
+        self.bytes(format!("{:?}", plan.cache_projection()).as_bytes());
+    }
+
+    fn checks(&mut self, checks: &ActiveChecks<'_>) {
+        let ActiveChecks {
+            invariants,
+            init,
+            action,
+            temporal: temporal_checks,
+            constraints,
+            action_constraints,
+        } = checks;
+        for list in [invariants, init, action, temporal_checks] {
+            self.list(list, Self::active_check);
+        }
+        for list in [constraints, action_constraints] {
+            self.list(list, Self::active_constraint);
+        }
+    }
+
+    fn action(&mut self, action: &StartupAction<'_>) {
+        let StartupAction {
+            name,
+            args,
+            split,
+            expr: act_expr,
+            scope: act_scope,
+        } = action;
+        self.bytes(name.as_bytes());
         match args {
-            ActionArgs::None => tag(sink, 0),
+            ActionArgs::None => self.tag(0),
             ActionArgs::Values(vs) => {
-                tag(sink, 1);
-                num(sink, vs.len() as u64);
-                for v in vs {
-                    canon_result(sink, v);
-                }
+                self.tag(1);
+                self.list(vs, Self::canon_result);
             }
             ActionArgs::Operator(op) => {
-                tag(sink, 2);
-                bytes(sink, op.as_bytes());
+                self.tag(2);
+                self.bytes(op.as_bytes());
             }
         }
-        num(sink, *split);
-        expr(sink, act_expr);
-        scope(sink, act_scope, let_groups);
+        self.num(*split);
+        self.expr(act_expr);
+        self.scope(act_scope);
     }
 
-    num(sink, permutations.len() as u64);
-    for perm in permutations {
-        num(sink, perm.moves.len() as u64);
-        for (a, b) in &perm.moves {
-            canon_value(sink, a);
-            canon_value(sink, b);
+    fn symmetry(&mut self, permutations: &[Permutation], under_symmetry: Option<&UnderSymmetry>) {
+        self.num(permutations.len() as u64);
+        for perm in permutations {
+            self.num(perm.moves.len() as u64);
+            for (a, b) in &perm.moves {
+                self.canon_value(a);
+                self.canon_value(b);
+            }
+        }
+
+        match under_symmetry {
+            None => self.tag(0),
+            Some(us) => {
+                self.tag(1);
+                self.bytes(format!("{us:?}").as_bytes());
+            }
         }
     }
 
-    match under_symmetry {
-        None => tag(sink, 0),
-        Some(us) => {
-            tag(sink, 1);
-            bytes(sink, format!("{us:?}").as_bytes());
-        }
-    }
-
-    match temporal {
-        None => tag(sink, 0),
-        Some(TemporalPlan {
+    fn temporal(&mut self, temporal: Option<&TemporalPlan<'_>>) {
+        let Some(TemporalPlan {
             state,
             step,
             schedule,
             replay,
-        }) => {
-            tag(sink, 1);
-            num(sink, state.len() as u64);
-            for a in state {
-                temporal_atom(sink, a, let_groups);
+        }) = temporal
+        else {
+            return self.tag(0);
+        };
+        self.tag(1);
+        self.list(state, Self::temporal_atom);
+        self.list(step, Self::temporal_atom);
+        self.bytes(format!("{schedule:?}").as_bytes());
+        let Some(TemporalReplay {
+            state,
+            step,
+            formulas,
+        }) = replay
+        else {
+            return self.tag(0);
+        };
+        self.tag(1);
+        self.list(state, Self::temporal_atom);
+        self.list(step, Self::temporal_atom);
+        self.bytes(format!("{formulas:?}").as_bytes());
+    }
+
+    fn list<T>(&mut self, entries: &[T], emit: impl Fn(&mut Self, &T)) {
+        self.num(entries.len() as u64);
+        for entry in entries {
+            emit(self, entry);
+        }
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        (self.sink)(&(b.len() as u64).to_le_bytes());
+        (self.sink)(b);
+    }
+
+    fn tag(&mut self, t: u8) {
+        (self.sink)(&[t]);
+    }
+
+    fn num(&mut self, n: u64) {
+        (self.sink)(&n.to_le_bytes());
+    }
+
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.tag(0),
+            Some(s) => {
+                self.tag(1);
+                self.bytes(s.as_bytes());
             }
-            num(sink, step.len() as u64);
-            for a in step {
-                temporal_atom(sink, a, let_groups);
+        }
+    }
+
+    fn canon_name(&mut self, name: &warpspec_value::canon::Name) {
+        self.num(u64::from(name.rank()));
+        self.bytes(name.as_str().as_bytes());
+        match name.model_type() {
+            None => self.tag(0),
+            Some(c) => {
+                self.tag(1);
+                self.num(u64::from(c as u32));
             }
-            bytes(sink, format!("{schedule:?}").as_bytes());
-            match replay {
-                None => tag(sink, 0),
-                Some(TemporalReplay {
-                    state: r_state,
-                    step: r_step,
-                    formulas,
-                }) => {
-                    tag(sink, 1);
-                    num(sink, r_state.len() as u64);
-                    for a in r_state {
-                        temporal_atom(sink, a, let_groups);
-                    }
-                    num(sink, r_step.len() as u64);
-                    for a in r_step {
-                        temporal_atom(sink, a, let_groups);
-                    }
-                    bytes(sink, format!("{formulas:?}").as_bytes());
+        }
+    }
+
+    fn canon_value(&mut self, v: &CanonValue) {
+        use warpspec_value::canon::Node;
+        match v.node() {
+            Node::Bool(b) => {
+                self.tag(1);
+                self.tag(u8::from(b));
+            }
+            Node::Int(i) => {
+                self.tag(2);
+                (self.sink)(&i.to_le_bytes());
+            }
+            Node::Str(name) => {
+                self.tag(3);
+                self.canon_name(name);
+            }
+            Node::Model(name) => {
+                self.tag(4);
+                self.canon_name(name);
+            }
+            Node::Set(xs) => {
+                self.tag(5);
+                self.list(xs, Self::canon_value);
+            }
+            Node::Seq(xs) => {
+                self.tag(6);
+                self.list(xs, Self::canon_value);
+            }
+            Node::Rec(fs) => {
+                self.tag(7);
+                self.num(fs.len() as u64);
+                for (k, x) in fs {
+                    self.canon_name(k);
+                    self.canon_value(x);
                 }
+            }
+            Node::Fun(kv) => {
+                self.tag(8);
+                self.num(kv.len() as u64);
+                for (k, x) in kv {
+                    self.canon_value(k);
+                    self.canon_value(x);
+                }
+            }
+        }
+    }
+
+    fn canon_result(&mut self, r: &Result<CanonValue, AdmissionError>) {
+        match r {
+            Ok(v) => {
+                self.tag(1);
+                self.canon_value(v);
+            }
+            Err(e) => {
+                self.tag(0);
+                self.bytes(e.to_string().as_bytes());
+            }
+        }
+    }
+
+    fn bind(&mut self, b: &hir::Bind) {
+        self.num(u64::from(b.n));
+        self.tag(u8::from(b.tuple));
+        self.tag(u8::from(b.shares_set));
+        self.expr(&b.set);
+    }
+
+    fn let_group(&mut self, group: &hir::LetGroup) {
+        self.num(group.defs.len() as u64);
+        for d in &group.defs {
+            self.bytes(d.name.as_bytes());
+            self.tag(u8::from(d.literal_body));
+            self.num(d.params.len() as u64);
+            for &p in &d.params {
+                self.num(u64::from(p));
+            }
+            self.expr(&d.body);
+            self.tag(u8::from(d.memo));
+            self.tag(u8::from(d.uses_cfg_replace));
+            self.tag(u8::from(d.recursive));
+            self.bytes(format!("{:?}", d.instance).as_bytes());
+        }
+    }
+
+    fn scope(&mut self, sc: &CapturedScope) {
+        self.num(sc.frames.len() as u64);
+        for frame in &sc.frames {
+            self.num(frame.len() as u64);
+            for slot in frame {
+                match slot {
+                    CapturedBinding::Value(r) => {
+                        self.tag(1);
+                        self.canon_result(r);
+                    }
+                    CapturedBinding::Deferred(DeferredBinding::Argument) => self.tag(2),
+                    CapturedBinding::Deferred(DeferredBinding::Operator) => self.tag(3),
+                    CapturedBinding::Deferred(DeferredBinding::Definition(id)) => {
+                        self.tag(4);
+                        match self.let_groups.get(id).copied() {
+                            None => self.tag(0),
+                            Some(group) => {
+                                self.tag(1);
+                                self.let_group(group);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_check(&mut self, c: &ActiveCheck<'_>) {
+        self.bytes(c.source.property.as_bytes());
+        self.bytes(c.source.name.as_bytes());
+        self.expr(c.expr);
+        self.scope(&c.scope);
+    }
+
+    fn active_constraint(&mut self, c: &ActiveConstraint<'_>) {
+        self.opt_str(c.name);
+        self.expr(c.expr);
+    }
+
+    fn temporal_atom(&mut self, a: &TemporalAtom<'_>) {
+        self.bytes(a.label.as_bytes());
+        match a.test {
+            TemporalTest::Pred(e) => {
+                self.tag(1);
+                self.expr(e);
+            }
+            TemporalTest::Enabled { act, sub } => {
+                self.tag(2);
+                self.expr(act);
+                self.expr(sub);
+            }
+            TemporalTest::Angle { act, sub, enabled } => {
+                self.tag(3);
+                self.expr(act);
+                self.expr(sub);
+                match enabled {
+                    None => self.tag(0),
+                    Some(i) => {
+                        self.tag(1);
+                        self.num(i as u64);
+                    }
+                }
+            }
+            TemporalTest::Square { act, sub } => {
+                self.tag(4);
+                self.expr(act);
+                self.expr(sub);
+            }
+            TemporalTest::Implied { act, sub } => {
+                self.tag(5);
+                self.expr(act);
+                self.expr(sub);
+            }
+            TemporalTest::Bare(act) => {
+                self.tag(6);
+                self.expr(act);
+            }
+        }
+        self.scope(&a.scope);
+    }
+
+    fn literal(&mut self, lit: &hir::Literal) {
+        use hir::Literal;
+        match lit {
+            Literal::Int(i) => {
+                self.tag(1);
+                (self.sink)(&i.to_le_bytes());
+            }
+            Literal::Str(n) => {
+                self.tag(2);
+                self.num(n.index() as u64);
+            }
+            Literal::Bool(b) => {
+                self.tag(3);
+                self.tag(u8::from(*b));
+            }
+        }
+    }
+
+    fn path_element(&mut self, el: &hir::PathEl) {
+        use hir::PathEl;
+        match el {
+            PathEl::Idx(xs) => {
+                self.tag(1);
+                self.list(xs, Self::expr);
+            }
+            PathEl::Field(n) => {
+                self.tag(2);
+                self.num(n.index() as u64);
+            }
+        }
+    }
+
+    fn record_fields(&mut self, fields: &[(hir::Name, hir::Expr)]) {
+        self.list(fields, |key, (n, v)| {
+            key.num(n.index() as u64);
+            key.expr(v);
+        });
+    }
+
+    fn operands<const N: usize>(&mut self, tag: u8, operands: [&hir::Expr; N]) {
+        self.tag(tag);
+        for operand in operands {
+            self.expr(operand);
+        }
+    }
+
+    fn expr(&mut self, e: &hir::Expr) {
+        self.tag(u8::from(e.named_as_variable));
+        self.tag(u8::from(e.let_private));
+        match e.reference() {
+            None => self.tag(0),
+            Some(r) => {
+                self.tag(1);
+                self.tag(match r.entry {
+                    hir::Entry::Direct => 0,
+                    hir::Entry::Substituted => 1,
+                });
+                self.num(u64::from(r.synthetic_args));
+            }
+        }
+        match &e.level_body {
+            None => self.tag(0),
+            Some(lb) => {
+                self.tag(1);
+                self.expr(lb);
+            }
+        }
+
+        self.kind(&e.kind);
+    }
+
+    fn kind(&mut self, kind: &hir::ExprKind) {
+        use hir::ExprKind;
+        match kind {
+            ExprKind::Lit(lit) => {
+                self.tag(1);
+                self.literal(lit);
+            }
+            ExprKind::Const(c) => {
+                self.tag(2);
+                self.num(c.index() as u64);
+            }
+            ExprKind::EvalError(msg) => {
+                self.tag(3);
+                self.bytes(msg.as_bytes());
+            }
+            ExprKind::Unsupported(msg) => {
+                self.tag(4);
+                self.bytes(msg.as_bytes());
+            }
+            ExprKind::Local(slot) => {
+                self.tag(5);
+                self.num(u64::from(slot.depth));
+                self.num(u64::from(slot.idx));
+            }
+            ExprKind::Label(inner) => self.operands(6, [inner]),
+            ExprKind::Var(v) => {
+                self.tag(7);
+                self.num(v.index() as u64);
+            }
+            ExprKind::Primed(v) => {
+                self.tag(8);
+                self.num(v.index() as u64);
+            }
+            ExprKind::Prime(inner) => self.operands(9, [inner]),
+            ExprKind::Fresh(f) => {
+                self.tag(10);
+                self.num(u64::from(f.slot));
+                self.expr(&f.sub);
+            }
+            ExprKind::Call(op, args) => {
+                self.tag(11);
+                self.num(op.index() as u64);
+                self.list(args, Self::expr);
+            }
+            ExprKind::CallLocal(slot, args) => {
+                self.tag(12);
+                self.num(u64::from(slot.depth));
+                self.num(u64::from(slot.idx));
+                self.list(args, Self::expr);
+            }
+            ExprKind::Lambda(lam) => {
+                self.tag(13);
+                self.num(u64::from(lam.params));
+                self.tag(u8::from(lam.literal_body));
+                self.expr(&lam.body);
+            }
+            ExprKind::OpRef(op) => {
+                self.tag(14);
+                self.num(op.index() as u64);
+            }
+            ExprKind::Builtin(b, args) => {
+                self.tag(15);
+                self.bytes(format!("{b:?}").as_bytes());
+                self.list(args, Self::expr);
+            }
+            ExprKind::And(xs) => {
+                self.tag(16);
+                self.list(xs, Self::expr);
+            }
+            ExprKind::Or(xs) => {
+                self.tag(17);
+                self.list(xs, Self::expr);
+            }
+            ExprKind::Not(x) => self.operands(18, [x]),
+            ExprKind::Implies(a, b) => self.operands(19, [a, b]),
+            ExprKind::Equiv(a, b) => self.operands(20, [a, b]),
+            ExprKind::Eq(a, b) => self.operands(21, [a, b]),
+            ExprKind::Neq(a, b) => self.operands(22, [a, b]),
+            ExprKind::In(a, b) => self.operands(23, [a, b]),
+            ExprKind::NotIn(a, b) => self.operands(24, [a, b]),
+            ExprKind::If(c, t, f) => self.operands(25, [c, t, f]),
+            ExprKind::Case(arms, other) => {
+                self.tag(26);
+                self.num(arms.len() as u64);
+                for (g, b) in arms {
+                    self.expr(g);
+                    self.expr(b);
+                }
+                match other {
+                    None => self.tag(0),
+                    Some(o) => {
+                        self.tag(1);
+                        self.expr(o);
+                    }
+                }
+            }
+            ExprKind::Let(group, body) => {
+                self.tag(27);
+                self.let_group(group);
+                self.expr(body);
+            }
+            ExprKind::Quant(all, binds, body) => {
+                self.tag(28);
+                self.tag(u8::from(*all));
+                self.list(binds, Self::bind);
+                self.expr(body);
+            }
+            ExprKind::Choose(b, body) => {
+                self.tag(29);
+                self.bind(b);
+                self.expr(body);
+            }
+            ExprKind::SetEnum(xs) => {
+                self.tag(30);
+                self.list(xs, Self::expr);
+            }
+            ExprKind::SetFilter(b, body) => {
+                self.tag(31);
+                self.bind(b);
+                self.expr(body);
+            }
+            ExprKind::SetMap(body, binds) => {
+                self.tag(32);
+                self.expr(body);
+                self.list(binds, Self::bind);
+            }
+            ExprKind::FuncCons(binds, body) => {
+                self.tag(33);
+                self.list(binds, Self::bind);
+                self.expr(body);
+            }
+            ExprKind::FuncSet(a, b) => self.operands(34, [a, b]),
+            ExprKind::Record(fs) => {
+                self.tag(35);
+                self.record_fields(fs);
+            }
+            ExprKind::RecordSet(fs) => {
+                self.tag(36);
+                self.record_fields(fs);
+            }
+            ExprKind::Except(base, specs) => {
+                self.tag(37);
+                self.expr(base);
+                self.num(specs.len() as u64);
+                for (path, v) in specs {
+                    self.list(path, Self::path_element);
+                    self.expr(v);
+                }
+            }
+            ExprKind::App(f, args) => {
+                self.tag(38);
+                self.expr(f);
+                self.list(args, Self::expr);
+            }
+            ExprKind::Field(base, n) => {
+                self.tag(39);
+                self.expr(base);
+                self.num(n.index() as u64);
+            }
+            ExprKind::Tuple(xs) => {
+                self.tag(40);
+                self.list(xs, Self::expr);
+            }
+            ExprKind::Product(xs) => {
+                self.tag(41);
+                self.list(xs, Self::expr);
+            }
+            ExprKind::Unchanged(x) => self.operands(42, [x]),
+            ExprKind::SquareAct(a, v) => self.operands(43, [a, v]),
+            ExprKind::AngleAct(a, v) => self.operands(44, [a, v]),
+            ExprKind::Compose(a, b) => self.operands(45, [a, b]),
+            ExprKind::Enabled(x) => self.operands(46, [x]),
+            ExprKind::Temporal(t, xs) => {
+                self.tag(47);
+                self.bytes(format!("{t:?}").as_bytes());
+                self.list(xs, Self::expr);
             }
         }
     }
