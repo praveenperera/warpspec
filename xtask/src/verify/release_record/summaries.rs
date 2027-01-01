@@ -16,6 +16,8 @@ use crate::verify::tlc_suite::{
 
 #[path = "collect.rs"]
 pub(crate) mod collect;
+#[path = "refusals.rs"]
+mod refusals;
 const BASELINE: &str = include_str!("../../../../results/tlc-suite/baseline.tsv");
 const MODELS: &str = include_str!("../../../../results/examples-models.tsv");
 const EXAMPLES: &str = include_str!("../../../../results/examples-revision.txt");
@@ -293,11 +295,11 @@ pub(super) struct Answer {
 pub(super) enum Origin {
     /// An error settled before a backend ran
     Startup,
-    /// The check itself, on its backend
-    Check,
     /// A pass over a model with no states to search, such as one that only checks its
     /// ASSUMEs, settled before a backend ran
     NoStates,
+    /// The check itself, on its backend
+    Check,
     /// Init's own evaluation fault (`init_evaluation`) on the interpreter. The compiler
     /// declines a model whose Init fails before the first state, so the interpreter reports
     /// the fault whatever backend was requested (`src/dispatch.rs`)
@@ -342,8 +344,6 @@ pub(super) struct Counts {
     pub(super) depth: u64,
 }
 
-/// A corpus model's TLC success agrees with a successful answer with the same totals
-impl Agrees<Answer> for Totals {
 impl Counts {
     /// A check that found no states
     pub(super) const ZERO: Self = Self {
@@ -353,6 +353,8 @@ impl Counts {
     };
 }
 
+/// A corpus model's TLC success agrees with a successful answer with the same totals
+impl Agrees<Answer> for Totals {
     fn agrees(&self, got: &Answer) -> bool {
         got.verdict == WarpspecResult::Ok && got.totals == *self
     }
@@ -421,8 +423,6 @@ impl Outcome {
                         return None;
                     }
                     Origin::Startup => return Some("invalid startup error".into()),
-                    Origin::Check if a.backend.is_none() => {
-                        return Some(format!("a {:?} answer without its backend", a.verdict));
                     Origin::NoStates
                         if a.verdict == WarpspecResult::Ok
                             && a.totals == Totals::Counts(Counts::ZERO)
@@ -433,6 +433,8 @@ impl Outcome {
                         return None;
                     }
                     Origin::NoStates => return Some("invalid pass without states".into()),
+                    Origin::Check if a.backend.is_none() => {
+                        return Some(format!("a {:?} answer without its backend", a.verdict));
                     }
                     Origin::Check => (policy, a.backend),
                     Origin::InitFault
@@ -862,7 +864,7 @@ impl CorpusRuns {
                 invalid(format!("{label} unknown corpus model {name}"));
                 continue;
             };
-            match judge_pair(config, pair, result.success()) {
+            match judge_pair(name, config, pair, result.success()) {
                 Ok(ok) => verified += u64::from(ok),
                 Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
             }
@@ -945,9 +947,11 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
 /// whether the candidate is verified evidence, or why the pair fails. A candidate that
 /// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
 /// stop may replace a wrong answer. Without an oracle a candidate may only repeat the
-/// baseline's answer or replace a refuted counterexample with a confirmed one or a narrow
-/// refusal. None of these changes count as evidence
+/// baseline's answer, replace a refuted counterexample with a confirmed one or a narrow
+/// refusal, or give a reviewed refusal ([`refusals::accepts`]) in place of an unsound answer.
+/// None of these changes count as evidence
 pub(super) fn judge_pair(
+    model: &str,
     config: CorpusConfig,
     pair: &Pair,
     oracle: Option<&Totals>,
@@ -984,6 +988,7 @@ pub(super) fn judge_pair(
             (Some(b), None) if b.refuted() && matches!(pair.candidate, Outcome::Stopped { .. }) => {
                 Ok(false)
             }
+            (Some(_), None) if refusals::accepts(model, config, pair) => Ok(false),
             (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(false),
             (Some(b), _) if !same(b) => Err("changed an answer no oracle can judge".into()),
             _ => Ok(false),

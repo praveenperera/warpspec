@@ -494,6 +494,11 @@ fn digest(value: &impl Serialize) -> Result<Sha256Digest> {
     Ok(Sha256Digest::of(Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+/// The identity of what failed: a violation without its lasso, and an error's identity fields
+pub(super) fn failure_digest(violation: &Value, error: &Value) -> Result<Sha256Digest> {
+    digest(&[violation, error])
+}
+
 /// The run a report describes, with its counterexample replayed by `witness`
 fn answer(
     side: Side,
@@ -610,7 +615,7 @@ fn answer(
             backend,
             origin,
             totals,
-            failure_sha256: digest(&[&report.violation, &report.error])?,
+            failure_sha256: failure_digest(&report.violation, &report.error)?,
             witness,
             prints_sha256: digest(&version.prints(report.prints, &report.postcondition)?)?,
         },
@@ -887,11 +892,6 @@ mod tests {
         assert_eq!(origin(report("jit", "init_evaluation")), Origin::Check);
     }
 
-    #[test]
-    fn a_lassos_shape_is_its_witness_and_postcondition_prints_are_prints() {
-        let report = |stem: u64, printed: &str| {
-            json!({
-                "tool": "warpspec", "version": "0.5.0", "exit_code": 13, "result": "violation", "backend": "cpu",
     /// The fields v0.5.0's report of an ASSUME-only model has
     fn no_states() -> Value {
         json!({
@@ -960,6 +960,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
+        use summaries::{Pair, judge_pair};
+        // the fields of both releases' reports of the model
+        let baseline = json!({
+            "tool": "warpspec", "version": "0.4.0", "result": "violation", "exit_code": 13,
+            "backend": "cpu", "cpu_backend": "interp",
+            "stats": {"distinct": 37, "generated": 271, "depth": 4},
+            "violation": {"kind": "temporal", "property": "InSync", "lasso": {"stem": 1, "cycle": 3}},
+            "trace": null, "lasso_trace": {"stem": [], "cycle": []}, "error": null, "prints": [],
+        });
+        let candidate = json!({
+            "tool": "warpspec", "version": "0.5.0", "result": "stopped", "exit_code": 1,
+            "backend": "cpu", "cpu_backend": "interp", "stats": null, "violation": null,
+            "trace": null, "lasso_trace": null, "prints": [],
+            "error": {"kind": "generation", "reason": "unsupported", "message": "no concrete cycle"},
+        });
+        let judge = |baseline: &Value| {
+            let run = |side, raw: &Value, exit| {
+                answer(side, raw.clone(), Some(exit), |_| WitnessCheck::Unavailable)
+                    .unwrap()
+                    .outcome()
+            };
+            let pair = Pair {
+                baseline: run(Side::Baseline, baseline, 13),
+                candidate: run(Side::Candidate, &candidate, 1),
+            };
+            let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
+            judge_pair(model, CorpusConfig::Cpu, &pair, None)
+        };
+        assert_eq!(judge(&baseline), Ok(false));
+        let mut other = baseline;
+        other["violation"]["property"] = json!("AllExtending");
+        assert!(judge(&other).is_err());
+    }
+
+    #[test]
+    fn a_lassos_shape_is_its_witness_and_postcondition_prints_are_prints() {
+        let report = |stem: u64, printed: &str| {
+            json!({
+                "tool": "warpspec", "version": "0.5.0", "exit_code": 13, "result": "violation", "backend": "cpu",
                 "cpu_backend": "jit", "stats": {"distinct": 2, "generated": 3, "depth": 1},
                 "violation": {"kind": "temporal", "property": "P", "lasso": {"stem": stem, "cycle": 1}},
                 "trace": null, "lasso_trace": [{"tla": {"x": "1"}}], "error": null,
