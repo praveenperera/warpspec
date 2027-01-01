@@ -12,7 +12,6 @@ use warpspec_abi::wire::observe::{
     Actual, FalsePredicate, LogError, Observation as Obs, RawLog, first_action_note,
     mixed_violation_note, undecidable_note,
 };
-use warpspec_sema::hir::{Expr, ExprKind};
 
 use crate::action::{Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{Breach, Checks, InModel, Limits, Stop, Verdict, first_invariant};
@@ -22,7 +21,6 @@ use crate::eval::{Machine, St, Stage};
 use crate::fingerprint::{self, State};
 use crate::load::Program;
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
-use crate::par::{expr_reaches_pred, ops_reaching_pred};
 use crate::render::show_state;
 use crate::startup::{Begun, Started, run_startup};
 use crate::value::{Budget, Value};
@@ -469,12 +467,7 @@ fn walk<'a>(
     let mut prev_line: usize = first.line;
     // like the compiled matcher, distinguish levels only when a runtime
     // operator can observe how a state was reached
-    let runtime = |e: &Expr| matches!(&e.kind, ExprKind::Builtin(op, _) if op.impure());
-    let ops = ops_reaching_pred(prog.hir.ops.defs(), &runtime);
-    let track_level = m
-        .checked_exprs()
-        .chain(prog.prop_parts.iter().map(|p| p.expr()))
-        .any(|e| expr_reaches_pred(e, &ops, &runtime));
+    let track_level = crate::reach::observes_runtime(m);
 
     for obs in steps.iter().skip(1) {
         let mut next_map: BudgetedTable<usize> = BudgetedTable::new();

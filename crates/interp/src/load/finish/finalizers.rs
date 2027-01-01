@@ -10,7 +10,7 @@ use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::Ast;
 
-use super::super::effects::{expr_reaches, ops_reaching};
+use super::super::effects::{expr_reaches, is_random_subset, ops_reaching};
 use super::super::options::{FinalizerOwner, Options};
 use super::super::possible::ProgramCheck;
 use super::super::program::{
@@ -294,7 +294,7 @@ impl Scheduled<'_> {
                 || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };
-        let uses_trace = {
+        let search_roots = || {
             init.iter()
                 .chain(&next)
                 .chain(invariants.iter().map(|(_, e)| e))
@@ -302,36 +302,19 @@ impl Scheduled<'_> {
                 .chain(lowered_constraints())
                 .chain(&view)
                 .chain(&fairness)
-                .any(|e| uses.expr(e).any_of(crate::uses::Uses::TRACE))
         };
+        let uses_trace = search_roots().any(|e| uses.expr(e).any_of(crate::uses::Uses::TRACE));
         let uses_pick_successor = {
             let leaf = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor));
             let hit = ops_reaching(&ops, leaf);
-            init.iter()
-                .chain(&next)
-                .chain(invariants.iter().map(|(_, e)| e))
-                .chain(prop_parts.iter().map(PropPart::expr))
-                .chain(lowered_constraints())
-                .chain(&view)
-                .chain(&fairness)
-                .any(|e| expr_reaches(e, &hit, leaf))
+            search_roots().any(|e| expr_reaches(e, &hit, leaf))
                 // the ALIAS and POSTCONDITIONs read the fingerprint set the search left
                 || finalizer_roots.iter().any(|op| hit[op.index()])
         };
-        let uses_random_search = {
-            let leaf = |bi: &BuiltinId| {
-                matches!(
-                    bi,
-                    BuiltinId::Java(
-                        JavaNative::RandomSubset
-                            | JavaNative::RandomSetOfSubsets
-                            | JavaNative::RandomSubsetSet
-                    )
-                )
-            };
-            let hit = ops_reaching(&ops, leaf);
-            next.as_ref().is_some_and(|e| expr_reaches(e, &hit, leaf))
-        };
+        let uses_random_search = next.as_ref().is_some_and(|e| {
+            let hit = ops_reaching(&ops, is_random_subset);
+            expr_reaches(e, &hit, is_random_subset)
+        });
         let on_full = match runtime || view.is_some() || symmetry.is_some() {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,

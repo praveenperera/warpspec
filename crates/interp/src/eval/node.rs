@@ -558,7 +558,7 @@ impl<'p> Machine<'p> {
                     self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
                         .map(Value::Bool)
                 }
-                _ => Err(Fault::unsupported("ENABLED outside a state")),
+                St::Partial(_) => Err(Fault::unsupported("ENABLED outside a state")),
             },
             ExprKind::Temporal(t, _) => Err(Fault::eval(temporal_formula_error(*t))),
         }

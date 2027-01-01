@@ -2,6 +2,7 @@
 //! its predicate on a member only as the walk reaches it, after whatever the caller did with the
 //! member before
 
+use crate::builtins::Keeps;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
 use crate::eval::Machine;
@@ -34,13 +35,6 @@ pub(crate) enum Elements<'p> {
     },
     /// The enumerators of `SetOfTuplesValue`, `SetOfRcdsValue` and `SetOfFcnsValue`
     Combined(Combined<'p>),
-}
-
-/// The members of the walked set a `\cap` or `\` keeps
-#[derive(Clone, Copy)]
-pub(crate) enum Keeps {
-    Inside,
-    Outside,
 }
 
 /// One member of each part, the last part fastest. TLC draws the next combination before it
@@ -274,7 +268,7 @@ impl<'p> Elements<'p> {
             } => {
                 while let Some(x) = walked.next(m)? {
                     let inside = m.member_in(&x, other, ValueSource::Unknown)?;
-                    if inside == matches!(keeps, Keeps::Inside) {
+                    if keeps.accepts(inside) {
                         return Ok(Some(x));
                     }
                 }

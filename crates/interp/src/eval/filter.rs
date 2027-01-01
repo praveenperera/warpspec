@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot, PathEl};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot};
 use warpspec_value::error::TlcException;
 
 use crate::diagnostic::ValueSource;
@@ -16,6 +16,7 @@ use crate::eval::op_cache::Fold;
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
 use crate::formats;
+use crate::reach::{self, ScopedUse};
 use crate::value::{self, FilterFailure, Lazy, LazyFilterId, LazySet, Listed, Origin, Value};
 
 /// Closure state of a lazy set filter (`SetPredValue`) addressed by [`value::LazyFilterId`]
@@ -305,10 +306,14 @@ impl<'p> FilterSite<'_, 'p> {
         if !collect_subset_forall_preds(self.body, &mut preds) || preds.is_empty() {
             return Ok(None);
         }
-        if preds
-            .iter()
-            .any(|(_, p)| references_slot(p, 1, 0) || expr_has_effects(p))
-        {
+        if preds.iter().any(|(_, p)| {
+            reach::any_use(p, 0, &mut |usage| match usage {
+                // The quantifier binds the element at depth zero, the filter binds E one out.
+                ScopedUse::Outer(slot) => slot == LocalSlot { depth: 1, idx: 0 },
+                ScopedUse::Builtin(b) => filter_effect(b),
+                ScopedUse::Global(_) | ScopedUse::Definition(_) => false,
+            })
+        }) {
             return Ok(None);
         }
         let budget = m.budget();
@@ -622,80 +627,25 @@ fn collect_subset_forall_preds<'p>(e: &'p Expr, out: &mut Vec<(&'p Bind, &'p Exp
     }
 }
 
-/// Whether `e` references the local slot at `(target_depth, target_idx)`.
-fn references_slot(e: &Expr, target_depth: u32, target_idx: u32) -> bool {
-    match &e.kind {
-        ExprKind::Local(s) => s.depth == target_depth && s.idx == target_idx,
-        ExprKind::CallLocal(s, args) => {
-            (s.depth == target_depth && s.idx == target_idx)
-                || args
-                    .iter()
-                    .any(|a| references_slot(a, target_depth, target_idx))
-        }
-        ExprKind::Let(g, body) => {
-            g.defs.iter().any(|d| {
-                let extra = 1 + u32::from(!d.params.is_empty());
-                references_slot(&d.body, target_depth + extra, target_idx)
-            }) || references_slot(body, target_depth + 1, target_idx)
-        }
-        ExprKind::Lambda(l) => references_slot(&l.body, target_depth + 1, target_idx),
-        ExprKind::Quant(_, bs, body)
-        | ExprKind::FuncCons(bs, body)
-        | ExprKind::SetMap(body, bs) => {
-            bs.iter()
-                .any(|b| references_slot(&b.set, target_depth, target_idx))
-                || references_slot(body, target_depth + bs.len() as u32, target_idx)
-        }
-        ExprKind::Choose(b, body) | ExprKind::SetFilter(b, body) => {
-            references_slot(&b.set, target_depth, target_idx)
-                || references_slot(body, target_depth + 1, target_idx)
-        }
-        ExprKind::Except(g, ups) => {
-            references_slot(g, target_depth, target_idx)
-                || ups.iter().any(|(path, x)| {
-                    path.iter().any(|el| match el {
-                        PathEl::Idx(ix) => ix
-                            .iter()
-                            .any(|i| references_slot(i, target_depth, target_idx)),
-                        PathEl::Field(_) => false,
-                    }) || references_slot(x, target_depth + 1, target_idx)
-                })
-        }
-        _ => {
-            let mut found = false;
-            e.each_child(&mut |c| {
-                if !found && references_slot(c, target_depth, target_idx) {
-                    found = true;
-                }
-            });
-            found
-        }
-    }
-}
-
 /// Whether `e` directly invokes an effectful or non-deterministic builtin (does not follow
 /// global calls; `Machine::effects` stays `Deferred(FilterPredicate)` so any effect
 /// inside a called operator still refuses cleanly).
 fn expr_has_effects(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Builtin(
-            BuiltinId::Print
-            | BuiltinId::PrintT
-            | BuiltinId::TlcSet
-            | BuiltinId::TlcGet
-            | BuiltinId::RandomElement
-            | BuiltinId::JavaTime,
-            _,
-        ) => true,
-        ExprKind::Builtin(BuiltinId::Java(j), _) if j.reach() != crate::java::Reach::Pure => true,
-        _ => {
-            let mut found = false;
-            e.each_child(&mut |c| {
-                if !found && expr_has_effects(c) {
-                    found = true;
-                }
-            });
-            found
-        }
+    reach::mentions(
+        e,
+        |node| matches!(node.kind, ExprKind::Builtin(b, _) if filter_effect(b)),
+    )
+}
+
+fn filter_effect(b: BuiltinId) -> bool {
+    match b {
+        BuiltinId::Print
+        | BuiltinId::PrintT
+        | BuiltinId::TlcSet
+        | BuiltinId::TlcGet
+        | BuiltinId::RandomElement
+        | BuiltinId::JavaTime => true,
+        BuiltinId::Java(j) => j.reach() != crate::java::Reach::Pure,
+        _ => false,
     }
 }

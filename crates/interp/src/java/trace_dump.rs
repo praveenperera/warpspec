@@ -4,7 +4,8 @@
 use warpspec_tlc_value::file::{FileWriter, Identity, Unopened};
 use warpspec_tlc_value::order::fields_in_tlc_order;
 
-use super::{JavaNative, StepAction, unnamed_action};
+use super::JavaNative;
+use super::counterexample::{StepAction, unnamed_action};
 use crate::action::LabelArgs;
 use crate::check::CheckError;
 use crate::diag::{TraceDump, TraceFormat};
