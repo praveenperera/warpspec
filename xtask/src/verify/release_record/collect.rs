@@ -14,7 +14,10 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-use summaries::{Backend, CorpusConfig, LegacyReport, Origin, Side, Witness, WitnessCheck};
+use summaries::{
+    Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
+    WitnessCheck,
+};
 
 #[path = "corpus.rs"]
 mod corpus;
@@ -453,10 +456,12 @@ fn backend(
     })
 }
 
-/// Replays counterexamples with TLC, as `verify validate-traces` does; without TLC every
-/// replay is unavailable, so only an identical counterexample can stand
+/// Replays counterexamples with TLC, as `verify validate-traces` does, and captures what TLC
+/// prints; without TLC both are unavailable, so only an identical counterexample or output
+/// can stand
 pub(super) struct Witnesses {
     oracle: Option<crate::verify::trace_validate::oracle::Oracle>,
+    library: [PathBuf; 2],
     work: PathBuf,
     next: std::sync::atomic::AtomicUsize,
 }
@@ -470,9 +475,60 @@ impl Witnesses {
             .ok();
         Ok(Self {
             oracle,
+            // the libraries the Examples oracle's TLC runs use
+            library: ["CommunityModules", "tlapm"].map(|lib| root.join("crates/modules").join(lib)),
             work,
             next: Default::default(),
         })
+    }
+
+    /// What TLC prints on the model, asked only where the two runs differ in nothing else
+    fn differing_prints(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        baseline: &Outcome,
+        candidate: &Outcome,
+    ) -> Option<TlcPrints> {
+        match candidate {
+            Outcome::Answer(answer) if Pair::needs_tlc_prints(baseline, candidate) => {
+                Some(self.prints(spec, cfg, answer))
+            }
+            Outcome::Answer(_) | Outcome::Stopped { .. } | Outcome::Timeout => None,
+        }
+    }
+
+    /// What TLC prints on the model, if its run gives `answer`'s exit code and state counts.
+    /// TLC always counts the states of a pass, but not those of a failure in an initial state
+    fn prints(&self, spec: &Path, cfg: &Path, answer: &Answer) -> TlcPrints {
+        let Some(oracle) = &self.oracle else {
+            return TlcPrints::Unavailable;
+        };
+        let printed = || -> Result<Sha256Digest> {
+            let run = oracle.printed_run(spec, cfg, &self.library)?;
+            let agrees = match &answer.totals {
+                Totals::Counts(counts) => match (run.distinct, run.generated) {
+                    (None, None) => run.exit != 0,
+                    counted => counted == (Some(counts.distinct), Some(counts.generated)),
+                },
+                Totals::Unreported => true,
+            };
+            ensure!(
+                run.exit == answer.exit_code && agrees,
+                "TLC gave another answer: exit {}, {:?} distinct, {:?} generated",
+                run.exit,
+                run.distinct,
+                run.generated
+            );
+            digest(&run.lines)
+        };
+        match printed() {
+            Ok(sha256) => TlcPrints::Printed { sha256 },
+            Err(e) => {
+                eprintln!("note: no prints from TLC for {}: {e:#}", cfg.display());
+                TlcPrints::Unavailable
+            }
+        }
     }
 
     fn check(&self, spec: &Path, cfg: &Path, report: &Value) -> WitnessCheck {
@@ -492,6 +548,11 @@ impl Witnesses {
 
 fn digest(value: &impl Serialize) -> Result<Sha256Digest> {
     Ok(Sha256Digest::of(Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+/// The identity of what failed: a violation without its lasso, and an error's identity fields
+pub(super) fn failure_digest(violation: &Value, error: &Value) -> Result<Sha256Digest> {
+    digest(&[violation, error])
 }
 
 /// The run a report describes, with its counterexample replayed by `witness`
@@ -558,7 +619,6 @@ fn answer(
             backend,
         });
     }
-    ensure!(backend.is_some() || startup, "missing search backend");
     let totals = match stats {
         None => Totals::Unreported,
         Some(Stats {
@@ -571,12 +631,18 @@ fn answer(
             depth,
         }),
     };
-    let origin = if backend.is_none() {
-        Origin::Startup
-    } else if backend == Some(Backend::Interp) && report.error["kind"] == "init_evaluation" {
-        Origin::InitFault
-    } else {
-        Origin::Check
+    let origin = match backend {
+        None if startup => Origin::Startup,
+        // only reports from 0.5 on leave out the backend of a pass with nothing to search
+        None if legacy.is_none()
+            && report.result == WarpspecResult::Ok
+            && totals == Totals::Counts(Counts::ZERO) =>
+        {
+            Origin::NoStates
+        }
+        None => bail!("missing search backend"),
+        Some(Backend::Interp) if report.error["kind"] == "init_evaluation" => Origin::InitFault,
+        Some(_) => Origin::Check,
     };
     if let Some(error) = report.error.as_object_mut() {
         error.retain(|key, _| matches!(key.as_str(), "kind" | "invariant" | "exception"));
@@ -605,7 +671,7 @@ fn answer(
             backend,
             origin,
             totals,
-            failure_sha256: digest(&[&report.violation, &report.error])?,
+            failure_sha256: failure_digest(&report.violation, &report.error)?,
             witness,
             prints_sha256: digest(&version.prints(report.prints, &report.postcondition)?)?,
         },
@@ -740,6 +806,30 @@ struct Metadata {
     workflows: WorkflowRuns,
 }
 
+/// Holds a recorded workflow run to GitHub's REST report of it, whose latest attempt must be
+/// the recorded one. `gh run view --json` cannot be used, as gh 2.46 has no `attempt` field
+fn check_run(recorded: &WorkflowRun, report: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Actual {
+        id: NonZeroU64,
+        name: Label,
+        run_attempt: NonZeroU32,
+        head_sha: CommitSha,
+        conclusion: Option<Conclusion>,
+    }
+    let actual: Actual = serde_json::from_str(report)
+        .wrap_err_with(|| format!("reading workflow run {}", recorded.run_id))?;
+    ensure!(
+        actual.id == recorded.run_id
+            && actual.name == recorded.name
+            && actual.run_attempt == recorded.attempt
+            && actual.head_sha == recorded.head_sha
+            && actual.conclusion == Some(Conclusion::Success),
+        "wrong FuzzTLA workflow attempt"
+    );
+    Ok(())
+}
+
 fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvidence> {
     let head = revision(root)?;
     let reused = reuse
@@ -782,20 +872,14 @@ fn collect(root: &Path, dir: &Path, reuse: Option<&Path>) -> Result<ReleaseEvide
         .iter()
         .find(|r| r.name.as_str() == "FuzzTLA stock matrix")
         .ok_or_else(|| eyre!("missing stock matrix"))?;
+    check_run(
+        run,
+        &output(Command::new("gh").current_dir(root).arg("api").arg(format!(
+            "repos/{{owner}}/{{repo}}/actions/runs/{}",
+            run.run_id
+        )))?,
+    )?;
     let id = run.run_id.to_string();
-    let actual: Value =
-        serde_json::from_str(&output(Command::new("gh").current_dir(root).args([
-            "run",
-            "view",
-            &id,
-            "--json",
-            "headSha,attempt,conclusion,workflowName",
-        ]))?)?;
-    ensure!(
-        actual
-            == json!({"headSha":run.head_sha,"attempt":run.attempt,"conclusion":"success","workflowName":run.name}),
-        "wrong FuzzTLA workflow attempt"
-    );
     let work = tempfile::tempdir_in(dir)?;
     util::run_checked(
         Command::new("gh")
@@ -882,6 +966,229 @@ mod tests {
         assert_eq!(origin(report("jit", "init_evaluation")), Origin::Check);
     }
 
+    /// The fields v0.5.0's report of an ASSUME-only model has
+    fn no_states() -> Value {
+        json!({
+            "tool": "warpspec", "version": "0.5.0", "result": "ok", "exit_code": 0,
+            "backend": null, "cpu_backend": null,
+            "stats": {"distinct": 0, "generated": 0, "depth": 0},
+            "stopped_bfs": null, "compiled_bfs": null, "violation": null, "trace": null,
+            "lasso_trace": null, "error": null, "prints": ["<<1, 3, 9, 27>>"],
+        })
+    }
+
+    #[test]
+    fn a_pass_without_states_needs_no_backend_in_any_configuration() {
+        let run = answer(Side::Candidate, no_states(), Some(0), |_| unreachable!()).unwrap();
+        let Outcome::Answer(got) = run.outcome() else {
+            panic!("an answer")
+        };
+        assert_eq!((got.origin, got.backend), (Origin::NoStates, None));
+        assert_eq!(got.totals, Totals::Counts(Counts::ZERO));
+        let saved = serde_json::to_value(&run).unwrap();
+        let restored: corpus::Run = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.outcome(), run.outcome());
+        for config in CorpusConfig::ALL {
+            assert_eq!(
+                run.outcome().inconsistency(config, Side::Candidate),
+                None,
+                "{config:?}"
+            );
+        }
+        // a search that found nothing still names its engine, and is an ordinary check
+        let mut searched = no_states();
+        searched["backend"] = json!("cpu");
+        searched["cpu_backend"] = json!("jit");
+        let run = answer(Side::Candidate, searched, Some(0), |_| unreachable!()).unwrap();
+        assert!(matches!(
+            run.outcome(),
+            Outcome::Answer(a) if a.origin == Origin::Check && a.backend == Some(Backend::Jit)
+        ));
+    }
+
+    #[test]
+    fn a_pass_that_explored_states_needs_its_backend() {
+        let refused = |raw: Value, exit: i32| {
+            answer(Side::Baseline, raw, Some(exit), |_| unreachable!())
+                .err()
+                .expect("no backend")
+                .to_string()
+        };
+        for field in ["distinct", "generated", "depth"] {
+            let mut raw = no_states();
+            raw["stats"][field] = json!(1);
+            assert_eq!(refused(raw, 0), "missing search backend", "{field}");
+        }
+        let mut uncounted = no_states();
+        uncounted["stats"] = Value::Null;
+        assert_eq!(refused(uncounted, 0), "missing search backend");
+        let mut old = no_states();
+        old["version"] = json!("0.4.0");
+        assert_eq!(refused(old, 0), "missing search backend");
+        for (result, exit) in [("violation", 12), ("deadlock", 11), ("error", 75)] {
+            let mut raw = no_states();
+            raw["result"] = json!(result);
+            raw["exit_code"] = json!(exit);
+            assert_eq!(refused(raw, exit), "missing search backend", "{result}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_run_must_match_githubs_report_of_its_latest_attempt() {
+        let recorded: WorkflowRun = serde_json::from_value(json!({
+            "name": "FuzzTLA stock matrix", "run_id": 42, "attempt": 2,
+            "head_sha": "a".repeat(40), "conclusion": "success",
+        }))
+        .unwrap();
+        // the REST fields of `gh api repos/{owner}/{repo}/actions/runs/42`, and others
+        let report = json!({
+            "id": 42, "name": "FuzzTLA stock matrix", "run_attempt": 2, "run_number": 9,
+            "head_sha": "a".repeat(40), "status": "completed", "conclusion": "success",
+        });
+        check_run(&recorded, &report.to_string()).unwrap();
+        for (field, bad) in [
+            ("id", json!(43)),
+            ("name", json!("CI")),
+            ("run_attempt", json!(3)),
+            ("head_sha", json!("b".repeat(40))),
+            ("conclusion", json!("failure")),
+            ("conclusion", Value::Null),
+        ] {
+            let mut report = report.clone();
+            report[field] = bad.clone();
+            let error = check_run(&recorded, &report.to_string()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "wrong FuzzTLA workflow attempt",
+                "{field} {bad}"
+            );
+        }
+        let mut report = report;
+        report.as_object_mut().unwrap().remove("run_attempt");
+        assert!(check_run(&recorded, &report.to_string()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires pinned TLC"]
+    fn tlc_decides_between_two_releases_prints() {
+        const RECORD: &str = r#"[game |-> "baseball", player |-> "McGuire", homers |-> 70]"#;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let witnesses = Witnesses::new(root, dir.path().join("work")).unwrap();
+        let model = |name: &str, body: &str, cfg: &str| {
+            let spec = dir.path().join(format!("{name}.tla"));
+            fs::write(
+                &spec,
+                format!("---- MODULE {name} ----\nEXTENDS TLC\n{body}\n====\n"),
+            )
+            .unwrap();
+            fs::write(spec.with_extension("cfg"), cfg).unwrap();
+            spec
+        };
+        let wide = format!(r#"<<"Here is a record: ", {RECORD}>>"#);
+        let print = model("Wide", &format!("ASSUME Print({wide}, TRUE)"), "");
+        // TLC writes this one to a -userFile on one line, unlike what it shows
+        let print_t = model("WideT", &format!("ASSUME PrintT({wide})"), "");
+        let violation = model(
+            "Bad",
+            &format!("VARIABLE x\nInit == x = 0 /\\ PrintT({wide})\nNext == x' = x\nInv == x = 1"),
+            "INIT Init NEXT Next INVARIANT Inv",
+        );
+        let zero = Counts::ZERO;
+        let one = Counts {
+            distinct: 1,
+            generated: 1,
+            depth: 1,
+        };
+        for (spec, end, result, exit, counts) in [
+            (&print, "  TRUE", "ok", 0, &zero),
+            (&print_t, "", "ok", 0, &zero),
+            (&violation, "", "violation", 12, &one),
+        ] {
+            let cfg = spec.with_extension("cfg");
+            let run = |lines: Vec<String>| {
+                let mut raw = no_states();
+                raw["prints"] = json!(lines);
+                raw["result"] = json!(result);
+                raw["exit_code"] = json!(exit);
+                raw["backend"] = json!("cpu");
+                raw["cpu_backend"] = json!("jit");
+                raw["stats"] = json!(counts);
+                answer(Side::Candidate, raw, Some(exit), |_| unreachable!())
+                    .unwrap()
+                    .outcome()
+            };
+            let one_line = run(vec![format!("{wide}{end}")]);
+            let wrapped = run(vec![
+                r#"<< "Here is a record: ","#.into(),
+                format!("   {RECORD} >>{end}"),
+            ]);
+            let ask = |a: &Outcome, b: &Outcome| witnesses.differing_prints(spec, &cfg, a, b);
+            let judge = |baseline: &Outcome, candidate: &Outcome| {
+                let pair = Pair {
+                    baseline: baseline.clone(),
+                    candidate: candidate.clone(),
+                    tlc_prints: ask(baseline, candidate),
+                };
+                summaries::judge_pair("model", CorpusConfig::Jit, &pair, None)
+            };
+            assert_eq!(judge(&one_line, &wrapped), Ok(false), "{spec:?}");
+            assert_eq!(
+                judge(&wrapped, &one_line),
+                Err("the prints changed, and TLC does not print the candidate's".into()),
+                "{spec:?}"
+            );
+            assert_eq!(ask(&wrapped, &wrapped), None);
+            // a run of TLC that gives another answer says nothing about this one's prints
+            let Outcome::Answer(mut other) = wrapped else {
+                unreachable!()
+            };
+            if exit == 0 {
+                other.totals = Totals::Counts(one.clone());
+            } else {
+                other.exit_code = 13;
+            }
+            assert_eq!(witnesses.prints(spec, &cfg, &other), TlcPrints::Unavailable);
+        }
+    }
+
+    #[test]
+    fn the_false_view_lasso_and_its_refusal_are_an_accepted_pair() {
+        use summaries::judge_pair;
+        // the fields of both releases' reports of the model
+        let baseline = json!({
+            "tool": "warpspec", "version": "0.4.0", "result": "violation", "exit_code": 13,
+            "backend": "cpu", "cpu_backend": "interp",
+            "stats": {"distinct": 37, "generated": 271, "depth": 4},
+            "violation": {"kind": "temporal", "property": "InSync", "lasso": {"stem": 1, "cycle": 3}},
+            "trace": null, "lasso_trace": {"stem": [], "cycle": []}, "error": null, "prints": [],
+        });
+        let candidate = json!({
+            "tool": "warpspec", "version": "0.5.0", "result": "stopped", "exit_code": 1,
+            "backend": "cpu", "cpu_backend": "interp", "stats": null, "violation": null,
+            "trace": null, "lasso_trace": null, "prints": [],
+            "error": {"kind": "generation", "reason": "unsupported", "message": "no concrete cycle"},
+        });
+        let judge = |baseline: &Value| {
+            let run = |side, raw: &Value, exit| {
+                answer(side, raw.clone(), Some(exit), |_| WitnessCheck::Unavailable)
+                    .unwrap()
+                    .outcome()
+            };
+            let pair = Pair {
+                baseline: run(Side::Baseline, baseline, 13),
+                candidate: run(Side::Candidate, &candidate, 1),
+                tlc_prints: None,
+            };
+            let model = "specifications/FiniteMonotonic/MCDistributedReplicatedLog.cfg";
+            judge_pair(model, CorpusConfig::Cpu, &pair, None)
+        };
+        assert_eq!(judge(&baseline), Ok(false));
+        let mut other = baseline;
+        other["violation"]["property"] = json!("AllExtending");
+        assert!(judge(&other).is_err());
+    }
+
     #[test]
     fn a_lassos_shape_is_its_witness_and_postcondition_prints_are_prints() {
         let report = |stem: u64, printed: &str| {
@@ -922,7 +1229,6 @@ mod tests {
 
     #[test]
     fn an_old_releases_cpu_without_an_engine_is_only_a_stop_or_startup_error() {
-        use summaries::Outcome;
         let report = |result: &str, exit: i32| {
             json!({
                 "tool": "warpspec", "version": "0.4.0", "exit_code": exit, "result": result,
@@ -974,7 +1280,6 @@ mod tests {
 
     #[test]
     fn legacy_shapes_require_an_old_baseline() {
-        use summaries::Outcome;
         for (kind, gpu, exit) in [
             ("violation", true, 12),
             ("encoding_overflow", true, 1),

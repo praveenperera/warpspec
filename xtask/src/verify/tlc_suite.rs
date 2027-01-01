@@ -771,6 +771,9 @@ pub(super) enum CorpusPolicy {
 }
 
 impl SuiteStop {
+    /// A spec refused before an answer: `generation` with the reason `unsupported`
+    pub(super) const DECLINED: Self = Self(StopTag::Declined);
+
     fn of_result(result: &str) -> Result<Option<Self>> {
         match result.split_once(':') {
             Some(("stopped", label)) => Self::parse(label)

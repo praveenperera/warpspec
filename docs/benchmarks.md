@@ -2,7 +2,9 @@
 
 Wherever TLC 1.8.0 (dev rev `c058b21` for headline timings, release `40a7882` in newer corpus logs) has a result, the generated model is checked for the same distinct-state count, generated-state count (TLC's "states generated") and search depth. See `results/` for benchmark data and `results/tlc/` for TLC logs.
 
-## v0.4.0 highlights
+## Highlights
+
+These results were measured on v0.4.0 and have not been repeated on v0.5.0.
 
 On a Mac mini with Apple silicon, four CPU threads checked `EWD998` (N = 3, 1,520,618 distinct states) in **0.104 s** and `PaxosCommit` (1,321,761 distinct states) in **0.39 s**. For `EWD998` with N = 4, peak resident memory fell from **9.47 GB to 8.53 GB** compared with v0.3.2.
 
@@ -110,7 +112,9 @@ A property quantified over processes is many checks of one graph. `tests/specs/M
 
 "Before" is the pass that stored each product and checked one property after another. Computing each product node's successors from the graph, instead of storing them, takes about twice as long on one thread and a quarter of the memory.
 
-## Conformance and parity suites (v0.4.0)
+## Conformance and parity suites
+
+These results are from v0.4.0. The [suite baseline](../results/tlc-suite/README.md) records the current results for TLC’s `test-model` suite.
 
 | Suite | Result | Notes |
 |---|---:|---|
@@ -153,7 +157,7 @@ The Git tree IDs are `cb5013918079b3b19e1c077548bb4bcfb05994da` for Examples `sp
 
 The following coverage figures refer to earlier releases.
 
-In v0.4.0, warpspec matches TLC on **122 / 122** `≤ 5 s` models and **190 / 191** uncapped across the 191 exhaustive-search models listed in the `tlaplus/Examples` manifests (commit `ca16805`), with **0 wrong verdicts**.
+In v0.4.0, warpspec matched TLC on **122 / 122** `≤ 5 s` models and **190 / 191** uncapped across the 191 exhaustive-search models listed in the `tlaplus/Examples` manifests (commit `ca16805`), with **0 wrong verdicts**.
 
 In the earlier v0.3.0 4-thread run with a 120 s per-model cap, warpspec matched TLC's exact verdict and counts on 174 / 191 models, with **0 wrong verdicts or counts**:
 
@@ -212,7 +216,7 @@ Since this sweep, `TLCGet("-Dtlc2.tool.impl.Tool.cdot")` reads `"true"`, as in T
 
 Since this sweep, recursion on a runtime value runs as a loop in the generated model. `MCbtree` now generates in 0.3 s and `TLCSailfish1` in 0.8 s, and both match TLC's counts on the CPU and on Metal (2,820,091 generated, 374,727 distinct, depth 38; 314,144 generated, 109,604 distinct, depth 16). `TLCSailfish2` generates in 3.6 s (10.4 MB of Rust). `CoffeeCan3000Beans` stages in 93 s but its initial-state table of 4.5 million states makes 68 MB of Rust, over the 16 MB limit. `MCQuicksort` is refused for a liveness atom over 625 candidates, and with `--skip-liveness` its runtime `SUBSET SUBSET` and permutations would make over 7 GB of Rust. Neither of the last two is a recursion limit.
 
-Since then, every configuration above that fell back to safety for its liveness but EWD998 runs with it, and matches TLC: MCWriteThroughCache and MCLiveWriteThroughCache (28,170 generated, 5,196 distinct, depth 18), AllocatorImplementation (64,414, 17,701, 16), DijkstraMutex's `LSpec-model` (282,810, 90,882, 54), glowingRaccoon's `product` (376, 305, 23) and Barrier (194, 64, 7), each with no violation. Two refused ones now generate too: `MCDistributedReplicatedLog`, whose liveness runs under its VIEW (271, 37, 4, with `InSync` violated, as TLC finds), and `MCRealTimeHourClock`, whose `ErrorTemporal` is violated (696, 216, 2), as in TLC. Four that ran the generator out of memory or time now generate and match TLC: `CoffeeCan3000Beans` (18,000,002, 4,504,500, 1), `MCQuicksort` (11,223, 4,548, 9) and, with `--int-bits 5`, `EWD998PCal` (2,808,396, 321,370, 47); `CarTalkPuzzle` Model_3 is refused in 0.01 s for its 25,937,424,601-member function set, and `MCNanoSmall`, `Medium` and `Large` generate in 4 to 50 s but over the 16 MB limit (64 MB for `Small`). `EWD998ChanID` and `Huang` still stage past 4,000,000 temporaries, `EWD998Chan` and `TLCSailfish2` are over 16 MB, and `MCInnerSerial` is refused for `SUBSET` of a product of runtime sets.
+Since then, every configuration above that fell back to safety for its liveness but EWD998 runs with it, and matches TLC: MCWriteThroughCache and MCLiveWriteThroughCache (28,170 generated, 5,196 distinct, depth 18), AllocatorImplementation (64,414, 17,701, 16), DijkstraMutex's `LSpec-model` (282,810, 90,882, 54), glowingRaccoon's `product` (376, 305, 23) and Barrier (194, 64, 7), each with no violation. Two refused ones now generate too: `MCDistributedReplicatedLog`, whose liveness runs under its VIEW (271, 37, 4, with `InSync` violated, as TLC finds; no behavior contains that loop, so v0.5.0 [stops without an answer](tlc-compatibility.md)), and `MCRealTimeHourClock`, whose `ErrorTemporal` is violated (696, 216, 2), as in TLC. Four that ran the generator out of memory or time now generate and match TLC: `CoffeeCan3000Beans` (18,000,002, 4,504,500, 1), `MCQuicksort` (11,223, 4,548, 9) and, with `--int-bits 5`, `EWD998PCal` (2,808,396, 321,370, 47); `CarTalkPuzzle` Model_3 is refused in 0.01 s for its 25,937,424,601-member function set, and `MCNanoSmall`, `Medium` and `Large` generate in 4 to 50 s but over the 16 MB limit (64 MB for `Small`). `EWD998ChanID` and `Huang` still stage past 4,000,000 temporaries, `EWD998Chan` and `TLCSailfish2` are over 16 MB, and `MCInnerSerial` is refused for `SUBSET` of a product of runtime sets.
 
 ### TLC references
 

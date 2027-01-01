@@ -87,6 +87,8 @@ struct ConfigChecks {
 struct Comparison {
     baseline: Run,
     candidate: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tlc_prints: Option<TlcPrints>,
 }
 
 impl Checks {
@@ -217,11 +219,18 @@ impl Inputs {
                 };
                 let (baseline, candidate) = (run(Side::Baseline, &old), run(Side::Candidate, &new));
                 if let (Some(baseline), Some(candidate)) = (baseline, candidate) {
+                    let tlc_prints = witnesses.differing_prints(
+                        &examples.join(spec),
+                        &examples.join(cfg),
+                        &baseline.outcome(),
+                        &candidate.outcome(),
+                    );
                     rows.insert(
                         cfg.clone(),
                         Comparison {
                             baseline,
                             candidate,
+                            tlc_prints,
                         },
                     );
                 }
@@ -270,6 +279,7 @@ impl Inputs {
                                 Pair {
                                     baseline: row.baseline.outcome(),
                                     candidate: row.candidate.outcome(),
+                                    tlc_prints: row.tlc_prints,
                                 },
                             )
                         })
