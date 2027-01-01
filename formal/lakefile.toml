@@ -1,0 +1,46 @@
+name = "warpspec-formal"
+defaultTargets = ["SymLiveness", "CompactGeo", "CompilerSoundness", "LirGrowth", "LirTrapParity", "PackedAbi", "RankedBfs", "SafetyCert", "StateLayout", "TemporalAttribution"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "SymLiveness"
+srcDir = "sym-liveness/lean"
+roots = ["SymLiveness", "Fairness", "Examples", "Models", "Search", "Check", "Orbit"]
+
+[[lean_lib]]
+name = "CompactGeo"
+srcDir = "compact-set/lean"
+
+[[lean_lib]]
+name = "CompilerSoundness"
+srcDir = "compiler-soundness/lean"
+
+[[lean_lib]]
+name = "LirGrowth"
+srcDir = "lir-growth/lean"
+
+[[lean_lib]]
+name = "LirTrapParity"
+srcDir = "lir-trap-parity/lean"
+
+[[lean_lib]]
+name = "PackedAbi"
+srcDir = "packed-abi/lean"
+
+[[lean_lib]]
+name = "RankedBfs"
+srcDir = "ranked-bfs/lean"
+
+[[lean_lib]]
+name = "SafetyCert"
+srcDir = "safety-replay/lean"
+
+[[lean_lib]]
+name = "StateLayout"
+srcDir = "state-layout/lean"
+
+[[lean_lib]]
+name = "TemporalAttribution"
+srcDir = "temporal-attribution/lean"
