@@ -419,7 +419,7 @@ impl Actions<'_> {
         if !self.pending() {
             return Judgment::Accept;
         }
-        let mut prune = Vec::new();
+        let mut prune = Vec::with_capacity(self.required.len());
         for (required, f) in self.required.into_iter().zip(self.fair) {
             if required {
                 if !f.strong {
@@ -690,10 +690,338 @@ impl ViewAgreement {
     }
 }
 
+#[cfg(any(test, kani))]
+mod decisions {
+    use super::*;
+
+    pub fn agreement(live: u8, matches: u8) -> bool {
+        let mut agreement = ViewAgreement::default();
+        assert!(agreement.require_pass().is_ok());
+        for i in 0..4 {
+            let node = [crate::lit(false, i, true)];
+            if ViewAgreement::live_in([node.as_slice()].into_iter(), |_| true, &[live.into()]) {
+                agreement.observe(matches & (1 << i) != 0);
+            }
+            let prefix = (1 << (i + 1)) - 1;
+            assert!(agreement.require_pass().is_ok() == (live & prefix & !matches == 0));
+        }
+        agreement.require_pass().is_ok()
+    }
+
+    fn row(w: &[u64; 4], s: usize) -> u128 {
+        u128::from(w[2 * s]) | (u128::from(w[2 * s + 1]) << 64)
+    }
+
+    pub fn rank(words: &[u64; 4], state: usize, q: usize) -> u32 {
+        (row(words, state) & ((1u128 << q) - 1)).count_ones()
+    }
+
+    pub fn insert(mut words: [u64; 4], state: usize, q: usize, base: u32) -> bool {
+        let before = row(&words, state);
+        let other = row(&words, 1 - state);
+        let bit = 1u128 << q;
+        let present = before & bit != 0;
+        let id = base + rank(&words, state, q);
+        assert!(Pairs::row(&words, 2, state).held(base, q) == present.then_some(id));
+        let new = Pairs::insert(&mut words, 2, state as u32, q);
+        assert!(new != present);
+        assert!(row(&words, state) == before | bit);
+        assert!(row(&words, 1 - state) == other);
+        assert!(Pairs::row(&words, 2, state).held(base, q) == Some(id));
+        assert!(!Pairs::insert(&mut words, 2, state as u32, q));
+        new
+    }
+
+    pub struct Component {
+        pub promises: [u8; 2],
+        pub enabled: [u8; 2],
+        pub strong: u8,
+        // Each edge names its endpoints by their union, and its taken step atoms.
+        pub edges: [(u8, u8); 4],
+    }
+
+    impl Component {
+        fn rules(&self, promises: usize, clauses: usize) -> Rules {
+            let sets = self.promises[..promises]
+                .iter()
+                .map(|mask| (0..3).filter(move |q| mask & (1 << q) != 0));
+            let fair = (0..clauses).map(|i| Fair {
+                strong: self.strong & (1 << i) != 0,
+                enabled: i,
+                step: 1 - i,
+            });
+            Rules::new(3, sets, fair)
+        }
+
+        /// Promises decide only whether the edge sweep starts, never what it owes
+        pub fn gate(&self, nodes: u8, promises: usize, clauses: usize) -> bool {
+            let rules = self.rules(promises, clauses);
+            let mut states = rules.component(nodes.count_ones() as usize, true).unwrap();
+            for q in 0..3 {
+                if nodes & (1 << q) != 0 {
+                    states.visit(q, |i| self.enabled[i] & (1 << q) != 0);
+                }
+            }
+            let actions = states.actions();
+            let visited = self.promises[..promises]
+                .iter()
+                .all(|mask| mask & nodes != 0);
+            assert!(actions.is_some() == visited);
+            if let Some(actions) = actions {
+                assert!(actions.required.len() == clauses && actions.fair.len() == clauses);
+                let mut open = 0;
+                for i in 0..clauses {
+                    let owed = if self.strong & (1 << i) != 0 {
+                        self.enabled[i] & nodes != 0
+                    } else {
+                        self.enabled[i] & nodes == nodes
+                    };
+                    assert!(actions.required[i] == owed);
+                    open += usize::from(owed);
+                }
+                assert!(actions.open == open);
+            }
+            visited
+        }
+
+        pub fn check(&self, nodes: u8, promises: usize, clauses: usize) -> Judgment {
+            let rules = self.rules(promises, clauses);
+            let internal = |ends: u8| ends != 0 && ends & !nodes == 0;
+            let looped = self
+                .edges
+                .iter()
+                .any(|&(ends, _)| internal(ends) && ends.is_power_of_two());
+            let size = nodes.count_ones() as usize;
+            let cyclic = size > 1 || self.edges.iter().any(|&(ends, _)| ends == nodes);
+            if !cyclic {
+                assert!(rules.component(size, looped).is_none());
+                return Judgment::Reject;
+            }
+            assert!(size > 1 || looped);
+            // A lone node is looped here, which the solver must see as a constant.
+            let mut states = rules.component(size, looped || size == 1).unwrap();
+            for q in 0..3 {
+                if nodes & (1 << q) != 0 {
+                    states.visit(q, |i| self.enabled[i] & (1 << q) != 0);
+                }
+            }
+            let actions = states.actions();
+            let visited = self.promises[..promises]
+                .iter()
+                .all(|mask| mask & nodes != 0);
+            assert!(actions.is_some() == visited);
+            let Some(mut actions) = actions else {
+                return Judgment::Reject;
+            };
+            for &(ends, taken) in &self.edges {
+                if internal(ends) {
+                    actions.credit(|step| taken & (1 << step) != 0);
+                }
+            }
+            let result = actions.judge();
+            let mut reject = false;
+            let mut prune = 0u8;
+            for i in 0..clauses {
+                let witnessed = self.edges.iter().any(|&(ends, taken)| {
+                    ends != 0 && ends | nodes == nodes && taken & (2 >> i) != 0
+                });
+                if !witnessed {
+                    if self.strong & (1 << i) == 0 {
+                        reject |= self.enabled[i] & nodes == nodes;
+                    } else if self.enabled[i] & nodes != 0 {
+                        prune |= 1 << i;
+                    }
+                }
+            }
+            match &result {
+                Judgment::Accept => assert!(!reject && prune == 0),
+                Judgment::Reject => assert!(reject),
+                Judgment::Prune(mask) => {
+                    assert!(!reject && prune != 0);
+                    for bits in 0..4 {
+                        assert!(mask.retains(|i| bits & (1 << i) != 0) == (bits & prune == 0));
+                    }
+                    assert!(mask.0.len() == prune.count_ones() as usize);
+                    assert!(mask.0.iter().all(|&i| i < clauses));
+                }
+            }
+            result
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{Judgment, decisions::*};
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn alias_agreement() {
+        let live = kani::any();
+        let matches = kani::any();
+        let pass = agreement(live, matches);
+        kani::cover!(pass && live == 15);
+        kani::cover!(pass && live == 0 && matches == 0);
+        kani::cover!(!pass && live == 15 && matches == 14);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn pair_rank() {
+        let base: u32 = kani::any();
+        let words = kani::any();
+        let q = kani::any::<usize>() % 128;
+        let state = kani::any::<usize>() % 2;
+        let offset = rank(&words, state, q);
+        kani::assume(base <= u32::MAX - offset);
+        let new = insert(words, state, q, base);
+        kani::cover!(new && q == 0 && base == u32::MAX);
+        kani::cover!(!new && q == 63);
+        kani::cover!(new && q == 64);
+        kani::cover!(new && q == 127 && state == 1 && offset == 127 && base == u32::MAX - 127);
+    }
+
+    fn component() -> Component {
+        let c = Component {
+            promises: kani::any(),
+            enabled: kani::any(),
+            strong: kani::any(),
+            edges: kani::any(),
+        };
+        for &(ends, _) in &c.edges {
+            kani::assume(ends < 7);
+        }
+        c
+    }
+
+    // A concrete node mask, and promises apart from fairness, bound the solver's memory.
+    fn promises(nodes: u8) {
+        for count in 0..3 {
+            let result = component().check(nodes, count, 0);
+            kani::cover!(result == Judgment::Accept);
+        }
+    }
+
+    fn fairness(nodes: u8) {
+        for clauses in 1..3 {
+            let result = component().check(nodes, 0, clauses);
+            kani::cover!(result == Judgment::Accept);
+            kani::cover!(result == Judgment::Reject);
+            kani::cover!(matches!(&result, Judgment::Prune(p) if p.0.len() == clauses));
+        }
+    }
+
+    fn gate(nodes: u8) {
+        for count in 1..3 {
+            for clauses in 1..3 {
+                let open = component().gate(nodes, count, clauses);
+                kani::cover!(open);
+                kani::cover!(!open);
+            }
+        }
+    }
+
+    macro_rules! per_component {
+        ($($name:ident: $nodes:literal,)*) => {$(
+            mod $name {
+                #[kani::proof]
+                #[kani::unwind(6)]
+                fn promises() {
+                    super::promises($nodes);
+                }
+
+                #[kani::proof]
+                #[kani::unwind(6)]
+                fn fairness() {
+                    super::fairness($nodes);
+                }
+
+                #[kani::proof]
+                #[kani::unwind(6)]
+                fn gate() {
+                    super::gate($nodes);
+                }
+            }
+        )*};
+    }
+
+    per_component! {
+        node_a: 0b001,
+        node_b: 0b010,
+        nodes_ab: 0b011,
+        node_c: 0b100,
+        nodes_ac: 0b101,
+        nodes_bc: 0b110,
+        nodes_abc: 0b111,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lit;
+
+    #[test]
+    fn only_live_aliases_must_agree_on_every_prefix() {
+        for live in 0..16 {
+            for matches in 0..16 {
+                decisions::agreement(live, matches);
+            }
+        }
+    }
+
+    #[test]
+    fn every_pair_position_preserves_both_rows_and_rank() {
+        for state in 0..2 {
+            for q in 0..128 {
+                for words in [
+                    [0; 4],
+                    [u64::MAX; 4],
+                    [1, 2, 3, 4],
+                    [u64::MAX, 0, 0, u64::MAX],
+                ] {
+                    for base in [0, u32::MAX - decisions::rank(&words, state, q)] {
+                        decisions::insert(words, state, q, base);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers() {
+        for nodes in 1..8 {
+            for a in 0..8 {
+                for b in 0..8 {
+                    let mut c = decisions::Component {
+                        promises: [a, b],
+                        enabled: [a, b],
+                        strong: 0,
+                        edges: [(1, 0), (2, 0), (4, 0), (0, 0)],
+                    };
+                    for promises in 0..=2 {
+                        c.check(nodes, promises, 0);
+                    }
+                    c.promises = [7, 7];
+                    for strong in 0..4 {
+                        c.strong = strong;
+                        for taken in 0..16 {
+                            c.edges = [
+                                (1, taken & 3),
+                                (3, taken >> 2),
+                                (6, taken & 3),
+                                (5, taken >> 2),
+                            ];
+                            for clauses in 1..=2 {
+                                c.check(nodes, 2, clauses);
+                                c.gate(nodes, 2, clauses);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn view_groups_and_late_expansion_follow_exploration_order() {
