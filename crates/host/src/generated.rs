@@ -212,6 +212,31 @@ mod tests {
     }
 
     #[test]
+    fn a_check_of_a_cut_short_append_stops_the_claim() {
+        // TLC finds a violation in each: Inv in SeqCapEnabled's initial state, where ENABLED
+        // tests Len(Append(s, 1)) of a sequence at its cap, and each Prop on the step the
+        // CONSTRAINT prunes, where the check reads Append(s, 1) past the cap, its length or its
+        // last element. The checker cannot hold that value, so it stops rather than judge the
+        // cut-short one and pass
+        use warpspec_abi::wire::claim::{EngineStop, Search, SearchExit, Stop};
+
+        use crate::search::test_support::{claim, request};
+
+        fn stops<P: Spec>() {
+            let exit = claim::<P>(&request::<P>(Search::Bfs), &crate::Storage::default()).unwrap();
+            let outcome = exit.claim().outcome();
+            let encoding = matches!(outcome, SearchExit::Stopped(EngineStop { reason: Stop::Encoding { .. }, .. }));
+            assert!(encoding, "{}: {outcome:?}", P::meta().name);
+        }
+        let _runtime = crate::rt::test_support::runtime_alone();
+        stops::<seq_cap_enabled::Params>();
+        stops::<pruned_seq_prop::Params>();
+        stops::<pruned_seq_guard_fold::Params>();
+        stops::<pruned_seq_guard_fork::Params>();
+        stops::<pruned_seq_guard_elem::Params>();
+    }
+
+    #[test]
     fn enabled_over_a_cut_short_append_stops_the_run() {
         let _runtime = crate::rt::test_support::runtime_alone();
         // TLC finds Inv violated in the initial state, where ENABLED tests Len(Append(s, 1))

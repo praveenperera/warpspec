@@ -121,6 +121,7 @@ fn tables(dir: &std::path::Path) -> Vec<(&'static str, Storage)> {
         ("wide", one(Table::Wide, None)),
         ("compact", one(compact(1 << 14), None)),
         ("spilled", one(Table::Exact, spill(0))),
+        ("wide and spilled", one(Table::Wide, spill(0))),
         ("spilled as it fills", one(compact(16), spill(4096))),
     ]
 }
