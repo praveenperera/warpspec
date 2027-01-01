@@ -8999,16 +8999,13 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
             &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest"),
         )
         .expect("manifest JSON");
-        let data = dir.join(manifest["data"].as_str().expect("data dir"));
+        let saved = &manifest["checkpoint"];
+        let data = dir.join(format!("ckpt-{}", saved["seq"]));
         let arena = std::fs::metadata(data.join("arena.bin")).map(|m| m.len());
-        assert_eq!(
-            manifest["intern"]["bytes"].as_u64(),
-            arena.ok(),
-            "{manifest}"
-        );
+        assert_eq!(saved["intern"]["bytes"].as_u64(), arena.ok(), "{manifest}");
         // the sequences of InternSymSeqs all pack
         assert_eq!(
-            manifest["intern"].is_null(),
+            saved["intern"].is_null(),
             name == "checkpoint-packed",
             "{manifest}"
         );
@@ -9646,10 +9643,11 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
             &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest"),
         )
         .expect("manifest JSON");
-        let data = dir.join(manifest["data"].as_str().expect("data dir"));
+        let saved = &manifest["checkpoint"];
+        let data = dir.join(format!("ckpt-{}", saved["seq"]));
         let arena = std::fs::metadata(data.join("arena.bin")).expect("arena.bin");
         assert_eq!(
-            manifest["intern"]["bytes"].as_u64(),
+            saved["intern"]["bytes"].as_u64(),
             Some(arena.len()),
             "{name}"
         );
@@ -14062,8 +14060,7 @@ fn a_checkpoint_master_saved_is_refused() {
 
 /// A checkpoint names the generated model, not how it was compiled: one saved under jit or
 /// rustc resumes under each of them and under auto to the uninterrupted run's counts. The
-/// model is 18 words, which the model ABI's drivers pad to 20 and rustc's runner does not,
-/// and the rustc runner's manifest orders its keys as the zero-rustc runner's does not
+/// model is 18 words, which the model ABI's drivers pad to 20 and rustc's runner does not
 #[test]
 fn checkpoints_resume_under_every_cpu_backend() {
     let dir = fresh_dir("checkpoint-backends");
@@ -14110,7 +14107,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
             serde_json::from_slice(&std::fs::read(ckpt.join("manifest.json")).expect("manifest"))
                 .expect("manifest json");
         assert_eq!(
-            manifest["identity"]["state_words"], 18,
+            manifest["checkpoint"]["identity"]["state_words"], 18,
             "{saved}: {manifest}"
         );
         for (resume, runs) in [("auto", "jit"), ("jit", "jit"), ("rustc", "rustc")] {
@@ -14129,6 +14126,85 @@ fn checkpoints_resume_under_every_cpu_backend() {
             );
         }
     }
+}
+
+/// A checkpoint is refused by another build of its model, though the name, the state width and
+/// everything else it identifies are the same: one that computes the same states by other
+/// code, and one that checks another list of invariants
+#[test]
+fn a_checkpoint_is_refused_by_another_build_of_its_model() {
+    let dir = fresh_dir("checkpoint-rebuilt");
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(&path, text).expect("write input");
+        path.to_str().expect("utf-8 path").to_owned()
+    };
+    let module = |next: &str| {
+        format!(
+            "---- MODULE Steps ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x < 6 /\\ \\E d \\in 1..2 : x' = {next}\n\
+             Low == x < 20\nOdd == x /= 30\n====\n"
+        )
+    };
+    let spec = file("Steps.tla", &module("2 * x + d"));
+    let recoded = file("recoded/Steps.tla", &module("d + 2 * x"));
+    let head = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let odd = file("Odd.cfg", &format!("{head}INVARIANT Odd\n"));
+    let low = file("Low.cfg", &format!("{head}INVARIANT Low\n"));
+    let both = file("Both.cfg", &format!("{head}INVARIANTS Low Odd\n"));
+    let check = |spec: &str, cfg: &str, flag: &str, ckpt: &Path| {
+        let ckpt = ckpt.to_str().expect("utf-8 path");
+        warpspec(&["check", spec, cfg, "--cpu", flag, ckpt, "--json"])
+    };
+    let save = |name: &str, spec: &str, cfg: &str| -> (PathBuf, Value) {
+        let ckpt = dir.join(name);
+        let out = check(spec, cfg, "--checkpoint", &ckpt)
+            .env("TLAGPU_PAUSE_AT_DEPTH", "2")
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(3), "{name}: {v}");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(ckpt.join("manifest.json")).expect("manifest"))
+                .expect("manifest json");
+        (ckpt, manifest["checkpoint"]["identity"].clone())
+    };
+    let (saved, identity) = save("saved", &spec, &odd);
+    assert_eq!(identity["model"], "Steps", "{identity}");
+    for (name, spec, cfg) in [
+        ("other code", &recoded, &odd),
+        ("an added invariant", &spec, &both),
+        ("a replaced invariant", &spec, &low),
+    ] {
+        let (_, mut other) = save(name, spec, cfg);
+        assert_ne!(other["artifact"], identity["artifact"], "{name}");
+        other["artifact"] = identity["artifact"].clone();
+        assert_eq!(other, identity, "{name} changes the artifact alone");
+
+        let before = std::fs::read(saved.join("manifest.json")).expect("manifest");
+        let out = check(spec, cfg, "--recover", &saved)
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{name}: {v}");
+        assert_eq!(v["result"], "stopped", "{name}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("the checkpoint is of a different model")),
+            "{name}: {v}"
+        );
+        assert!(v["stats"].is_null() && v["trace"].is_null(), "{name}: {v}");
+        let after = std::fs::read(saved.join("manifest.json")).expect("manifest");
+        assert!(before == after, "{name} changed the checkpoint");
+    }
+    let out = check(&spec, &odd, "--recover", &saved)
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (13, 13, 4), "{v}");
 }
 
 /// A checkpoint saved by the retired pre-LIR emitter (3b56af78) is refused cleanly by its format

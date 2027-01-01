@@ -5,35 +5,41 @@
 //! A checkpoint is what a level boundary holds: the totals, the visited fingerprint keys, the
 //! lineage log for rebuilding traces without retaining earlier levels, and the next level's
 //! states packed in the model's own words each (`Spec::words`, without the padding a model the
-//! drivers run at a wider width has). The run that resumes restores visited keys, lineage, and
+//! search runs at a wider width has). The run that resumes restores visited keys, lineage, and
 //! the current level directly, so a checkpoint does not depend on how the run that saved it
 //! kept them, and a generated model's checkpoint resumes whether rustc or Cranelift compiled
 //! the model. `DIR/manifest.json` names the one valid checkpoint; its data sits in
 //! `DIR/ckpt-<seq>/`, written first under a `.tmp` name, synced and renamed, before a new
 //! manifest replaces the old one by a rename. A run killed while it saves leaves the last
 //! committed checkpoint whole, and the next save removes what it left. One run at a time holds
-//! `DIR/lock`. The manifest carries its own checksum and the model's identity (a hash of its
-//! generated code, which covers the spec, the cfg and every generator flag, and its layout),
-//! and `--recover` refuses a checkpoint of another model or an older format version
+//! `DIR/lock`.
+//!
+//! [`CheckpointManifest`] owns the file's format and its checksum, and its
+//! [`CheckpointIdentity`] owns what two runs must share. This module derives every length it
+//! can from the manifest's counts, and checks the others before a save replaces the manifest
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre::{Result, bail, eyre};
-use serde_json::{Value, json};
-use warpspec_abi::wire::VisitedIndex;
+use color_eyre::eyre::{Result, bail, ensure, eyre};
+use warpspec_abi::wire::claim::Request;
+use warpspec_abi::wire::{
+    CheckpointIdentity, CheckpointManifest, CheckpointRefusal, CheckpointTotals, KeyWidth, NonEmpty, SavedArena,
+    SavedFrontier, SavedVisited, SavedWords, VisitedIndex,
+};
 
-use crate::Totals;
-use crate::generated::{ArenaUnanswered, InternHooks, ModelCode, Spec, SpecMeta};
+use crate::generated::{ArenaUnanswered, InternHooks, Spec, SpecMeta};
 use warpspec_store::spill::{as_bytes, as_bytes_mut};
 
-const MANIFEST: &str = "manifest.json";
+const MANIFEST: &str = CheckpointManifest::FILE;
 const LOCK: &str = "lock";
-const FORMAT: &str = "warpspec-checkpoint";
-const VERSION: u64 = 2;
+const VISITED: &str = "visited.bin";
+const LINEAGE: &str = "lineage.bin";
+const FRONTIER: &str = "frontier.bin";
 /// The interned-value arena's snapshot in a data directory, for a model whose states hold
 /// handles into it
 const ARENA: &str = "arena.bin";
@@ -106,107 +112,21 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// `v` as compact JSON with every object's keys in order, which the manifest's checksum
-/// covers: a runner whose serde_json keeps insertion order and one that sorts keys then agree
-/// on the same manifest, and the sorted form is what a sorting runner always wrote
-fn canonical(v: &Value) -> String {
-    match v {
-        Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect();
-            keys.sort();
-            let fields: Vec<String> = keys.iter().map(|k| format!("{}:{}", Value::String((*k).clone()), canonical(&o[k.as_str()]))).collect();
-            format!("{{{}}}", fields.join(","))
-        }
-        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
-        v => v.to_string(),
-    }
-}
-
-/// The hash of a generated model's code: its lines without comments, since the header names
-/// the spec and cfg by path, and the same files elsewhere give the same model
-fn source_hash(src: &[u8]) -> u64 {
-    let code: Vec<&[u8]> = src.split(|&b| b == b'\n').filter(|l| !l.trim_ascii_start().starts_with(b"//")).collect();
-    fnv(&code.join(&b'\n'))
-}
-
-/// What must match between the run that saved a checkpoint and the one that resumes it;
-/// `deadlock` is whether the run checks deadlock, which `--no-deadlock` turns off, and `bits`
-/// the width of the keys that tell its states apart. Nothing in
-/// it depends on how the model was compiled (its name in the runner, or the width the drivers
-/// pad its states to), so a generated model's checkpoint resumes under any CPU backend
-fn identity(meta: &'static SpecMeta, words: usize, deadlock: bool, bits: u64) -> Value {
-    let mut id = json!({
-        "source_hash": format!("{:016x}", match meta.code {
-            ModelCode::Generated(src) => source_hash(src),
-            // a library's bytes, whatever built them, are the model it runs
-            ModelCode::Library(hash) => hash,
-        }),
-        "state_words": words,
-        "invariants": meta.invariant_names,
-        "check_deadlock": deadlock,
-        "init_generated": meta.init_generated,
-        "little_endian": cfg!(target_endian = "little"),
-    });
-    if meta.symmetry {
-        id["symmetry_frontier_order"] = json!("bfs-1-worker");
-    }
-    if bits != 64 {
-        id[FINGERPRINT_BITS] = json!(bits);
-    }
-    id
-}
-
-/// The identity's width of the keys the visited set holds, absent for 64
-const FINGERPRINT_BITS: &str = "fingerprint_bits";
-
-/// The width of the keys a checkpoint's identity says its visited set holds
-fn fingerprint_bits(id: &Value) -> Option<u64> {
-    match id.get(FINGERPRINT_BITS) {
-        None => Some(64),
-        Some(v) => v.as_u64(),
-    }
-}
-
-/// A saved data file: its name in the checkpoint's data directory, its length and checksum
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    name: String,
-    words: u64,
-    sum: u64,
-}
-
-impl Entry {
-    fn to_json(&self) -> Value {
-        json!({"file": self.name, "words": self.words, "sum": format!("{:016x}", self.sum)})
-    }
-
-    fn parse(v: &Value) -> Option<Self> {
-        let name = v.get("file")?.as_str()?;
-        // a file name of the checkpoint's own, never a path out of its directory
-        if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
-            return None;
-        }
-
-        Some(Self { name: name.to_string(), words: v.get("words")?.as_u64()?, sum: u64::from_str_radix(v.get("sum")?.as_str()?, 16).ok()? })
-    }
-}
-
 /// A data file being written
 pub(crate) struct Out {
     file: BufWriter<File>,
-    name: String,
     words: u64,
     sum: Sum,
-    /// For states the drivers pad: the padded width, the model's own, and how far into the
+    /// For states the search pads: the padded width, the model's own, and how far into the
     /// current padded state the words put so far reach; only the model's own words are saved
     trim: Option<(usize, usize, usize)>,
 }
 
 impl Out {
-    fn create(dir: &Path, name: String) -> Result<Self> {
-        let path = dir.join(&name);
+    fn create(dir: &Path, name: &str) -> Result<Self> {
+        let path = dir.join(name);
         let file = File::create(&path).map_err(|e| eyre!("checkpoint {}: {e}", path.display()))?;
-        Ok(Self { file: BufWriter::with_capacity(1 << 20, file), name, words: 0, sum: Sum::new(), trim: None })
+        Ok(Self { file: BufWriter::with_capacity(1 << 20, file), words: 0, sum: Sum::new(), trim: None })
     }
 
     pub(crate) fn put(&mut self, words: &[u64]) -> Result<()> {
@@ -230,85 +150,83 @@ impl Out {
         Ok(())
     }
 
-    fn finish(self) -> Result<Entry> {
+    fn finish(self) -> Result<SavedWords> {
         let file = self.file.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
-        Ok(Entry { name: self.name, words: self.words, sum: self.sum.0 })
+        Ok(SavedWords { words: self.words, sum: self.sum.0 })
     }
 }
 
 /// A checkpoint's data, written into its staging directory
-pub(crate) struct Stage {
-    dir: PathBuf,
-    visited: Option<(Entry, Option<u64>)>,
-    lineage: Option<Entry>,
-    frontier: Option<(Entry, u64)>,
-    /// The model's own words per state, which the frontier saves of each state
-    words: usize,
+pub(crate) struct Stage<'a> {
+    dir: &'a Path,
+    identity: &'a CheckpointIdentity,
+    /// Distinct states, which the visited set must hold
+    distinct: u64,
+    visited: Option<SavedVisited>,
+    lineage: Option<SavedWords>,
+    frontier: Option<SavedFrontier>,
 }
 
-impl Stage {
+impl Stage<'_> {
+    fn write(&self, name: &str, words: Option<u64>, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<SavedWords> {
+        let mut out = Out::create(self.dir, name)?;
+        f(&mut out)?;
+        let saved = out.finish()?;
+        if let Some(words) = words {
+            ensure!(saved.words == words, "checker error: a checkpoint's {name} of {} words, not {words}", saved.words);
+        }
+        Ok(saved)
+    }
+
     /// Writes the visited fingerprint keys through `f`
     pub(crate) fn visited(&mut self, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
-        let mut out = Out::create(&self.dir, "visited.bin".to_string())?;
-        f(&mut out)?;
-        self.visited = Some((out.finish()?, None));
+        let saved = self.write(VISITED, self.distinct.checked_mul(self.identity.keys().words()), f)?;
+        self.visited = Some(SavedVisited::Keys { sum: saved.sum });
         Ok(())
     }
 
     /// Writes raw compact-set buckets (`buckets` buckets of `cset::WORDS` words) through `f`
     pub(crate) fn visited_buckets(&mut self, buckets: u64, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
-        let mut out = Out::create(&self.dir, "visited.bin".to_string())?;
-        f(&mut out)?;
-        self.visited = Some((out.finish()?, Some(buckets)));
+        let buckets = NonZeroU64::new(buckets).ok_or_else(|| eyre!("checker error: a compact set of no buckets"))?;
+        let saved = self.write(VISITED, buckets.get().checked_mul(crate::cset::WORDS as u64), f)?;
+        self.visited = Some(SavedVisited::Buckets { buckets, sum: saved.sum });
         Ok(())
     }
 
     /// Writes the lineage log through `f`
     pub(crate) fn lineage(&mut self, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
-        let mut out = Out::create(&self.dir, "lineage.bin".to_string())?;
-        f(&mut out)?;
-        self.lineage = Some(out.finish()?);
+        self.lineage = Some(self.write(LINEAGE, None, f)?);
         Ok(())
     }
 
     /// Writes the next level's states, `w` words each, through `f`
     pub(crate) fn frontier(&mut self, w: usize, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
-        let own = self.words;
-        let mut out = Out::create(&self.dir, "frontier.bin".to_string())?;
-        if own > w {
-            bail!("checker error: states of {own} words held in {w}");
-        }
-        if own < w {
-            out.trim = Some((w, own, 0));
-        }
-        f(&mut out)?;
-        if out.trim.is_some_and(|(_, _, at)| at != 0) || out.words % own as u64 != 0 {
-            bail!("checker error: a frontier of {} words does not hold whole states of {own} words", out.words);
-        }
-
-        let states = out.words / own as u64;
-        self.frontier = Some((out.finish()?, states));
+        let own = usize::try_from(self.identity.state_words().get())?;
+        ensure!(own <= w, "checker error: states of {own} words held in {w}");
+        let saved = self.write(FRONTIER, None, |out| {
+            out.trim = (own < w).then_some((w, own, 0));
+            f(out)?;
+            ensure!(out.trim.is_none_or(|(_, _, at)| at == 0), "checker error: a frontier of partial states");
+            Ok(())
+        })?;
+        let states = NonZeroU64::new(saved.words / own as u64).filter(|n| n.get().checked_mul(own as u64) == Some(saved.words));
+        let states = states.ok_or_else(|| {
+            eyre!("checker error: a frontier of {} words does not hold whole states of {own} words", saved.words)
+        })?;
+        self.frontier = Some(SavedFrontier { states, sum: saved.sum });
         Ok(())
     }
 
     /// Everything a checkpoint holds, once each part was written
-    fn finish(self) -> Result<Staged> {
+    fn finish(self) -> Result<(SavedVisited, SavedWords, SavedFrontier)> {
         let missing = |part| eyre!("checker error: a checkpoint without its {part}");
-        let (visited, visited_buckets) = self.visited.ok_or_else(|| missing("visited set"))?;
-        let (frontier, states) = self.frontier.ok_or_else(|| missing("frontier"))?;
-        let lineage = self.lineage.ok_or_else(|| missing("lineage log"))?;
-        Ok(Staged { visited, visited_buckets, lineage, frontier, states })
+        Ok((
+            self.visited.ok_or_else(|| missing("visited set"))?,
+            self.lineage.ok_or_else(|| missing("lineage log"))?,
+            self.frontier.ok_or_else(|| missing("frontier"))?,
+        ))
     }
-}
-
-/// The data files of a checkpoint about to be committed
-struct Staged {
-    visited: Entry,
-    visited_buckets: Option<u64>,
-    lineage: Entry,
-    frontier: Entry,
-    states: u64,
 }
 
 /// The checkpoint a directory's manifest names
@@ -327,77 +245,88 @@ fn data_name(seq: u64) -> String {
 pub(crate) struct Loaded {
     /// The directory `--recover` named
     from: PathBuf,
-    data: PathBuf,
-    seq: u64,
-    pub(crate) tot: Totals,
-    visited: Entry,
-    visited_buckets: Option<u64>,
-    lineage: Entry,
-    frontier: Entry,
-    pub(crate) states: u64,
-    /// The model's own words per state, which the frontier holds of each
-    words: usize,
-    seconds: f64,
-    /// The arena snapshot's length and FNV-1a, for a model whose states hold interned handles
-    arena: Option<(u64, u64)>,
+    manifest: CheckpointManifest,
 }
 
 impl Loaded {
+    pub(crate) fn totals(&self) -> &CheckpointTotals {
+        &self.manifest.totals
+    }
+
+    /// States of the level to expand first
+    pub(crate) fn states(&self) -> NonZeroU64 {
+        self.manifest.frontier.states
+    }
+
+    fn data(&self) -> PathBuf {
+        self.from.join(data_name(self.manifest.seq))
+    }
+
+    /// Each data file with the length the manifest's counts give it, `None` where no file
+    /// is that long
+    fn files(&self) -> [(&'static str, Option<u64>, u64); 3] {
+        let CheckpointManifest { identity, totals, visited, lineage, frontier, .. } = &self.manifest;
+        let (visited, visited_sum) = match *visited {
+            SavedVisited::Keys { sum } => (totals.distinct.checked_mul(identity.keys().words()), sum),
+            SavedVisited::Buckets { buckets, sum } => (buckets.get().checked_mul(crate::cset::WORDS as u64), sum),
+        };
+        let states = frontier.states.get().checked_mul(identity.state_words().get());
+        [(VISITED, visited, visited_sum), (LINEAGE, Some(lineage.words), lineage.sum), (FRONTIER, states, frontier.sum)]
+    }
+
     /// Compact bucket count when `visited.bin` stores raw compact-set buckets, else None
     pub(crate) fn visited_buckets(&self) -> Option<u64> {
-        self.visited_buckets
+        match self.manifest.visited {
+            SavedVisited::Keys { .. } => None,
+            SavedVisited::Buckets { buckets, .. } => Some(buckets.get()),
+        }
     }
 
     /// Streams raw compact-set bucket words (`cset::WORDS` words per bucket) to `f`
     pub(crate) fn read_visited_buckets(&self, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        if self.visited_buckets.is_none() {
+        if self.visited_buckets().is_none() {
             bail!("--recover {}: checkpoint visited set is not stored as compact buckets", self.from.display());
         }
-        self.read_entry_in(&self.visited, BLOCK / crate::cset::WORDS * crate::cset::WORDS, f)
+        self.read(VISITED, BLOCK / crate::cset::WORDS * crate::cset::WORDS, f)
     }
 
-    /// Streams the saved visited keys (1 word each, or 2 words each when `wide`) to `f`
-    pub(crate) fn read_visited(&self, wide: bool, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        if let Some(nb) = self.visited_buckets {
-            if wide {
-                bail!("--recover {}: compact bucket checkpoint cannot provide 128-bit keys", self.from.display());
+    /// Streams the saved visited keys, each of the identity's width, to `f`
+    pub(crate) fn read_visited(&self, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+        let Some(nb) = self.visited_buckets() else {
+            let stride = self.manifest.identity.keys().words() as usize;
+            return self.read(VISITED, BLOCK / stride * stride, f);
+        };
+        let g = crate::cset::Geo::new(nb);
+        let mut j0 = 0u64;
+        let mut keys = Vec::new();
+        self.read_visited_buckets(|words| {
+            keys.clear();
+            for w in words.as_chunks::<{ crate::cset::WORDS }>().0 {
+                g.keys(j0, w, |k| keys.push(k));
+                j0 += 1;
             }
-            let g = crate::cset::Geo::new(nb);
-            let mut j0 = 0u64;
-            let mut keys = Vec::new();
-            return self.read_entry_in(&self.visited, BLOCK / crate::cset::WORDS * crate::cset::WORDS, |words| {
-                keys.clear();
-                for w in words.as_chunks::<{ crate::cset::WORDS }>().0 {
-                    g.keys(j0, w, |k| keys.push(k));
-                    j0 += 1;
-                }
-                if !keys.is_empty() {
-                    f(&keys)?;
-                }
-                Ok(())
-            });
-        }
-        let stride = if wide { 2 } else { 1 };
-        self.read_entry_in(&self.visited, BLOCK / stride * stride, f)
+            if !keys.is_empty() {
+                f(&keys)?;
+            }
+            Ok(())
+        })
     }
 
     /// Streams the saved lineage words to `f`
     pub(crate) fn read_lineage(&self, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        self.read_entry_in(&self.lineage, BLOCK, f)
+        self.read(LINEAGE, BLOCK, f)
     }
 
     /// Calls `f` with the frontier's packed states, `w` words each with the words past the
     /// model's own zero, in blocks of whole states
     pub(crate) fn read_frontier(&self, w: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        let own = self.words;
+        let own = usize::try_from(self.manifest.identity.state_words().get())?;
         if own == w {
-            return self.read_entry_in(&self.frontier, BLOCK / w * w, f);
+            return self.read(FRONTIER, BLOCK / w * w, f);
         }
-        if own > w {
-            bail!("checker error: states of {own} words held in {w}");
-        }
+        ensure!(own < w, "checker error: states of {own} words held in {w}");
         let mut wide = Vec::with_capacity(BLOCK / own * w);
-        self.read_entry_in(&self.frontier, BLOCK / own * own, |words| {
+        self.read(FRONTIER, BLOCK / own * own, |words| {
             wide.clear();
             for s in words.chunks_exact(own) {
                 wide.extend_from_slice(s);
@@ -407,11 +336,12 @@ impl Loaded {
         })
     }
 
-    fn read_entry_in(&self, e: &Entry, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        let path = self.data.join(&e.name);
+    fn read(&self, file: &'static str, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+        let (name, words, want) = self.files().into_iter().find(|(name, ..)| *name == file).expect("a data file of a checkpoint");
+        let path = self.data().join(name);
         let mut r = BufReader::with_capacity(1 << 20, File::open(&path).map_err(|err| eyre!("--recover {}: {err}", path.display()))?);
         let mut sum = Sum::new();
-        let mut left = e.words;
+        let mut left = words.ok_or_else(|| eyre!("--recover {}: {MANIFEST} is corrupt: {name} is too long", self.from.display()))?;
         let mut buf = vec![0u64; block.max(1)];
         while left > 0 {
             let n = left.min(buf.len() as u64) as usize;
@@ -421,7 +351,7 @@ impl Loaded {
             left -= n as u64;
         }
 
-        if sum.0 != e.sum || r.read(&mut [0u8])? != 0 {
+        if sum.0 != want || r.read(&mut [0u8])? != 0 {
             bail!("--recover {}: {} is corrupt: its contents differ from what the checkpoint saved", self.from.display(), path.display());
         }
 
@@ -453,9 +383,7 @@ pub(crate) struct Session {
     pause_at: Option<u64>,
     saves: u64,
     save_s: f64,
-    identity: Value,
-    /// The model's own words per state
-    words: usize,
+    identity: CheckpointIdentity,
     /// The model's arena, saved with each checkpoint, when its states hold interned handles
     intern: Option<InternHooks>,
     resume: Option<Loaded>,
@@ -683,11 +611,11 @@ fn try_lock(f: &File) -> std::io::Result<bool> {
     }
 }
 
-use warpspec_abi::wire::{Arena, CheckpointManifest, CheckpointTotals, NonEmpty};
-
-/// The checkpoint `dir/manifest.json` names, checked against the model `id` and its files
-fn load(dir: &Path, id: &Value) -> Result<Loaded> {
-    let bad = |why: &str| eyre!("--recover {}: {why}", dir.display());
+/// The checkpoint `dir/manifest.json` names, which the run `run` may resume, with its files in
+/// place. A file cut short or missing fails here, before the run starts, and a changed one as
+/// it is read
+fn load(dir: &Path, run: &CheckpointIdentity) -> Result<Loaded> {
+    let bad = |why: &dyn std::fmt::Display| eyre!("--recover {}: {why}", dir.display());
     let text = match fs::read(dir.join(MANIFEST)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -695,187 +623,46 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
         }
         Err(e) => return Err(bad(&format!("{MANIFEST}: {e}"))),
     };
-    let m: Value = serde_json::from_slice(&text).map_err(|e| bad(&format!("{MANIFEST} is corrupt or truncated ({e})")))?;
-    if m.get("format").and_then(Value::as_str) != Some(FORMAT) {
-        return Err(bad(&format!("{MANIFEST} is not a warpspec checkpoint")));
+    let manifest = CheckpointManifest::decode(&text).map_err(|e| bad(&e))?;
+    run.resumes(&manifest.identity).map_err(|e| bad(&e))?;
+    if let SavedVisited::Buckets { buckets, .. } = manifest.visited
+        && (buckets.get() < crate::cset::MIN_NB || manifest.identity.keys() != KeyWidth::Bits64)
+    {
+        return Err(bad(&format!("{MANIFEST} is corrupt: no compact set has its visited buckets")));
     }
 
-    let version = m.get("version").and_then(Value::as_u64);
-    match version {
-        Some(VERSION) => {}
-        v => return Err(bad(&format!("checkpoint format version {} is not this build's {VERSION}", v.map_or("?".to_string(), |v| v.to_string())))),
-    }
-
-    let mut body = m.clone();
-    let sum = body.as_object_mut().and_then(|o| o.remove("checksum"));
-    if sum.as_ref().and_then(Value::as_str) != Some(format!("{:016x}", fnv(canonical(&body).as_bytes())).as_str()) {
-        return Err(bad(&format!("{MANIFEST} is corrupt: its contents do not match its checksum")));
-    }
-
-    let saved = m.get("identity").ok_or_else(|| bad(&format!("{MANIFEST} has no model identity")))?;
-    // the width before the model, so a run at the other width is told how to resume rather
-    // than that it checks another model
-    match (fingerprint_bits(saved), fingerprint_bits(id)) {
-        (Some(n), Some(m)) if n == m => {}
-        (Some(n), Some(m)) => {
-            let how = if m > 64 { "without" } else { "with" };
-            return Err(bad(&format!("the checkpoint keys its visited set on {n}-bit fingerprints and this run on {m}; resume {how} --fp128")));
-        }
-        _ => return Err(bad(&format!("{MANIFEST} is corrupt: its {FINGERPRINT_BITS} is not a width"))),
-    }
-    if let Some(obj) = id.as_object() {
-        // what a reader can tell two models apart by comes before the hash of their code, and
-        // the deadlock check, which differs only between runs of one model, comes last
-        let mut fields: Vec<_> = obj.iter().filter(|(k, _)| *k != FINGERPRINT_BITS).collect();
-        fields.sort_by_key(|(k, _)| match k.as_str() {
-            "source_hash" => 1,
-            "check_deadlock" => 2,
-            _ => 0,
-        });
-        for (k, want) in fields {
-            let got = saved.get(k).unwrap_or(&Value::Null);
-            if got != want {
-                let why = match k.as_str() {
-                    "source_hash" => "the checkpoint is of a different model: the spec, its cfg, a generator flag such as --int-bits or the --lib library differs from the run that saved it".to_string(),
-                    "check_deadlock" => format!("the run that saved the checkpoint had deadlock checking {got}, and this one has it {want}; resume with --no-deadlock exactly when the saving run had it"),
-                    "symmetry_frontier_order" => "the checkpoint was saved without deterministic SYMMETRY frontier ordering and cannot be resumed safely; start a fresh check".to_string(),
-                    _ => format!("the checkpoint is of a different model: its {k} is {got}, this model's is {want}"),
-                };
-                return Err(bad(&why));
-            }
-        }
-    }
-
-    let parse = || -> Option<Loaded> {
-        let body: CheckpointManifest = serde_json::from_value(body).ok()?;
-        let t = body.totals;
-        let tot = Totals {
-            init: t.init?,
-            gen_all: t.generated_all,
-            gen_in: t.generated_in_model,
-            distinct: t.distinct,
-            depth: t.depth,
-            widest: t.widest_level,
-        };
-        let data = body.data.as_str();
-        if data != data_name(body.seq) {
-            return None;
-        }
-        let [visited_v] = body.visited.as_slice() else {
-            return None;
-        };
-        let visited_buckets = match visited_v.get("buckets") {
-            None => None,
-            Some(v) => Some(v.as_u64()?),
-        };
-        let f = &body.frontier;
-        Some(Loaded {
-            from: dir.to_path_buf(),
-            data: dir.join(data),
-            seq: body.seq,
-            tot,
-            visited: Entry::parse(visited_v)?,
-            visited_buckets,
-            lineage: Entry::parse(f.get("lineage")?)?,
-            frontier: Entry::parse(f)?,
-            states: f.get("states")?.as_u64()?,
-            words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
-            seconds: body.milliseconds as f64 / 1000.0,
-            arena: match body.intern {
-                None => None,
-                Some(a) => Some((a.bytes, u64::from_str_radix(a.fnv.as_str(), 16).ok()?)),
-            },
-        })
-    };
-    let l = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
-    if Some(l.frontier.words) != l.states.checked_mul(l.words as u64) {
-        return Err(bad(&format!("{MANIFEST} is corrupt: its frontier's length does not match its states")));
-    }
-    if let Some(nb) = l.visited_buckets {
-        if nb < crate::cset::MIN_NB
-            || fingerprint_bits(id) != Some(64)
-            || Some(l.visited.words) != nb.checked_mul(crate::cset::WORDS as u64)
-        {
-            return Err(bad(&format!("{MANIFEST} is corrupt: its visited buckets length does not match its geometry")));
-        }
-    } else {
-        let key_words = match fingerprint_bits(id) {
-            Some(128) => 2u64,
-            _ => 1u64,
-        };
-        if Some(l.visited.words) != l.tot.distinct.checked_mul(key_words) {
-            return Err(bad(&format!("{MANIFEST} is corrupt: its visited set length does not match its distinct count")));
-        }
-    }
-
-    // a truncated or missing file fails here, before the run starts; contents are checked as
-    // they are read
-    for e in [&l.visited, &l.lineage, &l.frontier] {
-        let path = l.data.join(&e.name);
+    let loaded = Loaded { from: dir.to_path_buf(), manifest };
+    for (name, words, _) in loaded.files() {
+        let path = loaded.data().join(name);
         let len = fs::metadata(&path).map_err(|err| bad(&format!("{}: {err}", path.display())))?.len();
-        if Some(len) != e.words.checked_mul(8) {
-            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {}", path.display(), e.words.saturating_mul(8))));
+        let want = words.and_then(|n| n.checked_mul(8));
+        if Some(len) != want {
+            let want = want.map_or("more than a file holds".to_owned(), |n| n.to_string());
+            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {want}", path.display())));
         }
     }
-
-    Ok(l)
+    Ok(loaded)
 }
 
 impl Session {
-    /// The run's checkpointing, or None without `--checkpoint` or `--recover`; loads the
-    /// checkpoint `--recover` names and catches SIGINT and SIGTERM. `deadlock` is whether the
-    /// run checks deadlock and `wide` whether it tells states apart by 128-bit fingerprints,
-    /// which must both match the run that saved the checkpoint
-    pub(crate) fn open<P: Spec>(args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
-        Self::open_meta(P::meta(), P::words(), args, deadlock, wide)
+    /// The checkpointing of the search `request` asks of `P`, or `None` without `--checkpoint`
+    /// or `--recover`; loads the checkpoint `--recover` names and catches SIGINT and SIGTERM.
+    /// A request with no checkpoint to keep fails with its [`CheckpointRefusal`], before any
+    /// file is touched
+    pub(crate) fn open<P: Spec>(args: &CheckpointArgs, request: &Request, keys: KeyWidth) -> Result<Option<Self>> {
+        Self::open_meta(P::meta(), args, request, keys)
     }
 
-    fn open_meta(meta: &'static SpecMeta, words: usize, args: &CheckpointArgs, deadlock: bool, wide: bool) -> Result<Option<Self>> {
-        Self::identified(words, meta.intern, args, identity(meta, words, deadlock, if wide { 128 } else { 64 }))
-    }
-
-    /// The packed artifact identifies both the code and its seed across CPU engines
-    pub(crate) fn claim<P: Spec>(
-        args: &CheckpointArgs,
-        request: &warpspec_abi::wire::claim::Request,
-        wide: bool,
-    ) -> Result<Option<Self>> {
-        Self::claim_meta(P::meta(), P::words(), args, request, wide)
-    }
-
-    fn claim_meta(
-        meta: &'static SpecMeta,
-        words: usize,
-        args: &CheckpointArgs,
-        request: &warpspec_abi::wire::claim::Request,
-        wide: bool,
-    ) -> Result<Option<Self>> {
-        args.validate()?;
-        if !args.active() {
-            return Ok(None);
-        }
-        use warpspec_abi::wire::claim::{Encoding, Search};
-        if request.seen_states {
-            bail!("checkpoint recovery does not support specs that inspect seen states");
-        }
-        if request.search != Search::Bfs
-            || !matches!(request.encoding, Encoding::Packed { .. })
-            || meta.runtime.is_some()
-        {
-            bail!("checkpoint recovery requires a CPU safety search without runtime effects");
-        }
-        let mut id = json!({"state_words":words,"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
-        if wide {
-            id[FINGERPRINT_BITS] = json!(128);
-        }
-        Self::identified(words, meta.intern, args, id)
-    }
-
-    fn identified(words: usize, intern: Option<InternHooks>, args: &CheckpointArgs, id: Value) -> Result<Option<Self>> {
+    fn open_meta(meta: &'static SpecMeta, args: &CheckpointArgs, request: &Request, keys: KeyWidth) -> Result<Option<Self>> {
         args.validate()?;
         let Some(dir) = args.checkpoint.clone().or_else(|| args.recover.clone()) else {
             return Ok(None);
         };
+        let identity = CheckpointIdentity::of(request, keys)?;
+        if meta.runtime.is_some() {
+            return Err(CheckpointRefusal::Search.into());
+        }
+        let intern = meta.intern;
         // refuse unreportable paths before creating or locking either directory
         let path = |d: &Path| NonEmpty::try_from(d.display().to_string()).map_err(|_| eyre!("checkpoint directory cannot be blank"));
         let report_dir = path(&dir)?;
@@ -892,7 +679,7 @@ impl Session {
             locks.push(lock(r, "--recover")?);
         }
 
-        let resume = args.recover.as_deref().map(|d| load(d, &id)).transpose()?;
+        let resume = args.recover.as_deref().map(|d| load(d, &identity)).transpose()?;
         if let Some(l) = &resume {
             restore_arena(l, intern)?;
         }
@@ -916,22 +703,21 @@ impl Session {
             Err(_) => None,
         };
         let now = Instant::now();
-        let committed = resume.as_ref().filter(|_| same).map(|l| Committed { seq: l.seq, depth: l.tot.depth });
+        let saved = resume.as_ref().map(|l| Committed { seq: l.manifest.seq, depth: l.totals().depth });
         Ok(Some(Self {
             dir,
             report_dir,
             interval: Duration::from_secs(args.checkpoint_interval.unwrap_or(DEFAULT_INTERVAL)),
             last: now,
             started: now,
-            committed,
+            committed: saved.filter(|_| same),
             pause_at,
             saves: 0,
             save_s: 0.0,
-            identity: id,
-            words,
+            identity,
             intern,
-            resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
-            prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
+            resumed: recovered_from.zip(saved.map(|c| c.depth)),
+            prior_s: resume.as_ref().map_or(0.0, |l| l.manifest.milliseconds as f64 / 1000.0),
             resume,
             _locks: locks,
             _signals: signals,
@@ -951,12 +737,12 @@ impl Session {
     /// At the boundary before the level at `tot.depth` expands: saves when the run is asked to
     /// pause or the interval has passed since the last save, unless `dir` holds this boundary
     /// already, writing the visited set and the frontier through `write`
-    pub(crate) fn boundary(&mut self, tot: &Totals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Boundary> {
+    pub(crate) fn boundary(&mut self, tot: &CheckpointTotals, write: impl FnOnce(&mut Stage) -> Result<()>) -> Result<Boundary> {
         let mut write = Some(write);
         self.boundary_dyn(tot, &mut |stage| write.take().expect("checkpoint write runs once")(stage))
     }
 
-    fn boundary_dyn(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Boundary> {
+    fn boundary_dyn(&mut self, tot: &CheckpointTotals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Boundary> {
         if self.committed.is_none_or(|c| c.depth != tot.depth) {
             if !self.is_asked_to_pause(tot.depth) && self.last.elapsed() < self.interval {
                 return Ok(Boundary::Continue);
@@ -969,7 +755,7 @@ impl Session {
         Ok(if self.is_asked_to_pause(tot.depth) { Boundary::Pause } else { Boundary::Continue })
     }
 
-    fn save(&mut self, tot: &Totals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
+    fn save(&mut self, tot: &CheckpointTotals, write: &mut dyn FnMut(&mut Stage) -> Result<()>) -> Result<Option<ArenaUnanswered>> {
         if let Some(why) = self.intern.and_then(|h| (h.unanswered)()) {
             return Ok(Some(why));
         }
@@ -989,9 +775,9 @@ impl Session {
         }
 
         fs::create_dir(&tmp).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
-        let mut st = Stage { dir: tmp.clone(), visited: None, lineage: None, frontier: None, words: self.words };
+        let mut st = Stage { dir: &tmp, identity: &self.identity, distinct: tot.distinct, visited: None, lineage: None, frontier: None };
         write(&mut st)?;
-        let Staged { visited, visited_buckets, lineage, frontier, states } = st.finish()?;
+        let (visited, lineage, frontier) = st.finish()?;
         // the saved states name values by handle, so the arena goes with them; at a level
         // boundary no thread interns
         let arena = match self.intern {
@@ -1006,33 +792,26 @@ impl Session {
                 let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
                 f.sync_all()?;
-                Some(Arena { name: ARENA.to_string().try_into().expect("arena file"), bytes: bytes.len() as u64, fnv: format!("{:016x}", fnv(&bytes)).try_into().expect("hex checksum") })
+                Some(SavedArena { bytes: bytes.len() as u64, sum: fnv(&bytes) })
             }
             None => None,
         };
         sync_dir(&tmp)?;
         rename(&tmp, &data, &self.dir)?;
-        let mut fr = frontier.to_json();
-        fr["states"] = json!(states);
-        fr["lineage"] = lineage.to_json();
-        let mut vis = visited.to_json();
-        if let Some(nb) = visited_buckets {
-            vis["buckets"] = json!(nb);
-        }
-        let mut manifest = serde_json::to_value(CheckpointManifest {
-            format: FORMAT.into(), version: VERSION, seq,
-            data: name.try_into().expect("checkpoint directory"), mode: None,
+        let manifest = CheckpointManifest {
+            seq,
             identity: self.identity.clone(),
-            totals: CheckpointTotals { init: Some(tot.init), generated_all: tot.gen_all, generated_in_model: tot.gen_in, distinct: tot.distinct, depth: tot.depth, widest_level: tot.widest },
-            visited: vec![vis],
-            frontier: fr, intern: arena,
+            totals: *tot,
+            visited,
+            lineage,
+            frontier,
             milliseconds: ((self.prior_s + self.started.elapsed().as_secs_f64()) * 1000.0).round() as u64,
-        })?;
-        manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
+            intern: arena,
+        };
         let next = self.dir.join(format!("{MANIFEST}.tmp"));
         {
             let mut f = File::create(&next)?;
-            f.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+            f.write_all(&manifest.encode()?)?;
             f.sync_all()?;
         }
 
@@ -1078,10 +857,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// model first uses its arena, so the saved states' handles mean what they meant
 fn restore_arena(l: &Loaded, intern: Option<InternHooks>) -> Result<()> {
     let bad = |why: String| eyre!("--recover {}: {why}", l.from.display());
-    match (intern, l.arena) {
+    match (intern, l.manifest.intern) {
         (None, None) => Ok(()),
-        (Some(h), Some((len, sum))) => {
-            let path = l.data.join(ARENA);
+        (Some(h), Some(SavedArena { bytes: len, sum })) => {
+            let path = l.data().join(ARENA);
             let bytes = fs::read(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             if bytes.len() as u64 != len || fnv(&bytes) != sum {
                 return Err(bad(format!("{} is truncated or corrupt", path.display())));
@@ -1094,39 +873,66 @@ fn restore_arena(l: &Loaded, intern: Option<InternHooks>) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+
+#[cfg(all(test, warpspec_repo_models))]
 mod tests {
     use super::*;
+    use crate::generated::{ClaimSearch, WithModel};
+    use crate::generated::trace_diehard::Params as Diehard;
+    use crate::search::test_support;
+    use crate::{HostExit, Storage, StorageTable};
+    use std::collections::BTreeMap;
+    use warpspec_abi::wire::claim::{ArtifactId, Encoding, Search};
+
+    /// An empty directory of this test's own
+    fn fresh(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("warpspec-ck-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
+    fn request<P: Spec>() -> Request {
+        let artifact = ArtifactId::from_hex(&"a5".repeat(32)).expect("digest");
+        Request { encoding: Encoding::Packed { artifact }, liveness: false, ..test_support::request::<P>(Search::Bfs) }
+    }
+
+    fn saving(dir: &Path) -> CheckpointArgs {
+        CheckpointArgs { checkpoint: Some(dir.to_path_buf()), checkpoint_interval: Some(0), recover: None }
+    }
+
+    fn recovering(dir: &Path) -> CheckpointArgs {
+        CheckpointArgs { recover: Some(dir.to_path_buf()), ..Default::default() }
+    }
+
+    fn run<P: Spec>(request: &Request, storage: Storage) -> Result<HostExit> {
+        ClaimSearch { model: P::meta().name, request, storage: &storage }.run::<P>()
+    }
+
+    /// Every file under `dir` with its bytes
+    fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(dir).expect("directory") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                files.extend(contents(&path));
+            } else {
+                files.insert(path.clone(), fs::read(&path).expect("file"));
+            }
+        }
+        files
+    }
 
     /// A claim search's report names the index it ended with, not the one it began with, and a
     /// checkpoint saved under one index resumes under another
-    #[cfg(warpspec_repo_models)]
     #[test]
     fn claim_reports_name_the_index_the_search_ended_with() {
-        use crate::generated::{ClaimSearch, WithModel};
-        use crate::{Storage, StorageTable};
-        use warpspec_abi::wire::claim::{ArtifactId, Encoding, ExecutionId, Request, Search, StartupId};
-
-        type P = crate::generated::trace_diehard::Params;
         let _runtime = crate::rt::test_support::runtime_alone();
-        let request = Request {
-            startup: StartupId::fresh(),
-            execution: ExecutionId::fresh(),
-            encoding: Encoding::Packed { artifact: ArtifactId::from_hex(&"a5".repeat(32)).expect("digest") },
-            model: P::meta().name.to_owned().try_into().expect("model name"),
-            words: (P::words() as u64).try_into().expect("state width"),
-            deadlock: false,
-            liveness: false,
-            seen_states: false,
-            search: Search::Bfs,
-        };
-        let root = std::env::temp_dir().join(format!("warpspec-ck-index-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let request = Request { deadlock: false, ..request::<Diehard>() };
+        let root = fresh("index");
         let spill = |ram| Some((root.join("runs"), ram));
         let compact = StorageTable::Compact(crate::cset::MIN_NB.try_into().expect("bucket count"));
         let run = |checkpoint: CheckpointArgs, table, spill| {
-            let storage = Storage { checkpoint, table, spill, ..Default::default() };
-            let exit = ClaimSearch { model: P::meta().name, request: &request, storage: &storage }.run::<P>().expect("search");
+            let exit = run::<Diehard>(&request, Storage { checkpoint, table, spill, ..Default::default() }).expect("search");
             exit.checkpoint().expect("checkpointing report").clone()
         };
         for (name, table, spill, mode) in [
@@ -1137,28 +943,18 @@ mod tests {
             ("spilled", StorageTable::Exact, spill(32), "spill"),
         ] {
             let dir = root.join(name);
-            let saving = CheckpointArgs { checkpoint: Some(dir.clone()), checkpoint_interval: Some(0), recover: None };
-            let saved = run(saving, table, spill);
+            let saved = run(saving(&dir), table, spill);
             assert_eq!(saved.mode.as_deref(), Some(mode), "{name}");
             assert!(saved.saves.is_some_and(|n| n > 1), "{name}: {saved:?}");
-            let manifest: Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).expect("manifest")).expect("json");
-            assert_eq!(manifest["mode"], Value::Null, "{name}");
 
-            let (resume_table, want_mode) = if table == StorageTable::Wide {
-                let wrong = Storage {
-                    checkpoint: CheckpointArgs { recover: Some(dir.clone()), ..Default::default() },
-                    table: compact,
-                    ..Default::default()
-                };
-                let err = ClaimSearch { model: P::meta().name, request: &request, storage: &wrong }
-                    .run::<P>()
-                    .expect_err("64-bit resume of 128-bit checkpoint must fail");
-                assert!(err.to_string().contains("--fp128"), "{err}");
-                (StorageTable::Wide, "plain")
-            } else {
-                (compact, "compact")
-            };
-            let resumed = run(CheckpointArgs { recover: Some(dir), ..Default::default() }, resume_table, None);
+            let (resume_table, want_mode) =
+                if table == StorageTable::Wide { (StorageTable::Wide, "plain") } else { (compact, "compact") };
+            if table == StorageTable::Wide {
+                let wrong = Storage { checkpoint: recovering(&dir), table: compact, ..Default::default() };
+                let err = super::tests::run::<Diehard>(&request, wrong).expect_err("64-bit resume of 128-bit checkpoint must fail");
+                assert!(err.to_string().contains("resume with --fp128"), "{err}");
+            }
+            let resumed = run(recovering(&dir), resume_table, None);
             assert_eq!(resumed.mode.as_deref(), Some(want_mode), "{name}");
             assert_eq!(resumed.recovered_depth, saved.depth, "{name}");
         }
@@ -1166,245 +962,97 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[cfg(warpspec_repo_models)]
+    /// A blank path, and a search whose progress no checkpoint records, fail before any file
+    /// is made
     #[test]
-    fn blank_checkpoint_paths_fail_before_locking() {
+    fn unsupported_requests_fail_before_locking() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        type P = crate::generated::trace_diehard::Params;
-        for args in [
-            CheckpointArgs { checkpoint: Some(PathBuf::new()), ..Default::default() },
-            CheckpointArgs { recover: Some(PathBuf::from("   ")), ..Default::default() },
+        let bfs = request::<Diehard>();
+        let open = |args: &CheckpointArgs, request: &Request| {
+            Session::open::<Diehard>(args, request, KeyWidth::Bits64).err().expect("refused")
+        };
+        for args in [saving(Path::new("")), recovering(Path::new("   "))] {
+            assert_eq!(open(&args, &bfs).to_string(), "checkpoint directory cannot be blank");
+        }
+
+        let dir = fresh("unsupported");
+        for (request, why) in [
+            (Request { seen_states: true, ..bfs.clone() }, CheckpointRefusal::SeenStates),
+            (Request { liveness: true, ..bfs.clone() }, CheckpointRefusal::Temporal),
+            (Request { search: Search::Continue, ..bfs.clone() }, CheckpointRefusal::Search),
+            (Request { encoding: Encoding::Scalar, ..bfs }, CheckpointRefusal::Search),
         ] {
-            let err = Session::open::<P>(&args, true, false).err().expect("blank path");
-            assert_eq!(err.to_string(), "checkpoint directory cannot be blank");
-        }
-        let mut seen_req = warpspec_abi::wire::claim::Request {
-            startup: warpspec_abi::wire::claim::StartupId::fresh(),
-            execution: warpspec_abi::wire::claim::ExecutionId::fresh(),
-            encoding: warpspec_abi::wire::claim::Encoding::Packed {
-                artifact: warpspec_abi::wire::claim::ArtifactId::from_hex(&"a5".repeat(32)).expect("digest"),
-            },
-            model: P::meta().name.to_owned().try_into().expect("model name"),
-            words: (P::words() as u64).try_into().expect("state width"),
-            deadlock: false,
-            liveness: false,
-            seen_states: true,
-            search: warpspec_abi::wire::claim::Search::Bfs,
-        };
-        let ck = CheckpointArgs { checkpoint: Some(PathBuf::from("unused")), ..Default::default() };
-        let err = Session::claim::<P>(&ck, &seen_req, false).err().expect("seen_states refused");
-        assert_eq!(err.to_string(), "checkpoint recovery does not support specs that inspect seen states");
-        seen_req.seen_states = false;
-        seen_req.search = warpspec_abi::wire::claim::Search::Continue;
-        let err = Session::claim::<P>(&ck, &seen_req, false).err().expect("continue refused");
-        assert_eq!(err.to_string(), "checkpoint recovery requires a CPU safety search without runtime effects");
-    }
-
-    /// Older v1 checkpoints are refused cleanly by version, never guessed at, and missing or
-    /// malformed `totals.init` in v2 manifests is rejected as corrupt
-    #[cfg(warpspec_repo_models)]
-    #[test]
-    fn v1_checkpoint_is_refused_by_version_and_v2_requires_init() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        type P = crate::generated::trace_diehard::Params;
-        let dir = std::env::temp_dir().join(format!("warpspec-v1-ckpt-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        let data_name = "ckpt-0";
-        let data = dir.join(data_name);
-        fs::create_dir_all(&data).expect("data dir");
-        let write_words = |path: &Path, words: &[u64]| -> String {
-            let mut sum = Sum::new();
-            sum.add(words);
-            fs::write(path, as_bytes(words)).expect("write words");
-            format!("{:016x}", sum.0)
-        };
-        let v_sum = write_words(&data.join("visited.bin"), &[1]);
-        let l_sum = write_words(&data.join("lineage.bin"), &[1, 0, 0, 0, 0]);
-        let f_sum = write_words(&data.join("frontier.bin"), &[0]);
-        let id = identity(P::meta(), P::words(), true, 64);
-        let write_manifest = |version: u64, totals: Value| {
-            let mut m = json!({
-                "format": FORMAT,
-                "version": version,
-                "seq": 0,
-                "mode": "plain",
-                "data": data_name,
-                "identity": id,
-                "totals": totals,
-                "visited": [{"file": "visited.bin", "words": 1, "sum": v_sum}],
-                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1, "lineage": {"file": "lineage.bin", "words": 5, "sum": l_sum}},
-                "milliseconds": 10,
-            });
-            let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
-            m["checksum"] = Value::String(sum);
-            fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
-        };
-        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
-
-        // v1 checkpoint is refused cleanly by version
-        write_manifest(1, json!({"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 1, "widest_level": 1}));
-        let err = Session::open::<P>(&args, true, false).err().expect("v1 refused");
-        assert!(format!("{err:#}").contains("checkpoint format version 1 is not this build's 2"), "{err:#}");
-
-        // v2 checkpoint without `init` or with malformed `init` is rejected as corrupt
-        for totals in [
-            json!({"generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 1, "widest_level": 1}),
-            json!({"init": "bad", "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 1, "widest_level": 1}),
-        ] {
-            write_manifest(VERSION, totals);
-            let err = Session::open::<P>(&args, true, false).err().expect("bad init fails");
-            assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
-        }
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A non-SYMMETRY model keeps its exact prior checkpoint identity, while a SYMMETRY model
-    /// requires `symmetry_frontier_order` so pre-fix checkpoints whose frontiers may hold
-    /// race-selected orbit representatives are refused on recovery
-    #[test]
-    fn symmetry_checkpoints_refuse_pre_ordered_manifests() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        type NonSym = crate::generated::trace_diehard::Params;
-        type Sym = crate::generated::voting::Params;
-        assert!(identity(NonSym::meta(), NonSym::words(), true, 64).get("symmetry_frontier_order").is_none());
-        let sym_id = identity(Sym::meta(), Sym::words(), true, 64);
-        assert_eq!(sym_id.get("symmetry_frontier_order"), Some(&json!("bfs-1-worker")));
-
-        let dir = std::env::temp_dir().join(format!("warpspec-ck-sym-order-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let data_name = "ckpt-0";
-        let data = dir.join(data_name);
-        fs::create_dir_all(&data).expect("create checkpoint dir");
-        let w = Sym::words();
-        let write_words = |path: &Path, words: &[u64]| -> String {
-            let mut sum = Sum::new();
-            sum.add(words);
-            fs::write(path, as_bytes(words)).expect("write words");
-            format!("{:016x}", sum.0)
-        };
-        let v_sum = write_words(&data.join("visited.bin"), &[1]);
-        let l_sum = write_words(&data.join("lineage.bin"), &[1, 0, 0, 0, 0]);
-        let f_sum = write_words(&data.join("frontier.bin"), &vec![0u64; w]);
-
-        // Pre-fix manifest: same model identity except `symmetry_frontier_order` is absent
-        let mut old_id = sym_id;
-        old_id.as_object_mut().expect("object").remove("symmetry_frontier_order");
-        let mut m = json!({
-            "format": FORMAT,
-            "version": VERSION,
-            "seq": 0,
-            "mode": "plain",
-            "data": data_name,
-            "identity": old_id,
-            "totals": {"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 1, "widest_level": 1},
-            "visited": [{"file": "visited.bin", "words": 1, "sum": v_sum}],
-            "frontier": {"file": "frontier.bin", "words": w, "sum": f_sum, "states": 1, "lineage": {"file": "lineage.bin", "words": 5, "sum": l_sum}},
-            "milliseconds": 10,
-        });
-        let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
-        m["checksum"] = Value::String(sum);
-        fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
-
-        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
-        let err = Session::open::<Sym>(&args, true, false).err().expect("pre-fix symmetry checkpoint must be refused");
-        assert!(format!("{err:#}").contains("deterministic SYMMETRY frontier ordering"), "{err:#}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A generated model's identity is its code: comments, such as the header that names the
-    /// spec and cfg by path, leave it as it was, and any change to the code is another model
-    #[test]
-    fn the_source_hash_is_the_models_code_without_comments() {
-        let _runtime = crate::rt::test_support::runtime_alone();
-        let src = include_str!("../../../model/gen/trace_diehard.rs");
-        let hash = |s: &str| source_hash(s.as_bytes());
-        let header = "//! Generated by warpspec-gen from DieHard.tla with DieHard.cfg; do not edit";
-        let moved = src.replacen(header, "//! Generated by warpspec-gen from /elsewhere/DieHard.tla with /elsewhere/DieHard.cfg; do not edit", 1);
-        let reworded = src.replacen("    // emitted from warpspec-lir\n", "    // emitted by the lowering\n", 1);
-        for same in [moved, reworded] {
-            assert_ne!(same, src);
-            assert_eq!(hash(&same), hash(src));
-        }
-        for (old, new) in [
-            ("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];"),
-            ("pub const TLC_ACTION_IDS: &[u32] = &[0, 1, 2, 3, 4, 5];", "pub const TLC_ACTION_IDS: &[u32] = &[0, 1, 2, 3, 5, 4];"),
-            ("        const PRUNED: bool = true;", "        const PRUNED: bool = false;"),
-            ("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";"),
-        ] {
-            let edited = src.replacen(old, new, 1);
-            assert_ne!(edited, src, "{old}");
-            assert_ne!(hash(&edited), hash(src), "{old}");
+            assert_eq!(open(&saving(&dir), &request).downcast::<CheckpointRefusal>().expect("refusal"), why);
+            assert!(!dir.exists(), "{why}");
         }
     }
 
-    /// A checkpoint whose identity is this model's resumes with its counts, while one saved
-    /// from other code, or at another fingerprint width, is refused with why
-    #[cfg(warpspec_repo_models)]
+    /// A manifest with a field changed, missing, unknown or repeated is refused, and the run
+    /// that refuses it leaves every saved file as it was
     #[test]
-    fn a_checkpoint_resumes_only_on_the_code_that_saved_it() {
+    fn a_manifest_that_is_not_exactly_this_formats_is_refused_untouched() {
         let _runtime = crate::rt::test_support::runtime_alone();
-        type P = crate::generated::trace_diehard::Params;
-        let id = identity(P::meta(), P::words(), true, 64);
-        let ModelCode::Generated(src) = P::meta().code else { panic!("trace_diehard is generated") };
-        assert_eq!(src, include_str!("../../../model/gen/trace_diehard.rs").as_bytes());
-        assert_eq!(id["source_hash"], json!(format!("{:016x}", source_hash(src))));
-        assert!(id.get(FINGERPRINT_BITS).is_none(), "a 64-bit run names no width");
-
-        let dir = std::env::temp_dir().join(format!("warpspec-ck-code-{}", std::process::id()));
+        let request = request::<Diehard>();
+        let dir = fresh("strict");
+        run::<Diehard>(&request, Storage { checkpoint: saving(&dir), ..Default::default() }).expect("search");
+        let manifest = dir.join(MANIFEST);
+        let keep = fs::read_to_string(&manifest).expect("manifest");
+        let line = |name: &str| {
+            let quoted = format!("\"{name}\": ");
+            keep.lines().find(|l| l.trim_start().starts_with(&quoted)).unwrap_or_else(|| panic!("{name}")).to_owned() + "\n"
+        };
+        let mut edits = vec![
+            (keep.replacen("\"identity\": {", "\"identity\": { \"extra\": 1,", 1), "unknown field `extra`"),
+            (keep.replacen("\"totals\": {", "\"totals\": { \"extra\": 1,", 1), "unknown field `extra`"),
+            (keep.replacen("\"deadlock\": true", "\"deadlock\": false", 1), "do not match its checksum"),
+            (keep.replacen("\"version\": 3", "\"version\": 2", 1), "checkpoint format version 2 is not this build's 3"),
+        ];
+        for name in ["artifact", "model", "state_words", "deadlock", "fingerprint_bits", "byte_order", "init", "generated_all"] {
+            edits.push((keep.replacen(&line(name), "", 1), "missing field"));
+            edits.push((keep.replacen(&line(name), &line(name).repeat(2), 1), "duplicate field"));
+        }
+        for (text, want) in edits {
+            assert_ne!(text, keep, "{want}");
+            fs::write(&manifest, &text).expect("edit");
+            let before = contents(&dir);
+            let args = CheckpointArgs { checkpoint_interval: Some(0), ..recovering(&dir) };
+            let err = run::<Diehard>(&request, Storage { checkpoint: args, ..Default::default() }).expect_err(want);
+            assert!(err.to_string().contains(want), "wanted {want:?} in {err}");
+            assert_eq!(contents(&dir), before, "{want}");
+        }
+        fs::write(&manifest, &keep).expect("restore");
+        run::<Diehard>(&request, Storage { checkpoint: recovering(&dir), ..Default::default() }).expect("resume");
         let _ = fs::remove_dir_all(&dir);
-        let data_name = "ckpt-0";
-        let data = dir.join(data_name);
-        fs::create_dir_all(&data).expect("data dir");
-        let write_words = |path: &Path, words: &[u64]| -> String {
-            let mut sum = Sum::new();
-            sum.add(words);
-            fs::write(path, as_bytes(words)).expect("write words");
-            format!("{:016x}", sum.0)
-        };
-        let v_sum = write_words(&data.join("visited.bin"), &[1]);
-        let l_sum = write_words(&data.join("lineage.bin"), &[1, 0, 0, 0, 0]);
-        let f_sum = write_words(&data.join("frontier.bin"), &[0]);
-        let write_manifest = |identity: &Value| {
-            let mut m = json!({
-                "format": FORMAT,
-                "version": VERSION,
-                "seq": 0,
-                "mode": "plain",
-                "data": data_name,
-                "identity": identity,
-                "totals": {"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 1, "widest_level": 1},
-                "visited": [{"file": "visited.bin", "words": 1, "sum": v_sum}],
-                "frontier": {"file": "frontier.bin", "words": 1, "sum": f_sum, "states": 1, "lineage": {"file": "lineage.bin", "words": 5, "sum": l_sum}},
-                "milliseconds": 10,
-            });
-            m["checksum"] = Value::String(format!("{:016x}", fnv(canonical(&m).as_bytes())));
-            fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
-        };
-        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
+    }
 
-        write_manifest(&id);
-        let mut sess = Session::open::<P>(&args, true, false).expect("open checkpoint").expect("active");
-        let loaded = sess.take_resume().expect("resume");
-        assert_eq!((loaded.tot.init, loaded.tot.distinct, loaded.tot.depth), (1, 1, 1));
-        drop(sess);
+    const TOTALS: CheckpointTotals =
+        CheckpointTotals { init: 1, generated_all: 2, generated_in_model: 2, distinct: 2, depth: 1, widest_level: 1 };
 
-        let edited = String::from_utf8(src.to_vec()).expect("utf-8").replacen("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];", 1);
-        let mut other = id.clone();
-        other["source_hash"] = json!(format!("{:016x}", source_hash(edited.as_bytes())));
-        assert_ne!(other, id);
-        write_manifest(&other);
-        let err = Session::open::<P>(&args, true, false).err().expect("other code is refused");
-        assert!(format!("{err:#}").contains("the checkpoint is of a different model"), "{err:#}");
+    /// Writes what [`TOTALS`] counts, with `keys` words of visited keys
+    fn write_parts(stage: &mut Stage, keys: usize) -> Result<()> {
+        stage.visited(|out| out.put(&vec![7; keys]))?;
+        stage.lineage(|out| out.put(&[1]))?;
+        stage.frontier(Diehard::words(), |out| out.put(&vec![0; Diehard::words()]))
+    }
 
-        let mut wide = id.clone();
-        wide[FINGERPRINT_BITS] = json!(128);
-        write_manifest(&wide);
-        let err = Session::open::<P>(&args, true, false).err().expect("another width is refused");
-        assert!(format!("{err:#}").contains("resume with --fp128"), "{err:#}");
+    /// A save whose data does not match its totals fails with the last checkpoint in place
+    #[test]
+    fn a_save_of_the_wrong_length_keeps_the_last_checkpoint() {
+        let _runtime = crate::rt::test_support::runtime_alone();
+        let dir = fresh("length");
+        let mut session = Session::open::<Diehard>(&saving(&dir), &request::<Diehard>(), KeyWidth::Bits64)
+            .expect("open session")
+            .expect("session");
+        assert_eq!(session.boundary(&TOTALS, |stage| write_parts(stage, 2)).expect("first save"), Boundary::Continue);
+        let committed = fs::read(dir.join(MANIFEST)).expect("manifest");
 
+        let next = CheckpointTotals { depth: 2, ..TOTALS };
+        let err = session.boundary(&next, |stage| write_parts(stage, 3)).expect_err("three keys of two states");
+        assert!(err.to_string().contains("visited.bin of 3 words, not 2"), "{err}");
+        let err = session.boundary(&next, |stage| stage.visited(|out| out.put(&[7, 7]))).expect_err("no lineage");
+        assert!(err.to_string().contains("without its lineage log"), "{err}");
+        assert_eq!(fs::read(dir.join(MANIFEST)).expect("manifest"), committed);
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1469,13 +1117,10 @@ mod tests {
         assert_eq!(current_handler(libc::SIGINT), sentinel_addr);
         assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
 
-        #[cfg(warpspec_repo_models)]
         {
-            type P = crate::generated::trace_diehard::Params;
-            let dir = std::env::temp_dir().join(format!("warpspec-ck-sig-err-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            let args = CheckpointArgs { recover: Some(dir.clone()), ..Default::default() };
-            assert!(Session::open::<P>(&args, true, false).is_err());
+            let dir = fresh("sig-err");
+            let opened = Session::open::<Diehard>(&recovering(&dir), &request::<Diehard>(), KeyWidth::Bits64);
+            assert!(opened.is_err());
             assert!(!PAUSE.load(Ordering::SeqCst));
             assert_eq!(current_handler(libc::SIGINT), sentinel_addr);
             assert_eq!(current_handler(libc::SIGTERM), sentinel_addr);
@@ -1483,11 +1128,9 @@ mod tests {
         }
     }
 
-    #[cfg(warpspec_repo_models)]
     #[test]
     fn boundary_returns_unanswered_without_committing_checkpoint() {
         use std::sync::atomic::AtomicU8;
-        type P = crate::generated::trace_diehard::Params;
         static MODE: AtomicU8 = AtomicU8::new(0);
         fn export_sets_unanswered() -> std::result::Result<Vec<u8>, ArenaUnanswered> {
             // simulate an arena recording an unanswered state by the time export completes
@@ -1508,9 +1151,7 @@ mod tests {
         }
 
         let _runtime = crate::rt::test_support::runtime_alone();
-        let root = std::env::temp_dir().join(format!("warpspec-ck-unanswered-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let tot = Totals { init: 1, gen_all: 2, gen_in: 2, distinct: 2, depth: 1, widest: 1 };
+        let root = fresh("unanswered");
         let hooks = InternHooks {
             export: export_sets_unanswered,
             install: noop_install,
@@ -1523,17 +1164,11 @@ mod tests {
         ] {
             MODE.store(mode, Ordering::SeqCst);
             let dir = root.join(label);
-            let args = CheckpointArgs { checkpoint: Some(dir.clone()), checkpoint_interval: Some(0), recover: None };
-            let mut session = Session::open::<P>(&args, true, false).expect("open session").expect("session");
+            let mut session = Session::open::<Diehard>(&saving(&dir), &request::<Diehard>(), KeyWidth::Bits64)
+                .expect("open session")
+                .expect("session");
             session.intern = Some(hooks);
-            let got = session
-                .boundary(&tot, |stage| {
-                    stage.visited(|_| Ok(()))?;
-                    stage.lineage(|_| Ok(()))?;
-                    stage.frontier(P::words(), |_| Ok(()))?;
-                    Ok(())
-                })
-                .expect("boundary");
+            let got = session.boundary(&TOTALS, |stage| write_parts(stage, 2)).expect("boundary");
             assert_eq!(got, want, "{label}");
             assert!(!dir.join(MANIFEST).exists(), "{label}: manifest must not commit");
             assert!(!dir.join("ckpt-0.tmp").exists(), "{label}: temp dir must be cleaned up");

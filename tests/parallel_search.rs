@@ -508,8 +508,8 @@ Bad == ~(x = 4 /\ y = 2 /\ p = a)
 
         let manifest = std::fs::read_to_string(ck_dir.join("manifest.json")).expect("manifest");
         assert!(
-            manifest.contains("\"version\": 2"),
-            "{name}: expected v2 manifest:\n{manifest}"
+            manifest.contains("\"version\": 3"),
+            "{name}: expected a version 3 manifest:\n{manifest}"
         );
 
         let mut resume_args = base.clone();

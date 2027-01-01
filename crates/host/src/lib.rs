@@ -1,7 +1,7 @@
 //! The host driver as a library: a multi-threaded CPU BFS for the hand-compiled EWD998 checker
 //! (src/shared/ewd998.rs); `lm-cpu-bfs` runs hand-compiled LamportMutex (src/lamport.rs) the
 //! same way, and `gen-*` commands run models warpspec-gen wrote (src/generated.rs). Each prints
-//! one JSON object; a run paused at a checkpoint (`--checkpoint`) exits 3.
+//! one JSON object.
 //!
 //! A runner is a binary that lists its generated models with [`models!`] and calls
 //! [`main`] with the registry that writes. The drivers are generic over the model, so a
@@ -119,7 +119,7 @@ enum Cmd {
         threads: usize,
         /// The most states the fingerprint table holds, which stops the run with `table full`
         /// past them; with --compact, the most one level holds. Without either, the table grows
-        /// as the search does and past --auto-ram goes on in files, under --checkpoint too
+        /// as the search does and past --auto-ram goes on in files
         #[arg(long)]
         slots: Option<std::num::NonZeroU64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
@@ -139,9 +139,6 @@ enum Cmd {
         /// default cache]
         #[arg(long, value_name = "DIR", hide = true)]
         live_spill_dir: Option<std::path::PathBuf>,
-        // boxed to keep this variant near the others' size on every target
-        #[command(flatten)]
-        checkpoint: Box<checkpoint::CheckpointArgs>,
     },
     /// Depth-first iterative deepening of a generated model on one CPU thread, TLC's `-dfid`
     GenCpuDfid {
@@ -181,12 +178,11 @@ impl Cmd {
             Cmd::LmCpuBfs { model, .. } => {
                 model.params()?;
             }
-            Cmd::GenCpuBfs { model, checkpoint, .. } => {
+            Cmd::GenCpuBfs { model, .. } => {
                 check_model::<M>(model)?;
                 if model.inline {
                     bail!("--inline names the ablation's emit code, which the search does not run");
                 }
-                checkpoint.validate()?;
             }
             Cmd::GenCpuDfid { model, .. } => check_model::<M>(model)?,
             // a random walk and a trace's conformance keep no visited set to key on 128 bits,
@@ -594,9 +590,8 @@ where
 }
 
 /// [`main_from`] for a process that runs the drivers in-process and carries on after them:
-/// the code a runner process would exit with, 0 when the run passed, 1 when it found a
-/// violation and 3 when it paused at a checkpoint, printed as a runner prints it but never
-/// exiting
+/// the code a runner process would exit with, 0 when the run passed and 1 when it found a
+/// violation, printed as a runner prints it but never exiting
 pub fn embedded<M: Registry, I, T>(args: I) -> Result<u8>
 where
     I: IntoIterator<Item = T>,
@@ -835,8 +830,7 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
                 // TLC's totals after a later Init branch or VIEW error inside Init
                 send(json!({"stopped_bfs": err.cutoff.stopped_bfs(), "runner_stop": stop_json}), false)?;
             } else {
-                // a recovery refusal explains the stop without replacing the last
-                // compiled checkpoint
+                // a recovery refusal explains the stop without replacing the last level
                 let mut out = json!({"runner_stop": stop_json});
                 if let Some(reason) = e.downcast_ref::<HostStop>().and_then(|h| h.recovery) {
                     out["trace_recovery"] = recovery_json(reason);
@@ -855,10 +849,8 @@ fn run_with_summary<M: Registry>(cli: Cli, emit: impl FnOnce(warpspec_abi::wire:
         return send(out, false);
     }
     println!("{out}");
-    // a violated property is the run's verdict, printed above; the exit code tells it apart,
-    // and tells a run paused at a checkpoint from both
+    // a violated property is the run's verdict, printed above; the exit code tells it apart
     Ok(match out.get("status").and_then(Value::as_str) {
-        Some("paused") => 3,
         Some(s) if s != "ok" => 1,
         _ => 0,
     })
@@ -869,10 +861,10 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
     Ok(match cmd {
         Cmd::CpuBfs { model, threads, slots } => cpu_bfs(model.params()?, threads, slots)?,
         Cmd::LmCpuBfs { model, threads, slots } => lamport::cpu_bfs(model.params()?, model.inline, threads, slots)?,
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill, checkpoint, auto, no_dense_bitmap, live_spill_dir } => {
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, auto, no_dense_bitmap, live_spill_dir } => {
             // `parse_threads` gives at least one
             let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
-            let bfs = bfs::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint };
+            let bfs = bfs::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref() };
             generated::with_plain_spec::<M, _>(&model, bfs)??
         }
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,

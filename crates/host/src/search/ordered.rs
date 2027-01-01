@@ -7,6 +7,7 @@ use std::ops::Range;
 use color_eyre::eyre::{Result, ensure, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate};
 use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, VisitEnd, WorkerStop};
+use warpspec_abi::wire::CheckpointTotals;
 use warpspec_abi::wire::claim::{
     self, BfsExit, Checkpoint, ContinueExit, DfidExit, Emission, EngineStop, Expansion, ExpansionExit,
     ExpansionFault, ExpansionStop, FatalEvent, FiniteTemporalExit, FiniteTemporalStop, FinishedCounts, History,
@@ -34,7 +35,7 @@ use crate::generated::{
     BuildOutcome, OrderedBuild, OrderedWalk, Spec, claim_refusal as refusal,
 };
 use crate::liveness::claim::{Generated, Next, Recorder};
-use crate::{Storage, Totals};
+use crate::Storage;
 
 /// Rows expanded one at a time between two progress counts
 const PROGRESS_ROWS: usize = 256;
@@ -728,13 +729,13 @@ impl<P: Spec> Search<'_, P> {
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
         ensure!(!self.storage.graph, "checkpoints require a safety search without full graph capture");
         let current = index..cursor.end();
-        let counts = Totals {
+        let counts = CheckpointTotals {
             init: self.prefix.inserted,
-            gen_all: cursor.totals.generated,
-            gen_in: tally.kept,
+            generated_all: cursor.totals.generated,
+            generated_in_model: tally.kept,
             distinct: cursor.totals.distinct,
             depth: cursor.level.level.get(),
-            widest: tally.widest,
+            widest_level: tally.widest,
         };
         match ck.boundary(&counts, |stage| {
             self.table.save_checkpoint(stage)?;
@@ -759,19 +760,19 @@ impl<P: Spec> Search<'_, P> {
     /// frontier level directly. An exit where the store has no room for the visited set
     fn recover(&mut self, saved: &Loaded, cursor: &mut Cursor) -> Result<Option<SearchExit>> {
         let meta = P::meta();
+        let (totals, width) = (*saved.totals(), saved.states());
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
         ensure!(!self.storage.graph, "checkpoint recovery requires a safety search without full graph capture");
-        ensure!(saved.tot.init == self.prefix.inserted, "checkpoint Init differs");
+        ensure!(totals.init == self.prefix.inserted, "checkpoint Init differs");
         ensure!(
-            saved.tot.depth >= 1
-                && saved.states > 0
-                && saved.tot.distinct >= saved.states
-                && saved.tot.distinct >= saved.tot.init
-                && saved.tot.gen_all >= self.prefix.emitted
-                && saved.tot.widest >= saved.states.max(saved.tot.init),
+            totals.depth >= 1
+                && totals.distinct >= width.get()
+                && totals.distinct >= totals.init
+                && totals.generated_all >= self.prefix.emitted
+                && totals.widest_level >= width.get().max(totals.init),
             "corrupt checkpoint totals"
         );
-        let level_start = usize::try_from(saved.tot.distinct - saved.states)?;
+        let level_start = usize::try_from(totals.distinct - width.get())?;
 
         // reset the table seeded by Init and restore the full checkpoint visited set
         *self.table = Visited::new::<P>(self.storage, Numbering::KeysAlone)?;
@@ -783,7 +784,7 @@ impl<P: Spec> Search<'_, P> {
         let lineage_spill = self.storage.lineage_spill();
         let lineage = Lineage::load(saved, lineage_spill.as_ref())?;
         ensure!(
-            lineage.len() == saved.tot.distinct && lineage.roots() == saved.tot.init,
+            lineage.len() == totals.distinct && lineage.roots() == totals.init,
             "checkpoint lineage differs from totals"
         );
         for id in 0..lineage.roots() {
@@ -791,7 +792,7 @@ impl<P: Spec> Search<'_, P> {
         }
         self.lineage = lineage;
 
-        // restore the current frontier level at `level_start..saved.tot.distinct`
+        // restore the current frontier level at `level_start..totals.distinct`
         let state_spill = self.storage.state_spill();
         self.seen.states = Discovered::from_offset(level_start, state_spill.as_ref())?;
         saved.read_frontier(P::W, |words| {
@@ -808,14 +809,13 @@ impl<P: Spec> Search<'_, P> {
             }
             Ok(())
         })?;
-        ensure!(self.seen.states.len() as u64 == saved.tot.distinct, "incomplete checkpoint frontier");
+        ensure!(self.seen.states.len() as u64 == totals.distinct, "incomplete checkpoint frontier");
 
-        let width = std::num::NonZeroU64::new(saved.states).ok_or_else(|| eyre!("a checkpoint of a finished search"))?;
-        let level = std::num::NonZeroU64::new(saved.tot.depth).ok_or_else(|| eyre!("invalid checkpoint depth"))?;
+        let level = std::num::NonZeroU64::new(totals.depth).ok_or_else(|| eyre!("invalid checkpoint depth"))?;
         cursor.level = BfsFrontier {
             initial: self.prefix.emitted,
-            generated: saved.tot.gen_all,
-            distinct: saved.tot.distinct,
+            generated: totals.generated_all,
+            distinct: totals.distinct,
             width,
             level,
         };
@@ -823,13 +823,13 @@ impl<P: Spec> Search<'_, P> {
         cursor.change = ExpansionDelta::default();
         cursor.totals = WorkerStop {
             initial: self.prefix.emitted,
-            generated: saved.tot.gen_all,
-            distinct: saved.tot.distinct,
-            queue: saved.states,
-            diameter: saved.tot.depth,
+            generated: totals.generated_all,
+            distinct: totals.distinct,
+            queue: width.get(),
+            diameter: totals.depth,
         };
         self.table.start_level(cursor.end());
-        self.seen.tally = Tally { roots: saved.tot.init, kept: saved.tot.gen_in, widest: saved.tot.widest };
+        self.seen.tally = Tally { roots: totals.init, kept: totals.generated_in_model, widest: totals.widest_level };
         Ok(None)
     }
 }

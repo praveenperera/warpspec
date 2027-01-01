@@ -28,7 +28,7 @@ use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
-use warpspec_abi::wire::{LivenessStats, VisitedIndex};
+use warpspec_abi::wire::{CheckpointRefusal, KeyWidth, LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
 pub(crate) use route::RouteRefusal;
@@ -206,13 +206,11 @@ fn begin<P: Spec>(
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
-    if seen.checkpoint.is_none() {
-        seen.checkpoint = crate::checkpoint::Session::claim::<P>(
-            &storage.checkpoint,
-            request,
-            storage.table == crate::StorageTable::Wide,
-        )?;
-    }
+    let keys = if storage.table == crate::StorageTable::Wide { KeyWidth::Bits128 } else { KeyWidth::Bits64 };
+    seen.checkpoint = match crate::checkpoint::Session::open::<P>(&storage.checkpoint, request, keys) {
+        Ok(session) => session,
+        Err(e) => return e.downcast::<CheckpointRefusal>().map(|why| refusal(why.to_string(), Progress::BeforeInit)),
+    };
     let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume());
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
@@ -222,7 +220,7 @@ fn begin<P: Spec>(
         return Err(eyre!("the request and the model disagree about temporal checks"));
     }
     if checked.on
-        && let Some(why) = unchecked_properties(request, storage)
+        && let Some(why) = unchecked_properties(request)
     {
         return Ok(refusal(why, Progress::BeforeInit));
     }
@@ -328,15 +326,11 @@ fn begin<P: Spec>(
 }
 
 /// Why this search cannot check the model's PROPERTIES
-fn unchecked_properties(request: &Request, storage: &Storage) -> Option<&'static str> {
+fn unchecked_properties(request: &Request) -> Option<&'static str> {
     match request.search {
         Search::Continue => Some("PROPERTIES under --continue"),
         Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),
         Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
-        // a recovered search would hold no graph of the levels before it
-        Search::Bfs if request.liveness && storage.checkpoint.active() => {
-            Some("temporal PROPERTIES of a checkpointed search")
-        }
         Search::Bfs | Search::Dfid { .. } => None,
     }
 }

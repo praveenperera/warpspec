@@ -121,10 +121,11 @@ fn nested_state_replays_across_engines_and_requires_the_saved_arena() {
         assert_eq!(done["trace"], direct["trace"]);
         let manifest = dir.path().join("manifest.json");
         let meta: Json = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-        let data = dir.path().join(meta["data"].as_str().unwrap());
+        let saved = &meta["checkpoint"];
+        let data = dir.path().join(format!("ckpt-{}", saved["seq"]));
         let arena = data.join("arena.bin");
         let bytes = fs::read(&arena).unwrap();
-        assert_eq!(meta["intern"]["bytes"], bytes.len());
+        assert_eq!(saved["intern"]["bytes"], bytes.len());
         fs::remove_file(&arena).unwrap();
         check("jit", &resume, false, 1);
         fs::write(&arena, &bytes[1..]).unwrap();
