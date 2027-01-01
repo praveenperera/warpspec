@@ -394,7 +394,20 @@ impl Decline {
             DeclineReason::UnsupportedFeature { why }
             | DeclineReason::LayoutLimit { why, .. }
             | DeclineReason::IdentitySensitive { why, .. } => why,
-            other => other.to_string(),
+            reason @ (DeclineReason::Expansion(_)
+            | DeclineReason::Budget { .. }
+            | DeclineReason::InitialEvaluation
+            | DeclineReason::IntegerWidth
+            | DeclineReason::StateArithmetic
+            | DeclineReason::Encoding { .. }
+            | DeclineReason::StartupAdmission { .. }
+            | DeclineReason::UnsupportedEffect { .. }
+            | DeclineReason::UnboundedRecursion { .. }
+            | DeclineReason::InternedHandle { .. }
+            | DeclineReason::ResourceLimit { .. }
+            | DeclineReason::UnboundedSet { .. }
+            | DeclineReason::DeviceLiveness(_)
+            | DeclineReason::UncompiledTemporal { .. }) => reason.to_string(),
         };
         Ok(PathTrap {
             reason,
