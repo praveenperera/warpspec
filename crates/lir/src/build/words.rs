@@ -14,7 +14,8 @@
 //! Every word count, width, offset and literal shift is checked against the carrier and
 //! refused with [`BuildError`] instead of being masked or truncated
 
-use super::{BlockBuilder, BuildError, BuildResult, StagedVal, all_pure, lit_int};
+use super::staged::{all_pure, lit_int};
+use super::{BlockBuilder, BuildError, BuildResult, StagedVal};
 use crate::ir::{Int, Intrinsic, Ty};
 
 /// The low `width` bits set, all of them from 64 up

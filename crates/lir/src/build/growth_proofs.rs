@@ -1,6 +1,9 @@
 //! The typed constructors and reads below use local slots supplied by the harness
 
-use super::{Expr, ExprKind, Local, PhantomData, TypedLocal, TypedVal};
+use std::marker::PhantomData;
+
+use super::{TypedLocal, TypedVal};
+use crate::ir::{Expr, ExprKind, Local};
 
 #[kani::proof]
 #[kani::unwind(4)]

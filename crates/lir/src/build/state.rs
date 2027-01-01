@@ -13,8 +13,9 @@
 
 use std::collections::BTreeMap;
 
+use super::staged::is_pure_path;
 use super::words::{MAX_WORDS, mask};
-use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal, is_pure_path};
+use super::{BlockBuilder, BuildError, BuildResult, StagedPlace, StagedVal};
 use crate::ir::{Int, Ty};
 
 /// Where one scalar leaf lives in a state of `words` words: word, bit offset and width
