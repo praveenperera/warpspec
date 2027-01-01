@@ -12,7 +12,7 @@ use crate::pipeline::types::{INT_SET, VarRepr};
 
 /// Sound abstract value bounds used to size temporary sequence capacities and element ranges
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::pipeline::lower) enum ValInfo {
+pub(super) enum ValInfo {
     /// Empty container (`<<>>`, `{}`): identity element for [`Self::join`]
     Bottom,
     /// Value whose length or integer range is not statically bounded
@@ -34,7 +34,7 @@ pub(in crate::pipeline::lower) enum ValInfo {
 }
 
 impl ValInfo {
-    pub(in crate::pipeline::lower) fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
+    pub(super) fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
         match repr {
             VarRepr::Bool => Self::Bool,
             VarRepr::Int { min, max, .. } => Self::Int {
@@ -134,7 +134,7 @@ impl ValInfo {
         }
     }
 
-    pub(in crate::pipeline::lower) fn from_const_as(sort: &Sort, c: &CanonValue) -> Self {
+    pub(super) fn from_const_as(sort: &Sort, c: &CanonValue) -> Self {
         match (sort, c.node()) {
             (_, Node::Bool(_)) => Self::Bool,
             (_, Node::Int(i)) => Self::Int {
@@ -210,7 +210,7 @@ impl ValInfo {
         }
     }
 
-    pub(in crate::pipeline::lower) fn join(&self, other: &Self) -> Self {
+    pub(super) fn join(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::Bottom, x) | (x, Self::Bottom) => x.clone(),
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
@@ -301,7 +301,7 @@ impl ValInfo {
     }
 
     /// Enumerate a bounded superset. Every runtime insertion still checks its position.
-    pub(in crate::pipeline::lower) fn finite(
+    pub(super) fn finite(
         &self,
         sort: &Sort,
         u: &Universes,
@@ -426,7 +426,7 @@ impl ValInfo {
         }
     }
 
-    pub(in crate::pipeline::lower) fn seq_len(&self) -> Option<u32> {
+    pub(super) fn seq_len(&self) -> Option<u32> {
         match self {
             Self::Bottom => Some(0),
             Self::Seq { max_len, .. } => *max_len,
@@ -441,7 +441,7 @@ impl ValInfo {
         }
     }
 
-    pub(in crate::pipeline::lower) fn seq_elem(&self) -> Self {
+    pub(super) fn seq_elem(&self) -> Self {
         match self {
             Self::Bottom => Self::Bottom,
             Self::Seq { elem, .. } => (**elem).clone(),
@@ -456,7 +456,7 @@ impl ValInfo {
         }
     }
 
-    pub(in crate::pipeline::lower) fn set_elem(&self) -> Self {
+    pub(super) fn set_elem(&self) -> Self {
         match self {
             Self::Bottom => Self::Bottom,
             Self::Set(e) => (**e).clone(),

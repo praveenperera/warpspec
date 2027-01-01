@@ -21,14 +21,14 @@ struct Capacities {
 }
 
 impl Capacities {
-    pub(in crate::pipeline::lower) fn get(&self, sort: &Sort) -> u32 {
+    pub(super) fn get(&self, sort: &Sort) -> u32 {
         self.caps
             .iter()
             .find(|(s, _)| s == sort)
             .map_or(0, |(_, n)| *n)
     }
 
-    pub(in crate::pipeline::lower) fn reserve(&mut self, sort: &Sort, cap: u32) {
+    pub(super) fn reserve(&mut self, sort: &Sort, cap: u32) {
         if cap == 0 {
             return;
         }
@@ -38,16 +38,13 @@ impl Capacities {
         }
     }
 
-    pub(in crate::pipeline::lower) fn edge(&mut self, from: &Sort, to: &Sort) {
+    pub(super) fn edge(&mut self, from: &Sort, to: &Sort) {
         if !self.flows.iter().any(|(x, y)| x == from && y == to) {
             self.flows.push((from.clone(), to.clone()));
         }
     }
 
-    pub(in crate::pipeline::lower) fn propagate(
-        &mut self,
-        mut widen: impl FnMut(&Sort, &Sort) -> bool,
-    ) {
+    pub(super) fn propagate(&mut self, mut widen: impl FnMut(&Sort, &Sort) -> bool) {
         let flows = std::mem::take(&mut self.flows);
         loop {
             let mut changed = false;
@@ -70,15 +67,11 @@ impl Capacities {
 struct ElementBounds(Vec<(Sort, ElemBounds)>);
 
 impl ElementBounds {
-    pub(in crate::pipeline::lower) fn bounds(&self, sort: &Sort) -> Option<&ElemBounds> {
+    pub(super) fn bounds(&self, sort: &Sort) -> Option<&ElemBounds> {
         self.0.iter().find(|(s, _)| s == sort).map(|(_, b)| b)
     }
 
-    pub(in crate::pipeline::lower) fn record_bounds(
-        &mut self,
-        sort: &Sort,
-        bounds: ElemBounds,
-    ) -> bool {
+    pub(super) fn record_bounds(&mut self, sort: &Sort, bounds: ElemBounds) -> bool {
         if matches!(sort, Sort::Seq(e) if **e == Sort::Bottom) {
             return false;
         }
@@ -96,14 +89,14 @@ impl ElementBounds {
 /// contribute sequence bounds, and Tail drops the first sequence element
 /// while retaining the set capacities of the full source.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::pipeline::lower) enum Transfer {
+pub(super) enum Transfer {
     Both,
     Sets,
     Sequences,
 }
 
 #[derive(Default)]
-pub(in crate::pipeline::lower) struct Rooms {
+pub(super) struct Rooms {
     sets: Capacities,
     seqs: Capacities,
     elements: ElementBounds,
@@ -141,7 +134,7 @@ impl Rooms {
         self.sets.propagate(|_, _| false);
     }
 
-    pub(in crate::pipeline::lower) fn propagate_sequences(&mut self) {
+    pub(super) fn propagate_sequences(&mut self) {
         self.seqs.propagate(|from, to| {
             self.elements
                 .bounds(from)
@@ -150,7 +143,7 @@ impl Rooms {
         });
     }
 
-    pub(in crate::pipeline::lower) fn widen_elem_const(&mut self, sort: &Sort, c: &CanonValue) {
+    pub(super) fn widen_elem_const(&mut self, sort: &Sort, c: &CanonValue) {
         if let Sort::Seq(elem) = sort {
             let info = ValInfo::from_const_as(elem, c);
             if info != ValInfo::Bottom {
@@ -160,7 +153,7 @@ impl Rooms {
         }
     }
 
-    pub(in crate::pipeline::lower) fn widen_from_info(&mut self, sort: &Sort, info: &ValInfo) {
+    pub(super) fn widen_from_info(&mut self, sort: &Sort, info: &ValInfo) {
         if *info == ValInfo::Bottom {
             return;
         }
@@ -267,7 +260,7 @@ impl Rooms {
         }
     }
 
-    pub(in crate::pipeline::lower) fn flow_tail(&mut self, from: &Sort, to: &Sort) {
+    pub(super) fn flow_tail(&mut self, from: &Sort, to: &Sort) {
         if let (Sort::Tuple(xs), Sort::Seq(te)) = (from, to) {
             self.seqs.reserve(
                 to,
@@ -282,11 +275,11 @@ impl Rooms {
         }
     }
 
-    pub(in crate::pipeline::lower) fn flow(&mut self, from: &Sort, to: &Sort) {
+    pub(super) fn flow(&mut self, from: &Sort, to: &Sort) {
         self.transfer(from, to, Transfer::Both);
     }
 
-    pub(in crate::pipeline::lower) fn transfer(&mut self, from: &Sort, to: &Sort, kind: Transfer) {
+    pub(super) fn transfer(&mut self, from: &Sort, to: &Sort, kind: Transfer) {
         if from == to || matches!(from, Sort::Bottom) || matches!(to, Sort::Dynamic) {
             return;
         }
@@ -360,23 +353,18 @@ impl Rooms {
         }
     }
 
-    pub(in crate::pipeline::lower) fn coerce(&mut self, v: &CoreVal, target: &Sort) {
+    pub(super) fn coerce(&mut self, v: &CoreVal, target: &Sort) {
         self.flow(&sorts::of(v), target);
         if let CoreVal::Static(c) = v {
             self.constant_as(target, c, Transfer::Sequences);
         }
     }
 
-    pub(in crate::pipeline::lower) fn constant(&mut self, c: &CanonValue) {
+    pub(super) fn constant(&mut self, c: &CanonValue) {
         self.constant_as(&sorts::of_value(c), c, Transfer::Both);
     }
 
-    pub(in crate::pipeline::lower) fn constant_as(
-        &mut self,
-        sort: &Sort,
-        c: &CanonValue,
-        kind: Transfer,
-    ) {
+    pub(super) fn constant_as(&mut self, sort: &Sort, c: &CanonValue, kind: Transfer) {
         held_parts(sort, c, &mut |sort, v| match (sort, v.node()) {
             (Sort::Seq(_), Node::Seq(xs)) if kind != Transfer::Sets => {
                 self.seqs
@@ -391,7 +379,7 @@ impl Rooms {
         });
     }
 
-    pub(in crate::pipeline::lower) fn layout(&mut self, s: &Sort, r: &VarRepr) {
+    pub(super) fn layout(&mut self, s: &Sort, r: &VarRepr) {
         stored_parts(s, r, &mut |sort, part| match part {
             Stored::Value(v) => self.constant_as(sort, v, Transfer::Both),
             Stored::Elements { max_len, elem } => {

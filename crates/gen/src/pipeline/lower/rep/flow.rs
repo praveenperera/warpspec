@@ -17,7 +17,7 @@ use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::LayoutPlan;
 
 /// Computes sequence capacities and joins the member bounds of all sets sharing a form.
-pub(in crate::pipeline::lower) fn collect_bounds(
+pub(super) fn collect_bounds(
     p: &CoreProgram,
     layout: &LayoutPlan,
     rooms: &mut Rooms,
@@ -66,7 +66,7 @@ pub(in crate::pipeline::lower) fn collect_bounds(
     sets
 }
 
-pub(in crate::pipeline::lower) struct Bounds<'a> {
+pub(super) struct Bounds<'a> {
     vars: HashMap<VarId, ValInfo>,
     rooms: &'a mut Rooms,
     joined: u32,
@@ -145,7 +145,7 @@ impl Visit<'_> for Bounds<'_> {
 }
 
 impl Bounds<'_> {
-    pub(in crate::pipeline::lower) fn info(&self, v: &CoreVal) -> ValInfo {
+    pub(super) fn info(&self, v: &CoreVal) -> ValInfo {
         match v {
             CoreVal::Static(c) => ValInfo::from_const_as(&sorts::of_value(c), c),
             CoreVal::Dynamic(t, sort) => self.infos.get(t).cloned().unwrap_or_else(|| match sort {
@@ -225,7 +225,7 @@ impl Bounds<'_> {
         }
     }
 
-    pub(in crate::pipeline::lower) fn arithmetic(
+    pub(super) fn arithmetic(
         &self,
         x: &CoreVal,
         y: &CoreVal,
@@ -259,7 +259,7 @@ impl Bounds<'_> {
         }
     }
 
-    pub(in crate::pipeline::lower) fn members(&mut self, source: &SetSource) -> ValInfo {
+    pub(super) fn members(&mut self, source: &SetSource) -> ValInfo {
         use crate::pipeline::core_ir::SetOp;
         match source {
             SetSource::Listed(xs) => xs
@@ -291,7 +291,7 @@ impl Bounds<'_> {
         }
     }
 
-    pub(in crate::pipeline::lower) fn evaluate(&mut self, expr: &CoreExpr, sort: &Sort) -> ValInfo {
+    pub(super) fn evaluate(&mut self, expr: &CoreExpr, sort: &Sort) -> ValInfo {
         match expr {
             CoreExpr::ReadVar(var) | CoreExpr::ReadPrime(var) => {
                 self.vars.get(var).cloned().unwrap_or(ValInfo::Unknown)

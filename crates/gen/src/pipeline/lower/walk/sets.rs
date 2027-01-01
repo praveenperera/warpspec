@@ -17,7 +17,7 @@ use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
 
 /// The most members a set computed at run time may have for its subsets to be listed
-pub(in crate::pipeline::lower) const POWER_ROOM: u32 = 12;
+pub(super) const POWER_ROOM: u32 = 12;
 
 impl<'m> Ctx<'m> {
     pub(in crate::pipeline::lower) fn contains(
@@ -40,7 +40,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Insert only a new member. A duplicate in a full set needs no space
-    pub(in crate::pipeline::lower) fn insert(
+    pub(super) fn insert(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         out: &StagedLocal,
@@ -102,7 +102,7 @@ impl<'m> Ctx<'m> {
 
     /// Whether some member of the universe of the bit sets of form `set` equals `x`, none where
     /// every value of its form does, and its position
-    pub(in crate::pipeline::lower) fn place(
+    pub(super) fn place(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: &CoreVal,
@@ -218,7 +218,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Adds the member at a place to the bits of `out`, stopping the run where it has none
-    pub(in crate::pipeline::lower) fn add(
+    pub(super) fn add(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         out: &StagedLocal,
@@ -232,7 +232,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// A change of member sort can give the same value a different bit position.
-    pub(in crate::pipeline::lower) fn remap(
+    pub(super) fn remap(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         value: StagedVal,
@@ -264,7 +264,7 @@ impl<'m> Ctx<'m> {
 
     /// The set `v` in the form `rep` of bits, and whether every member of it has one, none
     /// where that is certain
-    pub(in crate::pipeline::lower) fn set_bits(
+    pub(super) fn set_bits(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         v: &CoreVal,
@@ -311,7 +311,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Puts the value of `x` in the set `out`
-    pub(in crate::pipeline::lower) fn collect(
+    pub(super) fn collect(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         out: &StagedLocal,
@@ -344,7 +344,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Puts the register value `x` of form `elem` in the set `out`
-    pub(in crate::pipeline::lower) fn collect_value(
+    pub(super) fn collect_value(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         out: &StagedLocal,
@@ -360,7 +360,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// The form of a member of a set of form `rep`
-    pub(in crate::pipeline::lower) fn elem_rep(&self, rep: &Rep) -> LR<Rep> {
+    pub(super) fn elem_rep(&self, rep: &Rep) -> LR<Rep> {
         match rep.as_set() {
             Some(SetRep::Members(e)) => Ok(e.clone()),
             Some(SetRep::Bits(k)) => Ok(scalar_rep(k)),
@@ -370,7 +370,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Runs `body` on each member of the set `x` of form `rep`, in order
-    pub(in crate::pipeline::lower) fn each_value(
+    pub(super) fn each_value(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         rep: &Rep,
@@ -402,7 +402,7 @@ impl<'m> Ctx<'m> {
         })
     }
 
-    pub(in crate::pipeline::lower) fn set(
+    pub(super) fn set(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         source: &SetSource,
@@ -580,7 +580,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Puts what `graph` gives each member of `base` in the set `out`
-    pub(in crate::pipeline::lower) fn images(
+    pub(super) fn images(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         (base, graph): (&CoreVal, &[(CanonValue, CanonValue)]),

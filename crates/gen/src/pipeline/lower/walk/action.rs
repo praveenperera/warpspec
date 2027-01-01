@@ -34,7 +34,7 @@ pub(in crate::pipeline::lower) enum Delivery {
 }
 
 impl Delivery {
-    pub(in crate::pipeline::lower) fn meter(&self) -> Option<&Meter> {
+    pub(super) fn meter(&self) -> Option<&Meter> {
         match self {
             Self::Measure(meter) => Some(meter),
             Self::Search(sink) => sink.meter.as_ref(),
@@ -167,7 +167,7 @@ impl Meter {
 
 /// A continuation of a value block: what the walk does with the value a block yields, where
 /// it yields it
-pub(in crate::pipeline::lower) type Then<'k, 'm> =
+pub(super) type Then<'k, 'm> =
     &'k dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>, &CoreVal) -> LR<()>;
 
 impl<'m> Ctx<'m> {
@@ -268,11 +268,7 @@ impl<'m> Ctx<'m> {
 
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
     /// counts it as generated
-    pub(in crate::pipeline::lower) fn complete(
-        &mut self,
-        b: &mut BlockBuilder<'_, '_>,
-        state: &[CoreVal],
-    ) -> LR<()> {
+    pub(super) fn complete(&mut self, b: &mut BlockBuilder<'_, '_>, state: &[CoreVal]) -> LR<()> {
         let t = self.delivery()?.1;
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
@@ -304,7 +300,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Checks that `v` fits the part `at` of the successor `t` and stores it there
-    pub(in crate::pipeline::lower) fn assign(
+    pub(super) fn assign(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
@@ -320,7 +316,7 @@ impl<'m> Ctx<'m> {
 
     /// Visit just the selected packed slot. An absent key selects none; the Core check
     /// before an application rules that out, while EXCEPT then leaves the base alone
-    pub(in crate::pipeline::lower) fn selected(
+    pub(super) fn selected(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         key: &CoreVal,
@@ -340,7 +336,7 @@ impl<'m> Ctx<'m> {
 
     /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
     /// was, whose bits need no check, or with some entries replaced, which alone are checked
-    pub(in crate::pipeline::lower) fn updated(
+    pub(super) fn updated(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
@@ -408,11 +404,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// The constraints on a generated successor
-    pub(in crate::pipeline::lower) fn judge(
-        &mut self,
-        b: &mut BlockBuilder<'_, '_>,
-        j: &Judge,
-    ) -> LR<()> {
+    pub(super) fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
         match j {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
             Judge::Keep => self.emission(b, BuildOutcome::Built),
@@ -443,7 +435,7 @@ impl<'m> Ctx<'m> {
         )
     }
 
-    pub(in crate::pipeline::lower) fn charge(
+    pub(super) fn charge(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         kept: bool,
@@ -471,16 +463,12 @@ impl<'m> Ctx<'m> {
 
     /// An emission: the build returns here when the cursor names it, and the search hands
     /// the successor to its sink
-    pub(in crate::pipeline::lower) fn emission(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        outcome: BuildOutcome,
-    ) -> LR<()> {
+    pub(super) fn emission(&self, b: &mut BlockBuilder<'_, '_>, outcome: BuildOutcome) -> LR<()> {
         self.charge(b, outcome == BuildOutcome::Built, TypedVal::lit(1u64))?;
         self.emit_charged(b, outcome)
     }
 
-    pub(in crate::pipeline::lower) fn emit_charged(
+    pub(super) fn emit_charged(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         outcome: BuildOutcome,

@@ -19,7 +19,7 @@ use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
 
 /// A false first test must short-circuit every subsequent statement and yield false
-pub(in crate::pipeline::lower) fn leading_conjunct(body: &Block) -> Option<(&[Stmt], TempId)> {
+pub(super) fn leading_conjunct(body: &Block) -> Option<(&[Stmt], TempId)> {
     let [_, test, rest @ ..] = body.stmts.as_slice() else {
         return None;
     };
@@ -50,7 +50,7 @@ impl<'m> Ctx<'m> {
     /// Whether `x` is one of the keys `keys`, and its position there (0 when not). Only a
     /// search that compared `x` with them answers absence: a value TLC cannot compare with
     /// them is declined
-    pub(in crate::pipeline::lower) fn key_position(
+    pub(super) fn key_position(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: &CoreVal,
@@ -93,7 +93,7 @@ impl<'m> Ctx<'m> {
     /// kind's universe, and its position there (0 when not). Only a search that compared `x`
     /// with the universe answers absence: a scalar of another kind, which TLC cannot compare,
     /// is declined
-    pub(in crate::pipeline::lower) fn position(
+    pub(super) fn position(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: &CoreVal,
@@ -173,12 +173,12 @@ impl<'m> Ctx<'m> {
 
     /// Whether the register of `f` tells a key of it at once, by its mask of scalar keys or its
     /// length, without a list of the keys
-    pub(in crate::pipeline::lower) fn tests_keys(&self, f: &CoreVal) -> LR<bool> {
+    pub(super) fn tests_keys(&self, f: &CoreVal) -> LR<bool> {
         Ok(self.rep_of(f)?.tests_keys())
     }
 
     /// The sequence domain needs only its length, even when no element is read
-    pub(in crate::pipeline::lower) fn sequence_len(&self, f: &CoreVal, rep: &Rep) -> LR<StagedVal> {
+    pub(super) fn sequence_len(&self, f: &CoreVal, rep: &Rep) -> LR<StagedVal> {
         if let Some(Part::Read { var, side }) = self.l.parts.part(f)
             && let Field::Seq { len, .. } = &self.l.fields[var.index()]
         {
@@ -198,7 +198,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Whether `x` is a key of `f`, which [`Self::tests_keys`] allowed
-    pub(in crate::pipeline::lower) fn has_key(
+    pub(super) fn has_key(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         f: &CoreVal,
@@ -283,7 +283,7 @@ impl<'m> Ctx<'m> {
         Ok(any)
     }
 
-    pub(in crate::pipeline::lower) fn selected_read(
+    pub(super) fn selected_read(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         f: &CoreVal,
@@ -484,11 +484,7 @@ impl<'m> Ctx<'m> {
     /// Reads a part of a function or sequence whose form holds none. The specializer checks
     /// the domain or the length before every such read, and that check always fails here, so
     /// this dead branch stops the walk rather than give a zero for a part that does not exist
-    pub(in crate::pipeline::lower) fn no_part(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        rep: &Rep,
-    ) -> LR<StagedVal> {
+    pub(super) fn no_part(&self, b: &mut BlockBuilder<'_, '_>, rep: &Rep) -> LR<StagedVal> {
         self.fail(b, None)?;
         Ok(rep.zero(self.u())?)
     }
@@ -507,7 +503,7 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    pub(in crate::pipeline::lower) fn except(
+    pub(super) fn except(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         base: &CoreVal,
@@ -681,7 +677,7 @@ impl<'m> Ctx<'m> {
 impl Ctx<'_> {
     /// `Append(x, y)`: a sequence one longer, which stops with an encoding error past the
     /// longest a register holds
-    pub(in crate::pipeline::lower) fn append(
+    pub(super) fn append(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: &CoreVal,
@@ -712,7 +708,7 @@ impl Ctx<'_> {
 
     /// `x \o y`: both sequences' elements, which stop with an encoding error past the longest
     /// a register holds
-    pub(in crate::pipeline::lower) fn concat(
+    pub(super) fn concat(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         x: &CoreVal,

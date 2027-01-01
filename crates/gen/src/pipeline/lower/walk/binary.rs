@@ -16,11 +16,7 @@ use crate::pipeline::types::Sort;
 impl<'m> Ctx<'m> {
     /// A register form that holds both values. One of no sort, such as a member of the empty
     /// sequence, never exists, so its padding takes the form of the other
-    pub(in crate::pipeline::lower) fn common_rep(
-        &self,
-        (a, left): (&Sort, Rep),
-        (b, right): (&Sort, Rep),
-    ) -> LR<Rep> {
+    pub(super) fn common_rep(&self, (a, left): (&Sort, Rep), (b, right): (&Sort, Rep)) -> LR<Rep> {
         match (a, b) {
             (Sort::Bottom, _) => Ok(right),
             (_, Sort::Bottom) => Ok(left),
@@ -44,7 +40,7 @@ impl<'m> Ctx<'m> {
         })
     }
 
-    pub(in crate::pipeline::lower) fn binary(
+    pub(super) fn binary(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         op: CoreBinOp,

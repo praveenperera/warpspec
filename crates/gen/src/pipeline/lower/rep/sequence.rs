@@ -66,7 +66,7 @@ fn bits_for_count(count: usize) -> Option<u32> {
 
 /// Element value bounds collected from state layouts and static constants for one sequence sort
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::pipeline::lower) enum ElemBounds {
+pub(super) enum ElemBounds {
     Bool,
     Atom(Option<Vec<CanonValue>>),
     Int { min: i64, max: i64 },
@@ -76,7 +76,7 @@ pub(in crate::pipeline::lower) enum ElemBounds {
 }
 
 impl ElemBounds {
-    pub(in crate::pipeline::lower) fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
+    pub(super) fn from_repr(sort: &Sort, repr: &VarRepr) -> Self {
         match (sort, repr) {
             (Sort::Bool, VarRepr::Bool) => Self::Bool,
             (Sort::Str | Sort::Model | Sort::Symbol, VarRepr::Enum { values, .. }) => {
@@ -154,7 +154,7 @@ impl ElemBounds {
         }
     }
 
-    pub(in crate::pipeline::lower) fn union(&mut self, other: &Self) -> bool {
+    pub(super) fn union(&mut self, other: &Self) -> bool {
         match (self, other) {
             (Self::Bool, Self::Bool) => false,
             (Self::Atom(a), Self::Atom(b)) => match (a, b) {
@@ -222,7 +222,7 @@ impl ElemBounds {
         }
     }
 
-    pub(in crate::pipeline::lower) fn from_val_info(sort: &Sort, info: &ValInfo) -> Self {
+    pub(super) fn from_val_info(sort: &Sort, info: &ValInfo) -> Self {
         match (sort, info) {
             (Sort::Bool, _) => Self::Bool,
             (Sort::Str | Sort::Model | Sort::Symbol, ValInfo::Atom(subset)) => {
@@ -379,7 +379,7 @@ fn holds_sym_sort(sort: &Sort) -> bool {
 }
 
 /// Collects sequence and set sorts nested anywhere inside `sort`
-pub(in crate::pipeline::lower) fn collection_sorts(sort: &Sort, out: &mut Vec<Sort>) {
+pub(super) fn collection_sorts(sort: &Sort, out: &mut Vec<Sort>) {
     match sort {
         Sort::Seq(e) | Sort::Set(e) => {
             if !out.contains(sort) {
@@ -409,7 +409,7 @@ pub(in crate::pipeline::lower) fn collection_sorts(sort: &Sort, out: &mut Vec<So
 
 impl Universes {
     /// Assigns compact bit-packed representations to every eligible sequence sort
-    pub(in crate::pipeline::lower) fn build_seq_packs(
+    pub(super) fn build_seq_packs(
         &mut self,
         program: &CoreProgram,
         layout: &LayoutPlan,

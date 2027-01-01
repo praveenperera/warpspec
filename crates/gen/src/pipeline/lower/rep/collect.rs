@@ -619,7 +619,7 @@ fn function_keys(v: &CanonValue, out: &mut Vec<CanonValue>) {
 }
 
 /// Every value inside the constant `v`, itself included
-pub(in crate::pipeline::lower) fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
+pub(super) fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'v CanonValue>) {
     out.push(v);
     match v.node() {
         Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => {}
@@ -633,7 +633,7 @@ pub(in crate::pipeline::lower) fn nested<'v>(v: &'v CanonValue, out: &mut Vec<&'
 }
 
 /// How many sorts nest in `sort`
-pub(in crate::pipeline::lower) fn depth(sort: &Sort) -> usize {
+pub(super) fn depth(sort: &Sort) -> usize {
     let below = match sort {
         Sort::Bottom
         | Sort::Bool
@@ -681,11 +681,7 @@ fn repr_keys(r: &VarRepr, out: &mut Vec<CanonValue>) {
 /// Calls `f` on `v`, held in the register form of `sort`, and on every part of it with the
 /// sort whose form [`Rep::konst`] holds that part in. That is the sort at the part's place in
 /// `sort`, which joins every value there and may be wider than the part's own
-pub(in crate::pipeline::lower) fn held_parts(
-    sort: &Sort,
-    v: &CanonValue,
-    f: &mut dyn FnMut(&Sort, &CanonValue),
-) {
+pub(super) fn held_parts(sort: &Sort, v: &CanonValue, f: &mut dyn FnMut(&Sort, &CanonValue)) {
     f(sort, v);
     match (sort, v.node()) {
         (_, Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_)) => {}
@@ -729,7 +725,7 @@ pub(in crate::pipeline::lower) fn held_parts(
 }
 
 /// What a layout stores at one place, whose register form must hold all of it
-pub(in crate::pipeline::lower) enum Stored<'r> {
+pub(super) enum Stored<'r> {
     /// A value the layout lists: an enumeration's, a bit set's possible member or a function's key
     Value(&'r CanonValue),
     /// A set of at most this many members
@@ -740,11 +736,7 @@ pub(in crate::pipeline::lower) enum Stored<'r> {
 
 /// Calls `f` on everything a variable of sort `sort` stored as `repr` holds, with the sort at
 /// its place, for which [`super::super::state::Field::fits_rep`] requires a register form
-pub(in crate::pipeline::lower) fn stored_parts(
-    sort: &Sort,
-    repr: &VarRepr,
-    f: &mut dyn FnMut(&Sort, Stored<'_>),
-) {
+pub(super) fn stored_parts(sort: &Sort, repr: &VarRepr, f: &mut dyn FnMut(&Sort, Stored<'_>)) {
     match repr {
         VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Interned => {}
         VarRepr::Enum { values, .. } => values.iter().for_each(|v| f(sort, Stored::Value(v))),
@@ -801,7 +793,7 @@ pub(in crate::pipeline::lower) fn stored_parts(
     }
 }
 
-pub(in crate::pipeline::lower) fn variant_domain(
+pub(super) fn variant_domain(
     ranks: impl Iterator<Item = Option<u32>>,
 ) -> Result<(usize, Vec<u32>), DeclineReason> {
     let mut ranks = ranks
@@ -836,7 +828,7 @@ fn variant_names(sort: &Sort) -> Vec<&String> {
 }
 
 /// Every scalar inside `v` and the field names needed to compare records
-pub(in crate::pipeline::lower) fn scalars(
+pub(super) fn scalars(
     v: &CanonValue,
     out: &mut Vec<CanonValue>,
     fields: &mut std::collections::BTreeSet<String>,

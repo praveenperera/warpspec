@@ -108,7 +108,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Fails the walk at `site` where `ok` does not hold
-    pub(in crate::pipeline::lower) fn guard_fail(
+    pub(super) fn guard_fail(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         ok: StagedVal,
@@ -118,11 +118,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Stops the walk at `site`, or at the encoding site for a value the state cannot hold
-    pub(in crate::pipeline::lower) fn fail(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        site: Option<FaultSiteId>,
-    ) -> LR<()> {
+    pub(super) fn fail(&self, b: &mut BlockBuilder<'_, '_>, site: Option<FaultSiteId>) -> LR<()> {
         let kind = match site {
             Some(s) => match self.l.sites.get(s.0 as usize) {
                 Some(fs)
@@ -139,11 +135,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// Stops the walk with `kind`
-    pub(in crate::pipeline::lower) fn fail_kind(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        kind: FaultKind,
-    ) -> LR<()> {
+    pub(super) fn fail_kind(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind) -> LR<()> {
         // the overflow site `build` leaves names no generator site table, which this model
         // has none of: a non-TLC stop names no site, and a TLC error is told apart only
         // by whether it was raised before the successor was generated (0) or on it
@@ -157,12 +149,7 @@ impl<'m> Ctx<'m> {
         self.fail_at(b, kind, at)
     }
 
-    pub(in crate::pipeline::lower) fn fail_at(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        kind: FaultKind,
-        at: u64,
-    ) -> LR<()> {
+    pub(super) fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: u64) -> LR<()> {
         match &self.role {
             Role::Slot(_) => {
                 let (delivery, t) = self.delivery()?;

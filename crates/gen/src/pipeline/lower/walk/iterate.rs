@@ -24,14 +24,14 @@ use crate::pipeline::types::Sort;
 
 /// Canonical integer sets are strictly ordered. Only a gapless axis permits
 /// direct indexing, and its inclusive width can reach 2^64
-pub(in crate::pipeline::lower) fn dense_axis(values: &[i64]) -> Option<(i64, i64)> {
+pub(super) fn dense_axis(values: &[i64]) -> Option<(i64, i64)> {
     let (&lo, &hi) = (values.first()?, values.last()?);
     (u128::from(hi.abs_diff(lo)) + 1 == values.len() as u128).then_some((lo, hi))
 }
 
 /// The witnesses a walk has found
 #[derive(Clone)]
-pub(in crate::pipeline::lower) enum Witnesses {
+pub(super) enum Witnesses {
     /// Whether it found one, past which TLC looks no further
     Any(TypedLocal<bool>),
     /// How many, up to [`MANY`]
@@ -62,7 +62,7 @@ impl<'m> Ctx<'m> {
     }
 
     /// The first member of a set held as bits over a listed universe
-    pub(in crate::pipeline::lower) fn first(
+    pub(super) fn first(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         set: &CoreVal,

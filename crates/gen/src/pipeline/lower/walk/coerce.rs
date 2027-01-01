@@ -12,7 +12,7 @@ use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
 
 /// Only a block can emit a loop, a call to the arena or a fit check.
-pub(in crate::pipeline::lower) enum Conversion<'b, 'f, 'm> {
+pub(super) enum Conversion<'b, 'f, 'm> {
     Pure,
     Block(&'b mut BlockBuilder<'f, 'm>),
 }
@@ -20,7 +20,7 @@ pub(in crate::pipeline::lower) enum Conversion<'b, 'f, 'm> {
 impl<'m> Ctx<'m> {
     /// Converts a register value `val` of form `from` (and sort `sort`) into `rep`, emitting
     /// statements into `b` for loop-based or handle-based conversions
-    pub(in crate::pipeline::lower) fn coerce_in(
+    pub(super) fn coerce_in(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         val: StagedVal,
@@ -31,7 +31,7 @@ impl<'m> Ctx<'m> {
         self.coerce(&mut Conversion::Block(b), val, from, sort, rep)
     }
 
-    pub(in crate::pipeline::lower) fn coerce(
+    pub(super) fn coerce(
         &self,
         mode: &mut Conversion<'_, '_, '_>,
         val: StagedVal,
@@ -152,7 +152,7 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    pub(in crate::pipeline::lower) fn tuple_parts<'a>(
+    pub(super) fn tuple_parts<'a>(
         &self,
         mode: &mut Conversion<'_, '_, '_>,
         val: StagedVal,
@@ -390,7 +390,7 @@ impl<'m> Ctx<'m> {
         ]))
     }
 
-    pub(in crate::pipeline::lower) fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
+    pub(super) fn pair_rep(&self, a: &CoreVal, b: &CoreVal) -> LR<Rep> {
         let left = self.rep_of(a)?;
         let right = self.rep_of(b)?;
         let fits = |set: &CoreVal, mask: &Rep| -> LR<bool> {
