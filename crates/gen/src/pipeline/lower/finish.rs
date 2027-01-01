@@ -144,7 +144,8 @@ pub(in crate::pipeline) fn verified(
 
 /// Checks the layout contract on `schema`: every variable inside the state and apart from
 /// every other, and every record field it names ranked in the startup name table. The rest
-/// (enumerations, widths) [`Field::of`] checks as it places each part
+/// (enumerations, widths) [`Field::loaded`](super::state::Field::loaded) checks as it
+/// places each part
 pub(in crate::pipeline) fn check_schema(
     schema: &StateSchema,
     tree: &Tree,

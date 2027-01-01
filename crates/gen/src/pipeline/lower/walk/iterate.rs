@@ -34,7 +34,7 @@ pub(super) fn dense_axis(values: &[i64]) -> Option<(i64, i64)> {
 pub(super) enum Witnesses {
     /// Whether it found one, past which TLC looks no further
     Any(TypedLocal<bool>),
-    /// How many, up to [`MANY`]
+    /// How many, up to [`MANY`](crate::pipeline::core_ir::MANY)
     Count(StagedLocal),
 }
 

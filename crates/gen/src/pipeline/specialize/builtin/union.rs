@@ -17,7 +17,7 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::types::DeclineReason;
 
 impl<'a> Spec<'a> {
-    /// In UNION {f[x] : x \in S}, a local f == [x \in S |-> body] needs no
+    /// In UNION `{f[x] : x \in S}`, a local `f == [x \in S |-> body]` needs no
     /// membership test against S. The two references must name the very same
     /// binding in the defining frame, even when its lazy set form is unknown.
     pub(super) fn union_operand(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {

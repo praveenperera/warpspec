@@ -120,7 +120,8 @@ impl<'v> FormScope<'v> {
         Forms::new(input, self, None, Asked::Unique).settled(e, frames, DEPTH)
     }
 
-    /// Whether the set `e` holds at most [`MAX_REPEATS`] entries that repeat a member
+    /// Whether the set `e` holds at most [`MAX_REPEATS`](super::MAX_REPEATS) entries
+    /// that repeat a member
     pub(crate) fn few_repeats<'a, F: ShapeFrames<'a>>(
         self,
         input: &'a CompilerInput<'a>,

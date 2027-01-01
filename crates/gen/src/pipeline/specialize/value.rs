@@ -3,8 +3,8 @@
 //! A condition known only at run time evaluates each arm it guards as a block of its own
 //! ([`Spec::cond`]): the arm's checks and effects run only where TLC evaluates that arm, its
 //! bindings stay inside it, and the value it yields reaches the rest of the walk only through
-//! the one join temporary its [`Stmt::If`] defines. An arm that certainly fails yields nothing,
-//! and a walk whose every arm fails hands back the regions that raise ([`Halt::Fails`]).
+//! the one join temporary its [`Stmt::If`](crate::pipeline::core_ir::Stmt::If) defines.
+//! An arm that certainly fails yields nothing, and a walk whose every arm fails hands back the regions that raise ([`Halt::Fails`]).
 //! `/\`, `\/`, `=>`, quantifiers and CHOOSE short-circuit the same way, as TLC does.
 //!
 //! A Boolean demand ([`Demand::Truth`]) is pushed into the arms of IF, CASE and LET and

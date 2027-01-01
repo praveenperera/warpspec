@@ -449,8 +449,8 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The constant definition a walk of `e` reaches through the wrappers [`unwrap_set`]
-    /// follows, where its value may enumerate repeats. TLC computes such a definition once and
+    /// The constant definition a walk of `e` reaches through the wrappers
+    /// [`unwrap_set`](crate::pipeline::analysis::unwrap_set) follows, where its value may enumerate repeats. TLC computes such a definition once and
     /// shares its value, and any use that converts it in place (`Cardinality`, an equality, a
     /// fingerprint, a listing elsewhere in the spec) makes every later walk meet each member
     /// once, which the compiled walk cannot follow; a LET definition is computed again at each

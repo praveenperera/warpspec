@@ -4,7 +4,8 @@
 use std::num::NonZeroU64;
 
 /// Knobs governing schema selection and integer widths. What the model is for and where it
-/// runs is the compiler input's [`CompileRequest`], which no pass takes from anywhere else
+/// runs is the compiler input's [`CompileRequest`](warpspec_sema::startup::CompileRequest),
+/// which no pass takes from anywhere else
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompileOptions {
     /// Explicit bit width for open-sided integers (`--int-bits`)
