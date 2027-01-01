@@ -16,10 +16,6 @@ use crate::expr::TLAExpr;
 use crate::token::{TLAToken, TokenType};
 
 /// The tokenizer's state, which pcal.trans keeps in `Tokenize`'s statics
-///
-/// Every call resets the per-call state except `cdepth` (the comment nesting depth) and
-/// `in_define_block`, which pcal.trans never resets; a successful call always leaves `cdepth`
-/// at 0, so only a failed call could carry it over
 #[derive(Debug, Default)]
 pub struct Tokenizer {
     /// The token that ended the last expression (`Tokenize.Delimiter`)
@@ -43,23 +39,23 @@ pub struct Tokenizer {
     paren_depth: i32,
     /// Whether a `\A` or `\E` has been read without its `:` (`inQuantifier`)
     in_quantifier: bool,
-    /// The nesting depth of `(*` comments (`cdepth`)
-    cdepth: i32,
     /// The column of the token being read (`col`)
     col: i32,
     /// The column of `next_char` (`ncol`)
     ncol: i32,
     state: State,
-    /// Set when the token that ends the expression has been read (`exprEnd`)
-    expr_end: bool,
-    /// Whether this call reads an expression rather than one algorithm token
-    /// (`parseExpression`)
-    parse_expression: bool,
-    /// Whether a `define` block is being read, where `,` does not end the expression
-    /// (`inDefineBlock`)
-    in_define_block: bool,
-    /// The last non-string token of the expression, `" "` after a string (`prevToken`)
-    prev_token: String,
+    mode: Mode,
+    /// A keyword after a selector can be a field name.
+    after_selector: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    AlgorithmToken,
+    Expression,
+    /// A top-level comma belongs to the definitions.
+    DefineBlock,
 }
 
 /// The states of `Tokenize.InnerTokenize` that `TLA` mode can reach
@@ -68,58 +64,14 @@ enum State {
     #[default]
     Start,
     Id,
-    NumOrId,
     Bs,
     Num,
     NumOrBi,
     BsBuiltIn,
     BuiltIn,
-    Dash1,
-    Dash2,
-    Dash3,
-    Dashes,
-    Eq1,
-    Eq2,
-    Eq3,
-    Eqs,
-    LeftParen,
     String,
     EscString,
-    LineComment,
-    LineComParen,
-    LineComStar,
-    Comment,
-    CommentStar,
-    CommentParen,
-    OrComment,
-    OrCommentStar,
-    OrCommentParen,
     Done,
-}
-
-/// The token classes `TokenOut` is called with (tla2tex's `Token` types)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutType {
-    Builtin,
-    Number,
-    String,
-    Ident,
-    Dashes,
-    EndModule,
-}
-
-impl OutType {
-    /// The type an expression token of this class gets; dashes and `====` cannot be in an
-    /// expression
-    fn expr_type(self) -> Option<TokenType> {
-        match self {
-            OutType::Builtin => Some(TokenType::Builtin),
-            OutType::Number => Some(TokenType::Number),
-            OutType::String => Some(TokenType::String),
-            OutType::Ident => Some(TokenType::Ident),
-            OutType::Dashes | OutType::EndModule => None,
-        }
-    }
 }
 
 /// `Tokenize.IsDelimiter`: the PlusCal words and symbols that end an expression
@@ -168,21 +120,17 @@ impl Tokenizer {
     /// `Tokenize.TokenizeExpr`: the TLA+ expression starting at the reader, up to the token
     /// that ends it, which `delimiter` then holds
     pub fn tokenize_expr(&mut self, reader: &mut PcalCharReader) -> PcalResult<TLAExpr> {
-        self.inner_tokenize(reader, true)
+        self.inner_tokenize(reader, Mode::Expression)
     }
 
     /// `Tokenize.TokenizeDefineBlock`: the definitions of a `define` block
     pub fn tokenize_define_block(&mut self, reader: &mut PcalCharReader) -> PcalResult<TLAExpr> {
-        let saved_in_define_block = self.in_define_block;
-        self.in_define_block = true;
-        let result = self.inner_tokenize(reader, true);
-        self.in_define_block = saved_in_define_block;
-        result
+        self.inner_tokenize(reader, Mode::DefineBlock)
     }
 
     /// `Tokenize.GetAlgorithmToken`: the next PlusCal token
     pub fn get_algorithm_token(&mut self, reader: &mut PcalCharReader) -> PcalResult<String> {
-        self.inner_tokenize(reader, false)?;
+        self.inner_tokenize(reader, Mode::AlgorithmToken)?;
         Ok(self.delimiter.clone())
     }
 
@@ -233,8 +181,8 @@ impl Tokenizer {
 
     /// Records the token just read as the one that ended this call
     fn set_delimiter(&mut self, reader: &PcalCharReader) {
-        self.expr_end = true;
-        self.delimiter = self.token.clone();
+        self.state = State::Done;
+        self.delimiter = std::mem::take(&mut self.token);
         self.delimiter_col = self.col;
         self.delimiter_line = as_i32(reader.line_number());
         if self.next_char == '\n' {
@@ -244,22 +192,20 @@ impl Tokenizer {
 
     /// `TokenOut`: adds the token just read to the expression, or ends the expression if it
     /// is a delimiter; when reading an algorithm token, any token ends the call
-    fn token_out(&mut self, reader: &PcalCharReader, ty: OutType) -> PcalResult<()> {
-        if !self.parse_expression {
+    fn token_out(&mut self, reader: &PcalCharReader, ty: TokenType) -> PcalResult<()> {
+        if self.mode == Mode::AlgorithmToken {
             self.set_delimiter(reader);
-            self.token.clear();
             return Ok(());
         }
-        let Some(tok_type) = ty.expr_type() else {
-            return Err(self.tokenizing_error(reader, "Illegal token in an expression"));
+        let ends_expr = match (ty, self.token.as_str()) {
+            (TokenType::String, _) => false,
+            (_, ",") => {
+                self.paren_depth == 0 && !self.in_quantifier && self.mode == Mode::Expression
+            }
+            (_, ")" | "}") => self.paren_depth == 0,
+            (TokenType::Ident, _) if self.after_selector => false,
+            (_, word) => is_delimiter(word),
         };
-        let after_selector = matches!(self.prev_token.as_str(), "." | "[" | ",");
-        let ends_expr = ty != OutType::String
-            && ((is_delimiter(&self.token) && !(ty == OutType::Ident && after_selector))
-                || (((self.token == "," && !self.in_quantifier && !self.in_define_block)
-                    || self.token == ")"
-                    || self.token == "}")
-                    && self.paren_depth == 0));
         if ends_expr {
             if self.paren_depth != 0 {
                 return Err(self.tokenizing_error(
@@ -279,7 +225,7 @@ impl Tokenizer {
             }
             return Ok(());
         }
-        if ty == OutType::Builtin {
+        if ty == TokenType::Builtin {
             match builtin_symbol_type(&self.token) {
                 Some(SymbolType::LeftParen) => self.paren_depth += 1,
                 Some(SymbolType::RightParen) => {
@@ -291,37 +237,30 @@ impl Tokenizer {
                 _ => {}
             }
         }
-        self.prev_token = if ty == OutType::String {
-            " ".to_string()
-        } else {
-            self.token.clone()
-        };
+        self.after_selector =
+            ty != TokenType::String && matches!(self.token.as_str(), "." | "[" | ",");
         if matches!(self.token.as_str(), "\\A" | "∀" | "\\E" | "∃") && self.paren_depth == 0 {
             self.in_quantifier = true;
         }
         if self.in_quantifier && self.token == ":" && self.paren_depth == 0 {
             self.in_quantifier = false;
         }
-        if !self.token.is_empty() || ty == OutType::String {
+        if !self.token.is_empty() || ty == TokenType::String {
             let line = as_i32(reader.line_number()) + self.get_line_correction;
             let token = std::mem::take(&mut self.token);
             self.linev
-                .push(TLAToken::on_line(token, self.col, tok_type, line));
+                .push(TLAToken::on_line(token, self.col, ty, line));
         }
-        self.token.clear();
+        self.goto_start();
         Ok(())
     }
 
     /// `Tokenize.InnerTokenize` in `TLA` mode
-    fn inner_tokenize(
-        &mut self,
-        reader: &mut PcalCharReader,
-        is_expr: bool,
-    ) -> PcalResult<TLAExpr> {
+    fn inner_tokenize(&mut self, reader: &mut PcalCharReader, mode: Mode) -> PcalResult<TLAExpr> {
         self.ncol = as_i32(reader.column_number());
         self.col = self.ncol;
-        self.parse_expression = is_expr;
-        self.prev_token = " ".to_string();
+        self.mode = mode;
+        self.after_selector = false;
         self.vspec = Vec::new();
         self.linev = Vec::new();
         self.token.clear();
@@ -329,8 +268,7 @@ impl Tokenizer {
         self.paren_depth = 0;
         self.in_quantifier = false;
         self.state = State::Start;
-        self.expr_end = false;
-        while self.state != State::Done && !self.expr_end {
+        while self.state != State::Done {
             self.step(reader)?;
         }
         if self.next_char != '\n' {
@@ -339,6 +277,53 @@ impl Tokenizer {
         let mut rval = TLAExpr::from_lines(std::mem::take(&mut self.vspec));
         rval.normalize();
         Ok(rval)
+    }
+
+    /// One or two dashes or equals signs may start an operator. Three are
+    /// invalid and four or more form a module delimiter.
+    fn symbol_run(&mut self, reader: &mut PcalCharReader, symbol: char) -> PcalResult<()> {
+        while self.next_char == symbol {
+            self.add_next_char(reader);
+        }
+        match self.token.len() {
+            1 | 2 => self.state = State::BuiltIn,
+            3 => return Err(self.tokenizing_error(reader, "Illegal lexeme")),
+            _ if self.mode == Mode::AlgorithmToken => self.set_delimiter(reader),
+            _ => return Err(self.tokenizing_error(reader, "Illegal token in an expression")),
+        }
+        Ok(())
+    }
+
+    /// Consume a nested comment starting at the star of its opening pair.
+    /// The expression retains line breaks, including those in inner comments.
+    fn block_comment(&mut self, reader: &mut PcalCharReader) -> PcalResult<()> {
+        self.skip_next_char(reader);
+        let mut depth = 1usize;
+        let mut message = "Input ended in the middle of a comment";
+        while depth != 0 {
+            let c = self.next_char;
+            if c == END {
+                return Err(PcalError::new(ErrorKind::Tokenize, message));
+            }
+            self.skip_next_char(reader);
+            match (c, self.next_char) {
+                ('(', '*') => {
+                    depth += 1;
+                    self.skip_next_char(reader);
+                }
+                ('*', ')') => {
+                    depth -= 1;
+                    self.skip_next_char(reader);
+                }
+                ('\n', _) => {
+                    self.start_new_line();
+                    message = "Input ended in the middle of a multi-line comment";
+                }
+                _ => {}
+            }
+        }
+        self.goto_start();
+        Ok(())
     }
 
     /// One transition of `InnerTokenize`'s state machine
@@ -354,23 +339,23 @@ impl Tokenizer {
                     self.state = State::Id;
                 } else if matches!(c, 'ℕ' | 'ℤ' | 'ℝ') {
                     self.add_next_char(reader);
-                    self.token_out(reader, OutType::Ident)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::Ident)?;
                 } else if is_digit(c) {
                     self.add_next_char(reader);
-                    self.state = State::NumOrId;
+                    self.state = State::Num;
                 } else if c == '\\' {
                     self.add_next_char(reader);
                     self.state = State::Bs;
-                } else if c == '-' {
-                    self.add_next_char(reader);
-                    self.state = State::Dash1;
-                } else if c == '=' {
-                    self.add_next_char(reader);
-                    self.state = State::Eq1;
+                } else if matches!(c, '-' | '=') {
+                    self.symbol_run(reader, c)?;
                 } else if c == '(' {
                     self.skip_next_char(reader);
-                    self.state = State::LeftParen;
+                    if self.next_char == '*' {
+                        self.block_comment(reader)?;
+                    } else {
+                        self.token.push('(');
+                        self.state = State::BuiltIn;
+                    }
                 } else if c == '"' {
                     self.skip_next_char(reader);
                     self.state = State::String;
@@ -390,27 +375,13 @@ impl Tokenizer {
             }
             State::Id => {
                 if self.token == "WF_" || self.token == "SF_" {
-                    self.token_out(reader, OutType::Builtin)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::Builtin)?;
                 } else if is_letter(c) || is_digit(c) {
                     self.add_next_char(reader);
                 } else if is_builtin_symbol(&self.token) {
-                    self.token_out(reader, OutType::Builtin)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::Builtin)?;
                 } else {
-                    self.token_out(reader, OutType::Ident)?;
-                    self.goto_start();
-                }
-            }
-            State::NumOrId => {
-                if is_digit(c) {
-                    self.add_next_char(reader);
-                } else if is_letter(c) {
-                    self.add_next_char(reader);
-                    self.state = State::Id;
-                } else {
-                    self.token_out(reader, OutType::Number)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::Ident)?;
                 }
             }
             State::Bs => {
@@ -422,7 +393,11 @@ impl Tokenizer {
                 } else if c == '*' {
                     self.skip_next_char(reader);
                     self.token.clear();
-                    self.state = State::LineComment;
+                    // Even nested comment markers end at the line break here.
+                    while !matches!(self.next_char, '\n' | END) {
+                        self.skip_next_char(reader);
+                    }
+                    self.goto_start();
                 } else {
                     self.state = State::BuiltIn;
                 }
@@ -444,16 +419,14 @@ impl Tokenizer {
                     }
                     self.state = State::Id;
                 } else {
-                    self.token_out(reader, OutType::Number)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::Number)?;
                 }
             }
             State::BsBuiltIn => {
                 if is_letter(c) && c != '_' {
                     self.add_next_char(reader);
                 } else if is_builtin_symbol(&self.token) {
-                    self.token_out(reader, OutType::Builtin)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::Builtin)?;
                 } else {
                     return Err(self.tokenizing_error(reader, "Illegal lexeme "));
                 }
@@ -475,74 +448,7 @@ impl Tokenizer {
                         }
                         self.skip_next_char(reader);
                     }
-                    self.token_out(reader, OutType::Builtin)?;
-                    self.goto_start();
-                }
-            }
-            State::Dash1 | State::Dash2 => {
-                if c == '-' {
-                    self.add_next_char(reader);
-                    self.state = if self.state == State::Dash1 {
-                        State::Dash2
-                    } else {
-                        State::Dash3
-                    };
-                } else {
-                    self.state = State::BuiltIn;
-                }
-            }
-            State::Dash3 => {
-                if c == '-' {
-                    self.add_next_char(reader);
-                    self.state = State::Dashes;
-                } else {
-                    return Err(self.tokenizing_error(reader, "Illegal lexeme"));
-                }
-            }
-            State::Dashes => {
-                if c == '-' {
-                    self.add_next_char(reader);
-                } else {
-                    self.token_out(reader, OutType::Dashes)?;
-                    self.goto_start();
-                }
-            }
-            State::Eq1 | State::Eq2 => {
-                if c == '=' {
-                    self.add_next_char(reader);
-                    self.state = if self.state == State::Eq1 {
-                        State::Eq2
-                    } else {
-                        State::Eq3
-                    };
-                } else {
-                    self.state = State::BuiltIn;
-                }
-            }
-            State::Eq3 => {
-                if c == '=' {
-                    self.add_next_char(reader);
-                    self.state = State::Eqs;
-                } else {
-                    return Err(self.tokenizing_error(reader, "Illegal lexeme"));
-                }
-            }
-            State::Eqs => {
-                if c == '=' {
-                    self.add_next_char(reader);
-                } else {
-                    self.token_out(reader, OutType::EndModule)?;
-                    self.goto_start();
-                }
-            }
-            State::LeftParen => {
-                if c == '*' {
-                    self.skip_next_char(reader);
-                    self.cdepth = 1;
-                    self.state = State::Comment;
-                } else {
-                    self.token = "(".to_string();
-                    self.state = State::BuiltIn;
+                    self.token_out(reader, TokenType::Builtin)?;
                 }
             }
             State::String => {
@@ -551,8 +457,7 @@ impl Tokenizer {
                     self.state = State::EscString;
                 } else if c == '"' {
                     self.skip_next_char(reader);
-                    self.token_out(reader, OutType::String)?;
-                    self.goto_start();
+                    self.token_out(reader, TokenType::String)?;
                 } else if is_string_char(c) {
                     self.add_next_char(reader);
                 } else {
@@ -569,116 +474,6 @@ impl Tokenizer {
                         self.tokenizing_error(reader, "Illegal character following \\ in string")
                     );
                 }
-            }
-            State::LineComment => {
-                if c == '(' {
-                    self.skip_next_char(reader);
-                    self.state = State::LineComParen;
-                } else if c == '*' && self.cdepth > 0 {
-                    self.skip_next_char(reader);
-                    self.state = State::LineComStar;
-                } else if c == '\n' || c == END {
-                    // `CommentTokenOut`
-                    self.token.clear();
-                    self.cdepth = 0;
-                    self.goto_start();
-                } else if self.cdepth == 0 {
-                    self.add_next_char(reader);
-                } else {
-                    self.skip_next_char(reader);
-                }
-            }
-            State::LineComParen => {
-                if c == '*' {
-                    self.skip_next_char(reader);
-                    self.cdepth += 1;
-                } else if self.cdepth == 0 {
-                    self.token.push('(');
-                }
-                self.state = State::LineComment;
-            }
-            State::LineComStar => {
-                if c == ')' {
-                    self.skip_next_char(reader);
-                    self.cdepth -= 1;
-                    if self.cdepth < 0 {
-                        return Err(PcalError::bug("Failure of assertion: case LINE_COM_STAR"));
-                    }
-                } else if self.cdepth == 0 {
-                    self.token.push('*');
-                }
-                self.state = State::LineComment;
-            }
-            State::Comment | State::OrComment => {
-                if c == '*' {
-                    self.skip_next_char(reader);
-                    self.state = if self.state == State::Comment {
-                        State::CommentStar
-                    } else {
-                        State::OrCommentStar
-                    };
-                } else if c == '(' {
-                    self.skip_next_char(reader);
-                    self.state = if self.state == State::Comment {
-                        State::CommentParen
-                    } else {
-                        State::OrCommentParen
-                    };
-                } else if c == '\n' {
-                    self.token.clear();
-                    self.skip_next_char(reader);
-                    self.start_new_line();
-                    self.state = State::OrComment;
-                } else if c == END {
-                    let msg = if self.state == State::Comment {
-                        "Input ended in the middle of a comment"
-                    } else {
-                        "Input ended in the middle of a multi-line comment"
-                    };
-                    return Err(PcalError::new(ErrorKind::Tokenize, msg));
-                } else if self.cdepth == 1 {
-                    self.add_next_char(reader);
-                } else {
-                    self.skip_next_char(reader);
-                }
-            }
-            State::CommentStar | State::OrCommentStar => {
-                let inside = if self.state == State::CommentStar {
-                    State::Comment
-                } else {
-                    State::OrComment
-                };
-                if c == ')' {
-                    self.skip_next_char(reader);
-                    self.cdepth -= 1;
-                    if inside == State::OrComment && self.cdepth < 0 {
-                        return Err(PcalError::bug("Assertion failure"));
-                    }
-                    if self.cdepth == 0 {
-                        self.token.clear();
-                        self.goto_start();
-                    } else {
-                        self.state = inside;
-                    }
-                } else {
-                    if self.cdepth == 1 {
-                        self.token.push('*');
-                    }
-                    self.state = inside;
-                }
-            }
-            State::CommentParen | State::OrCommentParen => {
-                if c == '*' {
-                    self.skip_next_char(reader);
-                    self.cdepth += 1;
-                } else if self.cdepth == 1 {
-                    self.token.push('(');
-                }
-                self.state = if self.state == State::CommentParen {
-                    State::Comment
-                } else {
-                    State::OrComment
-                };
             }
             State::Done => unreachable!("the loop stops at Done"),
         }
@@ -781,6 +576,28 @@ mod tests {
     oracle!(err_string, "aae");
     oracle!(err_comment, "aae");
     oracle!(err_lexeme, "aae");
+
+    #[test]
+    fn comments_and_symbol_runs_keep_token_boundaries() {
+        let lines = vec![
+            "(*a (* b".to_owned(),
+            "*) c*) ---- ===== == 42x ;".to_owned(),
+        ];
+        let mut reader = PcalCharReader::new(&lines, 0, 0, 1, lines[1].len());
+        let mut tokenizer = Tokenizer::new();
+        for (token, col) in [("----", 7), ("=====", 12), ("==", 18), ("42x", 21)] {
+            assert_eq!(tokenizer.get_algorithm_token(&mut reader).unwrap(), token);
+            assert_eq!(
+                (tokenizer.delimiter_line, tokenizer.delimiter_col),
+                (1, col)
+            );
+        }
+        for triple in ["---", "==="] {
+            let mut reader = PcalCharReader::new(&[triple.to_owned()], 0, 0, 0, 3);
+            let error = tokenizer.get_algorithm_token(&mut reader).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Tokenize);
+        }
+    }
 
     #[test]
     fn errors_carry_the_position_they_print() {

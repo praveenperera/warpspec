@@ -31,6 +31,11 @@ pub(crate) fn push_uniq<T: PartialEq>(out: &mut Vec<T>, v: T) {
     }
 }
 
+enum Atom {
+    State(usize),
+    Step(usize),
+}
+
 impl Tf {
     /// TLC's fairness expansion before adjacent boxes collapse and action forms are checked
     pub fn fairness(strong: bool, enabled: usize, step: usize) -> Tf {
@@ -148,40 +153,46 @@ impl Tf {
         }
     }
 
-    /// Adds the state atoms to `st` and the step atoms to `sp`
-    pub fn atoms(&self, st: &mut BTreeSet<usize>, sp: &mut BTreeSet<usize>) {
+    fn visit_atoms(&self, visit: &mut impl FnMut(Atom)) {
         match self {
             Tf::Bool(_) => {}
-            Tf::State(a, _) => {
-                st.insert(*a);
-            }
-            Tf::Step(a, _) => {
-                sp.insert(*a);
-            }
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.atoms(st, sp)),
-            Tf::Always(x) | Tf::Eventually(x) => x.atoms(st, sp),
+            Tf::State(a, _) => visit(Atom::State(*a)),
+            Tf::Step(a, _) => visit(Atom::Step(*a)),
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.visit_atoms(visit)),
+            Tf::Always(x) | Tf::Eventually(x) => x.visit_atoms(visit),
         }
+    }
+
+    /// Adds the state atoms to `st` and the step atoms to `sp`
+    pub fn atoms(&self, st: &mut BTreeSet<usize>, sp: &mut BTreeSet<usize>) {
+        self.visit_atoms(&mut |atom| {
+            match atom {
+                Atom::State(a) => st.insert(a),
+                Atom::Step(a) => sp.insert(a),
+            };
+        });
     }
 
     /// Atoms in `self` in left-to-right order, encoded as `atom << 1 | step`
     pub fn ordered_atoms(&self, out: &mut Vec<u32>) {
-        match self {
-            Tf::Bool(_) => {}
-            Tf::State(a, _) => push_uniq(out, (*a as u32) << 1),
-            Tf::Step(a, _) => push_uniq(out, ((*a as u32) << 1) | 1),
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.ordered_atoms(out)),
-            Tf::Always(x) | Tf::Eventually(x) => x.ordered_atoms(out),
-        }
+        self.visit_atoms(&mut |atom| {
+            push_uniq(
+                out,
+                match atom {
+                    Atom::State(a) => (a as u32) << 1,
+                    Atom::Step(a) => ((a as u32) << 1) | 1,
+                },
+            )
+        });
     }
 
     /// State atoms in `self` in left-to-right order
     pub fn ordered_state_atoms(&self, out: &mut Vec<u32>) {
-        match self {
-            Tf::State(a, _) => push_uniq(out, *a as u32),
-            Tf::Bool(_) | Tf::Step(..) => {}
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.ordered_state_atoms(out)),
-            Tf::Always(x) | Tf::Eventually(x) => x.ordered_state_atoms(out),
-        }
+        self.visit_atoms(&mut |atom| {
+            if let Atom::State(a) = atom {
+                push_uniq(out, a as u32);
+            }
+        });
     }
 
     /// Whether `self` is `<>[]x` or `[]<>x` with x free of temporal operators, a conjunct TLC
@@ -204,7 +215,11 @@ impl Tf {
         match self {
             Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
             x if x.is_promise_free_pem() => {}
-            x => x.atoms(out, &mut BTreeSet::new()),
+            x => x.visit_atoms(&mut |atom| {
+                if let Atom::State(a) = atom {
+                    out.insert(a);
+                }
+            }),
         }
     }
 
@@ -212,13 +227,10 @@ impl Tf {
     /// form is a conjunction of `[]<>A` and `<>[]A` for non-temporal A, which TLC turns into
     /// conditions on the cycles of the state graph itself
     pub fn tableau_free(&self) -> bool {
-        let flat = |x: &Tf| !matches!(x, Tf::Always(_) | Tf::Eventually(_)) && x.non_temporal();
         match self {
             Tf::Bool(_) => true,
             Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::tableau_free),
-            Tf::Always(x) => matches!(&**x, Tf::Eventually(y) if flat(y)),
-            Tf::Eventually(x) => matches!(&**x, Tf::Always(y) if flat(y)),
-            Tf::State(..) | Tf::Step(..) => false,
+            x => x.is_promise_free_pem(),
         }
     }
 

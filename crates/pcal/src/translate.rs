@@ -54,14 +54,26 @@ struct Exploder<'a> {
     omit_pc: bool,
 }
 
-/// What exploding the last statement of a sequence gives (`CopyAndExplodeLastStmt`'s triple)
-struct LastExploded {
-    /// The statements that replace the last one, if it is replaced
-    replacement: Option<Vec<Stmt>>,
-    /// The labeled statements the last statement contained, exploded
-    labeled: Vec<Stmt>,
-    /// Whether the sequence still needs a `pc` assignment at its end
-    needs_goto: bool,
+/// A transfer replaces the tail or is already inside it. Only fallthrough
+/// can require an additional program-counter assignment.
+enum Tail {
+    Replace(Vec<Stmt>),
+    Complete,
+    FallThrough,
+}
+
+impl Tail {
+    fn apply(self, stmts: &mut Vec<Stmt>) -> bool {
+        match self {
+            Self::Replace(replacement) => {
+                stmts.pop();
+                stmts.extend(replacement);
+                false
+            }
+            Self::Complete => false,
+            Self::FallThrough => true,
+        }
+    }
 }
 
 fn string_token(s: &str) -> TLAToken {
@@ -352,167 +364,112 @@ impl Exploder<'_> {
         Ok(newast)
     }
 
-    /// The type-specific part of `CopyAndExplodeLastStmt`: explodes `last` in place where
-    /// pcal.trans mutates the node, and gives the statements that replace it in the sequence
-    fn explode_last(&mut self, last: &mut Stmt, next: &str) -> PcalResult<LastExploded> {
-        let mut labeled = Vec::new();
-        let mut needs_goto = false;
-        let replacement = match last {
-            Stmt::LabelIf(s) => {
-                let (r1, r2) = self.explode_label_if(s, next)?;
-                labeled = r2;
-                Some(r1)
-            }
-            Stmt::LabelEither(s) => {
-                let (r1, r2) = self.explode_label_either(s, next)?;
-                labeled = r2;
-                Some(r1)
-            }
-            Stmt::Goto(g) => Some(vec![update_pc(&g.to)]),
-            Stmt::Call(c) => Some(self.explode_call(c, next)?),
-            Stmt::Return(r) => Some(self.explode_return(r)?),
-            Stmt::CallReturn(c) => Some(self.explode_call_return(c)?),
-            Stmt::CallGoto(c) => Some(self.explode_call_goto(c)?),
-            Stmt::If(s) => {
-                let (then_labeled, then_needs_goto) =
-                    self.explode_last_in_place(&mut s.then, next)?;
-                let (else_labeled, else_needs_goto) =
-                    self.explode_last_in_place(&mut s.else_, next)?;
-                labeled.extend(then_labeled);
-                labeled.extend(else_labeled);
-                if !self.omit_pc {
-                    needs_goto = then_needs_goto && else_needs_goto;
-                    if !needs_goto {
-                        if then_needs_goto {
-                            s.then.push(update_pc(next));
-                        }
-                        if else_needs_goto {
-                            s.else_.push(update_pc(next));
-                        }
-                    }
-                }
-                None
-            }
-            Stmt::Either(s) => {
-                needs_goto = true;
-                let mut needs_goto_vec = Vec::with_capacity(s.ors.len());
-                for or_clause in &mut s.ors {
-                    let (or_labeled, or_needs_goto) =
-                        self.explode_last_in_place(or_clause, next)?;
-                    labeled.extend(or_labeled);
-                    needs_goto = needs_goto && or_needs_goto;
-                    needs_goto_vec.push(or_needs_goto);
-                }
-                if !self.omit_pc && !needs_goto {
-                    for (or_clause, or_needs_goto) in s.ors.iter_mut().zip(needs_goto_vec) {
-                        if or_needs_goto {
-                            or_clause.push(update_pc(next));
-                        }
-                    }
-                }
-                None
-            }
-            Stmt::With(w) => {
-                let (do_labeled, do_needs_goto) = self.explode_last_in_place(&mut w.do_, next)?;
-                labeled = do_labeled;
-                needs_goto = do_needs_goto;
-                None
-            }
-            _ => {
-                needs_goto = true;
-                None
-            }
-        };
-        Ok(LastExploded {
-            replacement,
-            labeled,
-            needs_goto,
-        })
-    }
-
-    /// `CopyAndExplodeLastStmt` on a sequence the AST holds (a branch of an `if`, `either` or
-    /// `with`, or a labeled `if`'s or `either`'s unlabeled part), which pcal.trans passes
-    /// without copying and so mutates in place: the labeled statements and whether a `pc`
-    /// assignment is still needed. For an empty sequence pcal.trans starts a new vector,
-    /// which the `if`, `either` and `with` cases store back into the node, so for them working
-    /// in place is the same
-    fn explode_last_in_place(
-        &mut self,
-        stmts: &mut Vec<Stmt>,
-        next: &str,
-    ) -> PcalResult<(Vec<Stmt>, bool)> {
-        let (labeled, needs_goto) = match stmts.last_mut() {
-            Some(last) => {
-                let ex = self.explode_last(last, next)?;
-                if let Some(replacement) = ex.replacement {
-                    stmts.pop();
-                    stmts.extend(replacement);
-                }
-                (ex.labeled, ex.needs_goto)
-            }
-            None => (Vec::new(), true),
-        };
-        Ok((labeled, needs_goto && !self.omit_pc))
-    }
-
-    /// `CopyAndExplodeLastStmt` on a copy of a sequence the AST holds (a labeled statement's
-    /// statements, a `while`'s body or what follows the `while`): the copy changes, but its
-    /// last statement is still the AST's node and is exploded in place. Gives the exploded
-    /// copy, the labeled statements and whether a `pc` assignment is still needed
-    fn explode_last_of_copy(
+    /// Explode the original tail node before replacing it in the destination
+    /// sequence. Nested labels are emitted in source order.
+    fn explode_tail(
         &mut self,
         stmts: &mut [Stmt],
         next: &str,
-    ) -> PcalResult<(Vec<Stmt>, Vec<Stmt>, bool)> {
-        let (copy, labeled, needs_goto) = match stmts.last_mut() {
-            Some(last) => {
-                let ex = self.explode_last(last, next)?;
-                let mut copy = stmts.to_vec();
-                if let Some(replacement) = ex.replacement {
-                    copy.pop();
-                    copy.extend(replacement);
-                }
-                (copy, ex.labeled, ex.needs_goto)
-            }
-            None => (Vec::new(), Vec::new(), true),
+        labeled: &mut Vec<Stmt>,
+    ) -> PcalResult<Tail> {
+        let fallthrough = if self.omit_pc {
+            Tail::Complete
+        } else {
+            Tail::FallThrough
         };
-        Ok((copy, labeled, needs_goto && !self.omit_pc))
+        let Some(last) = stmts.last_mut() else {
+            return Ok(fallthrough);
+        };
+        let replacement = match last {
+            Stmt::LabelIf(s) => {
+                let (body, labels) = self.explode_label_if(s, next)?;
+                labeled.extend(labels);
+                body
+            }
+            Stmt::LabelEither(s) => {
+                let (body, labels) = self.explode_label_either(s, next)?;
+                labeled.extend(labels);
+                body
+            }
+            Stmt::Goto(g) => vec![update_pc(&g.to)],
+            Stmt::Call(c) => self.explode_call(c, next)?,
+            Stmt::Return(r) => self.explode_return(r)?,
+            Stmt::CallReturn(c) => self.explode_call_return(c)?,
+            Stmt::CallGoto(c) => self.explode_call_goto(c)?,
+            Stmt::If(s) => return self.branches([&mut s.then, &mut s.else_], next, labeled),
+            Stmt::Either(s) => return self.branches(&mut s.ors, next, labeled),
+            Stmt::With(w) => {
+                let tail = self.explode_tail(&mut w.do_, next, labeled)?;
+                return Ok(if tail.apply(&mut w.do_) {
+                    fallthrough
+                } else {
+                    Tail::Complete
+                });
+            }
+            Stmt::Assign(_)
+            | Stmt::When(_)
+            | Stmt::PrintS(_)
+            | Stmt::Assert(_)
+            | Stmt::Skip(_)
+            | Stmt::While(_)
+            | Stmt::MacroCall(_)
+            | Stmt::LabeledStmt(_) => return Ok(fallthrough),
+        };
+        Ok(Tail::Replace(replacement))
     }
 
-    /// `CopyAndExplodeLastStmtWithGoto` on a sequence the AST holds: the exploded sequence,
-    /// ending with the `pc` assignment when needed, and the labeled statements. pcal.trans
-    /// works on the AST's own vector, except that for an empty sequence it starts a new one,
-    /// so the AST's empty sequence stays empty
+    /// Hoist a common jump only when every alternative falls through.
+    fn branches<'b>(
+        &mut self,
+        branches: impl IntoIterator<Item = &'b mut Vec<Stmt>>,
+        next: &str,
+        labeled: &mut Vec<Stmt>,
+    ) -> PcalResult<Tail> {
+        let mut pending = Vec::new();
+        let mut all = !self.omit_pc;
+        for branch in branches {
+            if self.explode_tail(branch, next, labeled)?.apply(branch) {
+                pending.push(branch);
+            } else {
+                all = false;
+            }
+        }
+        if all {
+            return Ok(Tail::FallThrough);
+        }
+        for branch in pending {
+            branch.push(update_pc(next));
+        }
+        Ok(Tail::Complete)
+    }
+
+    /// pcal.trans mutates nonempty sequences in place but leaves empty ones empty.
     fn explode_last_in_place_with_goto(
         &mut self,
         stmts: &mut Vec<Stmt>,
         next: &str,
     ) -> PcalResult<(Vec<Stmt>, Vec<Stmt>)> {
-        let was_empty = stmts.is_empty();
-        let (labeled, needs_goto) = self.explode_last_in_place(stmts, next)?;
-        let mut result = Vec::new();
-        if was_empty {
-            if needs_goto {
-                result.push(update_pc(next));
-            }
-        } else {
-            if needs_goto {
-                stmts.push(update_pc(next));
-            }
-            result.clone_from(stmts);
+        if stmts.is_empty() {
+            return self.explode_last_of_copy_with_goto(stmts, next);
         }
-        Ok((result, labeled))
+        let mut labeled = Vec::new();
+        if self.explode_tail(stmts, next, &mut labeled)?.apply(stmts) {
+            stmts.push(update_pc(next));
+        }
+        Ok((stmts.clone(), labeled))
     }
 
-    /// `CopyAndExplodeLastStmtWithGoto` on a copy: the exploded copy, ending with the `pc`
-    /// assignment when needed, and the labeled statements
+    /// The copy sees mutations to the original tail, but only the copy gets
+    /// the replacement statements and final jump.
     fn explode_last_of_copy_with_goto(
         &mut self,
         stmts: &mut [Stmt],
         next: &str,
     ) -> PcalResult<(Vec<Stmt>, Vec<Stmt>)> {
-        let (mut copy, labeled, needs_goto) = self.explode_last_of_copy(stmts, next)?;
-        if needs_goto {
+        let mut labeled = Vec::new();
+        let tail = self.explode_tail(stmts, next, &mut labeled)?;
+        let mut copy = stmts.to_vec();
+        if tail.apply(&mut copy) {
             copy.push(update_pc(next));
         }
         Ok((copy, labeled))

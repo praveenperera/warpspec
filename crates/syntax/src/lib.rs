@@ -1,3 +1,10 @@
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns,
+    clippy::unneeded_field_pattern
+)]
+
 //! A TLA+ front end in Rust, with no Java at run time: a port of SANY, the parser and
 //! semantic analyzer of the TLA+ tools
 //!
@@ -11,7 +18,7 @@
 //! For a model checker, [`Checked::spec`] reads an accepted spec's resolved modules,
 //! definitions, instances and levels ([`resolved`]), [`Checked::sources`] gives the parsed
 //! files it loaded, [`lower`] turns a parsed module into the desugared expression tree the
-//! generator evaluates, and [`cfg`](mod@cfg) parses TLC's model configs
+//! engines evaluate, and [`cfg`](mod@cfg) parses TLC's model configs
 
 pub mod ast;
 pub mod cfg;
@@ -29,7 +36,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub use diag::{Diagnostic, Phase, Range};
-pub use sema::load::{SourceFile, standard_source};
+pub use sema::load::{ModuleOrigin, SourceFile, standard_source};
 pub use snapshot::{ReadError, ReadPolicy, Snapshot, is_rereadable};
 
 /// Parses the text of one module (and any modules nested in it) into a syntax tree

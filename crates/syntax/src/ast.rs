@@ -690,15 +690,14 @@ impl Def {
 
     fn each_child(&self, f: &mut dyn FnMut(&Expr)) {
         match &self.kind {
-            DefKind::Op { params: _, body } => f(body),
+            DefKind::Op { body, .. } => f(body),
             DefKind::Fcn { bounds, body } => {
                 bounds.iter().for_each(|b| f(&b.set));
                 f(body);
             }
-            DefKind::Instance {
-                params: _,
-                instance,
-            } => instance.substs.iter().for_each(|s| s.value.each_child(f)),
+            DefKind::Instance { instance, .. } => {
+                instance.substs.iter().for_each(|s| s.value.each_child(f))
+            }
         }
     }
 }

@@ -5,8 +5,10 @@
 
 use std::rc::Rc;
 
+use super::text::needs_parentheses;
 use super::*;
-use crate::ast::Lhs;
+use crate::ast::*;
+use crate::params::FairnessOption;
 use crate::symtab::{ProcedureEntry, ProcessEntry};
 
 include!("fixtures/a1.rs");

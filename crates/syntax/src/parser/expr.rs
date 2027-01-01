@@ -15,6 +15,35 @@ use super::opstack::{Elem, OpOcc};
 use super::{Junction, PResult, ParseError, Parser, span};
 
 impl<'a> Parser<'a> {
+    /// Whether the next token can start an expression, as JavaCC's choice for an optional
+    /// expression decides it
+    pub(super) fn starts_expression(&self) -> bool {
+        matches!(
+            self.kind(),
+            Tk::Ident
+                | Tk::Number
+                | Tk::Str
+                | Tk::LParen
+                | Tk::LBc
+                | Tk::LSb
+                | Tk::Lab
+                | Tk::Op { .. }
+                | Tk::Kw(
+                    Kw::Case
+                        | Kw::Choose
+                        | Kw::Exists
+                        | Kw::Forall
+                        | Kw::If
+                        | Kw::Let
+                        | Kw::TExists
+                        | Kw::TForall
+                        | Kw::Wf
+                        | Kw::Sf,
+                )
+                | Tk::Step(StepKind::Numbered | StepKind::Implicit)
+        )
+    }
+
     fn is_prefix_op_token(kind: Tk) -> bool {
         matches!(
             kind,
@@ -282,10 +311,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Quant::Forall
                 };
-                let mut names = vec![self.identifier()?];
-                while self.eat(Tk::Comma).is_some() {
-                    names.push(self.identifier()?);
-                }
+                let names = self.comma_list(Self::identifier)?;
                 self.expect(Tk::Colon, ":")?;
                 let body = self.expression()?;
                 Ok(Expr {
@@ -381,10 +407,7 @@ impl<'a> Parser<'a> {
             }
         };
         if unbound {
-            let mut names = vec![self.identifier()?];
-            while self.eat(Tk::Comma).is_some() {
-                names.push(self.identifier()?);
-            }
+            let names = self.comma_list(Self::identifier)?;
             self.expect(Tk::Colon, ":")?;
             let body = self.expression()?;
             return Ok(Expr {
@@ -396,10 +419,7 @@ impl<'a> Parser<'a> {
                 },
             });
         }
-        let mut bounds = vec![self.quant_bound()?];
-        while self.eat(Tk::Comma).is_some() {
-            bounds.push(self.quant_bound()?);
-        }
+        let bounds = self.comma_list(Self::quant_bound)?;
         self.expect(Tk::Colon, ":")?;
         let body = self.expression()?;
         Ok(Expr {
@@ -565,10 +585,7 @@ impl<'a> Parser<'a> {
                 }
             }
         } else if self.ids_then(Tk::Comma) {
-            elems.push(self.expression()?);
-            while self.eat(Tk::Comma).is_some() {
-                elems.push(self.expression()?);
-            }
+            elems = self.comma_list(Self::expression)?;
         } else if self.ids_then(Tk::Colon) {
             let elem = self.expression()?;
             self.expect(Tk::Colon, ":")?;
@@ -640,11 +657,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn quant_bounds(&mut self) -> PResult<Vec<QuantBound>> {
-        let mut bounds = vec![self.quant_bound()?];
-        while self.eat(Tk::Comma).is_some() {
-            bounds.push(self.quant_bound()?);
-        }
-        Ok(bounds)
+        self.comma_list(Self::quant_bound)
     }
 
     fn s_bracket_cases(&mut self) -> PResult<Bracket> {
@@ -662,23 +675,30 @@ impl<'a> Parser<'a> {
             let close = self.expect(Tk::RSb, "]")?;
             return Ok(made(ExprKind::FcnConst(bounds, Box::new(body)), close));
         }
+        let start = self.pos;
         let first = self.peek();
-        let field_first = first.kind == Tk::Ident || first.is_field_name_token();
-        if field_first && self.kind_at(1) == Tk::MapTo {
-            let mut fields = vec![self.field(Tk::MapTo, true)?];
-            while self.eat(Tk::Comma).is_some() {
-                fields.push(self.field(Tk::MapTo, false)?);
-            }
+        let sep = self.kind_at(1);
+        if (sep == Tk::MapTo && (first.kind == Tk::Ident || first.is_field_name_token()))
+            || (sep == Tk::Colon && first.kind == Tk::Ident)
+        {
+            let fields = self.comma_list(|p| {
+                // Only the first field of a record may be a keyword.
+                let name = if sep == Tk::MapTo && p.pos == start {
+                    p.bump();
+                    p.ident_of(first)
+                } else {
+                    p.identifier()?
+                };
+                p.expect(sep, if sep == Tk::MapTo { "|->" } else { ":" })?;
+                Ok((name, p.expression()?))
+            })?;
             let close = self.expect(Tk::RSb, "]")?;
-            return Ok(made(ExprKind::Record(fields), close));
-        }
-        if first.kind == Tk::Ident && self.kind_at(1) == Tk::Colon {
-            let mut fields = vec![self.field(Tk::Colon, false)?];
-            while self.eat(Tk::Comma).is_some() {
-                fields.push(self.field(Tk::Colon, false)?);
-            }
-            let close = self.expect(Tk::RSb, "]")?;
-            return Ok(made(ExprKind::RecordSet(fields), close));
+            let kind = if sep == Tk::MapTo {
+                ExprKind::Record(fields)
+            } else {
+                ExprKind::RecordSet(fields)
+            };
+            return Ok(made(kind, close));
         }
         let head = self.expression()?;
         match self.kind() {
@@ -701,10 +721,7 @@ impl<'a> Parser<'a> {
             }
             Tk::Kw(Kw::Except) => {
                 self.bump();
-                let mut specs = vec![self.except_spec()?];
-                while self.eat(Tk::Comma).is_some() {
-                    specs.push(self.except_spec()?);
-                }
+                let specs = self.comma_list(Self::except_spec)?;
                 let close = self.expect(Tk::RSb, "]")?;
                 Ok(made(ExprKind::Except(Box::new(head), specs), close))
             }
@@ -722,20 +739,6 @@ impl<'a> Parser<'a> {
             }
             _ => self.unexpected("`]`, `,`, `->`, EXCEPT or `]_`"),
         }
-    }
-
-    /// `FieldVal` or `FieldSet`; the first field of a record may be a keyword
-    fn field(&mut self, sep: Tk, keyword_ok: bool) -> PResult<(Ident, Expr)> {
-        let tok = self.peek();
-        let name = if keyword_ok && tok.is_field_name_token() {
-            self.bump();
-            self.ident_of(tok)
-        } else {
-            self.identifier()?
-        };
-        self.expect(sep, if sep == Tk::MapTo { "|->" } else { ":" })?;
-        let value = self.expression()?;
-        Ok((name, value))
     }
 
     fn except_spec(&mut self) -> PResult<ExceptSpec> {
@@ -761,10 +764,7 @@ impl<'a> Parser<'a> {
                 }
                 Tk::LSb => {
                     self.bump();
-                    let mut index = vec![self.expression()?];
-                    while self.eat(Tk::Comma).is_some() {
-                        index.push(self.expression()?);
-                    }
+                    let index = self.comma_list(Self::expression)?;
                     self.expect(Tk::RSb, "]")?;
                     path.push(ExceptComponent::Index(index));
                 }
@@ -790,10 +790,7 @@ impl<'a> Parser<'a> {
         let open = self.bump();
         let mut elems = Vec::new();
         if !matches!(self.kind(), Tk::Rab | Tk::ArAb) {
-            elems.push(self.expression()?);
-            while self.eat(Tk::Comma).is_some() {
-                elems.push(self.expression()?);
-            }
+            elems = self.comma_list(Self::expression)?;
         }
         match self.kind() {
             Tk::Rab => {
@@ -962,12 +959,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `OpArgs`: `( OpOrExpr, ... )`
-    pub(super) fn op_args(&mut self) -> PResult<(OpArgs, Range)> {
+    fn op_args(&mut self) -> PResult<(OpArgs, Range)> {
         let open = self.expect(Tk::LParen, "(")?;
-        let mut items = vec![self.op_or_expr()?];
-        while self.eat(Tk::Comma).is_some() {
-            items.push(self.op_or_expr()?);
-        }
+        let items = self.comma_list(Self::op_or_expr)?;
         let close = self.expect(Tk::RParen, ")")?.range();
         let range = span(open.range(), close);
         Ok((OpArgs { items, range }, close))

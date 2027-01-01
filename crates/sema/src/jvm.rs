@@ -1,8 +1,7 @@
 //! Shared Java system-property rules for `TLCGet("-D<name>")` and action composition (`\cdot`).
 //!
-//! Both `warpspec-gen` and `warpspec-interp` resolve `-D` properties and the
-//! `tlc2.tool.impl.Tool.cdot` toggle through [`JvmProperties`] so every engine enforces the
-//! same policy.
+//! `-D` properties and the `tlc2.tool.impl.Tool.cdot` toggle are resolved only through
+//! [`JvmProperties`], so every engine has the same policy.
 
 use std::collections::BTreeMap;
 

@@ -1,10 +1,17 @@
+#![warn(
+    clippy::fn_params_excessive_bools,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns,
+    clippy::unneeded_field_pattern
+)]
+
 //! Shared TLA+ semantic core for `warpspec`:
 //!
 //! - [`order`]: TLC `UniqueString` interning order (`NameRanks`, `TlcNameOrder`,
 //!   `Atom`, `Interner`, `model_type`).
 //! - [`overrides`]: Java operator identities, effects and binding precedence
-//! - [`shadow`]: module ownership and built-in identity checks (`same_module_text`, `STANDARD`,
-//!   `PROOF`, `Loaded`).
+//! - [`shadow`]: what each loaded module is: built in, a changed copy, bound by TLC's Java or
+//!   refused (`ModuleResolutions`, `Loaded`, `same_module_text`).
 //! - [`cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
 //! - [`scopes`]: SANY lexical scope resolution across `EXTENDS`, `LOCAL`, and bare `INSTANCE`
 //!   copies.
@@ -15,10 +22,13 @@
 //! - [`binding`]: what the cfg binds each declaration and body to, in TLC's order and with
 //!   TLC's errors (`SpecProcessor::plan`, `InitialBindings`), which every engine reads.
 //! - [`hir`]: the resolved program every engine reads (`Expr`, `ExprId`, `OpId`, `BuiltinId`),
-//!   with no evaluated value and no cache in it.
+//!   with no evaluated value and no cache in it, and the one walk through its calls (`CallFacts`).
+//! - [`builtin`]: what evaluating a built-in does, and what code does through its calls (`Reach`).
 //! - [`resolve`]: binds the lowered tree's names into [`hir`] once, when the spec loads.
 //! - [`plan`]: the resolved program and the cfg parts a check evaluates against it
-//!   (`ResolvedProgram`, `CheckPlan`), with TLC's startup order (`StartupPlan`).
+//!   (`ResolvedProgram`, `CheckPlan`), what each cfg field may name (`ConfigField`) and TLC's
+//!   startup order (`StartupPlan`).
+//! - [`startup`]: what startup hands the compiler (`CompilerInput`).
 //! - [`scoped`]: where a lowered definition was written, which a module-scoped cfg entry names.
 //! - [`actions`]: the actions TLC splits a next-state relation into (`Tool.getActions`), in
 //!   TLC's order, with their names and what kept each whole.

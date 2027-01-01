@@ -92,8 +92,9 @@ impl std::error::Error for ReadError {
 #[derive(Debug)]
 pub(crate) struct FileText {
     pub(crate) text: Rc<str>,
-    /// The bytes themselves, where they are not UTF-8 and `text` only stands in for them
-    malformed: Option<Vec<u8>>,
+    /// The file's own bytes, where `text` only stands in for them: they are not UTF-8, or the
+    /// root module's were translated
+    source: Option<Vec<u8>>,
     parsed: OnceCell<Result<Rc<ast::Module>, ParseError>>,
 }
 
@@ -101,7 +102,7 @@ impl FileText {
     /// Decodes malformed UTF-8 to U+FFFD as SANY's reader does, which no token takes, so a bad
     /// byte is a lexical error rather than a missing file
     fn new(bytes: Vec<u8>) -> Self {
-        let (text, malformed) = match String::from_utf8(bytes) {
+        let (text, source) = match String::from_utf8(bytes) {
             Ok(text) => (Rc::from(text), None),
             Err(err) => {
                 let bytes = err.into_bytes();
@@ -110,15 +111,24 @@ impl FileText {
         };
         Self {
             text,
-            malformed,
+            source,
             parsed: OnceCell::new(),
         }
     }
 
     fn bytes(&self) -> &[u8] {
-        self.malformed
+        self.source
             .as_deref()
             .unwrap_or_else(|| self.text.as_bytes())
+    }
+
+    /// The file as `text`, which a translator made of it
+    fn translated(&self, text: String) -> Self {
+        Self {
+            text: Rc::from(text),
+            source: Some(self.bytes().to_vec()),
+            parsed: OnceCell::new(),
+        }
     }
 
     /// The file's outermost module, parsed on the first call
@@ -188,6 +198,21 @@ impl Snapshot {
     /// The root module's file
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Puts `translate`'s text of the root module in its place, so every later answer is about the
+    /// translation, read by the same loader as any module. [`Self::files`] still gives the
+    /// file's own bytes. A root that cannot be read is left for the loader to report
+    pub fn translate_root<E>(
+        &mut self,
+        translate: impl FnOnce(&str) -> Result<String, E>,
+    ) -> Result<(), E> {
+        if let Probe::File(file) = self.probe(&self.root) {
+            let translated = file.translated(translate(&file.text)?);
+            let probe = Probe::File(Rc::new(translated));
+            self.probes.get_mut().insert(self.root.clone(), probe);
+        }
+        Ok(())
     }
 
     /// What `path` holds, looked up on the first call and remembered
@@ -403,5 +428,74 @@ mod tests {
         );
         assert!(recorded.check(&library).accepted());
         assert_eq!(recorded.tlc_interned_names(&library, true).unwrap(), names);
+    }
+
+    /// The loader reads a translated root as it reads the file pcal.trans writes, and the
+    /// snapshot still records the file the translation came from
+    #[test]
+    fn a_translated_root_loads_as_the_file_pcal_trans_writes() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../pcal/tests/fixtures/FairAlgorithm.tla");
+        let source = std::fs::read_to_string(&fixtures).unwrap();
+        let expected = fixtures.with_file_name("expected/FairAlgorithm.tla");
+        let translation = std::fs::read_to_string(&expected).unwrap();
+        let library = Library::default();
+
+        let mut snapshot = Snapshot::new(&fixtures, ReadPolicy::Any);
+        snapshot
+            .translate_root(|text| {
+                assert_eq!(text, source);
+                Ok::<_, String>(translation.clone())
+            })
+            .unwrap();
+        let translated = snapshot.check(&library);
+        let written = Snapshot::new(&expected, ReadPolicy::Any).check(&library);
+        assert!(translated.accepted(), "{:?}", translated.errors());
+        assert!(written.accepted(), "{:?}", written.errors());
+        let texts = |checked: &Checked| -> Vec<(String, String)> {
+            let files = checked.sources().iter();
+            files
+                .map(|f| (f.name.to_string(), f.text.to_string()))
+                .collect()
+        };
+        assert_eq!(texts(&translated), texts(&written));
+        assert_eq!(
+            snapshot.tlc_interned_names(&library, true).unwrap(),
+            Snapshot::new(&expected, ReadPolicy::Any)
+                .tlc_interned_names(&library, true)
+                .unwrap()
+        );
+        assert_eq!(snapshot.files(), [(fixtures, source.into_bytes())]);
+    }
+
+    #[test]
+    fn a_root_that_is_not_translated_keeps_its_text() {
+        let dir = spec("untranslated", &[("Root", "x == 1")]);
+        let root = dir.join("Root.tla");
+        let mut snapshot = Snapshot::new(&root, ReadPolicy::Any);
+        assert_eq!(snapshot.translate_root(|_| Err("refused")), Err("refused"));
+        assert!(snapshot.check(&Library::default()).accepted());
+
+        // a missing root is the loader's to report
+        let mut missing = Snapshot::new(&dir.join("Missing.tla"), ReadPolicy::Any);
+        let untouched = missing
+            .translate_root(|_| -> Result<String, ()> { panic!("there is no text to translate") });
+        assert_eq!(untouched, Ok(()));
+        let checked = missing.check(&Library::default());
+        assert!(checked.errors()[0].message.contains("Missing"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A malformed cfg is found before the spec's files are looked at, so a run with both faults
+    /// reports the cfg's
+    #[test]
+    fn a_malformed_cfg_is_reported_without_looking_for_the_spec() {
+        let snapshot = Snapshot::new(Path::new("/no/such/Spec.tla"), ReadPolicy::Any);
+        let error = crate::cfg::parse("Spec.cfg", "INIT Init\nNEXT = Next\n").unwrap_err();
+        assert!(error.to_string().contains("Spec.cfg"), "{error}");
+        assert!(snapshot.absent().is_empty());
+
+        assert!(!snapshot.check(&Library::default()).accepted());
+        assert_eq!(snapshot.absent(), [snapshot.root()]);
     }
 }
