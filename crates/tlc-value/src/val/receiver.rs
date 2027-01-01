@@ -10,7 +10,7 @@ use warpspec_value::error::Fault;
 use warpspec_value::error::R;
 
 use super::Value;
-use super::budget::{Budget, ValueSources};
+use super::budget::Budget;
 use super::lazy::{Lazy, LazySet};
 
 /// A fault raised inside a receiver's operation, before the receiver's handler
@@ -36,21 +36,6 @@ impl LazySet {
         operation: impl FnOnce() -> Raised<T>,
     ) -> R<T> {
         operation().map_err(|Unhandled(fault)| self.handled(fault, budget))
-    }
-
-    /// Run `operation` as this set's test of the member `x`
-    pub(super) fn receive_member(
-        &self,
-        x: &Value,
-        budget: Budget<'_>,
-        operation: impl FnOnce() -> Raised<bool>,
-    ) -> R<bool> {
-        operation().map_err(|Unhandled(fault)| match (budget.sources, &**self, x) {
-            // FastTool calls the function before the replay that attaches a
-            // source to the product. Its error class decides the initial trace.
-            (ValueSources::InitialInvariant, Lazy::Product(_), Value::LazyFun(_)) => fault,
-            _ => self.handled(fault, budget),
-        })
     }
 
     // CallStackTool copies SetPredValue without its source. A held set
@@ -95,9 +80,7 @@ impl Value {
         operation().map_err(|Unhandled(fault)| match self {
             Value::Lazy(set) => set.handled(fault, budget),
             Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => match source() {
-                SetSource::Expression => budget
-                    .sources
-                    .caught(fault, |fault| fault.wrapped().sourced()),
+                SetSource::Expression => budget.caught(fault, |fault| fault.wrapped().sourced()),
                 SetSource::None => fault,
             },
             Value::Bool(_)

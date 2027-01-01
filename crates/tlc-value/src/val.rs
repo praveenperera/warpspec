@@ -56,7 +56,9 @@ use convert::normalize_in_place;
 use items::no_values;
 use sort::{ConcreteOrder, concrete_order, permute};
 
-pub use budget::{Budget, Cancel, Cutoff, TICKS_PER_CLOCK, TICKS_PER_MEMORY, ValueSources};
+pub use budget::{
+    AsRaised, Budget, Cancel, Cutoff, TICKS_PER_CLOCK, TICKS_PER_MEMORY, ValueSources,
+};
 pub use classify::{
     any_lazy_filter, definitely_non_enumerable, finite, finite_val, is_empty_reducible,
     is_reducible, is_set_enum, is_unlisted, set_enum_items, tlc_enumerable, union_walk_refused,

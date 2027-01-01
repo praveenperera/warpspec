@@ -2104,3 +2104,205 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
         }
     }
 }
+
+/// An error checking the first initial state, `x = 0`, whose exception TLC raises as an
+/// `EvalException` or as its own, and what TLC reports of it breadth first
+struct InitialCheckError {
+    what: &'static str,
+    check: &'static str,
+    expr: &'static str,
+    names_state: bool,
+    totals: [u64; 3],
+    /// Whether the compiled backends answer it too
+    compiles: bool,
+}
+
+const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
+    InitialCheckError {
+        what: "a module's error",
+        check: "INVARIANT",
+        expr: "1 \\div x = 1",
+        names_state: false,
+        totals: [1, 1, 1],
+        compiles: true,
+    },
+    InitialCheckError {
+        what: "a module's error in a filter's predicate",
+        check: "INVARIANT",
+        expr: "1 \\in {y \\in {1} : 1 \\div x = 1}",
+        names_state: false,
+        totals: [1, 1, 1],
+        compiles: true,
+    },
+    InitialCheckError {
+        what: "a module's error in a function a product tests",
+        check: "INVARIANT",
+        expr: "[y \\in {1} |-> 1 \\div x] \\in {1} \\X {2}",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: true,
+    },
+    InitialCheckError {
+        what: "module sets sorted as members",
+        check: "INVARIANT",
+        expr: "{Nat, STRING} = {}",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets compared inside tuples",
+        check: "INVARIANT",
+        expr: "<<Nat>> = <<STRING>>",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "a module set against a value of another kind",
+        check: "INVARIANT",
+        expr: "{<<1>>, STRING} = {}",
+        names_state: true,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "members of two kinds",
+        check: "INVARIANT",
+        expr: "{1, \"a\"} = {}",
+        names_state: true,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets TLCEval sorts, whose errors it replaces with its own",
+        check: "INVARIANT",
+        expr: "TLCEval({Nat, STRING}) = {}",
+        names_state: true,
+        totals: [1, 1, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets ToString sorts, whose errors it lets through",
+        check: "INVARIANT",
+        expr: "ToString({Nat, STRING}) = \"a\"",
+        names_state: false,
+        totals: [1, 1, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets in a property",
+        check: "PROPERTY",
+        expr: "{Nat, STRING} = {}",
+        names_state: false,
+        totals: [1, 2, 1],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "module sets in a constraint",
+        check: "CONSTRAINT",
+        expr: "{Nat, STRING} = {}",
+        names_state: false,
+        totals: [0, 2, 0],
+        compiles: false,
+    },
+    InitialCheckError {
+        what: "a module's error in a function a constraint compares",
+        check: "CONSTRAINT",
+        expr: "[y \\in {x} |-> 1 \\div y] = [y \\in {x} |-> 2]",
+        names_state: false,
+        totals: [0, 2, 0],
+        compiles: true,
+    },
+];
+
+impl InitialCheckError {
+    fn model(&self) -> (String, String) {
+        (
+            format!(
+                "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nChecked == {}\n====\n",
+                self.expr
+            ),
+            format!("INIT Init\nNEXT Next\n{} Checked\n", self.check),
+        )
+    }
+}
+
+/// Breadth first, TLC names the initial state it was checking except for an `EvalException`,
+/// which reaches its report unwrapped however deep in a value it was raised, as only the
+/// diagnostic pass gives values a source. `-continue` stops on the error the same way
+#[test]
+fn an_initial_check_error_names_its_state_only_where_tlc_does() {
+    for c in INITIAL_CHECK_ERRORS {
+        let (tla, cfg) = c.model();
+        for continued in [false, true] {
+            if continued && c.check == "PROPERTY" {
+                continue;
+            }
+            let flags: &[&str] = match continued {
+                true => &["--threads", "1", "--continue"],
+                false => &["--threads", "1"],
+            };
+            for (run, code, v) in check_every_run(&tla, &cfg, &[], flags) {
+                let at = format!("{} under {flags:?} on {run:?}: {v}", c.what);
+                if compiled(run) && !c.compiles {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["result"], "stopped", "{at}");
+                    assert!(v["trace"].is_null(), "{at}");
+                    continue;
+                }
+                assert_eq!(code, Some(75), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(totals(&at, &v), c.totals, "{at}");
+                let named = c.names_state.then(|| vec![json!({ "x": 0 })]);
+                assert_eq!(trace(&v), named, "{at}");
+            }
+        }
+    }
+}
+
+/// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised
+#[test]
+fn a_depth_first_constraint_error_names_its_initial_state() {
+    for (expr, compiles) in [
+        ("1 \\div x = 1", true),
+        ("{Nat, STRING} = {}", false),
+        ("{1, \"a\"} = {}", false),
+    ] {
+        let case = InitialCheckError {
+            what: "depth first",
+            check: "CONSTRAINT",
+            expr,
+            names_state: true,
+            totals: [0, 2, 0],
+            compiles,
+        };
+        let (tla, cfg) = case.model();
+        for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--dfid",
+                "3",
+                "--json",
+            ]);
+            let v = parse(&out);
+            let at = format!("{expr} on {backend}: {v}");
+            if matches!(backend, "jit" | "rustc") && !case.compiles {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(v["trace"].is_null(), "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(trace(&v), Some(vec![json!({ "x": 0 })]), "{at}");
+        }
+    }
+}

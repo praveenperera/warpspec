@@ -201,11 +201,15 @@ impl<'p> Machine<'p> {
                 tlc::assert(&holds, &message)
             }
             BuiltinId::ToString => {
-                let text = ev(0)?.to_tla_string(self.budget())?;
+                let text = ev(0)?
+                    .to_tla_string(self.budget())
+                    .map_err(|f| self.leaves_method(f))?;
                 Ok(Value::Str(self.prog.interner.atom(&text)))
             }
             // EvaluatingValue.eval wraps every throwable from the Java override
-            BuiltinId::TlcEval => self.tlc_eval(&args[0], env, cx).map_err(Fault::wrapped),
+            BuiltinId::TlcEval => self
+                .tlc_eval(&args[0], env, cx)
+                .map_err(|fault| self.caught_eval(fault)),
             BuiltinId::TlcGet => self.tlc_get(self.tlc_get_key(args, env, cx)?, cx),
             BuiltinId::TlcSet => {
                 let (key, v) = both()?;

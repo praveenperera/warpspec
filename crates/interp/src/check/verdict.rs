@@ -432,7 +432,7 @@ impl Raised {
     /// Whether TLC reports this error checking an initial state with that state, as
     /// `EC.TLC_INITIAL_STATE` (2102) "While working on the initial state", rather than alone
     /// (1000): `ModelChecker.modelCheck` prints a standard module's `EvalException` and a
-    /// false `Assert` without it
+    /// false `Assert` without it, while `DFIDModelChecker` names the state for every error
     pub(super) fn at_state(self) -> bool {
         match self {
             Raised::Method
