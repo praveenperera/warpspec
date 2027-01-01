@@ -713,7 +713,8 @@ fn a_view_lasso_must_replay_every_selected_step_even_when_pruned() {
 
 /// EWD998ChanID checks EWD998ChanSpec and EWD998Live under a VIEW that drops the message
 /// ids, with a CONSTRAINT: TLC `-workers 1` exits 0 with 15 states generated, 14 distinct,
-/// depth 14. The cold default falls back to the interpreter for AntiFunction
+/// depth 14. The generator declines AntiFunction, so the cold default gives tier 0's answer
+/// whether the probe ends before the decline or after it
 #[test]
 fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
     let dir = repo().join("corpus/examples/specifications/ewd998");
@@ -736,12 +737,13 @@ fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
         assert_eq!(out.status.code(), Some(0), "{at}: {v}");
         assert_eq!(counts(&v), (14, 15, 14), "{at}: {v}");
         assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
-        let expected = if backend == AUTO_COLD {
-            "fallback"
-        } else {
-            "checked"
+        let compiled = match (backend, v["tier0"]["outcome"].as_str()) {
+            ("interp", Some("checked")) => "routed",
+            (AUTO_COLD, Some("checked")) => "not_attempted",
+            (AUTO_COLD, Some("fallback")) => "declined",
+            _ => panic!("{at}: {v}"),
         };
-        assert_eq!(v["tier0"]["outcome"], expected, "{at}: {v}");
+        assert_eq!(v["compile"]["outcome"], compiled, "{at}: {v}");
         assert!(
             v["violation"].is_null() && v["lasso_trace"].is_null(),
             "{at}: {v}"

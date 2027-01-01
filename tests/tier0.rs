@@ -1766,10 +1766,17 @@ fn a_module_exception_in_next_keeps_tlcs_exit_code_on_every_auto_path() {
     };
     let dir = harness::target().join("cli-test-tier0-divnext");
     let _ = std::fs::remove_dir_all(&dir);
+    // a debug build on a slow runner can outlast tier 0's default head start
+    let stay = [("WARPSPEC_TIER0_MAX_MS", "600000")];
     for backend in ["interp", "auto"] {
-        let (code, v) = check(&["--no-cache", "--cpu-backend", backend], &[], &dir);
+        let (code, v) = check(&["--no-cache", "--cpu-backend", backend], &stay, &dir);
         tlcs(&format!("cold {backend}"), code, &v, "checked");
     }
+    // with the default head start whichever tier wins the race gives the same
+    let (code, v) = check(&["--no-cache"], &[], &dir);
+    let won = outcome(&v).to_owned();
+    assert!(["checked", "promoted"].contains(&won.as_str()), "{v}");
+    tlcs("raced", code, &v, &won);
     let (code, v) = check(&["--no-cache"], &[("WARPSPEC_TIER0_MAX_STATES", "0")], &dir);
     tlcs("promoted", code, &v, "promoted");
     // the JIT caches the model, so the default backend then runs it warm
