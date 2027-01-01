@@ -1,6 +1,9 @@
 //! Which definitions an evaluation can use, and whether the values kept for them can still change
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef, LocalSlot, OpDef, OpId, PathEl};
+use warpspec_sema::hir::{
+    self, BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDef, LetDefinitions, LocalSlot, OpDef,
+    OpId, PathEl,
+};
 use warpspec_tlc_value::order;
 
 use crate::eval::{Fold, Machine, RootEntry};
@@ -57,8 +60,37 @@ pub(crate) fn reaches_expr(e: &Expr, hit: &[bool], test: impl Fn(&Expr) -> bool 
     })
 }
 
-pub(crate) fn ops_reaching_expr(ops: &[OpDef], test: impl Fn(&Expr) -> bool + Copy) -> Vec<bool> {
-    least(ops.len(), |i, hit| reaches_expr(&ops[i].body, hit, test))
+/// Which operators reach an expression `test` picks, directly or through one they call or pass on
+pub(crate) fn ops_reaching_expr(ops: &[OpDef], test: impl Fn(&Expr) -> bool) -> Vec<bool> {
+    ops_reach(ops, test)
+}
+
+/// What each operator reaches of what `direct` reads from one expression. Every definition
+/// written in a body counts, and an operator argument counts where it is passed
+pub(crate) fn ops_reach<T: hir::Reached>(ops: &[OpDef], direct: impl Fn(&Expr) -> T) -> Vec<T> {
+    struct Written<F>(F);
+
+    impl<T: hir::Reached, F: Fn(&Expr) -> T> CallHost for Written<F> {
+        type Fact = T;
+
+        fn direct(&self, e: &Expr) -> T {
+            (self.0)(e)
+        }
+
+        fn unknown(&self) -> T {
+            T::default()
+        }
+
+        fn enters(&self, _: OpId) -> bool {
+            true
+        }
+
+        fn lets(&self) -> LetDefinitions {
+            LetDefinitions::Written
+        }
+    }
+
+    CallFacts::of(ops, Written(direct)).into_ops()
 }
 
 /// For a single query, visit only reachable definitions, each at most once.

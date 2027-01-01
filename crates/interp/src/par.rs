@@ -30,7 +30,7 @@ use crate::fingerprint::{self, State};
 use crate::list::List;
 use crate::live::{ReadAhead, ReadPlan, Reader, Recorder, StepRow};
 use crate::load::{FrozenProgram, Program, PropPart};
-use crate::reach::{Reached, searched_exprs};
+use crate::reach::{Reached, roots_reach, searched_exprs};
 use crate::snapshot::{FrozenPermutation, FrozenSemanticStore, Holding};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, LazySet, Listed, Origin, Value, Walk,
@@ -84,24 +84,15 @@ pub(crate) fn can_parallelize(
 
 /// Whether any invariant expression reaches `TLCGet("level")`.
 pub(crate) fn inv_uses_level(prog: &Program) -> bool {
-    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), &|e| {
-        matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
-    });
-    prog.plan
-        .invariants
-        .iter()
-        .map(|(_, e)| e)
-        .chain(
-            prog.prop_parts
-                .iter()
-                .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
-                .map(PropPart::expr),
-        )
-        .any(|e| {
-            expr_reaches_pred(e, &op_hit, &|e| {
-                matches!(&e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
-            })
-        })
+    let roots = prog.plan.invariants.iter().map(|(_, e)| e).chain(
+        prog.prop_parts
+            .iter()
+            .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
+            .map(PropPart::expr),
+    );
+    roots_reach(prog.hir.ops.defs(), roots, |e| {
+        matches!(e.kind, ExprKind::Builtin(BuiltinId::TlcGet, _))
+    })
 }
 
 fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
@@ -116,59 +107,17 @@ fn is_impure_expr(prog: &Program, e: &Expr) -> bool {
 }
 
 pub(crate) fn search_uses_impure(m: &Machine<'_>) -> bool {
-    search_reaches(m, &|e: &Expr| is_impure_expr(m.prog, e))
+    roots_reach(m.prog.hir.ops.defs(), searched_exprs(m), |e| {
+        is_impure_expr(m.prog, e)
+    })
 }
 
 /// Whether the search reaches an IOUtils operator, whose first call initializes IOUtils
 fn search_initializes_io_utils(m: &Machine<'_>) -> bool {
-    search_reaches(m, &|e: &Expr| {
+    roots_reach(m.prog.hir.ops.defs(), searched_exprs(m), |e| {
         matches!(&e.kind, ExprKind::Builtin(bi, _)
             if bi.effect_source().is_some_and(|id| id.environment_init().is_some()))
     })
-}
-
-/// Whether an expression the search evaluates reaches one `pred` holds of
-fn search_reaches(m: &Machine<'_>, pred: &impl Fn(&Expr) -> bool) -> bool {
-    let prog = m.prog;
-    let op_hit = ops_reaching_pred(prog.hir.ops.defs(), pred);
-    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, pred);
-    searched_exprs(m).any(check_expr)
-}
-
-pub(crate) fn ops_reaching_pred(
-    ops: &[warpspec_sema::hir::OpDef],
-    pred: &impl Fn(&Expr) -> bool,
-) -> Vec<bool> {
-    let mut hit = vec![false; ops.len()];
-    loop {
-        let mut changed = false;
-        for (i, op) in ops.iter().enumerate() {
-            if !hit[i] && expr_reaches_pred(&op.body, &hit, pred) {
-                hit[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            return hit;
-        }
-    }
-}
-
-pub(crate) fn expr_reaches_pred(e: &Expr, op_hit: &[bool], pred: &impl Fn(&Expr) -> bool) -> bool {
-    if pred(e) {
-        return true;
-    }
-    match &e.kind {
-        ExprKind::Call(id, _) | ExprKind::OpRef(id) if op_hit[id.index()] => return true,
-        _ => {}
-    }
-    let mut found = false;
-    e.each_child(&mut |c| {
-        if !found && expr_reaches_pred(c, op_hit, pred) {
-            found = true;
-        }
-    });
-    found
 }
 
 // ---------------------------------------------------------------------------

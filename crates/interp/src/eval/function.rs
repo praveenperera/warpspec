@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use warpspec_sema::hir::{Bind, Expr, PathEl};
-use warpspec_tlc_value::FcnKind;
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
@@ -336,11 +335,10 @@ impl<'p> Machine<'p> {
     /// holds unbuilt (`FcnLambdaValue.select`) tests the key against its bounds, so where this
     /// machine built such a function early the answer is not known
     fn outside_domain(&self, v: &Value, k: &Value) -> R<()> {
-        // the lookup compared every listed key and none matched, whatever the key's kind
-        if keys_listed(v) || !self.lazy.built_early.get() {
+        if !self.lazy.built_early.get() {
             return Ok(());
         }
-        if refused_kind(v, k).is_some() {
+        if v.key_refusal(k).is_some() {
             return Err(Fault::unsupported(format!(
                 "EXCEPT at the key {k}, of another kind than the keys of {v}, which TLC may hold \
                  unbuilt"
@@ -373,9 +371,10 @@ impl<'p> Machine<'p> {
         if self.lazy.built_early.get() {
             return Ok(());
         }
-        match refused_kind(v, k) {
-            Some(what) => Err(Fault::eval(format!(
-                "Attempted to {what} {}",
+        match v.key_refusal(k) {
+            Some(refusal) => Err(Fault::eval(format!(
+                "Attempted to {} {}",
+                refusal.attempted(),
                 crate::formats::ppr(&k.to_tla_string(self.budget())?)
             ))),
             None => Ok(()),
@@ -879,33 +878,6 @@ fn check_key_width(binds: &[Bind], width: usize) -> R<()> {
         )));
     }
     Ok(())
-}
-
-/// Whether `v`, stored as a tuple or a record, is a function TLC built on listed keys: its lookup
-/// compares a key with each of them, where a tuple, a record or a function on an interval first
-/// tests the key's kind
-fn keys_listed(v: &Value) -> bool {
-    matches!(v, Value::Seq(..) | Value::Rec(..))
-        && v.fcn_spec()
-            .is_some_and(|spec| spec.kind == FcnKind::DomainFcn)
-}
-
-/// What TLC says it attempted where `v` refuses the key `k` by its kind alone, as a tuple and a
-/// function on an interval refuse any key but an integer, and a record any but a string
-fn refused_kind(v: &Value, k: &Value) -> Option<&'static str> {
-    if keys_listed(v) {
-        return None;
-    }
-    match (v, k) {
-        (Value::Fun(_, Dom::Interval) | Value::Seq(..), Value::Int(_))
-        | (Value::Rec(..), Value::Str(_)) => None,
-        (Value::Seq(_, Dom::Tuple), _) => Some("access tuple at a non integral index:"),
-        (Value::Fun(_, Dom::Interval) | Value::Seq(..), _) => {
-            Some("apply function with integer domain to the non-integer argument")
-        }
-        (Value::Rec(..), _) => Some("access record by a non-string argument:"),
-        _ => None,
-    }
 }
 
 /// `f[k]`, an error outside the domain

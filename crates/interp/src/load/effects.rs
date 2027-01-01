@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpDef, OpId, VarId};
 use warpspec_syntax::lower;
 
-use crate::reach::{callee, mentions};
+use crate::reach::{callee, mentions, ops_reach};
 pub(super) use crate::reach::{ops_reaching_expr, reaches_expr};
 use crate::value::Interner;
 
@@ -128,37 +128,10 @@ pub(super) fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
 
 /// Which state variables each operator reads (transitively through calls).
 pub(super) fn op_read_vars(ops: &[OpDef]) -> Vec<BTreeSet<VarId>> {
-    let mut vars = vec![BTreeSet::new(); ops.len()];
-    let mut calls = vec![Vec::new(); ops.len()];
-    for (i, op) in ops.iter().enumerate() {
-        mentions(&op.body, |node| {
-            if let ExprKind::Var(v) | ExprKind::Primed(v) = node.kind {
-                vars[i].insert(v);
-            }
-            calls[i].extend(callee(node));
-            false
-        });
-    }
-    loop {
-        let mut changed = false;
-        for i in 0..ops.len() {
-            let mut add = Vec::new();
-            for &callee in &calls[i] {
-                for &v in &vars[callee.index()] {
-                    if !vars[i].contains(&v) {
-                        add.push(v);
-                    }
-                }
-            }
-            if !add.is_empty() {
-                changed = true;
-                vars[i].extend(add);
-            }
-        }
-        if !changed {
-            return vars;
-        }
-    }
+    ops_reach(ops, |e| match e.kind {
+        ExprKind::Var(v) | ExprKind::Primed(v) => BTreeSet::from([v]),
+        _ => BTreeSet::new(),
+    })
 }
 
 /// Which operators may make a string when evaluated, as `\o` and `ToString` do, beyond those
