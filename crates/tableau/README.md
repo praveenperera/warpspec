@@ -20,4 +20,10 @@ the cfg's order of properties. Its state atoms start with the properties' initia
 go on in the order the translation met them. An engine implements `PropertyHost` over its own
 tree and keeps to that numbering.
 
-`src/frontend.rs` needs the `frontend` feature, which `warpspec-host` leaves off. Each file's tests are at its end.
+`src/frontend.rs` needs the `frontend` feature, which `warpspec-host` leaves off.
+
+## Tests
+
+Each file's tests are at its end. `tests/gba_oracle.rs` compares automata and the acceptance rules
+with a direct evaluation of random formulas on lassos. Run the Kani proofs in `src/product.rs` with
+`cargo kani -p warpspec-tableau --no-default-features`.
