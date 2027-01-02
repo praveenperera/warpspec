@@ -595,6 +595,9 @@ enum FromTlc {
     Refused(&'static str),
 }
 
+/// A name, the modules, the cfg and TLC's answer
+type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, FromTlc);
+
 /// Parameterized instances with variables, substitutions SANY refuses and `X = [M]v` cfg values.
 /// v0.4.0 refused the ones marked `Answer`, except `local`
 #[test]
@@ -606,7 +609,7 @@ fn stateful_instances_and_scoped_values_answer_as_tlc_does() {
         "C",
         "EXTENDS Naturals\nVARIABLE ctr\nInit == ctr = 0\nInc == ctr < 2 /\\ ctr' = ctr + 1\nFair == WF_ctr(Inc)",
     );
-    let cases: &[(&str, &[(&str, &str)], &str, FromTlc)] = &[
+    let cases: &[Case] = &[
         // the parameter stands for C's variable, which C's ENABLED primes as C's own; the
         // deadlock at 2 comes before the property
         (
