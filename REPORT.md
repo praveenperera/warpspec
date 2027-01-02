@@ -59,7 +59,7 @@ Another one is older than this branch and not about liveness: forced `jit` stops
 | `soundness_audit::trace_rebuild`, the two tests the last report left open | pass, on `682b93c8` with `rustc` rows |
 | `view_liveness`: the new test and the two about growing logs and counters | pass |
 | `warpspec-interp`, integration suites | 317 of 622 passed so far, none failed |
-| `crates/host`, `stops` | 27 of 27 pass, `symmetry_keeps_its_counts_past_the_budget` included |
+| `crates/host`, `stops` | all 27 tests pass |
 | `xtask`: `bench_cli`, `cli`, `completion_gate` | pass |
 
 **Still running, with no failure so far:** the other half of `warpspec-interp`, the rest of `xtask`, and with their `rustc` rows root `tool_frames`, `view_identity`, `v050_boundary_parity`, `tlc_ints`, `upgrade`, `nested_temporal`, `claim_decode_and_view_replay`, `everystate_cli_parity`, `widen`, `tlc`, the `view`, `liveness`, `symmetry` and `temporal` tests of `check`, and the `soundness_audit` modules `view`, `view_liveness`, `symmetry_liveness`, `tableau_constants`, `intern_order` and `trace_rebuild`.
