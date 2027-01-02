@@ -1468,3 +1468,358 @@ protected_by = [
     "warpspec-syntax/lib::sema::level::tests::primed_and_enabled_parameters_are_non_leibniz",
 ]
 reason = "This helper builds a definition for other tests and lost only a field that no code read"
+
+[[replaced]]
+test = "warpspec-gen/io_replay::replay_keeps_reads_before_processes_and_files_they_replace"
+change = "deleted"
+protected_by = ["warpspec/io_replay::reads_before_a_process_see_the_files_it_replaces"]
+reason = "The same spec is checked through the command line on every engine"
+
+[[replaced]]
+test = "warpspec-gen/io_replay::replay_sees_what_the_recorded_run_saw"
+change = "deleted"
+protected_by = ["warpspec/io_replay::startup_effects_happen_once_whichever_engine_searches"]
+reason = "The same spec is checked on every engine: one row, one process run and an empty file after it. The record file it used is gone"
+
+[[replaced]]
+test = "warpspec-gen/let_provenance::ambiguous_lazy_let_function_still_refuses_fail_closed"
+change = "deleted"
+protected_by = ["warpspec-gen/let_provenance::a_lazy_function_some_branch_normalizes_stops"]
+reason = "The same model is still refused by the compiler and answered by the interpreter"
+
+[[replaced]]
+test = "warpspec-gen/let_provenance::nested_projection_lazy_function_and_wide_key_effect_fallback_generate_cleanly"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/let_provenance::a_projected_function_stays_lazy",
+    "warpspec-gen/let_provenance::an_unapplied_key_runs_no_java",
+]
+reason = "The same models are compiled and their answers compared with the interpreter"
+
+[[replaced]]
+test = "warpspec-gen/let_provenance::non_lazy_let_tuple_and_choose_generate_across_branches"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/let_provenance::a_tuple_bound_by_let_reads_alike_on_every_branch",
+    "warpspec-gen/let_provenance::a_choice_from_a_product_bound_by_let_is_one_value",
+]
+reason = "The same models are compiled and their answers compared with the interpreter"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::hints_reorder_the_records_they_describe"
+change = "deleted"
+protected_by = ["warpspec/alias::shaped_aliases_match_tlc"]
+reason = "The field order of nested, mapped and conditional ALIAS records is compared with TLC's logs"
+
+[[replaced]]
+test = "warpspec-gen/lib::bundled::tests::builtin_text_ignores_line_endings_and_comments"
+change = "deleted"
+protected_by = [
+    "warpspec-syntax/same_text::comments_blank_lines_and_line_endings_are_not_compared",
+    "warpspec-syntax/same_text::tokens_their_columns_and_line_starts_are_compared",
+    "warpspec-sema/lib::shadow::resolution::tests::a_java_backed_module_is_evaluated_from_a_copy_only_where_it_defines_no_method",
+]
+reason = "The rule that only comments and layout may differ from a built-in module is tested where the parser owns it"
+
+[[replaced]]
+test = "warpspec-gen/lib::bundled::tests::changed_imports_and_modified_imported_helpers_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::java_module_with_changed_imports_or_modified_dependency_is_refused",
+    "warpspec-sema/lib::shadow::resolution::tests::a_changed_dependency_refuses_the_java_backed_module_that_reaches_it",
+]
+reason = "A changed import and a changed helper of an imported module are both still refused, from the command line and in the analyzer"
+
+[[replaced]]
+test = "warpspec-gen/lib::bundled::tests::every_java_defined_operator_is_defined_in_its_bundled_module"
+change = "deleted"
+protected_by = [
+    "warpspec-sema/overrides::bundled_declarations_match_catalog_signatures",
+    "warpspec-sema/overrides::unique_canonical_keys_round_trip_and_cover_shared_tables",
+]
+reason = "Every operator TLC defines in Java is checked against its declaration in the built-in module"
+
+[[replaced]]
+test = "warpspec-gen/lib::bundled::tests::every_refused_operator_is_defined_in_its_bundled_module"
+change = "deleted"
+protected_by = ["warpspec-sema/overrides::bundled_declarations_match_catalog_signatures"]
+reason = "The refused operators are in the same catalog, whose every entry is checked against its built-in module"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::bounds_the_nesting_it_decodes"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::bounds_the_nesting_it_decodes"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::decodes_as_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/lib::cbor::tests::decodes_as_tlc",
+    "warpspec-interp/lib::cbor::tests::sorts_shorter_functions_before_records",
+]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::empty_record_and_function_encode_as_empty_tuple"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::empty_record_and_function_encode_as_empty_tuple"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::encodes_as_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/lib::cbor::tests::encodes_as_tlc",
+    "warpspec-interp/lib::cbor::tests::encodes_empty_domains_and_factors_as_tlc",
+]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::long_sets_sort_and_reject"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::long_sets_sort_and_reject"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::names_the_operator_in_errors"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::names_the_operator_in_errors"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::refuses_what_tlc_cannot_encode"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::refuses_what_tlc_cannot_encode"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::rejects_as_tlc"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::rejects_as_tlc"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cbor::tests::reports_tlc_failure_from_duplicate_scan"
+change = "deleted"
+protected_by = ["warpspec-interp/lib::cbor::tests::reports_tlc_failure_from_duplicate_scan"]
+reason = "The CBOR codec moved to the interpreter with its tests, and every case of this one is there"
+
+[[replaced]]
+test = "warpspec-gen/lib::cfg::tests::postconditions_are_kept_in_order"
+change = "deleted"
+protected_by = [
+    "warpspec-syntax/cfg::values_of_every_kind",
+    "warpspec-syntax/cfg::rl_reward_section",
+    "warpspec-interp/finalize::registers_carry_from_one_postcondition_to_the_next",
+    "warpspec/soundness_audit::cfg_reading::rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs",
+]
+reason = "The parser keeps postconditions in order across sections, and the check runs them in that order"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::a_parent_path_from_the_default_directory_resolves"
+change = "deleted"
+protected_by = ["warpspec/alias::an_alias_reads_files_where_the_check_runs"]
+reason = "An ALIAS reads a file through a parent path from the directory the check runs in"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::java_format_takes_positional_and_sequential_strings"
+change = { weakened = "4a2bed3b70728622091ddc2246c6da903f705dba1104c3334be9620c4eadaebf" }
+protected_by = [
+    "warpspec-tlc-value/lib::formats::tests::java_format_takes_positional_and_sequential_strings",
+]
+reason = "The same formats give the same text, the error of `%d` is now compared word for word, and more formats were added"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::pure_builtins_forbids_all_effectful_operations"
+change = "deleted"
+code_gone = ["PureBuiltins", "EffectBuiltins", "PURE_EFFECT_REFUSAL"]
+reason = "It tested two internal types that kept effects out of constant folding; both went with the staged compiler"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::to_string_follows_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec-intern/semantics::values_print_as_tlc_prints_them",
+    "warpspec-interp/community::pure_operators_print_as_tlc_prints_them",
+    "warpspec-interp/community::tostring_of_records_in_names_order_prints_as_tlc_prints_it",
+    "warpspec-interp/review::a_function_keeps_the_form_of_the_domain_it_was_built_on",
+    "warpspec-value/lib::text::tests::literals_escape_as_tlc_prints_them",
+]
+reason = "Each kind of value in the old tuple is printed and compared: escaped strings, sorted sets, records, functions, model values and the empty tuple"
+
+[[replaced]]
+test = "warpspec-gen/lib::cv::tests::record_equals_checks_to_rcd_directionally"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::empty_interval_function_to_rcd_and_to_tuple_match_tlc",
+    "warpspec/soundness_audit::membership::membership_tlc_cannot_compare_is_its_error",
+]
+reason = "Both orders of comparing a record with a tuple and with an empty function, and membership in a record set, are checked"
+
+[[replaced]]
+test = "warpspec-gen/lib::rt::tests::text_is_tlcs_one_line_form"
+change = "deleted"
+protected_by = ["warpspec-intern/semantics::values_print_as_tlc_prints_them"]
+reason = "The same one-line forms are printed from the values a compiled search holds"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::a_filtered_record_set_init_lists_the_states_tlc_lists"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::init_counts_repeats_and_keeps_one",
+    "warpspec/soundness_audit::filtered_init::a_filtered_record_set_init_fails_on_the_first_state_tlc_lists",
+    "warpspec/soundness_audit::filtered_init::a_filtered_record_set_init_counts_what_tlc_counts",
+]
+reason = "The same filtered record set gives TLC's counts and first failing state on each engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::a_property_call_is_named_by_the_operator_called"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::properties_compile_beside_the_search"]
+reason = "A property written as an operator call is still reported under the name of the operator called"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::a_widened_successor_grows_inferred_universes"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::regression_specs"]
+reason = "The same spec must be compiled and report the violated type invariant with TLC's counts"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::bounds_next_stays_inside_are_not_widened"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::regression_specs"]
+reason = "The same model passes with its exact counts on the interpreter and the compiled engines, so its bound is neither exceeded nor wrong"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::guard_over_a_cut_short_append_reads_its_full_length"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::constraints_prune_states_and_steps"]
+reason = "The same model gives the same counts on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::init_constraint_errors_are_recorded_where_tlc_stops"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::an_error_in_init_keeps_the_states_before_it",
+    "warpspec/tlc::tlc_and_check_exit_as_tlc_does",
+]
+reason = "All three models are still checked: an error in a constraint on an initial state, one in Init after a violating state, and none"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::init_keeps_each_state_once"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::init_counts_repeats_and_keeps_one"]
+reason = "Initial states reached twice are still kept once and counted each time, on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::int_bits_room_is_past_each_side_of_init"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::an_integer_past_its_width_overflows"]
+reason = "The same model under two integer bits stores -1 and 4 and gives its counts on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::invariant_bounds_widen_to_what_next_reaches"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::regression_specs"]
+reason = "The five models give their violations and exact counts on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::parameterized_instance_assume_is_staged"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::regression_specs",
+    "warpspec/check::false_assumption_exits_10",
+]
+reason = "The true assumption ends the check at startup with no states, and the false one exits 10 with the same message"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::runtime_recursion_with_an_assert_lowers_to_a_loop"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::recursion"]
+reason = "The same model compiles and gives the same error and counts on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::sparse_stores_rekey_union_operands"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::regression_specs",
+    "warpspec/check::sparse_store_of_a_wider_union_matches_tlc",
+]
+reason = "The same model gives its exact counts on every engine, and values outside the type still stop as before"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::specs_only_sany_reads_generate"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::regression_specs",
+    "warpspec-gen/pipeline_parity::an_error_in_next_stops_where_tlc_stops",
+]
+reason = "Both models still load, compile and give the same answers on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::symmetry_refuses_fields_with_different_encodings"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::symmetry"]
+reason = "The model 0.4.0 refused to compile is now answered with the same counts by the interpreter and the compiled engines"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unstageable_pruned_checks_are_refused"
+change = "deleted"
+protected_by = ["warpspec-gen/pipeline_parity::constraints_prune_states_and_steps"]
+reason = "The model 0.4.0 refused to compile is now answered with the same counts on every engine"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::view_with_symmetry_lowers_to_lir_msl_and_cuda_and_checks_omitted_vars"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/pipeline_parity::symmetry",
+    "warpspec-gen/symmetry::views_of_a_least_image",
+    "warpspec/soundness_audit::view_symmetry_cmp::view_with_symmetry_symmetric_and_asymmetric",
+]
+reason = "The counts, the GPU code for a view that leaves out a permuted variable, and the stop on a value without a fingerprint are checked"
+
+[[replaced]]
+test = "warpspec-gen/lib::text::tests::comment_neutralizes_line_breaks_and_controls"
+change = "deleted"
+protected_by = [
+    "warpspec-lir/lib::rust_emit::runner::tests::header_neutralizes_line_breaks_and_bidi_controls",
+    "warpspec-gen/hostile_text::hostile_labels_and_strings_stay_inert",
+]
+reason = "Spec text in comments of generated code still loses its line breaks and control characters, and printable text stays as written"
+
+[[replaced]]
+test = "warpspec-gen/lib::text::tests::str_lit_round_trips_through_rust_escapes"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/hostile_text::hostile_labels_and_strings_stay_inert",
+    "warpspec-gen/hostile_text::unicode_and_escapes_decode_as_written",
+]
+reason = "Strings with quotes, backslashes, line breaks and Unicode controls still reach generated code escaped and decode as written"
+
+[[replaced]]
+test = "warpspec-gen/maps::bag_keys_built_by_arithmetic_settle_at_the_integer_room"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/maps::bags_take_keys_from_next",
+    "warpspec/check::bag_keys_built_by_arithmetic_settle_and_match_tlc",
+]
+reason = "The same model still compiles and gives its exact counts, also with two integer bits"
+
+[[replaced]]
+test = "warpspec-gen/maps::choose_over_runtime_function_images_is_refused"
+change = "deleted"
+protected_by = ["warpspec-gen/maps::a_choice_among_functions_with_a_state_domain"]
+reason = "The model 0.4.0 refused to compile is now answered with the same counts on every engine"
+
+[[replaced]]
+test = "warpspec-gen/maps::runtime_singleton_keys_set_their_bit_by_index"
+change = "deleted"
+protected_by = ["warpspec-gen/maps::a_singleton_function_holds_its_key"]
+reason = "One-key functions over a model value, a Boolean and an integer give their value and domain on every engine"
+
+[[replaced]]
+test = "warpspec-gen/maps::symmetry_over_map_values_stored_differently_is_refused"
+change = "deleted"
+protected_by = ["warpspec-gen/maps::symmetry_over_functions_of_different_ranges"]
+reason = "The compiled engines still decline the same model and the interpreter still gives its counts"
