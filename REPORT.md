@@ -36,6 +36,14 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | Know what SelectSeq and bit operations give | `SelectSeq` keeps its argument's elements; `Bitwise` gives integers | `crates/gen/tests/held_forms.rs` |
 | Check the slots of a long value in one loop | slots of one kind are checked and written by one loop; a slot of no bits costs nothing | `crates/gen/tests/long_values.rs` |
 | Compare unchanged words of a state in a loop | words no variable shares are compared whole, in a loop | `crates/gen/tests/long_values.rs` |
+| Look a key up without writing an error | the analysis asks whether a key is there without formatting an error text | `crates/value/tests/canon.rs` |
+| Evaluate a definition once where it holds | a definition's value is used again wherever evaluating it again would give the same value, error and effects | `crates/gen/tests/definitions_once.rs` |
+| Walk a constant union whose parts are apart | one proof, `meets_once`, says that a set is met without repeats; both repeat checks use it | `crates/gen/tests/repeated_members.rs` |
+| Know a key no value of a set can reach | an integer span apart from every possible member of the set is not in it, which ends `IsLexLeq` | `crates/gen/tests/recursion_ends.rs` |
+| Join branches that assign the same variables | the rest of an action is compiled once after branches that assign the same variables | `crates/gen/tests/joined_branches.rs` |
+| Count recursive calls over all their arguments | definitions that call each other are planned together; the depth is counted from the values of every call, not of the first | `crates/gen/tests/recursion_ends.rs`, `tests/check.rs` |
+
+`crates/gen/tests/maps.rs`: `MapZSeq` and `MapZSeqTrace` were expected to be refused for possible repeats. They now compile and agree with the interpreter and with TLC (547 / 667 depth 5; exit 12 `Bad`, 277 / 280). The assertion got stricter, from "declines" to "compiles".
 
 # What multiplies the work
 
@@ -48,10 +56,22 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 - SDP_Attack_New_Solution_Spec: with `--seq-words 8`, TLC's exit 0, 2,881 / 6,826. 4.0 s and 254 MB: 0.17 of v0.4.0's time, 0.20 of its memory.
 - SDP_Attack_Spec: with `--seq-words 4`, TLC's exit 12, DataAccessSafeLaw, 526 / 1,103. 3.3 s and 247 MB: 0.38 of the time, 0.29 of the memory.
 - Without that option both stop with `encoding_overflow`: the guessed room for a sequence is too small. The retry that widens it is "Search again with a wider layout on overflow" on `cloud/jit-representation`. Both models need the two branches together; I did not copy the retry.
-- AnomaliesCosmosDB: in work. Branches of conditionals in a row are joined where copying them outgrows the budget, and a definition that reads no variable is evaluated once.
-- The other models: not fixed yet.
+- LeastCircularSubstring Small: TLC's 8,554 / 8,681. 0.17 s and 42 MB.
+- BufferedRandomAccessFile: TLC's 3,316 / 128,581. 10 to 12 s and 285 MB.
+- RecDataWalk 36 / 469, RecTreeSplit 27 / 38, RecFaultOrder exit 14 with 2 / 2: as TLC and v0.4.0.
+- DeepRecursion: still stops ("operator calls nest past 256 levels"). Its calls have constant arguments of 300 and 500; the cause is the nesting limit, not a missing bound, so the rules above do not reach it. Still a loss against v0.4.0.
+- AnomaliesCosmosDB: no longer stops on the budget. It now stops in 2.9 s with "a Java operand with an unresolved evaluation order" (v0.4.0 stopped too).
+- MCBinarySearch: passes the repeat check. It now stops on listing 488,000 initial candidates, which belongs to the branch for initial states.
+- LeastCircularSubstring Medium: not run to the end; listed initial states, also the other branch.
 
 These times are of a build without LTO. The final table uses the release profile.
+
+# Open
+
+- A function with a fixed domain of thousands of keys (the later case): not started.
+- `either` or `IF` where only some branches assign a variable: a later `y' = e` is taken as a test when its range is computed, so the range is too narrow and forced JIT stops with `encoding_overflow`. TLC and v0.4.0 answer `(IF c % 2 = 0 THEN x' = 1 /\ y' = 2 ELSE x' = 3) /\ y' = c + 2`. The branch stopped here before my work too. No wrong answer. Owner: `analysis/infer/step.rs`.
+- `interned_corpus_models_check_on_cranelift` of v0.4.0 (`corpus-budget.tsv`): SlidingPuzzles is checked on forced JIT in `tests/check.rs`; the two SDP models are still to be restored.
+- Final formatting, clippy, root suites, architecture checks and the release-profile comparison have not been run on the current commit.
 
 # Not mine, seen on the way
 
