@@ -136,6 +136,8 @@ does not exist.
 | Sentinel models and their TLC samples | `sentinel` | The change can reach the product, the models or `xtask` | A test, a script or documentation cannot change an answer of the product | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Tests of the sentinel's grader | `sentinel_grader` | The change can reach `xtask`, a crate it builds from, or the models | The grader's tests run on fake checkers, so a change to the product alone cannot fail them | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Generated specs against TLC | `adversarial`, `fuzz_diff`, `random`, `random-cases` | Never | It needs Java and TLC, and new specs each night find more than the same ones per change | `nightly-soundness.yml` `fuzz`: nightly on `master`; `fuzztla-nightly.yml` `adversarial`, `fuzztla-nightly.yml` `random`, `fuzztla-nightly.yml` `random-cases`, `fuzztla-nightly.yml` `tlc-tests`: by hand |
+| Trace validation against TLC | `trace_validate` | Never | It needs Java and TLC | `nightly-soundness.yml` `fuzz`: nightly on `master`; `fuzztla-nightly.yml` `tlc-checks`: by hand |
+| TLC receipts of the models in `formal/` | `formal-models` | Never | It needs Java and TLC | `nightly-soundness.yml` `fuzz`: nightly on `master`; `fuzztla-nightly.yml` `tlc-checks`: by hand |
 
 These checks run in no workflow. They are known holes, not intentional skips:
 
@@ -145,8 +147,6 @@ These checks run in no workflow. They are known holes, not intentional skips:
 | CUDA, NVRTC and `ptxas` tests of the other suites | No free runner has an NVIDIA GPU or its toolkit. [Releasing](releasing.md#run-the-cuda-tests-on-an-nvidia-machine) has all the commands | `cargo test --locked -p warpspec-cuda -- --ignored` |
 | Metal suite | It needs a GPU the Metal backend accepts | `cargo test --locked --test metal_matrix -- --ignored --test-threads=1` |
 | Metal tests of the other suites | The free runner's GPU is not accepted, so `macos (metal-build)` only builds them. [Releasing](releasing.md#run-the-metal-tests-on-a-mac) has all the commands | `cargo test --locked -p warpspec-metal` |
-| Trace validation against TLC | It needs Java and `tla2tools.jar`, and no workflow with both runs it | `cargo test --locked --manifest-path xtask/Cargo.toml --test trace_validate` |
-| TLC receipts of the models in `formal/` | No workflow runs the script | `formal/check-models.sh` |
 
 <!-- end of skips -->
 

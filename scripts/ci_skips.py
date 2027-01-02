@@ -89,7 +89,10 @@ PROOFS = (Job("kani.yml", "verify"), Job("miri.yml", "miri-core"), Job("miri.yml
           Job("lean.yml", "verify"))
 KEPT_ANSWERS = Job("kept-answers.yml", "check")
 FUZZ_TESTS = Job("fuzztla-nightly.yml", "tlc-tests", "fuzz_diff")
+TRACE_VALIDATE = Job("fuzztla-nightly.yml", "tlc-checks", "trace_validate")
+FORMAL_MODELS = Job("fuzztla-nightly.yml", "tlc-checks", "formal-models")
 FUZZ = (FUZZ_TESTS, *(Job("fuzztla-nightly.yml", job) for job in ("random", "random-cases", "adversarial")))
+TLC_CHECKS = (TRACE_VALIDATE, FORMAL_MODELS)
 SENTINEL = Job("pr-fast-feedback.yml", "slice", "sentinel")
 GRADER = Job("pr-fast-feedback.yml", "slice", "sentinel_grader")
 
@@ -157,6 +160,12 @@ SKIPS = (
     Skip("Generated specs against TLC", FUZZ.__contains__, "never",
          "it needs Java and TLC, and new specs each night find more than the same ones per change",
          (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "fuzz")), Run(Trigger.HAND))),
+    Skip("Trace validation against TLC", TRACE_VALIDATE.__eq__, "never",
+         "it needs Java and TLC",
+         (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "fuzz")), Run(Trigger.HAND))),
+    Skip("TLC receipts of the models in `formal/`", FORMAL_MODELS.__eq__, "never",
+         "it needs Java and TLC",
+         (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "fuzz")), Run(Trigger.HAND))),
 )
 
 HOLES = (
@@ -173,11 +182,6 @@ HOLES = (
          "the free runner's GPU is not accepted, so `macos (metal-build)` only builds them. "
          "[Releasing](releasing.md#run-the-metal-tests-on-a-mac) has all the commands",
          "cargo test --locked -p warpspec-metal"),
-    Hole("Trace validation against TLC", frozenset({Target(XTASK, "trace_validate")}),
-         "it needs Java and `tla2tools.jar`, and no workflow with both runs it",
-         "cargo test --locked --manifest-path xtask/Cargo.toml --test trace_validate"),
-    Hole("TLC receipts of the models in `formal/`", frozenset(), "no workflow runs the script",
-         "formal/check-models.sh"),
 )
 
 
@@ -198,7 +202,7 @@ def left_out() -> set[Job]:
              for j in linux_matrix(soundness_only=True)}
     audit |= {Job("soundness-audit.yml", "platform-rustc", f"{system}-rustc") for system in PLATFORM_RUSTC}
     return (ci_jobs(pr_plan(set(), full_batch=True)) - ci_jobs(least) | audit
-            | {*ARCHIVES, *PROOFS, KEPT_ANSWERS, SENTINEL, GRADER, *FUZZ})
+            | {*ARCHIVES, *PROOFS, KEPT_ANSWERS, SENTINEL, GRADER, *FUZZ, *TLC_CHECKS})
 
 
 def read_workflows() -> dict[str, str]:
@@ -234,7 +238,8 @@ def problems(skips: Iterable[Skip], holes: Iterable[Hole], jobs: set[Job],
                 if run.caller and f"uses: ./.github/workflows/{called}\n" not in (
                         job_text(workflows[home], run.caller.job) or ""):
                     yield f"{skip.check}: {home} {run.caller.job} does not call {called}"
-    placed = {Target(CLI, suite) for suite in RELEASE_ONLY_SHARDED} | {Target(XTASK, FUZZ_TESTS.name)}
+    placed = ({Target(CLI, suite) for suite in RELEASE_ONLY_SHARDED}
+              | {Target(XTASK, job.name) for job in (FUZZ_TESTS, TRACE_VALIDATE)})
     placed = placed.union(*(hole.targets for hole in holes))
     for target in sorted(unplanned_targets() ^ placed, key=str):
         yield f"{target.package}/{target.suite}: in no job, row or hole, or in two"

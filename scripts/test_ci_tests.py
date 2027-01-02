@@ -2895,3 +2895,152 @@ class RunAll(unittest.TestCase):
                     self.assertRaises(SystemExit) as raised:
                 ci.run_all(str(failed), [])
             self.assertEqual(raised.exception.code, 101)
+
+
+class NightlyTlcChecks(unittest.TestCase):
+    """fuzztla-nightly.yml builds and runs every TLC-backed xtask suite and formal/check-models.sh"""
+
+    def setUp(self):
+        self.workflows = {p.name: p.read_text() for p in (ci.ROOT / ".github/workflows").glob("*.yml")}
+        self.nightly = self.workflows["fuzztla-nightly.yml"]
+        self.caller = self.workflows["nightly-soundness.yml"]
+
+    def rejected(self, message: str, **changed: str) -> None:
+        workflows = self.workflows | {f"{k.replace('_', '-')}.yml": v for k, v in changed.items()}
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_tlc_checks(workflows)
+        self.assertIn(message, err.getvalue())
+
+    def test_validate_requires_the_job_its_build_and_both_checks(self):
+        ci.validate_tlc_checks(self.workflows)
+
+        # removing the new job fails validation
+        without_job = re.sub(r"\n  tlc-checks:\n(?:    .*\n|\n| *#.*\n)*", "\n", self.nightly)
+        self.rejected("runs trace_validate", fuzztla_nightly=without_job)
+
+        # continue-on-error or conditional skipping at job or step level fails validation
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            "\n  tlc-checks:\n", "\n  tlc-checks:\n    continue-on-error: true\n"))
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            "\n  tlc-checks:\n", "\n  tlc-checks:\n    if: false\n"))
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            "      - name: Trace validation against TLC\n",
+            "      - name: Trace validation against TLC\n        if: false\n"))
+        self.rejected("runs formal/check-models.sh", fuzztla_nightly=self.nightly.replace(
+            "      - name: Formal models against TLC\n",
+            "      - name: Formal models against TLC\n        continue-on-error: true\n"))
+
+        # dropping trace_validate, --include-ignored, run-all, or formal/check-models.sh fails
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            " -- --include-ignored", ""))
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            'python3 scripts/ci_tests.py run-all "$TRACE_VALIDATE_TOOLS/trace_validate" -- --include-ignored',
+            '"$TRACE_VALIDATE_TOOLS/trace_validate" --include-ignored'))
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            'python3 scripts/ci_tests.py run-all "$TRACE_VALIDATE_TOOLS/trace_validate" -- --include-ignored',
+            '# python3 scripts/ci_tests.py run-all "$TRACE_VALIDATE_TOOLS/trace_validate" -- --include-ignored'))
+        self.rejected("runs formal/check-models.sh", fuzztla_nightly=self.nightly.replace(
+            "formal/check-models.sh", "true"))
+        self.rejected("runs formal/check-models.sh", fuzztla_nightly=self.nightly.replace(
+            "formal/check-models.sh", "# formal/check-models.sh"))
+
+        # dropping trace_validate from prepare's build or packaging fails
+        self.rejected("build and package xtask suite trace_validate", fuzztla_nightly=self.nightly.replace(
+            " --test trace_validate", ""))
+        self.rejected("build and package xtask suite trace_validate", fuzztla_nightly=self.nightly.replace(
+            "for suite in fuzz_diff trace_validate;", "for suite in fuzz_diff;"))
+
+        # dropping needs: prepare fails
+        self.rejected("runs trace_validate", fuzztla_nightly=self.nightly.replace(
+            "\n  tlc-checks:\n    needs: prepare\n", "\n  tlc-checks:\n"))
+
+        # dropping the nightly caller or making it ignore errors fails
+        self.rejected("nightly-soundness.yml must run fuzztla-nightly.yml",
+                      nightly_soundness=self.caller.replace(
+                          "uses: ./.github/workflows/fuzztla-nightly.yml",
+                          "uses: ./.github/workflows/other.yml"))
+        self.rejected("nightly-soundness.yml must run fuzztla-nightly.yml",
+                      nightly_soundness=self.caller.replace(
+                          "\n  fuzz:\n", "\n  fuzz:\n    continue-on-error: true\n"))
+
+    def test_tlc_checks_steps_fail_on_missing_tool_skipped_test_zero_tests_or_empty_models(self):
+        job = ci.workflow_job(self.nightly, "tlc-checks")
+        trace_step = job.split("- name: Trace validation against TLC\n", 1)[1].split("      - name:", 1)[0]
+        trace_script = textwrap.dedent(trace_step.split("run: |\n", 1)[1])
+        formal_step = job.split("- name: Formal models against TLC\n", 1)[1]
+        formal_script = textwrap.dedent(formal_step.split("run: |\n", 1)[1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            java_home = root / "jdk"
+            (java_home / "bin").mkdir(parents=True)
+            for tool in ("java", "javac"):
+                (java_home / "bin" / tool).write_text("#!/bin/sh\nexit 0\n")
+                (java_home / "bin" / tool).chmod(0o755)
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "tla2tools.jar").write_text("jar")
+            (root / "scripts").symlink_to(ci.ROOT / "scripts")
+            base_env = os.environ | {
+                "JAVA_HOME_21_X64": str(java_home),
+                "TRACE_VALIDATE_TOOLS": str(tools),
+                "TLA2TOOLS": str(tools / "tla2tools.jar"),
+            }
+
+            def write_tv(listing: str, output: str) -> None:
+                exe = tools / "trace_validate"
+                exe.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "${1:-}" = "--list" ]; then\n'
+                    f"cat <<'EOF'\n{listing}EOF\n"
+                    "exit 0\n"
+                    "fi\n"
+                    f"cat <<'EOF'\n{output}EOF\n"
+                    "exit 0\n"
+                )
+                exe.chmod(0o755)
+
+            # passing baseline for the extracted trace_validate step
+            write_tv("t1: test\n",
+                     "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", trace_script],
+                                 cwd=root, env=base_env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            # missing java fails
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", trace_script],
+                                 cwd=root, env=base_env | {"JAVA_HOME_21_X64": str(root / "no-jdk")},
+                                 capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+
+            # skipped (ignored) test fails
+            write_tv("t1: test\nt2: test\n",
+                     "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n")
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", trace_script],
+                                 cwd=root, env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("1 ignored tests", res.stderr)
+
+            # zero tests run fails
+            write_tv("",
+                     "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", trace_script],
+                                 cwd=root, env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("no tests listed", res.stderr)
+
+            # empty model list in formal/receipts.tsv fails
+            (root / "formal").mkdir()
+            (root / "formal/check-models.sh").write_text((ci.ROOT / "formal/check-models.sh").read_text())
+            (root / "formal/check-models.sh").chmod(0o755)
+            (root / "formal/receipts.tsv").write_text("model\tcfg\tcode\tbroken\tgenerated\tdistinct\tdepth\n")
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", formal_script],
+                                 cwd=root, env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("receipts.tsv lists no models", res.stderr)
+
+            # missing tla2tools.jar fails formal step
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", formal_script],
+                                 cwd=root, env=base_env | {"TLA2TOOLS": str(root / "missing.jar")},
+                                 capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)

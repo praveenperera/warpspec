@@ -60,6 +60,9 @@ class Skips(unittest.TestCase):
                                                                         "\n  other:\n")))
         self.assertIn("Windows suites: ci.yml does not start on `full-ci` label or push to `master`",
                       self.problems(ci=self.workflows["ci.yml"].replace("'full-ci'", "'other'")))
+        self.assertIn("Trace validation against TLC: fuzztla-nightly.yml has no job tlc-checks",
+                      self.problems(fuzztla_nightly=self.workflows["fuzztla-nightly.yml"].replace(
+                          "\n  tlc-checks:\n", "\n  other:\n")))
 
 
 if __name__ == "__main__":

@@ -181,8 +181,7 @@ OTHER_CELLS = ("_on_jit", "_on_auto_cold")
 PREBUILT_CONSUMER_PARTS = frozenset({"cli", "cache_eviction", "check", "tlc", "soundness_audit",
                                      "xtask"})
 
-# xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
-# fuzz_diff.rs)
+# xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs them)
 XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 
 # the contract suites that take less than a few seconds, by package
@@ -576,6 +575,7 @@ def validate():
     validate_callers(workflows)
     validate_release_paths(workflows)
     validate_kept(workflows)
+    validate_tlc_checks(workflows)
     validate_caches(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     releasing = (ROOT / "docs/releasing.md").read_text()
@@ -871,6 +871,59 @@ def validate_kept(workflows: dict[str, str]) -> None:
     for job in ("soundness-audit", *KEPT_JOBS):
         if not re.search(rf"[\[ ]{job}[,\]]", needs) or f"needs.{job}.result == 'success'" not in condition:
             fail(f"release-record must need the success of {job}")
+
+
+def validate_tlc_checks(workflows: dict[str, str]) -> None:
+    """Every TLC-backed xtask suite and formal/check-models.sh runs nightly and can fail the run"""
+    nightly = workflows["fuzztla-nightly.yml"]
+    jobs = workflow_jobs(nightly)
+    prepare = jobs.get("prepare", "")
+    if not prepare:
+        fail("fuzztla-nightly.yml needs a prepare job")
+    prepare_code = "\n".join(line for line in prepare.splitlines()
+                             if not line.lstrip().startswith("#"))
+    for suite in sorted(XTASK_NEEDS_TLC):
+        built = re.search(rf"--test\s+{re.escape(suite)}\b", prepare_code)
+        packaged = (re.search(rf"\bfor\s+\w+\s+in\b[^\n]*\b{re.escape(suite)}\b", prepare_code)
+                    or re.search(rf'cp\s+[^\n]*"\$RUNNER_TEMP/tools/{re.escape(suite)}"', prepare_code))
+        if not built or not packaged:
+            fail(f"fuzztla-nightly.yml prepare must build and package xtask suite {suite}")
+
+    unconditional_steps: list[str] = []
+    for name, body in jobs.items():
+        if name == "prepare":
+            continue
+        header, _, steps_body = body.partition("    steps:\n")
+        if ("continue-on-error" in header or not re.search(r"^    needs:.*\bprepare\b", header, re.M)
+                or re.search(r"^    if:", header, re.M)):
+            continue
+        for step in re.split(r"^ +- (?=\w+:)", steps_body, flags=re.M):
+            if not step.strip() or re.search(r"^(?: {8})?if:", step, re.M) or "continue-on-error" in step:
+                continue
+            code = "\n".join(line for line in step.splitlines()
+                             if not line.lstrip().startswith("#"))
+            unconditional_steps.append(code)
+
+    def has_step(pattern: str) -> bool:
+        return any(re.search(pattern, step, re.M) for step in unconditional_steps)
+
+    for suite in sorted(XTASK_NEEDS_TLC):
+        if suite == "trace_validate":
+            pattern = (r'^ +python3 scripts/ci_tests\.py run-all "\$[^"]+/trace_validate"'
+                       r' -- --include-ignored$')
+        else:
+            pattern = rf'^ +"\$[^"]+/{re.escape(suite)}"$'
+        if not has_step(pattern):
+            fail(f"fuzztla-nightly.yml needs an unconditional job that can fail and runs {suite}")
+
+    if not has_step(r"^ +formal/check-models\.sh$"):
+        fail("fuzztla-nightly.yml needs an unconditional job that can fail and runs formal/check-models.sh")
+
+    caller = workflow_job(workflows["nightly-soundness.yml"], "fuzz")
+    if "uses: ./.github/workflows/fuzztla-nightly.yml" not in caller \
+            or "continue-on-error" in caller \
+            or not re.search(r"^  schedule:\n(?: +#.*\n)* +- cron:", workflows["nightly-soundness.yml"], re.M):
+        fail("nightly-soundness.yml must run fuzztla-nightly.yml nightly without continue-on-error")
 
 
 def platform_targets(workspace: Workspace, system: str) -> set[Target]:
