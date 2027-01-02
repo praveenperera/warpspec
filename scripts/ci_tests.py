@@ -8,8 +8,8 @@ The jobs of `matrix` and `pr-plan` run these parts:
   crates-gen, crates-lir  the same for warpspec-gen and warpspec-lir, the two slowest crates
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
-  cache_eviction     cache_eviction and upgrade, each with its own cache
-  macos-cli K/2, windows-cli K/3
+  cache_eviction     cross_product, cache_eviction and upgrade, each with its own cache
+  macos-cli K/2, windows-cli K/2
                      what the full batch runs of warpspec on hosted macOS and Windows: the suites in
                      PLATFORM_CLI, the unit tests and tlc.rs, packed by recorded duration
   macos-core, windows-core
@@ -87,8 +87,8 @@ TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 PLATFORM_SUITES_PATH = ROOT / "scripts" / "ci_platform_suites.json"
 
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in. With the rustc
-# comparison off, check.rs takes 15 minutes on one thread and tlc.rs 6 on four
-SHARDED = {"check": 3, "tlc": 2, "cross_product": 1}
+# comparison off, check.rs takes 12 minutes on one thread and tlc.rs 1 on four
+SHARDED = {"check": 3, "tlc": 1}
 
 # Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
@@ -117,15 +117,14 @@ MACOS_TLC_SHARDS = 2
 
 # The suites a change that differs by system runs there. The full batch also runs the longer ones,
 # the generator's tests that start the command line, and tlc.rs
-# The times recorded for PLATFORM_GENERATED are estimates until a full batch has run them
 PLATFORM_CORE = ("alias", "cache_doctor", "code_cache", "conform", "dfid", "metamorphic", "progress",
                  "schema", "seq_errors", "single_binary", "warm_traced_cache")
 PLATFORM_SLOW = ("cache_eviction", "upgrade")
 PLATFORM_GENERATED = ("io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
 PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
-# The jobs they share, each of which builds warpspec: 11 minutes on Windows and 8 on macOS from a
+# The jobs they share, each of which builds warpspec: 10 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
-PLATFORM_SHARDS = {"macos": 2, "windows": 3}
+PLATFORM_SHARDS = {"macos": 2, "windows": 2}
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator")}
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
@@ -136,16 +135,15 @@ SHARDED_PARTS = {
     "rustc-cross_product": ("cross_product", RUSTC_SHARDS["rustc-cross_product"]),
 }
 
-# cross_product names a test for each backend, so its rustc cells are a job of their own. They
-# took 10 of the suite's 13 minutes. Its tests named for no backend go through several, so both
-# jobs run them
-RUSTC_CELL = "_on_rustc"
+# cross_product names a test for each backend, and its rustc cells took 10 of the suite's 13
+# minutes. They do nothing without TEST_RUSTC, and the job that sets it leaves out the cells of
+# the others. Its tests named for no backend go through several, so both jobs run them
 OTHER_CELLS = ("_on_jit", "_on_auto_cold")
 
 # The parts that build nothing of the workspace themselves: they wait for build-linux and run its
 # binaries, which WARPSPEC_PREBUILT_MANIFEST names. Every suite of warpspec is among them
 PREBUILT_CONSUMER_PARTS = frozenset({"cli", "cache_eviction", "check", "tlc", "soundness_audit",
-                                     "cross_product", "xtask"})
+                                     "xtask"})
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -153,6 +151,9 @@ XTASK_NEEDS_TLC = {"trace_validate", "fuzz_diff"}
 
 # what `xtask verify kept-tests` reads besides the tests and their manifests
 KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "specs/regress/manifest.json")
+
+# what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
+INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
 
 # libtest options a shard may pass on, none of which changes which tests run; a filter,
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
@@ -169,7 +170,7 @@ NO_IGNORED = ("soundness_audit", "tlc")
 
 # unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
 # (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
-CLI_JOBS = {"cache_eviction": ("cache_eviction", "upgrade")}
+CLI_JOBS = {"cache_eviction": ("cross_product", "cache_eviction", "upgrade")}
 SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
@@ -422,7 +423,9 @@ def validate_test_coverage(root: Path, ci_workflow: str) -> None:
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
     host_block = jobs.get("host", "")
     host_suites = sorted(p.stem for p in (root / "crates/host/tests").glob("*.rs"))
-    unrun_host = [s for s in host_suites if not re.search(rf"--test\s+{re.escape(s)}\b", host_block)]
+    runs = [line for line in re.findall(r"^ +(cargo test .+)$", host_block, re.M) if "--no-run" not in line]
+    unrun_host = [s for s in host_suites
+                  if not any(re.search(rf"--test\s+{re.escape(s)}\b", run) for run in runs)]
     if unrun_host:
         fail(f"crates/host/tests suites not run by ci.yml host job: {', '.join(unrun_host)}")
 
@@ -521,15 +524,16 @@ def linux_matrix(include_soundness=False, soundness_only=False, ids=""):
             shard = f"{k}/{CLI_SHARDS}"
             parts.append({"name": f"cli {shard}", "part": "cli", "shard": shard,
                           "cache": "", "save": False})
-        for suite, n in SHARDED.items():
-            for k in range(1, n + 1):
-                parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
-                              "cache": "", "save": False})
         parts.append({"name": "xtask", "part": "xtask", "shard": "",
                       "cache": "xtask", "save": True})
+        shards_of = {suite: [{"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
+                              "cache": "", "save": False} for k in range(1, n + 1)]
+                     for suite, n in SHARDED.items()}
+        parts += shards_of["check"]
         for suite in sorted(CLI_JOBS):
             parts.append({"name": suite, "part": suite, "shard": "",
                           "cache": "", "save": False})
+        parts += shards_of["tlc"]
     if include_soundness or soundness_only:
         selected = audit_selection(ids)
         for suite, n in RELEASE_ONLY_SHARDED.items():
@@ -623,7 +627,7 @@ def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
     """The suites outside the sharded ones that compare with the rustc backend"""
     suites = sorted(target.suite for target in workspace.gated_by(TEST_RUSTC)
                     if target.package == CLI and target.suite
-                    and target.suite not in {*ALL_SHARDED, *GPU_ONLY_SUITES})
+                    and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
     return shards(suites, RUSTC_SHARDS["rustc-cli"], load_timings("rustc-cli"))
 
 
@@ -1111,8 +1115,6 @@ def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
         return [name for name in names if "metal" not in name and "real_rustc" not in name]
-    if part == "cross_product":
-        return [name for name in names if not name.endswith(RUSTC_CELL)]
     if part == "rustc-cross_product":
         return [name for name in names if not name.endswith(OTHER_CELLS)]
     return names
@@ -1635,6 +1637,8 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
                                                  "--include-untracked"))
     if base and any(p.endswith((".rs", "Cargo.toml")) or p.startswith(KEPT_TESTS_DATA) for p in paths):
         yield Check("kept-tests", "xtask/", (*xtask_cmd, "verify", "kept-tests", "check", "--base", base))
+    if any(p.startswith(INVENTORY_DATA) for p in paths):
+        yield Check("release-inventory", "xtask/", (*xtask_cmd, "verify", "release-inventory"))
     targets: dict[CargoTarget, list[Path]] = {}
     for name in sorted(paths):
         path = Path(name)

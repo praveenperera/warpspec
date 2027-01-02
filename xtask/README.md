@@ -761,14 +761,19 @@ The record uses schema 4. It contains `version` without a leading v, `commit_sha
 `passed`, `failed` and `status`. `engines` is always `["interp", "jit", "rustc"]`. The collector sets
 `WARPSPEC_TEST_RUSTC=1` for the tests, and a shard without all three does not parse. Every shard must pass with zero failures. The verifier checks counts
 and SHA-256 digests of sorted test names (one per line with a final newline) for a
-single platform. When the test list changes, refresh the reference on each
-affected platform. This command retains the other platform's audit results.
-Linux CI compares the reference with the native test lists.
+single platform. When the test list changes, refresh the reference:
 
 ```bash
-cargo xtask release-evidence . --inventory > inventory.tmp &&
-  mv inventory.tmp results/release-inventory.json
+cargo xtask verify release-inventory --write
 ```
+
+This reads the tests of both platforms from the sources, with the lister of `kept-tests`, and builds
+none of them. Without `--write` it compares the two lists and names what differs. CI does that on
+every pull request, and `just fast-check` does when a test changes.
+
+The lists the built tests print decide. On Linux, CI compares the reference with them too.
+`cargo xtask release-evidence . --inventory` prints the reference with the lists of the platform it
+runs on. No CI job does this on macOS.
 
 The verifier checks `summaries.candidate` against the release SHA. It applies these
 rules to the other summary fields.

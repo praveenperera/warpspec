@@ -24,7 +24,9 @@ staged, unstaged and untracked files. `--paths` replaces the selection for a
 focused run. Preflight checks workflow dependencies, timings and test exclusions.
 Architecture and internal-ID checks always apply. A changed Rust file, manifest or
 table of recorded answers runs `cargo xtask verify kept-tests`, which compares the last
-commit with `--base` and fails on a deleted, disabled or weakened test. Changes under
+commit with `--base` and fails on a deleted, disabled or weakened test. A change under
+`tests/` runs `cargo xtask verify release-inventory`, which fails when
+`results/release-inventory.json` does not name the release audits' tests. Changes under
 `scripts/` run the Python suite. Changed workflows run actionlint. Rust changes select Clippy
 and tests for the owning Cargo target. Generator and interpreter edits select
 pipeline or evaluation regressions. Edits to an audit module select that module,
@@ -56,10 +58,10 @@ does not exist.
 
 | Check | Jobs | On a focused pull request it runs when | Why it can wait | Where it runs instead |
 | --- | --- | --- | --- | --- |
-| Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `cross_product` 1 of 1, `tlc` 1 of 2, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
-| The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4, `tlc` 2 of 2 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
+| Linux test jobs | `cache_eviction`, `check` 1 of 3, `cli` 1 of 4, `crates`, `crates-gen`, `crates-lir`, `tlc` 1 of 1, `xtask` | The crate graph or a file the tests name connects the change to the job | The change cannot fail them | `ci.yml` `tests`, `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
+| The other CLI shards | `check` 2–3 of 3, `cli` 2–4 of 4 | The shard holds a changed suite, or a changed file that its suite names | Shard 1 stands for the rest when a change only links into the command | `ci.yml` `tests-prebuilt`: `full-ci` label or push to `master` |
 | macOS suites | `cli` 1–2 of 2, `generator`, `metal` | `core` for code that differs by system or a changed core suite, with only the unit tests of the generator; `metal` for the Metal crate | Linux runs the same tests, except for Metal | `ci.yml` `macos`: `full-ci` label or push to `master` |
-| Windows suites | `cli` 1–3 of 3, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
+| Windows suites | `cli` 1–2 of 2, `generator` | `core` for code that differs by system or a changed core suite | Linux runs the same tests | `ci.yml` `windows`: `full-ci` label or push to `master` |
 | Standalone host and installed action | `action`, `host` | The change reaches the host crate, or what the action installs and checks | The change cannot fail them | `ci.yml` `action`, `ci.yml` `host`: `full-ci` label or push to `master` |
 | `rustc` comparison | `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1 | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
@@ -152,6 +154,7 @@ libtest threads the jobs used and a pattern for their names:
 ```sh
 python3 scripts/ci_timings.py RUN
 python3 scripts/ci_timings.py RUN check 1 'test \(check .*'
+python3 scripts/ci_timings.py RUN windows-cli 1 'windows \(cli .*'
 ```
 
 On a pull request, `failed-last` first runs the Linux tests that failed in the

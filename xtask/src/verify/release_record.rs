@@ -49,9 +49,12 @@ struct TestInventory {
 
 #[derive(Serialize, Deserialize)]
 struct PlatformAudits {
-    macos: [AuditTests; AUDIT_SHARDS as usize],
-    linux: [AuditTests; AUDIT_SHARDS as usize],
+    macos: Audit,
+    linux: Audit,
 }
+
+/// The tests of each audit shard
+type Audit = [AuditTests; AUDIT_SHARDS as usize];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,7 +63,7 @@ pub(crate) enum Platform {
     Linux,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct AuditTests {
     passed: u64,
     tests_sha256: Sha256Digest,

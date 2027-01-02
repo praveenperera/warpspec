@@ -61,7 +61,7 @@ cargo xtask audit-shards --all --workers 60 --test-timeout-secs 900 --json-out "
 
 Check that `checkout.commit_sha` matches the candidate, `checkout.dirty` and `prebuilt` are false, and all reports agree on `total_tests` and `test_list_sha256`. Save each object in `soundness_audit.shards` as `$inputs/audit-<index>.json`, using indices 1 through 18 exactly once. The collector reads those individual files.
 
-The verifier checks each shard against the platform’s list in `results/release-inventory.json`. After adding, renaming or removing a test, [refresh the list](../xtask/README.md#release-records) on each affected platform before collecting results.
+The verifier checks each shard against the platform’s list in `results/release-inventory.json`. After adding, renaming or removing a test, [refresh the list](../xtask/README.md#release-records) before collecting results.
 
 ### Compare with earlier releases
 

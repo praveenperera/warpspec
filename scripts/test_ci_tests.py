@@ -138,6 +138,10 @@ class FastLocal(unittest.TestCase):
         for path in ("src/main.rs", "crates/gen/Cargo.toml", "results/tlc-suite/baseline.tsv"):
             self.assertIn("kept-tests", [c.name for c in ci.impact({path}, base="origin/master")])
         self.assertNotIn("kept-tests", [c.name for c in ci.impact({"docs/cli.md"}, base="origin/master")])
+        for path in ("tests/soundness_audit/exit_codes.rs", "results/release-inventory.json",
+                     "scripts/ci_test_timings.json"):
+            self.assertIn(("verify", "release-inventory"), [c.command[-2:] for c in ci.impact({path})])
+        self.assertNotIn("release-inventory", [c.name for c in ci.impact({"src/main.rs"})])
         model_abi_cmds = [c.command for c in quick if c.name == "test" and "model_abi" in c.owner]
         self.assertEqual(len(model_abi_cmds), 1)
         self.assertIn("dynamic,lean", model_abi_cmds[0])
@@ -245,6 +249,44 @@ class FastLocal(unittest.TestCase):
             self.assertTrue(result.stdout.endswith("last\n"))
             self.assertEqual(step("set +e\ntrue\necho last").returncode, 0)
             self.assertNotIn("last", step("false\necho last").stdout)
+
+    def test_only_auto_runs_beside_spill_and_every_host_suite_reports(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        report = workflow.split("  REPORT_CHECK: |\n")[1].split("\n\n")[0]
+        step = workflow.split("if: matrix.part == 'suites'\n")[1].split("run: |\n")[1].split("\n\n")[0]
+        for broken in ("", "spill", "auto", "chaos"):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
+                cargo = Path(tmp) / "cargo"
+                # spill and auto wait for each other to start, and spill ends last
+                cargo.write_text(f"""#!/bin/sh
+case "$*" in *--no-run*) exit 0;; esac
+echo "ran $*"
+meet() {{
+  touch "{tmp}/$1"
+  for _ in $(seq 100); do [ -e "{tmp}/$2" ] && return; sleep 0.05; done
+  echo "$1 ran without $2"
+}}
+case "$*" in
+  *"--test spill"*) meet spill auto; sleep 0.2; touch "{tmp}/ended";;
+  *"--test auto"*) meet auto spill;;
+  *) [ -e "{tmp}/ended" ] || echo "ran beside spill";;
+esac
+case "$*" in *"--test {broken or "none"}"*) exit 101;; esac
+""")
+                cargo.chmod(0o755)
+                env = dict(os.environ, GITHUB_JOB="host", RUNNER_TEMP=tmp, GITHUB_ENV=f"{tmp}/env",
+                           GITHUB_STEP_SUMMARY=f"{tmp}/summary", PATH=f"{tmp}:{os.environ['PATH']}")
+                result = subprocess.run(["bash", "-ec", f"{report}\n{step}"], env=env,
+                                        capture_output=True, text=True)
+                ran = [line for line in result.stdout.splitlines() if line.startswith("ran ")]
+                self.assertEqual(sorted(suite for line in ran for suite in re.findall(r"--test (\w+)", line)),
+                                 sorted(p.stem for p in (ci.ROOT / "crates/host/tests").glob("*.rs")
+                                        if p.stem != "model_abi"))
+                self.assertNotRegex(result.stdout, "ran without|ran beside")
+                self.assertEqual(result.returncode != 0, bool(broken), result.stderr)
+                errors = [line for line in result.stdout.splitlines() if line.startswith("::error::")]
+                self.assertEqual(len(errors), 1 if broken else 0)
+                self.assertTrue(all(f"--test {broken}" in line for line in errors), errors)
 
     def test_a_step_that_hides_a_failure_is_refused(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
@@ -610,10 +652,13 @@ class Preflight(unittest.TestCase):
     def test_validate_test_coverage_rejects_unrun_host_suite(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         ci.validate_test_coverage(ci.ROOT, workflow)
-        broken = workflow.replace("--test spill ", "")
-        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            ci.validate_test_coverage(ci.ROOT, broken)
-        self.assertIn("spill", err.getvalue())
+        for suite, ran in (("spill", "--test spill >"), ("model_abi", "dynamic,lean,sweep --test model_abi")):
+            # clippy and the build still name the suite
+            self.assertEqual(workflow.count(ran), 1)
+            broken = workflow.replace(ran, ran.replace(f"--test {suite}", ""))
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ci.validate_test_coverage(ci.ROOT, broken)
+            self.assertIn(suite, err.getvalue())
 
     def test_audit_skip_policy_includes_nested_modules_and_conditional_attributes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1250,7 +1295,7 @@ class JobShards(unittest.TestCase):
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
                          ["crates-gen", "crates-lir", "crates", *["cli"] * 4,
-                          *["check"] * 3, *["tlc"] * 2, "cross_product", "xtask", "cache_eviction"])
+                          "xtask", *["check"] * 3, "cache_eviction", "tlc"])
         cli = [job for job in jobs if job["part"] == "cli"]
         self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
         # those that restore no cache build nothing
@@ -1271,9 +1316,9 @@ class JobShards(unittest.TestCase):
             cargo.reset_mock()
             ci.main(["run", "cache_eviction"])
             calls = cargo.call_args_list
-            self.assertEqual([c.args[6] for c in calls], ["cache_eviction", "upgrade"])
-            self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
-            self.assertIn("--test-threads=1", calls[0].args)
+            self.assertEqual([c.args[6] for c in calls], ["cross_product", "cache_eviction", "upgrade"])
+            self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 3)
+            self.assertEqual(["--test-threads=1" in c.args for c in calls], [False, True, False])
 
     def test_cli_shards_run_every_other_suite_once(self):
         elsewhere = {"check", "tlc", "soundness_audit", "cache_eviction", "upgrade",
@@ -1414,8 +1459,8 @@ class JobShards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             variables = Path(tmp) / "env"
             for system, part, shard, broken, kept in [
-                    ("windows", "cli", "1/3", lambda args: False, True),
-                    ("windows", "cli", "3/3", lambda args: "--no-run" not in args, True),
+                    ("windows", "cli", "1/2", lambda args: False, True),
+                    ("windows", "cli", "2/2", lambda args: "--no-run" not in args, True),
                     ("macos", "generator", None, lambda args: "--no-run" in args, False)]:
                 variables.write_text("")
                 with patch.dict(os.environ, GITHUB_ENV=str(variables)):
@@ -1505,24 +1550,16 @@ class JobShards(unittest.TestCase):
         source = (ci.ROOT / "tests/cross_product.rs").read_text()
         cells = re.findall(r'^    (\w+): &\w+, (?:"(\w+)"|AUTO_COLD);$', source, re.M)
         self.assertEqual(len(cells), 12)
-        self.assertEqual({name for name, _ in cells if name.endswith(ci.RUSTC_CELL)},
-                         {name for name, backend in cells if backend == "rustc"})
+        rustc = [name for name, backend in cells if backend == "rustc"]
         others = re.findall(r"^ *#\[test\]\n *fn (\w+)\(", source, re.M)
         self.assertIn("four_workers_keep_the_recorded_first_failure", others)
         names = [*(name for name, _ in cells), *others, "a_new_test"]
         tests = binary("cross_product", names)
-        ran = {}
         with patch.object(ci, "listed", return_value=tests), patch.dict(os.environ), \
                 patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
-            for part in ("cross_product", "rustc-cross_product"):
-                ci.main(["run", part, "1/1"])
-                ran[part] = run.call_args.args[1]
-        self.assertCountEqual(ran["rustc-cross_product"],
-                              ["interned_on_rustc", "nullable_on_rustc", "packed_on_rustc",
-                               "sparse_on_rustc", *others, "a_new_test"])
-        self.assertCountEqual(ran["cross_product"],
-                              [*(name for name, backend in cells if backend != "rustc"),
-                               *others, "a_new_test"])
+            ci.main(["run", "rustc-cross_product", "1/1"])
+        self.assertEqual(len(rustc), 4)
+        self.assertCountEqual(run.call_args.args[1], [*rustc, *others, "a_new_test"])
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
         for args in [[], ["bad"], ["0/3"], ["4/3"], ["1/6"], ["1/3", "--", "filter"],
@@ -1746,8 +1783,8 @@ class TimingWeightedShards(unittest.TestCase):
                      for name in ("ci.yml", "soundness-audit.yml")]
         unpacks = [shlex.split(line) for text in workflows for line in text.splitlines()
                    if "tar -I" in line]
-        self.assertEqual(len(unpacks), sum(text.count("uses: actions/download-artifact")
-                                           - text.count("pattern: audit-result-") for text in workflows))
+        downloads = re.compile(r"uses: actions/download-artifact.*\n +with:\n +name: (?:linux|audit)-test-bins\n")
+        self.assertEqual(len(unpacks), sum(len(downloads.findall(text)) for text in workflows))
         suites = {"alias", "check"}
         with tempfile.TemporaryDirectory() as tmp:
             root, archive = Path(tmp) / "repo", Path(tmp) / "linux-test-bins.tar.zst"
@@ -1778,6 +1815,31 @@ class TimingWeightedShards(unittest.TestCase):
                 for rel in (manifest["warpspec"], *manifest["suites"].values()):
                     ran = subprocess.run([checkout / rel], capture_output=True, text=True, check=True)
                     self.assertEqual(ran.stdout, f"{Path(rel).name}\n")
+
+    def test_the_inventory_step_takes_only_an_xtask_of_its_own_commit(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        step = workflow.split("- name: Check the Linux release inventory\n", 1)[1].split("      - name:", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root, kept = Path(tmp) / "repo", Path(tmp) / "xtask-bin"
+            (root / "results").mkdir(parents=True)
+            kept.mkdir()
+            (root / "results/release-inventory.json").write_text("the list\n")
+            git = ("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(root))
+            for args in (("init", "-q"), ("add", "."), ("commit", "-qm", "one")):
+                subprocess.run([*git, *args], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout
+
+            def outcome(commit, listed):
+                (kept / "commit").write_text(commit)
+                (kept / "xtask").write_text(f"#!/bin/sh\necho \"{listed}\"\n")
+                (kept / "xtask").chmod(0o644)
+                return subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
+                                      env=os.environ | {"RUNNER_TEMP": tmp}).returncode
+
+            self.assertEqual(outcome(head, "the list"), 0)
+            self.assertEqual(outcome("b" * 40 + "\n", "the list"), 1)
+            self.assertEqual(outcome(head, "another list"), 1)
 
     def test_prebuilt_manifest_bypasses_cargo_build_and_profile_forwards(self):
         with tempfile.TemporaryDirectory() as tmp:

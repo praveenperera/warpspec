@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     audit_shards::{self, Shard},
     util::{self, Waited},
+    verify::kept_tests::listing::Listing,
 };
 use color_eyre::eyre::{Report, ensure, eyre};
 use serde::de::DeserializeOwned;
@@ -173,8 +174,10 @@ impl Suites {
     }
 }
 
+const INVENTORY: &str = "results/release-inventory.json";
+
 fn inventory(root: &Path) -> Result<TestInventory> {
-    let mut inv: TestInventory = read(&root.join("results/release-inventory.json"))?;
+    let mut inv: TestInventory = read(&root.join(INVENTORY))?;
     let head = git(root, &["rev-parse", "HEAD"])?
         .parse()
         .map_err(Report::msg)?;
@@ -185,14 +188,99 @@ fn inventory(root: &Path) -> Result<TestInventory> {
         .collect();
     let text = suites.list(root, "soundness_audit")?;
     let names = audit_shards::listed(&text)?;
-    let current = match platform()? {
-        Platform::Linux => &mut inv.audits.linux,
-        Platform::Macos => &mut inv.audits.macos,
-    };
-    for (i, slot) in current.iter_mut().enumerate() {
-        *slot = inventory_of(&selected(&names, u32::try_from(i + 1)?))?;
-    }
+    *inv.audits.on(platform()?) = audit_of(&names)?;
     Ok(inv)
+}
+
+impl PlatformAudits {
+    fn on(&mut self, platform: Platform) -> &mut Audit {
+        match platform {
+            Platform::Linux => &mut self.linux,
+            Platform::Macos => &mut self.macos,
+        }
+    }
+}
+
+fn audit_of(names: &[&str]) -> Result<Audit> {
+    let shards = (1..=AUDIT_SHARDS)
+        .map(|index| inventory_of(&selected(names, index)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(shards
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one list for each shard")))
+}
+
+/// The inventory of the checkout's sources on both platforms, which takes no build. The lists the
+/// test binaries print still decide: `release-evidence --inventory` reads those
+fn inventory_from_source(root: &Path) -> Result<TestInventory> {
+    let listing = Listing::of_checkout(root, &["cross_product", "soundness_audit"])?;
+    let audit = |platform| {
+        let names = listing.names("soundness_audit", platform)?;
+        audit_of(&names.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let cross_product = listing.names("cross_product", Platform::Linux)?;
+    ensure!(
+        cross_product == listing.names("cross_product", Platform::Macos)?,
+        "{INVENTORY} holds one cross_product list, and its tests differ by platform"
+    );
+    Ok(TestInventory {
+        cross_product,
+        audits: PlatformAudits {
+            macos: audit(Platform::Macos)?,
+            linux: audit(Platform::Linux)?,
+        },
+    })
+}
+
+/// Where the tracked inventory differs from the sources, one line each
+fn stale(tracked: &TestInventory, source: &TestInventory) -> Vec<String> {
+    let missing = |from: &[String], than: &[String], what: &str| -> Vec<String> {
+        (from.iter().filter(|name| !than.contains(name)))
+            .map(|name| format!("cross_product::{name} {what}"))
+            .collect()
+    };
+    let (old, new) = (&tracked.cross_product, &source.cross_product);
+    let mut found = missing(new, old, "is not in the inventory");
+    found.extend(missing(old, new, "is not in the source"));
+    if found.is_empty() && old != new {
+        found.push("the cross_product tests are not in order".to_owned());
+    }
+    let count = |audit: &Audit| audit.iter().map(|shard| shard.passed).sum::<u64>();
+    for (platform, old, new) in [
+        ("Linux", &tracked.audits.linux, &source.audits.linux),
+        ("macOS", &tracked.audits.macos, &source.audits.macos),
+    ] {
+        if old != new {
+            let (old, new) = (count(old), count(new));
+            found.push(if old == new {
+                format!("soundness_audit on {platform}: {new} tests, with other names or shards")
+            } else {
+                format!("soundness_audit on {platform}: {new} tests, and {old} in the inventory")
+            });
+        }
+    }
+    found
+}
+
+/// Compares the tracked inventory with the checkout's sources, or writes it from them
+pub(crate) fn check_inventory(root: &Path, write: bool) -> Result<bool> {
+    let source = inventory_from_source(root)?;
+    let path = root.join(INVENTORY);
+    if write {
+        fs::write(&path, serde_json::to_string_pretty(&source)? + "\n")?;
+        println!("wrote {INVENTORY}");
+        return Ok(true);
+    }
+    let found = stale(&read(&path)?, &source);
+    if found.is_empty() {
+        println!("{INVENTORY} names the tests of the sources");
+        return Ok(true);
+    }
+    for line in &found {
+        println!("{line}");
+    }
+    println!("{INVENTORY} is stale: cargo xtask verify release-inventory --write");
+    Ok(false)
 }
 
 fn selected<'a>(names: &'a [&'a str], index: u32) -> Vec<&'a str> {
@@ -1011,6 +1099,10 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod inventory_tests;
 
 #[cfg(test)]
 mod tests {

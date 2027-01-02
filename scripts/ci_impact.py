@@ -38,7 +38,7 @@ UNTESTED = {
     ".github/workflows/": "the workflow's own trigger runs it and preflight validates it",
     ".gitattributes": "release.yml packages with it",
     ".gitignore": "ignored files never reach a checkout",
-    "LICENSE": "legal text, which package-check in lint requires",
+    "LICENSE": "legal text, which package-check in quick-gate requires",
     "assets/": "images the README shows",
     "clippy.toml": "lint runs clippy on every pull request",
     "docs/": "documentation",
