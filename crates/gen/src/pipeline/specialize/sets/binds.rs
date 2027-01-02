@@ -227,6 +227,29 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<BoundWalk>> {
+        self.walked_domains(binds, env, st, false, id)
+    }
+
+    /// [`Self::bind_domains`] of a quantifier that tests its members, which also walks an
+    /// interval too long to unroll that a name stands for
+    pub(in crate::pipeline::specialize) fn quantified_domains(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Vec<BoundWalk>> {
+        self.walked_domains(binds, env, st, true, id)
+    }
+
+    fn walked_domains(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        named: bool,
+        id: Option<ExprId>,
+    ) -> R<Vec<BoundWalk>> {
         self.binds_tuples(st, binds, env)?;
         let mut domains: Vec<BoundWalk> = Vec::with_capacity(binds.len());
         for b in binds {
@@ -248,6 +271,10 @@ impl<'a> Spec<'a> {
                     Some(Factored::Listed(set)) => BoundWalk::Each(Domain::Set(set)),
                     // TLC sorts a domain before it takes its first member
                     Some(Factored::Unsorted { .. }) | None => {
+                        if named && let Some(domain) = self.wide_domain(&b.set, env, st)? {
+                            domains.push(BoundWalk::Each(domain));
+                            continue;
+                        }
                         let set = self.domain_set(&b.set, env, st, Demand::Sorted, id)?;
                         BoundWalk::Each(Domain::Set(set))
                     }

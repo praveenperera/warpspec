@@ -67,13 +67,16 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn settled_subset_of(
+    pub(super) fn settled_subset_of(
         &mut self,
         (left, env): (&'a Expr, &Env<'a>),
         (right, right_env): (&'a Expr, &Env<'a>),
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        if let Some(inside) = self.wide_subset_of((left, env), (right, right_env), st, id)? {
+            return Ok(inside);
+        }
         let left_val = match self.or_declined(|s| s.listed(left, env, st))? {
             Some(v) => v,
             None => {
@@ -186,7 +189,7 @@ impl<'a> Spec<'a> {
 
     /// What `walk` makes of the set `target` chooses. TLC chose it before the walk, so each choice
     /// has a walk of its own, which may fail in every order where that of another does not
-    fn each_choice(
+    pub(super) fn each_choice(
         &mut self,
         target: &SetVal<'a>,
         walk: &dyn Fn(&mut Self, &SetVal<'a>) -> R<CoreVal>,
@@ -277,7 +280,7 @@ impl<'a> Spec<'a> {
     }
 
     /// What the syntax tells of the value of `e`, or of its members, which come `from` it
-    fn tested_from(
+    pub(super) fn tested_from(
         &self,
         e: &'a Expr,
         env: &Env<'a>,
@@ -416,6 +419,9 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
+        if let Some(inside) = self.wide_member_of(x, s, env, st)? {
+            return Ok(inside);
+        }
         let xv = match self.or_declined(|s| s.value(x, env, st))? {
             Some(xv) => xv,
             None if self.converts_candidate(s, env, st)? => {

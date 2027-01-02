@@ -25,6 +25,12 @@ use crate::pipeline::core_ir::{
     Action, Collect, CoreBinOp, CoreVal, Domain, FoldSource, IterPlan, LoopPlan, Sort, TempId,
 };
 
+/// The most members of an interval evaluated at compile time through one shared body
+const SHARED_WALK: usize = 1 << 23;
+
+/// The most members of an interval specialized one at a time
+const SEPARATE_WALK: usize = 1 << 14;
+
 /// What the rows of a known set have for an answer
 pub(in crate::pipeline::specialize) enum Rows<T> {
     /// What each kept row gives, in order, the row whose evaluation fails last
@@ -73,6 +79,35 @@ impl<'a> Spec<'a> {
             id,
         )?;
         self.separate_rows(of, rows, most)
+    }
+
+    /// What the integers from `lo` to `hi` give under `of`, up to `most` kept. [`Rows::Runtime`]
+    /// where the first [`SHARED_WALK`] of them, or [`SEPARATE_WALK`] where each is walked on its
+    /// own, do not settle it
+    pub(super) fn interval_rows(
+        &mut self,
+        of: &RowBody<'_, 'a>,
+        (lo, hi): (i32, i32),
+        most: usize,
+    ) -> R<Rows<CanonValue>> {
+        let tree = self.tree;
+        let n = usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(0);
+        let rows = |walked| (lo..=hi).take(walked).map(|i| vec![tree.int(i)]);
+        let (rows, walked) =
+            match self.shared_rows(of, &[Sort::Int], rows(SHARED_WALK).map(Ok), most)? {
+                Rows::Runtime => (
+                    self.separate_rows(of, rows(SEPARATE_WALK), most)?,
+                    SEPARATE_WALK,
+                ),
+                known @ Rows::Known { .. } => (known, SHARED_WALK),
+            };
+        Ok(match rows {
+            Rows::Known {
+                kept,
+                failing: None,
+            } if n > walked && kept.len() < most => Rows::Runtime,
+            rows @ (Rows::Known { .. } | Rows::Runtime) => rows,
+        })
     }
 
     /// What the members `listed`, repeats included, give under `of`

@@ -127,6 +127,60 @@ impl<'a> Spec<'a> {
         )
     }
 
+    /// The most members `lo..hi` may have, none where no stored form bounds its ends
+    pub(in crate::pipeline::specialize) fn interval_most(
+        &mut self,
+        lo: &CoreVal,
+        hi: &CoreVal,
+    ) -> Option<u64> {
+        let (least, most) = (self.range_of(lo).lo?, self.range_of(hi).hi?);
+        u64::try_from(most.saturating_sub(least).saturating_add(1).max(0)).ok()
+    }
+
+    /// How many members `lo..hi` has, as `IntervalValue.size` counts them. A run whose interval
+    /// has more than 32 bits count stops
+    pub(in crate::pipeline::specialize) fn interval_size(
+        &mut self,
+        lo: &CoreVal,
+        hi: &CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let (Some(l), Some(h)) = (static_int(lo), static_int(hi)) {
+            let n = (i64::from(h) - i64::from(l) + 1).max(0);
+            return match i32::try_from(n) {
+                Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
+                Err(_) => super::super::too_large("an interval", usize::try_from(n).ok(), id),
+            };
+        }
+        let fits = (self.interval_most(lo, hi)).is_some_and(|n| i32::try_from(n).is_ok());
+        let empty = self.compare(CoreBinOp::Gt, lo.clone(), hi.clone(), id)?;
+        self.cond(
+            empty,
+            |s| s.int(0),
+            |s| {
+                let apart = s.bind(
+                    CoreExpr::Binary(CoreBinOp::Sub, hi.clone(), lo.clone()),
+                    Sort::Int,
+                );
+                if !fits {
+                    let most = CoreVal::Static(s.tree.int(i32::MAX));
+                    let counted = s.bind(
+                        CoreExpr::Binary(CoreBinOp::Lt, apart.clone(), most),
+                        Sort::Bool,
+                    );
+                    s.trap_unless(
+                        counted,
+                        TrapReason::Capacity,
+                        "an interval of more members than 32 bits count",
+                        id,
+                    )?;
+                }
+                let one = s.int(1)?;
+                Ok(s.bind(CoreExpr::Binary(CoreBinOp::Add, apart, one), Sort::Int))
+            },
+        )
+    }
+
     /// The set of the integers from `lo` to `hi`
     pub(in crate::pipeline::specialize) fn span(
         &mut self,

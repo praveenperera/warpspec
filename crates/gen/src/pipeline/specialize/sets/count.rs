@@ -119,7 +119,12 @@ impl<'a> Spec<'a> {
             size => size?,
         };
         let failed = match size {
-            None => return self.uncounted_choice(set, env, st, call),
+            None => {
+                return match self.wide_count(set, env, st, id)? {
+                    Some(count) => Ok(Some(count)),
+                    None => self.uncounted_choice(set, env, st, call),
+                };
+            }
             Some(Size::Members(n)) => {
                 return match i32::try_from(n) {
                     Ok(n) => Ok(Some(CoreVal::Static(self.tree.int(n)))),

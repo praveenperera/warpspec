@@ -16,7 +16,7 @@ use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldSource, Sort, Stmt,
 };
 
-pub(super) const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
+pub(in crate::pipeline::specialize) const CHOOSE_NONE: &str = "Attempted to compute the value of an expression of form CHOOSE x \\in S: P, \
                            but no element of S satisfied P";
 
 /// How many contexts bounds over the static `sets` have
@@ -54,7 +54,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        let domains = match self.or_declined(|s| s.bind_domains(binds, env, st, id))? {
+        let domains = match self.or_declined(|s| s.quantified_domains(binds, env, st, id))? {
             Some(domains) => domains,
             None => {
                 if let Some((_, at)) = self.lone_member(binds, env, st)? {
@@ -211,6 +211,9 @@ impl<'a> Spec<'a> {
         }
         if let Some(chosen) = self.first_subset(b, body, env, st)? {
             return Ok(CoreVal::Static(chosen));
+        }
+        if let Some(chosen) = self.wide_choice_of(b, body, env, st, id)? {
+            return Ok(chosen);
         }
         // CHOOSE requests normalized enumeration. Unlike direct assignment it
         // forces a lazy product (or its filtered output) before the first test.

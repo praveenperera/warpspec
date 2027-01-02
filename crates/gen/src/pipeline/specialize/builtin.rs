@@ -139,6 +139,9 @@ impl<'a> Spec<'a> {
         // lists in an order of its own, walks the left set's members one at a time in TLC's order through
         // the single SetForm owner
         if let (B::Subseteq, [left, right]) = (b, args) {
+            if let Some(inside) = self.wide_subset_of((left, env), (right, env), st, id)? {
+                return Ok(inside);
+            }
             let right_class = self.form(st, right, env);
             if right_class.reduces() != Some(true)
                 || right_class == SetClass::Interval

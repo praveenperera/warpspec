@@ -217,6 +217,9 @@ impl<'a> Spec<'a> {
             let item = self.comparison_value(b, env, st, Demand::Value)?;
             return self.compare_value(item, x, id);
         }
+        if let Some(equal) = self.wide_equal((a, env), (b, env), st, id)? {
+            return Ok(equal);
+        }
         if let Some(equal) = self.equal_by_parts([a, b], env, st, id)? {
             return Ok(equal);
         }
@@ -726,6 +729,9 @@ impl<'a> Spec<'a> {
         // where all of those are equal
         let (tested, pairs, rest) = match (a, b) {
             (LazyParts::Subset(a), LazyParts::Subset(b)) => {
+                if let Some(equal) = self.wide_equal((a.0, &a.1), (b.0, &b.1), st, id)? {
+                    return Ok(Some(equal));
+                }
                 let [x, y] = [self.lazy_part(a, st)?, self.lazy_part(b, st)?];
                 self.compared(&sorts::of(&x.0), &sorts::of(&y.0), id, |_| false)?;
                 return self.equal_parts([x, y], st, id).map(Some);

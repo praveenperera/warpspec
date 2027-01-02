@@ -34,6 +34,7 @@ mod members;
 mod stream;
 mod structure;
 mod walk;
+mod wide;
 
 use std::cmp::Ordering;
 use std::rc::Rc;

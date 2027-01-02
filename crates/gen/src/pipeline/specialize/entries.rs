@@ -1363,6 +1363,13 @@ impl<'a> Spec<'a> {
             SetOp::Difference => self.opened((left, left_env), st, d, id)?,
         };
         let (eager, lazy) = Narrowing::eager_and_lazy(op, d);
+        if let Some(kept) = self.wide_narrowed(op, (left, left_env), (right, right_env), st, id)? {
+            return Ok(Evaluated::new(kept, RawEntries::Distinct).reducible(true));
+        }
+        if op != SetOp::Union && self.wide_target((left, left_env), (right, right_env), st)? {
+            let a = self.operand(left, left_env, st)?;
+            return self.narrow_by_set(a, (right, right_env), (left, left_env, st), eager, id);
+        }
         if op == SetOp::Intersect
             && (reduces[1] || d.tests_empty())
             && (ca == Some(false) || self.may_stay_lazy(left, left_env, st)?)

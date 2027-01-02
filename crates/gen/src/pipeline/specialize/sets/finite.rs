@@ -163,6 +163,9 @@ impl<'a> Spec<'a> {
             });
             return finite.map(Some);
         }
+        if self.wide_finite(set, env, st)? {
+            return Ok(Some(self.bool(true)));
+        }
         let form = self.inspected(set, env, st);
         let told = self.probe(|s| {
             let told = s.finite(&form, st)?;
