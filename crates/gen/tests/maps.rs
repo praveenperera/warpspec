@@ -392,12 +392,7 @@ Inv == {inv}"#
     varying("VaryingBool", "m # (d = {})").compiles(invariant_error("Inv"), (1, 1, 1));
     Case::new(
         "UnionOfRecords",
-        r#"EXTENDS Naturals
-VARIABLE m
-Msg == [t : {"a"}] \cup [t : {"b"}, q : Nat]
-Init == m = [t |-> "a"]
-Next == m' = IF m.t = "a" THEN [t |-> "b", q |-> 2] ELSE [t |-> "a"]
-TypeOK == m \in Msg"#,
+        "EXTENDS Naturals\nVARIABLE m\nMsg == [t : {\"a\"}] \\cup [t : {\"b\"}, q : Nat]\nInit == m = [t |-> \"a\"]\nNext == m' = IF m.t = \"a\" THEN [t |-> \"b\", q |-> 2] ELSE [t |-> \"a\"]\nTypeOK == m \\in Msg",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
     .compiles(End::Pass, (2, 3, 2));
@@ -508,11 +503,7 @@ Sym == Permutations(P)",
 fn union_with_infinite_set_infers_variable_from_init() {
     Case::new(
         "UnionInt",
-        r#"EXTENDS Integers
-VARIABLE b
-Init == b = [i \in 1..2 |-> "none"]
-Next == b' = [b EXCEPT ![1] = "none"]
-TypeOK == b \in [1..2 -> {"none"} \cup Int]"#,
+        "EXTENDS Integers\nVARIABLE b\nInit == b = [i \\in 1..2 |-> \"none\"]\nNext == b' = [b EXCEPT ![1] = \"none\"]\nTypeOK == b \\in [1..2 -> {\"none\"} \\cup Int]",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
     .compiles(End::Pass, (1, 2, 1));

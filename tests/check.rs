@@ -16880,14 +16880,17 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spec = dir.path().join("SparseWiden.tla");
     let cfg = dir.path().join("SparseWiden.cfg");
-    std::fs::write(
-        &spec,
-        "---- MODULE SparseWiden ----\nEXTENDS Naturals\nVARIABLES dst, src\n\
-         Init ==\n    /\\ dst \\in {{[a |-> 0], [b |-> x]} : x \\in 0..300}\n\
-             /\\ src \\in {{[a |-> x]} : x \\in 0..300}\n\
-         Next ==\n    /\\ dst' = dst \\cup src\n    /\\ src' = src\n====\n",
-    )
-    .expect("write spec");
+    let body = r#"
+EXTENDS Naturals
+VARIABLES dst, src
+Init ==
+    /\ dst \in {{[a |-> 0], [b |-> x]} : x \in 0..300}
+    /\ src \in {{[a |-> x]} : x \in 0..300}
+Next ==
+    /\ dst' = dst \cup src
+    /\ src' = src
+"#;
+    std::fs::write(&spec, format!("---- MODULE SparseWiden ----{body}====\n")).expect("write spec");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("write cfg");
 
     for backend in ["interp", AUTO_COLD, "jit"] {
