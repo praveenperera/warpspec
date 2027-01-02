@@ -69,21 +69,12 @@ impl Kernels<'_, '_> {
         state: &[Reg],
         sink: &dyn Sink,
     ) -> R<Reg> {
-        let trapped = b.label();
         let f = self.cx.func("successors")?;
-        let Val::S(count) = translate(
-            self.cx,
-            data,
-            b,
-            f,
-            vec![state_val(state)],
-            Some(sink),
-            trapped,
-        )?
-        else {
+        let (count, trap) = translate(self.cx, data, b, f, vec![state_val(state)], Some(sink))?;
+        let Val::S(count) = count else {
             return Err("successors returns no count".into());
         };
-        Ok(b.on_trap(trapped, &[(count, 1)], |b| sink.overflow(b))[0])
+        Ok(trap.settle(b, &[(count, 1)], |b| sink.overflow(b))[0])
     }
 
     /// A device function of the state's words computing the model's `model_fn` of it, or
@@ -101,12 +92,12 @@ impl Kernels<'_, '_> {
         let ret = r.expect("a return register");
         let b = &mut f.body;
         let state = state_val(&params);
-        let trap = b.label();
         let model_fn = self.cx.func(model_fn)?;
-        let Val::S(v) = translate(self.cx, data, b, model_fn, vec![state], None, trap)? else {
+        let (v, trap) = translate(self.cx, data, b, model_fn, vec![state], None)?;
+        let Val::S(v) = v else {
             return Err(format!("{} returns no scalar", model_fn.name));
         };
-        let v = b.on_trap(trap, &[(v, trapped)], |_| {});
+        let v = trap.settle(b, &[(v, trapped)], |_| {});
         ret_with(b, ret, v[0]);
         Ok(f)
     }

@@ -14,7 +14,7 @@
 //!
 //! The PTX is generated as an instruction list ([`isa`]) and printed, with large or recursive
 //! value helpers emitted as device functions ([`lower`]). Integers keep Rust's release semantics. Where a
-//! release build panics, the code branches to the end of its kernel helper, which reports the
+//! release build panics, the code sets a flag and goes on, and its kernel helper reports the
 //! state as one it cannot encode, so no launch ends in a trap. A 128-bit integer is a pair of
 //! 64-bit registers ([`wide`]).
 //! What the translation does not cover fails with a [`Blocker`] before anything runs

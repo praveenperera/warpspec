@@ -10,16 +10,16 @@
 //! Integers keep Rust's release semantics: arithmetic wraps, an 8- or 16-bit result is
 //! normalized back into its 32-bit register, shift amounts are masked to the width (PTX clamps
 //! them), and what a release build panics on (a zero divisor, `MIN / -1`, an index out of
-//! bounds) goes to the label the kernel gave for it, as does code Rust would not reach. A 128-bit integer is a pair of 64-bit
-//! registers ([`wide`](crate::wide)). A bool is a predicate. Control flow maps
+//! bounds) sets the flag of a [`Trap`], as does code Rust would not reach. A 128-bit integer is a
+//! pair of 64-bit registers ([`wide`](crate::wide)). A bool is a predicate. Control flow maps
 //! one to one onto labels and branches; after a jump the body drops what follows up to the
 //! next label, so an expression may diverge part way
 //!
 //! [`translate`] inlines a function at the end of a kernel's body, and [`translate_out`] also
-//! returns what it left in its `&mut` parameters. Nothing ends a launch: each takes the label a
-//! trap goes to, where the kernel records that the state has no answer and keeps what its earlier
-//! levels found ([`Body::on_trap`]). A device function returns a trap flag after its value, and
-//! its caller goes to its own label on it. Where each part lives:
+//! returns what it left in its `&mut` parameters. Nothing ends a launch: each returns its
+//! [`Trap`], with which the kernel records that the state has no answer and keeps what its earlier
+//! levels found ([`Trap::settle`]). A device function returns its flag after its value, and its
+//! caller traps on it. Where each part lives:
 //!
 //! - `layout.rs`: the register class, size, offsets and bytes of each type
 //! - `value.rs`: values in registers, and as words across a device call
@@ -28,6 +28,7 @@
 //! - `control.rs`: statements, loops, labels and switches
 //! - `call.rs`: calls, and the events a walk sends its sink
 //! - `sink.rs`: what a kernel plugs in to take those events
+//! - `trap.rs`: the flag a trap sets, and what heeds it
 
 mod arith;
 mod call;
@@ -36,6 +37,7 @@ mod expr;
 pub(crate) mod layout;
 mod place;
 mod sink;
+mod trap;
 mod value;
 
 use std::collections::{BTreeSet, HashMap};
@@ -43,11 +45,12 @@ use std::collections::{BTreeSet, HashMap};
 use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count};
 use warpspec_lir::ir::{Const, Func, Module, Pass, Ty};
 
-use crate::isa::{Body, Class, Data, Function, Inst, Kind, Src, Sym};
+use crate::isa::{Body, Class, Data, Function, Inst, Kind, Sym};
 use crate::wide::{self, Helper};
 use layout::{const_bytes, size_align};
 use place::{Loc, Vars};
 pub(crate) use sink::{Output, PrunedCodes, Sink, TraceArgs, TraceSink, fold_first_failure};
+pub(crate) use trap::Trap;
 pub(crate) use value::Val;
 use value::{pack, registers, unpack, word_count};
 
@@ -154,19 +157,11 @@ impl DataSet {
                 args.push(unpack(&mut body, t, &mut words.iter().copied())?);
                 params.extend(words);
             }
-            let trapped = body.label();
-            let v = translate(cx, self, &mut body, f, args, None, trapped)?;
-            let mut rets = pack(&mut body, &v);
-            rets.push(body.imm(Class::B64, 0));
-            body.push(Inst::Ret);
-            body.place(trapped);
-            for (k, &ret) in rets.iter().enumerate() {
-                let flag = k + 1 == rets.len();
-                body.push(Inst::Mov {
-                    d: ret,
-                    a: Src::Imm(flag.into()),
-                });
-            }
+            let (v, trap) = translate(cx, self, &mut body, f, args, None)?;
+            let words = pack(&mut body, &v);
+            let mut regs: Vec<_> = words.into_iter().map(|r| (r, 0)).collect();
+            regs.push((body.imm(Class::B64, 0), 1));
+            let rets = trap.settle(&mut body, &regs, |_| {});
             body.push(Inst::Ret);
             functions.push(Function {
                 name: format!("ws_lir_{index}"),
@@ -208,6 +203,16 @@ impl DataSet {
     }
 }
 
+/// A loop around the code being translated
+struct Loop {
+    /// Where `continue` goes
+    next: u32,
+    /// Where `break` goes
+    exit: u32,
+    /// Whether its body has a `continue`, so something goes to `next`
+    continues: bool,
+}
+
 /// One function being translated, the entry or one inlined into it
 struct Frame<'m> {
     f: &'m Func,
@@ -216,16 +221,15 @@ struct Frame<'m> {
     /// Per local, whether it names a place behind a shared reference, which nothing may write
     shared: Vec<bool>,
     labels: HashMap<u32, (u32, Option<Loc>)>,
-    /// (continue, break) of each enclosing loop
-    loops: Vec<(u32, u32)>,
+    loops: Vec<Loop>,
     ret: u32,
     ret_loc: Option<Loc>,
 }
 
 /// Translates `f` into `b`, with its parameters bound to `args` (a
 /// reference parameter reads the value's registers, which the caller must not change while
-/// it runs) and, for a function that takes the sink, `sink`; gives its return value. Where Rust
-/// panics it goes to the label `trap`, which the caller places
+/// it runs) and, for a function that takes the sink, `sink`; gives its return value and whether it
+/// trapped, where Rust panics, which leaves nothing to read in the value
 pub(crate) fn translate<'m>(
     cx: &ModuleCx<'m>,
     data: &mut DataSet,
@@ -233,9 +237,8 @@ pub(crate) fn translate<'m>(
     f: &'m Func,
     args: Vec<Val>,
     sink: Option<&dyn Sink>,
-    trap: u32,
-) -> R<Val> {
-    translate_out(cx, data, b, f, args, sink.map(Output::Successors), trap).map(|(v, _)| v)
+) -> R<(Val, Trap)> {
+    translate_out(cx, data, b, f, args, sink.map(Output::Successors)).map(|(v, _, trap)| (v, trap))
 }
 
 /// [`translate`], also giving the value each `&mut` parameter holds when `f` returns, in
@@ -247,8 +250,8 @@ pub(crate) fn translate_out<'m>(
     f: &'m Func,
     args: Vec<Val>,
     sink: Option<Output<'_>>,
-    trap: u32,
-) -> R<(Val, Vec<Val>)> {
+) -> R<(Val, Vec<Val>, Trap)> {
+    let trap = Trap::new(b);
     let mut t = Tr {
         cx,
         data,
@@ -257,7 +260,8 @@ pub(crate) fn translate_out<'m>(
         sink,
         trap,
     };
-    t.entry(f, args).map_err(|e| format!("{}: {e}", f.name))
+    let (v, outs) = (t.entry(f, args)).map_err(|e| format!("{}: {e}", f.name))?;
+    Ok((v, outs, t.trap))
 }
 
 struct Tr<'a, 'm> {
@@ -266,8 +270,7 @@ struct Tr<'a, 'm> {
     b: &'a mut Body,
     frames: Vec<Frame<'m>>,
     sink: Option<Output<'a>>,
-    /// Where a trap goes
-    trap: u32,
+    trap: Trap,
 }
 
 impl<'m> Tr<'_, 'm> {
@@ -352,12 +355,11 @@ impl<'m> Tr<'_, 'm> {
 
     /// The end of a function's body: a unit function returns, any other cannot get there
     fn fall_off(&mut self, f: &Func) {
-        if f.ret == Ty::Unit {
-            let ret = self.frame().ret;
-            self.b.goto(ret);
-        } else {
-            self.b.goto(self.trap);
+        if f.ret != Ty::Unit {
+            self.trap.always(self.b);
         }
+        let ret = self.frame().ret;
+        self.b.goto(ret);
     }
 
     fn frame(&self) -> &Frame<'m> {

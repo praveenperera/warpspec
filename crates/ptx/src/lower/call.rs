@@ -3,7 +3,7 @@
 use warpspec_lir::analysis::CallMode;
 use warpspec_lir::ir::{Arg, Expr, Func, Pass, SinkCall, TraceEvent};
 
-use crate::isa::{Class, Cmp, It, Reg};
+use crate::isa::{Class, Cmp, Inst, It, Reg, Src};
 use crate::lower::place::Loc;
 use crate::lower::sink::{Output, TraceArgs};
 use crate::lower::value::{Val, pack, unpack, word_count};
@@ -66,12 +66,17 @@ impl<'m> Tr<'_, 'm> {
                 words.extend(pack(self.b, &value));
             }
             let name = self.data.register(f);
-            let rets = self
-                .b
-                .call_n(&name, &vec![Class::B64; word_count(&f.ret) + 1], words);
+            let classes = vec![Class::B64; word_count(&f.ret) + 1];
+            let rets: Vec<Reg> = classes.iter().map(|&c| self.b.imm(c, 0)).collect();
+            self.trap.guard(self.b, |b| {
+                let got = b.call_n(&name, &classes, words);
+                for (&d, r) in rets.iter().zip(got) {
+                    b.push(Inst::Mov { d, a: Src::Reg(r) });
+                }
+            });
             let trapped = rets[rets.len() - 1];
             let trapped = self.b.setp(Cmp::Ne, It::U64, trapped, 0);
-            self.b.branch(trapped, true, self.trap);
+            self.trap.when(self.b, trapped);
             return unpack(self.b, &f.ret, &mut rets.into_iter());
         }
         let ret = self.b.label();
@@ -152,7 +157,16 @@ impl<'m> Tr<'_, 'm> {
                 state: self.eval_words(state)?,
             },
         };
-        Ok(Val::S(sink.trace(self.b, args)?))
+        let taken = self.b.imm(Class::Pred, 0);
+        self.trap.guard(self.b, |b| -> R<()> {
+            let r = sink.trace(b, args)?;
+            b.push(Inst::Mov {
+                d: taken,
+                a: Src::Reg(r),
+            });
+            Ok(())
+        })?;
+        Ok(Val::S(taken))
     }
 
     fn eval_words(&mut self, e: &'m Expr) -> R<Vec<Reg>> {
@@ -169,8 +183,8 @@ impl<'m> Tr<'_, 'm> {
             SinkCall::Trace(_) | SinkCall::ChecksPruned => {
                 return Err("a trace event or a sink query is a value, not a statement".into());
             }
-            SinkCall::Generated => sink.generated(self.b),
-            SinkCall::Overflow => sink.overflow(self.b),
+            SinkCall::Generated => self.trap.guard(self.b, |b| sink.generated(b)),
+            SinkCall::Overflow => self.trap.guard(self.b, |b| sink.overflow(b)),
             SinkCall::Emit(x) => {
                 let words = self.eval_words(x)?;
                 if words.iter().any(|w| w.class != Class::B64) {
@@ -184,14 +198,14 @@ impl<'m> Tr<'_, 'm> {
                         self.cx.words
                     ));
                 }
-                sink.emit(self.b, words);
+                self.trap.guard(self.b, |b| sink.emit(b, words));
             }
             SinkCall::Pruned(x) => {
                 let code = self.eval_scalar(x)?;
                 if code.class != Class::B32 {
                     return Err("a pruned state's code that is not a u32".into());
                 }
-                sink.pruned(self.b, code);
+                self.trap.guard(self.b, |b| sink.pruned(b, code));
             }
         }
         Ok(())

@@ -9,7 +9,7 @@ use crate::isa::{Class, Cmp, Inst, It, Op2, Reg};
 use crate::lower::layout::{is_wide, reg_bits, size_align};
 use crate::lower::place::Loc;
 use crate::lower::value::Val;
-use crate::lower::{R, Tr, VARS_LIMIT};
+use crate::lower::{Loop, R, Tr, VARS_LIMIT};
 use crate::wide;
 
 impl<'m> Tr<'_, 'm> {
@@ -124,30 +124,22 @@ impl<'m> Tr<'_, 'm> {
                 self.b.place(header);
                 let c = self.eval_scalar(cond)?;
                 self.b.branch(c, false, exit);
-                self.frame_mut().loops.push((header, exit));
-                let r = self.block(body);
-                self.frame_mut().loops.pop();
-                r?;
-                self.b.goto(header);
-                self.b.place(exit);
+                self.turn(body, header, exit)?;
             }
             Stmt::Loop { body } => {
                 let (header, exit) = (self.b.label(), self.b.label());
                 self.b.place(header);
-                self.frame_mut().loops.push((header, exit));
-                let r = self.block(body);
-                self.frame_mut().loops.pop();
-                r?;
-                self.b.goto(header);
-                self.b.place(exit);
+                self.turn(body, header, exit)?;
             }
             Stmt::Break => {
-                let (_, exit) = *self.frame().loops.last().ok_or("break outside a loop")?;
+                let exit = (self.frame().loops.last().ok_or("break outside a loop")?).exit;
                 self.b.goto(exit);
             }
             Stmt::Continue => {
-                let (header, _) = *self.frame().loops.last().ok_or("continue outside a loop")?;
-                self.b.goto(header);
+                let inner = (self.frame_mut().loops.last_mut()).ok_or("continue outside a loop")?;
+                inner.continues = true;
+                let next = inner.next;
+                self.b.goto(next);
             }
             Stmt::Return(v) => {
                 if let Some(v) = v {
@@ -197,6 +189,26 @@ impl<'m> Tr<'_, 'm> {
         Ok(())
     }
 
+    /// The body of the loop at `header`, its way back there unless it trapped, and its end `exit`
+    fn turn(&mut self, body: &'m LBlock, header: u32, exit: u32) -> R<()> {
+        let next = self.b.label();
+        self.frame_mut().loops.push(Loop {
+            next,
+            exit,
+            continues: false,
+        });
+        let r = self.block(body);
+        let ended = self.frame_mut().loops.pop();
+        r?;
+        if ended.is_some_and(|l| l.continues) {
+            self.b.place(next);
+        }
+        self.trap.leave(self.b, exit);
+        self.b.goto(header);
+        self.b.place(exit);
+        Ok(())
+    }
+
     fn switch(&mut self, scrutinee: &'m Expr, arms: &'m [Arm]) -> R<()> {
         let it = scrutinee.ty.int().ok_or("a switch on a non-integer")?;
         let value = self.eval(scrutinee)?;
@@ -233,16 +245,21 @@ impl<'m> Tr<'_, 'm> {
             }
             labels.push(l);
         }
-        let default = default.unwrap_or(self.trap);
+        let no_arm = self.b.label();
+        let other = default.unwrap_or(no_arm);
         if matches!(value, Val::W(_)) {
-            self.b.goto(default);
+            self.b.goto(other);
         } else {
-            self.dispatch(it, value.s()?, &keys, default);
+            self.dispatch(it, value.s()?, &keys, other);
         }
         for (arm, &l) in arms.iter().zip(&labels) {
             self.b.place(l);
             self.block(&arm.body)?;
             self.b.goto(merge);
+        }
+        if default.is_none() {
+            self.b.place(no_arm);
+            self.trap.always(self.b);
         }
         self.b.place(merge);
         Ok(())

@@ -114,6 +114,7 @@ fn scalar(v: &Value) -> u64 {
 }
 
 mod trace_sim;
+mod trap_flow;
 mod trap_parity;
 mod trapped_state;
 
@@ -1114,8 +1115,8 @@ fn case_function(cx: &ModuleCx, data: &mut DataSet, c: &case::Case) -> Result<Fu
             args.push(Val::S(r));
         }
     }
-    let trapped = b.label();
-    let vals = match (c.ret, translate(cx, data, &mut b, f, args, None, trapped)?) {
+    let (val, trap) = translate(cx, data, &mut b, f, args, None)?;
+    let vals = match (c.ret, val) {
         (case::Ret::Bool, Val::S(v)) => vec![b.selp(It::U64, 1u64, 0u64, v)],
         (case::Ret::Int(_), Val::S(v)) if v.class == Class::B32 => {
             vec![b.cvt(It::U64, It::U32, v)]
@@ -1126,7 +1127,7 @@ fn case_function(cx: &ModuleCx, data: &mut DataSet, c: &case::Case) -> Result<Fu
     };
     let mut vals: Vec<(Reg, u64)> = vals.into_iter().map(|v| (v, 0)).collect();
     vals.push((b.imm(Class::B64, 0), 1));
-    let vals = b.on_trap(trapped, &vals, |_| {});
+    let vals = trap.settle(&mut b, &vals, |_| {});
     let rets: Vec<Reg> = vals.iter().map(|_| b.reg(Class::B64)).collect();
     for (&d, v) in rets.iter().zip(vals) {
         b.push(Inst::Mov { d, a: Src::Reg(v) });
@@ -2105,8 +2106,8 @@ fn recursive_calls_must_fit_the_device_abi() {
             cx.func("probe").unwrap(),
             vec![arg],
             None,
-            0,
         )
+        .map(|(v, _)| v)
         .unwrap_err();
         assert_eq!(
             error,

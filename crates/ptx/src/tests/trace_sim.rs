@@ -580,15 +580,13 @@ fn build_program<P: Purpose>(m: &Verified<P>) -> Ptx {
         cursor.leaves(&mut params);
         args.push(cursor);
     }
-    let trapped = body.label();
-    let (result, outputs) = crate::lower::translate_out(
+    let (result, outputs, _) = crate::lower::translate_out(
         &cx,
         &mut data,
         &mut body,
         cx.func("build").unwrap(),
         args,
         None,
-        trapped,
     )
     .unwrap();
     let mut rets = Vec::new();

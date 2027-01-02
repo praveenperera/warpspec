@@ -114,7 +114,7 @@ impl<'m> Tr<'_, 'm> {
                 division,
                 x,
                 y,
-                self.trap,
+                &mut self.trap,
             ));
         }
         Ok(match op {
@@ -269,12 +269,13 @@ impl<'m> Tr<'_, 'm> {
         })
     }
 
-    /// `x` by `y`, trapping on what [`Division::trap_tests`] gives
-    pub(super) fn divide(&mut self, division: Division, x: Reg, y: Reg) -> Reg {
+    /// `x` by `y`, trapping on what [`Division::trap_tests`] gives, where it divides by 1
+    pub(super) fn divide(&mut self, division: Division, x: Reg, mut y: Reg) -> Reg {
         let Division { op, int } = division;
         let t = it(int);
         for test in division.trap_tests() {
-            self.trap_on(int, test, x, y);
+            let traps = self.trap_on(int, test, x, y);
+            y = self.b.selp(t, 1u64, y, traps);
         }
         match (op, int.signed()) {
             (DivisionOp::Div, _) | (DivisionOp::DivEuclid, false) => self.b.op2(Op2::Div, t, x, y),
@@ -303,8 +304,8 @@ impl<'m> Tr<'_, 'm> {
         }
     }
 
-    /// Goes to the trap label where `test` holds of `x` by `y`, of type `int`
-    fn trap_on(&mut self, int: Int, test: TrapTest, x: Reg, y: Reg) {
+    /// Traps where `test` holds of `x` by `y`, of type `int`, which the predicate it gives says
+    fn trap_on(&mut self, int: Int, test: TrapTest, x: Reg, y: Reg) -> Reg {
         let mut equals = |r, v| self.b.setp(Cmp::Eq, it(int), r, reg_bits(int, v));
         let dividend = test.dividend.map(|dividend| equals(x, dividend));
         let divisor = equals(y, test.divisor);
@@ -312,7 +313,8 @@ impl<'m> Tr<'_, 'm> {
             Some(dividend) => self.b.plogic(PLogic::And, dividend, divisor),
             None => divisor,
         };
-        self.b.branch(p, true, self.trap);
+        self.trap.when(self.b, p);
+        p
     }
 
     pub(super) fn intrinsic(&mut self, k: Intrinsic, args: &'m [Expr]) -> R<Val> {
@@ -424,7 +426,7 @@ impl<'m> Tr<'_, 'm> {
                 division,
                 x,
                 y2()?,
-                self.trap,
+                &mut self.trap,
             )));
         }
         Ok(match k {

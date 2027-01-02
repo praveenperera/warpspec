@@ -3,7 +3,7 @@
 use warpspec_lir::analysis::leaf_count;
 use warpspec_lir::ir::{Const, ConstVal, Expr, ExprKind, Func, Local, Place, Ty};
 
-use crate::isa::{Cmp, Inst, It, Mt, Op2, Reg, Space, Src, Sym};
+use crate::isa::{Cmp, Inst, It, Mt, Op2, PLogic, Reg, Space, Src, Sym};
 use crate::lower::layout::{field_offset, is_wide, mem_type, scalar_class, size_align};
 use crate::lower::value::Val;
 use crate::lower::{PICK_LIMIT, R, Tr, VARS_LIMIT};
@@ -337,16 +337,17 @@ impl<'m> Tr<'_, 'm> {
         }
     }
 
-    /// An index expression as a 64-bit index, trapping when out of `n`, as Rust panics
-    fn index_value(&mut self, i: &'m Expr, n: u64) -> R<Reg> {
+    /// An index expression as a 64-bit index, trapping when out of `n`, as Rust panics, which the
+    /// predicate beside it says
+    fn index_value(&mut self, i: &'m Expr, n: u64) -> R<(Reg, Reg)> {
         let it = i.ty.int().ok_or("an index that is not an integer")?;
         let v = self.eval(i)?;
+        let mut high = None;
         let v = match (it.bits(), it.signed()) {
             (128, _) => {
                 let v = v.w()?;
                 // Past 64 bits, or negative, is out of range of any array.
-                let high = self.b.setp(Cmp::Ne, It::U64, v.hi, 0u64);
-                self.b.branch(high, true, self.trap);
+                high = Some(self.b.setp(Cmp::Ne, It::U64, v.hi, 0u64));
                 v.lo
             }
             (64, _) => v.s()?,
@@ -354,9 +355,12 @@ impl<'m> Tr<'_, 'm> {
                 .b
                 .cvt(It::of(true, signed), It::of(false, signed), v.s()?),
         };
-        let oob = self.b.setp(Cmp::Ge, It::U64, v, n);
-        self.b.branch(oob, true, self.trap);
-        Ok(v)
+        let mut oob = self.b.setp(Cmp::Ge, It::U64, v, n);
+        if let Some(high) = high {
+            oob = self.b.plogic(PLogic::Or, high, oob);
+        }
+        self.trap.when(self.b, oob);
+        Ok((v, oob))
     }
 
     /// Element `i` of the array `s` (of `n` elements of type `et`); `write` when the result
@@ -374,9 +378,9 @@ impl<'m> Tr<'_, 'm> {
             let k = match u64::try_from(c).ok().filter(|&k| k < n) {
                 Some(k) => k,
                 // Rust panics here whenever this runs, which may be never, so the code traps
-                // and what follows the trap, built on element 0, is dead
+                // and goes on with element 0
                 None if n > 0 => {
-                    self.b.goto(self.trap);
+                    self.trap.always(self.b);
                     0
                 }
                 None => return Err(format!("index {c} into an empty array")),
@@ -399,9 +403,19 @@ impl<'m> Tr<'_, 'm> {
                 _ => return Err("an index into a non-array".into()),
             });
         }
-        let idx = self.index_value(i, n)?;
+        let (idx, oob) = self.index_value(i, n)?;
+        if n == 0 {
+            return Ok(Src2::Loc(self.storage(et, true)?));
+        }
         let arr = Ty::Array(Box::new(et.clone()), n);
         let small = leaf_count(&arr) <= PICK_LIMIT;
+        // a pick reads its registers whatever the index
+        let picks = small && !matches!(s, Src2::Loc(Loc::Mem(_)) | Src2::Const { .. });
+        let idx = if picks {
+            idx
+        } else {
+            self.b.selp(It::U64, 0u64, idx, oob)
+        };
         Ok(match s {
             Src2::Loc(Loc::Mem(m)) => Src2::Loc(Loc::Mem(self.offset(m, idx, stride))),
             Src2::Const { c, off, .. } => {

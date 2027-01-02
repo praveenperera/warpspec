@@ -293,20 +293,17 @@ impl<'m> Kernels<'_, 'm> {
         sink: &dyn TraceSink,
     ) -> R<Reg> {
         let f = self.cx.func(sink.walk().name())?;
-        let trapped = b.label();
-        match translate_out(
+        let (count, _, trap) = translate_out(
             self.cx,
             data,
             b,
             f,
             vec![state_val(s)],
             Some(Output::Trace(sink)),
-            trapped,
-        )?
-        .0
-        {
+        )?;
+        match count {
             Val::S(n) if n.class == Class::B32 => {
-                Ok(b.on_trap(trapped, &[(n, SATURATED.into())], |_| {})[0])
+                Ok(trap.settle(b, &[(n, SATURATED.into())], |_| {})[0])
             }
             _ => Err("the trace walk returns no u32".into()),
         }

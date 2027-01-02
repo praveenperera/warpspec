@@ -162,14 +162,13 @@ fn atoms(
     args: Vec<Val>,
     words: u64,
 ) -> R<(Reg, Vec<Reg>)> {
-    let trapped = b.label();
-    let (code, outs) = translate_out(cx, data, b, cx.func(name)?, args, None, trapped)?;
+    let (code, outs, trap) = translate_out(cx, data, b, cx.func(name)?, args, None)?;
     let Val::S(code) = code else {
         return Err(format!("{name} returns no code"));
     };
     let mut regs = vec![(code, u64::from(LIVE_TRAPPED))];
     regs.extend(out_words(outs, words, name)?.into_iter().map(|w| (w, 0)));
-    let mut regs = b.on_trap(trapped, &regs, |_| {});
+    let mut regs = trap.settle(b, &regs, |_| {});
     let bits = regs.split_off(1);
     Ok((regs[0], bits))
 }

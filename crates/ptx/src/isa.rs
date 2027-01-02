@@ -508,35 +508,6 @@ impl Body {
         d
     }
 
-    /// Ends the code whose traps went to the label `trap`: a copy of each register of `regs`,
-    /// which on the path from a trap holds the value beside it instead, after `handle` ran there.
-    /// Code that cannot trap costs nothing
-    pub fn on_trap(
-        &mut self,
-        trap: u32,
-        regs: &[(Reg, u64)],
-        handle: impl FnOnce(&mut Self),
-    ) -> Vec<Reg> {
-        let reached = self.insts.iter().any(|i| match i {
-            Inst::Bra { l, .. } => *l == trap,
-            Inst::BrxIdx { ls, .. } => ls.contains(&trap),
-            _ => false,
-        });
-        if !reached {
-            return regs.iter().map(|&(r, _)| r).collect();
-        }
-        let out: Vec<Reg> = regs.iter().map(|&(r, _)| self.copy(r)).collect();
-        let done = self.label();
-        self.goto(done);
-        self.place(trap);
-        handle(self);
-        for (&d, &(_, v)) in out.iter().zip(regs) {
-            self.push(Inst::Mov { d, a: Src::Imm(v) });
-        }
-        self.place(done);
-        out
-    }
-
     pub fn op1(&mut self, op: Op1, t: It, a: Reg) -> Reg {
         let class = match op {
             Op1::Popc | Op1::Clz => Class::B32,

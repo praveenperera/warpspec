@@ -7,13 +7,14 @@
 //! high halves, typed by signedness, then the low halves, unsigned. Division and remainder
 //! call [`Helper`] functions, written into the module only when a model divides 128-bit
 //! values. Every operation keeps Rust's release semantics: results wrap, and where Rust panics
-//! the call site branches to the `trap` label before the helper runs
+//! the call site traps on them, and divides by 1
 
 use std::collections::BTreeSet;
 
 use warpspec_lir::analysis::{Division, DivisionOp};
 
 use crate::isa::{Body, Carry, Class, Cmp, Function, Inst, It, Kind, Op1, Op2, PLogic, Reg, Src};
+use crate::lower::Trap;
 
 /// A 128-bit integer's halves, each a 64-bit register
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,15 +319,15 @@ pub(crate) fn ctz(b: &mut Body, x: Wide) -> Reg {
     b.selp(It::U32, h, l, z)
 }
 
-/// `x` by `y`, going to the label `trap` on what [`Division::trap_tests`] gives. The quotient
+/// `x` by `y`, trapping on what [`Division::trap_tests`] gives, where it divides by 1. The quotient
 /// and remainder come from a helper function, added to `helpers` for the module to write
 pub(crate) fn divide(
     b: &mut Body,
     helpers: &mut BTreeSet<Helper>,
     division: Division,
     x: Wide,
-    y: Wide,
-    trap: u32,
+    mut y: Wide,
+    trap: &mut Trap,
 ) -> Wide {
     for test in division.trap_tests() {
         let dividend = test.dividend.map(|dividend| equals(b, x, dividend));
@@ -335,7 +336,9 @@ pub(crate) fn divide(
             Some(dividend) => b.plogic(PLogic::And, dividend, divisor),
             None => divisor,
         };
-        b.branch(p, true, trap);
+        trap.when(b, p);
+        let one = imm(b, 1);
+        y = select(b, p, one, y);
     }
     let signed = division.int.signed();
     helpers.insert(Helper::DivmodU128);

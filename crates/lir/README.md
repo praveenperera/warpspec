@@ -142,15 +142,14 @@ end of a function, block or switch that owes a value. The absolute value of
 `MIN` wraps and a shift masks its amount, so neither traps. A trap in code that
 is not reached never fires, and a literal operand that rules it out needs no
 check. The interpreter reports a trap as an error, `rust_emit` output panics, and
-Cranelift, PTX and CUDA C++ use a trap instruction, which ends the process or
-fails the kernel launch.
+Cranelift uses a trap instruction, which ends the process.
 
-MSL has no trap instruction. Its functions set a flag instead, after which loops
-end and nothing reaches the sink, and the functions the kernels call answer with
-a code the host refuses, so the check stops without a verdict: an encoding
-overflow from `successors`, a saturated count from the trace walks, a code that
-names no check from `invariants_hold`, and `meta::LIVE_TRAPPED` from the liveness
-atoms.
+On a GPU (MSL, CUDA C++ and PTX) a trap sets a flag instead, as it must not take
+the rest of the launch with it. After it loops end and nothing reaches the sink,
+and the functions the kernels call answer with a code the host refuses, so the
+check stops without a verdict: an encoding overflow from `successors`, a
+saturated count from the trace walks, a code that names no check
+from `invariants_hold`, and `meta::LIVE_TRAPPED` from the liveness atoms.
 
 ## Serialization
 
