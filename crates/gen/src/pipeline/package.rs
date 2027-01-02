@@ -63,6 +63,10 @@ impl CompiledPackage {
     /// internal error for a module of another purpose than the request's, or one that calls
     /// the checker's runtime under a request that grants no effects, which the passes before
     /// lowering decline
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each compiled package field is passed explicitly to validate its invariants"
+    )]
     pub(crate) fn new(
         startup: StartupIdentity,
         artifact: CompiledArtifact,

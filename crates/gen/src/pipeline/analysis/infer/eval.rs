@@ -763,7 +763,7 @@ impl<'a> Infer<'a, '_> {
             let key = self.eval(tlc_arg, tcx);
             if self.known_str(key).as_deref() == Some("config") {
                 let rc = warpspec_sema::run_constants::RunConstants::new(
-                    &self.input.jvm,
+                    self.input.jvm,
                     self.input.config,
                 );
                 let items: Vec<String> =
@@ -818,8 +818,7 @@ impl<'a> Infer<'a, '_> {
     }
 
     fn resolve_config_field_shape(&mut self, field: &str) -> ShapeId {
-        let rc =
-            warpspec_sema::run_constants::RunConstants::new(&self.input.jvm, self.input.config);
+        let rc = warpspec_sema::run_constants::RunConstants::new(self.input.jvm, self.input.config);
         match rc.resolve_config_field(field) {
             Ok((_, val)) => self.run_constant_shape(val),
             Err(warpspec_sema::run_constants::RunConstantError::Eval(_)) => Shapes::BOTTOM,
@@ -832,7 +831,7 @@ impl<'a> Infer<'a, '_> {
             match warpspec_sema::run_constants::classify_tlc_get_key(&name) {
                 Some(warpspec_sema::run_constants::RunConstantKey::JvmProperty) => {
                     let rc = warpspec_sema::run_constants::RunConstants::new(
-                        &self.input.jvm,
+                        self.input.jvm,
                         self.input.config,
                     );
                     return match rc.resolve_jvm_property(&name) {

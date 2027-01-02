@@ -376,8 +376,8 @@ pub fn static_string_expr(
                 .iter()
                 .map(|a| static_string_expr(a, names, ops, env, depth - 1))
                 .collect();
-            let mut call_env = vec![frame];
-            static_string_expr(&def.body, names, ops, &mut call_env, depth - 1)
+            let call_env = vec![frame];
+            static_string_expr(&def.body, names, ops, &call_env, depth - 1)
         }
         ExprKind::Let(group, body) => {
             let mut next_env = env.clone();
