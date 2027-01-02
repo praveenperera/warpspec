@@ -186,26 +186,12 @@ impl StagedEntryFile {
 /// contents whether anything else was put in it since ([`inventory`])
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EntryTree {
-<<<<<<< HEAD
-    /// A model's rustc runner, by its key. Older releases kept a model's sources there too
-||||||| 3e86a7b80
-    /// A model's rustc runner, by its key
-=======
     /// A model's runner that rustc built, by its key. Releases before 0.5.0 wrote these and the
-    /// next two, which nothing reads now
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    /// next, which nothing reads now, and older ones kept a model's sources there too
     Runner,
-    /// A directory runners were built in, by the hash of the runtime sources
+    /// A directory runners are built in, by the hash of the embedded runtime
     Target,
-<<<<<<< HEAD
     /// An NVRTC install, by its version and platform, or the one being unpacked
-||||||| 3e86a7b80
-    /// An NVRTC install, by its version and platform
-=======
-    /// The runtime sources 0.4.0 built runners from, by their hash
-    Runtime,
-    /// An NVRTC install, by its version and platform
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     Nvrtc,
     /// The runtime sources older releases built runners with, by their hash
     Runtime,
@@ -279,14 +265,12 @@ impl EntryTree {
         match self {
             Self::Runner => "v1/models",
             Self::Target => "v1/targets",
-            Self::Runtime => "v1/runtime",
             Self::Nvrtc => "nvrtc",
             Self::Runtime => "v1/runtime",
             Self::Bundled => "v1/bundled",
         }
     }
 
-    #[cfg(test)]
     pub(super) fn entry(self, root: &Path, name: &str) -> MarkedDir {
         MarkedDir {
             dir: CacheDir::under(root, Path::new(self.place()).join(name)),
@@ -301,14 +285,7 @@ impl EntryTree {
                 ".warpspec-target",
                 format!("warpspec-host-target\n{name}\n"),
             ),
-<<<<<<< HEAD
             // the rest are marked by a manifest, which goes on to list the files
-||||||| 3e86a7b80
-            // the marker goes on to list the files of the install
-=======
-            // the markers of both trees go on to list their files
-            Self::Runtime => (".complete", format!("warpspec-tree-v1\nruntime {name}\n")),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Self::Nvrtc => (
                 ".warpspec-nvrtc",
                 format!("warpspec-tree-v1\nnvrtc {name}\n"),
@@ -331,7 +308,6 @@ impl EntryTree {
         let marker = self.marker(name);
         let marked = || marker.marks(&CacheDir::root(dir));
         match self {
-<<<<<<< HEAD
             Self::Runner => {
                 is_hash()
                     && (marked() || layout == Layout::Old && inventory::holds_model_file(dir))
@@ -359,19 +335,6 @@ impl EntryTree {
                     && (marker.lists(dir)
                         || layout == Layout::Old && inventory::is_named_runtime(dir, name))
             }
-||||||| 3e86a7b80
-            Self::Runner | Self::Target => is_hash() && marker.marks(dir),
-            Self::Nvrtc => {
-                is_nvrtc_name(name)
-                    && marker
-                        .read(dir)
-                        .is_some_and(|text| text.starts_with(&marker.text))
-            }
-=======
-            Self::Runner | Self::Target => is_hash() && marker.marks(dir),
-            Self::Runtime => is_hash() && marker.heads(dir),
-            Self::Nvrtc => is_nvrtc_name(name) && marker.heads(dir),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
 }
@@ -390,7 +353,6 @@ fn is_nvrtc_name(name: &str) -> bool {
 }
 
 /// Where one entry of an [`EntryTree`] belongs, with the marker that proves one there is it
-#[cfg(test)]
 pub(super) struct MarkedDir {
     pub(super) dir: CacheDir,
     pub(super) marker: Marker,
@@ -422,11 +384,5 @@ impl Marker {
     fn lists(&self, dir: &Path) -> bool {
         let (version, title) = self.text.split_once('\n').unwrap_or_default();
         inventory::is_listed_tree(dir, self.file, version, title.trim_end())
-    }
-
-    /// Whether the marker file in `dir` starts as this one does
-    fn heads(&self, dir: &CacheDir) -> bool {
-        self.read(dir)
-            .is_some_and(|text| text.starts_with(&self.text))
     }
 }

@@ -7,24 +7,12 @@ use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-<<<<<<< HEAD
-    Answerer, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay, answer::AnswerKind,
+    Answerer, EncodingCause, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay, answer::AnswerKind,
     totals,
-||||||| 3e86a7b80
-    Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
-=======
-    Answerer, EncodingCause, Halt, Output, SearchEvidence, Started, TraceDisplay,
-    answer::AnswerKind, totals,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 };
-<<<<<<< HEAD
 use crate::dispatch::{DeviceWork, Path};
-||||||| 3e86a7b80
-use crate::dispatch::{Engine, Path};
-=======
-use crate::dispatch::Path;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use serde_json::{Value, json};
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{NumeralSite, PrintPhase};
 use warpspec_lir::ir::MisfitKind;
 
@@ -70,16 +58,10 @@ impl<'a> Kind<'a> {
                 evidence.write(out);
             }
             Self::Built => out["cache"] = cache_entry(output),
-<<<<<<< HEAD
             Self::Paused(Paused { saved, totals }) => {
-                out["checkpoint"] = json!(saved);
+                checkpoint(out, saved);
                 out["stats"] = totals::finished(totals);
             }
-||||||| 3e86a7b80
-            Self::Paused(saved) => out["checkpoint"] = json!(saved),
-=======
-            Self::Paused(saved) => checkpoint(out, saved),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Self::Rejected | Self::Stopped(_) => {}
         }
     }
@@ -126,29 +108,9 @@ pub(super) fn answered<'a>(
     envelope(output, Kind::Answer(kind, evidence), code, prints)
 }
 
-<<<<<<< HEAD
 /// A search saved in a checkpoint before it ended
 pub(super) fn paused(output: &Output, paused: &Paused, code: u8, startup: &[Vec<String>]) -> Value {
     envelope(output, Kind::Paused(paused), code, startup)
-||||||| 3e86a7b80
-/// A search saved in the checkpoint `saved` before it ended
-pub(super) fn paused(
-    output: &Output,
-    saved: &CheckpointReport,
-    code: u8,
-    startup: &[Vec<String>],
-) -> Value {
-    envelope(output, Kind::Paused(saved), code, startup)
-=======
-/// A search saved in the checkpoint `saved` before it ended, once the check had printed `prints`
-pub(super) fn paused(
-    output: &Output,
-    saved: &CheckpointReport,
-    code: u8,
-    prints: &[Vec<String>],
-) -> Value {
-    envelope(output, Kind::Paused(saved), code, prints)
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 /// A model compiled into the cache with no search run
@@ -356,7 +318,6 @@ fn envelope<'a>(
                     }
                     DeviceWork::Built(what) => note(&mut out, what.as_str()),
                 }
-<<<<<<< HEAD
                 if let Some(why) = &run.instead_of_ptx {
                     note(
                         &mut out,
@@ -365,20 +326,6 @@ fn envelope<'a>(
                              ({why})"
                         ),
                     );
-||||||| 3e86a7b80
-                Path::Compiled(Engine::Jit) => "jit",
-                Path::Compiled(Engine::Rustc) => "rustc",
-                Path::Interpreter => "interp",
-                Path::Fallback(fallback) => {
-                    note(&mut out, fallback.why.as_str());
-                    "interp"
-=======
-                Path::Compiled => crate::engine::NAME,
-                Path::Interpreter => "interp",
-                Path::Fallback(fallback) => {
-                    note(&mut out, fallback.why.as_str());
-                    "interp"
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 }
                 out["backend"] = json!(match run.backend {
                     crate::device::Backend::Metal => "metal",
@@ -418,7 +365,6 @@ fn envelope<'a>(
 mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
-    use crate::dispatch::Engine;
     use crate::report::{
         Decline, Fallback, FallbackKind, Invocation, SearchMode, stop::StopNotice,
     };
@@ -518,7 +464,7 @@ mod tests {
         assert_eq!(searched["notes"], json!([lost, note]));
 
         let paused = Paused {
-            saved,
+            saved: saved.clone(),
             totals: Stats {
                 generated: 9,
                 distinct: 5,
@@ -530,19 +476,19 @@ mod tests {
         let paused = super::paused(&output, &paused, 3, &[]);
         assert_eq!(paused["result"], "paused");
         assert_eq!(paused["checkpoint"]["dir"], "/saved");
-<<<<<<< HEAD
         let counts = ["generated", "distinct", "depth", "queue"].map(|f| &paused["stats"][f]);
         assert_eq!(counts, [9, 5, 4, 2]);
-||||||| 3e86a7b80
-=======
         assert_eq!(paused["notes"], json!([lost]));
         let whole = CheckpointReport {
             resumable: true,
             ..saved.clone()
         };
+        let whole = Paused {
+            saved: whole,
+            totals: Stats::default(),
+        };
         let paused = super::paused(&output, &whole, 3, &[]);
         assert_eq!(paused["notes"], json!([]));
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert!(paused["runner"].is_null(), "{paused}");
 
         let none = SearchEvidence::default();

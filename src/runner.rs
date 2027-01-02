@@ -7,14 +7,8 @@ use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use warpspec_abi::wire::claim::{ExitClaim, Request};
-<<<<<<< HEAD
 use warpspec_abi::wire::graph::GraphLog;
-use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenStates};
-||||||| 3e86a7b80
-use warpspec_host::{EXIT_REQUEST_ENV, HOST_VERSION, HostExit, Registers, SeenStates};
-=======
 use warpspec_host::{HOST_VERSION, HostExit, Registers, SeenStates};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 #[path = "runner/dfid.rs"]
 pub mod dfid;

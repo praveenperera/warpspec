@@ -621,14 +621,8 @@ fn parse(
     let storage = Storage {
         table: Table::Growing,
         spill: None,
-<<<<<<< HEAD
         live_spill_ram: request::settings::LiveSpillRam::read(&env, &mut settings.notes),
-||||||| 3e86a7b80
-        live_spill_ram: request::live_spill_ram(&env).map_err(ArgError::Tlc)?,
-=======
-        live_spill_ram: request::live_spill_ram(&env).map_err(ArgError::Tlc)?,
         cache_dir: None,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     };
     let cache = request::Cache::parse(None, None, false, &env, &mut settings.notes)
         .map_err(ArgError::Tlc)?;

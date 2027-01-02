@@ -25,17 +25,9 @@ pub(crate) struct CachedModel {
     pub(crate) layout: Layout,
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
-<<<<<<< HEAD
-    pub(crate) init_replay: InitReplay,
-||||||| 3e86a7b80
-    pub(crate) init_replay: InitReplay,
-    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
-=======
     /// Where each trap of the model can have stopped a run
     pub(crate) trap_places: Vec<TrapPlaces>,
     pub(crate) sites: Vec<FaultSite>,
-    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
     slot_famw: Option<u64>,
@@ -79,16 +71,8 @@ impl CachedModel {
             layout: meta.layout,
             intern: meta.intern,
             init_stop: meta.init_stop,
-<<<<<<< HEAD
-            init_replay: artifact.model.meta().init_replay,
-||||||| 3e86a7b80
-            init_replay: artifact.model.meta().init_replay,
-            unkeyed_init: meta.unkeyed_init,
-=======
             trap_places: artifact.model.meta().trap_places.clone(),
             sites: artifact.model.meta().sites.clone(),
-            unkeyed_init: meta.unkeyed_init,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             checks_liveness: meta.checks_liveness,
             module_digest: meta.module_digest,
             slot_famw: meta.slot_famw,

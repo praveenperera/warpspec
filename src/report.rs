@@ -48,18 +48,10 @@ use warpspec_abi::{
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
-<<<<<<< HEAD
 use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
 use warpspec_interp::{
-    IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stats, Stop, Verdict,
+    IntegerPolicy, LiveEffects, PostconditionHeld, PrintLog, ReadyRun, Stats, Stop, Verdict,
 };
-||||||| 3e86a7b80
-use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
-=======
-use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, PrintLog, ReadyRun, Stop};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -81,19 +73,11 @@ pub(crate) struct Paused {
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
-<<<<<<< HEAD
-    /// The search was saved here before it ended
-    Paused(Box<Paused>),
-||||||| 3e86a7b80
-    /// The search was saved here before it ended
-    Paused(CheckpointReport),
-=======
     /// The search was saved here before it ended, and the check had printed these lines
     Paused {
-        saved: CheckpointReport,
+        paused: Box<Paused>,
         prints: PrintLog,
     },
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     RunnerFault(String),
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
@@ -532,44 +516,24 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-<<<<<<< HEAD
     /// Records why the compiler declined the spec, and what would let its model compile
     pub(crate) fn record_decline(&mut self, reason: &DeclineReason) {
         self.record_fallback(reason.into());
         self.hint = Hint::of_decline(reason);
     }
 
-    /// The stop of a CPU search that filled `limit` of `storage`
+    /// The stop of a CPU search that filled `limit` of `storage`, where `full` is the one of a full table
     pub(crate) fn capacity_stop(
         &mut self,
         limit: warpspec_abi::CapacityKind,
         storage: &Storage,
-||||||| 3e86a7b80
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
-=======
-    /// The stop of a search that ran out of `limit`, where `full` is the one of a full table
-    pub(crate) fn capacity_stop(
-        &mut self,
-        limit: CapacityKind,
         full: impl FnOnce() -> Stop,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
-<<<<<<< HEAD
         self.hint = Hint::of_capacity(limit, storage);
-||||||| 3e86a7b80
-=======
-        match limit {
-            // a full table's hint depends on whether it could grow, which the caller knows
-            CapacityKind::TableFull => return full(),
-            CapacityKind::CompactSetFull => self.hint = Some("Increase --compact"),
-            CapacityKind::FrontierFull
-            | CapacityKind::FrontierOverflow
-            | CapacityKind::CandidateOverflow => {
-                self.hint = Some("Increase --frontier or leave it out");
-            }
+        if limit == CapacityKind::TableFull {
+            return full();
         }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
@@ -634,7 +598,7 @@ impl Output {
         let started = self.path.as_ref()?;
         let interpreted = match started.path {
             Path::Interpreter | Path::Fallback(_) => true,
-            Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_) => false,
+            Path::Compiled | Path::Device(..) | Path::InitialStates(_) => false,
         };
         self.graph_budget
             .filter(|_| interpreted)
@@ -781,24 +745,11 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-<<<<<<< HEAD
-            Ok(Completion::Paused(paused)) => self.renderer().paused(&paused, &startup),
-||||||| 3e86a7b80
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
-            }
-=======
-            Ok(Completion::Paused { saved, prints }) => {
-                let code = self.renderer().paused(&saved, &prints.into_values());
-                self.saved(&saved);
+            Ok(Completion::Paused { paused, prints }) => {
+                let code = self.renderer().paused(&paused, &prints.into_values());
+                self.saved(&paused.saved);
                 code
             }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
@@ -940,9 +891,8 @@ impl Completion {
     pub(crate) fn passed(&self) -> bool {
         match self {
             Self::Answer(answer, _) => *answer.verdict() == Verdict::Passed,
-            Self::Paused(_)
+            Self::Paused { .. }
             | Self::RunnerFault(_)
-            | Self::NoCargo
             | Self::Overflow(_)
             | Self::RunnerEncoding { .. }
             | Self::Declined(_) => false,

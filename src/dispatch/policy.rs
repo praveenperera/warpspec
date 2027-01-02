@@ -3,34 +3,18 @@
 //! A [`Policy`] joins the CPU engine asked for with what the options admit. Once an attempt
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
-<<<<<<< HEAD
-use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu, runner::storage::Storage};
-use report::{Completion, Decline, Fallback, FallbackKind};
-||||||| 3e86a7b80
-use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu};
-use report::{Completion, Decline, Fallback, FallbackKind};
-=======
 use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Path, TrapStage, tier0};
 use crate::{
     engine, progress, report,
     request::Cpu,
+    runner::storage::Storage,
     trap::{Places, UnknownSite},
 };
 use report::{Completion, Decline, EncodingCause, Fallback, FallbackKind};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use std::time::Instant;
 use warpspec_abi::{TrapClass, TrapReason};
 use warpspec_gen::pipeline::{DeclineReason, lower::LowerError, types::GenerationLimit};
-<<<<<<< HEAD
-use warpspec_interp::{LiveEffects, ReadyRun, Stop};
-||||||| 3e86a7b80
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
-use warpspec_interp::{LiveEffects, ReadyRun, Stop};
-=======
 use warpspec_interp::{LiveEffects, PrintLog, ReadyRun, Stop};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 type Outcome = Result<Completion, Stop>;
 
@@ -348,12 +332,8 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 
 pub(super) fn claim_decline(
     reason: &ClaimStop,
-<<<<<<< HEAD
     storage: &Storage,
-||||||| 3e86a7b80
-=======
     places: Places<'_>,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
     let place = |trap: Option<TrapReason>, stage: Option<TrapStage>| {
@@ -361,15 +341,11 @@ pub(super) fn claim_decline(
     };
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
-<<<<<<< HEAD
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit, storage)),
-||||||| 3e86a7b80
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
-=======
         ClaimStop::Capacity { limit } => {
-            return Err(output.capacity_stop(*limit, || Stop::TableFull(PrintLog::default())));
+            return Err(output.capacity_stop(*limit, storage, || {
+                Stop::TableFull(PrintLog::default())
+            }));
         }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         ClaimStop::Refusal {
             reason,
             trap,

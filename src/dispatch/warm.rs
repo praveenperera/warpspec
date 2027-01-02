@@ -86,44 +86,12 @@ pub(super) fn try_run(
     let Some(request) = build_request(&warm, &jit.model, walk_plan) else {
         return WarmRun::Fallthrough(Box::new(output));
     };
-<<<<<<< HEAD
-    let jit_inputs = CachedInputs {
-        name: jit.model.name(),
-        startup_id: jit.model.startup().id,
-        artifact_id: jit.model.artifact_id(),
-        meta: &jit.model.meta,
-        layout: &jit.model.layout,
-        intern: jit.model.intern.as_ref(),
-        init_stop: jit.model.init_stop.as_ref(),
-        checks_liveness: jit.model.checks_liveness,
-    };
-    let (init_generated, init_kept) = jit.artifact.model.meta().init_counts();
-    let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
-        Err("pre-startup warm run requires full startup for trace recovery".into())
-    }) else {
-||||||| 3e86a7b80
-    let jit_inputs = CachedInputs {
-        name: jit.model.name(),
-        startup_id: jit.model.startup().id,
-        artifact_id: jit.model.artifact_id(),
-        meta: &jit.model.meta,
-        layout: &jit.model.layout,
-        intern: jit.model.intern.as_ref(),
-        init_stop: jit.model.init_stop.as_ref(),
-        unkeyed_init: &jit.model.unkeyed_init,
-        checks_liveness: jit.model.checks_liveness,
-    };
-    let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
-        Err("pre-startup warm run requires full startup for trace recovery".into())
-    }) else {
-=======
     let (init_generated, init_kept) = jit.artifact.model.meta().init_counts();
     let Ok(prepared) =
         Prepared::cached(&jit.model, jit.artifact, jit.code.clone(), &request, || {
             Err("pre-startup warm run requires full startup for trace recovery".into())
         })
     else {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         return WarmRun::Fallthrough(Box::new(output));
     };
     let storage = if walk_plan.is_some() {
@@ -169,13 +137,7 @@ pub(super) fn try_run(
             output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-<<<<<<< HEAD
-            let stop = output.capacity_stop(*limit, &storage);
-||||||| 3e86a7b80
-            let stop = output.capacity_stop(*limit);
-=======
-            let stop = output.capacity_stop(*limit, || Stop::TableFull(PrintLog::default()));
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            let stop = output.capacity_stop(*limit, &storage, || Stop::TableFull(PrintLog::default()));
             return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);
@@ -202,20 +164,9 @@ pub(super) fn try_run(
             };
             build_report(&warm, stats, None)
         }
-<<<<<<< HEAD
-        (Some(wp), SearchExit::Simulate(sim_exit))
-            if matches!(sim_exit.end, WalkEnd::Completed)
-                && matches!(seen_states, SeenStates::NotTracked {})
-||||||| 3e86a7b80
-        (Some(wp), SearchExit::Simulate(sim_exit))
-            if matches!(sim_exit.end, WalkEnd::Completed)
-                && matches!(seen_states, SeenStates::NotTracked {})
-                && sim_exit.stats.initial == warm.init_generated
-=======
         (Some(wp), SearchExit::Simulate(sim_exit), SeenStates::NotTracked {})
             if let Some(walk) = warm.walk
                 && matches!(sim_exit.end, WalkEnd::Completed)
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 && sim_exit.stats.initial == init_generated
                 && jit.model.matches_slots(&claim) =>
         {
@@ -237,14 +188,7 @@ pub(super) fn try_run(
                 0.0
             };
             let sim_stats = SimStats {
-<<<<<<< HEAD
-                temporal_checks: 0,
-||||||| 3e86a7b80
-                temporal_checks: 0,
-                initial: Some((sim_exit.stats.initial, sim_exit.stats.initial)),
-=======
                 temporal_checks: walk.temporal_checks,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 initial: Some((init_generated, init_kept)),
                 traces_completed: sim_exit.stats.completed_walks,
                 states_generated: sim_exit.stats.generated,
@@ -320,6 +264,8 @@ impl<'a> Eligible<'a> {
             race_policy,
             // the plan's storage
             storage: _,
+            // the output holds their notes, and a warm run compiles and probes nothing
+            settings: _,
         } = r;
         let Effects {
             // the lookup refuses a check that bypasses the cache
@@ -333,13 +279,11 @@ impl<'a> Eligible<'a> {
             gpu_report,
             // a pass has no trace
             trace_limit: _,
-            // no check runs with these
-            install_nvrtc: _,
-            gpu_device: _,
+            // sizes a GPU search alone
+            frontier: _,
             // the plan's storage
             fp128: _,
             no_dense_bitmap: _,
-            frontier: _,
             auto_ram: _,
             checkpoint: _,
             checkpoint_interval: _,
@@ -382,7 +326,9 @@ impl<'a> Eligible<'a> {
             seed: _,
             view_trace: _,
             continue_policy: _,
-            simulate_mode: _,
+            walk: _,
+            // `dumps` holds every file
+            outputs: _,
             jvm: _,
             generate_spec_te: _,
             tool_messages: _,
@@ -394,8 +340,10 @@ impl<'a> Eligible<'a> {
             // the backend below is the CPU
             cpu_only: _,
             admits_cpu: _,
-            // `graph` holds every dump
-            draws_graph: _,
+            // `spills_graph` refuses an invalid budget for a temporal check
+            live_spill_ram: _,
+            asks_interpreter: _,
+            gpu: _,
             // a warm run answers before the interpreter could
             barred: _,
             probes: _,
@@ -408,7 +356,6 @@ impl<'a> Eligible<'a> {
             // graph budget for a temporal check once it has the entry
             table: _,
             slots: _,
-            frontier: _,
             workers: _,
             memory: _,
             live_ram: _,
@@ -457,7 +404,7 @@ impl<'a> Eligible<'a> {
             // what the command writes beside its answer is in the options by now
             && *dumps == Dumps::default()
             && !build_only
-            && !gpu_report
+            && gpu_report.is_none()
             && max_code_bytes.is_none()
             && !coverage
             && dump.is_none()
@@ -467,7 +414,7 @@ impl<'a> Eligible<'a> {
             && dfid.is_none()
             && depth.is_none()
             && graph.is_none()
-            && !keeps_graph
+            && keeps_graph.is_none()
             && !checkpoint.active();
         admitted.then_some(Self {
             request: r,

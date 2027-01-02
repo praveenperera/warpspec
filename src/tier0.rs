@@ -320,13 +320,8 @@ impl Found {
             Stop::Limit(_)
             | Stop::Memory(_)
             | Stop::Unsupported(_)
-<<<<<<< HEAD
             | Stop::UncountedPossible(_)
-||||||| 3e86a7b80
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
-=======
             | Stop::Recovery { .. }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             | Stop::TableFull(_) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
@@ -354,13 +349,9 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
-<<<<<<< HEAD
             | Stop::NoBehavior
             | Stop::UncountedPossible(_)
-||||||| 3e86a7b80
-=======
             | Stop::Recovery { .. }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::Output(_)
@@ -942,12 +933,8 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         Stop::Limit(_)
         | Stop::Memory(_)
         | Stop::Unsupported(_)
-<<<<<<< HEAD
         | Stop::UncountedPossible(_)
-||||||| 3e86a7b80
-=======
         | Stop::Recovery { .. }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         | Stop::TableFull(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
@@ -969,15 +956,9 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-<<<<<<< HEAD
-        Stop::Unsupported(_) | Stop::NoBehavior | Stop::UncountedPossible(_) => {
+        Stop::Unsupported(_) | Stop::Recovery { .. } | Stop::NoBehavior | Stop::UncountedPossible(_) => {
             Tier0CompareOutcome::Unsupported
         }
-||||||| 3e86a7b80
-        Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
-=======
-        Stop::Unsupported(_) | Stop::Recovery { .. } => Tier0CompareOutcome::Unsupported,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology
@@ -1330,14 +1311,8 @@ mod tests {
                 storage: &crate::request::Storage {
                     table: crate::request::Table::Growing,
                     spill: None,
-<<<<<<< HEAD
                     live_spill_ram: Default::default(),
-||||||| 3e86a7b80
-                    live_spill_ram: None,
-=======
-                    live_spill_ram: None,
                     cache_dir: None,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
                 },
                 compile: &warpspec_gen::pipeline::CompileOptions::default(),
                 features: &crate::request::Features::default(),

@@ -1,40 +1,13 @@
 //! Resolve CLI and environment choices before loading a specification
 pub(crate) mod dumps;
-<<<<<<< HEAD
 pub(crate) mod limits;
 pub(crate) mod settings;
 use crate::dispatch::{eligibility::Platform, tier0::RacePolicy};
-use crate::{nvrtc, pcal, upgrade};
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-||||||| 3e86a7b80
-mod limits;
-use crate::dispatch::tier0::RacePolicy;
-use crate::{pcal, upgrade};
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-=======
-mod limits;
-use crate::dispatch::tier0::RacePolicy;
-use crate::{engine, pcal, upgrade};
-use clap::{
-    ArgGroup, Args, Parser, Subcommand, ValueEnum,
-    builder::{EnumValueParser, PossibleValue, TypedValueParser},
-};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use crate::{engine, nvrtc, pcal, upgrade};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, builder::{EnumValueParser, PossibleValue, TypedValueParser},};
 pub(crate) use limits::tlc_options;
-<<<<<<< HEAD
 use settings::{LiveSpillRam, Note, Setting, Settings};
-use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
-||||||| 3e86a7b80
-use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode};
-=======
-use std::{
-    env,
-    ffi::{OsStr, OsString},
-    num::NonZeroU32,
-    path::PathBuf,
-    process::ExitCode,
-};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use std::{env, ffi::{OsStr, OsString}, num::NonZeroU32, path::PathBuf, process::ExitCode};
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;
@@ -668,15 +641,9 @@ pub(crate) enum Table {
 pub(crate) struct Storage {
     pub table: Table,
     pub spill: Option<Spill>,
-<<<<<<< HEAD
     pub live_spill_ram: LiveSpillRam,
-||||||| 3e86a7b80
-    pub live_spill_ram: Option<u64>,
-=======
-    pub live_spill_ram: Option<u64>,
     /// `--cache-dir`, which takes a search's files under `--no-cache` too
     pub cache_dir: Option<PathBuf>,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -914,25 +881,15 @@ impl Check {
             (Some(n), None) => Table::Fixed(n),
             (None, None) => Table::Growing,
         };
-<<<<<<< HEAD
         let live_spill_ram = LiveSpillRam::read(&env, &mut settings.notes);
         let cache = Cache::parse(
-            self.cache_dir,
+            self.cache_dir.clone(),
             self.cache_max,
             self.no_cache,
             &env,
             &mut settings.notes,
         )
         .map_err(err)?;
-||||||| 3e86a7b80
-        let live_spill_ram = live_spill_ram(&env).map_err(err)?;
-        let cache =
-            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(err)?;
-=======
-        let live_spill_ram = live_spill_ram(&env).map_err(err)?;
-        let cache = Cache::parse(self.cache_dir.clone(), self.cache_max, self.no_cache, &env)
-            .map_err(err)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(err)?;
         if self.no_trace {
             dumps.drop_traces();
@@ -1409,20 +1366,12 @@ mod tests {
         assert_eq!(
             set.backend,
             Backend::Automatic {
-<<<<<<< HEAD
-                cpu: Cpu::Rustc,
+                cpu: Cpu::Jit,
                 cuda: Cuda {
                     compiler: Some(CudaBackend::Ptx),
                     install: nvrtc::Policy::of(false, true),
                     ..Cuda::default()
                 },
-||||||| 3e86a7b80
-                cpu: Cpu::Rustc,
-                cuda: Some(CudaBackend::Ptx),
-=======
-                cpu: Cpu::Jit,
-                cuda: Some(CudaBackend::Ptx),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             }
         );
         assert_eq!(

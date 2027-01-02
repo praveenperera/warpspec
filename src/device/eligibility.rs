@@ -1,17 +1,9 @@
 //! Choose a device before search and keep its refusal separate from CPU selection
 use super::{
-<<<<<<< HEAD
-    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Engine, Fallback,
+    CPU_REQUEST, CacheKey, CpuOnly, DeviceRun, DeviceWork, DispatchPlan, Fallback,
     MayInterpret, Path, Plan, deadline_from_gpu, execute, interpret,
     places::{Places, placed},
     tier0,
-||||||| 3e86a7b80
-    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Engine, Fallback, MayInterpret, Path,
-    deadline_from_gpu, execute, interpret, tier0,
-=======
-    CPU_REQUEST, CacheKey, CpuOnly, DispatchPlan, Fallback, MayInterpret, Path, deadline_from_gpu,
-    execute, interpret, tier0,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 };
 use crate::{
     cache::{self, CodeUse, KernelSession, Store, key::Key},
@@ -478,11 +470,6 @@ pub(super) fn dispatch_walks<'a>(
         return ready.walk().map(report::Completion::finished);
     }
     ready
-<<<<<<< HEAD
-        .accept_walk(&walked.bound, &package, walked.init, walked.claim)
-||||||| 3e86a7b80
-        .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim)
-=======
         .accept_walk(
             &walked.bound,
             &package,
@@ -491,7 +478,6 @@ pub(super) fn dispatch_walks<'a>(
             None,
             &[],
         )
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         .map(report::Completion::finished)
 }
 
@@ -573,35 +559,7 @@ fn walks<'run, 's>(
     cache: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<Walked<'run, 's>, Refusal> {
-<<<<<<< HEAD
     let (bound, request) = walk_request(ready, input, package)?;
-||||||| 3e86a7b80
-    let model = package
-        .lir()
-        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
-    let init_generated = model.meta.init_generated;
-    let bound = bind(ready, input)?;
-    let request = ready.walk_request(&bound, package).map_err(damaged)?;
-    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
-    if !model.meta.walkable_init() {
-        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
-    }
-=======
-    let model = package
-        .lir()
-        .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
-    let (generated, distinct) = model.meta.init_counts();
-    let init = warpspec_interp::InitCount {
-        generated,
-        distinct,
-    };
-    let bound = bind(ready, input)?;
-    let request = ready.walk_request(&bound, package).map_err(damaged)?;
-    // walk admission reads no device, so its refusal names the walk rather than a missing GPU
-    if !model.meta.walkable_init() {
-        return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
-    }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     let claim = on_device(
         cuda,
         Asked {
@@ -614,7 +572,6 @@ fn walks<'run, 's>(
         |_| {},
         output,
     )?;
-<<<<<<< HEAD
     let (generated, distinct) = lir(package)?.meta.init_counts();
     let init = warpspec_interp::InitCount {
         generated,
@@ -644,15 +601,6 @@ fn lir(package: &CompiledPackage) -> Result<&VerifiedModule, Refusal> {
     package
         .lir()
         .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))
-||||||| 3e86a7b80
-    Ok(Walked {
-        bound,
-        init_generated,
-        claim,
-    })
-=======
-    Ok(Walked { bound, init, claim })
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 fn bind<'run, 's>(

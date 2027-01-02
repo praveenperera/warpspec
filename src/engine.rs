@@ -128,7 +128,6 @@ impl Prepared {
             layout: &model.layout,
             intern: model.intern.as_ref(),
             init_stop: model.init_stop.as_ref(),
-            unkeyed_init: &model.unkeyed_init,
             checks_liveness: model.checks_liveness,
         };
         Ok(Self {
@@ -162,6 +161,7 @@ impl Prepared {
         let drivers = progress::drivers();
         let exit = self.search(storage)?;
         drop(drivers);
+        output.spent_building(jit.compiled_on_demand());
         let internal_stop = matches!(
             exit.claim().outcome(),
             SearchExit::Stopped(EngineStop {

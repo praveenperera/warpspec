@@ -256,71 +256,14 @@ fn execute(
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
     };
-<<<<<<< HEAD
-    if let Some(fault) = exit.walk_fault() {
-        let names = match &exec_model {
-            ExecModel::Compiled(p) => {
-                &p.lir()
-                    .ok_or_else(|| Stop::Fault("missing walk module".into()))?
-                    .meta
-                    .invariant_names
-            }
-            ExecModel::Cached(c) => &c.meta.invariant_names,
-        };
-        let which = &fault.which;
-        if fault.generated <= init.generated
-            || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
-        {
-||||||| 3e86a7b80
-    if let Some(fault) = exit.walk_fault() {
-        let names = match &exec_model {
-            ExecModel::Compiled(p) => {
-                &p.lir()
-                    .ok_or_else(|| Stop::Fault("missing walk module".into()))?
-                    .meta
-                    .invariant_names
-            }
-            ExecModel::Cached(c) => &c.meta.invariant_names,
-        };
-        let which = &fault.which;
-        if fault.generated <= init_generated
-            || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
-        {
-=======
     let behaviors = exit.take_behaviors();
     let arena = exit.take_arena();
     if let Some(handoff) = exit.walk_handoff() {
         if handoff.before.initial != init.generated {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             return Err(Stop::Fault(
                 "walk handoff does not match the compiled model".into(),
             ));
         }
-<<<<<<< HEAD
-        let finished = ready.walk()?;
-        if !matches!(&finished.report.verdict, interp::Verdict::InvariantError {
-            invariant, at: interp::InvariantErrorAt::Successor(_), ..
-        } if invariant == which.name.as_str())
-            || !finished.simulation.as_ref().is_some_and(|simulation| {
-                let replay = &simulation.stats;
-                replay.initial == Some((init.generated, init.distinct))
-                    && replay.states_generated == fault.generated
-                    && replay.failing_trace == Some(fault.behavior)
-            })
-        {
-||||||| 3e86a7b80
-        let finished = ready.walk()?;
-        if !matches!(&finished.report.verdict, interp::Verdict::InvariantError {
-            invariant, at: interp::InvariantErrorAt::Successor(_), ..
-        } if invariant == which.name.as_str())
-            || !finished.simulation.as_ref().is_some_and(|simulation| {
-                let replay = &simulation.stats;
-                replay.initial == Some((init_generated, init_generated))
-                    && replay.states_generated == fault.generated
-                    && replay.failing_trace == Some(fault.behavior)
-            })
-        {
-=======
         if !behaviors.is_empty() {
             exec_model
                 .install_arena(arena.as_deref())
@@ -332,7 +275,6 @@ fn execute(
         };
         let finished = ready.resume_walk(&bound, &exec_model, resume, &behaviors)?;
         if !confirmed(handoff, &finished) {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             return Err(Stop::Fault(
                 "compiled walk disagrees with the interpreter's".into(),
             ));
@@ -346,13 +288,7 @@ fn execute(
     }
     let (claim, registers, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-<<<<<<< HEAD
-        let reason = super::claim_decline(engine, &stop.reason, &storage, output)?;
-||||||| 3e86a7b80
-        let reason = super::claim_decline(engine, &stop.reason, output)?;
-=======
-        let reason = super::claim_decline(&stop.reason, exec_model.places(), output)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let reason = super::claim_decline(&stop.reason, &storage, exec_model.places(), output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
@@ -402,13 +338,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-<<<<<<< HEAD
-    let finished = ready.accept_walk(&bound, &exec_model, init, claim)?;
-||||||| 3e86a7b80
-    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
-=======
     let finished = ready.accept_walk(&bound, &exec_model, init, claim, done, &behaviors)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -469,60 +399,23 @@ fn confirmed(handoff: &WalkHandoff, finished: &interp::FinalReport) -> bool {
 /// What a model lets compiled walks do, read the same way from either origin
 struct Walkable {
     init: interp::InitCount,
-<<<<<<< HEAD
-    /// Whether the walks need no more than safety checks and Init's complete vector
-||||||| 3e86a7b80
-    init_generated: u64,
-    /// Whether the walks need no more than safety checks and Init's complete vector
-=======
     /// Whether the walks can check the model's every property
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     supported: bool,
 }
 
 impl Walkable {
     fn of(source: &Source) -> Result<Self, Stop> {
-<<<<<<< HEAD
-        let (meta, safety) = match source {
-||||||| 3e86a7b80
-        Ok(match source {
-=======
         let (meta, unsupported) = match source {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             Source::Generated(package) => {
                 let lir = package
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
-<<<<<<< HEAD
-                let safety = !package.checks_liveness()
-                    && matches!(lir.live, warpspec_lir::ir::Liveness::Off);
-                (&lir.meta, safety)
-||||||| 3e86a7b80
-                Self {
-                    init_generated: lir.meta.init_generated,
-                    supported: !package.checks_liveness()
-                        && matches!(lir.live, warpspec_lir::ir::Liveness::Off)
-                        && lir.meta.walkable_init(),
-                }
-=======
                 let unsupported = matches!(lir.live, warpspec_lir::ir::Liveness::Unsupported(_));
                 (&lir.meta, unsupported)
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             }
             Source::Cached(warm) => {
-<<<<<<< HEAD
-                let safety = !warm.model.checks_liveness && warm.model.meta.liveness.is_none();
-                (warm.artifact.model.meta(), safety)
-||||||| 3e86a7b80
-            Source::Cached(warm) => Self {
-                init_generated: warm.model.meta.init_generated,
-                supported: !warm.model.checks_liveness
-                    && warm.model.meta.liveness.is_none()
-                    && warm.artifact.model.meta().walkable_init(),
-=======
                 let unsupported = warm.model.checks_liveness && warm.model.meta.liveness.is_none();
                 (warm.artifact.model.meta(), unsupported)
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             }
         };
         let (generated, distinct) = meta.init_counts();
@@ -531,12 +424,7 @@ impl Walkable {
                 generated,
                 distinct,
             },
-<<<<<<< HEAD
-            supported: safety && meta.walkable_init(),
-||||||| 3e86a7b80
-=======
             supported: !meta.view && !unsupported,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         })
     }
 }

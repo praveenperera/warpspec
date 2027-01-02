@@ -17,16 +17,8 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use warpspec_abi::finalization::CheckKind;
-<<<<<<< HEAD
 use warpspec_abi::stop::{GENERATION_STOP_HINT, StopKind};
 use warpspec_abi::wire::{StopDisposition, StopTag};
-||||||| 3e86a7b80
-use warpspec_abi::stop::StopKind;
-use warpspec_abi::wire::{StopDisposition, StopTag};
-=======
-use warpspec_abi::stop::StopKind;
-use warpspec_abi::wire::{CheckpointReport, StopDisposition, StopTag};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
     EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
@@ -750,21 +742,6 @@ impl Render for Tlc<'_> {
         self.finish(resolved.code)
     }
 
-    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
-        let live = self.0.live();
-        if !live.started() {
-            self.preamble();
-            self.start(&[], None);
-        }
-        let rest: Vec<_> = prints.iter().skip(live.prints()).collect();
-        if let Err(e) = self.0.write_user(&rest) {
-            return self.write_fault(e);
-        }
-        rest.iter().for_each(|p| self.print(p));
-        println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-        ExitCode::from(PAUSED)
-    }
-
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
         let prints = self.0.live().rest_of_stop(transcript);
         let stop = &transcript.stop;
@@ -801,7 +778,7 @@ impl Render for Tlc<'_> {
             self.preamble();
             self.start(&[], None);
         }
-        let prints: Vec<_> = live.rest_of_startup(startup).iter().collect();
+        let prints: Vec<_> = startup.iter().skip(live.prints()).collect();
         if let Err(e) = self.0.write_user(&prints) {
             return self.write_fault(e);
         }

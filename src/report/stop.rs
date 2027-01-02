@@ -4,17 +4,9 @@
 //! a verdict, totals or an answer's trace
 use super::render::{Unread, text::heading};
 use super::transcript::StopTranscript;
-<<<<<<< HEAD
-use super::{Declined, Hint, Output, Stage, TraceDisplay, Unanswered};
+use super::{Declined, EncodingCause, Hint, Output, Stage, TraceDisplay, Unanswered};
 use crate::dispatch::{DeviceWork, Path};
-use crate::runner::rustc::NoCargo;
-||||||| 3e86a7b80
-use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
-use crate::runner::rustc::NoCargo;
-=======
-use super::{Declined, EncodingCause, Output, Stage, TraceDisplay, Unanswered};
 use crate::trap::LocatedTrap;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use std::process::ExitCode;
 use warpspec_abi::{
     stop::StopKind,
@@ -118,7 +110,7 @@ impl Output {
                 DeviceWork::Built(what) => Some(what),
                 DeviceWork::Ran(_) => None,
             },
-            Path::Compiled(_) | Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_) => {
+            Path::Compiled | Path::Interpreter | Path::Fallback(_) | Path::InitialStates(_) => {
                 None
             }
         }
@@ -160,38 +152,6 @@ pub(super) fn fault(
     publish(output, tag, &error, None, startup, StopCause::Other)
 }
 
-<<<<<<< HEAD
-/// A rustc runner that cannot be compiled for want of cargo
-pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
-    let tag = StopTag::Kind(StopKind::Build);
-    let (message, hint) = (NoCargo.to_string(), Hint::InstallCargo.to_string());
-    publish(
-        output,
-        tag,
-        &message,
-        Some(&hint),
-        startup,
-        StopCause::Other,
-    )
-}
-
-||||||| 3e86a7b80
-/// A rustc runner that cannot be compiled for want of cargo
-pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
-    let tag = StopTag::Kind(StopKind::Build);
-    let hint = Some(NoCargo::HINT);
-    publish(
-        output,
-        tag,
-        &NoCargo.to_string(),
-        hint,
-        startup,
-        StopCause::Other,
-    )
-}
-
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 /// The message of a check the interpreter cannot take over for `reason`, once the compiled
 /// pipeline stopped for `why`
 fn uncompiled(reason: &str, why: &str) -> String {
@@ -298,17 +258,14 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             hint = why;
             (tag, StopCause::Other)
         }
-<<<<<<< HEAD
         Stop::UncountedPossible(by) => {
             hint = Some(Hint::UncountedPossible(*by).to_string());
             (unsupported(output).0, StopCause::Other)
-||||||| 3e86a7b80
-=======
+        }
         Stop::Recovery { gap, .. } => {
             let (tag, why) = unsupported(output);
             hint = why;
             (tag, StopCause::Recovery(*gap))
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
         Stop::MaybeEval(_) => (
             StopTag::Reason(StopDisposition::Unsettled),
@@ -561,15 +518,7 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
-<<<<<<< HEAD
-        assert_eq!(errors.len(), 5, "{json}");
-||||||| 3e86a7b80
         assert_eq!(errors.len(), 6, "{json}");
-        assert_eq!(errors[3]["cause"]["kind"], "limit");
-        assert_eq!(errors[3]["cause"]["at"], "capacity");
-=======
-        assert_eq!(errors.len(), 6, "{json}");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert_eq!(errors[2]["cause"]["kind"], "limit");
         assert_eq!(errors[2]["cause"]["at"], "capacity");
         assert_eq!(
@@ -577,16 +526,6 @@ mod tests {
             warpspec_abi::TrapReason::Capacity.description()
         );
         assert!(errors[3]["cause"].is_null());
-<<<<<<< HEAD
-        assert_eq!(errors[4]["invariant"], "Inv");
-        assert_eq!(errors[4]["cause"]["kind"], "limit");
-        assert_eq!(errors[4]["cause"]["at"], "capacity");
-||||||| 3e86a7b80
-        assert!(errors[4]["cause"].is_null());
-        assert_eq!(errors[5]["invariant"], "Inv");
-        assert_eq!(errors[5]["cause"]["kind"], "limit");
-        assert_eq!(errors[5]["cause"]["at"], "capacity");
-=======
         assert_eq!(
             errors[4]["cause"],
             json!({"kind":"seq_len","at":"q","detail":"at most 92 elements"})
@@ -594,14 +533,13 @@ mod tests {
         assert_eq!(errors[5]["invariant"], "Inv");
         assert_eq!(errors[5]["cause"]["kind"], "limit");
         assert_eq!(errors[5]["cause"]["at"], "capacity");
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         assert_eq!(
-            errors[4]["cause"]["detail"],
+            errors[5]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
         );
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 5, "{stderr}");
+        assert_eq!(lines.len(), 6, "{stderr}");
         for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
             let tag = if i < 2 {
                 assert_eq!(error["kind"], "runner");

@@ -2,14 +2,8 @@ use crate::{
     atomic::{AtomicFile, Installed},
     cache,
     commands::generate::{Gen, Target},
-<<<<<<< HEAD
-    dispatch::{COMPILED_EFFECTS, Engine},
-    report::Hint,
-||||||| 3e86a7b80
-    dispatch::{COMPILED_EFFECTS, Engine},
-=======
     dispatch::{COMPILED_EFFECTS, cpu_plan},
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    report::Hint,
 };
 use color_eyre::eyre::{Report, Result, WrapErr, ensure, eyre};
 use serde_json::json;

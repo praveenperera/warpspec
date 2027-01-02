@@ -26,8 +26,8 @@ impl<'a> Ran<'a> {
         };
         Some(match path {
             Path::Device(run) => Self::Device(run),
-            Path::Compiled(engine) => Self::Cpu {
-                engine: CpuEngine::Compiled(*engine),
+            Path::Compiled => Self::Cpu {
+                engine: CpuEngine::Compiled,
                 threads,
             },
             Path::Interpreter | Path::Fallback(_) => Self::Cpu {

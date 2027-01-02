@@ -279,18 +279,11 @@ impl From<Stop> for Failure {
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
             Stop::Tautology => StopKind::Tautology,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
-<<<<<<< HEAD
             Stop::Unsupported(_)
+            | Stop::Recovery { .. }
             | Stop::NoBehavior
             | Stop::UncountedPossible(_)
             | Stop::MaybeEval(_) => StopKind::Generation,
-||||||| 3e86a7b80
-            Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
-=======
-            Stop::Unsupported(_) | Stop::Recovery { .. } | Stop::MaybeEval(_) => {
-                StopKind::Generation
-            }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         };
         Self {
             kind,
@@ -587,9 +580,6 @@ impl Execution {
         let text = std::fs::read_to_string(&args.log)
             .map_err(|e| Failure::usage(format!("read log {}: {e}", args.log.display())))?;
         let log = RawLog::parse(&text).map_err(Failure::usage)?;
-<<<<<<< HEAD
-        let env = |key: &str| std::env::var_os(key);
-        let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
         let mut ignored = Vec::new();
         let cache = request::Cache::parse(
             args.cache_dir.clone(),
@@ -600,17 +590,6 @@ impl Execution {
         )
         .map_err(Failure::usage)?;
         self.notes.extend(ignored.iter().map(ToString::to_string));
-||||||| 3e86a7b80
-        let env = |key: &str| std::env::var_os(key);
-        let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
-        let cache =
-            request::Cache::parse(args.cache_dir.clone(), args.cache_max, args.no_cache, &env)
-                .map_err(Failure::usage)?;
-=======
-        let cache =
-            request::Cache::parse(args.cache_dir.clone(), args.cache_max, args.no_cache, &env)
-                .map_err(Failure::usage)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let (options, compile) = generator.conform();
         // held for the whole run, so an upgrade waits for it and one that finished first stops
         // it before it reads or writes the cache or runs compiled code

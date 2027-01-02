@@ -6,41 +6,24 @@
 //! - [`Released`]: a writer gave up its hold, so the cache it wrote to may be trimmed
 //! - [`ExclusiveLayout`]: entries may be removed, except one [`is_leased`]
 
-<<<<<<< HEAD
 use super::{
     entry::{Encoded, StagedEntryFile},
     inventory::is_lower_hex,
-    runner::CompleteRunner,
 };
 use color_eyre::eyre::Result;
-||||||| 3e86a7b80
-use super::{entry::Encoded, runner::CompleteRunner};
-use color_eyre::eyre::{Result, eyre};
-=======
-use super::entry::Encoded;
-use color_eyre::eyre::{Result, eyre};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use std::{
     io,
     path::{Path, PathBuf},
 };
-use warpspec_cachefile::{CacheDir, ExclusiveLock, ExistingHold, Replace, SharedLock, StagedFile};
+use warpspec_cachefile::{CacheDir, ExclusiveLock, ExistingHold, SharedLock};
 
 /// The directory under the cache root that every check of this layout works in
 pub(crate) const LAYOUT: &str = "v1";
 const LAYOUT_LOCK: &str = "cache.lock";
 const PUBLISH_LOCK: &str = "publish.lock";
-<<<<<<< HEAD
-const TARGETS_LOCK: &str = "targets.lock";
 /// The locks a check of this release takes in [`LAYOUT`]
-pub(super) const CHECK_LOCKS: [&str; 3] = [LAYOUT_LOCK, PUBLISH_LOCK, TARGETS_LOCK];
-/// The file in an entry's own directory whose shared lock is the lease
-||||||| 3e86a7b80
-const TARGETS_LOCK: &str = "targets.lock";
-/// The file in an entry's own directory whose shared lock is the lease
-=======
+pub(super) const CHECK_LOCKS: [&str; 2] = [LAYOUT_LOCK, PUBLISH_LOCK];
 /// The file in a runner's directory whose shared lock a release before 0.5.0 holds while it runs
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 const LEASE: &str = ".warpspec-lease";
 
 /// A shared hold on the cache layout: no entry is removed until it is dropped
@@ -266,7 +249,7 @@ pub(super) fn is_lock(name: &str) -> bool {
         .and_then(|n| n.strip_suffix(".lock"));
     matches!(
         name,
-        LAYOUT_LOCK | PUBLISH_LOCK | TARGETS_LOCK | "build.lock" | "write.lock" | "install.lock"
+        LAYOUT_LOCK | PUBLISH_LOCK | "targets.lock" | "build.lock" | "write.lock" | "install.lock"
     ) || runtime.is_some_and(|hash| is_lower_hex(hash, 16))
 }
 

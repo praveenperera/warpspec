@@ -1,76 +1,34 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
-<<<<<<< HEAD
-||||||| 3e86a7b80
-use super::plan::tlc_flag;
-=======
 use super::effects::{proposed, searched};
-use super::plan::tlc_flag;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
     name_symmetry, take_over,
 };
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-<<<<<<< HEAD
-    CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
-    InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, stats_so_far, tier0,
-||||||| 3e86a7b80
-    CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
-    InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, tier0,
-=======
     CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engines, ExecModel,
     InvariantOverflow, Prepared, Ran, Run, Source, TraceWalks, TrapStage, before_decode, cpu_plan,
-    invariant_overflow, prepare_cached_jit, stats_at, tier0,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    invariant_overflow, prepare_cached_jit, stats_at, stats_so_far, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
-<<<<<<< HEAD
 use crate::{
-    report,
+    engine, report,
     request::Cpu,
-    runner::{
-        dfid,
-        storage::{Storage, Table as Keys},
-    },
+    runner::{dfid, storage::Storage},
 };
-||||||| 3e86a7b80
-use crate::{
-    report,
-    request::Cpu,
-    runner::{dfid, storage::Table as Keys},
-};
-=======
-use crate::{engine, report, request::Cpu, runner::dfid};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
-<<<<<<< HEAD
-use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
-use warpspec_abi::wire::graph::GraphDetail;
-||||||| 3e86a7b80
-use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
-=======
 use warpspec_abi::CapacityKind;
-use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+use warpspec_abi::wire::claim::{BfsExit, Checkpoint, ExitClaim, SearchExit};
+use warpspec_abi::wire::graph::GraphDetail;
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
 use warpspec_host::{HostExit, SeenStates};
 use warpspec_interp::{
-<<<<<<< HEAD
-    self as interp, CompiledRegisters, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects,
-    NodeLabels, PackedModel, ReadyRun, Stop,
-||||||| 3e86a7b80
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
-=======
-    self as interp, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    self as interp, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects, NodeLabels, PackedModel, ReadyRun, Stop,
 };
 
 type Outcome = Result<report::Completion, Stop>;
@@ -298,25 +256,11 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 .map_err(|e| Stop::Unsupported(e.to_string()))?,
             None => request,
         };
-<<<<<<< HEAD
-        let warm_code_key = engine.image(cache_key.as_ref());
-        let mut storage = options.storage.clone();
-        if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
-            storage.slots = None;
-        }
+        let warm_code_key = cache_key.as_ref().map(|key| key.key().clone());
+        let mut storage = options.search_storage(self.ready.bounded_by_slots());
         if storage.graph.is_some() && self.ready.counts_revisits() {
             storage.graph = Some(GraphDetail::Edges);
         }
-||||||| 3e86a7b80
-        let warm_code_key = engine.image(cache_key.as_ref());
-        let mut storage = options.storage.clone();
-        if !matches!(storage.table, Keys::Compact(_)) && !self.ready.bounded_by_slots() {
-            storage.slots = None;
-        }
-=======
-        let warm_code_key = cache_key.as_ref().map(|key| key.key().clone());
-        let storage = options.search_storage(self.ready.bounded_by_slots());
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let tier0 = &mut *self.engines.tier0;
         let output = &mut *self.output;
         let cache = self.engines.cache;
@@ -388,34 +332,14 @@ impl<'a, 'run> Attempt<'a, 'run> {
     }
 
     fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
-<<<<<<< HEAD
         if let SearchExit::Bfs(BfsExit::Paused(at)) = exit.claim().outcome() {
-            return match exit.checkpoint() {
-                Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(Box::new(report::Paused {
-                        totals: stats_so_far(at, saved, exit.claim().dispatch()),
-                        saved: saved.clone(),
-                    })))
-                }
-                Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
-            };
-||||||| 3e86a7b80
-        if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            return match exit.checkpoint() {
-                Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
-                }
-                Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
-            };
-=======
-        if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            return self.paused(exit);
+            let at = at.clone();
+            return self.paused(at, exit);
         }
         if let SearchExit::Stopped(stop) = exit.claim().outcome()
             && let ClaimStop::Capacity { limit } = stop.reason
         {
-            return self.ran_out(limit, search.fixed_slots, exit);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+            return self.ran_out(limit, &search.storage, exit);
         }
         let arena = exit.take_arena();
         let claim = exit.claim();
@@ -432,27 +356,25 @@ impl<'a, 'run> Attempt<'a, 'run> {
         self.verify(search, exit)
     }
 
-    fn paused(self, exit: HostExit) -> Outcome {
+    fn paused(self, at: Checkpoint, exit: HostExit) -> Outcome {
         let saved = match exit.checkpoint() {
             Some(saved) if self.plan.options.storage.checkpoint.active() => saved.clone(),
             Some(_) | None => return Err(Stop::Fault("missing checkpoint evidence".into())),
         };
+        let totals = stats_so_far(&at, &saved, exit.claim().dispatch());
         let (_, registers, _) = exit.into_parts();
         let effects = proposed(registers)?;
         Ok(report::Completion::Paused {
-            saved,
+            paused: Box::new(report::Paused { saved, totals }),
             prints: self.ready.pause(effects.prints)?,
         })
     }
 
-    fn ran_out(self, limit: CapacityKind, fixed_slots: bool, exit: HostExit) -> Outcome {
-        if fixed_slots {
-            self.output.hint = Some("Increase --slots or use a growing table");
-        }
+    fn ran_out(self, limit: CapacityKind, storage: &Storage, exit: HostExit) -> Outcome {
         let (_, registers, _) = exit.into_parts();
         let effects = proposed(registers)?;
         let Self { ready, output, .. } = self;
-        Err(output.capacity_stop(limit, || ready.full_table(effects.prints)))
+        Err(output.capacity_stop(limit, storage, || ready.full_table(effects.prints)))
     }
 
     fn stopped(
@@ -480,16 +402,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 };
             }
         }
-<<<<<<< HEAD
-        let reason = claim_decline(self.engine(), reason, &search.storage, self.output)?;
-||||||| 3e86a7b80
-        if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
-            self.output.hint = Some("Increase --slots or use a growing table");
-        }
-        let reason = claim_decline(self.engine(), reason, self.output)?;
-=======
-        let reason = claim_decline(reason, search.model.places(), self.output)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+        let reason = claim_decline(reason, &search.storage, search.model.places(), self.output)?;
         let reason = name_symmetry(&self.ready, reason);
         self.decline(reason)
     }
@@ -536,16 +449,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
         report::overflow(&package, which, trap, path, stats_at(claim)?)
     }
 
-<<<<<<< HEAD
     fn verify(self, search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
         let graph = exit.take_graph();
-        let engine = self.engine();
-||||||| 3e86a7b80
-    fn verify(self, search: Search<'run, '_>, exit: HostExit) -> Outcome {
-        let engine = self.engine();
-=======
-    fn verify(self, search: Search<'run, '_>, exit: HostExit) -> Outcome {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let ready = &self.ready;
         let input = search.input;
         let exec_model = &search.model;
@@ -580,28 +485,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 )));
             }
         };
-<<<<<<< HEAD
-        // a pass supplies totals directly. verification of a witness repeats Init
-        // with effects deferred, so it cannot read even a register fixed at startup.
-        // bind first so malformed claims never turn into interpreter retries
-        let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
-            && !matches!(
-                claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. })
-                    | SearchExit::Dfid(DfidExit::Finished { .. })
-            );
-||||||| 3e86a7b80
-        // a pass supplies totals directly. verification of a witness repeats Init
-        // with effects deferred, so it cannot read even a register fixed at startup.
-        // bind first so malformed claims never turn into interpreter retries
-        let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
-            && !matches!(
-                claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
-                    | SearchExit::Dfid(DfidExit::Finished { .. })
-            );
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let cold = Cold {
             ready,
             input,
@@ -614,15 +497,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
             },
         };
         let warm = Candidate::of(&cold, &claim, self.output);
-<<<<<<< HEAD
         let mut bound =
-            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
-        if needs_registers {
-            return self.decline(Fallback::new(
-                FallbackKind::Unsupported,
-                "verifying this witness requires a TLC register read in Init".into(),
-            ));
-        }
+            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen, effects)?;
         if let Some(log) = &graph {
             // the interpreter shows a set as TLC does, where a packed state lists its members
             let sets = match self.policy.may_interpret() {
@@ -639,18 +515,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 }
             }
         }
-||||||| 3e86a7b80
-        let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
-        if needs_registers {
-            return self.decline(Fallback::new(
-                FallbackKind::Unsupported,
-                "verifying this witness requires a TLC register read in Init".into(),
-            ));
-        }
-=======
-        let bound =
-            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen, effects)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;
         if let (Some(warm), Some(store)) = (warm, self.engines.cache) {

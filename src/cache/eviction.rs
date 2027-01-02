@@ -1,20 +1,9 @@
 //! Finds the entries warpspec owns in a cache and removes them, oldest first
 //!
-<<<<<<< HEAD
 //! [`scan`] lists only what [`super::entry`] proves warpspec wrote, by its header or by its
 //! marker and everything in it, and [`trim`] removes from that list. Removing takes the layout
 //! to itself, so every entry it sees is either published or abandoned by a process that was
 //! killed, and it skips a runner that is leased and what a running older release may be using
-||||||| 3e86a7b80
-//! [`scan`] lists only what a marker, header or key name proves is warpspec's, and [`trim`]
-//! removes from that list. Removing takes the layout to itself, so every entry it sees is either
-//! published or abandoned by a process that was killed, and it skips a runner that is leased
-=======
-//! [`scan`] lists only what a marker, header or key name proves is warpspec's, and [`trim`]
-//! removes from that list. Removing takes the layout to itself, so every entry it sees is either
-//! published or abandoned by a process that was killed. Runners a release before 0.5.0 built, and
-//! what it built them from, go before anything a check still reads, except one such a release runs
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 
 use super::{
     entry::{EntryFile, EntryTree, Layout, OldRecord, SHARED_BUILD, owns_shared_build},
@@ -22,18 +11,9 @@ use super::{
     inventory,
     kernel::kernel_place,
     key::Key,
-<<<<<<< HEAD
-    lease::{ArtifactLease, ExclusiveLayout, OlderHold, OlderLocks},
+    lease::{ExclusiveLayout, OlderHold, OlderLocks, is_leased},
 };
-use crate::{
-    device::{Backend, CudaCompiler},
-    runner::runtime::Tree,
-||||||| 3e86a7b80
-    lease::{ArtifactLease, ExclusiveLayout},
-=======
-    lease::{ExclusiveLayout, is_leased},
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
-};
+use crate::device::{Backend, CudaCompiler};
 use std::{
     collections::{HashMap, hash_map::Entry as Slot},
     fs,
@@ -85,19 +65,9 @@ pub(super) enum Role {
     MetaOf(Key),
     /// A warm startup of the code image with this key, useless without it
     WarmOf(Key),
-<<<<<<< HEAD
     /// Read by no check of this release: a staged file whose writer was killed before
     /// publishing it, or what only another release used
     Leftover,
-||||||| 3e86a7b80
-    /// A staged file whose writer was killed before publishing it
-    Abandoned,
-=======
-    /// A staged file whose writer was killed before publishing it
-    Abandoned,
-    /// What a release before 0.5.0 kept for its rustc runners
-    Retired,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 }
 
 pub(crate) struct Entry {
@@ -124,15 +94,7 @@ impl Entry {
         };
         let key = match &role {
             Role::Image(key) => Some(key.clone()),
-<<<<<<< HEAD
             Role::Whole | Role::MetaOf(_) | Role::WarmOf(_) | Role::Leftover => None,
-||||||| 3e86a7b80
-            Role::Whole | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => None,
-=======
-            Role::Whole | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned | Role::Retired => {
-                None
-            }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         };
         Ok(Some(Self {
             path,
@@ -148,7 +110,6 @@ impl Entry {
 
     /// Whether the code cache limit counts this, as it does an image and all that belongs to it
     pub(super) fn is_jit(&self) -> bool {
-<<<<<<< HEAD
         self.area == Area::Code
     }
 
@@ -164,54 +125,13 @@ impl Entry {
             (true, _) => Some(OlderLocks::BeforeLayout),
             (false, Area::Nvrtc) => Some(OlderLocks::NvrtcInstall),
             (false, _) => None,
-||||||| 3e86a7b80
-        match self.role {
-            Role::Image(_) | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => true,
-            Role::Whole => false,
-=======
-        match self.role {
-            Role::Image(_) | Role::MetaOf(_) | Role::WarmOf(_) | Role::Abandoned => true,
-            Role::Whole | Role::Retired => false,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
 
-<<<<<<< HEAD
     fn is_leased(&self) -> io::Result<bool> {
         match self.area {
             Area::Models if self.path.is_dir() => {
-                ArtifactLease::is_held(&CacheDir::root(&self.path))
-||||||| 3e86a7b80
-    /// Removes the entry unless a program in it may be running. The only way an entry is removed
-    fn reclaim(&self, removal: Removal<'_>) -> io::Result<Reclaimed> {
-        let leased = match self.area {
-            Area::Models => ArtifactLease::is_held(&CacheDir::root(&self.path))?,
-            Area::Code | Area::Target | Area::Nvrtc => false,
-        };
-        if leased {
-            return Ok(Reclaimed::Leased);
-        }
-        match (removal, self.area) {
-            (Removal::DryRun, _) => {}
-            (Removal::Under(layout), Area::Code) => layout.remove_file(&self.path)?,
-            (Removal::Under(layout), Area::Models | Area::Target | Area::Nvrtc) => {
-                layout.remove_tree(&self.path)?;
-=======
-    /// Removes the entry unless a program in it may be running. The only way an entry is removed
-    fn reclaim(&self, removal: Removal<'_>) -> io::Result<Reclaimed> {
-        let leased = match self.area {
-            Area::Models => is_leased(&CacheDir::root(&self.path))?,
-            Area::Code | Area::Target | Area::Nvrtc => false,
-        };
-        if leased {
-            return Ok(Reclaimed::Leased);
-        }
-        match (removal, self.area) {
-            (Removal::DryRun, _) => {}
-            (Removal::Under(layout), Area::Code) => layout.remove_file(&self.path)?,
-            (Removal::Under(layout), Area::Models | Area::Target | Area::Nvrtc) => {
-                layout.remove_tree(&self.path)?;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+                is_leased(&CacheDir::root(&self.path))
             }
             Area::Models
             | Area::Code
@@ -344,60 +264,9 @@ pub(crate) fn scan_for(root: &Path, scan: Scan) -> io::Result<Vec<Entry>> {
         return Err(io::Error::other("cache root is not a directory"));
     }
     let mut entries = vec![];
-<<<<<<< HEAD
     for (place, holds, layout) in PLACES {
         if scan.covers(holds, layout) {
             scan_place(&CacheDir::under(root, place), holds, layout, &mut entries)?;
-||||||| 3e86a7b80
-    for (dir, tree, old) in [
-        (EntryTree::Runner.dir(), EntryTree::Runner, false),
-        ("models", EntryTree::Runner, true),
-        (EntryTree::Target.dir(), EntryTree::Target, false),
-        ("targets", EntryTree::Target, true),
-        ("v1/target", EntryTree::Target, false),
-        ("target", EntryTree::Target, true),
-        (EntryTree::Nvrtc.dir(), EntryTree::Nvrtc, false),
-    ] {
-        scan_trees(&CacheDir::under(root, dir), tree, old, &mut entries)?;
-    }
-    scan_images(&EntryFile::Code.dir(root), false, &mut entries)?;
-    scan_images(&CacheDir::under(root, "code"), true, &mut entries)?;
-    for (dir, old) in [
-        (kernel_dir(root, CudaCompiler::DirectPtx), false),
-        (CacheDir::under(root, "ptx"), true),
-        (kernel_dir(root, CudaCompiler::Nvrtc), false),
-        (CacheDir::under(root, "cuda"), true),
-    ] {
-        for (name, path) in files_in(&dir)? {
-            if owned_kernel(&dir, &name) {
-                entries.extend(Entry::measured(path, Area::Code, old, Role::Whole)?);
-            }
-=======
-    for (dir, tree, old) in [
-        (EntryTree::Runner.dir(), EntryTree::Runner, false),
-        ("models", EntryTree::Runner, true),
-        (EntryTree::Target.dir(), EntryTree::Target, false),
-        ("targets", EntryTree::Target, true),
-        ("v1/target", EntryTree::Target, false),
-        ("target", EntryTree::Target, true),
-        (EntryTree::Runtime.dir(), EntryTree::Runtime, false),
-        (EntryTree::Nvrtc.dir(), EntryTree::Nvrtc, false),
-    ] {
-        scan_trees(&CacheDir::under(root, dir), tree, old, &mut entries)?;
-    }
-    scan_images(&EntryFile::Code.dir(root), false, &mut entries)?;
-    scan_images(&CacheDir::under(root, "code"), true, &mut entries)?;
-    for (dir, old) in [
-        (kernel_dir(root, CudaCompiler::DirectPtx), false),
-        (CacheDir::under(root, "ptx"), true),
-        (kernel_dir(root, CudaCompiler::Nvrtc), false),
-        (CacheDir::under(root, "cuda"), true),
-    ] {
-        for (name, path) in files_in(&dir)? {
-            if owned_kernel(&dir, &name) {
-                entries.extend(Entry::measured(path, Area::Code, old, Role::Whole)?);
-            }
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
     entries.sort_by(|a, b| (a.used, &a.path).cmp(&(b.used, &b.path)));
@@ -410,7 +279,6 @@ fn scan_place(
     layout: Layout,
     entries: &mut Vec<Entry>,
 ) -> io::Result<()> {
-<<<<<<< HEAD
     if let Holds::SharedBuild = holds {
         if dir.probe()? == ExistingDir::Real && owns_shared_build(&dir.path()) {
             let role = left_by_older(layout);
@@ -418,24 +286,10 @@ fn scan_place(
         }
         return Ok(());
     }
-||||||| 3e86a7b80
-    let area = match tree {
-        EntryTree::Runner => Area::Models,
-        EntryTree::Target => Area::Target,
-        EntryTree::Nvrtc => Area::Nvrtc,
-    };
-=======
-    let (area, role) = match tree {
-        EntryTree::Runner => (Area::Models, Role::Retired),
-        EntryTree::Target | EntryTree::Runtime => (Area::Target, Role::Retired),
-        EntryTree::Nvrtc => (Area::Nvrtc, Role::Whole),
-    };
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     for (name, path, kind) in items_in(dir)? {
-<<<<<<< HEAD
         let owned = match holds {
             Holds::Trees(tree) => (kind.is_dir() && tree.owns(&name, &path, layout))
-                .then(|| tree_entry(tree, &name, layout)),
+                .then(|| tree_entry(tree, layout)),
             Holds::Files(file) if kind.is_file() => {
                 file_role(dir, file, &name).map(|role| (Area::Code, role))
             }
@@ -456,13 +310,6 @@ fn scan_place(
         };
         if let Some((area, role)) = owned {
             entries.extend(Entry::measured(path, area, layout, role)?);
-||||||| 3e86a7b80
-        if kind.is_dir() && tree.owns(&name, &CacheDir::root(&path)) {
-            entries.extend(Entry::measured(path, area, old, Role::Whole)?);
-=======
-        if kind.is_dir() && tree.owns(&name, &CacheDir::root(&path)) {
-            entries.extend(Entry::measured(path, area, old, role.clone())?);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         }
     }
     Ok(())
@@ -477,12 +324,11 @@ fn left_by_older(layout: Layout) -> Role {
     }
 }
 
-fn tree_entry(tree: EntryTree, name: &str, layout: Layout) -> (Area, Role) {
+fn tree_entry(tree: EntryTree, layout: Layout) -> (Area, Role) {
     match tree {
         EntryTree::Runner => (Area::Models, Role::Whole),
-        // no check of this release builds in another's directory
-        EntryTree::Target if name != Tree::hash() => (Area::Build, left_by_older(layout)),
-        EntryTree::Target => (Area::Build, Role::Whole),
+        // no check of this release builds runners
+        EntryTree::Target => (Area::Build, left_by_older(layout)),
         EntryTree::Nvrtc => (Area::Nvrtc, Role::Whole),
         EntryTree::Runtime | EntryTree::Bundled => (Area::Runtime, left_by_older(layout)),
     }
@@ -643,7 +489,6 @@ pub(crate) fn total_bytes(entries: &[Entry]) -> u64 {
 
 /// Removes those of `entries` that `limit` does not keep, in this order:
 ///
-<<<<<<< HEAD
 /// 1. what no check of this release reads, whatever the limit: files abandoned before they were
 ///    published, and what older releases left in the layout
 /// 2. `.wswarm` and `.wsmeta` files whose `.wscode` is gone, oldest first
@@ -651,19 +496,6 @@ pub(crate) fn total_bytes(entries: &[Entry]) -> u64 {
 /// 4. the rest, least recently used first. A live `.wswarm` and then `.wsmeta` go right before
 ///    their own `.wscode`, so a tight limit drops them and keeps the image, while stale models
 ///    and runners still go before a fresh image and all that belongs to it
-||||||| 3e86a7b80
-/// 1. files abandoned before they were published, whatever the limit
-/// 2. `.wswarm` and `.wsmeta` files whose `.wscode` is gone, oldest first
-/// 3. the rest, least recently used first. A live `.wswarm` and then `.wsmeta` go right before
-///    their own `.wscode`, so a tight limit drops them and keeps the image, while stale models
-///    and runners still go before a fresh image and all that belongs to it
-=======
-/// 1. files abandoned before they were published, whatever the limit
-/// 2. what nothing reads, oldest first: `.wswarm` and `.wsmeta` files whose `.wscode` is gone,
-///    and the runners, build directories and runtime sources of a release before 0.5.0
-/// 3. the rest, least recently used first. A live `.wswarm` and then `.wsmeta` go right before
-///    their own `.wscode`, so a tight limit drops them and keeps the image
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 ///
 /// Removing a `.wscode` removes what belongs to it too, leaving no orphan. An entry that cannot
 /// be removed does not keep the others
@@ -812,20 +644,11 @@ fn eviction_order(
     limit: Limit,
 ) -> (u8, SystemTime, u8) {
     let (image, rank) = match &entry.role {
-<<<<<<< HEAD
         Role::Leftover => return (0, entry.used, 0),
         Role::Whole | Role::Image(_) => {
             let fits = !matches!(limit, Limit::Bytes(max) if entry.size > max);
             return (if fits { 3 } else { 2 }, entry.used, 2);
         }
-||||||| 3e86a7b80
-        Role::Abandoned => return (0, entry.used, 0),
-        Role::Whole | Role::Image(_) => return (2, entry.used, 2),
-=======
-        Role::Abandoned => return (0, entry.used, 0),
-        Role::Retired => return (1, entry.used, 0),
-        Role::Whole | Role::Image(_) => return (2, entry.used, 2),
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         Role::WarmOf(key) => (key, 0),
         Role::MetaOf(key) => (key, 1),
     };

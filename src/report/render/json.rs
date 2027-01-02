@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::trace_recovery::{RecoveryFailureKind, RecoveryPhase, TraceRecoveryOutcome};
-use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{
     AliasedTrace, CheckError, DisplayKind, InitReported, InitStep, IntegerPolicy, NextCause,
     PostconditionHeld, Postconditions, PrintPhase, PropertyKind, RowFault, StateCheck, Trace,
@@ -30,14 +29,8 @@ impl Render for Json<'_> {
         ExitCode::from(stop.stop.tag.kind().exit_code())
     }
 
-<<<<<<< HEAD
     fn paused(&self, paused: &Paused, startup: &[Vec<String>]) -> ExitCode {
         println!("{}", draft::paused(self.0, paused, PAUSED, startup));
-||||||| 3e86a7b80
-=======
-    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
-        println!("{}", draft::paused(self.0, saved, PAUSED, prints));
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         ExitCode::from(PAUSED)
     }
 

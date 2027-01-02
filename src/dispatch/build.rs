@@ -13,31 +13,13 @@
 
 use super::withheld::Withheld;
 use super::{
-<<<<<<< HEAD
-    CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks,
+    CPU_REQUEST, CheckEffects, Path, Plan, Prepared, Run, TraceWalks, cpu_plan,
     eligibility::{self, BuildStep, Work},
-    lower_decline, prepare, simulate,
-||||||| 3e86a7b80
-    CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility,
-    lower_decline, prepare,
-=======
-    CPU_REQUEST, CheckEffects, Path, Plan, Prepared, Run, TraceWalks, cpu_plan, eligibility,
-    lower_decline,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
+    lower_decline, simulate,
 };
 use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
-<<<<<<< HEAD
 use crate::request::{Cpu, Mode, Request};
-use crate::runner::rustc;
-||||||| 3e86a7b80
-use crate::request::{Backend, Cpu, Mode, Request};
-use crate::runner::rustc;
-use std::path::Path as FilePath;
-=======
-use crate::request::{Backend, Cpu, Mode, Request};
-use std::path::Path as FilePath;
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,18 +38,10 @@ enum StartupBuild {
 
 /// What a build came to
 enum Outcome {
-<<<<<<< HEAD
     /// The GPU's kernels compiled, which the report already names
     Kernels,
     /// The GPU that was asked for builds nothing
     Refused(Result<report::Completion, Stop>),
-    /// The rustc runner could not be built because cargo is unavailable
-    NoCargo,
-||||||| 3e86a7b80
-    /// The rustc runner could not be built because cargo is unavailable
-    NoCargo,
-=======
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
     Built(Option<CodeUse>),
     /// The compiler declined the model
@@ -81,71 +55,15 @@ pub(super) fn run(
     store: Option<&Store>,
     mut output: report::Output,
 ) -> ExitCode {
-<<<<<<< HEAD
     let work = match &r.mode {
         Mode::Walk(_) => Work::Walks,
         Mode::Bfs | Mode::Continue | Mode::Dfid(_) => Work::Search,
     };
     // a CPU named outright stops before startup, which a GPU's kernels need
     if let Some(cpu) = eligibility::cpu_alone(r.backend)
-        && let Err(stop) = engine(cpu, work, store)
+        && let Err(stop) = engine(cpu, work)
     {
         return output.stop(stop);
-||||||| 3e86a7b80
-    let engine = match (&r.mode, r.backend) {
-        (Mode::Walk(_), _) => {
-            return output.stop(Stop::Unsupported(
-                "--build-only builds a search, not --simulate or --generate".into(),
-            ));
-        }
-        (_, Backend::Gpu { cuda }) => {
-            let stop = eligibility::mode_without_cpu(
-                cuda,
-                "--build-only builds for the CPU, not the GPU",
-                &mut output,
-            );
-            return output.stop(stop);
-        }
-        (_, Backend::Cpu(cpu) | Backend::Automatic { cpu, .. }) => match cpu {
-            Cpu::Auto | Cpu::Jit => Engine::Jit,
-            Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Engine::Rustc,
-            Cpu::Rustc => {
-                return output.stop(Stop::Unsupported(
-                    "--build-only --cpu-backend rustc with the cache off, which keeps no runner"
-                        .into(),
-                ));
-            }
-            Cpu::Interp => {
-                return output.stop(Stop::Unsupported(
-                    "--build-only has nothing to build for the interpreter".into(),
-                ));
-            }
-        },
-    };
-=======
-    match (&r.mode, r.backend) {
-        (Mode::Walk(_), _) => {
-            return output.stop(Stop::Unsupported(
-                "--build-only builds a search, not --simulate or --generate".into(),
-            ));
-        }
-        (_, Backend::Gpu { cuda }) => {
-            let stop = eligibility::mode_without_cpu(
-                cuda,
-                "--build-only builds for the CPU, not the GPU",
-                &mut output,
-            );
-            return output.stop(stop);
-        }
-        (_, Backend::Cpu(cpu) | Backend::Automatic { cpu, .. }) => match cpu {
-            Cpu::Auto | Cpu::Jit => {}
-            Cpu::Interp => {
-                return output.stop(Stop::Unsupported(
-                    "--build-only has nothing to build for the interpreter".into(),
-                ));
-            }
-        },
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
@@ -176,15 +94,15 @@ pub(super) fn run(
         StartupOutcome::Settled(done) => Ok(StartupBuild::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
-<<<<<<< HEAD
         StartupOutcome::Ready(ready) => {
             let step =
                 eligibility::build(&ready, r.backend, work, plan, &model, store, &mut output);
             Ok(StartupBuild::Ready(match step {
                 BuildStep::Built => Ok(Outcome::Kernels),
                 BuildStep::Ended(stop) => Ok(Outcome::Refused(stop)),
-                BuildStep::Cpu(cpu) => engine(cpu, work, store)
-                    .and_then(|engine| build(&ready, engine, r.compile, store, &mut output)),
+                BuildStep::Cpu(cpu) => {
+                    engine(cpu, work).and_then(|()| build(&ready, r.compile, store, &mut output))
+                }
             }))
         }
     };
@@ -193,26 +111,6 @@ pub(super) fn run(
         None => interp::startup(&r.spec, &r.cfg, config, started),
     };
     if withheld.needed() {
-||||||| 3e86a7b80
-        StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(build(
-            &ready,
-            engine,
-            r.compile,
-            store,
-            &mut output,
-        ))),
-    });
-    if withheld.asked.load(Ordering::Relaxed) {
-=======
-        StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(build(
-            &ready,
-            r.compile,
-            store,
-            &mut output,
-        ))),
-    });
-    if withheld.asked.load(Ordering::Relaxed) {
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         return output.misused(
             "--build-only cannot build this spec without the processes or writes its ASSUMEs and \
              constants need, such as IOExec's or a write a later read depends on, and a build \
@@ -222,20 +120,12 @@ pub(super) fn run(
     }
     match result {
         Ok(StartupBuild::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
-<<<<<<< HEAD
         Ok(StartupBuild::Ready(Ok(Outcome::Kernels))) => output.built(),
         Ok(StartupBuild::Ready(Ok(Outcome::Refused(stop)))) => {
             output.show(stop, Vec::new(), &effects)
         }
-        Ok(StartupBuild::Ready(Ok(Outcome::Built(engine, code)))) => {
-            output.start(Path::Compiled(engine));
-||||||| 3e86a7b80
-        Ok(StartupBuild::Ready(Ok(Outcome::Built(engine, code)))) => {
-            output.start(Path::Compiled(engine));
-=======
         Ok(StartupBuild::Ready(Ok(Outcome::Built(code)))) => {
             output.start(Path::Compiled);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
             output.cached(code);
             output.built()
         }
@@ -250,8 +140,8 @@ pub(super) fn run(
     }
 }
 
-/// The engine `cpu` builds `work` for
-fn engine(cpu: Cpu, work: Work, store: Option<&Store>) -> Result<Engine, Stop> {
+/// Whether `cpu` builds `work`
+fn engine(cpu: Cpu, work: Work) -> Result<(), Stop> {
     match work {
         Work::Search => {}
         Work::Walks => {
@@ -261,11 +151,7 @@ fn engine(cpu: Cpu, work: Work, store: Option<&Store>) -> Result<Engine, Stop> {
         }
     }
     match cpu {
-        Cpu::Auto | Cpu::Jit => Ok(Engine::Jit),
-        Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Ok(Engine::Rustc),
-        Cpu::Rustc => Err(Stop::Unsupported(
-            "--build-only --cpu-backend rustc with the cache off, which keeps no runner".into(),
-        )),
+        Cpu::Auto | Cpu::Jit => Ok(()),
         Cpu::Interp => Err(Stop::Unsupported(
             "--build-only has nothing to build for the interpreter".into(),
         )),

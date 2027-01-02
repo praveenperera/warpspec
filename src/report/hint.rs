@@ -1,5 +1,5 @@
 //! What the user can change so that a check which stopped would answer
-use crate::runner::{rustc::NoCargo, storage::Storage};
+use crate::runner::storage::Storage;
 use std::fmt;
 use warpspec_abi::CapacityKind;
 use warpspec_gen::pipeline::{DeclineReason, types::Budget};
@@ -19,7 +19,6 @@ pub(crate) enum Hint {
     SafetyOnly,
     /// Move a temporal INVARIANT to PROPERTY
     TemporalProperty,
-    InstallCargo,
     /// Leave out the POSTCONDITION or `_POSSIBLE` that has no answer after a passing search
     DropCheck,
     /// Leave out the cfg's `_POSSIBLE` predicates or what does not count them
@@ -85,7 +84,6 @@ impl fmt::Display for Hint {
             Self::Slots => f.write_str("Increase --slots or use a growing table"),
             Self::SafetyOnly => f.write_str("Use --skip-liveness to check only safety properties"),
             Self::TemporalProperty => f.write_str("Check temporal formulas with PROPERTY."),
-            Self::InstallCargo => f.write_str(NoCargo::HINT),
             Self::DropCheck => f.write_str(
                 "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry \
                  from the cfg to check the model without it",

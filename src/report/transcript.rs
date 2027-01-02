@@ -145,7 +145,7 @@ impl Phrasing {
             Verdict::InitError { at, .. } => Self {
                 init: match at {
                     InitStep::Predicate => InitPhrasing::PredicateRaised,
-                    InitStep::Incomplete | InitStep::Unprintable | InitStep::State(_) => {
+                    InitStep::Incomplete | InitStep::Unprintable | InitStep::State(..) => {
                         InitPhrasing::StateRaised
                     }
                 },
@@ -523,17 +523,9 @@ impl LiveTranscript {
         printed(self.rest(transcript))
     }
 
-<<<<<<< HEAD
-    /// What startup printed that has not been shown yet
-    pub(crate) fn rest_of_startup(self, startup: &[Vec<String>]) -> &[Vec<String>] {
-        let shown = self.shown.map_or(0, |(_, prints)| prints);
-        &startup[shown.min(startup.len())..]
-||||||| 3e86a7b80
-=======
     /// How many prints it showed, which are the ones startup made
     pub(crate) fn prints(self) -> usize {
         self.shown.map_or(0, |(_, prints)| prints)
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     }
 
     /// The prints of a stop still to show, whose first are the ones startup made
@@ -1613,7 +1605,7 @@ fn quiet_replay(verdict: &Verdict) -> bool {
                 ..
             } => replay == Replay::Quiet,
             K::InvariantError {
-                at: ContinueRaise::Initial(_) | ContinueRaise::Pruned(_),
+                at: ContinueRaise::Initial(_) | ContinueRaise::Pruned { .. },
                 ..
             }
             | K::Invariant(_)

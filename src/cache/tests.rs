@@ -7,16 +7,9 @@ use super::{
     *,
 };
 use crate::{
-<<<<<<< HEAD
     device::{Backend, CudaCompiler, toolchain::KernelCache},
-||||||| 3e86a7b80
-    device::{CudaCompiler, cuda::KernelCache},
-=======
-    device::{CudaCompiler, cuda::KernelCache},
     dispatch::CPU_REQUEST,
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
     request::{CacheLimit, CachePolicy},
-    runner::runtime::Tree,
 };
 use std::{
     fs::{self, File},
@@ -112,18 +105,25 @@ fn a_cache_file_names_a_key_in_one_spelling_only() {
 /// `bytes`, and 0.4.0's runtime sources
 fn retired(root: &std::path::Path, bytes: u64) -> [std::path::PathBuf; 3] {
     use entry::EntryTree::{Runner, Runtime, Target};
+    use sha2::{Digest, Sha256};
     [
-        (Runner, "a".repeat(20), 100),
-        (Target, "b".repeat(16), bytes),
-        (Runtime, "b".repeat(16), 100),
+        (Runner, "a".repeat(20), "runner", 100),
+        (Target, "b".repeat(16), "target/release/deps/libserde-1a2b.rlib", bytes),
+        (Runtime, "b".repeat(16), "lib.rs", 100),
     ]
-    .map(|(tree, name, bytes)| {
+    .map(|(tree, name, held, bytes)| {
         let own = tree.entry(root, &name);
         own.dir.create_dir().unwrap();
         let dir = own.dir.path();
-        std::fs::write(dir.join(own.marker.file), &own.marker.text).unwrap();
-        let held = std::fs::File::create(dir.join("held")).unwrap();
-        held.set_len(bytes).unwrap();
+        let mut marker = own.marker.text.clone();
+        if tree == Runtime {
+            let digest = Sha256::digest(vec![0; bytes as usize]);
+            marker += &format!("{digest:x} {bytes} {held}\n");
+        }
+        std::fs::write(dir.join(own.marker.file), marker).unwrap();
+        let held = dir.join(held);
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        std::fs::File::create(held).unwrap().set_len(bytes).unwrap();
         dir
     })
 }
@@ -134,32 +134,11 @@ fn code_image(root: &std::path::Path, key: char) -> std::path::PathBuf {
     let path = dir
         .path()
         .join(format!("{}.wscode", key.to_string().repeat(64)));
-    std::fs::write(&path, [0; 100]).unwrap();
+    std::fs::write(&path, [&wscode::MAGIC[..], &[0; 100]].concat()).unwrap();
     path
 }
 
 #[test]
-<<<<<<< HEAD
-fn only_a_limit_the_user_set_counts_shared_build_directories() {
-    let dir = tempfile::tempdir().unwrap();
-    let own = entry::EntryTree::Target.entry(dir.path(), Tree::hash());
-    own.dir.create_dir().unwrap();
-    std::fs::write(own.dir.path().join(own.marker.file), &own.marker.text).unwrap();
-    let deps = own.dir.path().join("target/release/deps");
-    std::fs::create_dir_all(&deps).unwrap();
-    let object = std::fs::File::create(deps.join("libserde-1a2b.rlib")).unwrap();
-    object.set_len((128 << 20) + 1).unwrap();
-    let trim = |limit| {
-||||||| 3e86a7b80
-fn only_a_limit_the_user_set_counts_shared_build_directories() {
-    let dir = tempfile::tempdir().unwrap();
-    let own = entry::EntryTree::Target.entry(dir.path(), &"b".repeat(64));
-    own.dir.create_dir().unwrap();
-    std::fs::write(own.dir.path().join(own.marker.file), &own.marker.text).unwrap();
-    let object = std::fs::File::create(own.dir.path().join("object")).unwrap();
-    object.set_len((128 << 20) + 1).unwrap();
-    let trim = |limit| {
-=======
 fn the_default_limit_removes_what_old_releases_built_before_any_image() {
     let trim = |bytes| {
         let dir = tempfile::tempdir().unwrap();
@@ -169,13 +148,13 @@ fn the_default_limit_removes_what_old_releases_built_before_any_image() {
         file.set_modified(old).unwrap();
         // the old release wrote last, so age alone would remove the image first
         let retired = retired(dir.path(), bytes);
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
         let layout = SharedLayout::hold(dir.path()).unwrap();
         Limits::new(None, None).trim(layout.release());
         assert!(image.exists());
         retired.map(|dir| dir.exists())
     };
-    assert_eq!(trim(1 << 20), [true; 3]);
+    // a runner goes by age, and what built runners goes at any limit
+    assert_eq!(trim(1 << 20), [true, false, false]);
     assert!(!trim(128 << 20)[1]);
 }
 
@@ -190,11 +169,11 @@ fn cleaning_removes_what_old_releases_built_except_a_runner_in_use() {
         .lock_shared(".warpspec-lease")
         .unwrap();
     let clean = |removal: Removal<'_>| {
-        let trimmed = eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal).unwrap();
-        (trimmed.entries, trimmed.leased)
+        let trimmed = eviction::trim(eviction::scan(root).unwrap(), Limit::Clean, removal);
+        (trimmed.removed.len(), trimmed.leased)
     };
     assert_eq!(clean(Removal::DryRun), (2, 1));
-    let alone = || ExclusiveLayout::try_hold(root).unwrap();
+    let alone = || ExclusiveLayout::try_hold(root).unwrap().unwrap();
     assert_eq!(clean(Removal::Under(&alone())), (2, 1));
     assert_eq!(
         retired.each_ref().map(|dir| dir.exists()),

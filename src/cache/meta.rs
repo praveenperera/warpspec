@@ -9,21 +9,7 @@ use super::{
 use crate::dispatch::CPU_REQUEST;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-<<<<<<< HEAD
-use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::GenerationLimit,
-};
-||||||| 3e86a7b80
-use warpspec_abi::wire::claim::UnkeyedInit;
-use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
-    types::GenerationLimit,
-};
-=======
-use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_gen::pipeline::{CompileOptions, CompiledPackage, types::GenerationLimit};
->>>>>>> ffea835fb2d3d17c601699a0ac7a9bea0aba3e9f
 use warpspec_lir::{
     cpu::lower_cpu_module,
     ir::{InitStop, Intern},
