@@ -506,11 +506,11 @@ fn a_search_whose_states_a_finalizer_may_read_is_saved() {
             continue;
         }
         assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
-        assert_eq!(v["violation"], "Small", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Small", "{backend}: {v}");
         let states = v["trace"].as_array().expect("trace");
         let xs: Vec<_> = states.iter().map(|s| &s["tla"]["x"]).collect();
         assert_eq!(xs, ["0", "1", "2"], "{backend}: {v}");
-        assert_eq!(v["checkpoint"]["saves"], 1, "{backend}: {v}");
+        assert_eq!(v["checkpoint"]["saves"], 2, "{backend}: {v}");
         assert_eq!(engine(arg(&saved)), "interpreter", "{backend}");
     }
 }
