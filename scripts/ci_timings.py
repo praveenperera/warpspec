@@ -62,7 +62,7 @@ def test_seconds(log: str, threads: int) -> dict[str, float]:
             for name, status, at in finished:
                 if (following := next(waiting, None)) is not None:
                     started[following] = at
-                if status != "ignored":
+                if status == "ok":
                     # output of parallel tests can arrive out of order
                     seconds[name] = max(0.01, round(at - started.get(name, at), 2))
             begun = None
@@ -87,8 +87,8 @@ def main(args: list[str]) -> None:
     chosen = [job for job in jobs if re.fullmatch(pattern, job[1])]
     if not chosen:
         fail(f"no job matches {pattern}")
-    if unfinished := [name for _, name, conclusion in chosen if conclusion != "success"]:
-        fail(f"only successful jobs give durations: {', '.join(unfinished)}")
+    if unfinished := [name for _, name, end in chosen if end not in ("success", "failure")]:
+        fail(f"only finished jobs give durations: {', '.join(unfinished)}")
     with ThreadPoolExecutor(8) as pool:
         logs = list(pool.map(lambda job: github(f"jobs/{job[0]}/logs"), chosen))
     recorded = {}
