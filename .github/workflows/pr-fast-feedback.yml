@@ -13,9 +13,9 @@ name: PR fast feedback
 
 on:
   pull_request:
-    branches: [master]
+    branches: [measure/cache-base]
   push:
-    branches: [master]
+    branches: [measure/cache-base]
 
 permissions:
   contents: read
@@ -80,7 +80,7 @@ jobs:
             xtask -> target
           # an entry is never saved again, so what this workflow builds is part of its name
           shared-key: pr-slice-${{ hashFiles('.github/workflows/pr-fast-feedback.yml', 'scripts/ci_mtimes.py') }}
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.ref == 'refs/heads/measure/cache-base' }}
       # rust-cache saves once for each Cargo.lock, without our own crates, which change with
       # every commit
       - name: Restore our own crates
