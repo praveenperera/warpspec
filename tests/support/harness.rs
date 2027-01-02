@@ -200,6 +200,17 @@ pub fn tier0(args: &[&str]) -> Command {
     cmd
 }
 
+/// Checks that the JIT ended `v` after the check gave tier 0's probe up
+pub fn assert_probe_outrun(v: &Value, at: &str) {
+    assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+    assert!(v["speculative"].is_null(), "{at}: {v}");
+    assert_eq!(v["tier0"]["outcome"], "promoted", "{at}: {v}");
+    assert_eq!(
+        v["tier0"]["reason"], "still searching when the compiled model was ready",
+        "{at}: {v}"
+    );
+}
+
 /// Runs `cmd` under an address-space limit (`RLIMIT_AS`) of `bytes`, so a test can check
 /// that a search too large for it stops with a report; only Linux, where the interpreter
 /// reads the memory the process holds, bounds its search by it
