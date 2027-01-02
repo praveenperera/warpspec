@@ -380,7 +380,10 @@ impl<'a, 'v> Forms<'a, 'v> {
             };
         }
         match self.func_kind(f, frames, next) {
-            FuncKind::Tuple | FuncKind::Interval | FuncKind::LazyInterval => SetClass::Interval,
+            FuncKind::Tuple
+            | FuncKind::Interval
+            | FuncKind::LazyInterval
+            | FuncKind::OverInterval => SetClass::Interval,
             FuncKind::Built | FuncKind::BuiltNonInterval => SetClass::Reduced,
             FuncKind::Record | FuncKind::Listed | FuncKind::LazyListed => SetClass::Enumerated,
             FuncKind::Lazy | FuncKind::NonInterval | FuncKind::NotFunction | FuncKind::Unknown => {

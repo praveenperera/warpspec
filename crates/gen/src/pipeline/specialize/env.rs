@@ -523,14 +523,16 @@ impl Named {
             // entries the application did not select may still fail
             FunctionTarget::Reduce => false,
             FunctionTarget::KeepLazy => match self.result.func {
-                FuncKind::NotFunction | FuncKind::Tuple | FuncKind::Record | FuncKind::Unknown => {
-                    true
-                }
+                FuncKind::NotFunction
+                | FuncKind::Tuple
+                | FuncKind::Record
+                | FuncKind::OverInterval
+                | FuncKind::LazyListed
+                | FuncKind::Unknown => true,
                 FuncKind::Listed
                 | FuncKind::Interval
                 | FuncKind::BuiltNonInterval
                 | FuncKind::Built
-                | FuncKind::LazyListed
                 | FuncKind::LazyInterval
                 | FuncKind::Lazy
                 | FuncKind::NonInterval => false,

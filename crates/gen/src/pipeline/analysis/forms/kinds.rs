@@ -27,10 +27,14 @@ pub(crate) enum FuncKind {
     /// Built, but the key check depends on the selected arm
     BuiltNonInterval,
     Built,
-    /// Single ordinary bound over a SetEnumValue. Its membership and graph key tests agree.
+    /// Single ordinary bound over a SetEnumValue, converted or not. Its membership and graph
+    /// key tests agree.
     LazyListed,
     /// An unconverted constructor over an interval
     LazyInterval,
+    /// A function over an interval, converted or not. Converted, it keeps the interval as its
+    /// domain, so every integer key finds the same entry in either form
+    OverInterval,
     /// A `FcnLambdaValue` with a lazy domain (`[i \in SUBSET S |-> ..]`):
     /// tests EXCEPT keys against the lazy domain; empty converts via `toRcd()`
     Lazy,
@@ -65,6 +69,7 @@ impl FuncKind {
             Self::Lazy
             | Self::LazyListed
             | Self::LazyInterval
+            | Self::OverInterval
             | Self::NonInterval
             | Self::Unknown
             | Self::NotFunction => None,
@@ -84,16 +89,43 @@ impl FuncKind {
             | Self::Lazy
             | Self::LazyListed
             | Self::NonInterval => Some(true),
-            Self::Interval | Self::LazyInterval => Some(false),
+            Self::Interval | Self::LazyInterval | Self::OverInterval => Some(false),
             Self::Built | Self::NotFunction | Self::Unknown => None,
+        }
+    }
+
+    /// Whether its domain is an interval, converted or not
+    pub(crate) fn over_interval(self) -> bool {
+        match self {
+            Self::Interval | Self::LazyInterval | Self::OverInterval => true,
+            Self::Tuple
+            | Self::Record
+            | Self::Listed
+            | Self::BuiltNonInterval
+            | Self::Built
+            | Self::LazyListed
+            | Self::Lazy
+            | Self::NonInterval
+            | Self::NotFunction
+            | Self::Unknown => false,
         }
     }
 
     /// This where a later use of the value cannot change it: a lambda is converted in place
     pub(crate) fn lasting(self) -> Self {
-        match self.is_built() || self == Self::NotFunction {
-            true => self,
-            false => Self::Unknown,
+        match self {
+            Self::LazyInterval => Self::OverInterval,
+            _ if self.is_built() => self,
+            Self::NotFunction | Self::OverInterval | Self::LazyListed => self,
+            Self::Tuple
+            | Self::Record
+            | Self::Listed
+            | Self::Interval
+            | Self::BuiltNonInterval
+            | Self::Built
+            | Self::Lazy
+            | Self::NonInterval
+            | Self::Unknown => Self::Unknown,
         }
     }
 
@@ -103,6 +135,12 @@ impl FuncKind {
         }
         if self == Self::NotFunction {
             return other;
+        }
+        if self.over_interval() && other.over_interval() {
+            return Self::OverInterval;
+        }
+        if let (Self::Listed, Self::LazyListed) | (Self::LazyListed, Self::Listed) = (self, other) {
+            return Self::LazyListed;
         }
         let non_interval = self.converts_empty_to_record() == Some(true)
             && other.converts_empty_to_record() == Some(true);
@@ -611,5 +649,27 @@ impl<'a, 'v> Forms<'a, 'v> {
         let one = |x: &CanonValue| matches!(x.node(), Node::Int(1));
         constant(self.input, keys)
             .is_some_and(|k| matches!(k.node(), Node::Set(xs) if !xs.iter().any(one)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FuncKind;
+
+    #[test]
+    fn a_later_use_keeps_the_domain() {
+        let over = FuncKind::OverInterval;
+        assert_eq!(FuncKind::LazyInterval.lasting(), over);
+        assert_eq!(FuncKind::Interval.lasting(), FuncKind::Interval);
+        assert_eq!(FuncKind::Interval.join(FuncKind::LazyInterval), over);
+        assert_eq!(FuncKind::NotFunction.join(over), over);
+        let listed = FuncKind::LazyListed;
+        assert_eq!(listed.lasting(), listed);
+        assert_eq!(listed.join(FuncKind::Listed), listed);
+        // a tuple converts when it is empty, and a function over a listed set compares its keys
+        for other in [FuncKind::Tuple, FuncKind::LazyListed, FuncKind::Lazy] {
+            assert_eq!(over.join(other), FuncKind::Unknown);
+        }
+        assert_eq!(FuncKind::Lazy.lasting(), FuncKind::Unknown);
     }
 }

@@ -621,6 +621,9 @@ impl<'a> Spec<'a> {
         if kind == FuncKind::LazyListed {
             return Some(GraphKeys::Listed);
         }
+        if kind.over_interval() {
+            return Some(GraphKeys::Interval);
+        }
         let ks = sorts::of(k);
         let Sort::Function { dom, .. } = sorts::of(f) else {
             return None;

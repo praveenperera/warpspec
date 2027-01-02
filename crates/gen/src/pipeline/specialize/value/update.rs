@@ -4,18 +4,22 @@ use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind, PathEl};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
+use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env, Source};
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
-use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
+use super::{Demand, Made};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
 
 enum UpdateBase {
     InDomain(CoreVal),
-    Graph(CoreVal),
+    /// The function an EXCEPT updates, and how TLC holds it
+    Whole(CoreVal, FuncKind),
+    /// A function inside that one, as its syntax tells
+    Inside(CoreVal),
 }
 
 impl<'a> Spec<'a> {
@@ -67,18 +71,30 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
         e: &'a Expr,
-    ) -> R<CoreVal> {
+    ) -> R<Evaluated> {
         let id = Some(e.id());
-        let kind = self.func_kind(st, f, env);
+        let mut kind = self.func_kind(st, f, env);
+        let mut whole = None;
+        // the syntax tells it through so many names only, and the value at any distance
+        if kind == FuncKind::Unknown && self.constructor(f, env).is_none() {
+            let v = self.evaluated(f, env, st, Demand::Value)?;
+            kind = v.func;
+            whole = Some(v.value);
+        }
+        let constructor = self.constructor(f, env);
+        // a use since may have converted one that is not written here. Over an interval, either
+        // form finds an integer key alike
+        let passed = (constructor.as_ref()).is_none_or(|c| !c.fresh_at(f, env));
         let domain = if kind.is_built()
             || kind == FuncKind::LazyListed
+            || (kind.over_interval() && passed)
             || ((matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
                 || self.form_scope(st).takes_whole_key(self.input, f, env))
-                && self.constructor(f, env).is_none())
+                && constructor.is_none())
         {
             None
         } else {
-            let Some(c) = self.constructor(f, env) else {
+            let Some(c) = constructor else {
                 return unsupported("EXCEPT on a possibly unconverted lazy function");
             };
             let [b] = c.binds else {
@@ -93,7 +109,10 @@ impl<'a> Spec<'a> {
             }
             Some(self.set_val(&b.set, &c.env, st)?)
         };
-        let mut fv = self.value(f, env, st)?;
+        let mut fv = match whole {
+            Some(f) => f,
+            None => self.value(f, env, st)?,
+        };
         let mut prior_keys = Vec::new();
         for update in ExceptUpdate::walk(f, ups) {
             // TLC evaluates every key of the path before it selects along it
@@ -124,10 +143,10 @@ impl<'a> Spec<'a> {
                     |_| Ok(fv.clone()),
                 )?;
             } else {
-                fv = self.except_at(UpdateBase::Graph(fv), update, &keys, env, st, id)?;
+                fv = self.except_at(UpdateBase::Whole(fv, kind), update, &keys, env, st, id)?;
             }
         }
-        Ok(fv)
+        Ok(Evaluated::from(fv).held_as(kind.lasting()))
     }
 
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
@@ -145,11 +164,15 @@ impl<'a> Spec<'a> {
         let Some((k, rest)) = keys.split_first() else {
             return unsupported("an EXCEPT with an empty path");
         };
-        let (f, graph) = match base {
+        let depth = clause.path.len() - keys.len();
+        let (f, held) = match base {
             UpdateBase::InDomain(f) => (f, None),
-            UpdateBase::Graph(f) => {
-                let depth = clause.path.len() - keys.len();
-                let kind = self.func_kind_at(st, clause, env, depth);
+            UpdateBase::Whole(f, kind) => (f, Some(kind)),
+            UpdateBase::Inside(f) => (f, Some(self.func_kind_at(st, clause, env, depth))),
+        };
+        let (f, graph) = match held {
+            None => (f, None),
+            Some(kind) => {
                 let Some(kind) = kind
                     .graph_keys()
                     .or_else(|| self.agreed_keys(kind, &f, k))
@@ -227,7 +250,7 @@ impl<'a> Spec<'a> {
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(UpdateBase::Graph(at), clause, rest, env, st, id)?
+                s.except_at(UpdateBase::Inside(at), clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };

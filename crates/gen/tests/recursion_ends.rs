@@ -472,6 +472,28 @@ K(n, r) == IF n <= 0 THEN r ELSE K(n - 1, [r EXCEPT !.a = (@ + r.b) % 9, !.b = (
     });
 }
 
+/// An array a recursion updates is the function it starts with, which TLC has built or not, and
+/// then the one an EXCEPT gave. Each call finds an integer key in it alike, however many names
+/// are between it and the first
+#[test]
+fn a_recursion_updates_an_array() {
+    on_checker_stack(|| {
+        let array = |first: &str, start: &str| {
+            stepped(
+                "Array",
+                r"RECURSIVE A(_, _)
+A(n, f) == IF n <= 0 THEN f ELSE A(n - 1, [f EXCEPT ![1 + (n % 4)] = (@ + n) % 9])",
+                &format!("A({first}, {start})[2]"),
+            )
+            .compiles(End::Pass, (7, 7, 7));
+        };
+        array("x + 1", "[i \\in 1..3 |-> x]");
+        array("5 * x + 3", "<<x, x, x>>");
+        array("5 * x + 3", "[i \\in {1, 2, 3} |-> x]");
+        array("150 * x + 3", "[i \\in 1..3 |-> x]");
+    });
+}
+
 /// Where an argument may fail, the first calls raise their errors as TLC does, and a loop runs
 /// the rest. One that fails in the loop may be one that no call reads, so the run stops
 #[test]

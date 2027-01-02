@@ -215,7 +215,11 @@ impl<'a> Spec<'a> {
                 .each_value(xs, env, st)
                 .and_then(|vs| self.make_seq(vs, id)),
             ExprKind::Record(fs) => self.record(fs, env, st, id),
-            ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
+            ExprKind::Except(f, ups) => {
+                return self
+                    .except(f, ups, env, st, e)
+                    .and_then(|v| self.demanded(v, d, id));
+            }
             ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
