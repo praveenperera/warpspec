@@ -1039,6 +1039,10 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
          Next == x < 6 /\\ x' = x + 1 /\\ s' = s \\cup {x} \
          /\\ (x < 5 \\/ Cardinality((SUBSET s) \\cup {{9}}) > 1)",
     );
+    let simple = model(
+        "Simple",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1",
+    );
     let interval = model(
         "Interval",
         "EXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = 0..0\n\
