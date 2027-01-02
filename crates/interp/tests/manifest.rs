@@ -3,6 +3,8 @@
 //! must say so; any other must reach TLC's verdict, and a passing one TLC's counts
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 use warpspec_interp::{IntegerPolicy, Limits, Options, PropertyKind, Stop, Verdict, check};
@@ -97,38 +99,111 @@ fn agrees(v: &Verdict, result: &str) -> bool {
     }
 }
 
+enum ModelOutcome {
+    Checked,
+    Declined,
+    Wrong { checked: bool, message: String },
+}
+
+fn check_model(root: &Path, w: &Want, options: &Options) -> ModelOutcome {
+    let (spec, cfg) = (root.join(&w.spec), root.join(&w.cfg));
+    match check(&spec, &cfg, options, Limits::default()) {
+        Ok(r) => {
+            if !agrees(&r.verdict, &w.result) {
+                return ModelOutcome::Wrong {
+                    checked: true,
+                    message: format!("{}: {:?}, TLC: {}", w.cfg, r.verdict, w.result),
+                };
+            }
+            if let (Verdict::Passed, Some(c)) = (&r.verdict, w.counts) {
+                let got = (r.stats.distinct, r.stats.generated, r.stats.depth);
+                if got != c {
+                    return ModelOutcome::Wrong {
+                        checked: true,
+                        message: format!("{}: counts {got:?}, TLC: {c:?}", w.cfg),
+                    };
+                }
+            }
+            ModelOutcome::Checked
+        }
+        Err(Stop::Unsupported(_)) => ModelOutcome::Declined,
+        Err(Stop::MaybeEval(_)) if w.result.starts_with("evaluation error") => {
+            ModelOutcome::Declined
+        }
+        // TLC's cfg errors stop it before any state, as they stop the interpreter
+        Err(Stop::Config(_) | Stop::ConstantCheck { .. }) if w.result == "config error" => {
+            ModelOutcome::Checked
+        }
+        Err(e) => ModelOutcome::Wrong {
+            checked: false,
+            message: format!("{}: {e:?}, TLC: {}", w.cfg, w.result),
+        },
+    }
+}
+
+fn worker_threads(count: usize) -> usize {
+    let requested = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        });
+    requested.min(8).min(count.max(1))
+}
+
 #[test]
 fn the_interpreter_agrees_with_tlc_on_the_regression_models() {
-    let (mut checked, mut declined) = (0, 0);
-    let mut wrong = Vec::new();
+    let root = repo();
+    let list = models();
     // the manifest records TLC's results, which its 32-bit integers decide
     let options = Options {
         integers: IntegerPolicy::Tlc32,
         ..Options::default()
     };
-    for w in models() {
-        let (spec, cfg) = (repo().join(&w.spec), repo().join(&w.cfg));
-        match check(&spec, &cfg, &options, Limits::default()) {
-            Ok(r) => {
-                checked += 1;
-                if !agrees(&r.verdict, &w.result) {
-                    wrong.push(format!("{}: {:?}, TLC: {}", w.cfg, r.verdict, w.result));
-                    continue;
+    // Dispatch largest state spaces first so multi-hundred-thousand-state models start at t=0
+    // instead of creating a straggler tail, while collecting outcomes in exact manifest order.
+    let mut order: Vec<usize> = (0..list.len()).collect();
+    order.sort_by(|&a, &b| {
+        let da = list[a].counts.map_or(0, |(d, _, _)| d);
+        let db = list[b].counts.map_or(0, |(d, _, _)| d);
+        db.cmp(&da).then_with(|| a.cmp(&b))
+    });
+    let next = AtomicUsize::new(0);
+    let outcomes: Vec<Mutex<Option<ModelOutcome>>> =
+        (0..list.len()).map(|_| Mutex::new(None)).collect();
+    let threads = worker_threads(list.len());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&idx) = order.get(pos) else {
+                        break;
+                    };
+                    let outcome = check_model(&root, &list[idx], &options);
+                    *outcomes[idx].lock().unwrap() = Some(outcome);
                 }
-                if let (Verdict::Passed, Some(c)) = (&r.verdict, w.counts) {
-                    let got = (r.stats.distinct, r.stats.generated, r.stats.depth);
-                    if got != c {
-                        wrong.push(format!("{}: counts {got:?}, TLC: {c:?}", w.cfg));
-                    }
+            });
+        }
+    });
+    let (mut checked, mut declined) = (0, 0);
+    let mut wrong = Vec::new();
+    for slot in outcomes {
+        match slot.into_inner().unwrap().expect("every model was checked") {
+            ModelOutcome::Checked => checked += 1,
+            ModelOutcome::Declined => declined += 1,
+            ModelOutcome::Wrong {
+                checked: counted,
+                message,
+            } => {
+                if counted {
+                    checked += 1;
                 }
+                wrong.push(message);
             }
-            Err(Stop::Unsupported(_)) => declined += 1,
-            Err(Stop::MaybeEval(_)) if w.result.starts_with("evaluation error") => declined += 1,
-            // TLC's cfg errors stop it before any state, as they stop the interpreter
-            Err(Stop::Config(_) | Stop::ConstantCheck { .. }) if w.result == "config error" => {
-                checked += 1
-            }
-            Err(e) => wrong.push(format!("{}: {e:?}, TLC: {}", w.cfg, w.result)),
         }
     }
     assert!(
