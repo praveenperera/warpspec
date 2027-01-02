@@ -170,6 +170,9 @@ impl<'a> Indexed<'a> {
                         true,
                     ) {
                         Some(body) => body,
+                        None if let Some(n) = loader.unloaded.get(&OpId::from_index(id)) => {
+                            Expr::unsupported(distinct_declarations(n))
+                        }
                         None => {
                             let mut c = match apart {
                                 Some(f) => Resolver::primed_apart(globals, f),
@@ -371,10 +374,10 @@ impl Loader<'_> {
             ambiguous: &either,
             ..*g
         };
-        let compile = |d: &Def, om: &str, on: &str| {
+        let compile = |g: &Globals<'_>, d: &Def, om: &str, on: &str| {
             let params: Vec<u32> = d.op_arity.iter().map(|&n| n as u32).collect();
             warpspec_sema::resolve::java_def_body(g.library, om, on, &params, true)
-                .or_else(|| Resolver::new(&g).def(d).ok())
+                .or_else(|| Resolver::new(g).def(d).ok())
         };
         // the kept definitions using such a name were compiled to a refusal
         let recompiled: HashMap<usize, Option<Expr>> = self
@@ -384,15 +387,20 @@ impl Loader<'_> {
             .filter(|(_, d)| self.dropped.iter().any(|x| mentions(&d.body, &x.def.name)))
             .map(|(i, d)| {
                 let (om, on) = &self.origins[i];
-                (i, compile(d, om, on))
+                (i, compile(&g, d, om, on))
             })
             .collect();
         let dropped: Vec<(&Def, Option<Expr>)> = self
             .dropped
             .iter()
-            .map(|d| {
+            .zip(&self.dropped_references)
+            .map(|(d, reads)| {
                 let (om, on) = &d.origin;
-                (&*d.def, compile(&d.def, om, on))
+                let body = reads.as_ref().and_then(|references| {
+                    let own = Globals { references, ..g };
+                    compile(&own, &d.def, om, on)
+                });
+                (&*d.def, body)
             })
             .collect();
         let mut hit = vec![false; ops.len()];

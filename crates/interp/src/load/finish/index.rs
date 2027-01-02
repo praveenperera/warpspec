@@ -383,15 +383,17 @@ impl<'a> Loader<'a> {
         // a name found to read another definition than the loaded one is shared, and so is bound
         // at each of its occurrences
         self.references = loop {
-            let (references, misread) = bindings.references(&self, &orig_index)?;
-            if misread.is_empty() {
-                break references;
+            let bound = bindings.references(&self, &orig_index)?;
+            if bound.misread.is_empty() {
+                self.unloaded = bound.unloaded;
+                break bound.references;
             }
-            (self.ambiguous).extend(misread.into_iter().map(|n| {
+            (self.ambiguous).extend(bound.misread.into_iter().map(|n| {
                 let why = distinct_declarations(&n);
                 (n, why)
             }));
         };
+        self.dropped_references = bindings.dropped_references(&self, &orig_index);
         PassedOperators::rewrite(&mut self)?;
         let const_names = self.const_names();
         let (fresh_scopes, specials) = self.fresh_scopes();

@@ -3,7 +3,8 @@
 //! override of one leaves the uses of the others alone (TLC 2026.11.28). An override scoped to
 //! a module reaches the copies of its definitions, whatever an INSTANCE passes them
 
-use crate::support::{Tlc, assert_report, check, check_every_run, write_module, write_spec};
+use crate::harness::AUTO_COLD;
+use crate::support::{Tlc, assert_report, check, check_modes, write_module, write_spec};
 
 /// What TLC answers reading the operators of a case
 enum Answer {
@@ -33,9 +34,10 @@ impl Case {
             .collect()
     }
 
-    fn spec(&self, inv: &str) -> (String, String) {
+    /// The root module, which extends the modules `extends`, and the cfg
+    fn spec(&self, extends: &str, inv: &str) -> (String, String) {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{}\nInit == x = 0\n\
+            "---- MODULE M ----\nEXTENDS {extends}\nVARIABLE x\n{}\nInit == x = 0\n\
              Next == x' = IF x < 3 THEN x + 1 ELSE x\nInv == {inv}\n====\n",
             self.root
         );
@@ -46,25 +48,21 @@ impl Case {
         (tla, cfg)
     }
 
-    /// Requires `want` of every backend and storage mode checking the invariant `inv`
-    fn assert_every_run(&self, inv: &str, want: &Tlc) {
-        let (tla, cfg) = self.spec(inv);
-        let others = self.others();
-        let others: Vec<(&str, &str)> = others.iter().map(|(n, t)| (*n, t.as_str())).collect();
-        for (run, code, v) in check_every_run(&tla, &cfg, &others, &[]) {
-            assert_report(&format!("{run:?} of {inv}"), code, v, want);
-        }
+    /// Requires `want` of every engine and storage mode checking the invariant `inv`
+    fn assert_every_engine(&self, extends: &str, inv: &str, want: &Tlc) {
+        let (tla, cfg) = self.spec(extends, inv);
+        assert_engines(&tla, &cfg, &self.others(), want);
     }
 
     /// Requires the interpreter to print what the operators are in every state, as a check
     /// that stops at no state does
-    fn assert_prints(&self, is: &str) {
+    fn assert_prints(&self, extends: &str, is: &str) {
         let dir = tempfile::tempdir().expect("temp dir");
         for (name, text) in self.others() {
             write_module(dir.path(), name, &text);
         }
         let prints = |e: &str| {
-            let (tla, cfg) = self.spec(&format!("PrintT({e})"));
+            let (tla, cfg) = self.spec(extends, &format!("PrintT(<<x, {e}>>)"));
             let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
             let (code, v) = check(&spec, &conf, "interp", &[]);
             let v = assert_report(&format!("the prints of {e}"), code, v, &PASSED);
@@ -76,25 +74,51 @@ impl Case {
     }
 }
 
+/// Requires `want` of each engine checking the module `tla` beside the modules `others`, the
+/// JIT under every storage mode
+fn assert_engines(tla: &str, cfg: &str, others: &[(&str, String)], want: &Tlc) {
+    let others: Vec<(&str, String)> = (others.iter())
+        .map(|(name, text)| (*name, format!("---- MODULE {name} ----\n{text}\n====\n")))
+        .collect();
+    let others: Vec<(&str, &str)> = others.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        for (at, (code, v)) in check_modes(tla, cfg, &others, backend) {
+            assert_report(&at, code, v, want);
+        }
+    }
+}
+
 /// Exit 0 over `x = 0`, 1, 2 and 3
 const PASSED: Tlc = Tlc::Passed((4, 5, 4));
 
-fn check_case(case: Case) {
+/// Checks a case whose root module extends the modules `extends`
+fn check_extending(case: Case, extends: &str) {
     let reads = case.reads;
     match case.tlc {
         Answer::Holds(is) => {
-            case.assert_every_run(&format!("{reads} = {is}"), &PASSED);
-            case.assert_prints(is);
+            case.assert_every_engine(extends, &format!("{reads} = {is}"), &PASSED);
+            case.assert_prints(extends, is);
         }
         Answer::Undeclared(name) => {
             let why = format!(
                 "In the configuration file, the identifier {name} does not appear in the \
                  specification."
             );
-            case.assert_every_run(&format!("{reads} = {reads}"), &Tlc::Config(&why));
+            case.assert_every_engine(extends, &format!("{reads} = {reads}"), &Tlc::Config(&why));
         }
-        Answer::Refused => case.assert_every_run(&format!("{reads} = {reads}"), &Tlc::Refused),
+        Answer::Refused => {
+            case.assert_every_engine(extends, &format!("{reads} = {reads}"), &Tlc::Refused)
+        }
     }
+}
+
+fn check_case(case: Case) {
+    check_extending(case, "Naturals, TLC");
+}
+
+/// Checks a case whose root module also extends `W`
+fn check_extending_w(case: Case) {
+    check_extending(case, "Naturals, TLC, W");
 }
 
 crate::support::case_tests! {
@@ -618,6 +642,26 @@ crate::support::case_tests! {
     },
 }
 
+crate::support::case_tests! {
+    /// Z's own `Inc` is not the one the loaded modules keep, so only a check that reaches it is
+    /// refused
+    another_kept, check_case;
+    unreached => Case {
+        root: "Inc(n) == n + 2\nINSTANCE Z",
+        others: &[("Z", "Inc(n) == n + 1\nStep(n) == Inc(n)\nFar(n) == Step(n)\nASSUME Step(1) = 2")],
+        cfg: "",
+        reads: "Inc(x)",
+        tlc: Answer::Holds("x + 2"),
+    },
+    reached => Case {
+        root: "Inc(n) == n + 2\nINSTANCE Z",
+        others: &[("Z", "Inc(n) == n + 1\nStep(n) == Inc(n)")],
+        cfg: "",
+        reads: "Step(x)",
+        tlc: Answer::Refused,
+    },
+}
+
 /// `None = [ScopedNone]none` reaches ScopedNone's `None` through a named instance and a
 /// parameterized one, whose definitions read it too
 #[test]
@@ -628,7 +672,65 @@ fn a_scoped_value_reaches_a_regression_specs_instances() {
     let inner = include_str!("../../specs/regress/ScopedNone.tla");
     let (_, body) = inner.split_once('\n').expect("the module's header");
     let body = body.trim_end().trim_end_matches('=');
-    for (run, code, v) in check_every_run(&tla, cfg, &[("ScopedNone", body)], &[]) {
-        assert_report(&format!("{run:?}"), code, v, &Tlc::Passed((11, 14, 8)));
-    }
+    let others = [("ScopedNone", body.to_owned())];
+    assert_engines(&tla, cfg, &others, &Tlc::Passed((11, 14, 8)));
+}
+
+crate::support::case_tests! {
+    /// Several overrides and repeated names at once
+    mixed, check_case;
+    own_reader_beside_a_local_copy => Case {
+        root: "Ten(n) == n + 10\nINSTANCE W\nINSTANCE Z",
+        others: &[("W", "K(n) == n\nOther(n) == K(n) + 1\nUses(n) == Other(n) + 1\nLOCAL INSTANCE Z"), ("Z", "Other(n) == n + 1")],
+        cfg: "K <-[W] Ten",
+        reads: "<<K(x), Other(x), Uses(x)>>",
+        tlc: Answer::Holds("<<x + 10, x + 11, x + 12>>"),
+    },
+    own_readers_over_root => Case {
+        root: "Ten(n) == n + 10\nK(n) == n + 3\nOther(n) == K(n) + 1\nUses(n) == Other(n) + K(n) + 1\nINSTANCE W",
+        others: &[("W", "K(n) == n\nOther(n) == K(n) + 1\nLOCAL Uses(n) == K(n) + 1\nINSTANCE Z"), ("Z", "K(n) == n\nOther(n) == K(n) + 2")],
+        cfg: "K <- Ten",
+        reads: "<<K(x), Other(x), Uses(x)>>",
+        tlc: Answer::Holds("<<x + 10, x + 11, 2 * x + 22>>"),
+    },
+    repeated_beside_a_scoped_override => Case {
+        root: "CONSTANT Most\nTen(n) == n + 10\nUses(n) == n + 1\nINSTANCE W\nINSTANCE Z",
+        others: &[("W", "CONSTANT Most\nK(n) == n + 3\nLOCAL INSTANCE Z"), ("Z", "CONSTANT Most\nUses(n) == n + 1")],
+        cfg: "Most = 3 K <-[W] Ten",
+        reads: "<<K(x), Uses(x)>>",
+        tlc: Answer::Holds("<<x + 10, x + 1>>"),
+    },
+    repeated_beside_a_scoped_override_again => Case {
+        root: "CONSTANT Most\nTen(n) == n + 10\nINSTANCE W\nINSTANCE Z",
+        others: &[("W", "CONSTANT Most\nINSTANCE Z"), ("Z", "CONSTANT Most\nK(n) == n\nOther(n) == K(n) + 2\nUses(n) == Other(n) + 1")],
+        cfg: "Most = 3 K <- Ten Other <-[Z] Ten",
+        reads: "<<K(x), Other(x), Uses(x)>>",
+        tlc: Answer::Holds("<<x + 10, x + 10, x + 11>>"),
+    },
+    local_beside_a_local_copy => Case {
+        root: "CONSTANT Most\nTen(n) == n + 10\nK(n) == n + 3\nOther(n) == K(n) + 1\nUses(n) == Other(n) + K(n) + 1\nINSTANCE W\nJ == INSTANCE Z",
+        others: &[("W", "CONSTANT Most\nLOCAL K(n) == n\nLOCAL Uses(n) == K(n) + 1\nLOCAL INSTANCE Z"), ("Z", "CONSTANT Most\nK(n) == n + 3\nOther(n) == K(n) + 2\nUses(n) == Other(n) + 1\nC == 1 + 1")],
+        cfg: "Most = 3 K <- Ten Other <- Ten",
+        reads: "<<J!C, J!K(x), J!Other(x), J!Uses(x), K(x), Other(x), Uses(x)>>",
+        tlc: Answer::Holds("<<2, x + 3, x + 5, x + 6, x + 10, x + 10, 2 * x + 21>>"),
+    },
+}
+
+crate::support::case_tests! {
+    /// A root module that extends the module whose definitions an INSTANCE repeats
+    extending, check_extending_w;
+    extended_beside_a_local_copy => Case {
+        root: "Ten(n) == n + 10\nINSTANCE Z",
+        others: &[("W", "K(n) == n\nLOCAL Other(n) == K(n) + 1\nUses(n) == Other(n) + K(n) + 1\nLOCAL INSTANCE Z"), ("Z", "Uses(n) == n + 1")],
+        cfg: "K <- Ten",
+        reads: "<<K(x), Uses(x)>>",
+        tlc: Answer::Holds("<<x + 10, 2 * x + 22>>"),
+    },
+    extended_over_a_constant => Case {
+        root: "Ten(n) == n + 10\nINSTANCE Z",
+        others: &[("W", "CONSTANT Most\nLOCAL Uses(n) == n + 1\nLOCAL C == 1 + 1\nLOCAL INSTANCE Z"), ("Z", "CONSTANT Most\nLOCAL K(n) == n")],
+        cfg: "Most = 3 K <-[Z] Ten",
+        reads: "Ten(x)",
+        tlc: Answer::Holds("x + 10"),
+    },
 }

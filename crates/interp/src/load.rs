@@ -196,6 +196,11 @@ struct Loader<'a> {
     skipped: HashSet<String>,
     /// Each use bound to its source declaration after all copies have been made
     references: References,
+    /// Each loaded definition that reads another definition of a name than the loaded one, with
+    /// the name. One namespace cannot hold both, so a use of it is refused
+    unloaded: HashMap<OpId, String>,
+    /// What each definition `dropped` holds reads, none where the binding pass cannot tell
+    dropped_references: Vec<Option<References>>,
     /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
     /// name the spec does not define may be
     proof: bool,
@@ -277,6 +282,8 @@ impl<'a> Loader<'a> {
             written_ops: HashMap::new(),
             skipped,
             references: References::default(),
+            unloaded: HashMap::new(),
+            dropped_references: Vec::new(),
             proof: false,
             substitutions: HashSet::new(),
             standard,
@@ -794,7 +801,7 @@ mod tests {
         let Meaning::Value(value) = plan.lookup(LookupSite::Root("G")).meaning else {
             panic!("the cfg gives G a value")
         };
-        let (refs, _) = bindings.references(&loader, &loader.index).unwrap();
+        let refs = (bindings.references(&loader, &loader.index).unwrap()).references;
         let Ast::Ident(site) = &loader.defs[source].body else {
             panic!("expected I!G")
         };

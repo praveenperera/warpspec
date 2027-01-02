@@ -18,7 +18,10 @@ use warpspec_syntax::lower::{self, Ast, Instance, InternalRef, Module, Name, Qua
 use warpspec_syntax::resolved::DeclKey;
 
 use super::repeats::CfgUse;
-use super::{ConfigFault, L, Loader, config, refused_reference, unsupported, value_err};
+use super::{
+    ConfigFault, L, Loader, config, distinct_declarations, refused_reference, unsupported,
+    value_err,
+};
 use crate::error::{Fault, R};
 use crate::value::{Dom, Items, Value};
 
@@ -134,15 +137,12 @@ impl<'a> Bindings<'a> {
         self.scopes.let_instance_cfg_overrides(root.chain(scoped))
     }
 
-    /// Binds every name occurrence of the loaded definitions and ASSUMEs to what the plan's
-    /// lookup of it where it is written means, wherever a cfg binding or a Java method
-    /// changes what its module wrote, with the names some occurrence reads another definition
-    /// of than the loaded one
-    pub(super) fn references(
-        &self,
-        loader: &Loader<'_>,
-        written: &HashMap<String, OpId>,
-    ) -> L<(References, BTreeSet<String>)> {
+    /// The walk that binds occurrences, before any is bound
+    fn sites<'s>(
+        &'s self,
+        loader: &'s Loader<'s>,
+        written: &'s HashMap<String, OpId>,
+    ) -> Sites<'s> {
         let mut sites = Sites {
             bindings: self,
             loader,
@@ -157,6 +157,7 @@ impl<'a> Bindings<'a> {
             internal: HashMap::new(),
             lets: Vec::new(),
             misread: BTreeSet::new(),
+            unloaded: None,
         };
         for name in &self.cfg_names {
             sites.refs.require_bound(name);
@@ -164,6 +165,39 @@ impl<'a> Bindings<'a> {
         for name in self.undefined.values() {
             sites.refs.require_seen(name);
         }
+        sites
+    }
+
+    /// What each definition of [`Loader::dropped`] reads, by which
+    /// [`Loader::check_dropped`] tells what startup shows of it, or none where an occurrence in
+    /// it cannot be bound
+    pub(super) fn dropped_references(
+        &self,
+        loader: &Loader<'_>,
+        written: &HashMap<String, OpId>,
+    ) -> Vec<Option<References>> {
+        let reads = loader.dropped.iter().map(|d| {
+            let mut sites = self.sites(loader, written);
+            if let Some(copied) = &d.def.origin {
+                let edges = copied.reads.iter().map(|r| (r.names.as_str(), r));
+                sites.internal.extend(edges);
+            }
+            sites.visit(&d.origin.0, &d.def.body).ok()?;
+            sites.unloaded.is_none().then_some(sites.refs)
+        });
+        reads.collect()
+    }
+
+    /// Binds every name occurrence of the loaded definitions and ASSUMEs to what the plan's
+    /// lookup of it where it is written means, wherever a cfg binding or a Java method
+    /// changes what its module wrote
+    pub(super) fn references(
+        &self,
+        loader: &Loader<'_>,
+        written: &HashMap<String, OpId>,
+    ) -> L<Bound> {
+        let mut sites = self.sites(loader, written);
+        let mut unloaded = HashMap::new();
         for (i, (d, (owner, _))) in loader.defs.iter().zip(&loader.origins).enumerate() {
             let source = loader
                 .replaced_defs
@@ -179,14 +213,22 @@ impl<'a> Bindings<'a> {
                 sites.internal.extend(edges);
             }
             sites.visit(owner, &d.body)?;
+            unloaded.extend(sites.unloaded.take().map(|n| (OpId::from_index(i), n)));
             sites.internal.clear();
         }
         for m in loader.modules {
             for a in &m.assumes {
                 sites.visit(&m.name, &a.expr)?;
+                if let Some(n) = sites.unloaded.take() {
+                    return Err(unsupported(distinct_declarations(&n)));
+                }
             }
         }
-        Ok((sites.refs, sites.misread))
+        Ok(Bound {
+            references: sites.refs,
+            misread: sites.misread,
+            unloaded,
+        })
     }
 }
 
@@ -202,6 +244,20 @@ struct Sites<'a> {
     /// The names that an occurrence reads another definition of than the loaded one, which the
     /// loader does not know to be [shared](Loader::ambiguous)
     misread: BTreeSet<String>,
+    /// A name the cfg binds that an occurrence reads another definition of than the loaded one,
+    /// since the last time it was taken
+    unloaded: Option<String>,
+}
+
+/// What the occurrences of the loaded trees read
+pub(super) struct Bound {
+    pub(super) references: References,
+    /// The names some occurrence reads another definition of than the loaded one, which the
+    /// loader does not know to be [shared](Loader::ambiguous)
+    pub(super) misread: BTreeSet<String>,
+    /// Each loaded definition that reads another definition of a name the cfg binds than the
+    /// loaded one, with the name
+    pub(super) unloaded: HashMap<OpId, String>,
 }
 
 impl<'a> Sites<'a> {
@@ -399,9 +455,12 @@ impl<'a> Sites<'a> {
                 let (bi, k) = builtin(n).ok_or_else(missing)?;
                 Target::Native(bi, k)
             }
-            Some((m, n)) if let Some(&id) = self.written.get(name.as_str()) => {
-                let kept = self.loader.kept(name, m, n).filter(|kept| *kept == id);
-                Target::Operator(kept.ok_or_else(missing)?)
+            Some((m, n)) if self.written.contains_key(name.as_str()) => {
+                let Some(id) = self.loader.kept(name, m, n) else {
+                    self.unloaded = Some(name.to_string());
+                    return Ok(());
+                };
+                Target::Operator(id)
             }
             _ => {
                 return self

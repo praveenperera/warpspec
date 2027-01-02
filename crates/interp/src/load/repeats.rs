@@ -254,7 +254,16 @@ struct Comparison<'n, 'm, C> {
     library: &'n HashSet<String>,
     cfg: C,
     /// The names found to have distinct declarations
-    distinct: HashSet<&'m str>,
+    distinct: HashMap<&'m str, Apart>,
+}
+
+/// How far apart the declarations of one name are
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Apart {
+    /// Only the cfg tells them apart, by which of them it binds ([`Difference::Binding`])
+    Bound,
+    /// What they say does
+    Written,
 }
 
 impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
@@ -273,21 +282,25 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
             first,
             library,
             cfg,
-            distinct: HashSet::new(),
+            distinct: HashMap::new(),
         };
         loop {
-            let found: Vec<&'m str> = names
-                .declarations
-                .iter()
-                .flatten()
-                .filter(|d| !comparison.distinct.contains(d.def.name.as_str()))
-                .filter(|d| matches!(comparison.place(d), Place::Again(Repeat::Distinct(_))))
-                .map(|d| d.def.name.as_str())
-                .collect();
-            if found.is_empty() {
+            let mut found = comparison.distinct.clone();
+            for d in names.declarations.iter().flatten() {
+                let apart = match comparison.place(d) {
+                    Place::Again(Repeat::Distinct(Difference::Binding)) => Apart::Bound,
+                    Place::Again(Repeat::Distinct(_)) => Apart::Written,
+                    Place::First | Place::Again(Repeat::SameMeaning | Repeat::SameValue) => {
+                        continue;
+                    }
+                };
+                let known = found.entry(d.def.name.as_str()).or_insert(apart);
+                *known = apart.max(*known);
+            }
+            if found == comparison.distinct {
                 return comparison;
             }
-            comparison.distinct.extend(found);
+            comparison.distinct = found;
         }
     }
 
@@ -329,26 +342,29 @@ impl<'n, 'm, C: Fn(&str) -> CfgUse> Comparison<'n, 'm, C> {
     fn difference(&self, a: &Text, b: &Text) -> Option<Difference> {
         let mut reads: Vec<String> = lower::free_names_of(&a.def).into_iter().collect();
         reads.sort_unstable();
-        let read = reads.into_iter().find_map(|n| {
-            let held = a.held.contains(&n) && b.held.contains(&n);
-            self.told_apart_by(n, held)
-        });
+        let read = reads.into_iter().find_map(|n| self.told_apart_by(n, a, b));
         let bound = (self.cfg)(&a.def.name) != CfgUse::Unbound;
         read.or_else(|| bound.then_some(Difference::Binding))
     }
 
-    /// What may tell two bodies apart by the name `n` both read, `held` where each means by it
-    /// what the module holding it does. Every loaded module shares a variable by name, and the
-    /// one declaration of a constant
-    fn told_apart_by(&self, n: String, held: bool) -> Option<Difference> {
+    /// What may tell two bodies apart by the name `n` both read. Every loaded module shares a
+    /// variable by name, and the one declaration of a constant where each body means by it what
+    /// the module holding it does. The cfg binds alike what two copies recorded as one
+    /// declaration
+    fn told_apart_by(&self, n: String, a: &Text, b: &Text) -> Option<Difference> {
         let name = n.as_str();
+        let held = a.held.contains(name) && b.held.contains(name);
+        let one_declaration = match (&a.def.origin, &b.def.origin) {
+            (Some(a), Some(b)) => a.read(name).is_some() && a.read(name) == b.read(name),
+            _ => false,
+        };
         let cfg = (self.cfg)(name);
         let one_constant = held && self.names.constants.get(name) == Some(&1);
         if one_constant && cfg != CfgUse::Body {
             None
-        } else if cfg != CfgUse::Unbound {
+        } else if cfg != CfgUse::Unbound && !one_declaration {
             Some(Difference::Bound(n))
-        } else if self.distinct.contains(name) {
+        } else if self.distinct.get(name) == Some(&Apart::Written) {
             Some(Difference::Reads(n))
         } else if self.names.variables.contains(name) || self.first.contains_key(name) {
             None
