@@ -236,6 +236,42 @@ Perms == Permutations(S1) \cup Permutations(S2)";
     model("MappedLarge", &[6, 5]).stops_with_order("86400");
 }
 
+/// Every pair and every entry is of one set, which the types of `s` and `f` do not say: a pair of
+/// theirs may hold any two members of `S`. What counts is the state, whichever engine has it
+#[test]
+fn a_state_that_keeps_the_factors_apart_in_types_that_do_not() {
+    let model = Model {
+        name: "OwnPairs",
+        sets: &[5, 5, 3],
+        body: r"VARIABLES s, f
+Init == s = {} /\ f = [x \in S |-> {}]
+Next == \E T \in {S1, S2, S3} : \E x, y \in T :
+    \/ Cardinality(s) < 2 /\ s' = s \cup {{x, y}} /\ UNCHANGED f
+    \/ /\ Cardinality(s) = 1 /\ \A z \in S : f[z] = {}
+       /\ f' = [f EXCEPT ![x] = {y}] /\ UNCHANGED s
+Perms == Permutations(S1) \cup Permutations(S2) \cup Permutations(S3)",
+        checks: "",
+    };
+    model.passes((409, 4072, 4));
+}
+
+/// The first two steps keep the factors apart and the third relates them, so a search has kept
+/// states by the time it stops, and reports none of them
+#[test]
+fn a_state_that_relates_two_factors_later() {
+    let model = Model {
+        name: "RelatedLater",
+        sets: &[5, 5, 3],
+        body: r"VARIABLES s, n
+Init == s = {} /\ n = 0
+Next == /\ n < 3 /\ n' = n + 1
+        /\ \E x \in S1, y \in S2 : s' = s \cup {IF n < 2 THEN <<x, x>> ELSE <<x, y>>}
+Perms == Permutations(S1) \cup Permutations(S2) \cup Permutations(S3)",
+        checks: "",
+    };
+    model.stops_with_order("86400");
+}
+
 /// Sets that share a model value generate every permutation of their union
 #[test]
 fn overlapping_sets_are_one_factor() {

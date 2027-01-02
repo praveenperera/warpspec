@@ -452,7 +452,7 @@ fn pruned_payload() {
     kani::cover!(code == 1);
     kani::cover!(code == OVER | 1);
     kani::cover!(code == OVER | (3 << INV_TRAP_SHIFT) | 1);
-    kani::cover!(code == OVER | (10 << INV_TRAP_SHIFT) | 1);
+    kani::cover!(code == OVER | (11 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | 1);
     kani::cover!(code == EVAL | (1 << INV_TRAP_SHIFT) | 1);
     kani::cover!(code == EVAL | OVER | 1);
