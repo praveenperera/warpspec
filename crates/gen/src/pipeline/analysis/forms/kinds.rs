@@ -97,6 +97,23 @@ impl FuncKind {
         }
     }
 
+    /// This once TLC has built the graph of the function
+    fn converted(self) -> Self {
+        match self {
+            Self::Lazy | Self::LazyListed => Self::Listed,
+            Self::LazyInterval => Self::Interval,
+            Self::NonInterval => Self::BuiltNonInterval,
+            Self::Unknown => Self::Built,
+            Self::Tuple
+            | Self::Record
+            | Self::Listed
+            | Self::Interval
+            | Self::BuiltNonInterval
+            | Self::Built
+            | Self::NotFunction => self,
+        }
+    }
+
     pub(crate) fn join(self, other: Self) -> Self {
         if self == other || other == Self::NotFunction {
             return self;
@@ -156,6 +173,11 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
+    /// Whether `e` reads a variable of a state TLC fingerprinted, whose functions it built
+    fn reads_converted(&self, e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::Var(_)) && self.vars.reads_fingerprinted(false)
+    }
+
     /// How TLC represents the function `e` evaluates to in `frames`
     pub(super) fn func_kind<F: ShapeFrames<'a>>(
         &self,
@@ -168,7 +190,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
+            let kind = self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
+            return match self.reads_converted(e) {
+                true => kind.converted(),
+                false => kind,
+            };
         }
         match &e.kind {
             ExprKind::Lit(_)
@@ -316,9 +342,13 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.through_alias(e, body, frames, |s| {
+            let kind = self.through_alias(e, body, frames, |s| {
                 s.func_kind_at(body, &inner, path_depth, next)
             });
+            return match self.reads_converted(e) {
+                true => kind.converted(),
+                false => kind,
+            };
         }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
