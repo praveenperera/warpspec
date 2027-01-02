@@ -226,7 +226,8 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
-        self.frame(e, || self.lazy_node(e, env, cx, mode))
+        // a memo may keep what this gives
+        self.for_any_reading(|| self.frame(e, || self.lazy_node(e, env, cx, mode)))
     }
 
     fn lazy_node(

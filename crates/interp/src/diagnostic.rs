@@ -585,13 +585,13 @@ impl Machine<'_> {
                 .is_some_and(|reads| !reads.may_hold_source(&self.calls.held.borrow()))
     }
 
-    /// Runs `run`, part of a VIEW, on values that hold no source, so its error is raised where
-    /// it is
     /// Runs `run` again where TLC evaluates once, so it pushes no frame
     pub(crate) fn silently<T>(&self, run: impl FnOnce() -> T) -> T {
         self.with_sources(ValueSources::None, run)
     }
 
+    /// Runs `run`, part of a VIEW, on values that hold no source, so its error is raised where
+    /// it is
     fn unsourced<T>(&self, run: impl FnOnce() -> R<T>) -> R<T> {
         self.with_sources(ValueSources::None, run).map_err(|fault| {
             let fault = match fault {

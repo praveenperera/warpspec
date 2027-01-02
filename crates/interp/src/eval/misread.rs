@@ -314,12 +314,17 @@ impl<'p> Machine<'p> {
             e.kind,
             ExprKind::Local(_) | ExprKind::CallLocal(..) | ExprKind::Call(..)
         ) {
-            let operands = self.readings.operands.take();
-            let value = self.held_for(None, e, env, cx);
-            self.readings.operands.set(operands);
-            return value;
+            return self.for_any_reading(|| self.held_for(None, e, env, cx));
         }
         self.held_for(self.readings.operands.get().reading(), e, env, cx)
+    }
+
+    /// What `evaluate` gives whatever the operator being evaluated is read for
+    pub(super) fn for_any_reading<T>(&self, evaluate: impl FnOnce() -> T) -> T {
+        let operands = self.readings.operands.take();
+        let value = evaluate();
+        self.readings.operands.set(operands);
+        value
     }
 
     fn held_for(&self, reading: Option<Reading>, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
