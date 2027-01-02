@@ -14,6 +14,13 @@ pub(super) struct SeqRun {
     pub(super) width: u32,
 }
 
+/// A `Field::Seq` whose elements have the codes of a `SeqPack`, as slices to copy
+pub(super) struct SeqRuns {
+    pub(super) runs: Vec<SeqRun>,
+    /// Whether the state has every element the pack can hold, so only the length may not fit
+    pub(super) covers: bool,
+}
+
 /// Collects contiguous bit-identical leaf runs of `field` matching `pe` at `(pack_word, pack_off)`
 fn collect_packed_leaves(
     field: &Field,
@@ -22,8 +29,9 @@ fn collect_packed_leaves(
     u: &Universes,
     pack_word: usize,
     pack_off: u32,
-    runs: &mut Vec<SeqRun>,
+    found: &mut SeqRuns,
 ) -> bool {
+    let SeqRuns { runs, covers } = found;
     let push_leaf = |l: Leaf, expected_bits: u32, runs: &mut Vec<SeqRun>| -> bool {
         if l.width() != expected_bits || pack_off.checked_add(expected_bits).is_none_or(|e| e > 64)
         {
@@ -67,9 +75,11 @@ fn collect_packed_leaves(
                 bits,
             },
         ) => {
-            if min != pmin || max != pmax {
+            // the codes count from the least value, so a shorter range has the same ones
+            if min != pmin || max > pmax {
                 return false;
             }
+            *covers &= max == pmax;
             match (*bits, leaf) {
                 (0, None) => true,
                 (b, Some(l)) if b > 0 => push_leaf(*l, b, runs),
@@ -120,7 +130,7 @@ fn collect_packed_leaves(
             if fs.len() == rs.len() && rs.len() == parts.len() =>
         {
             fs.iter().zip(rs).zip(parts).all(|((f, r), (off, sub))| {
-                collect_packed_leaves(f, r, sub, u, pack_word, pack_off + *off, runs)
+                collect_packed_leaves(f, r, sub, u, pack_word, pack_off + *off, found)
             })
         }
         (Field::Record(fs), Rep::Record(rs), PackedElem::Record(parts))
@@ -130,7 +140,7 @@ fn collect_packed_leaves(
                 let Some((_, f)) = fs.iter().find(|(m, _)| m == name) else {
                     return false;
                 };
-                collect_packed_leaves(f, r, sub, u, pack_word, pack_off + *off, runs)
+                collect_packed_leaves(f, r, sub, u, pack_word, pack_off + *off, found)
             })
         }
         _ => false,
@@ -143,17 +153,20 @@ pub(super) fn packed_seq_runs(
     elem_rep: &Rep,
     pack: &SeqPack,
     u: &Universes,
-) -> Option<Vec<SeqRun>> {
+) -> Option<SeqRuns> {
     if elems.len() > pack.cap as usize {
         return None;
     }
-    let mut runs: Vec<SeqRun> = Vec::new();
+    let mut found = SeqRuns {
+        runs: Vec::new(),
+        covers: true,
+    };
     for (j, f) in elems.iter().enumerate() {
         let pw = j / pack.per_word as usize;
         let po = (j % pack.per_word as usize) as u32 * pack.elem_bits;
-        if !collect_packed_leaves(f, elem_rep, &pack.elem, u, pw, po, &mut runs) {
+        if !collect_packed_leaves(f, elem_rep, &pack.elem, u, pw, po, &mut found) {
             return None;
         }
     }
-    Some(runs)
+    Some(found)
 }

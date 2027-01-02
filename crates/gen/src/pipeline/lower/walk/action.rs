@@ -13,9 +13,8 @@ use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
 
 use super::super::edge::Side;
-use super::super::parts::Part;
-use super::super::rep::Rep;
-use super::super::state::Field;
+use super::super::parts::{Part, Place};
+use super::super::state::Entry;
 use super::super::stop::{LR, bug, carry};
 use super::super::symmetry;
 use super::fail::PrunedChecks;
@@ -281,11 +280,11 @@ impl<'m> Ctx<'m> {
             .zip(self.l.var_reps)
             .enumerate()
         {
-            let var = VarId::from_index(i);
+            let place = Place::from(VarId::from_index(i));
             match v {
-                CoreVal::Dynamic(id, _) if self.updated(b, t, *id, i)? => continue,
+                CoreVal::Dynamic(id, _) if self.updated(b, t, *id, &place)? => continue,
                 CoreVal::Static(c) => {
-                    if let Some(words) = self.l.vars().packed(var, c) {
+                    if let Some(words) = self.l.vars().packed(&place, c) {
                         for w in words {
                             w.store(b, t, self.l.words)?;
                         }
@@ -294,27 +293,27 @@ impl<'m> Ctx<'m> {
                 }
                 CoreVal::Dynamic(..) => {}
             }
-            self.assign(b, t, (var, None), (field, rep), v)?;
+            self.assign(b, t, &place, &Entry::always(field, rep), v)?;
         }
         self.count_generated(b)?;
         self.generated = true;
         Ok(())
     }
 
-    /// Checks that `v` fits the part `at` of the successor `t` and stores it there
+    /// Checks that `v` fits the part at `place` of the successor `t` and stores it there
     pub(super) fn assign(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
-        at: (VarId, Option<&CanonValue>),
-        part: (&Field, &Rep),
+        place: &Place,
+        part: &Entry<'_>,
         v: &CoreVal,
     ) -> LR<()> {
-        let val = self.operand_in(b, v, part.1)?;
-        let x = b.let_val(&format!("x{}", at.0.index()), val)?;
+        let val = self.operand_in(b, v, part.rep)?;
+        let x = b.let_val(&format!("x{}", place.var().index()), val)?;
         let misfit =
-            |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_store(b, fits, at.0);
-        (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
+            |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_store(b, fits, place.var());
+        (self.l.codecs).store(b, (t, &x), place, part, self.u(), &misfit)
     }
 
     /// Visit just the selected packed slot. An absent key selects none; the Core check
@@ -337,73 +336,107 @@ impl<'m> Ctx<'m> {
         Ok(())
     }
 
-    /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
-    /// was, whose bits need no check, or with some entries replaced, which alone are checked
+    /// Writes the part at `at` of the successor `t` where the temporary `v` is that part of the
+    /// state as it was, whose bits need no check, or with some entries replaced, which alone are
+    /// checked
     pub(super) fn updated(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
         v: TempId,
-        i: usize,
+        at: &Place,
     ) -> LR<bool> {
         match self.l.parts.def(v) {
             Some(Part::Read {
-                var,
+                place,
                 side: Side::Current,
-            }) if var.index() == i => {
-                self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
+            }) if place == at => {
+                // the bits of an entry are copied with its variable, before any write
+                if at.whole_var().is_some() {
+                    self.copy(b, t, at)?;
+                }
                 Ok(true)
             }
             Some(Part::Update {
-                var,
+                place,
                 base,
                 key,
                 value,
-            }) if var.index() == i => {
-                if let Some((keys, _)) = self.l.vars().fixed(*var, key) {
+            }) if place == at => {
+                let replace = |b: &mut BlockBuilder<'_, '_>, key: &CanonValue| {
+                    let place = at.at(key);
+                    let Some(entry) = self.l.vars().entry(&place) else {
+                        return bug("an update of an entry its variable does not pack");
+                    };
+                    self.replace(b, t, v, &place, &entry, value)
+                };
+                match key {
+                    CoreVal::Static(key) => {
+                        if !self.updated(b, t, *base, at)? {
+                            return bug("an update of another part");
+                        }
+                        let held = match self.l.vars().entry(&at.at(key)) {
+                            Some(entry) => entry.held(&t.get())?,
+                            None => None,
+                        };
+                        match held {
+                            // a key outside the domain leaves the function as it is
+                            Some(held) => carry(|k| b.if_then(held, |b| k.hold(replace(b, key))))?,
+                            None => replace(b, key)?,
+                        }
+                    }
                     // every preceding update in this chain replaced this same entry. Its
                     // RHS ran at the original statement, but only the final value must fit
-                    self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
-                    self.selected(b, key, keys, |b, k| {
-                        let Some(entry) = self.l.vars().entry(*var, k) else {
-                            return bug("missing fixed entry");
+                    CoreVal::Dynamic(..) => {
+                        let Some((keys, _)) = self.l.vars().fixed(at, key) else {
+                            return bug("a dynamic update without its fixed domain");
                         };
-                        if let CoreVal::Dynamic(id, _) = value
-                            && let Some(col) = self.l.parts.column(*id)
-                        {
-                            let Some(cell) = entry.field.entry(entry.rep, col) else {
-                                return bug("missing fixed column");
-                            };
-                            let x = self.operand_in(b, value, cell.rep)?;
-                            let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.guard_store(b, fits, *var)?;
-                            return cell.field.store(b, &t.place(), x, cell.rep, self.u());
-                        }
-                        self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
-                    })?;
-                    return Ok(true);
-                }
-                let CoreVal::Static(key) = key else {
-                    return bug("a dynamic update without its fixed domain");
-                };
-                let Some(entry) = self.l.vars().entry(*var, key) else {
-                    return bug("an update of an entry its variable does not pack");
-                };
-                if !self.updated(b, t, *base, i)? {
-                    return bug("an update of another variable");
-                }
-                let assign = |b: &mut BlockBuilder<'_, '_>| {
-                    self.assign(b, t, (*var, Some(key)), (entry.field, entry.rep), value)
-                };
-                match entry.held(&t.get())? {
-                    // a key outside the domain leaves the function as it is
-                    Some(held) => carry(|k| b.if_then(held, |b| k.hold(assign(b))))?,
-                    None => assign(b)?,
+                        self.copy(b, t, at)?;
+                        self.selected(b, key, keys, replace)?;
+                    }
                 }
                 Ok(true)
             }
             Some(Part::Read { .. } | Part::Update { .. }) | None => Ok(false),
         }
+    }
+
+    /// Writes the part at `place` of the state into the successor `t`
+    fn copy(&self, b: &mut BlockBuilder<'_, '_>, t: &StagedLocal, place: &Place) -> LR<()> {
+        let Some(part) = self.l.vars().entry(place) else {
+            return bug("a copy of a part its variable does not pack");
+        };
+        Ok(part.field.copy(b, &t.place(), &self.state()?.get())?)
+    }
+
+    /// Writes `value` over the entry at `place` that the update `v` replaces
+    fn replace(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        t: &StagedLocal,
+        v: TempId,
+        place: &Place,
+        entry: &Entry<'_>,
+        value: &CoreVal,
+    ) -> LR<()> {
+        if let Some((within, x)) = self.l.parts.replaced_within(v) {
+            return match within == *place && self.updated(b, t, x, place)? {
+                true => Ok(()),
+                false => bug("an update of another entry"),
+            };
+        }
+        if let CoreVal::Dynamic(id, _) = value
+            && let Some(col) = self.l.parts.column(*id)
+        {
+            let Some(cell) = entry.field.entry(entry.rep, col) else {
+                return bug("missing fixed column");
+            };
+            let x = self.operand_in(b, value, cell.rep)?;
+            let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
+            self.guard_store(b, fits, place.var())?;
+            return cell.field.store(b, &t.place(), x, cell.rep, self.u());
+        }
+        self.assign(b, t, place, entry, value)
     }
 
     /// The constraints on a generated successor

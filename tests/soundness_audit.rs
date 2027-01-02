@@ -37,6 +37,9 @@ mod local_instance;
 #[path = "soundness_audit/multiplicity.rs"]
 mod multiplicity;
 
+#[path = "soundness_audit/nested_parts.rs"]
+mod nested_parts;
+
 #[path = "soundness_audit/shadowing.rs"]
 mod shadowing;
 

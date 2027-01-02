@@ -138,7 +138,7 @@ impl Field {
                     let pack = u.seq_pack(id);
                     let n = b.share("len", pack.len(v)?)?;
                     let mut all = len.fits(&n, elems.len())?;
-                    if packed_seq_runs(elems.as_slice(), e, pack, u).is_none() {
+                    if !packed_seq_runs(elems.as_slice(), e, pack, u).is_some_and(|r| r.covers) {
                         for (j, f) in elems.iter().enumerate().take(pack.cap as usize) {
                             let at = pack.get_const(b, v, j)?;
                             let past = StagedVal::u64(j as u64).ge(n.clone())?;
@@ -311,7 +311,7 @@ impl Field {
                         write(b, place.clone(), l, n.clone())?;
                     }
                     if let Some(runs) = packed_seq_runs(elems.as_slice(), e, pack, u) {
-                        for run in runs {
+                        for run in runs.runs {
                             let mut word = pack.data_word(&v, run.pack_word)?;
                             if run.pack_off > 0 {
                                 word = word.shift_right(u64v(u64::from(run.pack_off)))?;

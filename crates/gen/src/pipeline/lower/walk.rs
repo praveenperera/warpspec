@@ -464,7 +464,7 @@ impl<'m> Ctx<'m> {
         edit: &Edit,
         [then, els]: [&Block; 2],
     ) -> LR<()> {
-        let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+        let Some(entry) = self.l.vars().entry(&edit.entry) else {
             return bug("missing guarded sequence entry");
         };
         let old = entry
@@ -708,8 +708,10 @@ impl<'m> Ctx<'m> {
         match v {
             CoreVal::Dynamic(t, _) => match self.temps.get(t) {
                 Some(held) => Ok(held.rep.clone()),
-                None if let Some(Part::Read { var, .. }) = self.l.parts.def(*t) => {
-                    Ok(self.l.var_reps[var.index()].clone())
+                None if let Some((place, _)) = self.l.parts.def(*t).and_then(Part::read)
+                    && let Some(entry) = self.l.vars().entry(place) =>
+                {
+                    Ok(entry.rep.clone())
                 }
                 None => bug("a temporary read before it is bound"),
             },
@@ -767,25 +769,23 @@ impl<'m> Ctx<'m> {
         match e {
             CoreExpr::Val(v) => self.operand_in(b, v, rep),
             CoreExpr::ReadVar(_) | CoreExpr::ReadPrime(_) => {
-                let Some((x, side)) = self.l.parts.def(dst).and_then(Part::read) else {
+                let Some((place, side)) = self.l.parts.def(dst).and_then(Part::read) else {
                     return bug("missing variable read");
                 };
                 let state = self.states.read(side)?;
-                let (Some(f), Some(r)) =
-                    (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
-                else {
+                let Some(part) = self.l.vars().entry(place) else {
                     return self.l.no(
                         DeclineRule::IncompatibleRegisterForm,
                         "a read of an unknown variable",
                     );
                 };
-                if r != rep {
+                if part.rep != rep {
                     return self.l.no(
                         DeclineRule::IncompatibleRegisterForm,
                         "a variable read in another form than its layout's",
                     );
                 }
-                self.l.codecs.read(b, state, (x, None), (f, r), u)
+                self.l.codecs.read(b, state, place, &part, u)
             }
             CoreExpr::Unary(op, v) => self.unary(b, *op, v, rep),
             CoreExpr::Binary(CoreBinOp::Append, x, y) => self.append(b, x, y, rep),

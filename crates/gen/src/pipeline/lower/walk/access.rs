@@ -206,10 +206,10 @@ impl<'m> Ctx<'m> {
 
     /// The sequence domain needs only its length, even when no element is read
     pub(super) fn sequence_len(&self, f: &CoreVal, rep: &Rep) -> LR<StagedVal> {
-        if let Some(Part::Read { var, side }) = self.l.parts.part(f)
-            && let Field::Seq { len, .. } = &self.l.fields[var.index()]
+        if let Some((place, side)) = self.l.parts.part(f).and_then(Part::read)
+            && let Some(Field::Seq { len, .. }) = self.l.vars().entry(place).map(|e| e.field)
         {
-            let state = self.states.read(*side)?;
+            let state = self.states.read(side)?;
             return Ok(len.read(&state.get())?);
         }
         let val = self.operand(f, rep)?;
@@ -330,17 +330,17 @@ impl<'m> Ctx<'m> {
         let Some(part) = self.l.parts.part(f) else {
             return bug("missing fixed source");
         };
-        let (var, side) = match part {
+        let (place, side) = match part {
             Part::Update { value, .. } => return self.operand_in(b, value, rep),
-            Part::Read { var, side } => (*var, *side),
+            Part::Read { place, side } => (place, *side),
         };
-        let Some((keys, _)) = self.l.vars().fixed(var, k) else {
+        let Some((keys, _)) = self.l.vars().fixed(place, k) else {
             return bug("missing fixed domain");
         };
         let state = self.states.read(side)?;
         let x = b.let_val("selected", rep.zero(self.u())?)?;
         self.selected(b, k, keys, |b, key| {
-            let Some(entry) = self.l.vars().entry(var, key) else {
+            let Some(entry) = self.l.vars().entry(&place.at(key)) else {
                 return bug("missing fixed entry");
             };
             let entry = match column {
@@ -370,7 +370,7 @@ impl<'m> Ctx<'m> {
             return self.operand_in(b, f, rep);
         }
         if let Some(part) = self.l.parts.part(f)
-            && let Some((_, range)) = self.l.vars().fixed(part.var(), k)
+            && let Some((_, range)) = self.l.vars().fixed(part.place(), k)
             && range == rep
             && (matches!(part, Part::Read { .. })
                 || matches!(part, Part::Update { key, .. }
@@ -378,13 +378,13 @@ impl<'m> Ctx<'m> {
         {
             return self.selected_read(b, f, k, rep, None);
         }
-        if let (Some(Part::Read { var, side }), CoreVal::Static(key)) = (self.l.parts.part(f), k)
-            && let Some(entry) = self.l.vars().entry(*var, key)
-            && entry.rep == rep
+        if let CoreVal::Static(key) = k
+            && !self.l.parts.in_register(f)
+            && let Some((place, side)) = self.l.parts.entry_read(self.l.vars(), f, key, rep)
+            && let Some(part) = self.l.vars().entry(&place)
         {
-            let state = self.states.read(*side)?;
-            let part = (entry.field, rep);
-            return self.l.codecs.read(b, state, (*var, Some(key)), part, u);
+            let state = self.states.read(side)?;
+            return self.l.codecs.read(b, state, &place, &part, u);
         }
         if let (Some((id, at)), CoreVal::Static(key)) = (self.member_of(f), k)
             && let Node::Str(name) = key.node()

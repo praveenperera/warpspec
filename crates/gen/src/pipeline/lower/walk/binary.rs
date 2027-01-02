@@ -55,7 +55,7 @@ impl<'m> Ctx<'m> {
                     if let CoreVal::Dynamic(id, _) = operand
                         && let Some(edit) = self.l.parts.edits.get(id)
                     {
-                        let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+                        let Some(entry) = self.l.vars().entry(&edit.entry) else {
                             return bug("missing compared sequence entry");
                         };
                         let value = if *id == edit.update {

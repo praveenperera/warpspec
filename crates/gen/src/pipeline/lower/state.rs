@@ -235,7 +235,7 @@ impl Field {
                 if let Some(id) = spec.pack
                     && let Some(runs) = packed_seq_runs(elems.as_slice(), e, u.seq_pack(id), u)
                 {
-                    return usize::from(len.leaf().is_some()) + runs.len();
+                    return usize::from(len.leaf().is_some()) + runs.runs.len();
                 }
                 self.leaves()
             }

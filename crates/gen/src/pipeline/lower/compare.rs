@@ -28,7 +28,7 @@ impl Edit {
         states: &EdgeStates,
         replacement: StagedVal,
     ) -> LR<StagedVal> {
-        let Some(entry) = vars.entry(self.var, &self.key) else {
+        let Some(entry) = vars.entry(&self.entry) else {
             return bug("missing sequence entry");
         };
         let s = states.read(Side::Current)?.get();

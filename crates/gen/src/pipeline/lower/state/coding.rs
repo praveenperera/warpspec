@@ -122,7 +122,16 @@ pub(super) enum Live {
     Present(Leaf, u64),
 }
 
-impl Entry<'_> {
+impl<'f> Entry<'f> {
+    /// A part every state has
+    pub fn always(field: &'f Field, rep: &'f Rep) -> Self {
+        Self {
+            field,
+            rep,
+            live: Live::Always,
+        }
+    }
+
     /// Whether `state` holds the entry, none where every state does
     pub fn held(&self, state: &StagedVal) -> BuildResult<Option<StagedVal>> {
         Ok(match self.live {

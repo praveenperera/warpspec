@@ -13,10 +13,9 @@ use std::rc::Rc;
 use warpspec_abi::FaultKind;
 use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal};
 use warpspec_lir::ir::{Pass, Ty};
-use warpspec_sema::hir::VarId;
 
 use super::edge::{Side, Sides};
-use super::parts::{Part, Parts};
+use super::parts::{Part, Parts, Place};
 use super::rep::{Kind, Rep, Universes};
 use super::stop::{LR, Stop, bug, carry};
 use super::walk::{Ctx, Ending, Held, HeldValue, Lowering, Role};
@@ -55,8 +54,8 @@ struct Param {
     held: Option<Rep>,
     /// Whether only membership tests read it
     tested: bool,
-    /// The variable it is, and of which state
-    reads: Option<(VarId, Side)>,
+    /// The part it is, and of which state
+    reads: Option<(Place, Side)>,
     /// For the domain of a function of this sort, which only membership tests read: the
     /// function is given in its place
     domain: Option<Sort>,
@@ -367,7 +366,7 @@ impl Finder<'_> {
             .collect();
         let mut params = Vec::with_capacity(names.free.len());
         for (t, sort) in names.free {
-            let reads = read(t);
+            let reads = read(t).map(|(place, side)| (place.clone(), side));
             let domain = self.domains.get(&t).cloned();
             let sort = domain.clone().unwrap_or(sort);
             let packed = self.parts.stays_packed(t);

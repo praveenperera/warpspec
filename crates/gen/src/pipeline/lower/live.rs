@@ -29,10 +29,9 @@ use warpspec_sema::hir::VarId;
 use warpspec_sema::startup::{
     Compound, TemporalCheck, TemporalNode, TemporalSchedule, TemporalSolution,
 };
-use warpspec_value::canon::CanonValue;
 
 use super::edge::Side;
-use super::parts::{Part, Vars};
+use super::parts::{Part, Place, Vars};
 use super::rep::{Rep, Seen, visit_program};
 use super::stop::{LR, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role};
@@ -45,7 +44,7 @@ use crate::pipeline::core_ir::{
 /// A sequence used only to compare a single replacement with the current or next state
 pub(super) struct Edit {
     pub var: VarId,
-    pub key: CanonValue,
+    pub entry: Place,
     pub value: CoreVal,
     pub side: Side,
     pub update: TempId,
@@ -109,7 +108,7 @@ pub(super) fn edits(
                     continue;
                 }
                 let Some(Part::Update {
-                    var,
+                    place,
                     base,
                     key: CoreVal::Static(key),
                     value,
@@ -117,10 +116,13 @@ pub(super) fn edits(
                 else {
                     continue;
                 };
-                let Some(Part::Read { var: other, side }) = defs.get(&read) else {
+                let Some(Part::Read { place: other, side }) = defs.get(&read) else {
                     continue;
                 };
-                if var == other
+                let Some(var) = place.whole_var() else {
+                    continue;
+                };
+                if place == other
                     && left == right
                     && Rep::of(left, vars.u).is_ok_and(|r| r == vars.reps[var.index()])
                     && matches!(
@@ -130,14 +132,14 @@ pub(super) fn edits(
                             ..
                         })
                     )
-                    && let Some(entry) = vars.entry(*var, key)
+                    && let Some(entry) = vars.entry(&place.at(key))
                     && matches!(entry.rep, Rep::Int | Rep::Bool | Rep::Atom(_))
                 {
                     edits.insert(
                         id,
                         Edit {
-                            var: *var,
-                            key: key.clone(),
+                            var,
+                            entry: place.at(key),
                             value: value.clone(),
                             side: *side,
                             update,

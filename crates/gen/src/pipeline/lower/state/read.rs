@@ -243,7 +243,7 @@ impl Field {
                     let pack = u.seq_pack(id);
                     let mut words = vec![u64v(0); pack.data_words()];
                     if let Some(runs) = packed_seq_runs(elems.as_slice(), e, pack, u) {
-                        for run in runs {
+                        for run in runs.runs {
                             let mut slice = read(state.clone(), run.state_leaf)?;
                             if run.pack_off > 0 {
                                 slice = slice.shift_left(u64v(u64::from(run.pack_off)))?;
