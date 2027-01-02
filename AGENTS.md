@@ -9,7 +9,8 @@ contract except where a documented TLC soundness bug (recorded in
 See `docs/cli.md` and `docs/architecture.md`, whose "Where each rule lives" section names the
 owner, failure behavior and tests of each cross-crate rule. Never copy a known TLC soundness bug for parity;
 use the full state graph for temporal verdicts under SYMMETRY. Refuse temporal
-checks with both VIEW and SYMMETRY rather than checking cycles of orbits.
+checks with both VIEW and SYMMETRY rather than checking cycles of orbits. `-lncheck off` searches
+for no cycle, so it is answered under both.
 
 ## TLC compatibility boundary
 

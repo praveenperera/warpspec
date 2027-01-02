@@ -1210,6 +1210,139 @@ fn lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties(
     }
 }
 
+/// `-lncheck off` under a SYMMETRY, with and without a VIEW, is TLC's check of everything but
+/// cycles. With three symmetric values, and a counter the VIEW hides, TLC `-workers 1
+/// -deadlock` gives each row's exit, counts and trace, the same with the VIEW as without it.
+/// `FromA` and `FromB` ask about one of the symmetric values, and as with an invariant TLC
+/// checks the steps of the states it keeps. `NoB` is TLC's false violation (exit 12): `y` takes
+/// `x`'s value, and TLC passes the model without the SYMMETRY. With the search for cycles both
+/// together stay refused
+#[test]
+fn lncheck_off_answers_temporal_properties_under_symmetry_and_view() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "Hide.tla",
+        r"---- MODULE Hide ----
+EXTENDS Naturals, FiniteSets, TLC
+CONSTANTS S, a, b
+VARIABLES s, n
+Init == s = {} /\ n = 0
+Next == \E v \in S \ s : s' = s \cup {v} /\ n' = n + 1
+Spec == Init /\ [][Next]_<<s, n>> /\ WF_<<s, n>>(Next)
+Perms == Permutations(S)
+V == s
+Full == <>(Cardinality(s) = 3)
+Never == <>(Cardinality(s) = 4)
+InitBad == n = 1
+ActBad == [][n' < 2]_<<s, n>>
+ActRaise == [][<<7, 8>>[n'] > 0]_<<s, n>>
+FromA == [][s # {a}]_<<s, n>>
+FromB == [][s # {b}]_<<s, n>>
+Raise == <>(<<7, 8, 9>>[Cardinality(s)] = 9)
+====
+",
+    );
+    write_file(
+        dir.path(),
+        "Path.tla",
+        r"---- MODULE Path ----
+EXTENDS Naturals, TLC
+CONSTANTS S, a, b
+VARIABLES x, y, n
+Init == x = S /\ y = {} /\ n = 0
+Next == \/ n = 0 /\ n' = 1 /\ \E v \in S : x' = {v} /\ y' = {}
+        \/ n = 1 /\ n' = 2 /\ y' = x /\ x' = {}
+        \/ n = 2 /\ UNCHANGED <<x, y, n>>
+Spec == Init /\ [][Next]_<<x, y, n>>
+Perms == Permutations(S)
+V == <<x, y, n>>
+Ends == (~<>(n = 2)) /\ <>[](n = 2)
+NoB == (~<>(x = {b} /\ <>(y = {a}))) /\ <>[](n = 2)
+====
+",
+    );
+    let full = "7 states generated, 4 distinct states found, 0 states left on queue.";
+    let at = "State 1: <Initial predicate>\n/\\ n = 0\n/\\ s = {}\n";
+    let two = "State 2: <Next>\n/\\ n = 1\n/\\ s = {a}\n";
+    let three = "State 3: <Next>\n/\\ n = 2\n/\\ s = {a, b}\n";
+    let four = "State 4: <Next>\n/\\ n = 3\n/\\ s = {a, b, c}\n";
+    let trace = |states: &[&str]| states.concat();
+    let rows = [
+        ("Hide", "Full", 0, full, String::new()),
+        ("Hide", "Never", 0, full, String::new()),
+        ("Hide", "FromB Full", 0, full, String::new()),
+        ("Hide", "InitBad Full", 13, "", String::new()),
+        (
+            "Hide",
+            "ActBad Full",
+            13,
+            "5 states generated, 3 distinct",
+            trace(&[at, two, three]),
+        ),
+        (
+            "Hide",
+            "FromA Full",
+            13,
+            "5 states generated, 3 distinct",
+            trace(&[at, two, three]),
+        ),
+        (
+            "Hide",
+            "ActRaise Full",
+            75,
+            "7 states generated, 4 distinct",
+            trace(&[at, two, three, four]),
+        ),
+        (
+            "Hide",
+            "Raise",
+            255,
+            "1 states generated, 1 distinct",
+            String::new(),
+        ),
+        (
+            "Path",
+            "Ends",
+            12,
+            "6 states generated, 3 distinct",
+            String::new(),
+        ),
+        ("Path", "NoB", 1, "", String::new()),
+    ];
+    for (i, (module, properties, exit, counts, states)) in rows.iter().enumerate() {
+        for view in ["", "VIEW V\n"] {
+            let cfg = format!("Row{i}{}.cfg", view.len());
+            let text = format!(
+                "CONSTANTS a = a b = b S = {{a, b, c}}\nSPECIFICATION Spec\nSYMMETRY Perms\n\
+                 PROPERTIES {properties}\n{view}"
+            );
+            write_file(dir.path(), &cfg, &text);
+            for backend in ["interp", "jit", AUTO_COLD] {
+                let args = ["-workers", "1", "-deadlock", "-lncheck", "off", "-config"];
+                let out = tlc_on(backend, dir.path(), &[&args[..], &[&cfg, module]].concat());
+                let text = stdout(&out);
+                let at = format!("{backend} {properties} {view}: {text}");
+                assert_eq!(out.status.code(), Some(*exit), "{at}");
+                assert!(text.contains(counts), "{at}");
+                assert!(text.replace("\n\n", "\n").contains(states), "{at}");
+                let counted = text.contains(" distinct states found");
+                assert_eq!(counted, !counts.is_empty(), "{at}");
+                assert!(*exit != 1 || !text.contains("State 1:"), "{at}");
+            }
+        }
+        if *exit != 0 {
+            continue;
+        }
+        let cfg = format!("Row{i}7.cfg");
+        let args = ["-workers", "1", "-deadlock", "-config", &cfg, module];
+        let out = tlc_on("interp", dir.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{properties}: {text}");
+        assert!(!text.contains("states generated"), "{properties}: {text}");
+    }
+}
+
 /// TLC's counts and messages under each strategy: `off` finishes the search and says nothing of
 /// temporal properties, where `final` goes on to search the graph
 #[test]

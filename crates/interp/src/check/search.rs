@@ -226,13 +226,11 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let (live, unreduced) = match plan {
         None => (None, None),
         Some(p) => {
-            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
+            let (symmetry, view) = (!perms.is_empty(), prog.plan.view.is_some());
+            match TemporalGraph::select(prog.cycle_search, symmetry, view)
                 .map_err(|why| Stop::Unsupported(why.into()))?
             {
-                TemporalGraph::Direct => (
-                    Some(Recorder::new(p, prog.plan.view.is_some(), &exec)),
-                    None,
-                ),
+                TemporalGraph::Direct => (Some(Recorder::new(p, symmetry || view, &exec)), None),
                 TemporalGraph::FullStates => (None, Some(p)),
             }
         }

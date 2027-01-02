@@ -1482,9 +1482,9 @@ fn search<P: Spec>(
     tot: &mut Totals,
     mem: &Mem,
 ) -> Result<Value> {
-    use warpspec_abi::check_order::TemporalGraph;
+    use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
     let m = P::meta();
-    if m.live.checks.is_empty() || TemporalGraph::select(m.symmetry, m.view)
+    if m.live.checks.is_empty() || TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view)
         .map_err(crate::HostStop::unsupported)? == TemporalGraph::Direct {
         return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
     }

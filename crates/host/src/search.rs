@@ -227,8 +227,8 @@ fn begin<P: Spec>(
         return Ok(refusal(why, Progress::BeforeInit));
     }
     let (mut live, full_states) = if request.liveness {
-        use warpspec_abi::check_order::TemporalGraph;
-        match TemporalGraph::select(meta.symmetry, meta.view) {
+        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
+        match TemporalGraph::select(CycleSearch::Run, meta.symmetry, meta.view) {
             Err(why) => return refused(crate::HostStop::unsupported(why).into()),
             Ok(TemporalGraph::Direct) => match storage.live_spill().and_then(|s| Recorder::<P>::new(&s)) {
                 Ok(recorder) => (Some(recorder), false),

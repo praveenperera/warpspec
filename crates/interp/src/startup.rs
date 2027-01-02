@@ -668,8 +668,10 @@ pub(crate) fn run_startup<'a>(
         messages.cycle_search = m.prog.cycle_search;
     }
     let under_symmetry = match mode {
-        StartupMode::Search => prog.plan.symmetry.as_ref().and(plan.as_ref()),
-        StartupMode::RandomWalk => None,
+        StartupMode::Search if prog.cycle_search == warpspec_abi::check_order::CycleSearch::Run => {
+            prog.plan.symmetry.as_ref().and(plan.as_ref())
+        }
+        StartupMode::Search | StartupMode::RandomWalk => None,
     }
     .map(|p| UnderSymmetry {
         tableau: p.tableau_props.clone(),

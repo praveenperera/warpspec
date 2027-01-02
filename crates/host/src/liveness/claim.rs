@@ -428,9 +428,9 @@ impl<P: Spec> Recorder<P> {
     /// An empty graph kept within `spill`, or why the model's temporal checks cannot run on
     /// the graph this search records
     pub(crate) fn new(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::TemporalGraph;
+        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
         let m = P::meta();
-        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
+        if TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::Direct {
             return Err(crate::HostStop::unsupported(
                 "temporal PROPERTIES under SYMMETRY, which need the graph of every state rather than of orbits",
             )
@@ -444,9 +444,9 @@ impl<P: Spec> Recorder<P> {
 
     /// An empty full-state graph kept within `spill`, for temporal checks under SYMMETRY
     pub(crate) fn new_full_states(spill: &LiveSpill) -> Result<Self> {
-        use warpspec_abi::check_order::TemporalGraph;
+        use warpspec_abi::check_order::{CycleSearch, TemporalGraph};
         let m = P::meta();
-        if TemporalGraph::select(m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
+        if TemporalGraph::select(CycleSearch::Run, m.symmetry, m.view).map_err(crate::HostStop::unsupported)? != TemporalGraph::FullStates {
             return Err(crate::HostStop::unsupported(
                 "full-state liveness graph requires SYMMETRY without VIEW",
             )

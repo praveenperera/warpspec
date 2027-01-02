@@ -34,19 +34,22 @@ use crate::packed::{
 /// Which graph can establish a temporal verdict
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TemporalGraph {
-    /// Record the safety graph directly, including a configured VIEW
+    /// Record the safety graph directly, including a configured VIEW, and a SYMMETRY where the
+    /// run searches for no cycle
     Direct,
     /// Keep reduced safety counts but record a separate graph of concrete states
     FullStates,
 }
 
 impl TemporalGraph {
-    /// Dropping symmetry while keeping a VIEW does not recover the concrete graph
-    pub fn select(symmetry: bool, view: bool) -> Result<Self, &'static str> {
-        match (symmetry, view) {
-            (false, _) => Ok(Self::Direct),
-            (true, false) => Ok(Self::FullStates),
-            (true, true) => Err(
+    /// Dropping symmetry while keeping a VIEW does not recover the concrete graph. A run that
+    /// searches for no cycle draws nothing from the graph, so the safety search makes TLC's
+    /// liveness step on the states it keeps, whatever they stand for
+    pub fn select(cycles: CycleSearch, symmetry: bool, view: bool) -> Result<Self, &'static str> {
+        match (cycles, symmetry, view) {
+            (CycleSearch::Skip, _, _) | (CycleSearch::Run, false, _) => Ok(Self::Direct),
+            (CycleSearch::Run, true, false) => Ok(Self::FullStates),
+            (CycleSearch::Run, true, true) => Err(
                 "temporal PROPERTIES with both VIEW and SYMMETRY cannot be checked unreduced while keeping VIEW; use --skip-liveness for safety only",
             ),
         }
