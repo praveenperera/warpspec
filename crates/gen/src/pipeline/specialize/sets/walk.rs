@@ -137,10 +137,10 @@ impl<'a> Spec<'a> {
             | SetVal::Intersect(..)
             | SetVal::Difference(..)
             | SetVal::Filter { .. } => {
-                unsupported("walking a set TLC keeps lazily inside another in Init")
+                unsupported("walking a set TLC keeps lazily inside another")
             }
             SetVal::Nat | SetVal::Int | SetVal::Strings | SetVal::Sequences(_) => {
-                unsupported("walking an infinite set in Init")
+                unsupported("walking an infinite set")
             }
         }
     }
@@ -167,12 +167,12 @@ impl<'a> Spec<'a> {
             | SetVal::Difference(..)
             | SetVal::Product(_)
             | SetVal::Filter { .. } => {
-                return unsupported("walking a product of a set TLC keeps lazily in Init");
+                return unsupported("walking a product of a set TLC keeps lazily");
             }
         };
         match static_domain(&set).as_ref().and_then(members) {
             Some(xs) => Ok(xs),
-            None => unsupported("walking a product of a set known only at run time in Init"),
+            None => unsupported("walking a product of a set known only at run time"),
         }
     }
 
