@@ -186,7 +186,25 @@ impl Stmt {
     pub(crate) fn quantifier(acc: TempId, forall: bool, plan: IterPlan, body: Block) -> Self {
         Self::Fold {
             acc,
-            plan: FoldPlan::Quantifier { forall, plan },
+            plan: FoldPlan::Quantifier {
+                forall,
+                order: Order::Listed,
+                plan,
+            },
+            body,
+        }
+    }
+
+    /// A universal over run-time domains whose contexts run in `order`, stopping on the first
+    /// that fails
+    pub(crate) fn universal(acc: TempId, order: Order, plan: IterPlan, body: Block) -> Self {
+        Self::Fold {
+            acc,
+            plan: FoldPlan::Quantifier {
+                forall: true,
+                order,
+                plan,
+            },
             body,
         }
     }
@@ -196,7 +214,11 @@ impl Stmt {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FoldPlan {
     /// The initial Boolean is also the only result that permits another iteration
-    Quantifier { forall: bool, plan: IterPlan },
+    Quantifier {
+        forall: bool,
+        order: Order,
+        plan: IterPlan,
+    },
     /// The body reads the seed on the first iteration and the previous yield thereafter
     Value {
         sort: Sort,
@@ -205,11 +227,25 @@ pub enum FoldPlan {
     },
 }
 
+/// The order a universal runs its contexts in
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Order {
+    /// As [`IterPlan`] lists them
+    Listed,
+    /// As TLC walks `\A` in an action: the first, then the others last to second, since it
+    /// conses each onto the conjuncts left
+    Consed,
+    /// Those after the first alone, last to second
+    Tail,
+}
+
 /// A value fold visits a domain or repeats the body for each copy of one bag key
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FoldSource {
     /// The members in the order of a proven listing
     Members(IterPlan),
+    /// The contexts after the first, in the order of [`Order::Tail`]
+    Tail(IterPlan),
     /// Raise at this key if its multiplicity is not positive
     Copies {
         count: CoreVal,

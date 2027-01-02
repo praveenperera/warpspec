@@ -70,6 +70,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** `crates/interp/src/builtins/operators.rs` and `crates/tlc-value/src/java_call.rs` for the interpreter, and `crates/gen/src/pipeline/specialize/builtin/java.rs` for compiled code.
 - **Tests:** `tests/java_operators.rs` and the unit tests beside the table.
 
+### Universals in an action
+
+- **Must hold:** an action takes the first member of `\A x \in S : P`, then the last member back to the second, since TLC conses each onto the conjuncts left. The first member's assignments hold for the others, and the member that fails or raises first in this order decides.
+- **Owners:** `crates/gen/src/pipeline/specialize/universal.rs` for a set known only at run time, whose loops run in an `Order` that `crates/gen/src/pipeline/lower/walk/iterate.rs` lowers for every storage form of the set.
+- **On failure:** over a set whose order TLC takes from how it was built, every member is tested, and an error in any of them stops the run. A later member that assigns what the first did not is refused.
+- **Affects:** every compiled backend, in Next and under `ENABLED`. The interpreter walks the members the same way.
+- **Tests:** `tests/universal_actions.rs` and `a_runtime_forall_meets_the_error_tlc_meets` in `tests/soundness_audit/successor_order.rs`.
+
 ### Startup checks
 
 - **Must hold:** startup resolves each INVARIANT and PROPERTY once, and every engine names a check by its place among the active checks.

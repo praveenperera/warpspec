@@ -214,6 +214,64 @@ fn a_runtime_forall_forks_in_tlcs_member_order() {
     }
 }
 
+/// An action-level `\A` stopped at the first false member in value order, so a check passed
+/// where TLC meets an error at a member it takes before. TLC takes the first context and then
+/// the last back to the second, so which of the false member and the failing one decides
+/// depends on both places. Each row names the domain, the failing context, the false one, and
+/// whether TLC meets the error first
+#[test]
+fn a_runtime_forall_meets_the_error_tlc_meets() {
+    let three = |f: fn(u32) -> String| [1, 2, 3].map(f);
+    let pairs = |n: &str| three(|i| i.to_string()).map(|i| format!("m = {i} /\\ {n} = {i}"));
+    let domains = [
+        ("1..3", "m \\in S", three(|i| format!("m = {i}"))),
+        (
+            "1..3",
+            "m \\in 1..Cardinality(S)",
+            three(|i| format!("m = {i}")),
+        ),
+        (
+            "{i * 70 : i \\in 1..3}",
+            "m \\in S",
+            three(|i| format!("m = {}", i * 70)),
+        ),
+        (
+            "{<<i, {i}>> : i \\in 1..3}",
+            "m \\in S",
+            three(|i| format!("m[1] = {i}")),
+        ),
+        ("1..3", "m \\in S, n \\in S", pairs("n")),
+    ];
+    let order = [(1, 2, false), (2, 1, true), (0, 2, true), (2, 0, false)];
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (at, (full, bind, members)) in domains.iter().enumerate() {
+        for (fails, lies, error) in order {
+            let module = format!("ForallMeets{at}{fails}{lies}");
+            let body = format!(
+                "---- MODULE {module} ----\nEXTENDS Integers, Sequences, FiniteSets\n\
+                 VARIABLES x, S\nFull == {full}\n\
+                 Init == x = 0 /\\ S \\in {{Full, {{CHOOSE q \\in Full : TRUE}}}}\n\
+                 Next == /\\ Cardinality(S) > 1 /\\ x = 0\n        \
+                 /\\ \\A {bind} : IF {} THEN <<TRUE>>[x + 2] ELSE ~({})\n        \
+                 /\\ x' = 1 /\\ S' = S\n====\n",
+                members[fails], members[lies]
+            );
+            let spec = dir.path().join(format!("{module}.tla"));
+            let conf = spec.with_extension("cfg");
+            std::fs::write(&spec, body).expect("the spec");
+            std::fs::write(&conf, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("the cfg");
+            for backend in BACKENDS {
+                let args = ["check", arg(&spec), arg(&conf), "--cpu", "--threads", "1"];
+                let out = run(&[&args[..], &["--cpu-backend", backend, "--json"]].concat());
+                let (code, v) = (out.status.code(), json(&out));
+                let at = format!("{module} over {bind} on {backend}");
+                assert_eq!(code, Some(if error { 75 } else { 0 }), "{at}: {v}");
+                assert_eq!(counts(&v), (2, 2, 1), "{at}: {v}");
+            }
+        }
+    }
+}
+
 /// TLC varies the first bound fastest in a multi-bound action `\E i \in 0..1, j \in 0..1`,
 /// so `(x, y) = (1, 0)` is generated before `(0, 1)`. Without VIEW, BadSum fails on `(1, 0)`
 /// (results/tlc/regress/view_bounds_trace-w1.log); under VIEW V, `(1, 0)` stands for view

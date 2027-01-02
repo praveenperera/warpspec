@@ -113,7 +113,7 @@ impl Visit<'_> for Bounds<'_> {
                         continue;
                     }
                     FoldPlan::Value { seed, sort, source } => {
-                        if let FoldSource::Members(plan) = source {
+                        if let FoldSource::Members(plan) | FoldSource::Tail(plan) = source {
                             self.plan(plan);
                         }
                         let info = self.fold(*acc, sort, seed, body);

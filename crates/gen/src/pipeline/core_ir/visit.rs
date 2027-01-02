@@ -175,7 +175,7 @@ pub(crate) trait Visit<'a> {
                     self.seen(Seen::Coerce(seed, sort));
                     self.yields(body, sort);
                     match source {
-                        FoldSource::Members(plan) => self.plan(plan),
+                        FoldSource::Members(plan) | FoldSource::Tail(plan) => self.plan(plan),
                         FoldSource::Copies { count, .. } => {
                             self.read(count);
                             self.fault();

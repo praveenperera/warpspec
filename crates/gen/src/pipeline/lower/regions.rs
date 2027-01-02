@@ -479,7 +479,7 @@ impl Names<'_> {
                         self.val(seed);
                         self.bind(acc);
                         match source {
-                            FoldSource::Members(plan) => self.plan(plan),
+                            FoldSource::Members(plan) | FoldSource::Tail(plan) => self.plan(plan),
                             FoldSource::Copies { count, invalid } => {
                                 self.val(count);
                                 self.site(invalid);

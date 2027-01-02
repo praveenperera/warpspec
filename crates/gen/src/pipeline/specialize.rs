@@ -50,6 +50,7 @@ pub(crate) mod sorts;
 mod steps;
 mod stored;
 mod undo;
+mod universal;
 mod value;
 mod varying;
 
@@ -343,6 +344,9 @@ pub(crate) struct Spec<'a> {
     /// Whether the walk reads `v` in the successor for the `<<A>>_v` of an ENABLED, where TLC
     /// names a variable A left unassigned with an error of its own
     changing: bool,
+    /// Whether a member of a universal action assigned a variable that the path into the loop
+    /// had not
+    new_assignment: bool,
     /// Whether the walk is inside an operator a module's Java called ([`Self::callback`])
     in_method: bool,
     /// How many conditions known only at run time guard the current point
@@ -431,6 +435,7 @@ impl<'a> Spec<'a> {
             phase: EffectPhase::Init,
             branching: HashSet::new(),
             changing: false,
+            new_assignment: false,
             in_method: false,
             loops: 0,
             depth: 0,

@@ -1042,6 +1042,13 @@ pub fn add(
     }
 }
 
+/// Which end a walk over the members of a set moves toward
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toward {
+    First,
+    Last,
+}
+
 /// Runs `body` with the position of each member of the bits `x`, in order, until `go` no
 /// longer holds
 pub fn each(
@@ -1049,6 +1056,17 @@ pub fn each(
     bits: &Bits,
     go: Option<&StagedVal>,
     x: &StagedVal,
+    body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
+) -> BuildResult<()> {
+    each_toward(b, (bits, x), Toward::Last, go, body)
+}
+
+/// As [`each`], from the end that `toward` leaves
+pub fn each_toward(
+    b: &mut BlockBuilder<'_, '_>,
+    (bits, x): (&Bits, &StagedVal),
+    toward: Toward,
+    go: Option<&StagedVal>,
     body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
 ) -> BuildResult<()> {
     let mut word = |b: &mut BlockBuilder<'_, '_>, w: StagedVal, from: Option<StagedVal>| {
@@ -1059,14 +1077,24 @@ pub fn each(
             None => more,
         };
         b.while_loop(more, |b| {
-            let zeros = TypedVal::<u64>::from_val(rest.get())?.trailing_zeros();
-            let pos = zeros.into_val().cast(Int::U64)?;
+            let left = TypedVal::<u64>::from_val(rest.get())?;
+            let (pos, next) = match toward {
+                Toward::Last => (
+                    left.trailing_zeros().into_val().cast(Int::U64)?,
+                    rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?,
+                ),
+                Toward::First => {
+                    let zeros = left.leading_zeros().into_val().cast(Int::U64)?;
+                    let pos = b.share("top", u64v(WORD as u64 - 1).wrapping_sub(zeros)?)?;
+                    let bit = u64v(1).shift_left(pos.clone())?;
+                    (pos, rest.get().bit_xor(bit)?)
+                }
+            };
             let at = match &from {
                 Some(from) => pos.wrapping_add(from.clone())?,
                 None => pos,
             };
             let at = b.let_val("at", at)?;
-            let next = rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?;
             b.assign_local(&rest, next)?;
             body(b, at.get())
         })
@@ -1074,22 +1102,29 @@ pub fn each(
     match (bits.wide, bits.words.as_slice()) {
         (true, words) if words.len() > 1 => {
             let any = bits.clone().none()?.logical_not()?;
+            let count = words.len() as u64;
             b.if_then(any, |b| {
                 let idx = b.let_val("w", u64v(0))?;
-                let cont = idx.get().lt(u64v(words.len() as u64))?;
+                let cont = idx.get().lt(u64v(count))?;
                 let cont = match go {
                     Some(go) => cont.and(go.clone())?,
                     None => cont,
                 };
                 b.while_loop(cont, |b| {
-                    let i = idx.get();
+                    let i = match toward {
+                        Toward::Last => idx.get(),
+                        Toward::First => u64v(count - 1).wrapping_sub(idx.get())?,
+                    };
                     let from = b.share("base", i.clone().shift_left(u64v(6))?)?;
                     word(b, x.clone().index(i)?, Some(from))?;
                     b.assign_local(&idx, idx.get().wrapping_add(u64v(1))?)
                 })
             })
         }
-        (_, words) => words.iter().try_for_each(|w| word(b, w.clone(), None)),
+        (_, words) => match toward {
+            Toward::Last => words.iter().try_for_each(|w| word(b, w.clone(), None)),
+            Toward::First => (words.iter().rev()).try_for_each(|w| word(b, w.clone(), None)),
+        },
     }
 }
 

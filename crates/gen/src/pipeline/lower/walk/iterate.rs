@@ -9,16 +9,16 @@ use warpspec_lir::ir::{ArenaFn, Int, Ty};
 use warpspec_value::canon::Node;
 
 use super::super::mask;
-use super::super::mask::{Bits, UniverseId};
+use super::super::mask::{Bits, Toward, UniverseId};
 use super::super::rep::{Kind, Rep, SetRep, ints};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::action::{Delivery, Measurement};
-use super::{Ctx, Undecided, Walked, u64v};
+use super::{Back, Ctx, Undecided, Walked, u64v};
 use crate::pipeline::core_ir::emission::{Emission, Factor};
 use crate::pipeline::core_ir::{
-    Action, Bound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, Generated, IterPlan, Seek, Stmt,
-    TempId, WitnessPlan,
+    Action, Bound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, Generated, IterPlan, Order, Seek,
+    Stmt, TempId, WitnessPlan,
 };
 use crate::pipeline::types::Sort;
 
@@ -89,6 +89,18 @@ impl<'m> Ctx<'m> {
         until: Option<Undecided<'_>>,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
+        self.plan_in(b, bounds, Order::Listed, until, body)
+    }
+
+    /// [`Self::plan`] with the contexts in `order`
+    pub(super) fn plan_in(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        bounds: &[Bound],
+        order: Order,
+        until: Option<Undecided<'_>>,
+        body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
+    ) -> LR<()> {
         let mut doms = Vec::with_capacity(bounds.len());
         for bound in bounds {
             let walked = match &bound.domain {
@@ -111,29 +123,93 @@ impl<'m> Ctx<'m> {
             };
             doms.push((bound.elem, walked));
         }
-        self.nest(b, &doms, until, body)
+        let back = |lead| Back {
+            lead,
+            first: StagedVal::bool(true),
+        };
+        match order {
+            Order::Listed => self.nest(b, &doms, None, until, body),
+            Order::Tail => self.nest(b, &doms, Some(back(StagedVal::bool(false))), until, body),
+            Order::Consed => {
+                let x = self.clone();
+                carry(|held| {
+                    b.for_range_val("pass", u64v(0), u64v(2), |b, pass| {
+                        let lead = b.share("lead", pass.eq(u64v(0))?)?;
+                        held.hold(x.clone().nest(b, &doms, Some(back(lead)), until, body))
+                    })
+                })
+            }
+        }
     }
 
-    /// The loops over `doms`, the last outermost
+    /// Goes on with the domains inside one whose member is its `first` or is not. A pass for
+    /// the first context leaves every other member out
+    fn behind(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        inner: &[(TempId, Walked)],
+        back: Option<(&Back, StagedVal)>,
+        until: Option<Undecided<'_>>,
+        body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
+    ) -> LR<()> {
+        let Some((back, first)) = back else {
+            return self.nest(b, inner, None, until, body);
+        };
+        let first = b.share("first", back.first.clone().and(first)?)?;
+        let here = first.clone().or(back.lead.clone().logical_not()?)?;
+        let back = Back {
+            first,
+            lead: back.lead.clone(),
+        };
+        carry(|held| {
+            b.if_then(here, |b| {
+                held.hold(self.nest(b, inner, Some(back), until, body))
+            })
+        })
+    }
+
+    /// The loops over `doms`, the last outermost, or the walk `back` over them
     pub(super) fn nest(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         doms: &[(TempId, Walked)],
+        back: Option<Back>,
         until: Option<Undecided<'_>>,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
         let Some(((elem, walked), inner)) = doms.split_last() else {
-            return body(self, b);
+            return match back {
+                None => body(self, b),
+                Some(Back { lead, first }) => {
+                    let turn = lead.eq(first)?;
+                    carry(|held| b.if_then(turn, |b| held.hold(body(self, b))))
+                }
+            };
+        };
+        let back = back.as_ref();
+        // the place in a list of `count` members that the step `i` of its loop visits
+        let place = |b: &mut BlockBuilder<'_, '_>, i: StagedVal, count: StagedVal| {
+            let Some(back) = back else {
+                return BuildResult::Ok((i, None));
+            };
+            let at = count.wrapping_sub(i)?.wrapping_sub(u64v(1))?;
+            let at = b.share("place", at)?;
+            Ok((at.clone(), Some((back, at.eq(u64v(0))?))))
         };
         let (set, mask) = match walked {
             Walked::Set(rep, value) => (rep, value),
             Walked::Whole(xs) => {
                 let x = self.clone();
-                return self.each_at(b, xs.get(), &|b, _, member| {
-                    let mut x = x.clone();
-                    let local = b.let_val(&format!("v{}", elem.0), member)?;
-                    x.bind(*elem, local, Rep::Handle)?;
-                    x.nest(b, inner, until, body)
+                return carry(|held| {
+                    let count = xs.get().field(1)?;
+                    b.for_range_val("i", u64v(0), count.clone(), |b, i| {
+                        let (at, back) = place(b, i, count.clone())?;
+                        let member = StagedVal::arena(ArenaFn::At, vec![xs.get().field(0)?, at])?;
+                        let mut x = x.clone();
+                        let local = b.let_val(&format!("v{}", elem.0), member)?;
+                        held.hold(x.bind(*elem, local, Rep::Handle))?;
+                        held.hold(x.behind(b, inner, back, until, body))
+                    })
                 });
             }
             Walked::Interval { lo, hi } => {
@@ -149,11 +225,21 @@ impl<'m> Ctx<'m> {
                         None => more.get(),
                     };
                     b.while_loop(go, |b| {
-                        let i = b.let_val(&format!("v{}", elem.0), next.get())?;
+                        let i = b.let_val("i", next.get())?;
                         b.assign_local(&more, i.get().lt(hi.get())?)?;
                         b.assign_local(&next, i.get().wrapping_add(StagedVal::i64(1))?)?;
-                        held.hold(x.bind(*elem, i, Rep::Int))?;
-                        held.hold(x.nest(b, inner, until, body))
+                        // `lo + hi - i` lies between them, whatever the sum wraps to
+                        let member = match back {
+                            None => i.get(),
+                            Some(_) => lo.get().wrapping_add(hi.get())?.wrapping_sub(i.get())?,
+                        };
+                        let member = b.let_val(&format!("v{}", elem.0), member)?;
+                        let back = match back {
+                            None => None,
+                            Some(back) => Some((back, member.get().eq(lo.get())?)),
+                        };
+                        held.hold(x.bind(*elem, member, Rep::Int))?;
+                        held.hold(x.behind(b, inner, back, until, body))
                     })
                 });
             }
@@ -161,11 +247,13 @@ impl<'m> Ctx<'m> {
         if let Rep::Members(member, _) = set {
             let mut x = self.clone();
             return carry(|held| {
-                b.for_range_val("i", u64v(0), mask.get().field(0)?, |b, i| {
-                    let v = mask.get().field(1)?.index(i)?;
+                let count = mask.get().field(0)?;
+                b.for_range_val("i", u64v(0), count.clone(), |b, i| {
+                    let (at, back) = place(b, i, count.clone())?;
+                    let v = mask.get().field(1)?.index(at)?;
                     let local = b.let_val(&format!("v{}", elem.0), v)?;
                     held.hold(x.bind(*elem, local, (**member).clone()))?;
-                    held.hold(x.nest(b, inner, until, body))
+                    held.hold(x.behind(b, inner, back, until, body))
                 })
             });
         }
@@ -177,10 +265,23 @@ impl<'m> Ctx<'m> {
             Some(Undecided { acc, open }) => Some(acc.get().eq(StagedVal::bool(open))?),
             None => None,
         };
+        let least = match back {
+            None => None,
+            Some(_) => Some(b.let_val("least", bits.clone().first()?)?),
+        };
         let x = self.clone();
+        let back = back.zip(least.as_ref());
         carry(|held| {
-            mask::each(b, &bits, go.as_ref(), &value, &mut |b, at| {
+            let toward = match back {
+                None => Toward::Last,
+                Some(_) => Toward::First,
+            };
+            mask::each_toward(b, (&bits, &value), toward, go.as_ref(), &mut |b, at| {
                 let mut x = x.clone();
+                let back = match back {
+                    None => None,
+                    Some((back, least)) => Some((back, at.clone().eq(least.get())?)),
+                };
                 match set.as_set() {
                     Some(SetRep::Mask(id)) => held.hold(x.bind_member(b, *elem, id, at))?,
                     Some(SetRep::Bits(k)) => {
@@ -191,7 +292,7 @@ impl<'m> Ctx<'m> {
                         return held.hold(bug("a set of bits without a universe"));
                     }
                 }
-                held.hold(x.nest(b, inner, until, body))
+                held.hold(x.behind(b, inner, back, until, body))
             })
         })
     }

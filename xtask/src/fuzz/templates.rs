@@ -57,9 +57,10 @@
 //!   that reads a register after writing it, startup register defaults, cached random
 //!   values, disjunctions of register writes in Init, named writes and stop requests
 //!   before a later invariant violation under `--continue`
-//! - `set-quantifier`: competing faults and decisions in packed and sparse sets, and powerset
-//!   and subset tests that walk an unbuilt union in TLC's raw order at any depth, and large
-//!   products and record sets with an empty factor
+//! - `set-quantifier`: competing faults and decisions in packed and sparse sets, and in the
+//!   order an action walks the members of an `\A`, powerset and subset tests that walk an
+//!   unbuilt union in TLC's raw order at any depth, and large products and record sets with an
+//!   empty factor
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -5486,6 +5487,35 @@ fn empty_factor(rng: &mut Rng) -> TextSpec {
     case
 }
 
+/// An `\A` in an action takes the first member and then the last back to the second, so which
+/// of a failing member and a false one decides depends on both places. The first member may
+/// assign what the others test
+fn action_walk(rng: &mut Rng) -> TextSpec {
+    let n = rng.range(3, 6);
+    let fails = rng.range(1, n + 1);
+    let lies = rng.range(1, n + 1);
+    let (domain, step) = *rng.pick(&[("S", 1), ("S", 70), ("1..Cardinality(S)", 1)]);
+    let (inside, after, feature) = *rng.pick(&[
+        ("", r" /\ x' = 1", "action_walk_tests"),
+        (r"x' = 1 /\ ", "", "action_walk_assigns"),
+    ]);
+    let (fails, lies) = (fails * step, lies * step);
+    small_case(
+        ", Sequences, FiniteSets",
+        format!(
+            r"VARIABLE S
+Full == {{i * {step} : i \in 1..{n}}}
+Init == x = 0 /\ S \in {{Full, {{{step}}}}}
+Next == /\ x = 0
+        /\ (\A m \in {domain} : {inside}IF m = {fails} THEN <<TRUE>>[x + 2] ELSE m # {lies}){after}
+        /\ UNCHANGED S"
+        ),
+        "",
+        false,
+        feature,
+    )
+}
+
 /// The first bound advances before the second, so swapping them changes which event wins
 fn set_quantifier_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(16) == 2 {
@@ -5538,6 +5568,10 @@ Next == ({bound}) /\ x' = (x+1)%3"
     if rng.clone().below(16) == 3 {
         rng.next_u64();
         return empty_factor(rng);
+    }
+    if rng.clone().below(16) == 5 {
+        rng.next_u64();
+        return action_walk(rng);
     }
     let (width, storage) = if rng.chance(1, 2) {
         (200, "packed")
@@ -7197,6 +7231,8 @@ mod tests {
                     "lazy_before_store",
                     "tuple_binder",
                     "enabled_primed_union",
+                    "action_walk_tests",
+                    "action_walk_assigns",
                     "repeat_domain",
                     "narrowed_domain",
                     "record_lockstep",

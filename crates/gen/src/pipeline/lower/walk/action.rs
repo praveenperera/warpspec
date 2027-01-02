@@ -220,7 +220,7 @@ impl<'m> Ctx<'m> {
                     None
                 };
                 match self.tagged_domain(b, plan, guard)? {
-                    Some(domain) => self.nest(b, &[domain], None, &step),
+                    Some(domain) => self.nest(b, &[domain], None, None, &step),
                     None => self.plan(b, &plan.bounds, None, &step),
                 }
             }

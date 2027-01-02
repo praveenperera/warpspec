@@ -62,7 +62,7 @@ use super::symmetry;
 use crate::pipeline::control::Polling;
 use crate::pipeline::core_ir::{
     Block, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, End, FaultSite, FaultSiteId, FoldPlan,
-    FoldSource, SetSource, Stmt, TempId,
+    FoldSource, Order, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::symmetry::Group;
@@ -142,6 +142,15 @@ enum Walked {
     Whole(StagedLocal),
     /// The integers from `lo` through `hi`
     Interval { lo: StagedLocal, hi: StagedLocal },
+}
+
+/// A walk from the last context to the first
+#[derive(Clone)]
+struct Back {
+    /// Whether this pass runs the first context alone, rather than all the others
+    lead: StagedVal,
+    /// Whether the members chosen so far are all the first of their domains
+    first: StagedVal,
 }
 
 /// The accumulator of a quantifier and the value that lets its loops go on
@@ -525,7 +534,11 @@ impl<'m> Ctx<'m> {
         let local = b.let_val(&format!("v{}", acc.0), seed)?;
         self.bind(acc, local.clone(), rep.clone())?;
         match plan {
-            FoldPlan::Quantifier { forall, plan } => {
+            FoldPlan::Quantifier {
+                forall,
+                order,
+                plan,
+            } => {
                 let until = Undecided {
                     acc: &local,
                     open: *forall,
@@ -537,15 +550,20 @@ impl<'m> Ctx<'m> {
                 if !forall
                     && let Some(domain) = self.tagged_domain(b, plan, leading_conjunct(body))?
                 {
-                    self.nest(b, &[domain], Some(until), &step)
+                    self.nest(b, &[domain], None, Some(until), &step)
                 } else {
-                    self.plan(b, &plan.bounds, Some(until), &step)
+                    self.plan_in(b, &plan.bounds, *order, Some(until), &step)
                 }
             }
             FoldPlan::Value { source, .. } => match source {
                 FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
                     cx.fold_step(b, body, &local, &rep)
                 }),
+                FoldSource::Tail(plan) => {
+                    self.plan_in(b, &plan.bounds, Order::Tail, None, &|cx, b| {
+                        cx.fold_step(b, body, &local, &rep)
+                    })
+                }
                 FoldSource::Copies { count, invalid } => {
                     let n = self.int(count)?;
                     self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;

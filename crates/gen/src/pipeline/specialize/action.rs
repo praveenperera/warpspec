@@ -40,11 +40,11 @@ use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
-    WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
+    WitnessValue, judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
-    Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
-    Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
+    Action, Bound as PlanBound, CoreExpr, CoreVal, Domain, EffectPhase, Generated, IterPlan, Judge,
+    LoopPlan, Stmt, action_raises, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -52,7 +52,7 @@ use crate::pipeline::types::TrapReason;
 const LOOPED: usize = 256;
 
 /// The region a walk builds, or why the path stopped
-type A = R<Action>;
+pub(super) type A = R<Action>;
 
 /// One alternative, none, or a choice between several in order
 fn choose(mut alts: Vec<Action>) -> Action {
@@ -97,14 +97,13 @@ pub(super) enum Cont<'a> {
     /// The end of the body of a universal action, which found this many variables assigned
     Passed(usize),
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
-    /// The rest of a wide interval after the first member
+    /// The members of a universal action after the first
     ForallTail {
         binds: &'a [Bind],
         body: &'a Expr,
         env: Env<'a>,
-        first: i32,
-        last: i32,
-        site: ExprId,
+        domains: Vec<Domain>,
+        site: Option<ExprId>,
         next: Rc<Cont<'a>>,
     },
     /// The part of `<<A>>_v` after A: v has another value in the successor, as far as the path
@@ -191,11 +190,6 @@ impl<'a> Cont<'a> {
 }
 
 type Unchanged<'a> = Rc<[Part<'a, Env<'a>>]>;
-
-enum ForallDomains {
-    Unordered(Vec<Domain>),
-    IntervalTail { first: i32, last: i32 },
-}
 
 // UNCHANGED retains the frames of expressions compared later, so allocate
 // tracked frames here. Assignment targets only need the shared shape walk.
@@ -314,11 +308,11 @@ impl<'a> Spec<'a> {
     }
 
     /// [`Self::region`] for a path a run takes only where a condition known at run time holds
-    fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
+    pub(super) fn branch(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
         self.conditional(|s| s.region(f))
     }
 
-    fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+    pub(super) fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         match &*k {
             Cont::Done => self.candidate(st),
             Cont::Collect => Ok(Action::Disabled),
@@ -341,7 +335,10 @@ impl<'a> Spec<'a> {
             Cont::Found => Ok(Action::Found),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
-                false => unsupported("a new assignment inside a universal action loop"),
+                false => {
+                    self.new_assignment = true;
+                    unsupported("a new assignment inside a universal action loop")
+                }
             },
             Cont::Changed(v, env, rest) => {
                 if self.intermediate.is_some() {
@@ -356,24 +353,10 @@ impl<'a> Spec<'a> {
                 binds,
                 body,
                 env,
-                first,
-                last,
+                domains,
                 site,
                 next,
-            } => self.forall_loop(
-                (
-                    binds,
-                    ForallDomains::IntervalTail {
-                        first: *first,
-                        last: *last,
-                    },
-                ),
-                body,
-                env,
-                next.clone(),
-                st,
-                Some(*site),
-            ),
+            } => self.forall_tail((binds, domains.clone()), body, env, next.clone(), st, *site),
             Cont::Unchanged(parts, at, e, rest) => {
                 self.unchanged(parts.clone(), *at, e, rest.clone(), st)
             }
@@ -381,7 +364,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Specializes the action `e` in `env`, then the conjuncts of `k`, on the path `st`
-    fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+    pub(super) fn act(&mut self, e: &'a Expr, env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         self.charge(1)?;
         let id = Some(e.id());
         let walk = match st.mode {
@@ -837,7 +820,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The rest of the path, run only where `ok` holds
-    fn guarded(&mut self, ok: CoreVal, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+    pub(super) fn guarded(&mut self, ok: CoreVal, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         match static_bool(&ok) {
             Some(true) => self.next_conj(k, st),
             Some(false) => Ok(Action::Disabled),
@@ -1123,33 +1106,7 @@ impl<'a> Spec<'a> {
             if self.intermediate.is_some() {
                 return unsupported("a dynamic universal on an intermediate state");
             }
-            if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
-                && !bind.tuple
-                && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
-                && first < last
-            {
-                // Walk the first member as an action so each path carries its assignments
-                // into the tail and then into the rest of the original continuation.
-                let benv = self.bind_context(binds, &[self.tree.int(first)], env, id)?;
-                let tail = Rc::new(Cont::ForallTail {
-                    binds,
-                    body,
-                    env: env.clone(),
-                    first,
-                    last,
-                    site: e.id(),
-                    next: k,
-                });
-                return self.act(body, &benv, tail, st);
-            }
-            return self.forall_loop(
-                (binds, ForallDomains::Unordered(domains)),
-                body,
-                env,
-                k,
-                st,
-                id,
-            );
+            return self.forall_loop((binds, domains), body, env, k, st, id);
         };
         let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
@@ -1185,95 +1142,6 @@ impl<'a> Spec<'a> {
             .fold(k, |k, benv| Rc::new(Cont::Then(body, benv.clone(), k)));
         let k = Rc::new(Cont::Then(body, first.clone(), k));
         self.next_conj(k, st)
-    }
-
-    /// A universal action loop tests members with the assignments already made. A single
-    /// path per member can stop at the first false test. With multiple paths, count only
-    /// where reordering the paths cannot change a reported error or effect.
-    fn forall_loop(
-        &mut self,
-        (binds, domains): (&'a [Bind], ForallDomains),
-        body: &'a Expr,
-        env: &Env<'a>,
-        k: Rc<Cont<'a>>,
-        st: St<'a>,
-        id: Option<ExprId>,
-    ) -> A {
-        if !st.mode.action() {
-            return unsupported("a universal action over a set known only at run time in Init");
-        }
-        let (domains, reversed) = match domains {
-            ForallDomains::Unordered(domains) => (domains, false),
-            ForallDomains::IntervalTail { first, last } => {
-                // Complementing both endpoints reverses the interval. The first member
-                // is already walked, and first < last ensures first + 1 fits.
-                let lo = CoreVal::Static(self.tree.int(!last));
-                let hi = CoreVal::Static(self.tree.int(!(first + 1)));
-                (vec![Domain::Interval { lo, hi }], true)
-            }
-        };
-        let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
-        let done = Rc::new(Cont::Passed(assigned(&st)));
-        let passes = |s: &mut Self, mut members: Vec<CoreVal>| {
-            if reversed {
-                let minus_one = CoreVal::Static(s.tree.int(-1));
-                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, members[0].clone());
-                members[0] = s.bind(reverse, Sort::Int);
-            }
-            let benv = s.bind_members(binds, members, env, id)?;
-            s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
-        };
-        // one path for each member at most is a test, which stops at the first that fails
-        let single = self.trial(|s| {
-            let (_, members) = s.plan(domains.clone());
-            s.looped(|s| passes(s, members)).map(|a| one_path(&a))
-        })?;
-        let ways = self.order_free(reversed && single, id, |s| {
-            let (plan, members) = s.plan(domains);
-            if single {
-                let acc = s.b.fresh_temp(Sort::Bool);
-                let body = s.looped(|s| {
-                    s.block(|s| {
-                        let search = passes(s, members)?;
-                        Ok(s.witness(Seek::Any, search))
-                    })
-                })?;
-                s.b.push(Stmt::quantifier(acc, true, plan, body));
-                return Ok(CoreVal::Dynamic(acc, Sort::Bool));
-            }
-            let one = CoreVal::Static(s.tree.int(1));
-            s.fold_loop(one, FoldSource::Members(plan), id, |s, acc| {
-                let zero = CoreVal::Static(s.tree.int(0));
-                let none = s.eq(acc.clone(), zero.clone(), id)?;
-                s.cond(
-                    none,
-                    |_| Ok(zero),
-                    |s| {
-                        let search = passes(s, members.clone())?;
-                        let ways = s.witness(Seek::Count, search);
-                        let few = CoreVal::Static(s.tree.int(MANY - 1));
-                        for n in [&ways, &acc] {
-                            let fits = s.compare(CoreBinOp::Le, n.clone(), few.clone(), id)?;
-                            let what = "the ways a universal action holds";
-                            s.trap_unless(fits, TrapReason::Capacity, what, id)?;
-                        }
-                        s.arith(CoreBinOp::Mul, acc, ways, id)
-                    },
-                )
-            })
-        })?;
-        if single {
-            return self.guarded(ways, k, st);
-        }
-        let lo = CoreVal::Static(self.tree.int(1));
-        let (bound, _) = self.bound(Domain::Interval { lo, hi: ways });
-        let body = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
-        Ok(Action::ForEach {
-            plan: LoopPlan::Enumerate(IterPlan {
-                bounds: vec![bound],
-            }),
-            body: Box::new(body),
-        })
     }
 
     /// The parts of `UNCHANGED x` in TLC's order (`Order::Enabled` while searching an `ENABLED`
