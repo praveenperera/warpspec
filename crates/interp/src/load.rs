@@ -43,6 +43,7 @@ mod locals;
 mod locations;
 mod modules;
 mod options;
+mod outputs;
 mod passed_operators;
 mod possible;
 mod program;
@@ -59,6 +60,8 @@ pub(crate) use modules::{load, load_under};
 pub use options::{
     AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
 };
+pub(crate) use outputs::InputRole;
+pub use outputs::{OutputClash, OutputPath, Outputs, settled};
 pub(crate) use possible::ProgramCheck;
 pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
 pub(crate) use program::{

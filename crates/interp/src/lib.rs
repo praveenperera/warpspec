@@ -101,8 +101,8 @@ pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
 pub use load::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, SourceDeps, ViewTraceOption,
-    WorkerChoice,
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, OutputClash, OutputPath, Outputs,
+    SourceDeps, ViewTraceOption, WorkerChoice, settled,
 };
 pub use render::ShownState;
 pub use run::{

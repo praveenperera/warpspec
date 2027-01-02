@@ -19,8 +19,8 @@ use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
 use super::possible::POSSIBLE_MODULE;
 use super::{
-    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, locals,
-    unsupported,
+    ConfigFault, InputRole, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config,
+    locals, unsupported,
 };
 use crate::bundled;
 use crate::check::{SpecError, Stop};
@@ -71,6 +71,9 @@ struct Inputs {
 
 impl Inputs {
     fn read(spec: &Path, cfg_path: &Path, opts: &Options, policy: ReadPolicy) -> L<Self> {
+        // before a fault in either file, which leaves the command's log to be emptied
+        opts.outputs.spare(InputRole::Spec, spec)?;
+        opts.outputs.spare(InputRole::Cfg, cfg_path)?;
         let cfg_name = cfg_path.display().to_string();
         let unreadable = |message| Stop::ConfigFile(cfg::ErrorKind::Unreadable, message);
         let cfg_bytes = policy
@@ -115,6 +118,17 @@ impl Inputs {
         };
         let snapshot = Snapshot::new(spec, policy);
         let checked = snapshot.check(&graph);
+        if !opts.outputs.is_empty() {
+            if !checked.accepted() {
+                // loading stopped at its first fault, and the spec still reads the rest
+                snapshot.probe_imports(&graph);
+            }
+            for (path, _) in snapshot.files() {
+                if path != snapshot.root() {
+                    opts.outputs.spare(InputRole::Module, &path)?;
+                }
+            }
+        }
         Ok(Self {
             cfg,
             cfg_text,
@@ -282,6 +296,8 @@ pub(crate) fn load_under(
         )));
     }
     let absent_overrides = inputs.absent_overrides(opts)?;
+    opts.outputs.hide_none_of(&inputs.snapshot.absent())?;
+    opts.outputs.hide_none_of(&absent_overrides)?;
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
     let mut selections = lower::Selections::default();

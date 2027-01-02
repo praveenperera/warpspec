@@ -49,6 +49,8 @@ pub struct Options {
     pub coverage: bool,
     /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
     pub dump: Option<crate::diag::DumpOption>,
+    /// Every file the command writes, which loading refuses where one is a file it reads
+    pub outputs: super::Outputs,
     /// The checks the command line adds once the search ends, in its order: counterexample
     /// files to write (`--dump-trace-json`, `--dump-trace-tla`) and TLC's `-postCondition`s
     pub command_checks: Vec<crate::diag::CommandCheck>,
@@ -122,6 +124,7 @@ impl Default for Options {
             worker_choice: WorkerChoice::default(),
             coverage: false,
             dump: None,
+            outputs: super::Outputs::default(),
             command_checks: Vec::new(),
             view_trace: None,
             continue_search: false,

@@ -105,46 +105,44 @@ fn load_with(
     library: &Library,
     extra: Option<&str>,
 ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
-    let path = snapshot.root();
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let unread = |message| {
-        vec![
-            Diagnostic::new(Phase::Load, stem.clone(), None, message)
-                .in_file(Some(path.to_path_buf())),
-        ]
+    Spec::open(snapshot, library)?.load(&root_name(snapshot), extra)
+}
+
+/// Probes the file of every module the spec reaches, passing over one that is missing, does
+/// not parse or is in no file
+pub(crate) fn probe_imports(snapshot: &Snapshot, library: &Library) {
+    let Ok(mut spec) = Spec::open(snapshot, library) else {
+        return;
     };
-    let root = match snapshot.probe(path) {
-        Probe::File(file) => file,
-        Probe::Unreadable(err) if matches!(*err, ReadError::NotRereadable(_)) => {
-            return Err(unread(err.to_string()));
+    let root = Found::File {
+        path: snapshot.root().to_path_buf(),
+        file: spec.root.clone(),
+    };
+    if spec.parse_unit(&root_name(snapshot), root).is_err() {
+        return;
+    }
+    let mut tried = HashSet::new();
+    for name in library.beside_root() {
+        tried.insert(Rc::from(name.as_str()));
+        let _ = spec.find_unit(name, 0);
+    }
+    let mut next = 0;
+    while let Some(module) = spec.mods.get(next) {
+        let names = module.extends.iter().chain(&module.instances);
+        for name in names.cloned().collect::<Vec<_>>() {
+            if tried.insert(name.clone()) {
+                let _ = spec.find_unit(&name, next);
+            }
         }
-        Probe::Absent | Probe::Unreadable(_) => {
-            return Err(unread(format!("cannot read {}", path.display())));
-        }
-    };
-    let root_dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    let mut spec = Spec {
-        snapshot,
-        library,
-        dirs: library
-            .path()
-            .iter()
-            .map(|dir| match dir {
-                SearchDir::RootDir => root_dir.to_path_buf(),
-                SearchDir::Dir(d) => d.clone(),
-            })
-            .collect(),
-        root: root.clone(),
-        units: Vec::new(),
-        by_name: HashMap::new(),
-        mods: Vec::new(),
-        validated_units: HashSet::new(),
-        validation_errors: Vec::new(),
-    };
-    spec.load(&stem, extra)
+        next += 1;
+    }
+}
+
+/// The root module's name, its file's stem
+fn root_name(snapshot: &Snapshot) -> String {
+    let stem = snapshot.root().file_stem();
+    stem.map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// A module's text and where it came from
@@ -208,7 +206,46 @@ struct Spec<'a> {
     validation_errors: Vec<Diagnostic>,
 }
 
-impl Spec<'_> {
+impl<'a> Spec<'a> {
+    /// A spec of which only the root file is read yet, or why it cannot be
+    fn open(snapshot: &'a Snapshot, library: &'a Library) -> Result<Self, Vec<Diagnostic>> {
+        let path = snapshot.root();
+        let unread = |message| {
+            vec![
+                Diagnostic::new(Phase::Load, root_name(snapshot), None, message)
+                    .in_file(Some(path.to_path_buf())),
+            ]
+        };
+        let root = match snapshot.probe(path) {
+            Probe::File(file) => file,
+            Probe::Unreadable(err) if matches!(*err, ReadError::NotRereadable(_)) => {
+                return Err(unread(err.to_string()));
+            }
+            Probe::Absent | Probe::Unreadable(_) => {
+                return Err(unread(format!("cannot read {}", path.display())));
+            }
+        };
+        let root_dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+        Ok(Spec {
+            snapshot,
+            library,
+            dirs: library
+                .path()
+                .iter()
+                .map(|dir| match dir {
+                    SearchDir::RootDir => root_dir.to_path_buf(),
+                    SearchDir::Dir(d) => d.clone(),
+                })
+                .collect(),
+            root,
+            units: Vec::new(),
+            by_name: HashMap::new(),
+            mods: Vec::new(),
+            validated_units: HashSet::new(),
+            validation_errors: Vec::new(),
+        })
+    }
+
     fn load(
         &mut self,
         root: &str,

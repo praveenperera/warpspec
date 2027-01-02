@@ -238,6 +238,12 @@ impl Snapshot {
         sema::check(self, library)
     }
 
+    /// Looks at every file the spec's imports lead to, past those that are missing or do not
+    /// parse, where [`Self::check`] stops at the first. [`Self::files`] then gives them all
+    pub fn probe_imports(&self, library: &Library) {
+        sema::load::probe_imports(self, library);
+    }
+
     /// The modules TLC loads for the spec as it processes the cfg, in the order SANY analyzes
     /// them: those the root module reaches and, with `generate_spec_te`, `_TLCTrace` and the
     /// modules it reaches, which TLC loads to write a trace (`-noGenerateSpecTE`, `-noTE`,

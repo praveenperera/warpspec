@@ -5,6 +5,7 @@ use warpspec_sema::plan::ConfigError;
 use crate::check::PrintLog;
 use crate::error::Fault;
 use crate::eval::{Draws, Machine};
+use crate::load::OutputClash;
 
 use crate::check::limits::Limits;
 
@@ -43,6 +44,12 @@ impl From<&str> for SpecError {
     }
 }
 
+impl From<OutputClash> for Stop {
+    fn from(clash: OutputClash) -> Self {
+        Self::Output(clash)
+    }
+}
+
 /// Why a check did not finish here
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -64,6 +71,8 @@ pub enum Stop {
     Unsupported(String),
     /// A compiler, engine, evidence or output failure, never a fallback request
     Fault(String),
+    /// A file the command would write is one it reads
+    Output(OutputClash),
     /// An invariant is above state level (TLC exit 76)
     InvariantLevel { name: String, message: String },
     /// TLC finds that no behavior can violate the PROPERTYs, as it unrolls one or once it has
@@ -116,6 +125,7 @@ impl Stop {
             Stop::Tautology => {
                 "Temporal formula is a tautology (its negation is unsatisfiable).".into()
             }
+            Stop::Output(clash) => clash.to_string().into(),
             Stop::TableFull(_) => "table full".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
@@ -137,6 +147,7 @@ impl Stop {
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
             | Stop::Fault(_)
+            | Stop::Output(_)
             | Stop::InvariantLevel { .. }
             | Stop::Tautology
             | Stop::Spec(_)
