@@ -1756,3 +1756,50 @@ fn tlcfp_eval_errors_and_unreproducible_values_match_tlc() {
         );
     }
 }
+
+#[test]
+fn unbounded_recursion_is_refused_without_overflow() {
+    let cases = [
+        (
+            "inv_call",
+            "RECURSIVE R(_)\nR(n) == R(n + 1)\nInit == x = 0\nNext == UNCHANGED x\nInv == R(0)",
+        ),
+        (
+            "inv_zero",
+            "RECURSIVE R\nR == R\nInit == x = 0\nNext == UNCHANGED x\nInv == R",
+        ),
+        (
+            "next_call",
+            "RECURSIVE R(_)\nR(n) == x' = x /\\ R(n)\nInit == x = 0\nNext == R(0)\nInv == TRUE",
+        ),
+        (
+            "expr_zero",
+            "RECURSIVE R\nR == IF x = 0 THEN R ELSE TRUE\nInit == x = 0\nNext == UNCHANGED x\nInv == R",
+        ),
+    ];
+
+    for (name, body) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tla = format!("---- MODULE Main ----\nEXTENDS Integers\nVARIABLE x\n{body}\n====\n");
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(1), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{name} on {backend}: {v}"
+            );
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(
+                msg.contains("recursed") || msg.contains("recursion"),
+                "{name} on {backend}: {msg}"
+            );
+            assert!(
+                v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
+                "{name} on {backend}: {v}"
+            );
+        }
+    }
+}
