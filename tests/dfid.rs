@@ -31,7 +31,7 @@ fn cache_dir() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    Command::new(harness::program_for(args))
         .env("WARPSPEC_TIER0", "off")
         .args(args)
         .arg("--cache-dir")
@@ -469,7 +469,7 @@ Inv == IF x = 1 THEN <<1>>[2] = 1 ELSE x # 2
 #[test]
 fn tlc_dfid_reports_the_deadlocked_path_and_whole_initial_batch() {
     for cpu in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        let out = Command::new(harness::program(cpu))
             .current_dir(repo())
             .args([
                 "tlc",

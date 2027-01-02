@@ -8,7 +8,7 @@ use super::transcript::StopTranscript;
 use super::{
     Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
 };
-use crate::dispatch::{Engine, Path};
+use crate::dispatch::Path;
 use serde_json::{Value, json};
 use warpspec_abi::wire::CheckpointReport;
 use warpspec_gen::pipeline::types::EncodingLimit;
@@ -281,7 +281,7 @@ fn envelope<'a>(
                 // a stopped report takes no answer, the probe's included
                 (Answerer::Tier0Probe, Some(_)) | (Answerer::Check, _) => {}
             }
-            if matches!(path, Path::Device(..) | Path::Compiled(_))
+            if matches!(path, Path::Device(..) | Path::Compiled)
                 && let Some(model) = &output.model
             {
                 out["model"] = json!(model.summary);
@@ -297,8 +297,7 @@ fn envelope<'a>(
                     out["device"] = json!(name);
                     return out;
                 }
-                Path::Compiled(Engine::Jit) => "jit",
-                Path::Compiled(Engine::Rustc) => "rustc",
+                Path::Compiled => crate::engine::NAME,
                 Path::Interpreter => "interp",
                 Path::Fallback(fallback) => {
                     note(&mut out, fallback.why.as_str());
@@ -354,7 +353,7 @@ mod tests {
             ..Default::default()
         };
         let key = "a".repeat(64);
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         output.cached(Some(CodeUse {
             key: Key::parse(&key).unwrap(),
             hit: true,
@@ -417,7 +416,7 @@ mod tests {
             checkpoint: Some(saved.clone()),
         };
         let mut output = Output::default();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
 
         let searched = super::answered(&output, &AnswerKind::Passed, &evidence, 0, []);
         assert_eq!(searched["runner"], json!({"index":{"kind":"bitmap"}}));
@@ -507,7 +506,7 @@ mod tests {
         );
         output.compile_deadline(CompileDeadline::Retry);
         output.decline = Some(eligibility::compile_deadline(eligibility::Platform::Metal));
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
 
         let report = super::answered(
             &output,

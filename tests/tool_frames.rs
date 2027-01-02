@@ -1,6 +1,8 @@
 //! End-to-end TLC protocol checks for both launchers
+
 #[path = "support/harness.rs"]
 mod harness;
+use harness::SelectCpu;
 
 use std::{
     fs,
@@ -22,7 +24,7 @@ fn command() -> Command {
 }
 
 fn run(args: &[&str]) -> Output {
-    command().args(args).output().unwrap()
+    command().args_on(args).output().unwrap()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -312,7 +314,7 @@ Inv == x = "from-env"
     .unwrap();
     for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", cpu)
+            .cpu_backend_env(cpu)
             .env("JAVA_TOOL_OPTIONS", "-Dtest.option=from-env")
             .args(["java", "tlc2.TLC", "-tool"])
             .arg(&spec)
@@ -326,7 +328,7 @@ Inv == x = "from-env"
         );
 
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", cpu)
+            .cpu_backend_env(cpu)
             .args(["tlc", "-tool", "tests/specs/tlc/PostLiveStats"])
             .output()
             .unwrap();
@@ -2936,7 +2938,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
         placed_failure(&spec, "2147:1", (2, 1, 1));
         for backend in ["auto", "interp"] {
             let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
                 .output()
                 .unwrap();
@@ -2953,7 +2955,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
     let passing = spec_for("", r#"Nat \in [a |-> {Nat}]["a"]"#);
     for backend in ["auto", "interp"] {
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &passing])
             .output()
             .unwrap();
@@ -3002,7 +3004,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
         let spec = spec_for("", inv);
         for backend in ["auto", "interp"] {
             let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
                 .output()
                 .unwrap();
@@ -3198,7 +3200,7 @@ fn undefined_primed_variable_in_next_is_a_wrapped_runtime_exception() {
         // a compiled run's claim must agree with the interpreter's replay of the error
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
                 .output()
                 .unwrap();
@@ -3308,7 +3310,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             for (flags, interpreted) in [(&["-tool"][..], &tool), (&[][..], &plain)] {
                 let out = command()
-                    .env("WARPSPEC_CPU_BACKEND", backend)
+                    .cpu_backend_env(backend)
                     .args(["tlc"])
                     .args(flags)
                     .args(["-workers", "1", "-fp", "0", &spec])
@@ -3338,7 +3340,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
     );
     for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let out = command()
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
             .output()
             .unwrap();
@@ -3926,7 +3928,7 @@ fn a_walk_without_variables_is_no_pass_but_a_search_is() {
             for tool in [&[][..], &["-tool"]] {
                 let launch = |mode: &[&str]| {
                     let out = command()
-                        .env("WARPSPEC_CPU_BACKEND", backend)
+                        .cpu_backend_env(backend)
                         .arg("tlc")
                         .args(tool)
                         .args(mode)
@@ -4032,7 +4034,7 @@ Next == x' = 3 - x
         let out = command()
             .env_remove("WARPSPEC_CPU_BACKEND")
             .args(["check", "--json", "--cpu"])
-            .args(flags)
+            .args_on(flags)
             .arg(&spec)
             .output()
             .unwrap();

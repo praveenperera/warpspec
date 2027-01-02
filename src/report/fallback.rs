@@ -212,7 +212,6 @@ pub(crate) enum CompiledCompareOutcome {
     Declined,
     EncodingOverflow,
     Fault,
-    NoCargo,
     Paused,
     Stopped,
 }

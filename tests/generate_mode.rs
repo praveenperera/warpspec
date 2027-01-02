@@ -25,7 +25,7 @@ fn bin() -> &'static str {
 
 fn command(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(bin());
-    cmd.args(args)
+    cmd.args_on(args)
         .current_dir(cwd)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_CACHE_MAX", "2G")
@@ -1605,13 +1605,10 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             );
         }
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
-        let mut env = vec![
+        let env = [
             ("WARPSPEC_SIMULATE_GENERATE", "1"),
             ("WARPSPEC_TIER0", "off"),
         ];
-        if backend == "rustc" {
-            env.push(("WARPSPEC_CPU_BACKEND", "rustc"));
-        }
         let sim = command(
             dir.path(),
             &[
@@ -2403,7 +2400,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
 
         let json_out = Command::new(bin())
             .current_dir(d)
-            .args([
+            .args_on(&[
                 "check",
                 "--cpu",
                 "--cpu-backend",
@@ -2442,7 +2439,7 @@ fn simulation_stops_after_first_enabled_action_matching_tlc_counts() {
         for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let out = Command::new(bin())
                 .current_dir(d)
-                .args([
+                .args_on(&[
                     "check",
                     "--cpu",
                     "--cpu-backend",

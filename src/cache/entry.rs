@@ -115,10 +115,13 @@ impl Encoded<'_> {
 /// A kind of entry kept as one directory per name, which a marker in it proves is warpspec's
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EntryTree {
-    /// A model's rustc runner, by its key
+    /// A model's runner that rustc built, by its key. Releases before 0.5.0 wrote these and the
+    /// next two, which nothing reads now
     Runner,
-    /// A directory runners are built in, by the hash of the embedded runtime
+    /// A directory runners were built in, by the hash of the runtime sources
     Target,
+    /// The runtime sources 0.4.0 built runners from, by their hash
+    Runtime,
     /// An NVRTC install, by its version and platform
     Nvrtc,
 }
@@ -129,10 +132,12 @@ impl EntryTree {
         match self {
             Self::Runner => "v1/models",
             Self::Target => "v1/targets",
+            Self::Runtime => "v1/runtime",
             Self::Nvrtc => "nvrtc",
         }
     }
 
+    #[cfg(test)]
     pub(super) fn entry(self, root: &Path, name: &str) -> MarkedDir {
         MarkedDir {
             dir: CacheDir::under(root, Path::new(self.dir()).join(name)),
@@ -147,7 +152,8 @@ impl EntryTree {
                 ".warpspec-target",
                 format!("warpspec-host-target\n{name}\n"),
             ),
-            // the marker goes on to list the files of the install
+            // the markers of both trees go on to list their files
+            Self::Runtime => (".complete", format!("warpspec-tree-v1\nruntime {name}\n")),
             Self::Nvrtc => (
                 ".warpspec-nvrtc",
                 format!("warpspec-tree-v1\nnvrtc {name}\n"),
@@ -163,12 +169,8 @@ impl EntryTree {
         let marker = self.marker(name);
         match self {
             Self::Runner | Self::Target => is_hash() && marker.marks(dir),
-            Self::Nvrtc => {
-                is_nvrtc_name(name)
-                    && marker
-                        .read(dir)
-                        .is_some_and(|text| text.starts_with(&marker.text))
-            }
+            Self::Runtime => is_hash() && marker.heads(dir),
+            Self::Nvrtc => is_nvrtc_name(name) && marker.heads(dir),
         }
     }
 }
@@ -183,6 +185,7 @@ fn is_nvrtc_name(name: &str) -> bool {
 }
 
 /// Where one entry of an [`EntryTree`] belongs, with the marker that proves one there is it
+#[cfg(test)]
 pub(super) struct MarkedDir {
     pub(super) dir: CacheDir,
     pub(super) marker: Marker,
@@ -207,5 +210,11 @@ impl Marker {
 
     pub(super) fn marks(&self, dir: &CacheDir) -> bool {
         self.read(dir).is_some_and(|text| text == self.text)
+    }
+
+    /// Whether the marker file in `dir` starts as this one does
+    fn heads(&self, dir: &CacheDir) -> bool {
+        self.read(dir)
+            .is_some_and(|text| text.starts_with(&self.text))
     }
 }

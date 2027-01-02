@@ -217,11 +217,4 @@ if (-not $onPath) {
     $run = Join-Path $To $Bin
 }
 
-# the interpreter, the CPU JIT and NVIDIA direct PTX need no compiler, so only mention Rust
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Say "note: CPU checks (interpreter and Cranelift JIT) and NVIDIA GPU checks need no Rust toolchain;"
-    Say "      stable Rust from https://rustup.rs and the Visual Studio C++ build tools are needed only for --cpu-backend rustc,"
-    Say "      for the rare spec neither the JIT nor the interpreter checks"
-}
-
 Say "run: $run check Spec.tla"

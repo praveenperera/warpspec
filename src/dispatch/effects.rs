@@ -26,7 +26,7 @@ use warpspec_interp::{
 };
 
 use crate::atomic::{AtomicFile, Installed};
-use crate::runner::runtime::Probe;
+use crate::runner::probe::Probe;
 use crate::tlc::tool::UserOutput;
 
 warpspec_abi::effect_io!();

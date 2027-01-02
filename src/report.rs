@@ -37,6 +37,7 @@ use std::{
 pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
 use transcript::OrderedTranscript;
 use warpspec_abi::{
+    CapacityKind,
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
@@ -59,8 +60,6 @@ pub(crate) enum Completion {
     /// The search was saved here before it ended
     Paused(CheckpointReport),
     RunnerFault(String),
-    /// The rustc runner cannot be compiled for want of cargo
-    NoCargo,
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
     Encoding {
@@ -154,7 +153,7 @@ enum Answerer {
 
 enum CompileStop {
     Cause(FallbackKind),
-    Capacity(warpspec_abi::CapacityKind),
+    Capacity(CapacityKind),
 }
 
 #[derive(Default)]
@@ -383,7 +382,7 @@ impl Output {
             )
             | (
                 Some(Started {
-                    path: Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_),
+                    path: Path::Compiled | Path::Device(..) | Path::InitialStates(_),
                     ..
                 })
                 | None,
@@ -448,8 +447,18 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    pub(crate) fn capacity_stop(&mut self, limit: CapacityKind) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
+        // a full table's hint depends on whether it could grow, which the caller knows
+        match limit {
+            CapacityKind::TableFull => {}
+            CapacityKind::CompactSetFull => self.hint = Some("Increase --compact"),
+            CapacityKind::FrontierFull
+            | CapacityKind::FrontierOverflow
+            | CapacityKind::CandidateOverflow => {
+                self.hint = Some("Increase --frontier or leave it out");
+            }
+        }
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
@@ -537,8 +546,7 @@ impl Output {
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
             Cpu::Interp => "interp",
-            Cpu::Jit => "jit",
-            Cpu::Rustc => "rustc",
+            Cpu::Jit => crate::engine::NAME,
         };
         let requested = match r.backend {
             Backend::Automatic { cpu, .. } => format!("auto (CPU: {})", cpu_name(cpu)),
@@ -607,7 +615,6 @@ impl Output {
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
-            Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
             }

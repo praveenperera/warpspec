@@ -318,14 +318,14 @@ For a registry retry, run **Release** manually with `tag` set to an already publ
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` isn't published.
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` runs each compiled model through its search drivers. `xtask` and `warpspec-reference` (`crates/reference/`), which only tests use, aren't published.
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` updates the versions, pins and npm packages and refreshes the Cargo lockfiles for the workspace, `crates/host` and `xtask`.
 
 Two xtasks check this before a tag:
 
 - `cargo xtask package-check` (run by CI) checks that each published crate has a description, license and repository, pins its internal dependencies exactly, packages under crates.io's 10 MiB limit, and reads no file outside itself.
-- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with the rustc runner that install builds, comparing the verdict and counts with TLC's.
+- `cargo xtask package-smoke` (run by the release workflow on pull requests) packages every crate, installs `warpspec` from the packages in a directory outside the checkout as `cargo install` would, and checks a spec with it on the JIT, comparing the verdict and counts with TLC's.
 
 ## Publishing
 

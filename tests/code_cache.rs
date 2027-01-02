@@ -128,54 +128,96 @@ fn warm_use_preserves_the_image_and_zero_budget_bypasses_it() {
     assert!(modified() >= before);
 }
 
+/// Runners rustc built, and the directories and sources they were built from, which releases
+/// before 0.5.0 left in a user's cache: `cache status` counts them, `cache clean` names them, and
+/// a check that writes to the cache trims them under the default limit, before any image
 #[test]
-fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
+fn what_removed_rustc_runners_left_is_counted_and_evicted() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::write(
-        root.join("M.tla"),
-        "---- MODULE M ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n",
-    )
-    .unwrap();
-    fs::write(root.join("M.cfg"), "INIT Init NEXT Next\n").unwrap();
-    // a missing toolchain stops only after the runner has prepared its work tree
+    let spec = |name: &str| {
+        let text = format!(
+            "---- MODULE {name} ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n"
+        );
+        fs::write(root.join(format!("{name}.tla")), text).unwrap();
+        fs::write(root.join(format!("{name}.cfg")), "INIT Init NEXT Next\n").unwrap();
+    };
+    spec("M");
+    spec("N");
     let run = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(root)
             .env_remove("WARPSPEC_CACHE_MAX")
             .env_remove("WARPSPEC_CODE_CACHE_MAX")
-            .env_remove("XDG_CACHE_HOME")
             .env("WARPSPEC_CACHE_DIR", "unused")
-            .env_remove("CARGO")
-            .env("PATH", "")
             .args(args)
             .args(["--cache-dir", "selected", "--json"])
             .output()
             .unwrap();
         let json: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert!(!root.join("unused").exists());
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(args[0] == "check")),
-            "{json}"
-        );
+        assert_eq!(out.status.code(), Some(0), "{json}");
         json
     };
-    let bypass = run(&["check", "M.tla", "--cpu-backend", "rustc", "--no-cache"]);
-    assert_eq!(bypass["cpu_backend"], "rustc");
-    assert_eq!(bypass["error"]["kind"], "build", "{bypass}");
-    assert!(!root.join("selected").exists());
-    let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
-    assert_eq!(failed["error"]["kind"], "build", "{failed}");
-    let status = run(&["cache", "status"]);
-    let entries = status["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(entries[0]["area"], "target", "{status}");
-    assert_eq!(entries[0]["old"], false, "{status}");
-    assert!(!root.join("selected/v1/models").exists());
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
-    assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
+    let check = |spec: &str| run(&["check", spec, "--cpu", "--cpu-backend", "jit"]);
+    let (runner, hash) = ("a".repeat(20), "b".repeat(16));
+    let cache = root.join("selected");
+    let old = [
+        (
+            format!("v1/models/{runner}"),
+            ".warpspec-model",
+            format!("warpspec-model\n{runner}\n"),
+        ),
+        (
+            format!("v1/targets/{hash}"),
+            ".warpspec-target",
+            format!("warpspec-host-target\n{hash}\n"),
+        ),
+        (
+            format!("v1/runtime/{hash}"),
+            ".complete",
+            format!("warpspec-tree-v1\nruntime {hash}\n"),
+        ),
+    ];
+    let leave = |target_bytes: u64| {
+        for ((entry, marker, text), bytes) in old.iter().zip([1000, target_bytes, 1000]) {
+            let entry = cache.join(entry);
+            fs::create_dir_all(&entry).unwrap();
+            fs::write(entry.join(marker), text).unwrap();
+            fs::File::create(entry.join("held"))
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        }
+    };
+    let left = || old.each_ref().map(|(entry, ..)| cache.join(entry).exists());
+    let areas = || {
+        let status = run(&["cache", "status"]);
+        let entries = status["entries"].as_array().unwrap().clone();
+        let mut areas: Vec<_> = entries
+            .iter()
+            .filter(|e| e["area"] != "code")
+            .map(|e| e["area"].as_str().unwrap().to_owned())
+            .collect();
+        areas.sort();
+        areas
+    };
+
+    leave(1000);
+    assert_eq!(areas(), ["models", "target", "target"]);
+    // within the limit they stay until asked for
+    assert_eq!(check("M.tla")["cache"]["hit"], false);
+    assert_eq!(left(), [true; 3]);
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 1);
+    assert_eq!(left(), [false, true, true]);
+    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 2);
+    assert_eq!(left(), [false; 3]);
+
+    // past it they go, and the older image stays
+    leave(129 << 20);
+    assert_eq!(check("N.tla")["cache"]["hit"], false);
+    assert!(!left()[1]);
+    assert_eq!(check("M.tla")["cache"]["hit"], true);
+    assert_eq!(check("N.tla")["cache"]["hit"], true);
 }
 
 #[test]

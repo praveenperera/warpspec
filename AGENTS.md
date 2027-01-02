@@ -68,8 +68,11 @@ Classify every TLC difference before changing code or test expectations:
 ## Backend parity
 
 - A soundness fix in one engine or storage mode lands in every sibling, with a test on
-  each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
-  runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
+  each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the emitted Rust
+  the rustc reference runs, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
+- rustc is a reference for tests, never a CPU backend. `crates/reference` builds the
+  unpublished `warpspec-reference`, which runs the product's own modules over a model rustc
+  compiled. Nothing the product ships may depend on it, and `src/` may not run cargo or rustc.
 - Keep the packed build results in `crates/gen/src/pipeline/lower/walk.rs`, the fault codes
   in `crates/gen/src/pipeline/lower/walk/fail.rs`, and the `build`, `fault` and invariant
   functions in `crates/gen/src/pipeline/lower/entry.rs` consistent with the shared trace
@@ -111,8 +114,8 @@ Classify every TLC difference before changing code or test expectations:
 ## Tests
 
 - Keep `tests/soundness_audit.rs` (one module per bug class) green, including
-  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT and a
-  cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
+  `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT, the
+  rustc reference (`crates/reference`) and a cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
   never turn tier 0 off for it. Per-spec `--cpu-backend rustc` runs in `BACKENDS`, `Run::ALL`,
   and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1`, off by default.
   Every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
@@ -122,8 +125,7 @@ Classify every TLC difference before changing code or test expectations:
   other run that must cover rustc. Go through such a list with `harness::active_backends`,
   `harness::active_rows` for a table with a backend in each row, or a `BackendList` from
   `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
-  in a crate's own tests. A unit test of the command that builds a runner takes its engine from
-  `active_rows` of `tests/support/backends.rs`. A test about the `rustc` runner's build, cache
+  in a crate's own tests. A test about the reference's build, cache
   or process may run it every time, and needs an entry with its reason in `RUSTC_TESTS` of
   `xtask/src/arch/rules.rs`. `cargo xtask check-arch` rejects each mistake. A test that only
   runs `rustc` has a name ending in `_on_rustc`, or is in a module with one, and panics without
