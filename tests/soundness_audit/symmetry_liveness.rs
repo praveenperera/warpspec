@@ -533,10 +533,11 @@ fn states_of_one_orbit_found_by_one_step_leave_the_stop_after_it_the_answer() {
 /// From `b` the search by orbits steps to `{p2}`, which `{p1}` stands for and was expanded
 /// before the tableau of Prop reached `b`. TLC (2026.11.28, `-workers 1 -fp 0`) expands it again
 /// as `{p2}`, where the fairness condition divides by zero, so it exits 255 before the search
-/// meets the false invariant. The interpreter keeps TLC's tableau graph and answers, and a
-/// compiled search, which has none, leaves the check to it
+/// meets the false invariant. Which state of an orbit it expands again, and so which error it
+/// meets, can follow the order of its fingerprints, so no engine names the invariant or guesses
+/// the error. Without the steps through `b` TLC never expands `{p2}` and exits 0
 #[test]
-fn an_error_on_a_merged_state_tlc_expands_again_comes_before_the_invariant() {
+fn an_error_on_a_merged_state_tlc_expands_again_is_never_passed_over() {
     let text = "---- MODULE BackAgain ----
 EXTENDS TLC, Integers
 CONSTANTS P, p2
@@ -572,18 +573,10 @@ Perms == Permutations(P)
             "--json",
         ]);
         let v = json(&out);
-        if backend == "jit" {
-            assert_eq!(v["result"], "stopped", "{v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-        } else {
-            assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
-            assert_eq!(counts(&v), (4, 6, 3), "{backend}: {v}");
-            assert_eq!(
-                v["trace"].as_array().map(Vec::len),
-                Some(2),
-                "{backend}: {v}"
-            );
-        }
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert!(v["violation"].is_null(), "{backend}: {v}");
     }
 }
 
