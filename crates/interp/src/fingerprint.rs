@@ -10,11 +10,13 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::borrow::Cow;
+
 use warpspec_sema::hir::Expr;
 use warpspec_tlc_value::order::{self, Settled};
 
 use crate::action::Succ;
-use crate::check::{Permutations, check_view_symmetry_order, min_orbit};
+use crate::check::{Permutations, check_view_symmetry_order, min_orbit, permuted_variables};
 use crate::diagnostic::permuted_sources;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
@@ -195,39 +197,51 @@ pub(crate) fn state_key<'p>(
     }
     let built = rebuilt.unwrap_or_else(|| t.to_list());
     let orbit = min_orbit(&built, perms, budget).map_err(|f| m.orbit_fault(f, &built))?;
-    if !raised.is_empty() {
-        let reached = raised.into_iter().find(|(i, _)| orbit.reached[*i]);
-        return Err(reached.map_or_else(
-            || {
-                Fault::unsupported(
-                    "VIEW with SYMMETRY on a state holding a value that fails beside a permuted \
-                     variable, where whether TLC builds it depends on SANY's internal variable \
-                     order",
-                )
-            },
-            |(_, f)| f,
-        ));
+    let permuted = match raised.is_empty() && unbuilt.is_empty() {
+        true => Cow::Borrowed(&prog.state_order[..]),
+        false => Cow::Owned(permuted_variables(
+            &built,
+            perms,
+            &prog.state_order,
+            budget,
+        )?),
+    };
+    for &i in permuted.iter() {
+        if let Some(at) = raised.iter().position(|(j, _)| i == *j) {
+            return Err(raised.swap_remove(at).1);
+        }
     }
     if let Some(view) = &prog.plan.view {
         check_view_symmetry_order(prog, &built, &orbit)?;
         for (i, id) in unbuilt {
-            if !orbit.reached[i] && !fingerprinted(i) {
-                m.may_stay_unbuilt(id);
+            if !permuted.contains(&i) {
+                m.leave_unconverted(id)?;
             }
         }
+        // an image less than the state has every variable permuted, so where TLC came to only
+        // some of them the least is the state itself, which holds the others as they were
+        let partly = (permuted.len() < built.len()).then(|| {
+            let values = orbit.state.iter().zip(t.values()).enumerate();
+            let read = |(i, (kept, own)): (usize, (&Value, &Value))| match permuted.contains(&i) {
+                true => kept.clone(),
+                false => own.clone(),
+            };
+            List::from(values.map(read).collect::<Vec<_>>())
+        });
+        let least = partly.as_ref().unwrap_or(&orbit.state);
         // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
         // and `Trace`) and on `new TLCStateMut(minvals)` otherwise, whose `TLCState.level`
         // is 1 and whose `TLCExt!Trace` is a singleton of `minvals`
         let _level = m.at_level(if orbit.changed { 1 } else { level });
         let saved_trace = if orbit.changed && prog.uses_trace {
-            let rec = m.state_record(&orbit.state)?;
+            let rec = m.state_record(least)?;
             Some(m.search.trace_prefix.replace(Some(vec![rec])))
         } else {
             None
         };
-        let evaluate = || view_key(m, view, St::Full(&orbit.state));
+        let evaluate = || view_key(m, view, St::Full(least));
         let key = match orbit.changed && m.in_diagnostic() {
-            true => m.checking_built(permuted_sources(&built, &orbit.state), evaluate),
+            true => m.checking_built(permuted_sources(&built, least), evaluate),
             false => evaluate(),
         };
         if let Some(prev) = saved_trace {

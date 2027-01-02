@@ -143,6 +143,8 @@ impl<'a, 'v> Forms<'a, 'v> {
             FuncKind::Listed
         } else if self.settled_as(Asked::Records, e, frames, depth) {
             FuncKind::Record
+        } else if self.settled_as(Asked::TupleValues, e, frames, depth) {
+            FuncKind::Tuple
         } else if self.settled_as(Asked::Graph, e, frames, depth) {
             if self.settled_as(Asked::NonInterval, e, frames, depth) {
                 FuncKind::BuiltNonInterval

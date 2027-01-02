@@ -197,8 +197,36 @@ pub(crate) struct PendingFunction<T> {
     site: Site,
     entry: Carried<T>,
     conversion: OnceCell<Conversion>,
-    /// Whether TLC built the function depends on the order SYMMETRY compares variables in
-    built_by_order: Cell<bool>,
+    /// Why TLC may have built the function already, where its spec does not decide
+    undecided: Cell<Option<Undecided>>,
+}
+
+/// What may or may not have converted a function TLC shares
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Undecided {
+    /// TLC's state queue writes a full page of states to disk on a thread of its own, which
+    /// converts the functions they hold while the search goes on
+    QueueWriter,
+}
+
+impl Undecided {
+    /// The refusal of an action the two forms answer differently
+    fn refusal(self) -> Fault {
+        Fault::unsupported(match self {
+            Self::QueueWriter => {
+                "an action through a stored function another state shares, where whether TLC \
+                 built it depends on when its state queue writes that state to disk"
+            }
+        })
+    }
+}
+
+/// How an action enters a stored function, as `Tool.getNextStates` tests the object it finds
+pub(crate) enum ActionForm<'a, T> {
+    /// TLC holds it unbuilt, so the action walks the body of the entry
+    Walked(&'a T),
+    /// TLC built it, so the action tests the value of the entry
+    Tested,
 }
 
 /// A whole-function comparison does not prove that normalization preserved the key walk
@@ -229,17 +257,27 @@ impl<T> PendingFunction<T> {
             entry: Carried::new(entry, ObligationSet::one(Obligation::Forced(site.clone()))),
             site,
             conversion: OnceCell::new(),
-            built_by_order: Cell::new(false),
+            undecided: Cell::new(None),
         }
     }
 
-    pub(crate) fn may_stay_unbuilt(&self) {
-        self.built_by_order.set(true);
+    /// Records that TLC may have converted the function or be about to
+    pub(crate) fn leave_undecided(&self, why: Undecided) {
+        self.undecided.set(Some(why));
     }
 
-    /// Whether TLC may still hold the function unbuilt though this one has its graph
-    pub(crate) fn built_by_order(&self) -> bool {
-        self.built_by_order.get()
+    /// The one answer to whether TLC still holds the function unbuilt where an action applies
+    /// it. `same` tells whether walking an entry and testing its value step alike, which is
+    /// all an undecided conversion may leave open
+    pub(crate) fn action_form(&self, same: impl FnOnce(&T) -> bool) -> R<ActionForm<'_, T>> {
+        if self.conversion.get().is_some() {
+            return Ok(ActionForm::Tested);
+        }
+        let entry = self.entry();
+        match self.undecided.get() {
+            Some(why) if !same(entry) => Err(why.refusal()),
+            _ => Ok(ActionForm::Walked(entry)),
+        }
     }
 
     pub(crate) fn view(&self) -> R<FunctionView<'_, T>> {
@@ -267,7 +305,6 @@ impl<T> PendingFunction<T> {
         match self.conversion.get()? {
             Conversion::WholeOnly(_) => None,
             Conversion::Indexed(Value::Seq(xs, _)) if xs.is_empty() => None,
-            Conversion::Indexed(_) if self.built_by_order() => None,
             Conversion::Indexed(graph) => Some(graph),
         }
     }
@@ -278,6 +315,11 @@ impl<T> PendingFunction<T> {
             .map_err(|_| Fault::Internal("recursive function conversion".into()))
     }
 
+    /// Drops a conversion the search made to read the function where TLC reads nothing of it
+    pub(crate) fn leave_unconverted(&mut self) {
+        self.conversion.take();
+    }
+
     pub(crate) fn update(self, f: impl FnOnce(&mut T)) -> R<Self> {
         if let FunctionView::Graph(_) = self.view()? {
             return Err(Fault::Internal("lazy update of a converted graph".into()));
@@ -285,7 +327,7 @@ impl<T> PendingFunction<T> {
         Ok(Self {
             site: self.site,
             conversion: OnceCell::new(),
-            built_by_order: self.built_by_order,
+            undecided: self.undecided,
             entry: self.entry.map(|mut entry| {
                 f(&mut entry);
                 entry

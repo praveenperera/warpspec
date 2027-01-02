@@ -22,6 +22,7 @@ use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
+use crate::check::queue::StateQueue;
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::Trace;
@@ -77,6 +78,8 @@ pub(super) struct Search<'m, 'p, E> {
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
+    /// TLC's state queue, where it may convert what a VIEW left unconverted
+    pub(super) queue: Option<StateQueue>,
 }
 
 /// How far the original machine may search
@@ -271,6 +274,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         cont,
         finalizing,
         evidence,
+        queue: (dfid.is_none() && prog.plan.view.is_some()).then(StateQueue::default),
         dfid,
     };
     let workers = if s.parallel() { prog.workers } else { 1 };

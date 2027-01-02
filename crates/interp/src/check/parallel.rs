@@ -468,6 +468,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         deferred: &mut DeferredInvs,
         next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<EarlyStop>> {
+        self.dequeued()?;
         let at = w.start + off;
         let i = w.level[at];
         let _level = self.m.at_level(w.depth);
@@ -737,6 +738,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let Seen { table, keys } = seen;
         table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
         next_level.push_within_capacity(id);
+        self.enqueued(id)?;
         Ok(id)
     }
 
@@ -783,6 +785,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         stop: EarlyStop,
         buf: &mut Vec<Option<Value>>,
     ) -> R<ParStep> {
+        let converted = self.m.functions_converted();
         let (failure, parent) = match stop {
             EarlyStop::Fault(err) => return Err(err),
             EarlyStop::Ended(ended) => return Ok(ParStep::Done(ended)),
@@ -801,6 +804,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 failure: &failure,
                 decision: &decision.decided,
                 stack,
+                converted,
             },
         )?;
         Ok(ParStep::Done(Box::new(

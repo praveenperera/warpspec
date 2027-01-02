@@ -53,7 +53,7 @@ mod spec_scope;
 mod spec_walk;
 pub(crate) mod view;
 
-pub(crate) use effects::diagnostic_has_effects;
+pub(crate) use effects::{calls_local, op_effectful, reaches_global_effect};
 use modules::Scoping;
 pub(crate) use modules::{load, load_under};
 pub use options::{

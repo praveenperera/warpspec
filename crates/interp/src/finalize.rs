@@ -587,16 +587,26 @@ impl Finalizers {
         match value {
             WitnessValue::Row(AliasRow::Shown(fields)) => {
                 let fields = fields_in_tlc_order(fields).cloned().collect::<Vec<_>>();
-                show_record(m.prog, m.budget(), &fields)
+                let row = show_record(m.prog, m.budget(), &fields)?;
+                printed(m, fields.iter().map(|(_, v)| v))?;
+                Ok(row)
             }
-            WitnessValue::NonRecord => Ok(DisplayRow {
-                kind: DisplayKind::NonRecord,
-                ..state_row(m, state)?
-            }),
-            WitnessValue::Row(AliasRow::EvalError(message)) => Ok(DisplayRow {
-                kind: DisplayKind::EvalError,
-                ..show_record(m.prog, m.budget(), &eval_error_fields(m, state, message)?)?
-            }),
+            WitnessValue::NonRecord => {
+                let row = state_row(m, state)?;
+                printed(m, state.iter())?;
+                Ok(DisplayRow {
+                    kind: DisplayKind::NonRecord,
+                    ..row
+                })
+            }
+            WitnessValue::Row(AliasRow::EvalError(message)) => {
+                let row = show_record(m.prog, m.budget(), &eval_error_fields(m, state, message)?)?;
+                printed(m, state.iter())?;
+                Ok(DisplayRow {
+                    kind: DisplayKind::EvalError,
+                    ..row
+                })
+            }
             WitnessValue::LookupRaised => Err(Fault::unsupported(
                 "an ALIAS whose Trace TLC's own lookup fails on a shown state, with a \
                  message the interpreter does not know",
@@ -956,6 +966,14 @@ pub(crate) fn raw_row(m: &Machine<'_>, state: &List<Value>) -> R<DisplayRow> {
         kind: DisplayKind::Raw,
         shown: ShownState { text, vars, tla },
     })
+}
+
+/// Converts the functions in `values` as TLC does where it prints them
+fn printed<'v>(m: &Machine<'_>, values: impl Iterator<Item = &'v Value>) -> R<()> {
+    for v in values {
+        v.convert_shown(m.budget())?;
+    }
+    Ok(())
 }
 
 /// What an ALIAS evaluated to
@@ -1531,7 +1549,8 @@ fn records(m: &Machine<'_>, states: &[List<Value>]) -> R<Vec<Value>> {
 /// reports each state it recovers, and the printer shows the rows due once it has
 pub(crate) struct Printer<'f, 'p> {
     finalizers: &'f Finalizers,
-    states: &'f [List<Value>],
+    /// The states as the search holds them, each replaced by the one the walk builds again
+    states: Vec<List<Value>>,
     counts: SearchCounts,
     at: Option<PrinterAt<'p>>,
     /// Whether message 2121 ("The behavior up to this point is:") has been recorded
@@ -1552,7 +1571,7 @@ impl<'f, 'p> Printer<'f, 'p> {
     pub(crate) fn start(
         m: &Machine<'_>,
         finalizers: &'f Finalizers,
-        states: &'f [List<Value>],
+        states: Vec<List<Value>>,
         display: Display<'p, Rows>,
         counts: SearchCounts,
     ) -> R<Self> {
@@ -1584,7 +1603,7 @@ impl<'f, 'p> Printer<'f, 'p> {
                     let row = self.finalizers.row(
                         m,
                         pending.request(),
-                        self.states,
+                        &self.states,
                         self.counts,
                         WholeLast::Yes,
                     )?;
@@ -1614,8 +1633,9 @@ impl<'f, 'p> Printer<'f, 'p> {
         self.made.get()
     }
 
-    /// The walk recovered the state at `k`, and every state before it
-    pub(crate) fn reached(&mut self, m: &Machine<'_>, k: usize) -> R<()> {
+    /// The walk recovered the state at `k` as `state`, and every state before it
+    pub(crate) fn reached(&mut self, m: &Machine<'_>, k: usize, state: &List<Value>) -> R<()> {
+        self.states[k] = state.clone();
         let at = self.at.take().expect("the printer is between operations");
         self.at = Some(match at {
             PrinterAt::Waiting(pending) if pending.op().last() == k => {
@@ -1772,7 +1792,7 @@ fn prints_state(verdict: &Verdict) -> bool {
         | Verdict::SpecError { .. } => false,
         Verdict::InitTemporalError { reported, .. } => reported.is_some(),
         Verdict::InitError { at, .. } => match at {
-            InitStep::Predicate => false,
+            InitStep::Predicate | InitStep::Unrepeated => false,
             InitStep::Incomplete | InitStep::Unprintable | InitStep::State(_) => true,
         },
         Verdict::Violated { .. }

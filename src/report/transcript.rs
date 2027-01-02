@@ -790,11 +790,12 @@ impl<'a> Builder<'a> {
                 error,
                 diagnostic: init,
             }),
-            K::InitError { message: error, .. } => self.failed(Failure::InitRaised {
-                during: Raising::Init,
-                error,
-                diagnostic: init,
-            }),
+            K::InitError { message: error, .. } | K::InitUnrepeated { message: error } => self
+                .failed(Failure::InitRaised {
+                    during: Raising::Init,
+                    error,
+                    diagnostic: init,
+                }),
             K::InvariantError {
                 name,
                 message: error,
@@ -1197,7 +1198,7 @@ impl<'a> Builder<'a> {
         let of_init = || match init {
             Some(InitDiagnostic::Evaluation { diagnostic, .. }) => Stack::Caught(diagnostic),
             Some(InitDiagnostic::Predicate { stack, .. }) => Stack::Frames(stack),
-            None => Stack::Unknown,
+            Some(InitDiagnostic::Unrepeated { .. }) | None => Stack::Unknown,
         };
         let stack = match verdict {
             Verdict::InvariantError {
@@ -1319,15 +1320,22 @@ fn init_replay<'a>(verdict: &Verdict, diagnostic: Option<&'a InitDiagnostic>) ->
     let raised = matches!(
         verdict,
         Verdict::InitError {
-            at: InitStep::Predicate,
+            at: InitStep::Predicate | InitStep::Unrepeated,
             ..
         }
     );
     match diagnostic {
         Some(
-            InitDiagnostic::Predicate { prints, .. } | InitDiagnostic::Evaluation { prints, .. },
+            InitDiagnostic::Predicate { prints, .. }
+            | InitDiagnostic::Evaluation { prints, .. }
+            | InitDiagnostic::Unrepeated { prints },
         ) if raised => prints,
-        Some(InitDiagnostic::Predicate { .. } | InitDiagnostic::Evaluation { .. }) | None => &[],
+        Some(
+            InitDiagnostic::Predicate { .. }
+            | InitDiagnostic::Evaluation { .. }
+            | InitDiagnostic::Unrepeated { .. },
+        )
+        | None => &[],
     }
 }
 
@@ -1339,6 +1347,14 @@ fn quiet_replay(verdict: &Verdict) -> bool {
         | Verdict::InvariantError {
             at: InvariantErrorAt::Successor(Replay::Quiet),
             ..
+        }
+        | Verdict::NextError {
+            keep_call_stack: KeepCallStack::Unrepeated,
+            ..
+        }
+        | Verdict::ActionPropertyError {
+            keep_call_stack: KeepCallStack::Unrepeated,
+            ..
         } => true,
         Verdict::Continued(failures) => failures.iter().any(|f| {
             matches!(
@@ -1348,6 +1364,9 @@ fn quiet_replay(verdict: &Verdict) -> bool {
                         replay: Replay::Quiet,
                         ..
                     },
+                    ..
+                } | K::NextError {
+                    keep_call_stack: KeepCallStack::Unrepeated,
                     ..
                 }
             )

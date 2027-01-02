@@ -2,6 +2,7 @@
 
 pub(super) mod init;
 pub(super) mod path;
+mod printed;
 pub(super) mod render;
 pub(super) mod step;
 pub(super) mod view;
@@ -29,6 +30,7 @@ use crate::value::Value;
 
 use crate::check::failure::{At, Failure, failure_end, recovery};
 use crate::check::judge::Breach;
+use crate::check::recovery::printed::Printed;
 use crate::check::report::RecoveredTrace;
 use crate::check::search::Search;
 use crate::check::verdict::Replay;
@@ -163,14 +165,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// [`Self::recover`] of failure `f`, after whose error expanding a state TLC reports it as
     /// a deadlock too where `deadlock` says so
     fn recover_failure(&self, f: &Failure, deadlock: tr::DeadlockAfterError) -> R<RecoveredTrace> {
-        let mut path = match f {
-            Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
-            Failure::Next(b) => self.path(&At::Kept(b.from)),
-            Failure::Invariant(_, at, _)
-            | Failure::Property(_, at)
-            | Failure::InitPropertyError { at, .. }
-            | Failure::ActionPropertyError { at, .. } => self.path(at),
-        };
+        let mut path = self.failed_path(f);
+        self.convert_path(&Printed::of(f, &path))?;
         let parent = expanded(path.len().saturating_sub(1));
         let failure = match f {
             Failure::Deadlock(_) => TraceFailure::Deadlock(expanded(path.len())),
@@ -226,6 +222,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Failure::Property(..) => TraceFailure::ActionProperty(parent),
         };
         self.recover_path(&path, failure, None, failure_end(f))
+    }
+
+    /// The states to failure `f`, without one a later constraint or check of Next left
+    /// unfinished
+    fn failed_path(&self, f: &Failure) -> Vec<Step> {
+        match f {
+            Failure::Deadlock(i) | Failure::Liveness { from: i, .. } => self.path(&At::Kept(*i)),
+            Failure::Next(b) => self.path(&At::Kept(b.from)),
+            Failure::Invariant(_, at, _)
+            | Failure::Property(_, at)
+            | Failure::InitPropertyError { at, .. }
+            | Failure::ActionPropertyError { at, .. } => self.path(at),
+        }
     }
 
     /// What the search counted where it stopped here, which TLC's POSTCONDITIONs read
@@ -376,7 +385,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 (Some(fin), Some(trace)) => Some(Printer::start(
                     m,
                     fin,
-                    &states,
+                    states.clone(),
                     WorkerFailure::new(trace).display(Rows::default()),
                     counts,
                 )?),
@@ -591,6 +600,30 @@ pub(super) fn replay_stack(decision: &tr::DecidedRecovery, replay: Replay) -> Ke
                 KeepCallStack::Kept
             }
         },
+    }
+}
+
+/// [`replay_stack`] once TLC's replay of the step `failure` stopped met `replay`
+pub(super) fn settled_stack(
+    decision: &tr::DecidedRecovery,
+    failure: &Failure,
+    replay: Replay,
+) -> KeepCallStack {
+    let stack = replay_stack(decision, replay);
+    match failure {
+        Failure::Next(_) | Failure::ActionPropertyError { .. }
+            if replay == Replay::Quiet
+                && matches!(decision.stack_replay(stack), tr::StackReplay::Actions(_)) =>
+        {
+            KeepCallStack::Unrepeated
+        }
+        Failure::Next(_)
+        | Failure::ActionPropertyError { .. }
+        | Failure::Deadlock(_)
+        | Failure::Invariant(..)
+        | Failure::Property(..)
+        | Failure::InitPropertyError { .. }
+        | Failure::Liveness { .. } => stack,
     }
 }
 

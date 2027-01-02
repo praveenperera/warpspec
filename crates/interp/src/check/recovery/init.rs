@@ -29,7 +29,11 @@ use crate::check::witness::{Evidence, WitnessMismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
 
 pub(in crate::check) enum InitReplay {
-    Evaluation(TlcError),
+    Evaluation {
+        fault: TlcError,
+        /// How many functions had been converted before Init
+        converted: u64,
+    },
     Check {
         converted: bool,
         site: InitialSite,
@@ -300,6 +304,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let batch = self.deepens();
         let prior_level = level.len() as u64;
         let m = self.m;
+        let conversions = m.functions_converted();
         let mut pass = SecondPass::new(batch, m.output.prints.len());
         m.start_diagnostic(DiagnosticPass::Init);
         let res = self.run_second_pass(&mut pass, &cause, level)?;
@@ -344,7 +349,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 self.settle_check(&mut pass, context, level.len() as u64 == expected)?;
                 None
             }
-            InitReplay::Evaluation(fault) => {
+            InitReplay::Evaluation { fault, converted } => {
+                if res.is_ok()
+                    && conversions != converted
+                    && pass.stop.is_none()
+                    && pass.placed.is_none()
+                {
+                    return self.settle_unrepeated(&pass, fault);
+                }
                 return self.settle_evaluation(&pass, res, fault, caught);
             }
             InitReplay::Live(error) => Some(error),
@@ -647,6 +659,32 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok(())
     }
 
+    /// The verdict of an Init whose evaluation failed with `fault` on a function the pass over
+    /// it again found built
+    fn settle_unrepeated(
+        &mut self,
+        pass: &SecondPass,
+        fault: TlcError,
+    ) -> R<(Verdict, Option<Trace>)> {
+        let prints = self.m.output.prints.split_off(pass.prints_before);
+        let mut diagnostic = self.m.output.init_diagnostic.borrow_mut();
+        match diagnostic.as_mut() {
+            Some(InitDiagnostic::Predicate { prints: lines, .. }) => *lines = prints,
+            Some(InitDiagnostic::Evaluation { .. } | InitDiagnostic::Unrepeated { .. }) | None => {
+                *diagnostic = Some(InitDiagnostic::Unrepeated { prints });
+            }
+        }
+        drop(diagnostic);
+        self.stats.generated(pass.generated);
+        Ok((
+            Verdict::InitError {
+                message: CheckError::Raised(fault),
+                at: InitStep::Unrepeated,
+            },
+            None,
+        ))
+    }
+
     /// The verdict of an Init whose evaluation failed with `fault`, which must fail so again
     fn settle_evaluation(
         &mut self,
@@ -686,13 +724,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         prints: Vec::new(),
                     })
                 }
-                Some(InitDiagnostic::Evaluation { .. }) => {}
+                Some(InitDiagnostic::Evaluation { .. } | InitDiagnostic::Unrepeated { .. }) => {}
             }
         }
         match diagnostic.as_mut() {
             Some(
                 InitDiagnostic::Predicate { prints: lines, .. }
-                | InitDiagnostic::Evaluation { prints: lines, .. },
+                | InitDiagnostic::Evaluation { prints: lines, .. }
+                | InitDiagnostic::Unrepeated { prints: lines },
             ) => *lines = prints,
             None => {
                 return Err(Fault::unsupported(

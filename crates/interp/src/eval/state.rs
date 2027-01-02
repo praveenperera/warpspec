@@ -1,6 +1,6 @@
 //! What the machine is computing: TLC's stage, its queue and the evaluation's context
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
@@ -206,6 +206,10 @@ pub(crate) struct LazyArena<'p> {
     pub(crate) funs: RefCell<Closures<PendingFunction<LazyFunEntry<'p>>>>,
     /// Arena of lazy set filters (`SetPredValue`) referenced by [`crate::value::LazyFilterId`]
     pub(crate) filters: RefCell<Closures<LazyFilterEntry<'p>>>,
+    /// How many functions TLC has converted in place so far
+    pub(super) converted: Cell<u64>,
+    /// Which operators have an effect, found at the first question about a closure's
+    pub(super) effectful: OnceCell<Vec<bool>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations
     pub(super) depth: Cell<u32>,
     /// TLC carries KeepLazy into expressions nested in the target of an application

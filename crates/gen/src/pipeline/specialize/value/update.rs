@@ -235,12 +235,12 @@ impl<'a> Spec<'a> {
             let at = self.apply(f.clone(), k.clone(), id)?;
             return update(self, at);
         };
-        if matches!(f_kind, GraphKeys::Interval)
+        if matches!(f_kind, GraphKeys::Interval | GraphKeys::Tuple)
             && !matches!(sorts::of(k), Sort::Int | Sort::Dynamic | Sort::Bottom)
         {
             return self.fail(
                 FaultCause::EvalError,
-                "EXCEPT on a function with integer domain requires an integer key".into(),
+                "EXCEPT on a tuple or interval function requires an integer key".into(),
                 id,
             );
         }
@@ -277,9 +277,6 @@ impl<'a> Spec<'a> {
         }
         if let (CoreVal::Static(g), CoreVal::Static(key)) = (&f, k) {
             match f_kind {
-                GraphKeys::Tuple if !matches!(key.node(), Node::Int(_)) => {
-                    return mixed(id, "an EXCEPT at a non-integer key of a tuple".into());
-                }
                 GraphKeys::Listed => {
                     if matches!(g.node(), Node::Seq(xs) if xs.is_empty()) {
                         return Ok(f);

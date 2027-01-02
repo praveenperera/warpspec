@@ -25,10 +25,6 @@ pub(crate) struct Orbit {
     pub(crate) changed: bool,
     /// Per variable index, whether any permutation moved this variable's value
     pub(crate) moved: Vec<bool>,
-    /// Per variable index, whether TLC permutes this variable's value in whichever order it
-    /// compares the variables. Its loop leaves an image at the first variable greater than the
-    /// least one's, so it may never build what a later variable holds
-    pub(crate) reached: Vec<bool>,
 }
 
 /// The atoms one permutation moves, and where to
@@ -313,7 +309,6 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
     let mut best: Vec<Value> = built.iter().cloned().collect();
     let mut changed = false;
     let mut moved = vec![false; n];
-    let mut reached = vec![false; n];
     let mut cmp_err: Option<(usize, Fault)> = None;
     let mut temp: Vec<Value> = Vec::with_capacity(n);
     let may_move: Vec<bool> = built.iter().map(|v| perms.may_move(v)).collect();
@@ -326,8 +321,6 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
             });
         }
         let mut ord = Ordering::Equal;
-        // the variables an order may leave this image at, and the last of them
-        let (mut leaving, mut last) = (0, 0);
         for i in (0..n).filter(|&i| may_move[i]) {
             let c = if temp[i].identical(&best[i]) {
                 Ok(Ordering::Equal)
@@ -338,28 +331,16 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
                 Ok(Ordering::Equal) => {}
                 Ok(o) => {
                     moved[i] = true;
-                    if o == Ordering::Greater {
-                        (leaving, last) = (leaving + 1, i);
-                    }
                     if ord == Ordering::Equal {
                         ord = o;
                     }
                 }
                 Err(f) => {
                     moved[i] = true;
-                    (leaving, last) = (leaving + 1, i);
                     if cmp_err.is_none() {
                         cmp_err = Some((i, f));
                     }
                 }
-            }
-        }
-        // an order that found a lesser image before this one permuted every variable for it
-        if !changed {
-            match leaving {
-                0 => reached.fill(true),
-                1 => reached[last] = true,
-                _ => {}
             }
         }
         if cmp_err.is_none() && ord == Ordering::Less {
@@ -424,8 +405,41 @@ pub(crate) fn min_orbit(built: &List<Value>, perms: &Permutations, budget: Budge
         state,
         changed,
         moved,
-        reached,
     })
+}
+
+/// The variables TLC permutes as it looks for the least image of `built`, in the order it first
+/// comes to each, where `order` is the order its state holds them in. Its loop leaves an image
+/// at the first variable greater than the least one's, so it may never come to what a later
+/// variable holds (`TLCStateMut.fingerPrint`)
+pub(crate) fn permuted_variables(
+    built: &List<Value>,
+    perms: &Permutations,
+    order: &[usize],
+    budget: Budget<'_>,
+) -> R<Vec<usize>> {
+    let mut least: Vec<Value> = built.iter().cloned().collect();
+    let mut reached = Vec::with_capacity(order.len());
+    for p in perms.iter() {
+        let mut image = least.clone();
+        let mut found = Ordering::Equal;
+        for &i in order {
+            if !reached.contains(&i) {
+                reached.push(i);
+            }
+            image[i] = permute(&built[i], p, budget)?;
+            if found == Ordering::Equal && !image[i].identical(&least[i]) {
+                found = value::cmp(&image[i], &least[i], budget)?;
+                if found == Ordering::Greater {
+                    break;
+                }
+            }
+        }
+        if found == Ordering::Less {
+            least = image;
+        }
+    }
+    Ok(reached)
 }
 
 /// Validates that a `VIEW` + `SYMMETRY` orbit choice and lazy filter listing do not depend on

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use warpspec_sema::evaluation::{self, FunctionTarget};
 use warpspec_sema::hir::{Bind, Expr, PathEl};
 
 use crate::error::{Fault, R, TlcError};
@@ -49,6 +50,8 @@ pub(super) struct Constructor<'a, 'p> {
     pub binds: &'a [Bind],
     pub sets: &'a [Value],
     pub body: &'p Expr,
+    /// The scope its parameters are bound in
+    pub env: &'a Env<'p>,
 }
 
 /// Who applies an unbuilt function, which decides how TLC words a failure
@@ -99,13 +102,30 @@ impl<'p> LazyFunEntry<'p> {
             binds: self.binds,
             sets: &self.sets,
             body: self.body,
+            env: &self.env,
         }
     }
 }
 
 impl<'p> Machine<'p> {
-    /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
-    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` until TLC needs to list its bounds
+    /// Whether TLC builds the function constructor `[binds |-> body]`, its bounds evaluated to
+    /// `sets`, as it evaluates it under `target`
+    pub(super) fn builds_at_once(
+        &self,
+        binds: &[Bind],
+        sets: &[Value],
+        body: &'p Expr,
+        env: &Env<'p>,
+        target: FunctionTarget,
+    ) -> bool {
+        let recursive = self
+            .function_helper(body, env, binds.len())
+            .is_some_and(|helper| helper.recursive);
+        evaluation::Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(target)
+    }
+
+    /// The value of a function constructor `[binds |-> body]` from already-evaluated bound sets
+    /// `sets` in `env`: built where TLC builds it, and else held as its `FcnLambdaValue`
     pub(super) fn build_func_cons(
         &self,
         binds: &'p [Bind],
@@ -114,16 +134,8 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        // Tool tests Reducible, not whether a finite walk happens to succeed
-        if !sets.iter().all(value::is_reducible) {
-            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                binds,
-                sets: sets.to_vec(),
-                body,
-                env: env.clone(),
-                ctx: SnapCtx::from_ctx(cx),
-                excepts: Vec::new(),
-            }));
+        if !self.builds_at_once(binds, sets, body, env, FunctionTarget::Reduce) {
+            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx);
         }
         self.build_func_cons_eager(
             binds,
@@ -133,6 +145,26 @@ impl<'p> Machine<'p> {
             cx,
             FunctionBuild::Construct(Effects::Deferred(Deferral::FunctionEntries)),
         )
+    }
+
+    /// A function TLC keeps unbuilt as a value: one object every holder shares, which the first
+    /// operation to convert it converts for all
+    pub(super) fn hold_lambda(
+        &self,
+        binds: &'p [Bind],
+        sets: Vec<Value>,
+        body: &'p Expr,
+        env: Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
+            binds,
+            sets,
+            body,
+            env,
+            ctx: SnapCtx::from_ctx(cx),
+            excepts: Vec::new(),
+        }))
     }
 
     /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function
@@ -198,14 +230,7 @@ impl<'p> Machine<'p> {
             Ok(true)
         });
         if !walked? {
-            return self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                binds,
-                sets: sets.to_vec(),
-                body,
-                env: env.clone(),
-                ctx: SnapCtx::from_ctx(cx),
-                excepts: Vec::new(),
-            }));
+            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx);
         }
         // a graph built before TLC needs it must still guard ambiguous misses
         // and action calls. Only a forced conversion establishes listed keys
@@ -214,14 +239,6 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
-        // TLC holds a recursive function unbuilt under every control
-        if matches!(build, FunctionBuild::Construct(_))
-            && self
-                .function_helper(body, env, binds.len())
-                .is_some_and(|helper| helper.recursive)
-        {
-            self.lazy.built_early.set(true);
-        }
         if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
@@ -410,6 +427,12 @@ impl<'p> Machine<'p> {
         replace_at(v, k, updated, budget)
     }
 
+    /// Whether any of the deferred updates `excepts` changes the entry at `k`
+    pub(super) fn updates_entry(&self, excepts: &[LazyExcept], k: &Value) -> R<bool> {
+        let matched = self.match_excepts(excepts, k)?;
+        Ok(matched.replacement.is_some() || !matched.suffixes.is_empty())
+    }
+
     /// Matches deferred `EXCEPT` entries on a lazy function at key `k`, returning the latest
     /// full replacement (if any) and all deeper suffix updates in forward order
     fn match_excepts(&self, excepts: &[LazyExcept], k: &Value) -> R<ExceptMatch> {
@@ -470,10 +493,10 @@ impl<'p> Machine<'p> {
         // Only select below consults the graph. An empty graph has lost the arity.
         let pending = &arena[id.0 as usize];
         let entry = pending.entry();
-        let body = entry.body;
+        let (body, env) = (entry.body, entry.env.clone());
         // TLC can evaluate the whole body again while printing the rejected argument
         let rejected = || {
-            if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
+            if self.may_have_effects(body, &env) {
                 Err(Fault::unsupported(
                     "effects in a function TLC prints in a sequence error",
                 ))
@@ -599,6 +622,12 @@ impl<'p> Machine<'p> {
 
     fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        // the value at a key does not depend on the order or the repeats of a walk over them
+        if let (LazyAccess::Apply(_), Some(graph)) = (access, pending.graph())
+            && let Ok(Some(v)) = graph.apply(k, self.budget())
+        {
+            return Ok(Selected::Value(v));
+        }
         let entry = match pending.view()? {
             FunctionView::Graph(graph) => {
                 let binds = pending.entry().binds;
@@ -709,7 +738,7 @@ impl<'p> Machine<'p> {
             Ok(f) => Some(f),
             Err(f) if f.is_refusal() => return Err(f),
             Err(_) => {
-                if crate::load::diagnostic_has_effects(of.body, self.prog.hir.ops.defs()) {
+                if self.may_have_effects(of.body, of.env) {
                     return Err(Fault::unsupported(
                         "effects while printing a function outside its domain",
                     ));
@@ -812,12 +841,16 @@ impl<'p> Machine<'p> {
     pub(super) fn bind_lambda_key(
         &self,
         of: Constructor<'_, 'p>,
-        fenv: &Env<'p>,
         key: &Value,
         applying: Applying<'p>,
         built: impl FnOnce() -> R<Value>,
     ) -> R<(Value, Env<'p>)> {
-        let Constructor { binds, sets, .. } = of;
+        let Constructor {
+            binds,
+            sets,
+            env: fenv,
+            ..
+        } = of;
         let key = self.argument_tuple(key, binds.len() > 1)?;
         let failed = |key: &Value, why| Err(self.lambda_fault(built(), of, applying, key, why));
         let parts = match (binds.len(), key.as_ref()) {

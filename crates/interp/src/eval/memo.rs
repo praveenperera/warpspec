@@ -10,7 +10,7 @@ use crate::diagnostic::ValueSource;
 use crate::eval::Machine;
 use crate::eval::context::{Control, Ctx, St};
 use crate::eval::env::{Binding, Closure, Env, Frame, LetFrom};
-use crate::eval::lazy::{ArgumentWalk, Callable};
+use crate::eval::lazy::Callable;
 use crate::eval::recursion::EntryState;
 use crate::value::{self, Value};
 
@@ -36,18 +36,19 @@ pub(super) enum CachedEnv<'p> {
 #[derive(Clone)]
 pub(super) enum Cached<'p> {
     Val(Value, ValueSource),
+    /// The value of a use that builds a function constructor at once
+    Built(Value),
     Lambda {
         binds: &'p [Bind],
         sets: Vec<Value>,
         body: &'p Expr,
         env: CachedEnv<'p>,
-        walk: ArgumentWalk,
         state: EntryState,
     },
 }
 
 impl<'p> Cached<'p> {
-    fn from_callable(c: &Callable<'p>, owner: Option<&Rc<Frame<'p>>>) -> Self {
+    fn from_callable(cx: &Ctx, c: &Callable<'p>, owner: Option<&Rc<Frame<'p>>>) -> Self {
         match c {
             Callable::Val(v, at) => Cached::Val(v.clone(), *at),
             Callable::Lambda {
@@ -56,7 +57,6 @@ impl<'p> Cached<'p> {
                 body,
                 env,
                 state,
-                walk,
             } => {
                 let cached_env = match (env, owner) {
                     (Some(f), Some(o)) if Rc::ptr_eq(f, o) => {
@@ -69,8 +69,7 @@ impl<'p> Cached<'p> {
                     sets: sets.clone(),
                     body,
                     env: cached_env,
-                    walk: walk.clone(),
-                    state: *state,
+                    state: state.kept_from(cx),
                 }
             }
         }
@@ -79,13 +78,13 @@ impl<'p> Cached<'p> {
     fn into_callable(self, owner: Option<&Rc<Frame<'p>>>) -> Callable<'p> {
         match self {
             Cached::Val(v, at) => Callable::Val(v, at),
+            Cached::Built(v) => Callable::Val(v, ValueSource::Unknown),
             Cached::Lambda {
                 binds,
                 sets,
                 body,
                 env,
                 state,
-                walk,
             } => {
                 let env = match env {
                     CachedEnv::SelfFrame(frame) => owner.cloned().or_else(|| frame.upgrade()),
@@ -97,7 +96,6 @@ impl<'p> Cached<'p> {
                     body,
                     env,
                     state,
-                    walk,
                 }
             }
         }
@@ -316,20 +314,6 @@ impl<'p> Memo<'p> {
         Memo(RefCell::new(None), retention)
     }
 
-    /// A walked argument captures the partial state. Reusing it as a value
-    /// after assignment would evaluate its body on the wrong state.
-    pub(super) fn argument(
-        &self,
-        cx: &Ctx,
-        budget: value::Budget<'_>,
-    ) -> crate::error::R<Option<Callable<'p>>> {
-        let cached = self.get_callable(cx, budget, None);
-        if let Some(Callable::Lambda { walk, .. }) = &cached {
-            walk.check()?;
-        }
-        Ok(cached)
-    }
-
     pub(super) fn may_keep(&self) -> bool {
         !matches!(self.1, Retention::PerUse)
     }
@@ -367,12 +351,35 @@ impl<'p> Memo<'p> {
             .map(|c| c.into_callable(owner))
     }
 
+    /// [`Self::get_callable`] for the target of an application, under which TLC leaves a
+    /// constructor unbuilt. TLC evaluates a walked definition again at each use, so a function
+    /// an earlier use built says nothing of this one
+    pub(super) fn target(
+        &self,
+        cx: &Ctx,
+        budget: value::Budget<'_>,
+        owner: &Rc<Frame<'p>>,
+    ) -> Option<Callable<'p>> {
+        let built_apart = matches!(self.1, Retention::Immutable)
+            && matches!(
+                self.0.borrow().as_ref(),
+                Some(Kept {
+                    value: Cached::Built(Value::Fun(..) | Value::Seq(..) | Value::Rec(..)),
+                    ..
+                })
+            );
+        if built_apart {
+            return None;
+        }
+        self.get_callable(cx, budget, Some(owner))
+    }
+
     /// Keeps `v`, computed in `cx`, in place of any value kept before
     pub(super) fn put(&self, cx: &Ctx, v: &Value) {
         if cx.primed || !self.accepts(v) {
             return;
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Val(v.clone(), ValueSource::Unknown)));
+        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::Built(v.clone())));
     }
 
     /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
@@ -399,7 +406,7 @@ impl<'p> Memo<'p> {
         {
             cyclic.borrow_mut().push(Rc::downgrade(o));
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::from_callable(c, owner)));
+        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::from_callable(cx, c, owner)));
     }
 }
 
@@ -456,7 +463,6 @@ mod tests {
                     body: &body,
                     env: Some(outer.clone()),
                     state: EntryState::Use,
-                    walk: Default::default(),
                 },
                 Some(inner),
                 &cyclic,
@@ -471,7 +477,6 @@ mod tests {
                 body: &body,
                 env: Some(inner.clone()),
                 state: EntryState::Use,
-                walk: Default::default(),
             };
 
             memo.put_callable(&Ctx::CONSTANT, &lambda, Some(outer), &cyclic);

@@ -12,7 +12,7 @@ use crate::live::{Plan, Reader};
 use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::startup::ResolvedChecks;
 use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
-use std::ops::Index;
+use std::ops::{Index, IndexMut};
 use std::rc::Rc;
 use warpspec_sema::hir::{Expr, ExprId};
 
@@ -128,6 +128,12 @@ impl<T> Index<usize> for Closures<T> {
 
     fn index(&self, index: usize) -> &T {
         self.slots[index].as_ref().expect("live closure handle")
+    }
+}
+
+impl<T> IndexMut<usize> for Closures<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        self.slots[index].as_mut().expect("live closure handle")
     }
 }
 
@@ -462,6 +468,7 @@ impl Reachable<'_> {
                         self.mark(*handle);
                     }
                 }
+                Cached::Built(v) => self.value(v)?,
                 Cached::Lambda { sets, env, .. } => {
                     self.values(sets)?;
                     if let CachedEnv::Env(e) = env {

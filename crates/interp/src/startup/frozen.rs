@@ -215,10 +215,10 @@ impl<'m, 'p> Freezer<'m, 'p> {
     }
 
     fn value(&mut self, v: &Value) -> Encoded {
-        if v.has_opaque_lazy() {
+        let Some(copy) = self.m.without_closures(v) else {
             self.stays(TransportRefusal::ClosureHandle);
             return None;
-        }
+        };
         if self.m.has_shared_cups() {
             let mut shared = false;
             visit_lazy_values(v, &mut |l| {
@@ -229,7 +229,7 @@ impl<'m, 'p> Freezer<'m, 'p> {
             }
         }
         let s = self.buf.len();
-        encode_value(&mut self.buf, v, self.base_ranked, &mut self.fresh);
+        encode_value(&mut self.buf, &copy, self.base_ranked, &mut self.fresh);
         if self.fresh {
             self.stays(TransportRefusal::UnrankedString);
         }

@@ -6,7 +6,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use warpspec_abi::check_order::{
-    CheckMode, ContinueExitPolicy, ReportRank, later_invariant_error_exit, replay_exit,
+    CheckMode, ContinueExitPolicy, DoNextError, ReportRank, later_invariant_error_exit, replay_exit,
 };
 use warpspec_interp::{ContinueFailure, ContinueKind as K, ContinueRaise};
 
@@ -14,9 +14,10 @@ fn rank(f: &ContinueFailure) -> ReportRank {
     match f.kind {
         K::Invariant(_) => ReportRank::Violation,
         K::InvariantError { .. } => ReportRank::Evaluation,
-        K::NextError { .. } | K::InitError { .. } | K::InitIncomplete { .. } => {
-            ReportRank::Generation
-        }
+        K::NextError { .. }
+        | K::InitError { .. }
+        | K::InitUnrepeated { .. }
+        | K::InitIncomplete { .. } => ReportRank::Generation,
         K::Deadlock => ReportRank::Deadlock,
     }
 }
@@ -43,6 +44,9 @@ pub(super) fn outcome(items: &[ContinueFailure], policy: ContinueExitPolicy) -> 
         K::InitError { message, .. } => {
             O::error(Some(75), format!("Evaluating Init failed: {message}"))
         }
+        K::InitUnrepeated { message } => {
+            O::error(Some(255), format!("Evaluating Init failed: {message}"))
+        }
         K::InitIncomplete { message } => O::error(Some(255), message.clone()),
         K::InvariantError { name, at, message } => O::error(
             match *at {
@@ -58,8 +62,9 @@ pub(super) fn outcome(items: &[ContinueFailure], policy: ContinueExitPolicy) -> 
             cause,
             action,
             message,
+            keep_call_stack,
         } => O::error(
-            replay_exit(cause.raised()),
+            DoNextError::Next.step_exit(CheckMode::Continue, *keep_call_stack, cause.raised()),
             format!(
                 "Evaluating action {} failed: {message}",
                 action.as_deref().unwrap_or("Next")
@@ -73,7 +78,9 @@ fn fields(f: &ContinueFailure) -> (&'static str, Option<&str>) {
     match &f.kind {
         K::Invariant(name) => ("invariant", Some(name)),
         K::InvariantError { name, .. } => ("evaluation", Some(name)),
-        K::InitError { .. } | K::InitIncomplete { .. } => ("init_evaluation", None),
+        K::InitError { .. } | K::InitUnrepeated { .. } | K::InitIncomplete { .. } => {
+            ("init_evaluation", None)
+        }
         K::NextError { action, cause, .. } => (
             match cause {
                 NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
@@ -130,7 +137,10 @@ pub(super) fn json(
         K::Invariant(_) => out["violation"] = json!({"property":name}),
         K::Deadlock => {}
         K::NextError { .. } => out["error"] = next_error(kind, name, message),
-        K::InvariantError { .. } | K::InitError { .. } | K::InitIncomplete { .. } => {
+        K::InvariantError { .. }
+        | K::InitError { .. }
+        | K::InitUnrepeated { .. }
+        | K::InitIncomplete { .. } => {
             out["error"] = json!({"kind":kind,"invariant":name,"message":message,"hint":null});
         }
     }
@@ -140,6 +150,7 @@ pub(super) fn json(
             K::InvariantError { .. }
             | K::NextError { .. }
             | K::InitError { .. }
+            | K::InitUnrepeated { .. }
             | K::InitIncomplete { .. }
             | K::Deadlock => None,
         });
@@ -160,6 +171,7 @@ pub(super) fn json(
         K::Invariant(_)
         | K::InvariantError { .. }
         | K::InitError { .. }
+        | K::InitUnrepeated { .. }
         | K::InitIncomplete { .. } => out["violations"] = list(),
     }
 }
@@ -175,6 +187,7 @@ fn step_error(f: &ContinueFailure) -> Option<(&ContinueFailure, String)> {
         K::Invariant(_)
         | K::InvariantError { .. }
         | K::InitError { .. }
+        | K::InitUnrepeated { .. }
         | K::InitIncomplete { .. }
         | K::Deadlock => None,
     }

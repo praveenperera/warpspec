@@ -1,9 +1,9 @@
 //! Evaluating a function's target or a domain with TLC's KeepLazy, and TLC's lazy values
 
-use std::cell::Cell;
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use warpspec_sema::evaluation::{Constructor, FunctionTarget};
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
 use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
@@ -11,7 +11,7 @@ use warpspec_tlc_value::val::ValueSources;
 use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::eval::context::{Ctx, SnapCtx, SnapSt};
+use crate::eval::context::{Ctx, SnapSt};
 use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
@@ -21,48 +21,6 @@ use crate::eval::node::Branch;
 use crate::eval::recursion::EntryState;
 use crate::fingerprint::State;
 use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
-
-/// Forwarding a lazy argument shares the original partial state, even
-/// through another parameter or an alias selected by an expression.
-#[derive(Clone, Default)]
-pub(super) enum ArgumentWalk {
-    #[default]
-    Independent,
-    Shared(Rc<Cell<Walk>>),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Walk {
-    Ready,
-    Walked,
-}
-
-impl ArgumentWalk {
-    fn share(&mut self) {
-        if matches!(self, Self::Independent) {
-            *self = Self::Shared(Rc::new(Cell::new(Walk::Ready)));
-        }
-    }
-
-    pub(super) fn check(&self) -> R<()> {
-        if let Self::Shared(state) = self
-            && state.get() == Walk::Walked
-        {
-            return Err(Fault::unsupported(
-                "a second application of a function argument walked as an action",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn begin(&self) -> R<()> {
-        self.check()?;
-        if let Self::Shared(state) = self {
-            state.set(Walk::Walked);
-        }
-        Ok(())
-    }
-}
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -75,7 +33,6 @@ pub(super) enum Callable<'p> {
         body: &'p Expr,
         env: Env<'p>,
         state: EntryState,
-        walk: ArgumentWalk,
     },
 }
 
@@ -119,7 +76,7 @@ impl<'p> Machine<'p> {
                     &sets,
                     body,
                     &env,
-                    state.context(cx),
+                    &state.context(cx),
                     FunctionBuild::Construct(self.effects()),
                 ) {
                     Err(f) if f.is_tlc_error() => Err(self.replaces_caught(
@@ -240,7 +197,7 @@ impl<'p> Machine<'p> {
         if self.can_enter_recursive(e, env)
             && let Some(entry) = self.recursive_entry(e, env, cx)?
         {
-            return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
+            return self.eval_entry(entry.body, &entry.env, &entry.state, cx, mode);
         }
         if let Branch::Into { expr, env: inner } = self.branch(e, env, cx)? {
             return self.eval_lazy_mode(expr, inner.as_ref().unwrap_or(env), cx, mode);
@@ -248,10 +205,7 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.function_domains(binds, env, cx)?;
-                let recursive = self
-                    .function_helper(body, env, binds.len())
-                    .is_some_and(|helper| helper.recursive);
-                if Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(mode) {
+                if self.builds_at_once(binds, &sets, body, env, mode) {
                     return self
                         .build_func_cons_eager(
                             binds,
@@ -269,7 +223,6 @@ impl<'p> Machine<'p> {
                     body,
                     env: env.clone(),
                     state: EntryState::Use,
-                    walk: ArgumentWalk::Independent,
                 })
             }
             ExprKind::App(f, args) => {
@@ -299,19 +252,16 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Thunk(x, tenv) => self.eval_lazy_mode(x, tenv, cx, mode),
                     Binding::Arg(x, tenv, memo) => {
-                        if let Some(c) = memo.argument(cx, self.budget())? {
+                        if let Some(c) = memo.get_callable(cx, self.budget(), None) {
                             return Ok(c);
                         }
-                        let mut res = self.eval_lazy_mode(x, tenv, cx, mode)?;
-                        if let Callable::Lambda { walk, .. } = &mut res {
-                            walk.share();
-                        }
+                        let res = self.eval_lazy_mode(x, tenv, cx, mode)?;
                         memo.put_callable(cx, &res, Some(frame), &self.lazy.cyclic_frames);
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
                         let keep = memo.may_keep();
-                        if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
+                        if keep && let Some(c) = memo.target(cx, self.budget(), frame) {
                             return Ok(c);
                         }
                         let fenv = self.let_env(d, *from, frame);
@@ -735,7 +685,14 @@ impl<'p> Machine<'p> {
 
     /// A nested operand needs a value slot even for an unapplied lambda
     pub(super) fn eval_component(&self, x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match self.eval_lazy_mode(x, env, cx, FunctionTarget::KeepLazy)? {
+        let target = self.eval_lazy_mode(x, env, cx, FunctionTarget::KeepLazy)?;
+        self.held_value(target, cx)
+    }
+
+    /// The value of a function evaluated in `cx`. Once it is a value its holders share it, so
+    /// whoever keeps `target` for later uses must keep this in its place
+    pub(super) fn held_value(&self, target: Callable<'p>, cx: &Ctx) -> R<Value> {
+        match target {
             Callable::Val(v, _) => Ok(v),
             Callable::Lambda {
                 binds,
@@ -744,14 +701,7 @@ impl<'p> Machine<'p> {
                 env,
                 state,
                 ..
-            } => self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
-                binds,
-                sets,
-                body,
-                env,
-                ctx: SnapCtx::from_ctx(state.context(cx)),
-                excepts: Vec::new(),
-            })),
+            } => self.hold_lambda(binds, sets, body, env, &state.context(cx)),
         }
     }
 }
@@ -904,7 +854,7 @@ impl<'p> value::LazyEval for Machine<'p> {
         if let Some(graph) = pending.graph() {
             return Ok(graph.clone());
         }
-        if crate::load::diagnostic_has_effects(pending.entry().body, self.prog.hir.ops.defs()) {
+        if self.may_have_effects(pending.entry().body, &pending.entry().env) {
             return Err(Fault::unsupported(
                 "effects while reading a stored function for replay",
             ));
@@ -926,8 +876,8 @@ impl<'p> value::LazyEval for Machine<'p> {
         match self.materialize_fun(id) {
             Ok(graph) => Ok(Some(graph)),
             Err(f) if f.is_tlc_error() => {
-                let body = self.lazy.funs.borrow()[id.0 as usize].entry().body;
-                if crate::load::diagnostic_has_effects(body, self.prog.hir.ops.defs()) {
+                let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+                if self.may_have_effects(pending.entry().body, &pending.entry().env) {
                     return Err(Fault::unsupported(
                         "effects while formatting a lazy function",
                     ));
@@ -971,9 +921,106 @@ impl<'p> Machine<'p> {
             .collect()
     }
 
-    /// Records that TLC builds function `id` in only some orders of the variables
-    pub(crate) fn may_stay_unbuilt(&self, id: value::LazyFunId) {
-        self.lazy.funs.borrow()[id.0 as usize].may_stay_unbuilt();
+    /// `v` for a reader that cannot hold this machine's closures: each function TLC could list
+    /// without changing its keys as its graph, and `None` where `v` holds any other closure.
+    /// A graph over a domain TLC has still to reduce loses the distinction between its stored
+    /// keys and that domain. The copy no longer tells whether TLC built the function, so what
+    /// reads it must not ask ([`crate::reach::walks_shared_function`])
+    pub(crate) fn without_closures<'v>(&self, v: &'v Value) -> Option<Cow<'v, Value>> {
+        if !v.has_opaque_lazy() {
+            return Some(Cow::Borrowed(v));
+        }
+        let listable = value::lazy_functions(v).into_iter().all(|id| {
+            let funs = self.lazy.funs.borrow();
+            let pending = &funs[id.0 as usize];
+            pending.entry().sets.iter().all(value::is_reducible) && pending.view().is_ok()
+        });
+        let copy = listable
+            .then(|| v.graph_copy(self.budget()).ok())
+            .flatten()?;
+        (!copy.has_opaque_lazy()).then_some(Cow::Owned(copy))
+    }
+
+    /// The functions in the values startup keeps, which every evaluation of their definitions
+    /// shares
+    pub(crate) fn startup_functions(&self) -> Vec<value::LazyFunId> {
+        let caches = self.prog.caches.iter();
+        caches
+            .filter_map(|cache| cache.memo.borrow().value().map(value::lazy_functions))
+            .flatten()
+            .collect()
+    }
+
+    /// Whether what startup keeps of the definition at index `op` is a recursive function its
+    /// saved domain makes again
+    pub(crate) fn holds_lambda_alone(&self, op: usize) -> bool {
+        let cache = &self.prog.caches[op];
+        cache
+            .rec_dom
+            .borrow()
+            .value()
+            .is_some_and(|sets| sets.iter().all(value::is_reducible))
+    }
+
+    /// Converts function `id` as TLC does when it writes a queued state
+    pub(crate) fn convert_queued(&self, id: value::LazyFunId) -> R<()> {
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        if pending.graph().is_some() {
+            return Ok(());
+        }
+        if self.may_have_effects(pending.entry().body, &pending.entry().env) {
+            return Err(Fault::unsupported(
+                "effects of a stored function TLC builds as its state queue writes it to disk",
+            ));
+        }
+        self.materialize_fun(id).map(drop).map_err(|f| match f {
+            f if f.is_tlc_error() => Fault::unsupported(
+                "a stored function that fails as TLC's state queue writes it to disk",
+            ),
+            f => f,
+        })
+    }
+
+    /// Converts function `id` as TLC does where it prints the value holding it, which leaves a
+    /// failing one as it is
+    pub(crate) fn convert_printed(&self, id: value::LazyFunId) -> R<()> {
+        let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
+        if pending.graph().is_none()
+            && self.may_have_effects(pending.entry().body, &pending.entry().env)
+        {
+            return Err(Fault::unsupported(
+                "effects of a stored function TLC builds as it prints a trace",
+            ));
+        }
+        Value::LazyFun(id).convert_shown(self.budget()).map(drop)
+    }
+
+    /// Records that TLC may have converted function `id` or be about to
+    pub(crate) fn leave_undecided(&self, id: value::LazyFunId, why: value::Undecided) {
+        self.lazy.funs.borrow()[id.0 as usize].leave_undecided(why);
+    }
+
+    /// How many functions have been converted in place, each for every state and definition
+    /// that shares it
+    pub(crate) fn functions_converted(&self) -> u64 {
+        self.lazy.converted.get()
+    }
+
+    /// Leaves function `id`, which the search converted to compare a state, as TLC holds it
+    /// where its own comparison never came to the function
+    pub(crate) fn leave_unconverted(&self, id: value::LazyFunId) -> R<()> {
+        let mut funs = self.lazy.funs.borrow_mut();
+        let function = &mut funs[id.0 as usize];
+        if self.may_have_effects(function.entry().body, &function.entry().env) {
+            return Err(Fault::unsupported(
+                "effects of a stored function SYMMETRY compares no part of",
+            ));
+        }
+        if function.graph().is_some() {
+            function.leave_unconverted();
+            self.lazy.converted.set(self.lazy.converted.get() - 1);
+        }
+        Ok(())
     }
 
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
@@ -998,6 +1045,7 @@ impl<'p> Machine<'p> {
         } else {
             Conversion::WholeOnly(built.clone())
         })?;
+        self.lazy.converted.set(self.lazy.converted.get() + 1);
         Ok(built)
     }
 

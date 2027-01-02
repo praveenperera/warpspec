@@ -7,7 +7,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprKind, LocalSlot, OpDef, OpId};
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::eval::context::Ctx;
+use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::env::{Binding, Env, Frame, lookup};
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
@@ -15,20 +15,41 @@ use crate::value::{self, Value};
 
 /// The state a function's entries read. TLC's `FcnLambdaValue` keeps the states it was built
 /// on, so where it was built, and not where it is applied, settles what its body reads
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) enum EntryState {
     /// The state of the use, which evaluates the constructor anew
     Use,
     /// No state: TLC keeps the function from startup, unbuilt on its empty state
     Startup,
+    /// The states of the evaluation that built it, which a later use may have assigned more of
+    Captured(Rc<SnapCtx>),
 }
 
 impl EntryState {
     /// The context an entry is evaluated in where the function is used in `cx`
-    pub(super) fn context<'a>(self, cx: &'a Ctx<'a>) -> &'a Ctx<'a> {
+    pub(super) fn context<'a>(&'a self, cx: &Ctx<'a>) -> Ctx<'a> {
         match self {
-            Self::Use => cx,
-            Self::Startup => &Ctx::CONSTANT,
+            Self::Use => *cx,
+            Self::Startup => Ctx::CONSTANT,
+            Self::Captured(built) => built.as_ctx(),
+        }
+    }
+
+    /// The state of a function evaluated in `cx` whose maker keeps it for later uses
+    pub(super) fn kept_from(&self, cx: &Ctx) -> Self {
+        match self {
+            Self::Use if cx.may_be_assigned_more() => {
+                Self::Captured(Rc::new(SnapCtx::from_ctx(cx)))
+            }
+            state => state.clone(),
+        }
+    }
+
+    /// The state of a function an entry of this one gave, whose own `state` is that entry's
+    pub(super) fn of_result(&self, state: Self) -> Self {
+        match state {
+            Self::Use => self.clone(),
+            own => own,
         }
     }
 }

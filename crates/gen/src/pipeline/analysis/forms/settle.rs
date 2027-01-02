@@ -77,6 +77,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.receiver(e, frames, next);
         }
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
+        let tuple_values = self.asked == Asked::TupleValues;
         let enum_sets = self.asked == Asked::EnumSets;
         let non_interval = self.asked == Asked::NonInterval;
         match &e.kind {
@@ -116,13 +117,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Unknown => false,
                 // startup keeps the value alone, not how TLC holds a sequence or interval in it
                 Origin::Functionless => true,
-                Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
+                Origin::Settled => {
+                    !(built || tuples || tuple_values || listed || enum_sets || non_interval)
+                }
                 Origin::Constant(props) => match self.asked {
                     Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
                     Asked::Computed | Asked::Keyed => true,
                     // a captured scalar cannot contain a lambda
                     Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
-                    Asked::Tuples => false,
+                    Asked::Tuples | Asked::TupleValues => false,
                     Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
                     Asked::NonInterval => props.non_interval,
@@ -168,7 +171,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }) && all(xs)
             }
             ExprKind::Tuple(xs) => !listed && all(xs),
-            ExprKind::Record(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
+            ExprKind::Record(fs) => {
+                !matches!(self.asked, Asked::Listed | Asked::TupleValues)
+                    && fs.iter().all(|(_, x)| of(x))
+            }
             // TLC lists none of these when it builds one
             ExprKind::Product(xs) => match self.asked {
                 // each of a part's repeats is walked with every member of the others
@@ -196,6 +202,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 | Asked::WholeKey
                 | Asked::Listed
                 | Asked::Records
+                | Asked::TupleValues
                 | Asked::EnumSets => false,
             },
             ExprKind::Choose(b, _) => self.settled_parts(&b.set, frames, next),
@@ -242,7 +249,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         matches!(binds.as_slice(), [b] if !b.tuple && b.n == 1 && computed(b))
                     }
                     Asked::Tuples => binds.len() > 1 || self.no_sequence(&binds[0].set),
-                    Asked::Records => false,
+                    Asked::Records | Asked::TupleValues => false,
                     Asked::Listed => {
                         self.func_cons_builds(e, binds, frames, next)
                             && (binds.len() > 1
@@ -315,7 +322,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                     }
                 }
                 B::Head | B::Tail | B::Append | B::Concat | B::SubSeq => !listed && all(args),
-                B::ColonGt | B::AtAt => !tuples && self.asked != Asked::Records && all(args),
+                B::ColonGt | B::AtAt => {
+                    !(tuples || tuple_values) && self.asked != Asked::Records && all(args)
+                }
                 B::Domain if counted => of(&args[0]),
                 B::Domain if self.asked == Asked::EmptyReduced => false,
                 B::Domain => {
@@ -325,12 +334,13 @@ impl<'a, 'v> Forms<'a, 'v> {
                     } else if built || listed || non_interval {
                         of(&args[0])
                     } else {
-                        !tuples && self.settled_as(Asked::Keyed, &args[0], frames, next)
+                        !(tuples || tuple_values)
+                            && self.settled_as(Asked::Keyed, &args[0], frames, next)
                     }
                 }
                 // SetToBag lists the members of its set as the domain, with a count of 1
                 B::BagMethod(BagCheck::Set) => match self.asked {
-                    Asked::Records => false,
+                    Asked::Records | Asked::TupleValues => false,
                     Asked::Graph | Asked::WholeKey => true,
                     Asked::Tuples => self.no_sequence(&args[0]) && of(&args[0]),
                     Asked::Unique
@@ -363,7 +373,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                         || self.enumerates_sets(&args[0], frames, next))
                         && of(&args[0])
                 }
-                B::Permutations if self.asked == Asked::Records => false,
+                B::Permutations if tuple_values || self.asked == Asked::Records => false,
                 B::Permutations if non_interval || listed || enum_sets => args
                     .first()
                     .is_some_and(|x| self.is_empty_enum(x, frames, next)),
@@ -453,7 +463,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::Graph | Asked::WholeKey => return true,
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
-                    Asked::Records => false,
+                    Asked::Records | Asked::TupleValues => false,
                     Asked::NonInterval => {
                         matches!(
                             self.class(d, frames, next),
@@ -463,7 +473,10 @@ impl<'a> Forms<'a, '_> {
                 };
                 keys && of(r)
             }
-            ExprKind::RecordSet(fs) => self.asked != Asked::Listed && fs.iter().all(|(_, x)| of(x)),
+            ExprKind::RecordSet(fs) => {
+                !matches!(self.asked, Asked::Listed | Asked::TupleValues)
+                    && fs.iter().all(|(_, x)| of(x))
+            }
             ExprKind::Product(xs) => {
                 !matches!(self.asked, Asked::Listed | Asked::Records) && xs.iter().all(of)
             }

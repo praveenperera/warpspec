@@ -333,6 +333,7 @@ fn closing_stats(
                     at: ContinueRaise::Kept { .. } | ContinueRaise::Pruned(_),
                     ..
                 }
+                | K::InitUnrepeated { .. }
                 | K::NextError { .. }
                 | K::Deadlock => InitTotals::SoFar,
             }
@@ -343,7 +344,7 @@ fn closing_stats(
         | Verdict::PropertyViolated { .. }
         | Verdict::InvariantError { .. }
         | Verdict::InitError {
-            at: InitStep::Predicate,
+            at: InitStep::Predicate | InitStep::Unrepeated,
             ..
         }
         | Verdict::NextError { .. }
@@ -574,7 +575,10 @@ fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> 
             O::error(code, message.to_string())
         }
         Verdict::InitError {
-            at: warpspec_interp::InitStep::Incomplete | warpspec_interp::InitStep::Unprintable,
+            at:
+                warpspec_interp::InitStep::Incomplete
+                | warpspec_interp::InitStep::Unprintable
+                | warpspec_interp::InitStep::Unrepeated,
             message,
         } => O::answered(255, AnswerKind::Error, message.to_string()),
         Verdict::InitTemporalError { error, .. } => O::answered(
@@ -996,6 +1000,7 @@ mod tests {
         for (stack, next, action) in [
             (KeepCallStack::Kept, 75, 75),
             (KeepCallStack::Cleared, 255, 13),
+            (KeepCallStack::Unrepeated, 255, 13),
         ] {
             assert_eq!(
                 exit(&Verdict::NextError {

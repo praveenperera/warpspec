@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Temporal};
 use warpspec_tlc_value::RuntimeClass;
 
@@ -171,7 +172,7 @@ impl<'p> Machine<'p> {
         if self.can_enter_recursive(e, env)
             && let Some(entry) = self.recursive_entry(e, env, cx)?
         {
-            return self.eval(entry.body, &entry.env, entry.state.context(cx));
+            return self.eval(entry.body, &entry.env, &entry.state.context(cx));
         }
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.prog.literal(l)),
@@ -377,6 +378,7 @@ impl<'p> Machine<'p> {
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path
                 // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
                 if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
+                    && self.builds_at_once(binds, &sets, body, env, FunctionTarget::Reduce)
                 {
                     return self.build_func_cons_eager(
                         binds,

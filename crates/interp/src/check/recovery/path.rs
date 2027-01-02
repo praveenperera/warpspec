@@ -78,6 +78,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut buf = vec![None; prog.hir.vars.len()];
         let expanded = path.len()
             - usize::from(partial.is_none() && plan.performs(RecoveryPhase::FinalActionRebuild));
+        // TLC goes on from each state as it built it again, which shares no function with the
+        // search but those startup keeps, up to the state expanded last, which it still holds
+        let mut rebuilt = first.0.clone();
         let stored = |step: &Step| {
             step.3
                 .clone()
@@ -115,7 +118,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let mut problem: Option<&'static str> = None;
             let mut found = false;
             let res = {
-                let (problem, found) = (&mut problem, &mut found);
+                let (problem, found, rebuilt) = (&mut problem, &mut found, &mut rebuilt);
                 // TLC's `getInitStates` generates every initial state, fingerprinting none
                 // past the match
                 let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
@@ -130,11 +133,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     if key != want {
                         return Ok(true);
                     }
-                    let effective = norm_t.as_ref().unwrap_or(&t);
-                    if !same_state(effective, want_state)? {
+                    let effective = norm_t.unwrap_or(t);
+                    if !same_state(&effective, want_state)? {
                         *problem = Some("an earlier initial state that fingerprints alike");
                         return Ok(false);
                     }
+                    *rebuilt = effective;
                     *found = true;
                     Ok(true)
                 };
@@ -150,7 +154,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if found {
                 evidence.prefix = StepEvidence::Clean;
                 if let Some(p) = printer.as_deref_mut() {
-                    p.reached(m, 0)?;
+                    p.reached(m, 0, &rebuilt)?;
                 }
             } else {
                 evidence.prefix =
@@ -173,9 +177,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let next = path.get(j + 1);
             let depth = j as u64 + 1;
             // Tool.getState(t, s) compares the held final successor by equality
-            let held = j + 2 > expanded
+            let final_action = j + 2 > expanded;
+            let held = final_action
                 || (j + 2 == expanded
                     && counterexample == Some(tr::CounterexampleRecovery::HeldParent));
+            let from = if final_action { from.clone() } else { rebuilt };
+            rebuilt = next.map_or_else(|| from.clone(), |(to, ..)| to.clone());
             let mut problem = None;
             let want = match next {
                 Some(_) if held => None,
@@ -195,10 +202,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let boundary = Cell::new(None);
             let _level = m.at_level(depth);
             if prog.uses_random_search {
-                m.seed_state_rng(from);
+                m.seed_state_rng(&from);
             }
             let res = {
                 let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
+                let rebuilt = &mut rebuilt;
 
                 let mut emit = |values: &[Option<Value>], act: &crate::action::Act| -> R<bool> {
                     let split = act.split();
@@ -244,7 +252,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         // The collector compares within the action's generation. TLC
                         // compares once the action has finished, so this must be pure.
                         let _deferred = m.defer(Deferral::Verification);
-                        match m.fast_tool(|| compare_held_state(to, &t, m.budget()))? {
+                        let order = &prog.state_order;
+                        match m.fast_tool(|| compare_held_state(to, &t, order, m.budget()))? {
                             HeldComparison::Equal => true,
                             HeldComparison::Different => return Ok(true),
                             HeldComparison::Incomparable => {
@@ -266,7 +275,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         if key != *want {
                             return Ok(true);
                         }
-                        same_state(norm_t.as_ref().unwrap_or(&t), to)?
+                        let effective = norm_t.unwrap_or(t);
+                        let same = same_state(&effective, to)?;
+                        *rebuilt = effective;
+                        same
                     };
                     let named = label
                         .as_ref()
@@ -290,10 +302,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Ok(true)
                 };
                 let mut sink = Sink::Recovery(&boundary, &mut emit);
-                enumerate_named(m, from, &mut buf, &mut sink)
+                enumerate_named(m, &from, &mut buf, &mut sink)
             };
             buf.iter_mut().for_each(|x| *x = None);
-            let final_action = j + 2 > expanded;
             if over_cap {
                 if !final_action || problem.is_some() {
                     return Err(recovery(
@@ -354,7 +365,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             *step = StepEvidence::Clean;
             if let Some(p) = printer.as_deref_mut() {
-                p.reached(m, j + 1)?;
+                p.reached(m, j + 1, &rebuilt)?;
             }
         }
         Ok(evidence)
@@ -367,11 +378,12 @@ enum HeldComparison {
     Incomparable,
 }
 
-/// Tool.getState compares in variable order and skips candidates that raise
-/// TLCRuntimeException during equality.
+/// Tool.getState compares variables in `order`, which SANY's table gives them, and skips
+/// candidates that raise TLCRuntimeException during equality.
 fn compare_held_state(
     held: &List<Value>,
     candidate: &List<Value>,
+    order: &[usize],
     budget: Budget<'_>,
 ) -> R<HeldComparison> {
     if held
@@ -388,7 +400,7 @@ fn compare_held_state(
             },
         );
     }
-    for (held, candidate) in held.iter().zip(candidate.iter()) {
+    for (held, candidate) in order.iter().map(|&var| (&held[var], &candidate[var])) {
         match value::eq(held, candidate, budget) {
             Ok(true) => {}
             Ok(false) => return Ok(HeldComparison::Different),

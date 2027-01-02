@@ -290,6 +290,10 @@ pub enum InitReported {
 pub enum InitStep {
     /// Evaluating the initial predicate, where TLC stops with its totals so far
     Predicate,
+    /// Evaluating the initial predicate, which raised nothing when TLC repeated it: an action in
+    /// it had walked a function TLC held unbuilt, and the first pass built that function. TLC
+    /// exits 255 with the totals of the second pass
+    Unrepeated,
     /// An initial state Init left with a variable unassigned, where TLC exits 255 with code
     /// 2102, the partial state (`null` where unassigned), and no closing totals
     Incomplete,
@@ -366,6 +370,8 @@ pub enum InitDiagnostic {
         diagnostic: EvaluationDiagnostic,
         prints: Vec<Vec<String>>,
     },
+    /// Output of a second pass that raised nothing, which places no error
+    Unrepeated { prints: Vec<Vec<String>> },
 }
 
 /// Whether TLC's report of an error checking an initial state names that state, as

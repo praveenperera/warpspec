@@ -17,7 +17,7 @@ use crate::value::Value;
 use crate::check::judge::Breach;
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::render::Head;
-use crate::check::recovery::replay_stack;
+use crate::check::recovery::settled_stack;
 use crate::check::report::{RecoveredTrace, Trace};
 use crate::check::search::Search;
 use crate::check::verdict::{
@@ -220,7 +220,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         decision: RecoveredTrace,
     ) -> R<(Verdict, Option<Trace>)> {
         // DFID keeps the original error and trace but the replay can change the exit
-        let keep_call_stack = replay_stack(&decision.decided, replay);
+        let keep_call_stack = settled_stack(&decision.decided, &f, replay);
         // a failed rebuild also leaves the original error in place
         let placed = |message| match (&caught, keep_call_stack) {
             (Some(diagnostic), KeepCallStack::Kept) if decision.rebuild_error.is_none() => {

@@ -726,6 +726,11 @@ pub enum ContinueKind {
         message: CheckError,
         totals: InitTotals,
     },
+    /// Init failed on an action through a function TLC held unbuilt, which its second pass
+    /// found built
+    InitUnrepeated {
+        message: CheckError,
+    },
     InitIncomplete {
         message: String,
     },
@@ -733,6 +738,7 @@ pub enum ContinueKind {
         message: CheckError,
         action: Option<String>,
         cause: crate::check::NextCause,
+        keep_call_stack: warpspec_abi::check_order::KeepCallStack,
     },
     Deadlock,
 }
@@ -775,7 +781,9 @@ impl ContinueFailure {
         match self.kind {
             ContinueKind::Invariant(_) => self.depth == 1,
             ContinueKind::InvariantError { at, .. } => matches!(at, ContinueRaise::Initial(_)),
-            ContinueKind::InitError { .. } | ContinueKind::InitIncomplete { .. } => true,
+            ContinueKind::InitError { .. }
+            | ContinueKind::InitUnrepeated { .. }
+            | ContinueKind::InitIncomplete { .. } => true,
             ContinueKind::NextError { .. } | ContinueKind::Deadlock => false,
         }
     }

@@ -238,6 +238,8 @@ pub struct FrozenProgram {
     pub(crate) integers: crate::IntegerPolicy,
     /// The spec's names bound once: variables, operators and the cfg's constants
     pub(crate) hir: ResolvedProgram,
+    /// The state variables in the order TLC's state holds them
+    pub(crate) state_order: Vec<usize>,
     /// The cfg's parts the check evaluates, and TLC's startup order
     pub(crate) plan: CheckPlan,
     /// Which values a machine keeps of each operator, by its id's index

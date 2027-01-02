@@ -50,6 +50,7 @@
 //! }
 //! ```
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -241,37 +242,37 @@ enum Custody {
     /// Marks them absent, as no reader of the store uses their definition
     Withheld,
     /// Cannot be made ([`CompileDecline::OpaqueValue`]): a reader uses the values, and one is a
-    /// closure of this machine. Even a converted lambda stays one, as a graph alone loses the
-    /// distinction between its stored keys and the domain in the compiler's definition
+    /// closure of this machine ([`Machine::without_closures`])
     Declined,
 }
 
 impl Custody {
     /// Values some reader of the store uses
-    fn read<'v>(values: impl IntoIterator<Item = &'v Value>) -> Self {
-        match values.into_iter().any(Value::has_opaque_lazy) {
-            true => Self::Declined,
-            false => Self::Copied,
+    fn read<'v>(m: &Machine<'_>, values: impl IntoIterator<Item = &'v Value>) -> Self {
+        match (values.into_iter()).all(|v| m.without_closures(v).is_some()) {
+            true => Self::Copied,
+            false => Self::Declined,
         }
     }
 }
 
 impl Holding<'_> {
     /// The custody of `values`, kept for the definition `op`
-    fn custody(self, op: usize, values: &[Value]) -> Custody {
+    fn custody(self, m: &Machine<'_>, op: usize, values: &[Value]) -> Custody {
         match self {
-            Self::Reached(reached) if !reached.holds(op) => match Custody::read(values) {
+            Self::Reached(reached) if !reached.holds(op) => match Custody::read(m, values) {
                 Custody::Copied => Custody::Copied,
                 Custody::Withheld | Custody::Declined => Custody::Withheld,
             },
             Self::Compiled(reached) if !reached.holds(op) => Custody::Withheld,
-            Self::All | Self::Reached(_) | Self::Compiled(_) => Custody::read(values),
+            Self::All | Self::Reached(_) | Self::Compiled(_) => Custody::read(m, values),
         }
     }
 
     /// What the store holds of what startup kept for the definition `op`, `copy` making the copy
     fn store<T, U>(
         self,
+        m: &Machine<'_>,
         op: usize,
         kept: &Fold<T>,
         values: impl FnOnce(&T) -> &[Value],
@@ -281,7 +282,7 @@ impl Holding<'_> {
             Fold::Pending => Fold::Pending,
             Fold::Unfolded => Fold::Unfolded,
             Fold::Withheld => Fold::Withheld,
-            Fold::Folded(kept) => match self.custody(op, values(kept)) {
+            Fold::Folded(kept) => match self.custody(m, op, values(kept)) {
                 Custody::Copied => Fold::Folded(copy(kept)),
                 Custody::Withheld => Fold::Withheld,
                 Custody::Declined => return Err(CompileDecline::OpaqueValue),
@@ -317,14 +318,17 @@ impl FrozenSemanticStore {
             hits
         };
         let mut fresh = false;
+        let mut built_early = m.lazy.built_early.get();
         let mut buf = Vec::new();
         let mut encode = |buf: &mut Vec<u8>, v: &Value| -> Range<usize> {
             let s = buf.len();
-            encode_value(buf, v, base_ranked, &mut fresh);
+            let copy = m.without_closures(v);
+            built_early |= matches!(copy, Some(Cow::Owned(_)));
+            encode_value(buf, copy.as_deref().unwrap_or(v), base_ranked, &mut fresh);
             s..buf.len()
         };
         // every reader of the store may read a cfg value or a register
-        let transferable = |v: &Value| match Custody::read([v]) {
+        let transferable = |v: &Value| match Custody::read(m, [v]) {
             Custody::Copied => Ok(()),
             Custody::Withheld | Custody::Declined => Err(CompileDecline::OpaqueValue),
         };
@@ -338,8 +342,12 @@ impl FrozenSemanticStore {
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
-            let memo = op.memo.borrow();
-            memos.push(holding.store(idx, &memo, std::slice::from_ref, |v| {
+            // a thawed machine makes the function again from its domain
+            let memo = match m.holds_lambda_alone(idx) {
+                true => Fold::Pending,
+                false => op.memo.borrow().clone(),
+            };
+            memos.push(holding.store(m, idx, &memo, std::slice::from_ref, |v| {
                 let hits = shared_in(v);
                 if !hits.is_empty() {
                     shared_cups.push(SharedCups {
@@ -353,7 +361,7 @@ impl FrozenSemanticStore {
                 RootEntry::Withheld => FrozenRoot::Withheld,
                 RootEntry::Definition => FrozenRoot::Definition,
                 RootEntry::Function => FrozenRoot::Function,
-                RootEntry::Value(v) => match holding.custody(idx, std::slice::from_ref(v)) {
+                RootEntry::Value(v) => match holding.custody(m, idx, std::slice::from_ref(v)) {
                     Custody::Withheld => FrozenRoot::Withheld,
                     Custody::Declined => return Err(CompileDecline::OpaqueValue),
                     Custody::Copied => {
@@ -378,7 +386,7 @@ impl FrozenSemanticStore {
                 },
             });
             let rec_dom = op.rec_dom.borrow();
-            rec_doms.push(holding.store(idx, &rec_dom, Vec::as_slice, |sets| {
+            rec_doms.push(holding.store(m, idx, &rec_dom, Vec::as_slice, |sets| {
                 let mut ranges = Vec::with_capacity(sets.len());
                 for (bound, v) in sets.iter().enumerate() {
                     let hits = shared_in(v);
@@ -435,7 +443,7 @@ impl FrozenSemanticStore {
             enumerable: m.random.enumerable.get(),
             rereads_written: m.startup.rereads_written.get(),
             environment_loaded: m.io_utils_initialized(),
-            built_early: m.lazy.built_early.get(),
+            built_early,
             had_effects,
         })
     }

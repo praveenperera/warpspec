@@ -30,7 +30,7 @@ use crate::check::Limits;
 use crate::eval::Machine;
 use crate::live::Recorder;
 use crate::load::{Program, PropPart};
-use crate::reach::{Reached, roots_reach, searched_exprs};
+use crate::reach::{Reached, roots_reach, searched_exprs, walks_shared_function};
 use crate::value::{Value, holds_unsorted};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind};
 
@@ -64,6 +64,11 @@ pub(crate) fn can_parallelize(
     // TLC sorts such a constant in place where the search first reads its order, and every
     // later state meets it sorted
     if prog.consts.iter().any(holds_unsorted) {
+        return false;
+    }
+    // a worker holds its own copy of what startup shares, so none knows what another's step or
+    // the coordinator's had TLC build
+    if walks_shared_function(m) {
         return false;
     }
     // the coordinator runs TLC's liveness step on each parent as it commits it, so a step sees

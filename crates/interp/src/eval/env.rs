@@ -5,8 +5,10 @@ use std::rc::Rc;
 use warpspec_sema::hir::{Bind, Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
 use crate::error::{Fault, R};
+use crate::eval::Machine;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::Activation;
+use crate::load::{calls_local, op_effectful, reaches_global_effect};
 use crate::value::{Dom, Value};
 
 /// The frames of local names, innermost first
@@ -85,6 +87,38 @@ pub(crate) enum Closure<'p> {
     Let(&'p LetDef, Rc<Frame<'p>>),
     /// An operator constant no cfg value reaches, which fails only where it is applied
     Undefined,
+}
+
+impl<'p> Machine<'p> {
+    /// Whether evaluating `body` in `env` may have an effect, directly or through any operator
+    /// it can call
+    pub(super) fn may_have_effects(&self, body: &Expr, env: &Env<'p>) -> bool {
+        let effectful =
+            (self.lazy.effectful).get_or_init(|| op_effectful(self.prog.hir.ops.defs()));
+        reaches_global_effect(body, effectful)
+            || calls_local(body) && scope_has_effects(env, effectful)
+    }
+}
+
+/// Whether an operator that `env` defines or holds as an argument may have an effect
+fn scope_has_effects(env: &Env<'_>, effectful: &[bool]) -> bool {
+    let frames = std::iter::successors(env.as_deref(), |frame| frame.next.as_deref());
+    let mut bindings = frames.flat_map(|frame| &frame.slots);
+    bindings.any(|binding| match binding {
+        Binding::Let(def, ..) => reaches_global_effect(&def.body, effectful),
+        Binding::Op(Closure::Global(id)) => effectful[id.index()],
+        Binding::Op(Closure::Lambda(lambda, scope)) => {
+            reaches_global_effect(&lambda.body, effectful) || scope_has_effects(scope, effectful)
+        }
+        Binding::Op(Closure::Let(def, frame)) => {
+            reaches_global_effect(&def.body, effectful)
+                || scope_has_effects(&Some(frame.clone()), effectful)
+        }
+        Binding::Op(Closure::Undefined)
+        | Binding::Val(_)
+        | Binding::Thunk(..)
+        | Binding::Arg(..) => false,
+    })
 }
 
 /// Looks a slot up: its binding and the frame holding it

@@ -185,6 +185,32 @@ pub(crate) fn show_record(
     })
 }
 
+/// `v` as TLC prints it and as JSON. TLC writes a function with a failing entry as its
+/// constructor, which is all either form can give of the value holding it
+fn shown_variable(prog: &Program, b: Budget<'_>, v: &Value) -> R<(String, Json)> {
+    let graph = match v.graph_copy(b) {
+        Ok(graph) => graph,
+        Err(f) if f.is_tlc_error() && !prog.replay_trace => {
+            let text = v.with_print_copy(b, |copy, b| copy.argument_text(b))?;
+            return Ok((text.clone(), Json::String(text)));
+        }
+        Err(f) => {
+            return Err(Fault::unsupported(format!(
+                "printing a stored function whose conversion fails: {f}"
+            )));
+        }
+    };
+    if graph.has_opaque_lazy() {
+        return Err(Fault::unsupported(
+            "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+        ));
+    }
+    if prog.replay_trace {
+        crate::value::check_replay_text(&graph)?;
+    }
+    Ok((shown_value(prog, &graph), graph.to_json()))
+}
+
 fn render<'a, 'v>(
     prog: &Program,
     b: Budget<'_>,
@@ -197,23 +223,7 @@ fn render<'a, 'v>(
     let mut fields = fields.peekable();
     while let Some((name, value)) = fields.next() {
         let (shown, json) = match value {
-            Some(v) => {
-                let graph = v.graph_copy(b).map_err(|f| {
-                    Fault::unsupported(format!(
-                        "printing a stored function whose conversion fails: {f}"
-                    ))
-                })?;
-                let v = &graph;
-                if v.has_opaque_lazy() {
-                    return Err(Fault::unsupported(
-                        "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
-                    ));
-                }
-                if prog.replay_trace {
-                    crate::value::check_replay_text(v)?;
-                }
-                (shown_value(prog, v), v.to_json())
-            }
+            Some(v) => shown_variable(prog, b, v)?,
             None => ("null".into(), Json::Null),
         };
         if let Some(template) = template {

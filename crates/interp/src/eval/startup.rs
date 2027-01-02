@@ -42,16 +42,24 @@ impl<'p> Machine<'p> {
                     .push((l.clone(), op.name.clone()));
             }
         }
-        // the saved domain also owns the lambda. A bare copy of the bounds would
-        // forget a conversion between a comparison and a later DOMAIN or EXCEPT
-        if !sets.iter().all(value::is_reducible)
-            && let ExprKind::FuncCons(binds, body) = &op.body.kind
-        {
-            let function = self.build_func_cons(binds, &sets, body, &None, &Ctx::CONSTANT)?;
-            *cache.memo.borrow_mut() = Fold::Folded(function);
+        if !sets.iter().all(value::is_reducible) {
+            self.share_recursive(id, sets.clone())?;
         }
         *cache.rec_dom.borrow_mut() = Fold::Folded(sets);
         Ok(())
+    }
+
+    /// The function of the recursive definition `id` on the domain startup kept, which every
+    /// use of the definition shares: a bare copy of the bounds would forget that one use had
+    /// TLC build it
+    pub(super) fn share_recursive(&self, id: OpId, sets: Vec<Value>) -> R<Value> {
+        let op = &self.prog.hir.ops[id];
+        let ExprKind::FuncCons(binds, body) = &op.body.kind else {
+            return Err(Fault::unsupported("recursive definition without a domain"));
+        };
+        let function = self.hold_lambda(binds, sets, body, None, &Ctx::CONSTANT)?;
+        *self.prog.cache(id).memo.borrow_mut() = Fold::Folded(function.clone());
+        Ok(function)
     }
 
     /// Whether TLC has come to the step of startup that computes `id`. One a cfg substitution

@@ -307,6 +307,8 @@ enum Asked {
     Listed,
     /// As for listed domains, but every function is a record and requires string keys
     Records,
+    /// Every function in it is a `TupleValue`, which takes integer keys alone
+    TupleValues,
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set), regardless of
     /// tuples or functions inside
     EnumSets,
@@ -329,6 +331,7 @@ pub(crate) struct VarForms<T = Holders> {
     tuples: T,
     listed: T,
     records: T,
+    tuple_values: T,
     enum_sets: T,
     non_interval: T,
 }
@@ -347,6 +350,7 @@ impl<T> VarForms<T> {
             tuples: f(Asked::Tuples),
             listed: f(Asked::Listed),
             records: f(Asked::Records),
+            tuple_values: f(Asked::TupleValues),
             enum_sets: f(Asked::EnumSets),
             non_interval: f(Asked::NonInterval),
         }
@@ -365,6 +369,7 @@ impl<T> VarForms<T> {
             Asked::Tuples => &self.tuples,
             Asked::Listed => &self.listed,
             Asked::Records => &self.records,
+            Asked::TupleValues => &self.tuple_values,
             Asked::EnumSets => &self.enum_sets,
             Asked::NonInterval => &self.non_interval,
         }

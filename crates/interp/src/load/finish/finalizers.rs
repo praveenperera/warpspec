@@ -18,6 +18,7 @@ use super::super::program::{
 };
 use super::super::{L, Loader, bindings, sites, unsupported};
 use super::schedule::Scheduled;
+use crate::check::Stop;
 use crate::constraints::WrittenConstraints;
 use crate::eval::OpCache;
 use crate::reach::roots_reach;
@@ -328,8 +329,21 @@ impl Scheduled<'_> {
         let detached_evals = cache_plan
             .iter()
             .any(|plan| plan.context != ContextUse::Unread);
+        let state_order = bindings
+            .plan
+            .modules()
+            .variables()
+            .iter()
+            .filter_map(|name| var_names.iter().position(|own| own == name))
+            .collect::<Vec<_>>();
+        if state_order.len() != var_names.len() {
+            return Err(Stop::Fault(
+                "the root module's variables differ from the program's".into(),
+            ));
+        }
         let frozen = FrozenProgram {
             module_name,
+            state_order,
             cache_plan,
             detached_evals,
             action_source,

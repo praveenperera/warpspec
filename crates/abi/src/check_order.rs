@@ -646,7 +646,9 @@ impl DoNextError {
             return None;
         }
         match (mode.replay_rule(), stack) {
-            (ReplayRule::Override { .. }, KeepCallStack::Cleared) => Some(self.recorded_exit(kind)),
+            (ReplayRule::Override { .. }, KeepCallStack::Cleared | KeepCallStack::Unrepeated) => {
+                Some(self.recorded_exit(kind))
+            }
             (ReplayRule::Override { .. }, KeepCallStack::Kept) => match kind {
                 RaisedKind::Undefined => Some(75),
                 RaisedKind::Assert
@@ -660,7 +662,11 @@ impl DoNextError {
             (ReplayRule::Off, KeepCallStack::Kept | KeepCallStack::Cleared) => {
                 Some(self.step_code())
             }
-            (ReplayRule::Recorded, KeepCallStack::Kept | KeepCallStack::Cleared)
+            (
+                ReplayRule::Recorded,
+                KeepCallStack::Kept | KeepCallStack::Cleared | KeepCallStack::Unrepeated,
+            )
+            | (ReplayRule::Off, KeepCallStack::Unrepeated)
             | (ReplayRule::Off | ReplayRule::Override { .. }, KeepCallStack::Recorded(_)) => None,
         }
     }
@@ -762,6 +768,9 @@ pub enum KeepCallStack {
     Kept,
     /// The liveness step on the state raised an error, so TLC replays nothing
     Cleared,
+    /// TLC replayed the state and nothing raised, as the step had walked a function TLC held
+    /// unbuilt, and reporting the error built it
+    Unrepeated,
     /// DFID clears the error latch, so its next iteration can record a different failure
     Recorded(ReplayOutcome),
 }

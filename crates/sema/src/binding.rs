@@ -626,6 +626,8 @@ pub struct LoadedModules {
     modules: Vec<SanyModule>,
     /// Which of them is the root
     root: usize,
+    /// The root's variables in the order TLC's state holds them (`getVariableDecls`)
+    variables: Vec<String>,
     scopes: HashMap<String, HashMap<String, SanySymbol>>,
     /// Every declaration any scope selects, by its identity
     decls: HashMap<DeclKey, SanySymbol>,
@@ -674,6 +676,7 @@ impl LoadedModules {
                     .collect(),
             })
             .collect();
+        let variables = root.variables().into_iter().map(|v| v.name).collect();
         let root = modules
             .iter()
             .position(|m| m.name == root.name())
@@ -707,9 +710,16 @@ impl LoadedModules {
         Ok(LoadedModules {
             modules,
             root,
+            variables,
             scopes,
             decls,
         })
+    }
+
+    /// The root's variables in the order TLC's state holds them, which its SYMMETRY compares
+    /// them in
+    pub fn variables(&self) -> &[String] {
+        &self.variables
     }
 
     /// Module order used for substitutions and definition visits, including implicit modules

@@ -30,6 +30,8 @@ pub(in crate::check) struct Diagnostic<'a> {
     pub(in crate::check) failure: &'a VerifiedFailure,
     pub(in crate::check) decision: &'a tr::DecidedRecovery,
     pub(in crate::check) stack: Replay,
+    /// How many functions the search had converted before it expanded the state
+    pub(in crate::check) converted: u64,
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -48,6 +50,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             failure,
             decision,
             stack,
+            converted,
         } = diagnostic;
         let tr::StackReplay::Actions(origin) = decision.stack_replay(replay_stack(decision, stack))
         else {
@@ -65,10 +68,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | Failure::InitPropertyError { .. }
             | Failure::Liveness { .. } => None,
         };
-        if let Some(kind) = expected
-            && !matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind)
-        {
-            return Err(recovery("a different failure during the call-stack replay"));
+        if let Some(kind) = expected {
+            let repeats = matches!(met, Replay::Raised { kind: Some(k), .. } if k == kind);
+            // the step may have walked a function that the replay finds built
+            let built = met == Replay::Quiet && self.m.functions_converted() != converted;
+            if !repeats && !built {
+                return Err(recovery("a different failure during the call-stack replay"));
+            }
         }
         if matches!(
             origin,
@@ -98,12 +104,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         failure: &VerifiedFailure,
         counts: ReplayCounts,
     ) -> R<(Replay, Option<EvaluationDiagnostic>)> {
-        // TLC prints an initial parent itself, which converts its functions before the replay
-        if depth == 1 {
-            for v in s.iter() {
-                v.convert_shown(self.m.budget())?;
-            }
-        }
+        self.convert_successor(failure)?;
         let m = self.m;
         let replay = || self.expand_again(i, s, depth, buf, failure, counts);
         m.output.prints.within(PrintPhase::Replay, replay)
@@ -323,6 +324,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let decision = self.recover(RecoverFrom::Continued(&passed, step))?;
                         let mut trace = self.render(&steps, Head::Violated(&name))?;
                         trace.recovery = Some(decision);
+                        self.convert_successor(&passed)?;
                         if let Some(cont) = &mut self.cont {
                             cont.diagnostic(name, trace);
                         }

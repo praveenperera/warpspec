@@ -232,6 +232,7 @@ impl<'a> Scan<'a, '_> {
                 Asked::NonInterval,
                 Asked::Listed,
                 Asked::Records,
+                Asked::TupleValues,
                 Asked::Keyed,
                 Asked::Built,
                 Asked::Graph,
@@ -305,6 +306,7 @@ impl<'a> Scan<'a, '_> {
             Asked::Tuples => &mut all.tuples,
             Asked::Listed => &mut all.listed,
             Asked::Records => &mut all.records,
+            Asked::TupleValues => &mut all.tuple_values,
             Asked::EnumSets => &mut all.enum_sets,
             Asked::NonInterval => &mut all.non_interval,
         };

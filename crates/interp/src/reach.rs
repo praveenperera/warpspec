@@ -104,6 +104,68 @@ pub(crate) fn roots_reach<'p>(
     Reached(vec![false; ops.len()]).walk(ops, roots, |_| None, test)
 }
 
+/// Whether an action can enter a function that startup shares between its uses, where whether
+/// TLC built it yet depends on the steps before. Only then does the search need TLC's own order
+pub(crate) fn walks_shared_function(m: &Machine<'_>) -> bool {
+    let ops = m.prog.hir.ops.defs();
+    let reached = Reached::by_search(m);
+    let bodies = (0..ops.len()).filter(|&i| reached.holds(i));
+    let searched = || searched_exprs(m).chain(bodies.clone().map(|i| &ops[i].body));
+    let shares = bodies.clone().any(|i| {
+        let held = m.prog.caches[i].memo.borrow();
+        held.value().is_some_and(Value::has_opaque_lazy)
+    }) || searched().any(|e| reads_recursive_function(ops, e));
+    shares && searched().any(|e| applies_as_action(ops, e, &mut vec![false; ops.len()]))
+}
+
+/// Whether `e` reads a recursive function definition other than to apply it or take its domain
+fn reads_recursive_function(ops: &[OpDef], e: &Expr) -> bool {
+    let whole = |e: &Expr| matches!(&e.kind, ExprKind::Call(id, args) if args.is_empty() && ops[id.index()].rec_fn);
+    let parts = match &e.kind {
+        _ if whole(e) => return true,
+        ExprKind::App(f, args) if whole(f) => &args[..],
+        ExprKind::Builtin(BuiltinId::Domain, args) if args.iter().all(whole) => &[],
+        _ => {
+            let mut found = false;
+            e.each_child(&mut |child| found = found || reads_recursive_function(ops, child));
+            return found;
+        }
+    };
+    parts.iter().any(|e| reads_recursive_function(ops, e))
+}
+
+/// Whether walking `e` as an action can reach an application, `seen` the definitions entered
+fn applies_as_action(ops: &[OpDef], e: &Expr, seen: &mut [bool]) -> bool {
+    use ExprKind::*;
+    let entered = |id: OpId, seen: &mut [bool]| {
+        !std::mem::replace(&mut seen[id.index()], true)
+            && applies_as_action(ops, &ops[id.index()].body, seen)
+    };
+    match &e.kind {
+        App(..) => true,
+        Call(id, _) | OpRef(id) if entered(*id, seen) => true,
+        Lambda(l) => applies_as_action(ops, &l.body, seen),
+        Let(g, body) => {
+            g.defs.iter().any(|d| applies_as_action(ops, &d.body, seen))
+                || applies_as_action(ops, body, seen)
+        }
+        If(_, yes, no) => [yes, no]
+            .into_iter()
+            .any(|e| applies_as_action(ops, e, seen)),
+        Case(arms, other) => (arms.iter().map(|(_, e)| e).chain(other.as_deref()))
+            .any(|e| applies_as_action(ops, e, seen)),
+        And(xs) | Or(xs) | Call(_, xs) | CallLocal(_, xs) => {
+            xs.iter().any(|e| applies_as_action(ops, e, seen))
+        }
+        Compose(a, b) => [a, b].into_iter().any(|e| applies_as_action(ops, e, seen)),
+        Quant(_, _, e) | Label(e) | SquareAct(e, _) | AngleAct(e, _) => {
+            applies_as_action(ops, e, seen)
+        }
+        // an ENABLED walks its action wherever it stands
+        _ => mentions(e, |e| matches!(e.kind, Enabled(_))),
+    }
+}
+
 /// Whether a search can observe the TLC runtime, including through a property.
 pub(crate) fn observes_runtime(m: &Machine<'_>) -> bool {
     roots_reach(

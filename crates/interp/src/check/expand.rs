@@ -159,6 +159,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let plan = self.evidence.row_plan();
         let parent_start = self.nodes.len();
         let s = self.nodes[i as usize].state.clone();
+        self.dequeued()?;
+        let converted = self.m.functions_converted();
         if let Some(g) = &mut self.graph {
             g.expand();
         }
@@ -272,11 +274,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     failure: &broken,
                     decision: &decision.decided,
                     stack: replay,
+                    converted,
                 },
             )?;
             if self.cont.is_some() {
-                let (Verdict::NextError { message, .. }, trace) =
-                    self.failed_after(broken, replay, decision)?
+                let (
+                    Verdict::NextError {
+                        message,
+                        keep_call_stack,
+                        ..
+                    },
+                    trace,
+                ) = self.failed_after(broken, replay, decision)?
                 else {
                     return Err(mismatch());
                 };
@@ -306,6 +315,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         message,
                         action: f.action.map(|a| a.to_string()),
                         cause,
+                        keep_call_stack,
                     },
                     level,
                     (depth, at as u64, count),
@@ -340,6 +350,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     failure: &f,
                     decision: &decision.decided,
                     stack,
+                    converted,
                 },
             )?;
             // `-continue` exits for an invariant's error on a kept successor with the class it
@@ -388,7 +399,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let action = broken.action.as_ref().map(|a| a.to_string());
                 let cause = broken.cause;
                 let message = broken.message.clone();
-                let (_, trace) = self.failed_after(f, replay, decision)?;
+                let (
+                    Verdict::NextError {
+                        keep_call_stack, ..
+                    },
+                    trace,
+                ) = self.failed_after(f, replay, decision)?
+                else {
+                    return Err(mismatch());
+                };
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
                 let mut cont = self.cont.take().expect("checked Some");
@@ -397,6 +416,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         action,
                         cause,
                         message,
+                        keep_call_stack,
                     },
                     depth + 1,
                     (depth, at as u64, count),
@@ -644,6 +664,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     match admitted {
                         Admitted::New(id) => {
                             next_level.push_within_capacity(id);
+                            self.enqueued(id)?;
                             if let Some(g) = &mut self.graph {
                                 let new = crate::diag::Went::New(&self.nodes[id as usize].state);
                                 g.step(self.m, s, act, new)?;
@@ -752,6 +773,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                                 let decision = self.recover(RecoverFrom::Continued(&f, passed))?;
                                 let mut trace = self.render(&steps, Head::Violated(&name))?;
                                 trace.recovery = Some(decision);
+                                self.convert_successor(&f)?;
                                 let display = self.take_display();
                                 if let Some(cont) = &mut self.cont {
                                     cont.record(

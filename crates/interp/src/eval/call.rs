@@ -9,12 +9,12 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Closure, Env, lookup, push};
-use crate::eval::function::{Applying, Constructor};
+use crate::eval::function::{Applying, Constructor, LazyFunEntry};
 use crate::eval::lazy::Callable;
 use crate::eval::memo::Memo;
 use crate::eval::recursion::{EntryState, RecursiveFunction};
 use crate::eval::state_memo::Memoized;
-use crate::value::{FunctionView, Value};
+use crate::value::{ActionForm, Value};
 
 /// The refusal of an undefined operator passed to an operator TLC computes in Java: the JVM
 /// fails to cast it to a value before the method runs, applied or not
@@ -37,19 +37,10 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                match memo.argument(cx, self.budget())? {
+                match memo.get_callable(cx, self.budget(), None) {
                     Some(Callable::Val(v, _)) => return Ok(v),
-                    Some(Callable::Lambda {
-                        binds,
-                        sets,
-                        body,
-                        env: lenv,
-                        state,
-                        ..
-                    }) => {
-                        let v =
-                            self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
-                        self.lazy.built_early.set(true);
+                    Some(lambda) => {
+                        let v = self.held_value(lambda, cx)?;
                         memo.put(cx, &v);
                         return Ok(v);
                     }
@@ -67,20 +58,8 @@ impl<'p> Machine<'p> {
                 if keep {
                     match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),
-                        Some(Callable::Lambda {
-                            binds,
-                            sets,
-                            body,
-                            env: lenv,
-                            state,
-                            ..
-                        }) => {
-                            let v =
-                                self.build_func_cons(binds, &sets, body, &lenv, state.context(cx))?;
-                            // TLC evaluates one an action walks again, under the control of this use
-                            if from.in_tlc_context() {
-                                self.lazy.built_early.set(true);
-                            }
+                        Some(lambda) => {
+                            let v = self.held_value(lambda, cx)?;
                             memo.put(cx, &v);
                             return Ok(v);
                         }
@@ -129,7 +108,6 @@ impl<'p> Machine<'p> {
                     body,
                     env: None,
                     state,
-                    walk: Default::default(),
                 });
             }
             let body_mode = if op.rec_fn {
@@ -170,7 +148,7 @@ impl<'p> Machine<'p> {
         }
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
-            return self.eval_entry(entry.body, &entry.env, entry.state, cx, mode);
+            return self.eval_entry(entry.body, &entry.env, &entry.state, cx, mode);
         }
         let slots = self.global_args(id, args, env, cx)?;
         let fenv = push(&None, slots);
@@ -228,13 +206,13 @@ impl<'p> Machine<'p> {
         &self,
         body: &'p Expr,
         env: &Env<'p>,
-        state: EntryState,
+        state: &EntryState,
         cx: &Ctx,
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
-        let mut result = self.eval_lazy_mode(body, env, state.context(cx), mode)?;
-        if let (EntryState::Startup, Callable::Lambda { state: kept, .. }) = (state, &mut result) {
-            *kept = EntryState::Startup;
+        let mut result = self.eval_lazy_mode(body, env, &state.context(cx), mode)?;
+        if let Callable::Lambda { state: own, .. } = &mut result {
+            *own = state.of_result(own.clone());
         }
         Ok(result)
     }
@@ -325,19 +303,20 @@ impl<'p> Machine<'p> {
         };
         let key = self.function_key(args, env, cx)?;
         let use_cx = cx;
-        let cx = state.context(cx);
+        let cx = &state.context(cx);
         let _domain = self.early_domain(body, &sets);
         let of = Constructor {
             binds,
             sets: &sets,
             body,
+            env: &fenv,
         };
-        let (key, inner) = self.bind_lambda_key(of, &fenv, &key, Applying::Value, || {
+        let (key, inner) = self.bind_lambda_key(of, &key, Applying::Value, || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
         if let Some(mode) = result_mode {
-            self.eval_entry(body, &inner, state, use_cx, mode)
+            self.eval_entry(body, &inner, &state, use_cx, mode)
         } else {
             self.eval(body, &inner, cx)
                 .map(|v| Callable::Val(v, ValueSource::Unknown))
@@ -416,7 +395,12 @@ impl<'p> Machine<'p> {
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
-                return self.build_func_cons(binds, &sets, body, &None, state.context(cx));
+                return match state {
+                    EntryState::Startup => self.share_recursive(id, sets),
+                    EntryState::Use | EntryState::Captured(_) => {
+                        self.build_func_cons(binds, &sets, body, &None, cx)
+                    }
+                };
             }
             // what TLC's context decides differs between uses, so no value is kept
             let frames = self.definition_env(id, env);
@@ -446,7 +430,7 @@ impl<'p> Machine<'p> {
         }
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
-            return self.eval(entry.body, &entry.env, entry.state.context(cx));
+            return self.eval(entry.body, &entry.env, &entry.state.context(cx));
         }
         let slots = self.global_args(id, args, env, cx)?;
         let fenv = push(&None, slots);
@@ -568,30 +552,14 @@ impl<'p> Machine<'p> {
             FunctionTarget::Reduce => self.eval_lazy_mode(f, env, cx, control)?,
             FunctionTarget::KeepLazy => self.eval_target(f, env, cx)?,
         };
+        let mut updated = None;
         let target = if let Callable::Val(Value::LazyFun(id), source) = target {
-            if self.prog.plan.view.is_none() && self.prog.plan.symmetry.is_none() {
-                return Err(Fault::unsupported(
-                    "an action through a stored unbuilt function",
-                ));
-            }
             let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
-            match pending.view()? {
-                FunctionView::Graph(_)
-                    if pending.built_by_order() && !is_one_step(pending.entry().body) =>
-                {
-                    return Err(Fault::unsupported(
-                        "an action through a stored function beside a permuted variable, where \
-                         whether TLC built it depends on SANY's internal variable order",
-                    ));
-                }
-                FunctionView::Graph(_) => Callable::Val(Value::LazyFun(id), source),
-                FunctionView::Lambda(entry) => {
-                    // TLC walks the underlying body of an unconverted function.
-                    // Its value application and action walk disagree about pending EXCEPTs.
+            match pending.action_form(|entry| self.entries_step_once(entry))? {
+                ActionForm::Tested => Callable::Val(Value::LazyFun(id), source),
+                ActionForm::Walked(entry) => {
                     if !entry.excepts.is_empty() {
-                        return Err(Fault::unsupported(
-                            "an action through a stored unbuilt function with pending EXCEPT updates",
-                        ));
+                        updated = Some((id, entry.excepts.clone()));
                     }
                     Callable::Lambda {
                         binds: entry.binds,
@@ -599,7 +567,6 @@ impl<'p> Machine<'p> {
                         body: entry.body,
                         env: entry.env.clone(),
                         state: EntryState::Use,
-                        walk: Default::default(),
                     }
                 }
             }
@@ -613,7 +580,6 @@ impl<'p> Machine<'p> {
             env: fenv,
             // an action walks the entry on the step being built, not on the function's state
             state: _,
-            walk,
         } = target
         else {
             if matches!(
@@ -631,31 +597,64 @@ impl<'p> Machine<'p> {
             };
             return Ok(ActionApplication::Value(v));
         };
-        walk.begin()?;
         let arg = self.function_key(args, env, cx)?;
         let of = Constructor {
             binds,
             sets: &sets,
             body,
+            env: &fenv,
         };
-        let (arg, out) = self.bind_lambda_key(of, &fenv, &arg, Applying::Action(f), || {
+        let (arg, out) = self.bind_lambda_key(of, &arg, Applying::Action(f), || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
+        // TLC walks the body even where an update replaced the entry, which drops the update
+        if let Some((id, excepts)) = updated
+            && self.updates_entry(&excepts, &arg)?
+        {
+            return self
+                .lazy_fun_apply(id, &arg, cx.control)
+                .map(ActionApplication::Value);
+        }
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
     }
+
+    /// Whether an action through any entry of `function` takes one step where the entry is true
+    fn entries_step_once(&self, function: &LazyFunEntry<'p>) -> bool {
+        let LazyFunEntry {
+            binds, body, env, ..
+        } = function;
+        let Some(helper) = self.function_helper(body, env, binds.len()) else {
+            return is_one_step(body, &|_| false);
+        };
+        let itself = |call: &Expr| match (&call.kind, &body.kind) {
+            (ExprKind::Call(called, _), ExprKind::Call(own, _)) => called == own,
+            // one frame holds the entry's parameters, and the next the LET defining it
+            (ExprKind::CallLocal(called, _), ExprKind::CallLocal(own, _)) => {
+                called.depth == 1 && called.idx == own.idx
+            }
+            _ => false,
+        };
+        (helper.body.function_result()).is_some_and(|entry| is_one_step(entry, &itself))
+    }
 }
 
-/// Whether an action through `e` takes one step where `e` is true, as testing its value does
-fn is_one_step(e: &Expr) -> bool {
+/// Whether an action through `e` takes one step where `e` is true, as testing its value does.
+/// `itself` tells a call of the function whose entry `e` is
+fn is_one_step(e: &Expr, itself: &dyn Fn(&Expr) -> bool) -> bool {
     use ExprKind::*;
+    let one = |e: &Expr| is_one_step(e, itself);
     match &e.kind {
         Lit(_) | Const(_) | Var(_) => true,
         Not(_) | Neq(..) | NotIn(..) => true,
         Eq(left, _) | In(left, _) => !may_name_primed(left),
-        And(parts) => parts.iter().all(is_one_step),
-        Label(inner) => is_one_step(inner),
-        _ => false,
+        And(parts) => parts.iter().all(one),
+        Label(inner) => one(inner),
+        If(_, then, other) => one(then) && one(other),
+        Case(arms, other) => {
+            arms.iter().all(|(_, arm)| one(arm)) && other.as_deref().is_none_or(one)
+        }
+        _ => itself(e),
     }
 }
 

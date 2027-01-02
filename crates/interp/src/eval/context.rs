@@ -147,6 +147,14 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Whether the states read here leave a variable a later conjunct may assign
+    pub(super) fn may_be_assigned_more(&self) -> bool {
+        [self.cur, self.next].into_iter().any(|st| match st {
+            St::None | St::Full(_) => false,
+            St::Partial(slots) => slots.iter().any(Option::is_none),
+        })
+    }
+
     /// The context of `e'` evaluated in this one: the next state read as the current one
     pub fn primed(&self) -> Ctx<'a> {
         Ctx {

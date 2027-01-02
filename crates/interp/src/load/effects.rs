@@ -84,18 +84,20 @@ fn direct_effect(e: &Expr) -> bool {
     }
 }
 
-/// Includes effects reached through operators when TLC prints a rejected function
-pub(crate) fn diagnostic_has_effects(e: &Expr, ops: &[OpDef]) -> bool {
-    reaches_effect(e, &op_effectful(ops))
-}
-
 fn reaches_effect(e: &Expr, effectful: &[bool]) -> bool {
     // A local call is conservative at the substitution site only.
-    mentions(e, |node| {
-        direct_effect(node)
-            || matches!(node.kind, ExprKind::CallLocal(..))
-            || callee(node).is_some_and(|id| effectful.get(id.index()) == Some(&true))
-    })
+    calls_local(e) || reaches_global_effect(e, effectful)
+}
+
+/// Whether `e` calls an operator its scope defines or passes it
+pub(crate) fn calls_local(e: &Expr) -> bool {
+    mentions(e, |node| matches!(node.kind, ExprKind::CallLocal(..)))
+}
+
+/// Whether `e` has an effect itself or through an operator of a module, by what
+/// [`op_effectful`] found, which says nothing of the operators of its scope ([`calls_local`])
+pub(crate) fn reaches_global_effect(e: &Expr, effectful: &[bool]) -> bool {
+    reaches_expr(e, effectful, direct_effect)
 }
 
 /// Only nullary substitutions share a LET cache. Refuse a cached substitution that
@@ -121,7 +123,7 @@ pub(super) fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
 /// variables those states assign: an effect (`Print`, `TLCSet`, a Java operator that is not
 /// pure), `TLCGet`, `RandomElement` or `JavaTime`, directly or through an operator they
 /// call or pass on
-pub(super) fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
+pub(crate) fn op_effectful(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching_expr(ops, direct_effect)
 }
 

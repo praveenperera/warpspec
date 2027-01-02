@@ -256,6 +256,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // an error evaluating a temporal PROPERTY's tableau state predicate during Init
         // (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
         let mut live_init_err = None;
+        let converted = m.functions_converted();
         // DFID finishes Init before the first constraint or invariant can fail
         let initial = if batch {
             let mut all = dfid::Batch::default();
@@ -269,7 +270,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             );
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
-                return self.failed_generation(f.fault, &mut level).map(T::from);
+                return self
+                    .failed_generation(f.fault, converted, &mut level)
+                    .map(T::from);
             }
             let all = all.states();
             self.stats.generated(all.len() as u64);
@@ -421,7 +424,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     )));
                 }
                 fault if fault.is_tlc_error() => {
-                    return self.failed_generation(fault, &mut level).map(T::from);
+                    return self
+                        .failed_generation(fault, converted, &mut level)
+                        .map(T::from);
                 }
                 u => return Err(u),
             },
@@ -578,6 +583,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 };
                 level.push_within_capacity(id);
+                self.enqueued(id)?;
                 if let Some(g) = &mut self.live {
                     let _level = self.m.at_level(1);
                     let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
@@ -622,7 +628,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         let passed = self.evidence.violation(k, &name)?;
                         let f = Failure::Invariant(k, at.clone(), Breach::False);
                         let decision = self.recover(RecoverFrom::Continued(&f, passed))?;
-                        let mut trace = self.render(&self.path(&at), Head::Violated(&name))?;
+                        let path = self.path(&at);
+                        let mut trace = self.render(&path, Head::Violated(&name))?;
                         trace.recovery = Some(decision);
                         let display = self.take_display();
                         if let Some(cont) = &mut self.cont {
@@ -675,15 +682,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         })))
     }
 
-    /// TLC repeats a failed generation before inspecting any state from a failed batch
+    /// TLC repeats a failed generation before inspecting any state from a failed batch, over
+    /// the functions converted past the first `converted`
     fn failed_generation(
         &mut self,
         fault: Fault,
+        converted: u64,
         level: &mut BudgetedVec<u32>,
     ) -> R<(Verdict, Option<Trace>)> {
         E::initial_raised(self, &fault)?;
         let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
-        let result = self.initial_error(InitReplay::Evaluation(fault), level)?;
+        let result = self.initial_error(InitReplay::Evaluation { fault, converted }, level)?;
         self.initial_result(result, &InitialContext::Predicate)
     }
 
@@ -698,7 +707,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let result = self.replay_init(cause, level)?;
         let closed = match &result.0 {
             Verdict::InitError { at, .. } => match at {
-                InitStep::Predicate | InitStep::State(_) => true,
+                InitStep::Predicate | InitStep::Unrepeated | InitStep::State(_) => true,
                 InitStep::Incomplete | InitStep::Unprintable => false,
             },
             Verdict::InvariantError { at, .. } => match at {
@@ -770,6 +779,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 ContinueKind::InitError {
                     message: message.clone(),
                     totals: InitTotals::SoFar,
+                },
+                0,
+                message,
+            ),
+            Verdict::InitError {
+                message,
+                at: InitStep::Unrepeated,
+            } if !cont.is_empty() => (
+                ContinueKind::InitUnrepeated {
+                    message: message.clone(),
                 },
                 0,
                 message,
