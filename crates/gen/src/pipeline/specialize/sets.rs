@@ -590,13 +590,7 @@ impl<'a> Spec<'a> {
             return f(self);
         }
         self.open();
-        let unlisted = self.raising == Raising::Unlisted;
-        let r = self
-            .raising(Raising::Unordered, f)
-            .map_err(|halt| match halt {
-                Halt::Decline(d) if unlisted => Halt::Decline(d.in_unlisted()),
-                halt => halt,
-            });
+        let r = self.raising(Raising::Unordered, f);
         let stmts = self.close();
         let v = r?;
         if stmts_need_runtime(&stmts) {

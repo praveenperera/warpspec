@@ -338,17 +338,6 @@ impl Decline {
         Self { scope, reason }
     }
 
-    /// The decline in a set TLC keeps as written: it may never list the set, so the order of the
-    /// members is not what the answer depends on
-    pub fn in_unlisted(mut self) -> Self {
-        if let Scope::Path { reason, .. } = &mut self.scope
-            && *reason == TrapReason::SetOrder
-        {
-            *reason = TrapReason::MixedKinds;
-        }
-        self
-    }
-
     /// A decline no trap can stand in for
     pub fn check(reason: DeclineReason) -> Self {
         Self {

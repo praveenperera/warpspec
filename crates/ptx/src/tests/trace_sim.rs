@@ -1439,7 +1439,7 @@ fn trace_kernels_preserve_lazy_union_repeats_order_and_filter_witness() {
 }
 
 /// pruned_cup: from x = 0 (word 0), `Left` (slot 0) and `Right` (slot 1) contain the mixed-kind
-/// lazy intersection `(SUBSET {0}) \cap ({0} \X {0})`, which lowers as `Trap(MixedKinds)` with
+/// lazy intersection `(SUBSET {0}) \cap ({0} \X {0})`, which lowers as `Trap(SetOrder)` with
 /// `NO_SITE` so the host hands off to the interpreter rather than emulating TLC's lazy-set heap
 /// history; `Kept` (slot 2) still emits x = 2 (word 2)
 #[test]
@@ -1464,7 +1464,7 @@ fn trace_kernels_trap_mixed_kind_lazy_unions() {
     for slot in [0, 1] {
         assert_eq!(
             fault_code(&p, &it, &[0], slot),
-            FaultKind::Trap(TrapReason::MixedKinds).to_code(),
+            FaultKind::Trap(TrapReason::SetOrder).to_code(),
             "slot {slot}"
         );
     }

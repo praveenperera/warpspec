@@ -205,17 +205,13 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
         .bits()
         .expect("u32");
     assert_eq!(n, 3);
-    let mixed_kinds = Outcome::Failed {
-        fault: FaultKind::Trap(TrapReason::MixedKinds).to_code(),
+    let unordered = Outcome::Failed {
+        fault: FaultKind::Trap(TrapReason::SetOrder).to_code(),
         site: NO_SITE,
     };
     assert_eq!(
         cap.builds,
-        [
-            (0, 1, mixed_kinds),
-            (1, 1, mixed_kinds),
-            (2, 1, Outcome::Kept)
-        ]
+        [(0, 1, unordered), (1, 1, unordered), (2, 1, Outcome::Kept)]
     );
     assert_eq!(cap.kept, [2]);
 
