@@ -358,7 +358,10 @@ fn error(v: &Verdict, message: &str) -> Value {
                 NextCause::Module | NextCause::ConstraintModule(_)
                     if matches!(
                         message,
-                        CheckError::Raised(TlcError::Arithmetic(ArithmeticFault::InvalidPower, _))
+                        CheckError::Raised(TlcError::Arithmetic(
+                            ArithmeticFault::NegativeExponent | ArithmeticFault::ZeroPower,
+                            _
+                        ))
                     ) =>
                 {
                     e["site"] = json!("next");

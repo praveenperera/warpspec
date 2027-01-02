@@ -1021,11 +1021,12 @@ const ERR_SOURCED: u8 = 2;
 const ERR_UNDEFINED: u8 = 3;
 const ERR_MODULE: u8 = 4;
 const ERR_DIVISION_BY_ZERO: u8 = 5;
-const ERR_POWER: u8 = 6;
+const ERR_ZERO_POWER: u8 = 6;
 const ERR_MODULO: u8 = 7;
 const ERR_OVERFLOW: u8 = 8;
 const ERR_ASSERT: u8 = 9;
 const ERR_EMPTY_SEQUENCE: u8 = 10;
+const ERR_NEGATIVE_EXPONENT: u8 = 11;
 
 /// Appends the wire form of `order`, which [`decode_order`] reads back as the same order: a
 /// written list keeps whether TLC has normalized it, though not which other holders share
@@ -1099,7 +1100,8 @@ pub fn encode_tlc_error(err: &TlcError, out: &mut Vec<u8>) {
         TlcError::Arithmetic(op, m) => (
             match op {
                 ArithmeticFault::DivisionByZero => ERR_DIVISION_BY_ZERO,
-                ArithmeticFault::InvalidPower => ERR_POWER,
+                ArithmeticFault::NegativeExponent => ERR_NEGATIVE_EXPONENT,
+                ArithmeticFault::ZeroPower => ERR_ZERO_POWER,
                 ArithmeticFault::InvalidModulo => ERR_MODULO,
             },
             m,
@@ -1127,7 +1129,8 @@ pub fn decode_tlc_error(input: &mut &[u8]) -> R<TlcError> {
         ERR_UNDEFINED => TlcError::Undefined(msg),
         ERR_MODULE => TlcError::Module(msg),
         ERR_DIVISION_BY_ZERO => TlcError::Arithmetic(ArithmeticFault::DivisionByZero, msg),
-        ERR_POWER => TlcError::Arithmetic(ArithmeticFault::InvalidPower, msg),
+        ERR_NEGATIVE_EXPONENT => TlcError::Arithmetic(ArithmeticFault::NegativeExponent, msg),
+        ERR_ZERO_POWER => TlcError::Arithmetic(ArithmeticFault::ZeroPower, msg),
         ERR_MODULO => TlcError::Arithmetic(ArithmeticFault::InvalidModulo, msg),
         ERR_EMPTY_SEQUENCE => TlcError::EmptySequence(msg),
         ERR_OVERFLOW => TlcError::Overflow(msg),
@@ -1360,7 +1363,8 @@ mod tests {
         Normalizer::permanent().normalize(&normalized).unwrap();
         let arithmetic = [
             ArithmeticFault::DivisionByZero,
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::NegativeExponent,
+            ArithmeticFault::ZeroPower,
             ArithmeticFault::InvalidModulo,
         ];
         let mut orders = vec![

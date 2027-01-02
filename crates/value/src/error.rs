@@ -234,8 +234,11 @@ impl TlcError {
         Some(match self {
             Self::Assert(_) => 2132,
             Self::Arithmetic(ArithmeticFault::DivisionByZero, _) => 2179,
-            Self::Arithmetic(ArithmeticFault::InvalidModulo, _) => 2169,
-            Self::Arithmetic(ArithmeticFault::InvalidPower, _) => 2180,
+            Self::Arithmetic(
+                ArithmeticFault::InvalidModulo | ArithmeticFault::NegativeExponent,
+                _,
+            ) => 2169,
+            Self::Arithmetic(ArithmeticFault::ZeroPower, _) => 2180,
             Self::EmptySequence(_) => 2184,
             Self::Overflow(_) => 2178,
             Self::Undefined(_) => 2280,
@@ -469,7 +472,7 @@ impl Fault {
             Self::Arithmetic(ArithmeticFault::DivisionByZero, m) if m == DIVISION_BY_ZERO => {
                 Exact(DIVISION_BY_ZERO)
             }
-            Self::Arithmetic(ArithmeticFault::InvalidPower, m) if m == ZERO_POWER_ZERO => {
+            Self::Arithmetic(ArithmeticFault::ZeroPower, m) if m == ZERO_POWER_ZERO => {
                 Exact(ZERO_POWER_ZERO)
             }
             _ => Diagnostic,
@@ -568,8 +571,10 @@ pub enum ArithmeticFault {
     DivisionByZero,
     /// Nonpositive modulo divisor
     InvalidModulo,
-    /// Negative exponent or zero raised to zero
-    InvalidPower,
+    /// Negative exponent
+    NegativeExponent,
+    /// Zero raised to zero
+    ZeroPower,
 }
 
 impl fmt::Display for TlcError {

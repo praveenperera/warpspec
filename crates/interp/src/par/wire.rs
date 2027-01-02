@@ -1597,7 +1597,8 @@ mod tests {
         for op in [
             ArithmeticFault::DivisionByZero,
             ArithmeticFault::InvalidModulo,
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::NegativeExponent,
+            ArithmeticFault::ZeroPower,
         ] {
             let err = TlcError::Arithmetic(op, "failure".into());
             let value = Value::Lazy(LazySet::new(Lazy::FailedFilter(
