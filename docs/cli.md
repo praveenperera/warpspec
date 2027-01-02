@@ -315,7 +315,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--simulate`, `--generate` | Sample behaviors instead of exploring all states. Use `--num-traces N` (alias `--traces`, default 10000), `--depth N` (default 100, `-1` for no bound), `--seed N` and `--aril N` (default 0). With a seed, `--replay N` selects one behavior by its zero-based number. See [simulation and replay](#simulation-and-replay). |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states (at least 2), as TLC's `-dfid` does (CPU) |
 | `--continue` | Keep searching past violations, then report each failure with a shortest trace, as TLC's `-continue` does (CPU) |
-| `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search without runtime effects on a timer and on Ctrl-C or SIGTERM (exit 3). Use `--checkpoint-interval N` for a minimum of N seconds between saves (default 300, zero saves every level). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. |
+| `--checkpoint DIR`, `--recover DIR` | Save a compiled CPU safety search on a timer and on Ctrl-C or SIGTERM (exit 3). Use `--checkpoint-interval N` for a minimum of N seconds between saves (default 300, zero saves every level). Resume with either CPU compiler. Keep the complete directory, including `arena.bin` when present. A paused check prints none of the lines its search made; the check that resumes it prints them all. |
 | `--slots N`, `--compact BUCKETS` | Limit the visited table to N discoveries, or use a compact set of 64-byte buckets. With both options, N limits discoveries per level, or per expanded state when `--spill` is given too. Without `--compact`, a check of an initial-state or `[][A]_v` property ignores `--slots` |
 | `--fp128` | Keep both fingerprint words, including when the index spills. Incompatible with `--compact`, `--no-dense-bitmap`, `--simulate` and `--generate` |
 | `--no-dense-bitmap` | Use a narrow fingerprint table even when a bitmap can represent every packed state. Incompatible with `--compact` |
@@ -421,7 +421,7 @@ The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` an
 - TLC would print an initial state that failed to evaluate
 - it is combined with `-continue`, `-dfid`, `-simulate`, `-generate` or `-dump`, or with both `-difftrace` and an `ALIAS`
 
-For a compiled breadth-first safety search without runtime effects, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` with a positive interval to change the directory from `states`. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
+For a compiled breadth-first safety search, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` with a positive interval to change the directory from `states`. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
 
 `-depth N` and `-aril N` apply only to `-simulate` and `-generate`. Both `-lncheck final` and `-lncheck seqfinal` check liveness at the end. WarpSpec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
 
