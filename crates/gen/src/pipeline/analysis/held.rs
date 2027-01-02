@@ -1,4 +1,4 @@
-//! What TLC holds of a function it computes at startup, at each operation that can tell
+//! What TLC holds of a function that startup or a LET keeps, at each operation that can tell
 //!
 //! TLC keeps `[x \in S |-> e]` unbuilt over a set it does not list, until an operation reads
 //! the whole function. From then on every holder of it reads its graph. Three operations tell
@@ -7,20 +7,25 @@
 //! listed keys of the graph. Every other operation gives the same answer, so none asks here.
 //!
 //! The syntax settles the form in two cases. Where no expression of the check hands the whole
-//! function to an operation that reads it, TLC never builds it: [`KeptFunctions`] tells that of
-//! a definition. Where TLC evaluates such an operation on every path to this one, it has:
-//! [`HeldFunctions`] tells that of an operation. Anything else is [`Held::Either`], never a
-//! guess
+//! function to an operation that reads it, TLC never builds it. Where TLC evaluates such an
+//! operation on every path to this one, it has, and where it evaluates none before this one in
+//! a LET, it has not: [`order`] tells that of an operation. Anything else is [`Held::Either`],
+//! never a guess
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+mod order;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpId};
+use std::collections::{HashMap, HashSet};
+
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpId};
+use warpspec_sema::names::Named;
 use warpspec_sema::startup::CompilerInput;
-use warpspec_sema::whole::WholeReads;
+use warpspec_sema::whole::{Reading, WholeReads};
 use warpspec_value::canon::{AdmissionError, Decline, LazyState};
 
-use super::callgraph::{CallGraph, kept};
+use self::order::{Built, Owner};
+use super::callgraph::CallGraph;
 use super::forms::{FormScope, SetClass, constructed_unbuilt};
+use super::recursion::RecursionPlans;
 
 /// The form in which an operation finds a function
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +55,6 @@ enum Made {
     FirstUse,
 }
 
-type Owners = BTreeSet<OpId>;
-
 /// The functions the check's definitions hold that startup did not list, with those some
 /// operation may build. The syntax alone tells, whatever form a bound has
 pub(crate) struct KeptFunctions {
@@ -68,12 +71,10 @@ pub(crate) struct HeldFunctions {
 }
 
 /// What the forms of the bounds and the order of evaluation tell of the kept functions
-#[derive(Default)]
 pub(super) struct Points {
     /// Those left to their first use that TLC then constructs without computing an entry
     unbuilt: HashSet<OpId>,
-    /// Those TLC has built wherever it evaluates the application, `EXCEPT` or `DOMAIN`
-    built_before: HashMap<ExprId, Owners>,
+    built: Built,
 }
 
 impl HeldFunctions {
@@ -93,10 +94,8 @@ impl HeldFunctions {
                 false => Held::Either,
             };
         };
-        let built = || {
-            at.and_then(|at| self.points.built_before.get(&at))
-                .is_some_and(|owners| owners.contains(&f.owner))
-        };
+        let built =
+            || at.is_some_and(|at| self.points.built.before(at, Owner::Definition(f.owner)));
         match self.kept.throughout(f) {
             Throughout::Built => Held::Built,
             Throughout::Unbuilt => Held::Unbuilt,
@@ -104,6 +103,23 @@ impl HeldFunctions {
             Throughout::Unread | Throughout::Read if built() => Held::Built,
             Throughout::Unread | Throughout::Read => Held::Either,
         }
+    }
+
+    /// What TLC holds of the function of the LET definition `name` at the operation `at`, where
+    /// it keeps the definition's value for every use
+    pub(crate) fn local(&self, name: Named, at: ExprId) -> Held {
+        if self.points.built.before(at, Owner::Local(name)) {
+            Held::Built
+        } else if self.points.built.unread(at, name) {
+            Held::Unbuilt
+        } else {
+            Held::Either
+        }
+    }
+
+    /// How much of a function the constructor `id` gives some operation of the check may read
+    pub(crate) fn reading(&self, id: ExprId) -> Reading {
+        self.kept.read_whole.constructor(id)
     }
 }
 
@@ -126,13 +142,10 @@ impl KeptFunctions {
             .filter(|(_, op)| op.startup.keeps_domain())
             .map(|(id, _)| id)
             .collect();
-        let read_whole = match functions.is_empty() && recursive.is_empty() {
-            true => WholeReads::default(),
-            false => WholeReads::of(ops, input.plan, |op| match functions.get(&op) {
-                Some(f) => Some(f.owner),
-                None => recursive.contains(&op).then_some(op),
-            }),
-        };
+        let read_whole = WholeReads::of(ops, input.plan, |op| match functions.get(&op) {
+            Some(f) => Some(f.owner),
+            None => recursive.contains(&op).then_some(op),
+        });
         recursive.retain(|op| !read_whole.contains(*op));
         Self {
             functions,
@@ -147,10 +160,8 @@ impl KeptFunctions {
         steps: &[&Expr],
         graph: &CallGraph<'_>,
         constants: FormScope<'_>,
+        recursion: &RecursionPlans,
     ) -> Points {
-        if self.functions.is_empty() {
-            return Points::default();
-        }
         let unbuilt = (self.functions.values())
             .filter(|f| matches!(f.made, Made::FirstUse))
             .map(|f| f.owner)
@@ -158,7 +169,7 @@ impl KeptFunctions {
             .collect();
         Points {
             unbuilt,
-            built_before: self.order(input, steps, graph),
+            built: Built::of(self, input, recursion, steps, graph),
         }
     }
 
@@ -200,130 +211,6 @@ impl KeptFunctions {
     /// The function `e` names
     fn named(&self, e: &Expr) -> Option<Function> {
         self.functions.get(&self.definition(e)?).copied()
-    }
-
-    /// Finds what TLC has built before each operation, from the roots down
-    fn order(
-        &self,
-        input: &CompilerInput<'_>,
-        steps: &[&Expr],
-        graph: &CallGraph<'_>,
-    ) -> HashMap<ExprId, Owners> {
-        let initial = self.built_by_init(input);
-        let after_init: HashSet<ExprId> = (steps.iter().map(|e| e.id()))
-            .chain(input.checks.invariants.iter().map(|c| c.expr.id()))
-            .collect();
-        let mut called = HashMap::new();
-        loop {
-            let mut walk = Order {
-                kept: self,
-                input,
-                called: HashMap::new(),
-                before: HashMap::new(),
-            };
-            for root in &graph.roots {
-                match after_init.contains(&root.id()) {
-                    true => walk.walk(root, &initial),
-                    false => walk.walk(root, &Owners::new()),
-                };
-            }
-            for (op, before) in &called {
-                walk.walk(&input.program.ops[*op].body, before);
-            }
-            let Order {
-                called: next,
-                before,
-                ..
-            } = walk;
-            if next == called {
-                return before;
-            }
-            called = next;
-        }
-    }
-
-    /// The functions TLC builds as it fingerprints the first initial state, which it does
-    /// before any action or invariant where no constraint can leave the state out
-    fn built_by_init(&self, input: &CompilerInput<'_>) -> Owners {
-        let plan = input.plan;
-        if !input.checks.constraints.is_empty() || plan.symmetry.is_some() {
-            return Owners::new();
-        }
-        match (&plan.view, &plan.init) {
-            (Some(view), _) => self.parts(input, view),
-            (None, Some(init)) => self.stored(input, init),
-            (None, None) => Owners::new(),
-        }
-    }
-
-    /// The functions in the values the initial predicate `e` gives the variables of every
-    /// state it holds in
-    fn stored(&self, input: &CompilerInput<'_>, e: &Expr) -> Owners {
-        match &e.kind {
-            ExprKind::Label(x) => self.stored(input, x),
-            ExprKind::Call(op, args) if args.is_empty() && !kept(input, *op) => {
-                self.stored(input, &input.program.ops[*op].body)
-            }
-            ExprKind::And(parts) => parts.iter().flat_map(|x| self.stored(input, x)).collect(),
-            ExprKind::Or(arms) => arms
-                .iter()
-                .map(|x| self.stored(input, x))
-                .reduce(|a, b| &a & &b)
-                .unwrap_or_default(),
-            ExprKind::Eq(var, value) if matches!(var.kind, ExprKind::Var(_)) => {
-                self.parts(input, value)
-            }
-            ExprKind::In(var, set) if matches!(var.kind, ExprKind::Var(_)) => match &set.kind {
-                ExprKind::SetEnum(members) => {
-                    let mut each = members
-                        .iter()
-                        .map(|x| self.parts(input, x))
-                        .reduce(|a, b| &a & &b)
-                        .unwrap_or_default();
-                    each.append(&mut self.sorted(members));
-                    each
-                }
-                _ => Owners::new(),
-            },
-            _ => Owners::new(),
-        }
-    }
-
-    /// The functions TLC builds as it sorts a set of two or more `members`. A function compared
-    /// with a tuple or a record stays unbuilt only where it can be read as a tuple
-    fn sorted(&self, members: &[Expr]) -> Owners {
-        let compares = |x: &Expr| {
-            matches!(x.kind, ExprKind::Tuple(_) | ExprKind::Record(_)) || self.named(x).is_some()
-        };
-        match members.len() > 1 && members.iter().all(compares) {
-            true => (members.iter().filter_map(|x| self.named(x)))
-                .filter(|f| f.bounds > 1)
-                .map(|f| f.owner)
-                .collect(),
-            false => Owners::new(),
-        }
-    }
-
-    /// The functions that reading the whole value of `e` builds
-    fn parts(&self, input: &CompilerInput<'_>, e: &Expr) -> Owners {
-        if let Some(f) = self.named(e) {
-            return Owners::from([f.owner]);
-        }
-        let all = |xs: &mut dyn Iterator<Item = &Expr>| {
-            xs.fold(Owners::new(), |mut all, x| {
-                all.append(&mut self.parts(input, x));
-                all
-            })
-        };
-        match &e.kind {
-            ExprKind::Label(x) => self.parts(input, x),
-            ExprKind::Call(op, args) if args.is_empty() && !input.program.ops[*op].constant => {
-                self.parts(input, &input.program.ops[*op].body)
-            }
-            ExprKind::Tuple(xs) | ExprKind::SetEnum(xs) => all(&mut xs.iter()),
-            ExprKind::Record(fields) => all(&mut fields.iter().map(|(_, x)| x)),
-            _ => Owners::new(),
-        }
     }
 }
 
@@ -376,115 +263,5 @@ fn constructed(body: &Expr, op: OpId, earlier: &HashMap<OpId, Function>) -> Opti
             earlier.get(other).map(|f| (f.owner, f.bounds))
         }
         _ => None,
-    }
-}
-
-/// What holds once TLC has evaluated an expression
-struct After {
-    /// Built whatever its value
-    always: Owners,
-    /// Built where its value is TRUE
-    held: Owners,
-}
-
-/// One walk over the search in the order TLC evaluates it. A built function stays built, so
-/// what held before an expression holds in every part of it
-struct Order<'a> {
-    kept: &'a KeptFunctions,
-    input: &'a CompilerInput<'a>,
-    /// What is built before every call of a definition
-    called: HashMap<OpId, Owners>,
-    /// What is built before every visit of an application, `EXCEPT` or `DOMAIN`
-    before: HashMap<ExprId, Owners>,
-}
-
-fn meet<K: std::hash::Hash + Eq>(at: &mut HashMap<K, Owners>, key: K, before: &Owners) {
-    at.entry(key)
-        .and_modify(|seen| *seen = &*seen & before)
-        .or_insert_with(|| before.clone());
-}
-
-impl Order<'_> {
-    fn walk(&mut self, e: &Expr, before: &Owners) -> After {
-        match &e.kind {
-            ExprKind::Label(x) => return self.walk(x, before),
-            ExprKind::And(parts) => {
-                let mut held = before.clone();
-                let mut always = None;
-                for x in parts {
-                    let after = self.walk(x, &held);
-                    always.get_or_insert(after.always);
-                    held = after.held;
-                }
-                return After {
-                    always: always.unwrap_or_else(|| before.clone()),
-                    held,
-                };
-            }
-            ExprKind::If(cond, yes, no) => {
-                let after = self.walk(cond, before);
-                self.walk(yes, &after.held);
-                self.walk(no, &after.always);
-                return After {
-                    held: after.always.clone(),
-                    always: after.always,
-                };
-            }
-            ExprKind::Implies(cond, then) => {
-                let after = self.walk(cond, before);
-                self.walk(then, &after.held);
-                return After {
-                    held: after.always.clone(),
-                    always: after.always,
-                };
-            }
-            ExprKind::Call(op, _) | ExprKind::OpRef(op) if !kept(self.input, *op) => {
-                meet(&mut self.called, *op, before);
-            }
-            ExprKind::App(..) | ExprKind::Except(..) | ExprKind::Builtin(BuiltinId::Domain, _) => {
-                meet(&mut self.before, e.id(), before);
-            }
-            _ => {}
-        }
-        e.each_child(&mut |x| {
-            self.walk(x, before);
-        });
-        let mut after = After {
-            always: before.clone(),
-            held: before.clone(),
-        };
-        self.compared(e, &mut after);
-        after
-    }
-
-    /// Adds what the comparison `e` builds. TLC turns the left side of an equality and the
-    /// member tested against a set of functions into a graph before anything else. An equality
-    /// that holds has read both sides whole, and only a function of one bound can be read as a
-    /// tuple
-    fn compared(&self, e: &Expr, after: &mut After) {
-        let (ExprKind::Eq(a, b) | ExprKind::Neq(a, b) | ExprKind::In(a, b)) = &e.kind else {
-            return;
-        };
-        let left = self.kept.named(a);
-        match &e.kind {
-            ExprKind::In(..) => {
-                if let (Some(f), ExprKind::FuncSet(..)) = (left, &b.kind) {
-                    after.always.insert(f.owner);
-                }
-            }
-            _ => {
-                if let Some(f) = left {
-                    after.always.insert(f.owner);
-                    after.always.extend(self.kept.named(b).map(|f| f.owner));
-                }
-            }
-        }
-        after.held.extend(&after.always);
-        if matches!(e.kind, ExprKind::Eq(..)) {
-            after.held.append(&mut self.kept.parts(self.input, a));
-            after
-                .held
-                .extend(self.kept.named(b).filter(|f| f.bounds > 1).map(|f| f.owner));
-        }
     }
 }

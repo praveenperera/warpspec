@@ -14,13 +14,15 @@ use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId};
+use warpspec_sema::names::Named;
 use warpspec_sema::startup::Definition;
+use warpspec_sema::whole::Reading;
 
 use super::entries::Evaluated;
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
-use super::{Halt, MAX_UNFOLD, R, Spec, St, static_bool, unsupported};
+use super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -38,15 +40,28 @@ pub(super) enum TupleUse {
     Binding(TupleWidth),
 }
 
+/// What keeps the function of a constructor for every use of it
+#[derive(Clone, Copy)]
+enum Holder {
+    /// The definition startup evaluated it for
+    Startup(OpId),
+    /// A LET definition the search evaluates
+    Local(Named),
+    /// An argument, a tuple or a record
+    Other,
+    /// A tuple, record or name that holds the function of a definition startup evaluated
+    Aliased,
+}
+
 /// The constructor a function expression stands for
 pub(super) struct Constructor<'a> {
+    id: ExprId,
     pub binds: &'a [Bind],
     pub body: &'a Expr,
     pub env: Env<'a>,
     /// Whether TLC constructs it where it is applied, so that no earlier use built it
     pub anew: bool,
-    /// The definition startup evaluated it for, where the expression names one
-    kept: Option<OpId>,
+    holder: Holder,
     /// How the definition that holds it recurses
     plan: Option<RecursionPlan>,
     /// A recursive constructor stays lazy independently of its unfolding plan
@@ -54,18 +69,14 @@ pub(super) struct Constructor<'a> {
 }
 
 impl<'a> Constructor<'a> {
-    pub(super) fn fresh_at(&self, expr: &Expr, env: &Env<'a>) -> bool {
-        self.anew
-            || matches!(&expr.kind, ExprKind::Local(slot)
-            if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
-                if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))))
-    }
-
     /// This where a tuple, record or name holds the function for more than one use
     pub(super) fn shared(self) -> Self {
         Self {
             anew: false,
-            kept: None,
+            holder: match self.holder {
+                Holder::Startup(_) | Holder::Aliased => Holder::Aliased,
+                holder @ (Holder::Local(_) | Holder::Other) => holder,
+            },
             ..self
         }
     }
@@ -129,11 +140,52 @@ impl<'a> Spec<'a> {
     }
 
     /// What TLC holds of the function of `c` at the operation `at`
-    pub(super) fn held(&self, c: &Constructor<'a>, at: Option<ExprId>) -> Held {
-        match c.kept {
-            _ if c.anew => Held::Unbuilt,
-            Some(op) => self.facts.held_functions.at(op, at),
-            None => Held::Either,
+    pub(super) fn held(&self, c: &Constructor<'a>, at: Option<ExprId>, st: &St) -> Held {
+        if c.anew {
+            return Held::Unbuilt;
+        }
+        let held = &self.facts.held_functions;
+        let order = match c.holder {
+            Holder::Startup(op) => return held.at(op, at),
+            Holder::Aliased => return Held::Either,
+            Holder::Local(name) => at.map_or(Held::Either, |at| held.local(name, at)),
+            Holder::Other => Held::Either,
+        };
+        // an initial predicate lists the function it applies, and a primed name keeps no value
+        match order {
+            Held::Built
+                if st.mode.keeps_lets() && (!st.mode.steps() || self.built_at_once(c, st)) =>
+            {
+                Held::Built
+            }
+            Held::Unbuilt if st.mode != Mode::Init => Held::Unbuilt,
+            Held::Built | Held::Unbuilt | Held::Either
+                if st.mode != Mode::Init && self.unread(c, st) =>
+            {
+                Held::Unbuilt
+            }
+            Held::Built | Held::Unbuilt | Held::Either => Held::Either,
+        }
+    }
+
+    /// Whether TLC builds the function of `c` where it evaluates it. The second pass over a failed
+    /// step copies any other one before an operation builds it, so a longer key that failed is
+    /// then bound, and only the interpreter counts the states that pass goes on to
+    fn built_at_once(&self, c: &Constructor<'a>, st: &St) -> bool {
+        !c.recursive
+            && (c.binds.iter()).all(|b| self.form(st, &b.set, &c.env).reduces() == Some(true))
+    }
+
+    /// Whether no operation of the check builds the function of `c`
+    fn unread(&self, c: &Constructor<'a>, st: &St) -> bool {
+        match self.facts.held_functions.reading(c.id) {
+            Reading::Applied => true,
+            Reading::Evaluated => {
+                c.recursive
+                    || (c.binds.iter())
+                        .any(|b| self.form(st, &b.set, &c.env).reduces() == Some(false))
+            }
+            Reading::Whole => false,
         }
     }
 
@@ -147,11 +199,12 @@ impl<'a> Spec<'a> {
         let next = depth.checked_sub(1)?;
         if let ExprKind::FuncCons(binds, body) = &f.kind {
             return Some(Constructor {
+                id: f.id(),
                 binds,
                 body,
                 env: env.clone(),
                 anew: true,
-                kept: None,
+                holder: Holder::Other,
                 plan,
                 recursive: self.facts.recursion.recursive_function(f.id()),
             });
@@ -164,23 +217,29 @@ impl<'a> Spec<'a> {
             return self.constructor_at(body, &inner, plan, next);
         }
         if let ExprKind::Local(slot) = &f.kind {
-            let shared = match lookup(env, *slot)? {
+            return match lookup(env, *slot)? {
                 (Bound::Lazy(scoped), _) => {
-                    self.constructor_at(scoped.expr, &scoped.env, None, next)
+                    let c = self.constructor_at(scoped.expr, &scoped.env, None, next)?;
+                    Some(Constructor { anew: false, ..c })
                 }
                 (Bound::Let(def), at)
                     if def.params.is_empty() && !self.facts.effects.at(def.body.id()).any() =>
                 {
                     let plan = self.facts.recursion.local(def);
-                    self.constructor_at(&def.body, &at, plan, next)
+                    let c = self.constructor_at(&def.body, &at, plan, next)?;
+                    let per_use = at.is_some_and(|frame| frame.evaluates_per_use());
+                    // TLC keeps what a name's first use evaluated
+                    Some(match c.anew && !per_use {
+                        true => Constructor {
+                            anew: false,
+                            holder: Holder::Local(Named::result(&def.body)),
+                            ..c
+                        },
+                        false => c,
+                    })
                 }
                 (Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
-            }?;
-            // TLC keeps what a name's first use evaluated
-            return Some(Constructor {
-                anew: false,
-                ..shared
-            });
+            };
         }
         if let ExprKind::Call(op, args) = &f.kind
             && (!args.is_empty() || !kept(self.input, *op))
@@ -197,8 +256,11 @@ impl<'a> Spec<'a> {
             let c = self.constructor_at(body, &outer, plan, next)?;
             // TLC evaluates a constant once, at startup
             let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
-            let kept = args.is_empty().then_some(*op);
-            return Some(Constructor { anew, kept, ..c });
+            let holder = match args.is_empty() && !anew {
+                true => Holder::Startup(*op),
+                false => c.holder,
+            };
+            return Some(Constructor { anew, holder, ..c });
         }
         None
     }
@@ -245,7 +307,7 @@ impl<'a> Spec<'a> {
         } else {
             key.value.into()
         };
-        let held = self.held(&c, id);
+        let held = self.held(&c, id, st);
         let formals = self.formals(c.binds, domains, &key, held, st, id)?;
         if let Some(body) = c.checked_result() {
             return Ok(Entry {

@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 /// Extra local frames around a child, and whether the parent can evaluate it repeatedly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChildScope {
+pub enum ChildScope {
     Once(u32),
     Repeated(u32),
 }
 
 impl ChildScope {
-    pub(crate) fn frames(self) -> u32 {
+    pub fn frames(self) -> u32 {
         match self {
             Self::Once(n) | Self::Repeated(n) => n,
         }
@@ -116,7 +116,7 @@ macro_rules! visit_children {
 }
 
 impl ExprKind {
-    pub(crate) fn scoped_children<'a>(&'a self, mut visit: impl FnMut(&'a Expr, ChildScope)) {
+    pub fn scoped_children<'a>(&'a self, mut visit: impl FnMut(&'a Expr, ChildScope)) {
         visit_children!(self, visit, Some);
     }
 

@@ -48,6 +48,7 @@ pub mod let_instance;
 pub mod level;
 pub mod liveness;
 pub mod messages;
+pub mod names;
 pub mod order;
 pub mod overrides;
 pub mod plan;

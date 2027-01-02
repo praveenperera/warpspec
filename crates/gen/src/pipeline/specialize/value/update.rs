@@ -106,10 +106,10 @@ impl<'a> Spec<'a> {
                     "repeating an effectful lazy domain for EXCEPT",
                 );
             }
-            match self.held(&c, id) {
+            match self.held(&c, id, st) {
                 Held::Built => Receiver::Built,
-                Held::Either if !c.fresh_at(f, env) => Receiver::Either(c),
-                Held::Unbuilt | Held::Either => Receiver::Unbuilt(c),
+                Held::Either => Receiver::Either(c),
+                Held::Unbuilt => Receiver::Unbuilt(c),
             }
         } else {
             Receiver::Value

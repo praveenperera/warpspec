@@ -674,7 +674,8 @@ impl<'a> Infer<'a, '_> {
         if let [b] = binds {
             return Some(self.bind_one(b, key, env, BinderSite::FuncCons(cons_id, 0)));
         }
-        if binds.len() != args {
+        // a tuple of more parts than there are bounds gives the first of them
+        if args != 1 && binds.len() != args {
             return None;
         }
         let mut env = env;

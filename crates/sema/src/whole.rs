@@ -1,68 +1,161 @@
 //! Which functions the expressions of a check hand whole to an operation that may read them
 //!
 //! TLC keeps a function it does not list unbuilt until an operation reads all of it, and from
-//! then on every holder of the function reads its graph. A definition no expression reads whole
-//! therefore stays unbuilt for the whole check, in whatever order TLC evaluates it
+//! then on every holder of the function reads its graph. A function no expression reads whole
+//! therefore stays unbuilt for the whole check, in whatever order TLC evaluates it. A value is
+//! followed from the expression that gives it through names, arguments, tuples and records to
+//! the operation that takes it
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, Name, OpId, Ops, PathEl};
+use crate::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, Name, OpId, Ops, PathEl};
+use crate::names::{Named, Names, Scope};
 use crate::plan::CheckPlan;
-use crate::resolve::frame_reads;
+use crate::resolve::names_old_value;
 
-/// Who takes the value of an expression
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reader {
-    /// An operation that may read all of it
+/// How much of a value the operations that take it read
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reading {
+    /// An application enters one entry of it
+    Applied,
+    /// Its value is taken but not read, which builds a function over sets TLC lists
+    Evaluated,
+    /// An operation may read all of it
     Whole,
-    None,
 }
 
-/// The functions some expression of a check may read whole, by the definition that owns each
+/// A value more than one expression can take
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Place {
+    /// The function a definition owns
+    Definition(OpId),
+    /// The function the constructor gives
+    Constructor(ExprId),
+    /// The value of a local name or the result of an operator
+    Named(Named),
+    /// What the tuple or record of a name holds
+    Within(Named),
+}
+
+/// Who takes a value
+#[derive(Clone, Copy)]
+enum Taker {
+    Operation(Reading),
+    /// Whoever takes the value of this place
+    Place(Place),
+}
+
+/// Who takes the value of an expression, and who takes what a tuple or record of it holds.
+/// Nothing reads more of the value than of what it holds
+#[derive(Clone, Copy)]
+struct Reader {
+    value: Taker,
+    within: Taker,
+}
+
+impl Reader {
+    const WHOLE: Self = Self::operation(Reading::Whole);
+    const EVALUATED: Self = Self::operation(Reading::Evaluated);
+    const APPLIED: Self = Self::operation(Reading::Applied);
+
+    const fn operation(reading: Reading) -> Self {
+        Self {
+            value: Taker::Operation(reading),
+            within: Taker::Operation(reading),
+        }
+    }
+
+    fn name(name: Named) -> Self {
+        Self {
+            value: Taker::Place(Place::Named(name)),
+            within: Taker::Place(Place::Within(name)),
+        }
+    }
+
+    /// The reader of a part of the tuple or record this reads
+    fn part(self) -> Self {
+        Self {
+            value: self.within,
+            within: self.within,
+        }
+    }
+
+    /// The reader of a value this reads one part of
+    fn selecting(self, reading: Reading) -> Self {
+        Self {
+            value: Taker::Operation(reading),
+            within: self.within,
+        }
+    }
+}
+
+/// How much of each function the expressions of a check may read
 #[derive(Debug, Default)]
-pub struct WholeReads(HashSet<OpId>);
+pub struct WholeReads {
+    definitions: HashSet<OpId>,
+    constructors: HashMap<ExprId, Reading>,
+}
 
 impl WholeReads {
     /// Reads every expression of `ops` and `plan`. `owner` gives the definition that owns the
     /// function a definition holds, none where it holds none
     pub fn of(ops: &Ops, plan: &CheckPlan, owner: impl Fn(OpId) -> Option<OpId>) -> Self {
         let mut walk = Walk {
+            ops,
             owner,
-            found: HashSet::new(),
+            readings: HashMap::new(),
+            takes: HashMap::new(),
         };
         for (id, op) in ops.iter() {
             // what reads the value of a definition reads it where the definition is named
-            let result = match (walk.owner)(id) {
-                Some(_) => Reader::None,
-                None => Reader::Whole,
+            if (walk.owner)(id).is_some() && walk.holder(&op.body).is_some() {
+                continue;
+            }
+            let (scope, reader) = match op.params.is_empty() {
+                true => (Scope::default(), Reader::WHOLE),
+                false => (
+                    Scope::default().push(Names::Parameters(&op.body, &op.params)),
+                    Reader::name(Named::result(&op.body)),
+                ),
             };
-            walk.read(&op.body, result);
+            walk.read(&op.body, reader, &scope);
         }
         for e in plan
             .checked_exprs()
             .chain(plan.assumes.iter().map(|(_, e)| e))
         {
-            walk.read(e, Reader::Whole);
+            walk.read(e, Reader::WHOLE, &Scope::default());
         }
         for named in plan.alias.iter().chain(&plan.postconditions) {
-            let owner = named.op().and_then(&walk.owner);
-            walk.found.extend(owner);
+            if let Some(op) = named.op() {
+                walk.operator(op);
+            }
         }
-        Self(walk.found)
+        walk.settle()
     }
 
     /// Whether an expression may read the whole function `owner` owns
     pub fn contains(&self, owner: OpId) -> bool {
-        self.0.contains(&owner)
+        self.definitions.contains(&owner)
+    }
+
+    /// How much of a function the constructor `id` gives some expression may read, all of it for a
+    /// constructor no expression read here holds
+    pub fn constructor(&self, id: ExprId) -> Reading {
+        (self.constructors.get(&id).copied()).unwrap_or(Reading::Whole)
     }
 }
 
-struct Walk<F> {
+struct Walk<'a, F> {
+    ops: &'a Ops,
     owner: F,
-    found: HashSet<OpId>,
+    /// What operations read of each place
+    readings: HashMap<Place, Reading>,
+    /// The places whose value the taker of each place takes
+    takes: HashMap<Place, Vec<Place>>,
 }
 
-impl<F: Fn(OpId) -> Option<OpId>> Walk<F> {
+impl<'a, F: Fn(OpId) -> Option<OpId>> Walk<'a, F> {
     /// The owner of the function `e` names
     fn holder(&self, e: &Expr) -> Option<OpId> {
         match &e.kind {
@@ -72,61 +165,154 @@ impl<F: Fn(OpId) -> Option<OpId>> Walk<F> {
         }
     }
 
-    /// Adds the functions that evaluating `e`, whose value `reader` takes, may build
-    fn read(&mut self, e: &Expr, reader: Reader) {
-        if let Some(owner) = self.holder(e) {
-            if reader == Reader::Whole {
-                self.found.insert(owner);
+    fn taken(&mut self, taker: Taker, place: Place) {
+        match taker {
+            Taker::Operation(reading) => {
+                let seen = self.readings.entry(place).or_insert(reading);
+                *seen = reading.max(*seen);
             }
-            return;
-        }
-        match &e.kind {
-            ExprKind::OpRef(op) => {
-                if let Some(owner) = (self.owner)(*op) {
-                    self.found.insert(owner);
-                }
-            }
-            ExprKind::Label(x) => self.read(x, reader),
-            ExprKind::Let(group, body) => {
-                for def in &group.defs {
-                    self.read(&def.body, Reader::Whole);
-                }
-                self.read(body, reader);
-            }
-            ExprKind::If(cond, yes, no) => {
-                self.read(cond, Reader::Whole);
-                self.read(yes, reader);
-                self.read(no, reader);
-            }
-            ExprKind::Tuple(parts) => parts.iter().for_each(|x| self.read(x, reader)),
-            ExprKind::Record(fields) => fields.iter().for_each(|(_, x)| self.read(x, reader)),
-            ExprKind::Builtin(BuiltinId::Domain, args) => {
-                for x in args {
-                    if self.holder(x).is_none() {
-                        self.read(x, Reader::Whole);
-                    }
-                }
-            }
-            ExprKind::App(f, args) => {
-                args.iter().for_each(|x| self.read(x, Reader::Whole));
-                self.read_applied(f, args, reader);
-            }
-            ExprKind::Field(r, name) => self.read_field(r, name, reader),
-            ExprKind::Except(f, updates) => self.read_updated(f, updates, reader),
-            ExprKind::Quant(_, binds, body) | ExprKind::SetMap(body, binds) => {
-                self.read_bound(binds, body);
-                self.read(body, Reader::Whole);
-            }
-            _ => e.each_child(&mut |x| self.read(x, Reader::Whole)),
+            Taker::Place(from) => self.takes.entry(from).or_default().push(place),
         }
     }
 
-    fn read_applied(&mut self, f: &Expr, args: &[Expr], reader: Reader) {
-        if self.holder(f).is_some() {
-            return;
+    fn named(&mut self, name: Named, reader: Reader) {
+        self.taken(reader.value, Place::Named(name));
+        self.taken(reader.within, Place::Within(name));
+    }
+
+    /// Notes that `op` is called from where the syntax does not tell who takes its result
+    fn operator(&mut self, op: OpId) {
+        match (self.owner)(op) {
+            Some(owner) => {
+                self.taken(Taker::Operation(Reading::Whole), Place::Definition(owner));
+            }
+            None => self.named(Named::result(&self.ops[op].body), Reader::WHOLE),
         }
+    }
+
+    /// Hands each of `args` to the parameter it is for, where the body `of` reads it
+    fn arguments(&mut self, of: &Expr, params: &[u32], args: &'a [Expr], scope: &Scope<'a>) {
+        for (i, x) in args.iter().enumerate() {
+            let reader = match params.get(i) {
+                Some(0) => Reader::name(Named::parameter(of, i)),
+                Some(_) | None => Reader::WHOLE,
+            };
+            self.read(x, reader, scope);
+        }
+    }
+
+    fn whole(&mut self, e: &'a Expr, scope: &Scope<'a>) {
+        self.read(e, Reader::WHOLE, scope);
+    }
+
+    /// Adds what evaluating `e`, whose value `reader` takes, may read
+    fn read(&mut self, e: &'a Expr, reader: Reader, scope: &Scope<'a>) {
+        if let Some(owner) = self.holder(e) {
+            return self.taken(reader.value, Place::Definition(owner));
+        }
+        match &e.kind {
+            ExprKind::OpRef(op) => self.operator(*op),
+            ExprKind::Label(x) => self.read(x, reader, scope),
+            ExprKind::Local(slot) => match scope.definition(*slot) {
+                Some((def, _)) if !def.params.is_empty() => {
+                    self.named(Named::result(&def.body), Reader::WHOLE);
+                }
+                Some(_) | None => {
+                    if let Some(name) = scope.named(*slot) {
+                        self.named(name, reader);
+                    }
+                }
+            },
+            ExprKind::Call(op, args) if !args.is_empty() => {
+                let ops = self.ops;
+                let def = &ops[*op];
+                self.named(Named::result(&def.body), reader);
+                // TLC may compute an operator of a library in Java
+                match def.library {
+                    true => args.iter().for_each(|x| self.whole(x, scope)),
+                    false => self.arguments(&def.body, &def.params, args, scope),
+                }
+            }
+            ExprKind::CallLocal(slot, args) => match scope.definition(*slot) {
+                Some((def, _)) => {
+                    self.named(Named::result(&def.body), reader);
+                    self.arguments(&def.body, &def.params, args, scope);
+                }
+                None => args.iter().for_each(|x| self.whole(x, scope)),
+            },
+            ExprKind::Let(group, body) => {
+                let scope = scope.push(Names::Definitions(group));
+                for def in &group.defs {
+                    let reader = Reader::name(Named::result(&def.body));
+                    match def.params.is_empty() {
+                        true => self.read(&def.body, reader, &scope),
+                        false => {
+                            let names = Names::Parameters(&def.body, &def.params);
+                            self.read(&def.body, reader, &scope.push(names));
+                        }
+                    }
+                }
+                self.read(body, reader, &scope);
+            }
+            ExprKind::If(cond, yes, no) => {
+                self.whole(cond, scope);
+                self.read(yes, reader, scope);
+                self.read(no, reader, scope);
+            }
+            ExprKind::Tuple(parts) => {
+                (parts.iter()).for_each(|x| self.read(x, reader.part(), scope));
+            }
+            ExprKind::Record(fields) => {
+                (fields.iter()).for_each(|(_, x)| self.read(x, reader.part(), scope));
+            }
+            // TLC lists a set of one member without reading the member
+            ExprKind::SetEnum(members) if let [only] = members.as_slice() => {
+                self.read(only, reader.part(), scope);
+            }
+            ExprKind::Builtin(BuiltinId::Len | BuiltinId::Cardinality, args)
+                if let [listed] = args.as_slice()
+                    && matches!(listed.kind, ExprKind::Tuple(_) | ExprKind::SetEnum(_)) =>
+            {
+                self.read(listed, Reader::EVALUATED, scope);
+            }
+            ExprKind::Builtin(BuiltinId::Domain, args) => {
+                for x in args {
+                    self.read(x, Reader::EVALUATED, scope);
+                }
+            }
+            ExprKind::FuncCons(..) => {
+                let place = Place::Constructor(e.id());
+                self.taken(Taker::Operation(Reading::Applied), place);
+                self.taken(reader.value, place);
+                self.children(e, scope);
+            }
+            ExprKind::App(f, args) => {
+                args.iter().for_each(|x| self.whole(x, scope));
+                self.read_applied(f, args, reader, scope);
+            }
+            ExprKind::Field(r, name) => self.read_field(r, name, reader, scope),
+            ExprKind::Except(f, updates) => self.read_updated(f, updates, reader, scope),
+            ExprKind::Quant(_, binds, body) | ExprKind::SetMap(body, binds) => {
+                let mut inner = scope.clone();
+                for bind in binds {
+                    self.read_bound(binds, bind, scope);
+                    inner = inner.push(Names::Members(bind));
+                }
+                self.whole(body, &inner);
+            }
+            _ => self.children(e, scope),
+        }
+    }
+
+    fn children(&mut self, e: &'a Expr, scope: &Scope<'a>) {
+        e.kind.scoped_children(|x, at| {
+            self.read(x, Reader::WHOLE, &scope.values(at.frames()));
+        });
+    }
+
+    fn read_applied(&mut self, f: &'a Expr, args: &[Expr], reader: Reader, scope: &Scope<'a>) {
         let ExprKind::Tuple(parts) = &f.kind else {
-            return self.read(f, Reader::Whole);
+            return self.read(f, reader.selecting(Reading::Applied), scope);
         };
         let selected = match args {
             [arg] => match arg.kind {
@@ -136,93 +322,118 @@ impl<F: Fn(OpId) -> Option<OpId>> Walk<F> {
             _ => None,
         };
         for (i, part) in parts.iter().enumerate() {
-            self.read(
-                part,
-                match selected {
-                    Some(at) if at != i + 1 => Reader::None,
-                    Some(_) | None => reader,
-                },
-            );
+            let reader = match selected {
+                Some(at) if at != i + 1 => Reader::APPLIED,
+                Some(_) | None => reader,
+            };
+            self.read(part, reader, scope);
         }
     }
 
-    fn read_field(&mut self, r: &Expr, name: &Name, reader: Reader) {
+    fn read_field(&mut self, r: &'a Expr, name: &Name, reader: Reader, scope: &Scope<'a>) {
         let ExprKind::Record(fields) = &r.kind else {
-            return self.read(r, Reader::Whole);
+            return self.read(r, reader.selecting(Reading::Evaluated), scope);
         };
         for (field, x) in fields {
-            self.read(
-                x,
-                match field == name {
-                    true => reader,
-                    false => Reader::None,
-                },
-            );
+            let reader = match field == name {
+                true => reader,
+                false => Reader::EVALUATED,
+            };
+            self.read(x, reader, scope);
         }
     }
 
     /// An EXCEPT copies a function it does not build, and drops a field it replaces
-    fn read_updated(&mut self, f: &Expr, updates: &[(Vec<PathEl>, Expr)], reader: Reader) {
+    fn read_updated(
+        &mut self,
+        f: &'a Expr,
+        updates: &'a [(Vec<PathEl>, Expr)],
+        reader: Reader,
+        scope: &Scope<'a>,
+    ) {
         for (path, new) in updates {
             for el in path {
                 if let PathEl::Idx(keys) = el {
-                    keys.iter().for_each(|k| self.read(k, Reader::Whole));
+                    keys.iter().for_each(|k| self.whole(k, scope));
                 }
             }
-            self.read(new, Reader::Whole);
-        }
-        if self.holder(f).is_some() {
-            return;
+            self.whole(new, &scope.values(1));
         }
         let ExprKind::Record(fields) = &f.kind else {
-            return self.read(f, Reader::Whole);
+            let reader = match updates.iter().any(|(_, new)| names_old_value(new)) {
+                true => Reader::WHOLE,
+                false => reader,
+            };
+            return self.read(f, reader.selecting(Reading::Evaluated), scope);
         };
         for (field, x) in fields {
-            let replaced = updates.iter().any(|(path, new)| {
-                matches!(path.as_slice(), [PathEl::Field(name)] if name == field)
-                    && frame_reads(new, 0, 1) == [false]
-            });
-            self.read(
-                x,
-                match replaced {
-                    true => Reader::None,
-                    false => reader,
-                },
-            );
+            let mut at = (updates.iter())
+                .filter(
+                    |(path, _)| matches!(path.first(), Some(PathEl::Field(name)) if name == field),
+                )
+                .peekable();
+            let kept = at.peek().is_none();
+            let reader = if at.clone().any(|(_, new)| names_old_value(new)) {
+                Reader::WHOLE
+            } else if !kept && at.any(|(path, _)| path.len() == 1) {
+                Reader::EVALUATED
+            } else {
+                reader.part()
+            };
+            self.read(x, reader, scope);
         }
     }
 
-    /// The sets `binds` range over. TLC lists a set of one member without reading the member,
-    /// so a name `body` leaves out reads nothing
-    fn read_bound(&mut self, binds: &[Bind], body: &Expr) {
-        for (i, bind) in binds.iter().enumerate() {
-            let only = match &bind.set.kind {
-                ExprKind::SetEnum(members) if binds.iter().all(|b| !b.shares_set) => {
-                    match members.as_slice() {
-                        [only] => Some(only),
-                        _ => None,
-                    }
+    /// The set `bind` ranges over. TLC lists a set of one member without reading the member, so
+    /// the names of the bound alone tell what takes it
+    fn read_bound(&mut self, binds: &[Bind], bind: &'a Bind, scope: &Scope<'a>) {
+        let ExprKind::SetEnum(members) = &bind.set.kind else {
+            return self.whole(&bind.set, scope);
+        };
+        let ([only], true) = (members.as_slice(), binds.iter().all(|b| !b.shares_set)) else {
+            return self.whole(&bind.set, scope);
+        };
+        self.read(only, Reader::EVALUATED, scope);
+        match &only.kind {
+            ExprKind::Tuple(parts) if bind.tuple && parts.len() == bind.n as usize => {
+                for (i, part) in parts.iter().enumerate() {
+                    self.read(part, Reader::name(Named::member(bind, i)), scope);
                 }
-                _ => None,
+            }
+            _ if bind.tuple => self.whole(only, scope),
+            _ => self.read(only, Reader::name(Named::member(bind, 0)), scope),
+        }
+    }
+
+    /// Follows what each place is read for to every value it takes
+    fn settle(mut self) -> WholeReads {
+        let mut changed: Vec<Place> = self.readings.keys().copied().collect();
+        while let Some(from) = changed.pop() {
+            let reading = self.readings[&from];
+            let held = match from {
+                Place::Named(name) => Some(Place::Within(name)),
+                Place::Within(_) | Place::Definition(_) | Place::Constructor(_) => None,
             };
-            let Some(only) = only else {
-                self.read(&bind.set, Reader::Whole);
-                continue;
-            };
-            let frame = (binds.len() - 1 - i) as u32;
-            let reads = frame_reads(body, frame, bind.n as usize);
-            let reader = |read: bool| match read {
-                true => Reader::Whole,
-                false => Reader::None,
-            };
-            match &only.kind {
-                ExprKind::Tuple(parts) if bind.tuple && parts.len() == reads.len() => {
-                    for (part, read) in parts.iter().zip(reads) {
-                        self.read(part, reader(read));
-                    }
+            for &to in self.takes.get(&from).into_iter().flatten().chain(&held) {
+                let seen = self.readings.get(&to);
+                if seen.is_none_or(|seen| *seen < reading) {
+                    self.readings.insert(to, reading);
+                    changed.push(to);
                 }
-                _ => self.read(only, reader(bind.tuple || reads != [false])),
             }
         }
+        let mut found = WholeReads::default();
+        for (place, reading) in self.readings {
+            match place {
+                Place::Definition(op) if reading == Reading::Whole => {
+                    found.definitions.insert(op);
+                }
+                Place::Constructor(id) => {
+                    found.constructors.insert(id, reading);
+                }
+                Place::Definition(_) | Place::Named(_) | Place::Within(_) => {}
+            }
+        }
+        found
     }
 }

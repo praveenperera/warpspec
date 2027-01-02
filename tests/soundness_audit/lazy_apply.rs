@@ -7,6 +7,8 @@
 mod built;
 #[path = "lazy_apply/mixed.rs"]
 mod mixed;
+#[path = "lazy_apply/order.rs"]
+mod order;
 #[path = "lazy_apply/stored.rs"]
 mod stored;
 
@@ -2400,6 +2402,7 @@ fn a_long_key_of_a_kept_recursive_function_asks_whether_any_use_reads_it_whole()
         ("KeptLong", F, "TRUE", LONG),
         ("KeptStep", F, LONG, "TRUE"),
         ("KeptDomain", F, "DOMAIN F # {}", LONG),
+        ("KeptHeld", F, "Len(<<F>>) = 1", LONG),
         (
             "KeptEnabled",
             F,
@@ -2419,7 +2422,6 @@ fn a_long_key_of_a_kept_recursive_function_asks_whether_any_use_reads_it_whole()
     for (name, next, inv) in [
         ("KeptReadAfter", "TRUE", format!(r"{LONG} /\ F = F")),
         ("KeptReadElsewhere", "F = F", LONG.to_string()),
-        ("KeptHeld", "Len(<<F>>) = 1", LONG.to_string()),
     ] {
         let tla = model(name, F, next, &inv);
         KEPT_WIDTH.check(dir.path(), name, &tla, SHARED_CFG);
@@ -2605,20 +2607,68 @@ fn a_long_key_ignores_the_graph_another_use_built() {
     );
 }
 
-/// Checks the interpreter and the default check give `want`, and that a compiled search either
-/// gives the same or stops with no part of an answer
+/// The cases a compiled search asked for by name stops on. It cannot tell there whether TLC has
+/// built the function, follow it through the value that holds it, or count the states of TLC's
+/// second pass
+const STOPS: &[&str] = &[
+    "CalledNested",
+    "KeptAssumed",
+    "KeptNested",
+    "LetField",
+    "LetHead",
+    "LetIf",
+    "LetMember",
+    "LetNested",
+    "LetPassed",
+    "LetTuple",
+    "LetUpdate",
+    "LetUpdateLong",
+    "LongFreshHeld",
+    "LongFreshUpdate",
+    "LongHeldAfterUse",
+    "LongInTuple",
+    "LongInfinite",
+    "LongModelReceiver",
+    "LongNested",
+    "LongThroughTuple",
+    "LongUpdate",
+    "LongUpdateDropped",
+    "OrderNever",
+    "OrderOr",
+    "OrderQuant",
+    "ReplayArgument",
+    "ReplayMember",
+    "ReplayStep",
+    "StepActionConstraint",
+    "StepConstraint",
+    "StepEnabled",
+    "StepGuard",
+    "UnderPrime",
+    "UnderView",
+];
+
+/// Checks every engine gives `want`, but a compiled search asked for by name on one of [`STOPS`],
+/// which stops with no part of an answer
 fn check_long_key(dir: &Path, name: &str, tla: &str, want: Result<Answer, Decline>) {
-    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
-    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
-        let forced = crate::gen_error_class::forced_run(at);
-        match &want {
-            _ if forced && v["result"] == "stopped" => {
-                assert_eq!(code, Some(1), "{at}: {v}");
-                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
-            }
-            Ok(answer) => assert_answer(at, code, v, answer),
-            Err(why) => assert_declined(at, code, v, *why),
+    check_long_key_under(dir, name, tla, SHARED_CFG, want);
+}
+
+fn check_long_key_under(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    want: Result<Answer, Decline>,
+) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| match &want {
+        _ if STOPS.contains(&name) && crate::gen_error_class::forced_run(at) => {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}: {v}");
         }
+        Ok(answer) => assert_answer(at, code, v, answer),
+        Err(why) => assert_declined(at, code, v, *why),
     });
 }
 

@@ -108,7 +108,7 @@ impl<'a> Spec<'a> {
         built: Option<&Constructor<'a>>,
         st: &St<'a>,
     ) -> R<()> {
-        let anew = st.mode.action() && built.is_some_and(|c| c.fresh_at(f, env));
+        let anew = st.mode.action() && built.is_some_and(|c| c.anew);
         self.one_path(f.id(), st, |p| anew || p.applied(f, env, 0))
     }
 

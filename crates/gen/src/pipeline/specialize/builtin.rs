@@ -562,7 +562,7 @@ impl<'a> Spec<'a> {
                 let mut sets = self.bind_sets(c.binds, &c.env, st, id)?;
                 return Ok(sets.remove(0));
             }
-            if !c.fresh_at(f, env) && !self.func_kind(st, f, env).is_built() {
+            if !c.anew && !self.func_kind(st, f, env).is_built() {
                 let value = self.raising(self.raising.entry(), |s| s.value(f, env, st))?;
                 return self.domain(value, id);
             }

@@ -193,6 +193,37 @@ impl Mode {
     fn action(self) -> bool {
         matches!(self, Self::Next | Self::Witness)
     }
+
+    /// Whether an error here ends a step the search takes, which TLC then takes again
+    fn steps(self) -> bool {
+        match self {
+            Self::Next | Self::Witness | Self::Candidate | Self::Step => true,
+            Self::Init
+            | Self::InitPrime
+            | Self::WitnessPrime
+            | Self::State
+            | Self::View
+            | Self::Primed
+            | Self::Atom
+            | Self::Edge
+            | Self::Post => false,
+        }
+    }
+
+    /// Whether a LET evaluated as a value keeps its definitions for every use
+    fn keeps_lets(self) -> bool {
+        match self {
+            Self::Init
+            | Self::Next
+            | Self::Witness
+            | Self::State
+            | Self::Candidate
+            | Self::Step
+            | Self::Atom
+            | Self::Edge => true,
+            Self::InitPrime | Self::WitnessPrime | Self::View | Self::Primed | Self::Post => false,
+        }
+    }
 }
 
 /// Each branch owns its bindings. Clones share only the observations of a

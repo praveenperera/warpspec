@@ -515,7 +515,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let kept = KeptFunctions::of(input);
         let (forms, frozen) = forms::variables(input, &recursion, &kept, &search);
         let constants = FormScope::new(&forms, &recursion, &kept, FunctionTarget::Reduce);
-        let points = kept.points(input, &steps, &graph, constants);
+        let points = kept.points(input, &steps, &graph, constants, &recursion);
         let held_functions = HeldFunctions::new(kept, points);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
