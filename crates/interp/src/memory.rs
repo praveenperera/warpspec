@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn the_process_reads_what_it_holds() {
         let before = held().expect("/proc/self/status names VmSize and VmRSS");
-        assert!(before.resident > 0 && before.address_space >= before.resident);
+        assert!(before.resident > 0 && before.address_space >= Some(before.resident));
         // touching 64 MiB grows the resident set by about that much
         let block = vec![1u8; 64 << 20];
         let after = held().expect("still readable");

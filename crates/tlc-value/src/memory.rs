@@ -4,8 +4,8 @@
 //! admits one, `Reserved::grow` is the one place an allocation grows, and dropping the container
 //! gives the bytes back.
 //!
-//! [`Gate`] bounds process memory (address space and resident-set growth on Linux, plus an
-//! optional explicit byte cap for deterministic budgeted-container accounting) so that a search
+//! [`Gate`] bounds process memory (the growth of what the process holds, its address space on
+//! Linux, plus an optional explicit byte cap for deterministic budgeted-container accounting) so that a search
 //! or value construction that would exceed its memory budget stops cleanly with a memory fault
 //! (`Fault::Unsupported`, reported as `Stop::Memory`) before an allocation fails and aborts.
 
@@ -73,8 +73,8 @@ fn failed(gate: Option<&Gate>, bytes: u64, what: &str) -> Fault {
 pub const ADMIT_FROM: u64 = 1 << 20;
 
 /// The memory a search may hold, checked against what the process holds as the search keeps
-/// states and as evaluation builds large values (on Linux; elsewhere the search has no OS memory
-/// bound), so that a search too large for it stops before an allocation fails and aborts.
+/// states and as evaluation builds large values (see
+/// [`held`]), so that a search too large for it stops before an allocation fails and aborts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryLimit {
     /// The most address space the process may hold, as `RLIMIT_AS` (`ulimit -v`) caps it.
@@ -253,7 +253,15 @@ pub struct Gate {
     stopped: RefCell<Option<String>>,
     /// What the process has added since [`Gate::watch`], if it was asked
     watched: Cell<Option<Watch>>,
+    /// Whether an option states a limit, which a search that cannot read what the process
+    /// holds could pass unseen
+    stated: Cell<bool>,
+    read: fn() -> Option<Held>,
 }
+
+/// Why a search with a stated limit stops where no reading shows whether it keeps to it
+const UNREADABLE: &str = "the system does not tell how much memory the process holds, so the \
+                          search cannot keep to the limit an option states";
 
 /// Resident memory from one moment on
 #[derive(Clone, Copy, Debug)]
@@ -272,6 +280,8 @@ impl Gate {
             readings: Cell::new(0),
             stopped: RefCell::new(None),
             watched: Cell::new(None),
+            stated: Cell::new(false),
+            read: held,
         }
     }
 
@@ -286,8 +296,10 @@ impl Gate {
         g
     }
 
-    /// Bounds what the process may hold from now on by `growth` too, where that ends sooner
+    /// Bounds what the process may hold from now on by `growth` too, where that ends sooner. An
+    /// option states `growth`, so the search stops where it cannot read what the process holds
     pub fn narrow(&self, growth: Growth) {
+        self.stated.set(true);
         let limit = self.limit.get();
         let resident = limit.resident.map_or(growth, |held| growth.sooner(held));
         let limit = MemoryLimit {
@@ -305,14 +317,14 @@ impl Gate {
 
     /// Counts from now what the process adds, for [`Gate::peak_growth`]
     pub fn watch(&self) {
-        let now = held().map(|held| held.resident);
+        let now = (self.read)().map(|held| held.resident);
         self.watched.set(now.map(|from| Watch { from, peak: 0 }));
     }
 
     /// The most resident memory the process added since [`Gate::watch`], of this gate's readings
     /// and one now. None where the system tells no gate what the process holds
     pub fn peak_growth(&self) -> Option<u64> {
-        self.note(held()?.resident);
+        self.note((self.read)()?.resident);
         self.watched.get().map(|watch| watch.peak)
     }
 
@@ -399,18 +411,21 @@ impl Gate {
         }
         self.unread.set(0);
         self.readings.set(self.readings.get() + 1);
-        let Some(held) = held() else {
-            return Ok(());
+        let Some(held) = (self.read)() else {
+            return match self.stated.get() {
+                true => Err(self.refuse(UNREADABLE.into())),
+                false => Ok(()),
+            };
         };
         self.note(held.resident);
         let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
         let mib = |b: u64| b >> 20;
-        if let Some(max) = limit.address_space
-            && near(held.address_space, max)
+        if let Some((taken, max)) = held.address_space.zip(limit.address_space)
+            && near(taken, max)
         {
             return Err(self.refuse(format!(
                 "the process held {} MiB of address space, near its limit of {} MiB, with {}",
-                mib(held.address_space),
+                mib(taken),
                 mib(max),
                 held_by()
             )));
@@ -470,9 +485,11 @@ impl Gate {
 /// Bytes the process holds now.
 #[derive(Clone, Copy, Debug)]
 pub struct Held {
-    /// Its address space, which an address-space limit (`RLIMIT_AS`, `ulimit -v`) caps.
-    pub address_space: u64,
-    /// Its resident set.
+    /// Its address space, which an address-space limit (`RLIMIT_AS`, `ulimit -v`) caps. None
+    /// where the system enforces no such limit
+    pub address_space: Option<u64>,
+    /// The memory it takes: its resident set on Linux, and elsewhere what the system charges
+    /// the process for, compressed and swapped pages included
     pub resident: u64,
 }
 
@@ -486,7 +503,7 @@ impl Held {
         let mut fields = line.split_ascii_whitespace();
         let mut bytes = || fields.next()?.parse::<u64>().ok()?.checked_mul(page);
         Some(Held {
-            address_space: bytes()?,
+            address_space: Some(bytes()?),
             resident: bytes()?,
         })
     }
@@ -512,8 +529,95 @@ pub fn held() -> Option<Held> {
     Held::from_statm(&buf[..len], page)
 }
 
-/// Unknown on other systems, where a search runs with no OS memory bound.
-#[cfg(not(target_os = "linux"))]
+/// What the process holds now: the physical footprint the kernel charges the task, which counts
+/// the pages it compressed. macOS enforces no `RLIMIT_AS`, and its address space holds hundreds
+/// of GiB of reservations, so that is left out
+#[cfg(all(target_os = "macos", not(miri)))]
+pub fn held() -> Option<Held> {
+    /// `task_vm_info` up to `phys_footprint`, which ends its first revision
+    #[repr(C)]
+    #[derive(Default)]
+    struct TaskVmInfo {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        /// The resident, device, internal, external, reusable, purgeable and compressed sizes
+        sizes: [u64; 16],
+        phys_footprint: u64,
+    }
+
+    const TASK_VM_INFO: u32 = 22;
+    /// TASK_VM_INFO_REV1_COUNT, the struct's size in 32-bit words
+    const COUNT: u32 = (size_of::<TaskVmInfo>() / 4) as u32;
+
+    unsafe extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_info(task: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+    }
+
+    let mut info = TaskVmInfo::default();
+    let mut count = COUNT;
+    // SAFETY: the buffer holds `count` words, and the kernel writes no more than that
+    let ok = unsafe {
+        task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    (ok == 0 && count >= COUNT).then_some(Held {
+        address_space: None,
+        resident: info.phys_footprint,
+    })
+}
+
+/// What the process holds now: its commit charge, which counts the pages Windows trimmed from
+/// its working set
+#[cfg(all(windows, not(miri)))]
+pub fn held() -> Option<Held> {
+    /// PROCESS_MEMORY_COUNTERS
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        size: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+    }
+
+    let size = size_of::<ProcessMemoryCounters>() as u32;
+    let mut counters = ProcessMemoryCounters {
+        size,
+        ..Default::default()
+    };
+    // SAFETY: the buffer is a PROCESS_MEMORY_COUNTERS of `size` bytes, and the pseudo handle
+    // needs no close
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } != 0;
+    ok.then_some(Held {
+        address_space: None,
+        resident: counters.pagefile_usage as u64,
+    })
+}
+
+/// Unknown on other systems, where a search runs with no OS memory bound
+#[cfg(not(any(target_os = "linux", all(any(target_os = "macos", windows), not(miri)))))]
 pub fn held() -> Option<Held> {
     None
 }
@@ -1243,6 +1347,68 @@ mod tests {
     }
 
     /// A limit no test process comes near
+    /// Every system the releases run on tells what the process holds, in bytes: memory it
+    /// allocates and writes shows in full
+    #[test]
+    #[cfg(all(any(target_os = "linux", target_os = "macos", windows), not(miri)))]
+    fn a_known_allocation_shows_in_what_the_process_holds() {
+        const MIB: u64 = 1 << 20;
+        const BYTES: u64 = 256 * MIB;
+        let gate = Gate::new(MemoryLimit::default());
+        gate.watch();
+        let before = held().expect("this system reports what a process holds");
+        let block: Vec<u8> = (0..BYTES).map(|i| i as u8).collect();
+        std::hint::black_box(&block);
+        let after = held().expect("still readable").resident;
+        // other tests of this process may take or return some memory beside it
+        let grown = after.saturating_sub(before.resident);
+        let near = BYTES - 64 * MIB..BYTES + 256 * MIB;
+        assert!(near.contains(&grown), "{} MiB for 256", grown >> 20);
+        let peak = gate.peak_growth().expect("watched");
+        assert!(near.contains(&peak), "{} MiB for 256", peak >> 20);
+    }
+
+    /// A search that may add 64 MiB from one moment on gives each of its threads no more: four
+    /// gates over the same limit, made once 48 MiB are taken, share what is left
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_gates_of_one_search_share_its_growth() {
+        const MIB: u64 = 1 << 20;
+        fn holding(resident: u64) -> Option<Held> {
+            Some(Held {
+                address_space: None,
+                resident,
+            })
+        }
+        let growth = Growth {
+            most: 64 * MIB,
+            from: 100 * MIB,
+        };
+        let main = Gate::new(MemoryLimit::default());
+        main.narrow(growth);
+        let gates: [Gate; 4] = std::array::from_fn(|_| {
+            let mut gate = Gate::new(main.limit());
+            gate.read = || holding(148 * MIB);
+            gate
+        });
+        for gate in &gates {
+            assert!(gate.admit(7 * MIB, what).is_ok());
+            assert!(gate.admit(9 * MIB, what).is_err());
+        }
+    }
+
+    /// A limit an option states stops the search where nothing tells what the process holds. One
+    /// the program chose for itself does not
+    #[test]
+    fn a_stated_limit_needs_a_reading() {
+        let mut gate = Gate::new(AMPLE);
+        gate.read = || None;
+        assert!(gate.admit(1, what).is_ok());
+        gate.narrow(Growth::from_now(1 << 30));
+        assert!(gate.admit(1, what).is_err());
+        assert_eq!(gate.stopped().as_deref(), Some(UNREADABLE));
+    }
+
     const AMPLE: MemoryLimit = MemoryLimit {
         address_space: None,
         resident: Some(Growth {
