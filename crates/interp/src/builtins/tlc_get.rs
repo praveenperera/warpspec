@@ -66,18 +66,24 @@ impl<'p> Machine<'p> {
                 .checked(i64::try_from(n).ok(), || format!("the value of {read}"))
                 .map(Value::Int)
         };
+        let labels = matches!(&*self.context(), Context::Label(_));
         match key {
-            // a partial witness cannot reconstruct counters or worker context
+            // a partial witness cannot reconstruct counters or worker context, but the ALIAS
+            // that labels a node has its state's level
             ref key
                 if self.effects() == Effects::Deferred(Deferral::FixedRegisters)
-                    && !matches!(Register::of(key), Some(Register::Index(_))) =>
+                    && !matches!(Register::of(key), Some(Register::Index(_)))
+                    && !(labels && matches!(key, Value::Str(s) if s.as_str() == "level")) =>
             {
                 Err(Fault::unsupported(
                     "TLCGet of a non-numeric key in compiled witness verification",
                 ))
             }
-            // constants and assumptions have no incoming action (TLCGetSet.Action.UNKNOWN)
-            Value::Str(s) if s.as_str() == "action" && self.stage.get() == Stage::Startup => {
+            // constants, assumptions and the ALIAS that labels a node have no incoming action
+            // (TLCGetSet.Action.UNKNOWN)
+            Value::Str(s)
+                if s.as_str() == "action" && (labels || self.stage.get() == Stage::Startup) =>
+            {
                 self.spec_entry_record(&unnamed_action())
             }
             Value::Str(s) if self.startup.splitting.get() && s.as_str() == "duration" => {

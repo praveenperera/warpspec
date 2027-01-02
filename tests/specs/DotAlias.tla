@@ -13,6 +13,7 @@ CountedInit == TLCSet(7, 0) /\ PrintT(<<"init", 0>>) /\ Init
 
 NotFour == x # 4
 Below == x < 3
+NoOne == IF x = 1 THEN Head(<<>>) = 1 ELSE TRUE
 Shown == PrintT(<<"invariant", x, TLCGet(7)>>)
 
 Plain == [x |-> x, next |-> x + 1, set |-> {3, 1, x}, name |-> y]
@@ -26,6 +27,7 @@ Prints == [p |-> PrintT(<<"alias", x>>), x |-> x]
 Counts == [n |-> TLCGet(7), s |-> TLCSet(7, TLCGet(7) + 1), x |-> x]
 Running == [d |-> TLCGet("distinct"), g |-> TLCGet("generated"), q |-> TLCGet("queue"),
             m |-> TLCGet("diameter"), x |-> x]
+Unnamed == [name |-> TLCGet("action").name, x |-> x]
 BadFormat == [_format |-> "%d\n", x |-> x, y |-> y]
 Behavior == [n |-> Len(Trace), x |-> x]
 ====

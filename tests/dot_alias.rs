@@ -104,7 +104,7 @@ impl Case {
     }
 }
 
-const CASES: [Case; 13] = [
+const CASES: [Case; 15] = [
     Case::plain("plain", "Plain"),
     Case::plain("single", "Single"),
     // no record, so TLC shows the variables
@@ -120,6 +120,19 @@ const CASES: [Case; 13] = [
         generated: 8,
         cfg: "INVARIANT NotFour\n",
         ..Case::plain("violated", "Plain")
+    },
+    // the invariant raises on the second initial state, which has its node
+    Case {
+        exit: 75,
+        distinct: 2,
+        generated: 2,
+        cfg: "INVARIANT NoOne\n",
+        ..Case::plain("raised", "Level")
+    },
+    // TLC reads the action of no state here, whatever step found it
+    Case {
+        of_state: false,
+        ..Case::plain("unnamed", "Unnamed")
     },
     Case {
         prints: &[
