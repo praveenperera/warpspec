@@ -13,8 +13,8 @@ pub use super::options::{
 pub use super::package::{CompiledArtifact, CompiledPackage, canon};
 pub(crate) use super::schema::INT_SET;
 pub use super::schema::{
-    Bounds, Guess, Guesses, LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, Slots, Sort,
-    StateSchema, VarRepr, Width,
+    Bounds, Guess, Guesses, LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reason, Size, Slots,
+    Sort, StateSchema, VarRepr, Width,
 };
 pub use warpspec_sema::startup::{
     CompileRequest, CompileTarget, EffectGrant, ModelPurpose, ProbePlatform, StartupIdentity,

@@ -9,7 +9,8 @@
 use warpspec_sema::hir::VarId;
 
 use super::placement::Placement;
-use super::repr::OPEN_LEN;
+use super::repr::bits_hold;
+use super::sort::Size;
 use super::sort::{Bounds, Sort, VarRepr, Width};
 use crate::pipeline::admission::DeclineReason;
 pub use crate::pipeline::analysis::BoundProof;
@@ -48,7 +49,11 @@ pub enum LossKind {
     /// No fact bounds the sequence's length
     OpenSequence { room: u32 },
     /// No fact bounds the set's size
-    OpenSet { room: u32 },
+    OpenSet {
+        room: u32,
+        /// The members come from a range so short that one bit for each holds every set
+        in_range: bool,
+    },
     /// A handle into the run's arena, whose contents the schema says nothing of
     Interned,
 }
@@ -198,15 +203,18 @@ fn lost(bounds: &Bounds, repr: &VarRepr, at: &mut Vec<Part>, out: &mut Vec<Loss>
         ) => {
             inside(Part::Element, elem, r, out);
             match *max_len {
-                OPEN_LEN => LossKind::OpenSequence { room: *room },
-                _ => return,
+                Size::Open { .. } => LossKind::OpenSequence { room: *room },
+                Size::Within(_) => return,
             }
         }
         (Bounds::SetCap { max_len, elem }, VarRepr::SparseSet { cap, elem: r }) => {
             inside(Part::Element, elem, r, out);
             match *max_len {
-                OPEN_LEN => LossKind::OpenSet { room: *cap },
-                _ => return,
+                Size::Open { .. } => LossKind::OpenSet {
+                    room: *cap,
+                    in_range: bits_hold(elem),
+                },
+                Size::Within(_) => return,
             }
         }
         (Bounds::Function { range, .. }, VarRepr::Function { range: r, .. }) => {

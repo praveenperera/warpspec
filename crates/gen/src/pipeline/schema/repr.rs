@@ -2,25 +2,22 @@
 //! checked [`Width`] for the decision
 //!
 //! [`Bounds`] has no variant for a length or cardinality left open, so an open sequence
-//! length or set cardinality is [`OPEN_LEN`]; [`repr_of`] gives it the capacity the
+//! length or set cardinality is [`Size::Open`]; [`repr_of`] gives it the capacity the
 //! options name (`--seq-words`, `--set-cap`). The compiled run checks every value against its
 //! storage as it encodes it, so nothing here has to be proven
 
 use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, Tree};
 
-use super::sort::{Bounds, Slots, Sort, VarRepr, Width};
+use super::sort::{Bounds, Size, Slots, Sort, VarRepr, Width};
 use super::stored::WORD_MEMBERS;
 use crate::pipeline::admission::{DeclineReason, EncodingLimit};
 use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::options::{CompileOptions, LimitSource};
 use crate::pipeline::symmetry::Group;
 
-/// A sequence length or set cardinality no fact bounds
-pub const OPEN_LEN: u32 = u32::MAX;
-
-/// Integers a set may draw from for it to be a bitset. A wider range is held as its members,
-/// since arithmetic makes integers no layout lists
+/// Integers a set may draw from for it to be a bitset whatever its size. A wider range is a
+/// bitset where its members would take more room
 const INT_SET_LIMIT: i128 = WORD_MEMBERS as i128;
 
 /// Bits in a state word, which no packed leaf crosses
@@ -262,13 +259,19 @@ pub(crate) fn repr_of(
                 let bits = Width::new(u32::try_from(universe.len()).map_err(|_| limit(var))?);
                 return Ok((VarRepr::BitSet { universe, bits }, bits));
             }
-            let cap = match *max_len {
-                OPEN_LEN => opts.set_room(),
-                n => n,
+            let cap = match opts.no_auto_widen && max_len.is_open() {
+                true => opts.set_room(),
+                false => max_len.guessed(opts.set_room()),
             };
             let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
             let len = Width::try_bits_for_count(u64::from(cap) + 1, var)?;
             let w = ew.try_mul(cap, var)?.try_add(len, var)?;
+            // the bits hold every set, so they end a run of guesses whatever room they take
+            let listed = (!(opts.wider.set_range && max_len.is_open())).then_some(w);
+            if let Some(universe) = integers(s, elem, tree, listed) {
+                let bits = Width::new(u32::try_from(universe.len()).map_err(|_| limit(var))?);
+                return Ok((VarRepr::BitSet { universe, bits }, bits));
+            }
             Ok((
                 VarRepr::SparseSet {
                     cap,
@@ -289,12 +292,13 @@ pub(crate) fn repr_of(
             // an element past a CONSTRAINT's cap has another length than the others
             let fixed = *fixed && !opts.cap_room();
             let max_len = match *max_len {
-                OPEN_LEN => open_seq_len(ew, opts),
-                n if opts.cap_room() => n
+                Size::Open { .. } if opts.no_auto_widen => open_seq_len(ew, opts),
+                Size::Open { .. } => max_len.guessed(open_seq_len(ew, opts)),
+                Size::Within(n) if opts.cap_room() => n
                     .checked_add(1)
-                    .filter(|&v| v != OPEN_LEN)
+                    .filter(|&v| v != u32::MAX)
                     .ok_or_else(|| limit(var))?,
-                n => n,
+                Size::Within(n) => n,
             };
             let len = length_width(max_len, fixed, var)?;
             let w = ew.try_mul(max_len, var)?.try_add(len, var)?;
@@ -450,19 +454,29 @@ pub(super) fn admit(
                 available,
             })
         }
-        (Bounds::SeqLen { max_len, .. }, VarRepr::Seq { word_bits, .. })
-            if *max_len != OPEN_LEN =>
-        {
+        (
+            Bounds::SeqLen {
+                max_len: Size::Within(len),
+                ..
+            },
+            VarRepr::Seq { word_bits, .. },
+        ) => {
             let available =
                 open_seq_len(*word_bits, opts).saturating_add(u32::from(opts.cap_room()));
-            (*max_len > available).then_some(EncodingLimit::Sequence {
+            (*len > available).then_some(EncodingLimit::Sequence {
                 source: LimitSource::of(opts.seq_words),
-                len: *max_len,
+                len: *len,
                 available,
             })
         }
-        (Bounds::SetCap { max_len, .. }, VarRepr::SparseSet { .. }) if *max_len != OPEN_LEN => {
-            let len = *max_len;
+        (
+            Bounds::SetCap {
+                max_len: Size::Within(len),
+                ..
+            },
+            VarRepr::SparseSet { .. },
+        ) => {
+            let len = *len;
             let available = opts.set_room();
             (len > available).then_some(EncodingLimit::Set {
                 source: LimitSource::of(opts.set_cap),
@@ -523,6 +537,45 @@ fn int_repr(
     ))
 }
 
+/// Whether the integers within `elem` are few enough that a set of them can have one bit for each
+pub(super) fn bits_hold(elem: &Bounds) -> bool {
+    range_of(elem).is_some()
+}
+
+/// The least and greatest integer within `elem` where a set can have one bit for each
+fn range_of(elem: &Bounds) -> Option<(i64, i64)> {
+    let &Bounds::IntRange {
+        min,
+        max,
+        open_low: false,
+        open_high: false,
+    } = elem
+    else {
+        return None;
+    };
+    let count = usize::try_from(max.checked_sub(min)?.checked_add(1)?).ok()?;
+    (count <= MAX_SET_BITS).then_some((min, max))
+}
+
+/// Every integer within `elem` where a set is to have one bit for each: where that takes less
+/// room than `listed`, which the members themselves would take, or whatever it takes without one
+fn integers(
+    sort: &Sort,
+    elem: &Bounds,
+    tree: &Tree,
+    listed: Option<Width>,
+) -> Option<Vec<CanonValue>> {
+    let (Sort::Int, Some((min, max))) = (sort, range_of(elem)) else {
+        return None;
+    };
+    if listed.is_some_and(|w| i64::from(w.bits()) <= max - min + 1) {
+        return None;
+    }
+    (min..=max)
+        .map(|i| i32::try_from(i).ok().map(|i| tree.int(i)))
+        .collect()
+}
+
 /// The members a set of this element sort and bounds can draw from, in TLC's order, when few
 /// enough to keep one bit each
 fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> {
@@ -546,7 +599,7 @@ fn universe(sort: &Sort, elem: &Bounds, tree: &Tree) -> Option<Vec<CanonValue>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{OPEN_LEN, int_repr, open_seq_len};
+    use super::{int_repr, open_seq_len};
     use crate::pipeline::options::CompileOptions;
     use crate::pipeline::schema::{VarRepr, Width};
     use warpspec_sema::IntegerPolicy;
@@ -586,6 +639,5 @@ mod tests {
             ..CompileOptions::default()
         };
         assert_eq!(open_seq_len(Width::new(8), &three), 24);
-        assert_ne!(OPEN_LEN, 0);
     }
 }

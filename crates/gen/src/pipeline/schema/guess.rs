@@ -22,6 +22,8 @@ pub struct Guess {
     pub seq: bool,
     /// The size of a sparse set no fact bounds
     pub set: bool,
+    /// That one of those sets has members of a short range, where one bit for each holds any set
+    pub set_range: bool,
     /// That a sequence a CONSTRAINT bounds never holds the element past its cap, which TLC still
     /// reads in the successor it prunes
     pub seq_cap: bool,
@@ -38,7 +40,10 @@ impl Guess {
             match loss.kind {
                 LossKind::OpenInteger { .. } => guess.int = true,
                 LossKind::OpenSequence { .. } => guess.seq = true,
-                LossKind::OpenSet { .. } => guess.set = true,
+                LossKind::OpenSet { in_range, .. } => {
+                    guess.set = true;
+                    guess.set_range |= in_range;
+                }
                 LossKind::Interned => {}
             }
         }
@@ -53,6 +58,7 @@ impl Guess {
             int: self.int || other.int,
             seq: self.seq || other.seq,
             set: self.set || other.set,
+            set_range: self.set_range || other.set_range,
             seq_cap: self.seq_cap || other.seq_cap,
         }
     }

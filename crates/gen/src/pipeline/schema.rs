@@ -33,10 +33,9 @@ pub use self::decision::{LayoutDecision, LayoutPlan, Loss, LossKind, Part, Reaso
 pub use self::guess::{Guess, Guesses};
 pub(super) use self::guess::{ROW_SITE, site_of};
 pub use self::placement::{Placement, Position};
-pub use self::repr::OPEN_LEN;
 pub(super) use self::repr::length_width;
 pub(crate) use self::sort::INT_SET;
-pub use self::sort::{Bounds, Slots, Sort, VarRepr, Width};
+pub use self::sort::{Bounds, Size, Slots, Sort, VarRepr, Width};
 pub(crate) use self::stored::{
     AtomCounts, SetForm, Stored, StoredForm, StoredLayout, WORD_MEMBERS,
 };
@@ -309,7 +308,7 @@ fn choose(
         && matches!(
             &**values,
             Bounds::SeqLen {
-                max_len: OPEN_LEN,
+                max_len: Size::Open { .. },
                 ..
             }
         )

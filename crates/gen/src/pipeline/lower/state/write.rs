@@ -1,7 +1,7 @@
 //! Writing a variable to the state words, and whether its value fits
 
 use warpspec_lir::build::state::{Leaf, write};
-use warpspec_lir::build::{BlockBuilder, StagedPlace, StagedVal, TypedVal};
+use warpspec_lir::build::{BlockBuilder, StagedPlace, StagedVal};
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -12,11 +12,11 @@ use super::super::rep::{Rep, Universes, bit_mask, graph, index};
 use super::super::stop::{LR, carry};
 use super::super::walk::u64v;
 use super::coding::{
-    Coding, encode_mask, key_position, key_positions, konst, named, places, unmatched,
+    Coding, encode_words, key_position, key_positions, konst, listed_within, named, places,
+    unmatched,
 };
 use super::runs::packed_seq_runs;
 use super::{Field, Length};
-use crate::pipeline::schema::WORD_MEMBERS;
 
 impl Field {
     /// Whether the register value `v` (a pure expression) has this part's packed form
@@ -112,13 +112,7 @@ impl Field {
                 all
             }
             (Field::BitSet { universe, .. }, Rep::Members(e, _)) => {
-                let mut count = u64v(0);
-                for chunk in universe.chunks(WORD_MEMBERS) {
-                    let word = encode_mask(b, v, chunk, e, u)?;
-                    let ones = TypedVal::<u64>::from_val(word)?.count_ones();
-                    count = count.wrapping_add(ones.cast::<u64>().into_val())?;
-                }
-                count.eq(v.clone().field(0)?)?
+                listed_within(b, v, universe, e, u)?
             }
             (Field::Sparse { elems, .. }, Rep::Members(e, _)) => {
                 let n = b.share("len", v.clone().field(0)?)?;
@@ -268,8 +262,8 @@ impl Field {
                 Ok(())
             }
             (Field::BitSet { leaves, universe }, Rep::Members(e, _)) => {
-                for (l, chunk) in leaves.iter().zip(universe.chunks(WORD_MEMBERS)) {
-                    let bits = encode_mask(b, &v, chunk, e, u)?;
+                let words = encode_words(b, &v, universe, e, u)?;
+                for (l, bits) in leaves.iter().zip(words) {
                     write(b, place.clone(), *l, bits)?;
                 }
                 Ok(())

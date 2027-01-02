@@ -98,13 +98,46 @@ pub enum Sort {
     Dynamic,
 }
 
+/// How long the sequences or how large the sets of a bound get
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Size {
+    /// No value passes this
+    Within(u32),
+    /// No fact bounds it. The states Init gives reach `seen`
+    Open { seen: u32 },
+}
+
+impl Size {
+    /// At most `known`, where there is such a limit that a layout can count
+    pub(crate) fn of(known: Option<u32>, seen: Option<u32>) -> Self {
+        match known {
+            Some(n) if n != u32::MAX => Self::Within(n),
+            _ => Self::Open {
+                seen: seen.unwrap_or(0),
+            },
+        }
+    }
+
+    pub(super) fn is_open(self) -> bool {
+        matches!(self, Self::Open { .. })
+    }
+
+    /// What a layout that guesses `room` holds: every value known of, and `room` past those of
+    /// Init where the guess alone would not hold them
+    pub(super) fn guessed(self, room: u32) -> u32 {
+        match self {
+            Self::Within(n) => n,
+            Self::Open { seen } if seen > room => seen.saturating_add(room),
+            Self::Open { .. } => room,
+        }
+    }
+}
+
 impl Bounds {
     /// Whether a part is a sequence whose length some fact bounds
     pub(super) fn holds_known_length(&self) -> bool {
         match self {
-            Self::SeqLen { max_len, elem, .. } => {
-                *max_len != super::OPEN_LEN || elem.holds_known_length()
-            }
+            Self::SeqLen { max_len, elem, .. } => !max_len.is_open() || elem.holds_known_length(),
             Self::Map { range: elem, .. } | Self::SetCap { elem, .. } => elem.holds_known_length(),
             Self::Function { range, .. } => range.holds_known_length(),
             Self::Tuple(parts) => parts.iter().any(Self::holds_known_length),
@@ -181,7 +214,7 @@ pub enum Bounds {
     FiniteDomain(Vec<CanonValue>),
     /// Sequence with bounded length and element bounds
     SeqLen {
-        max_len: u32,
+        max_len: Size,
         /// Every sequence has `max_len` elements
         fixed: bool,
         elem: Slots<Bounds>,
@@ -202,7 +235,7 @@ pub enum Bounds {
         range: Box<Bounds>,
     },
     /// Bounded-cardinality set bounds
-    SetCap { max_len: u32, elem: Box<Bounds> },
+    SetCap { max_len: Size, elem: Box<Bounds> },
     /// Unbounded or heterogeneous shape requiring interned handles
     Dynamic,
 }

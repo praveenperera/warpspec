@@ -8,12 +8,39 @@ use super::list::has_mixed_seq_lens;
 use super::widen::STEP_SIZE;
 use super::{Guessed, MAX_MAP_KEYS, MAX_SET_BITS, Maps, Shape, ShapeId, Shapes};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::{Bounds, Slots, Sort};
+use crate::pipeline::types::{Bounds, Size, Slots, Sort};
 
 /// Most bits of one packed leaf
 const LEAF_BITS: usize = 64;
 
 impl Shapes<'_, Guessed> {
+    /// The most members or elements a set or sequence of this shape has, where the shape tells
+    fn longest(&self, id: ShapeId) -> Option<u32> {
+        let len = |v: &CanonValue| match v.node() {
+            Node::Set(xs) | Node::Seq(xs) => u32::try_from(xs.len()).ok(),
+            Node::Bool(_)
+            | Node::Int(_)
+            | Node::Str(_)
+            | Node::Model(_)
+            | Node::Rec(_)
+            | Node::Fun(_) => None,
+        };
+        match self.get(id) {
+            Shape::Value(v) => len(v),
+            Shape::Atoms(vs) => vs.iter().filter_map(len).max(),
+            Shape::Set { card: Some(n), .. } => Some(*n),
+            Shape::Set { elem, card: None } => u32::try_from(self.count(*elem)?).ok(),
+            Shape::Seq { len, .. } => *len,
+            Shape::Tuple(xs) => u32::try_from(xs.len()).ok(),
+            Shape::Bottom
+            | Shape::Int(_)
+            | Shape::Records(_)
+            | Shape::Fun { .. }
+            | Shape::Map { .. }
+            | Shape::Dynamic => None,
+        }
+    }
+
     /// The sort and bounds a layout stores the values of `id` by, functions on several domains
     /// as `maps` says, preserving pre-widen integer bounds from `exact` when a side is left open
     pub fn project_with(
@@ -72,6 +99,7 @@ impl Shapes<'_, Guessed> {
                             && vs.iter().all(|v| matches!(v.node(), Node::Seq(_))) =>
                     {
                         let (elem, len) = self.run(id);
+                        let seen = exact.and_then(|e| self.longest(e));
                         let exact_elem = exact.and_then(|e| match self.get(e).clone() {
                             Shape::Seq { elem, .. } => Some(elem),
                             Shape::Tuple(xs) if !xs.is_empty() => {
@@ -85,6 +113,7 @@ impl Shapes<'_, Guessed> {
                             Sort::Bottom => 0,
                             _ => len.unwrap_or(u32::MAX),
                         };
+                        let max_len = Size::of(Some(max_len), seen);
                         (
                             Sort::Seq(Box::new(elem_sort)),
                             Bounds::SeqLen {
@@ -164,6 +193,7 @@ impl Shapes<'_, Guessed> {
                     Shape::Set { elem, .. } => Some(*elem),
                     _ => None,
                 });
+                let seen = exact.and_then(|e| self.longest(e));
                 let list_elem = match self.uniform_tuple(elem) {
                     Some(cols) => self.add(Shape::Tuple(cols)),
                     None => elem,
@@ -200,7 +230,10 @@ impl Shapes<'_, Guessed> {
                     return dynamic;
                 }
                 // with no value to hold, only the empty set is left
-                let max_len = if sort == Sort::Bottom { 0 } else { max_len };
+                let max_len = match sort {
+                    Sort::Bottom => Size::Within(0),
+                    _ => Size::of(Some(max_len), seen),
+                };
                 (
                     Sort::Set(Box::new(sort)),
                     Bounds::SetCap {
@@ -215,10 +248,11 @@ impl Shapes<'_, Guessed> {
                     Shape::Tuple(xs) if !xs.is_empty() => Some(self.join_all(xs.iter().copied())),
                     _ => None,
                 });
+                let seen = exact.and_then(|e| self.longest(e));
                 let (sort, bounds) = self.project_with(elem, exact_elem, maps);
                 let max_len = match sort {
-                    Sort::Bottom => 0,
-                    _ => len.unwrap_or(u32::MAX),
+                    Sort::Bottom => Size::Within(0),
+                    _ => Size::of(len, seen),
                 };
                 (
                     Sort::Seq(Box::new(sort)),
@@ -253,7 +287,7 @@ impl Shapes<'_, Guessed> {
                 (
                     Sort::Seq(Box::new(sort)),
                     Bounds::SeqLen {
-                        max_len: u32::try_from(xs.len()).unwrap_or(u32::MAX),
+                        max_len: Size::of(u32::try_from(xs.len()).ok(), None),
                         fixed: true,
                         elem: Slots::each(bounds, own),
                     },

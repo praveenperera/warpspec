@@ -41,6 +41,8 @@ pub struct Room {
     pub seq_words: Option<u32>,
     /// Members for a sparse set of no known size
     pub set_cap: Option<u32>,
+    /// One bit for each value a set of no known size draws from, where those are few enough
+    pub set_range: bool,
     /// One element past a constrained sequence's cap
     pub seq_cap: bool,
 }

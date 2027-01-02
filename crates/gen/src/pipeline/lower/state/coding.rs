@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 
 use warpspec_lir::build::state::{Leaf, read};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal, TypedVal};
-use warpspec_lir::ir::Int;
+use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::compare::eq;
@@ -220,6 +220,25 @@ pub(in crate::pipeline::lower) fn expand_words(
         return bug("mask wider than its temporary");
     }
     let out = b.let_val("ordered", rep.zero(u)?)?;
+    // a walk over the bits takes a few instructions for any number of integers
+    if words.len() > 1
+        && matches!(**elem, Rep::Int)
+        && let Some((min, _)) = interval(universe)
+    {
+        for (word, first) in words.iter().zip((min..).step_by(WORD_MEMBERS)) {
+            let left = b.let_val("left", word.clone())?;
+            b.while_loop(left.get().ne(StagedVal::u64(0))?, |b| {
+                let bit = TypedVal::<u64>::from_val(left.get())?.trailing_zeros();
+                let x = (bit.into_val().cast(Int::I64)?).wrapping_add(StagedVal::i64(first))?;
+                let n = b.share("n", out.get().field(0)?)?;
+                b.assign(out.place().field(1)?.index(n.clone())?, x)?;
+                b.assign(out.place().field(0)?, n.wrapping_add(StagedVal::u64(1))?)?;
+                let rest = left.get().wrapping_sub(StagedVal::u64(1))?;
+                b.assign_local(&left, left.get().bit_and(rest)?)
+            })?;
+        }
+        return Ok(out.get());
+    }
     for (j, x) in universe.iter().enumerate() {
         let v = konst(elem, x, u)?;
         let live = words[j / WORD_MEMBERS]
@@ -235,7 +254,75 @@ pub(in crate::pipeline::lower) fn expand_words(
     Ok(out.get())
 }
 
-pub(super) fn encode_mask(
+/// Whether every member of the sorted list `set` is in `universe`
+pub(super) fn listed_within(
+    b: &mut BlockBuilder<'_, '_>,
+    set: &StagedVal,
+    universe: &[CanonValue],
+    elem: &Rep,
+    u: &Universes,
+) -> LR<StagedVal> {
+    let n = b.share("len", set.clone().field(0)?)?;
+    if let Some((min, max)) = interval(universe) {
+        // the members are in order, so the least and the greatest tell of the rest
+        let at = |i: StagedVal| set.clone().field(1)?.index(i);
+        let last = StagedVal::select(
+            n.clone().eq(u64v(0))?,
+            u64v(0),
+            n.clone().wrapping_sub(u64v(1))?,
+        )?;
+        let within =
+            (at(u64v(0))?.ge(StagedVal::i64(min))?).and(at(last)?.le(StagedVal::i64(max))?)?;
+        return Ok(n.eq(u64v(0))?.or(within)?);
+    }
+    let mut count = u64v(0);
+    for word in encode_words(b, set, universe, elem, u)? {
+        let ones = TypedVal::<u64>::from_val(word)?.count_ones();
+        count = count.wrapping_add(ones.cast::<u64>().into_val())?;
+    }
+    Ok(count.eq(n)?)
+}
+
+/// The sorted list `set` as one bit for each of `universe`, 64 to a word. A member that is not
+/// one of them has no bit
+pub(super) fn encode_words(
+    b: &mut BlockBuilder<'_, '_>,
+    set: &StagedVal,
+    universe: &[CanonValue],
+    elem: &Rep,
+    u: &Universes,
+) -> LR<Vec<StagedVal>> {
+    let count = universe.len().div_ceil(WORD_MEMBERS);
+    if count > 1
+        && let Some((min, max)) = interval(universe)
+    {
+        let words = b.let_val(
+            "bits",
+            StagedVal::array(Ty::Int(Int::U64), vec![u64v(0); count])?,
+        )?;
+        b.for_range_val("j", u64v(0), set.clone().field(0)?, |b, j| {
+            let x = b.share("member", set.clone().field(1)?.index(j)?)?;
+            let within =
+                (x.clone().ge(StagedVal::i64(min))?).and(x.clone().le(StagedVal::i64(max))?)?;
+            b.if_then(within, |b| {
+                let at = x.wrapping_sub(StagedVal::i64(min))?.cast(Int::U64)?;
+                let at = b.share("at", at)?;
+                let word = b.share("word", at.clone().shift_right(u64v(6))?)?;
+                let bit = u64v(1).shift_left(at.bit_and(u64v(63))?)?;
+                let held = words.get().index(word.clone())?.bit_or(bit)?;
+                b.assign(words.place().index(word)?, held)
+            })
+        })?;
+        return (0..count)
+            .map(|i| Ok(words.get().index(u64v(i as u64))?))
+            .collect();
+    }
+    (universe.chunks(WORD_MEMBERS))
+        .map(|chunk| encode_mask(b, set, chunk, elem, u))
+        .collect()
+}
+
+fn encode_mask(
     b: &mut BlockBuilder<'_, '_>,
     set: &StagedVal,
     universe: &[CanonValue],

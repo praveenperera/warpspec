@@ -23,7 +23,8 @@ const MAX_INT_BITS: u32 = 32;
 const MAX_SEQ_WORDS: u32 = 16;
 /// The first words past the one or two an open sequence gets by its element's width
 const FIRST_SEQ_WORDS: u32 = 4;
-/// The most members an open sparse set holds, as `--set-cap` allows
+/// The most members an open sparse set holds, as `--set-cap` allows. A set of a short range of
+/// integers can have one bit for each instead, which no set of them outgrows
 const MAX_SET_CAP: u32 = 64;
 
 /// A value that did not fit the layout of a search that stopped for it
@@ -167,12 +168,17 @@ fn candidates(
         guess.seq_cap,
     ];
     let kinds = open.iter().filter(|&&open| open).count();
-    if kinds == 0 {
-        return vec![];
+    let mut tried = vec![];
+    if guess.set_range && !now.wider.set_range {
+        let mut options = raise(now, &open);
+        options.wider.set_range = true;
+        tried.push(options);
     }
-    let mut tried = vec![raise(now, &open)];
+    if kinds > 0 {
+        tried.push(raise(now, &open));
+    }
     if open[0] && all.seq {
-        let mut options = tried[0];
+        let mut options = raise(now, &open);
         while let Some(words) = more_seq(options) {
             options.wider.seq_words = Some(words);
             tried.push(options);
@@ -205,6 +211,7 @@ fn room(options: CompileOptions, integers: IntegerPolicy) -> Room {
         },
         seq_words: options.seq_room(),
         set_cap: options.set_room(),
+        set_range: options.wider.set_range,
         seq_cap: options.cap_room(),
     }
 }
@@ -367,6 +374,31 @@ mod tests {
         };
         assert_eq!(tried(start, &cap, &every()), [(5, None, 16, true)]);
         assert!(tried(start, &Guess::default(), &every()).is_empty());
+    }
+
+    #[test]
+    fn a_set_of_a_short_range_gets_a_bit_for_each_value_first() {
+        let start = CompileOptions::default();
+        let guess = Guess {
+            set_range: true,
+            ..set()
+        };
+        let ranges = |now| -> Vec<bool> {
+            (candidates(now, &guess, &guess, IntegerPolicy::Math).iter())
+                .map(|options| options.wider.set_range)
+                .collect()
+        };
+        // the listed form is left for a model whose bits take too many words
+        assert_eq!(ranges(start), [true, false]);
+        assert_eq!(
+            tried(start, &guess, &guess),
+            [(5, None, 32, false), (5, None, 32, false)]
+        );
+        let full = CompileOptions {
+            set_cap: Some(MAX_SET_CAP),
+            ..start
+        };
+        assert_eq!(ranges(full), [true]);
     }
 
     #[test]

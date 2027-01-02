@@ -504,7 +504,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::types::{Bounds, Sort};
+    use crate::pipeline::types::{Bounds, Size, Sort};
     use warpspec_sema::hir::BuiltinId;
     use warpspec_value::canon::NameTable;
 
@@ -697,7 +697,7 @@ mod tests {
         assert!(matches!(
             h_bounds,
             Bounds::SeqLen {
-                max_len: 2,
+                max_len: Size::Within(2),
                 fixed: false,
                 elem,
             } if matches!(&*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
