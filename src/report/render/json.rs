@@ -145,8 +145,9 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
                     }
                 };
             }
-            Verdict::LivenessViolated { property, lasso } => {
-                out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
+            Verdict::LivenessViolated { properties, lasso } => {
+                let names: Vec<_> = properties.names().collect();
+                out["violation"] = json!({"kind":"temporal","property":properties.first(),"properties":names,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
                 if *display == TraceDisplay::Shown {
                     out["lasso_trace"] = lasso.json.clone();
                 }

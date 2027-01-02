@@ -28,6 +28,7 @@ use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
+use warpspec_abi::wire::envelope::WalkFound;
 use warpspec_abi::wire::{CheckpointRefusal, KeyWidth, LivenessStats, VisitedIndex};
 
 pub(crate) use frontier::Discovered;
@@ -49,7 +50,8 @@ use visited::{Admitted, IndexStop};
 
 /// What a search discovered, in the order one worker finds it, and what it used
 pub(crate) struct Discoveries<P: Spec> {
-    pub(crate) walk_fault: Option<crate::WalkFault>,
+    /// The behavior a random walk leaves to the interpreter
+    pub(crate) walk_handoff: Option<crate::WalkHandoff>,
     /// The store the visited keys ended in
     pub(crate) index: Option<VisitedIndex>,
     /// What the liveness pass used, where the search recorded a graph for one
@@ -126,7 +128,7 @@ impl<P: Spec> Discoveries<P> {
     pub(crate) fn new(storage: &Storage) -> Result<Self> {
         Ok(Self {
             states: Discovered::new(storage.state_spill().as_ref())?,
-            walk_fault: None,
+            walk_handoff: None,
             index: None,
             liveness: None,
             checkpoint: None,
@@ -158,10 +160,6 @@ impl<P: Spec> Discoveries<P> {
     }
 }
 
-fn is_walk(request: &Request) -> bool {
-    matches!(request.search, Search::Generate(_) | Search::Simulate(_))
-}
-
 /// Runs `request` on the installed model, leaving in `seen` what it discovered. No answer
 /// depends on the workers `storage` asks for
 pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage: &Storage) -> Result<SearchExit> {
@@ -179,7 +177,7 @@ pub(crate) fn run_sized<P: Spec>(
     sizes: Option<Sizes>,
 ) -> Result<SearchExit> {
     seen.encoding = None;
-    seen.walk_fault = None;
+    seen.walk_handoff = None;
     let route = Route::of::<P>(request, storage);
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
@@ -220,11 +218,15 @@ fn begin<P: Spec>(
         return Err(eyre!("the request and the model disagree about temporal checks"));
     }
     if checked.on
-        && let Some(why) = unchecked_properties(request)
+        && let Some(why) = unchecked_properties::<P>(request)
     {
         return Ok(refusal(why, Progress::BeforeInit));
     }
-    let (mut live, full_states) = if request.liveness {
+    let walks = match &request.search {
+        Search::Simulate(w) | Search::Generate(w) => Some(w),
+        Search::Bfs | Search::Dfid { .. } | Search::Continue => None,
+    };
+    let (mut live, full_states) = if request.liveness && walks.is_none() {
         use warpspec_abi::check_order::TemporalGraph;
         match TemporalGraph::select(meta.symmetry, meta.view) {
             Err(why) => return refused(crate::HostStop::unsupported(why).into()),
@@ -245,6 +247,11 @@ fn begin<P: Spec>(
         (None, false)
     };
     let batch = mode.init_batch() == InitBatch::Whole;
+    if let Some(w) = walks
+        && (meta.init_error.is_some() || (P::init().is_empty() && meta.init_generated > 0))
+    {
+        return Ok(walk::hand_over_init::<P>(w, WalkFound::Undecided, &mut seen.walk_handoff));
+    }
     if batch && meta.init_error.is_some() {
         return Ok(refusal("incomplete Init batch", Progress::Unavailable));
     }
@@ -279,18 +286,20 @@ fn begin<P: Spec>(
     if let Some(recorder) = &mut live {
         recorder.start()?;
     }
-    let walks = is_walk(request);
-    if batch && walks && meta.init_generated == 0 {
-        let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
-        return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
-    }
-    if let Search::Simulate(w) | Search::Generate(w) = &request.search
-        && meta.runtime.is_none()
-        && checked.action.is_empty()
-        && meta.init_error.is_none()
-        && meta.init_generated == P::init().len() as u64
-    {
-        return walk::search::<P>(w, mode, request.deadlock, &mut seen.walk_fault);
+    if let Some(w) = walks {
+        if meta.init_generated == 0 {
+            let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
+            return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
+        }
+        if meta.runtime.is_some() {
+            return Ok(refusal("random walks of a model that reads TLC's runtime", Progress::Unavailable));
+        }
+        let temporal = match request.liveness.then(|| storage.live_spill()).transpose() {
+            Ok(temporal) => temporal,
+            Err(e) => return refused(e),
+        };
+        let checks = walk::Checks { mode, deadlock: request.deadlock, properties: checked, temporal: temporal.as_ref() };
+        return walk::search::<P>(w, checks, &mut seen.walk_handoff);
     }
     let progress = claim_progress::<P>(mode, roots.len(), seen.states.len());
     let Some(route) = route.filter(|_| meta.init_error.is_none() && meta.init_generated == roots.len()) else {
@@ -326,12 +335,14 @@ fn begin<P: Spec>(
 }
 
 /// Why this search cannot check the model's PROPERTIES
-fn unchecked_properties(request: &Request) -> Option<&'static str> {
+fn unchecked_properties<P: Spec>(request: &Request) -> Option<&'static str> {
     match request.search {
         Search::Continue => Some("PROPERTIES under --continue"),
-        Search::Simulate(_) | Search::Generate(_) => Some("PROPERTIES of random walks"),
         Search::Dfid { .. } if request.liveness => Some("temporal PROPERTIES under --dfid"),
-        Search::Bfs | Search::Dfid { .. } => None,
+        Search::Simulate(_) | Search::Generate(_) if request.liveness && (P::meta().symmetry || P::meta().view) => {
+            Some("temporal PROPERTIES of random walks under SYMMETRY or VIEW")
+        }
+        Search::Bfs | Search::Dfid { .. } | Search::Simulate(_) | Search::Generate(_) => None,
     }
 }
 

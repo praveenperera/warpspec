@@ -142,6 +142,9 @@ impl Stream {
                 1,
                 format_args!("Temporal property {name} was violated.\n"),
             ),
+            Failure::TemporalProperties(names) => {
+                self.emit(2116, 1, format_args!("{}\n", names.message()))
+            }
             Failure::InvariantRaised { name, error } => self.nested(
                 2111,
                 &format!("Evaluating invariant {name} failed.\n"),
@@ -161,6 +164,7 @@ impl Stream {
             ),
             Failure::NextRaised(error) => self.next(error),
             Failure::WalkRaised(error) => self.unexpected(EVAL, check_code(error), error),
+            Failure::WalkedAtomRaised(error) => self.unexpected(EVAL, fault_code(error), error),
             Failure::InitIncomplete { state: None, .. } => self.emit(
                 2106,
                 1,

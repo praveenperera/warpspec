@@ -262,6 +262,14 @@ impl HostStop {
         }
     }
 
+    /// Whether a temporal property's atom has no value compiled code can give
+    pub(crate) fn raised_by_an_atom(&self) -> bool {
+        matches!(
+            self.reason,
+            warpspec_abi::StopReason::LivenessAtomError | warpspec_abi::StopReason::LivenessAtomOverflow
+        )
+    }
+
     pub(crate) fn liveness_atom_error(atom: impl Into<String>, initial: bool, message: impl Into<String>) -> Self {
         Self {
             recovery: None,
@@ -880,15 +888,9 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 4;
+pub const HOST_VERSION: u64 = 6;
 
-/// An invariant raised during a compiled walk. Only replay can establish the error class.
-#[derive(Debug, PartialEq, Eq)]
-pub struct WalkFault {
-    pub which: warpspec_abi::wire::claim::Check,
-    pub behavior: u64,
-    pub generated: u64,
-}
+pub use warpspec_abi::wire::envelope::{WalkFound, WalkHandoff};
 
 /// Register evidence at the original stop, before any diagnostic evaluation
 #[derive(Debug, PartialEq, Eq)]
@@ -918,7 +920,7 @@ pub enum SeenStates {
 /// Host evidence, never a user report
 #[derive(Debug, PartialEq)]
 pub struct HostExit {
-    walk_fault: Option<WalkFault>,
+    walk_handoff: Option<WalkHandoff>,
     index: Option<warpspec_abi::wire::VisitedIndex>,
     liveness: Option<warpspec_abi::wire::LivenessStats>,
     /// Search facts admitted by the shared ABI
@@ -1078,7 +1080,7 @@ impl HostExit {
         Ok(Self {
             index: None,
             liveness: None,
-            walk_fault: None,
+            walk_handoff: None,
             claim,
             registers,
             seen_states,
@@ -1086,27 +1088,36 @@ impl HostExit {
         })
     }
 
-    pub fn with_walk_fault(mut self, fault: Option<WalkFault>) -> Result<Self> {
+    pub fn with_walk_handoff(mut self, handoff: Option<WalkHandoff>) -> Result<Self> {
         use warpspec_abi::wire::claim::{EngineStop, Progress, Search, SearchExit, Stop};
-        if let Some(fault) = fault {
+        if let Some(handoff) = handoff {
             let (Search::Simulate(w) | Search::Generate(w)) = &self.claim.request().search else {
-                bail!("walk fault outside a walk");
+                bail!("walk handoff outside a walk");
+            };
+            let before = handoff.before;
+            let passed = w.selected_walk.map_or(handoff.behavior, |_| 0);
+            let follows = match &handoff.found {
+                WalkFound::InvariantRaised { generated, .. } => *generated > before.generated,
+                WalkFound::InitialProperty(_) => before.generated == before.initial && passed == 0,
+                WalkFound::Undecided | WalkFound::ActionProperty(_) | WalkFound::TemporalProperty(_) => true,
             };
             if !matches!(self.claim.outcome(), SearchExit::Stopped(EngineStop {
                 reason: Stop::Unsettled { .. }, progress: Progress::Unavailable,
-            })) || fault.generated < 2
-                || fault.behavior >= w.requested.get()
-                || w.selected_walk.is_some_and(|id| id != fault.behavior)
+            })) || !follows
+                || before.completed_walks != passed
+                || before.successors().is_none_or(|n| n < before.total_depth)
+                || handoff.behavior >= w.requested.get()
+                || w.selected_walk.is_some_and(|id| id != handoff.behavior)
             {
-                bail!("invalid walk fault evidence");
+                bail!("invalid walk handoff");
             }
-            self.walk_fault = Some(fault);
+            self.walk_handoff = Some(handoff);
         }
         Ok(self)
     }
 
-    pub fn walk_fault(&self) -> Option<&WalkFault> {
-        self.walk_fault.as_ref()
+    pub fn walk_handoff(&self) -> Option<&WalkHandoff> {
+        self.walk_handoff.as_ref()
     }
 
     /// Attach the runner's state to its original evidence
@@ -1151,11 +1162,7 @@ impl HostExit {
             },
             arena: self.arena.as_deref(),
             checkpoint: self.checkpoint.as_ref(),
-            walk_fault: self.walk_fault.as_ref().map(|f| envelope::WalkFault {
-                which: &f.which,
-                behavior: f.behavior,
-                generated: f.generated,
-            }),
+            walk_handoff: self.walk_handoff.as_ref(),
         })?)
     }
 }

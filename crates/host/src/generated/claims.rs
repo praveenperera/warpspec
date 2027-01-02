@@ -79,7 +79,7 @@ impl WithModel for ClaimSearch<'_> {
         // admitting the claim
         let conclusive_stop = match &outcome {
             SearchExit::Stopped(stop) => match stop.reason {
-                Stop::Unsettled { .. } | Stop::Internal { .. } => seen.walk_fault.is_none(),
+                Stop::Unsettled { .. } | Stop::Internal { .. } => seen.walk_handoff.is_none(),
                 Stop::Capacity { .. } | Stop::Encoding { .. } | Stop::Fork { .. } | Stop::Refusal { .. } => false,
             },
             SearchExit::Startup(_) | SearchExit::Bfs(_) | SearchExit::Dfid(_)
@@ -100,7 +100,7 @@ impl WithModel for ClaimSearch<'_> {
         let (outcome, arena) = match arena {
             Ok(arena) => (outcome, arena),
             Err(why) => {
-                seen.walk_fault = None;
+                seen.walk_handoff = None;
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
@@ -110,7 +110,7 @@ impl WithModel for ClaimSearch<'_> {
         }
         if matches!(claim.outcome(), SearchExit::Stopped(_)) {
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
-                .with_state(arena, None).with_walk_fault(seen.walk_fault);
+                .with_state(arena, None).with_walk_handoff(seen.walk_handoff);
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));

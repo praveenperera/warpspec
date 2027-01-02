@@ -525,8 +525,8 @@ fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> 
             AnswerKind::Violation,
             property.clone(),
         ),
-        Verdict::LivenessViolated { property, .. } => {
-            O::answered(13, AnswerKind::Violation, property.clone())
+        Verdict::LivenessViolated { properties, .. } => {
+            O::answered(13, AnswerKind::Violation, properties.first())
         }
         Verdict::NextError {
             cause: warpspec_interp::NextCause::Incomplete,
@@ -619,8 +619,9 @@ pub(super) fn resolution(
 /// What a check that startup settled would report, for a run that has no answer of its own to give
 pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
     match verdict {
-        Verdict::PropertyViolated { property, .. } | Verdict::LivenessViolated { property, .. } => {
-            format!("property {property} is violated")
+        Verdict::PropertyViolated { property, .. } => format!("property {property} is violated"),
+        Verdict::LivenessViolated { properties, .. } => {
+            format!("property {} is violated", properties.first())
         }
         Verdict::Passed
         | Verdict::Violated { .. }
@@ -870,11 +871,10 @@ mod tests {
             assert_eq!(trace, original);
         }
         let mut v = Verdict::LivenessViolated {
-            property: "Live".into(),
+            properties: warpspec_interp::ViolatedProperties::new(None, "Live"),
             lasso: Lasso {
                 stem: 1,
                 cycle: 1,
-                text: "raw".into(),
                 json: json!({"stem":[raw],"cycle":[raw],"back_to":{"state":2,"action":"Stuttering"}}),
             },
         };

@@ -359,13 +359,11 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
-            let finalized = found
+            let (properties, finalized) = found
                 .print(m, g, &rp, finalizers, s.stop_counts())
                 .map_err(stop)?;
-            let live::Violation {
-                property, lasso, ..
-            } = found;
-            verdict = Verdict::LivenessViolated { property, lasso };
+            let lasso = found.lasso;
+            verdict = Verdict::LivenessViolated { properties, lasso };
             ending = finalized.map(Ending::Failure);
         }
     }
@@ -377,10 +375,10 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, states)) =
+        && let Some((properties, lasso, states)) =
             unreduced_liveness(m, &props, init, plan, exec, limits, start)?
     {
-        verdict = Verdict::LivenessViolated { property, lasso };
+        verdict = Verdict::LivenessViolated { properties, lasso };
         ending = ending.map(|_| Ending::Lasso(states));
     }
     let stats = stats.finish(start.elapsed().as_secs_f64());

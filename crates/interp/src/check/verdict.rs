@@ -190,9 +190,9 @@ pub enum Verdict {
         message: String,
         error: Option<(String, CheckError)>,
     },
-    /// A temporal PROPERTY fails on the behavior the lasso shows
+    /// Temporal PROPERTIES fail on the behavior the lasso shows
     LivenessViolated {
-        property: String,
+        properties: ViolatedProperties,
         lasso: Lasso,
     },
     /// Evaluating a PROPERTY's state predicate, the named atom, on an initial state raised an
@@ -237,6 +237,71 @@ pub enum Verdict {
     Continued(Vec<crate::diag::ContinueFailure>),
 }
 
+/// The temporal PROPERTIES one counterexample violates, each once in the cfg's order. TLC
+/// evaluates them all on the lasso it found and names every one that is false there
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViolatedProperties {
+    first: String,
+    rest: Vec<String>,
+}
+
+impl ViolatedProperties {
+    /// `names` without their repeats, or `found` alone, the property whose check found the
+    /// counterexample, where there are none
+    pub fn new(names: impl IntoIterator<Item = String>, found: &str) -> Self {
+        let mut names = names.into_iter();
+        let first = names.next().unwrap_or_else(|| found.to_string());
+        let mut rest = Vec::new();
+        for name in names {
+            if name != first && !rest.contains(&name) {
+                rest.push(name);
+            }
+        }
+        Self { first, rest }
+    }
+
+    pub fn first(&self) -> &str {
+        &self.first
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.first)
+            .chain(&self.rest)
+            .map(String::as_str)
+    }
+
+    /// TLC's message for them
+    pub fn message(&self) -> String {
+        let Some((last, middle)) = self.rest.split_last() else {
+            return format!("Temporal property {} was violated.", self.first);
+        };
+        if middle.is_empty() {
+            return format!(
+                "Temporal properties {} and {last} were violated.",
+                self.first
+            );
+        }
+        let middle = middle.join(", ");
+        format!(
+            "Temporal properties {}, {middle}, and {last} were violated.",
+            self.first
+        )
+    }
+}
+
+/// Exactly the one property of that name
+impl PartialEq<str> for ViolatedProperties {
+    fn eq(&self, name: &str) -> bool {
+        self.rest.is_empty() && self.first == name
+    }
+}
+
+impl PartialEq<&str> for ViolatedProperties {
+    fn eq(&self, name: &&str) -> bool {
+        *self == **name
+    }
+}
+
 /// A liveness counterexample: a behavior that runs through `stem` states into a cycle of
 /// `cycle` states it repeats forever, as TLC prints it and as the runner's JSON
 /// (`{"stem", "cycle", "back_to"}`)
@@ -245,7 +310,6 @@ pub struct Lasso {
     pub stem: u64,
     /// At least 1: a cycle of one state stutters there
     pub cycle: u64,
-    pub text: String,
     pub json: Json,
 }
 

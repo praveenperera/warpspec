@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::CompileOptions;
-use warpspec_host::{Registers, SeenStates};
+use warpspec_host::{Registers, SeenStates, WalkFound, WalkHandoff};
 use warpspec_interp::{
     self as interp, LiveEffects, Options, ReadyRun, RunConfig, SimOptions, StartupOutcome, Stop,
     WalkKind, WalkPlan,
@@ -153,7 +153,7 @@ fn execute(
         );
     }
     if ready.needs_tlc_runtime() {
-        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for TLC runtime operations, properties or seeded draws".into()), output);
+        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for TLC runtime operations or seeded draws".into()), output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
@@ -202,14 +202,11 @@ fn execute(
             Source::Generated(Box::new(package))
         }
     };
-    let Walkable {
-        init_generated,
-        supported,
-    } = Walkable::of(&source)?;
+    let Walkable { init, supported } = Walkable::of(&source)?;
     if !supported {
         return decline(
             ready,
-            "compiled walks require safety checks and a complete initial vector without VIEW"
+            "compiled walks check no temporal property under SYMMETRY or any state under VIEW"
                 .into(),
             output,
         );
@@ -266,37 +263,19 @@ fn execute(
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
         Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
     };
-    if let Some(fault) = exit.walk_fault() {
-        let names = match &exec_model {
-            ExecModel::Compiled(p) => {
-                &p.lir()
-                    .ok_or_else(|| Stop::Fault("missing walk module".into()))?
-                    .meta
-                    .invariant_names
-            }
-            ExecModel::Cached(c) => &c.meta.invariant_names,
-        };
-        let which = &fault.which;
-        if fault.generated <= init_generated
-            || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
-        {
+    if let Some(handoff) = exit.walk_handoff() {
+        if handoff.before.initial != init.generated {
             return Err(Stop::Fault(
-                "walk fault does not match the compiled model".into(),
+                "walk handoff does not match the compiled model".into(),
             ));
         }
-        let finished = ready.walk()?;
-        if !matches!(&finished.report.verdict, interp::Verdict::InvariantError {
-            invariant, at: interp::InvariantErrorAt::Successor(_), ..
-        } if invariant == which.name.as_str())
-            || !finished.simulation.as_ref().is_some_and(|simulation| {
-                let replay = &simulation.stats;
-                replay.initial == Some((init_generated, init_generated))
-                    && replay.states_generated == fault.generated
-                    && replay.failing_trace == Some(fault.behavior)
-            })
-        {
+        let finished = ready.resume_walk(interp::Resume {
+            behavior: handoff.behavior,
+            before: handoff.before,
+        })?;
+        if !confirmed(handoff, &finished) {
             return Err(Stop::Fault(
-                "walk invariant error disagrees with replay".into(),
+                "compiled walk disagrees with the interpreter's".into(),
             ));
         }
         return Ok(report::Completion::finished(finished));
@@ -351,7 +330,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, init, claim)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -362,33 +341,83 @@ fn execute(
     Ok(report::Completion::searched(finished, evidence))
 }
 
+/// Whether the interpreter ends the handed-over behavior with what compiled code found there
+fn confirmed(handoff: &WalkHandoff, finished: &interp::FinalReport) -> bool {
+    use interp::{InvariantErrorAt, PropertyKind, Verdict};
+    let verdict = &finished.report.verdict;
+    let same = match &handoff.found {
+        WalkFound::Undecided => return true,
+        WalkFound::InitialProperty(which) => matches!(
+            verdict,
+            Verdict::PropertyViolated { kind: PropertyKind::Initial, property } if property == which.name.as_str()
+        ),
+        WalkFound::InvariantRaised { which, generated } => {
+            finished
+                .simulation
+                .as_ref()
+                .is_some_and(|s| s.stats.states_generated == *generated)
+                && matches!(
+                    verdict,
+                    Verdict::InvariantError { invariant, at: InvariantErrorAt::Successor(_), .. }
+                        if invariant == which.name.as_str()
+                )
+        }
+        WalkFound::ActionProperty(which) => matches!(
+            verdict,
+            Verdict::PropertyViolated { kind: PropertyKind::Action | PropertyKind::SafetyTemporal, property }
+                if property == which.name.as_str()
+        ),
+        WalkFound::TemporalProperty(which) => matches!(
+            verdict,
+            Verdict::LivenessViolated { properties, .. }
+                if properties.names().any(|name| name == which.name.as_str())
+        ),
+    };
+    let ended = finished
+        .simulation
+        .as_ref()
+        .and_then(|s| s.stats.failing_trace);
+    let at = match &handoff.found {
+        // TLC reads these before its first behavior, whichever one is replayed
+        WalkFound::InitialProperty(_) => 0,
+        WalkFound::Undecided
+        | WalkFound::InvariantRaised { .. }
+        | WalkFound::ActionProperty(_)
+        | WalkFound::TemporalProperty(_) => handoff.behavior,
+    };
+    same && ended == Some(at)
+}
+
 /// What a model lets compiled walks do, read the same way from either origin
 struct Walkable {
-    init_generated: u64,
-    /// Whether the walks need no more than safety checks and Init's complete vector
+    init: interp::InitCount,
+    /// Whether the walks can check the model's every property
     supported: bool,
 }
 
 impl Walkable {
     fn of(source: &Source) -> Result<Self, Stop> {
-        Ok(match source {
+        let (meta, temporal, unsupported) = match source {
             Source::Generated(package) => {
                 let lir = package
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
-                Self {
-                    init_generated: lir.meta.init_generated,
-                    supported: !package.checks_liveness()
-                        && matches!(lir.live, warpspec_lir::ir::Liveness::Off)
-                        && lir.meta.walkable_init(),
-                }
+                let unsupported = matches!(lir.live, warpspec_lir::ir::Liveness::Unsupported(_));
+                (&lir.meta, package.checks_liveness(), unsupported)
             }
-            Source::Cached(warm) => Self {
-                init_generated: warm.model.meta.init_generated,
-                supported: !warm.model.checks_liveness
-                    && warm.model.meta.liveness.is_none()
-                    && warm.artifact.model.meta().walkable_init(),
+            Source::Cached(warm) => {
+                let temporal = warm.model.checks_liveness;
+                let unsupported = temporal && warm.model.meta.liveness.is_none();
+                (warm.artifact.model.meta(), temporal, unsupported)
+            }
+        };
+        let (generated, distinct) = meta.init_counts();
+        Ok(Self {
+            init: interp::InitCount {
+                generated,
+                distinct,
             },
+            supported: !meta.view && !(temporal && meta.symmetry) && !unsupported,
         })
     }
 }

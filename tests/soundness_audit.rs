@@ -22,6 +22,9 @@ mod evaluation_order;
 #[path = "soundness_audit/value_order.rs"]
 mod value_order;
 
+#[path = "soundness_audit/walk_properties.rs"]
+mod walk_properties;
+
 #[path = "soundness_audit/made_strings.rs"]
 mod made_strings;
 

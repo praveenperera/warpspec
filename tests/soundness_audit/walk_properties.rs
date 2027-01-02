@@ -1,0 +1,143 @@
+//! TLC's simulator checks the PROPERTIES of each random walk: the initial predicates and the
+//! `[][A]_v` conjuncts as it walks, and the temporal ones on the finished behavior, one
+//! solution after another (`LiveCheck1.checkTrace`). A compiled walk once refused every one of
+//! them, and the interpreter read each atom at one level and on every state, so an atom TLC
+//! never reads could end the run. A raised atom
+//! ends the run as the whole behavior, and the POSTCONDITION still runs
+
+use crate::support::{BACKENDS, tlc, write_spec};
+
+struct Case {
+    name: &'static str,
+    next: &'static str,
+    defs: &'static str,
+    properties: &'static str,
+    exit: i32,
+    /// Lines TLC prints
+    says: &'static [&'static str],
+    /// States of the behavior TLC prints, its closing step not among them
+    states: usize,
+    generated: u64,
+}
+
+const CYCLE: &str = "x' = (x + 1) % 4";
+const FINITE: &str = "x < 3 /\\ x' = x + 1";
+const RAISED: &str = "TLC threw an unexpected exception.";
+const BEHAVIOR: &str = "The behavior up to this point is:";
+const DIV: &str = ": The second argument of \\div is 0.";
+const VIOLATED: &str = "Temporal property P was violated.";
+const BOTH: &str = "Temporal properties P and Q were violated.";
+const STUTTERING: &str = "Stuttering";
+
+crate::support::case_tests! {
+    /// The answers of TLC 2026.12.05 under `-simulate num=50 -depth 12`
+    walks, run;
+    // The atom of an error TLC meets on the behavior ends the run, which shows all of it
+    state_atom_raises => Case {
+        name: "AtomDiv", next: CYCLE, defs: "P == []<>(1 \\div (x - 2) = 5)", properties: "P",
+        exit: 255, says: &[RAISED, DIV, BEHAVIOR], states: 13, generated: 13,
+    },
+    // A false Assert too, where the breadth-first search exits 14
+    state_atom_asserts => Case {
+        name: "AtomAssert", next: CYCLE, defs: "P == []<>(Assert(x # 2, \"boom\"))", properties: "P",
+        exit: 255, says: &[RAISED, "\"boom\"", BEHAVIOR], states: 13, generated: 13,
+    },
+    step_atom_raises => Case {
+        name: "StepAtom", next: CYCLE, defs: "P == []<><<1 \\div (x - 2) = 5>>_x", properties: "P",
+        exit: 255, says: &[RAISED, DIV, BEHAVIOR], states: 13, generated: 13,
+    },
+    first_state_raises => Case {
+        name: "FirstOnly", next: FINITE, defs: "P == <>(1 \\div x = 5)", properties: "P",
+        exit: 255, says: &[RAISED, DIV, BEHAVIOR], states: 4, generated: 4,
+    },
+    last_state_raises => Case {
+        name: "LastOnly", next: FINITE, defs: "P == []<>(1 \\div (x - 3) = 5)", properties: "P",
+        exit: 255, says: &[RAISED, DIV, BEHAVIOR], states: 4, generated: 4,
+    },
+    // No behavior satisfies the antecedent, so TLC never divides
+    unreached_atom_is_not_read => Case {
+        name: "AtomDivNotAsked", next: CYCLE, defs: "P == (x = 1) => <>(1 \\div (x - 2) = 5)", properties: "P",
+        exit: 0, says: &[], states: 0, generated: 601,
+    },
+    // The first conjunct is violated before the second one's atom raises
+    earlier_solution_is_reported => Case {
+        name: "AtomDivAfterBad", next: "x' = IF x < 3 THEN x + 1 ELSE x",
+        defs: "P == <>(x = 9) /\\ [](x = 7 => <>(1 \\div (x - 2) = 5))", properties: "P",
+        exit: 13, says: &[VIOLATED, STUTTERING], states: 4, generated: 13,
+    },
+    earlier_property_is_reported => Case {
+        name: "TwoOneRaises", next: CYCLE, defs: "P == <>(x = 9)\nQ == []<>(1 \\div (x - 2) = 5)", properties: "P Q",
+        exit: 13, says: &[BOTH, STUTTERING], states: 1, generated: 13,
+    },
+    several_properties => Case {
+        name: "StutterEnd", next: FINITE, defs: "P == <>(x = 9)\nQ == []<>(x = 0)", properties: "P Q",
+        exit: 13, says: &[BOTH, STUTTERING], states: 4, generated: 4,
+    },
+    // in the order the cfg lists them, whichever check found the cycle
+    three_properties => Case {
+        name: "LoopName", next: CYCLE, defs: "P == <>[](x = 1)\nQ == <>(x = 2)\nR == []<>(x = 9)", properties: "R Q P",
+        exit: 13, says: &["Temporal properties R, Q, and P were violated.", STUTTERING], states: 1, generated: 13,
+    },
+    // both conjuncts of P fail, and TLC names it once
+    repeated_property => Case {
+        name: "Conj", next: FINITE, defs: "P == <>(x = 9) /\\ []<>(x = 0)\nQ == []<>(x = 7)", properties: "P Q",
+        exit: 13, says: &[BOTH, STUTTERING], states: 4, generated: 4,
+    },
+    // the first behavior fails on its third step
+    step_property => Case {
+        name: "StepFalse", next: CYCLE, defs: "P == [][x' # 3]_x", properties: "P",
+        exit: 13, says: &["Action property P is violated."], states: 4, generated: 4,
+    },
+}
+
+fn spec(name: &str, next: &str, defs: &str, cfg: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}\n{defs}\n====\n"
+    );
+    let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{cfg}\n");
+    write_spec(dir.path(), name, &tla, &cfg);
+    dir
+}
+
+/// The breadth-first search names every property its lasso violates too, in the
+/// cfg's order (TLC 2026.12.27: 4 states generated)
+#[test]
+fn a_search_names_every_violated_property() {
+    let defs = "P == <>(x = 9) /\\ []<>(x = 0)\nQ == []<>(x = 1)\nR == <>(x = 3)\nS == <>[](x = 1)\nV == <<x>>";
+    for (cfg, names, end) in [
+        ("PROPERTIES P Q R S", "P, Q, and S", 5),
+        ("PROPERTIES S R P", "S, R, and P", 4),
+        ("PROPERTIES S R P\nVIEW V", "S, R, and P", 4),
+    ] {
+        let dir = spec("SearchNames", FINITE, defs, cfg);
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), b, &["SearchNames"]);
+            let at = format!("{cfg} {b}: {text}");
+            assert_eq!(code, Some(13), "{at}");
+            let says = format!("Error: Temporal properties {names} were violated.\n");
+            assert!(text.contains(&says), "{at}");
+            assert!(text.contains(&format!("State {end}: Stuttering")), "{at}");
+            assert!(text.contains("4 states generated, 4 distinct states found"), "{at}");
+        }
+    }
+}
+
+fn run(case: Case) {
+    let Case { name, next, defs, properties, exit, says, states, generated } = case;
+    let dir = spec(name, next, defs, &format!("PROPERTIES {properties}"));
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let (code, text) = tlc(dir.path(), b, &["-simulate", "num=50", "-depth", "12", name]);
+        let at = format!("{name} {b}: {text}");
+        assert_eq!(code, Some(exit), "{at}");
+        for line in says {
+            assert!(text.contains(line), "{line}: {at}");
+        }
+        let shown = text
+            .lines()
+            .filter(|l| l.starts_with("State ") && !l.ends_with(STUTTERING))
+            .count();
+        assert_eq!(shown, states, "{at}");
+        assert!(text.contains(&format!("The number of states generated: {generated}\n")), "{at}");
+    }
+}

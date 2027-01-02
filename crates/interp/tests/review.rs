@@ -3239,7 +3239,7 @@ fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
     let r =
         check(&fair_p, &fair_c, &Options::default(), Limits::default()).expect("check FairCdotSub");
     assert!(
-        matches!(r.verdict, Verdict::LivenessViolated { ref property, .. } if property == "Goal"),
+        matches!(r.verdict, Verdict::LivenessViolated { ref properties, .. } if properties == "Goal"),
         "expected Goal violation, got {:?}",
         r.verdict
     );
@@ -4230,9 +4230,11 @@ fn ordered_startup_keeps_output_on_mode_refusals() {
         "INIT Init NEXT Next PROPERTY T U",
         &Options::default(),
     );
+    let report = result.expect("a walk checks several temporal properties");
     assert!(
-        matches!(&result,Err(Stop::Startup {stop: reason, prints: startup, ..}) if matches!(&**reason,Stop::Unsupported(m) if m.contains("multiple temporal")) && *startup==[["\"boot\""]]),
-        "{result:?}"
+        matches!(&report.verdict, Verdict::LivenessViolated { properties, .. } if properties == "T"),
+        "{:?}",
+        report.verdict
     );
 }
 

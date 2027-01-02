@@ -331,6 +331,12 @@ fn tlc_logs_give_the_verdict_or_none() {
         tlc_log_outcome("Error: Temporal properties were violated.\n"),
         Some(Outcome::LivenessFailure(None))
     );
+    for named in ["Live and Fair", "Live, Fair, and Done"] {
+        assert_eq!(
+            tlc_log_outcome(&format!("Error: Temporal properties {named} were violated.\n")),
+            Some(Outcome::LivenessFailure(Some("Live".into())))
+        );
+    }
     assert_eq!(
         tlc_log_outcome("Error: Action property NoStep is violated.\n"),
         Some(Outcome::ActionPropertyFailure(Some("NoStep".into())))

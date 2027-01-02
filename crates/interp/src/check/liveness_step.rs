@@ -32,7 +32,7 @@ use crate::check::search::Search;
 use crate::check::stop::{Stop, stop};
 use crate::check::store::{Pool, Seen};
 use crate::check::symmetry::Permutations;
-use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict};
+use crate::check::verdict::{Lasso, PropertyKind, Replay, Verdict, ViolatedProperties};
 use crate::check::witness::SearchTotals;
 use crate::check::witness::{Evidence, Live};
 
@@ -57,7 +57,7 @@ pub(super) fn unreduced_liveness<'p>(
     exec: crate::uses::ExecutionPlan,
     limits: Limits,
     start: Instant,
-) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
+) -> Result<Option<(ViolatedProperties, Lasso, LassoStates)>, Stop> {
     let prog = m.prog;
     let mut s = Search {
         init_rng: m.rng_state(),
@@ -130,8 +130,11 @@ pub(super) fn unreduced_liveness<'p>(
     drop(s);
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
-    let found = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)?;
-    Ok(found.map(|f| (f.property, f.lasso, f.states)))
+    let Some(found) = live::check(m, &g, None, live::Recovery::Rerun(&exec)).map_err(stop)? else {
+        return Ok(None);
+    };
+    let properties = found.name(m, &g).map_err(stop)?;
+    Ok(Some((properties, found.lasso, found.states)))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {

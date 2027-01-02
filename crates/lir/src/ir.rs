@@ -1309,6 +1309,12 @@ impl Meta {
         self.init_stop == Some(InitStop::View)
     }
 
+    /// Init's states as TLC counts them generated, and those `init` lists
+    pub fn init_counts(&self) -> (u64, u64) {
+        let kept = self.init.len() as u64 / self.words.max(1);
+        (self.init_generated, kept)
+    }
+
     /// Whether a compiled random walk can start from `init`: Init's complete vector, with a
     /// state in it, none pruned and none compared by a VIEW
     pub fn walkable_init(&self) -> bool {

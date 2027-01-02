@@ -969,9 +969,6 @@ Prop == {prop}
     v
 }
 
-const INTERPRETED_WALK: Decline = Decline::Generation(
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
-);
 const NO_PLAN: Decline =
     Decline::Generation("the temporal property Prop, which startup gave no liveness plan");
 
@@ -997,11 +994,6 @@ fn temporal_startup_precedes_assumptions_in_both_modes() {
             let v = startup_case(backend, simulate, "<>(x = 1)", "ASSUME FALSE", 10);
             assert_eq!(v["error"]["kind"], "assumption", "{v}");
             for prop in ["<>(x = 1)", r"(TRUE \/ <>(x = 1)) /\ <>(x = 1)"] {
-                if simulate && forces_compiled(backend) {
-                    let v = startup_case(backend, simulate, prop, "", 1);
-                    assert_declined(prop, Some(1), &v, INTERPRETED_WALK);
-                    continue;
-                }
                 let v = startup_case(backend, simulate, prop, "", 13);
                 assert_eq!(v["violation"]["property"], "Prop", "{v}");
                 assert_eq!(
@@ -1040,9 +1032,9 @@ fn temporal_startup_with_no_solutions_keeps_simulation_checks() {
         assert_eq!(v["error"]["kind"], "assumption", "{v}");
         let mixed = format!(r"({fold}) /\ [][x' = 0]_x");
         if forces_compiled(backend) {
-            for (prop, why) in [(fold, NO_PLAN), (&mixed, INTERPRETED_WALK)] {
+            for prop in [fold, &mixed] {
                 let v = startup_case(backend, true, prop, "", 1);
-                assert_declined(prop, Some(1), &v, why);
+                assert_declined(prop, Some(1), &v, NO_PLAN);
             }
             continue;
         }

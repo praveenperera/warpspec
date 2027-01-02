@@ -249,6 +249,11 @@ fn every_kind_of_report_matches_the_schema() {
         "violation",
     );
     assert_eq!(lasso["violation"]["kind"], "temporal");
+    assert_eq!(lasso["violation"]["property"], "ReachesN");
+    assert_eq!(
+        lasso["violation"]["properties"],
+        Value::from(vec!["ReachesN"])
+    );
     assert!(lasso["lasso_trace"]["back_to"].is_object());
 
     let simulated = check(

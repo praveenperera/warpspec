@@ -165,8 +165,9 @@ static ACTION_PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
 static INIT_PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"Error: Property .* is violated by the initial state").expect("static regex")
 });
+/// The first property named, which is the one a report of several gives as its `property`
 static TEMPORAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"Error: Temporal property (\S+) was violated").expect("static regex")
+    Regex::new(r"Error: Temporal propert(?:y|ies) (\S+?)(?: was|,| and) ").expect("static regex")
 });
 static SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^(\d+) states generated, (\d+) distinct states found, 0 states left on queue")

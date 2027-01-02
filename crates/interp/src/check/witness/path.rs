@@ -294,14 +294,10 @@ impl WireReplay {
         live::normalize_walk(&mut walk, &mut cycle);
         let stem = walk.len();
         walk.extend(cycle);
-        if s.prog.plan.view.is_none() {
-            plan.attribute(s.m, &states, &walk, stem)?;
-        }
-        let property = check_entry.property.clone();
-        let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
-            labels.get(&(a, b))
-        })?;
-        Ok((Verdict::LivenessViolated { property, lasso }, behavior))
+        let properties = plan.violated(s.m, &check_entry.property, (&states, &walk, stem))?;
+        let (lasso, behavior) =
+            live::render_walk(s.m, &states, &walk, stem, |a, b| labels.get(&(a, b)))?;
+        Ok((Verdict::LivenessViolated { properties, lasso }, behavior))
     }
 }
 

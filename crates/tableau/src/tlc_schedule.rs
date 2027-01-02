@@ -18,6 +18,9 @@
 //!   with its own short-circuit (`LNConj.eval`, `LNDisj.eval`). Each becomes a
 //!   [`Compound`], a derived state atom numbered after the model's own
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
 use crate::gba::{MAX_NODES, R};
 use crate::tf::{Tf, push_uniq};
 
@@ -84,6 +87,24 @@ pub struct Solution {
     /// The checks, ascending, with a disjunct here that has no `[]<>` or `<>[]` part
     /// (`OrderOfSolution.hasEmptyPEM`), so reaching an accepting particle violates the first
     pub safety_checks: Vec<usize>,
+    /// The disjuncts this solution decides, each with the check it is of
+    pub disjuncts: Vec<(usize, Tf)>,
+}
+
+/// An atom TLC's simulator evaluates on a finished behavior, on states given by their
+/// positions in it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorRead {
+    State {
+        at: usize,
+        atom: usize,
+    },
+    /// A stuttering step has one position at both ends
+    Step {
+        from: usize,
+        to: usize,
+        atom: usize,
+    },
 }
 
 /// One particle of TLC's tableau graph (`TBGraphNode`): its state predicates in particle
@@ -142,6 +163,94 @@ impl Schedule {
             }
         }
         Ok(true)
+    }
+
+    /// Evaluates `solution`'s atoms on a finished behavior in the order of TLC's simulator
+    /// (`LiveCheck1.constructBEGraph`), stopping at the first that raises. `path` numbers the
+    /// behavior's states, equal states alike.
+    ///
+    /// Without a tableau each distinct state and step is read once, a new state's stuttering
+    /// step before the step into it. With one, every position reads its state and both steps,
+    /// and a particle is tested only where the behavior reaches it
+    pub fn read_behavior<E>(
+        &self,
+        solution: &Solution,
+        path: &[u32],
+        read: impl FnMut(BehaviorRead) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        let Some(&first) = path.first() else {
+            return Ok(());
+        };
+        let read = RefCell::new(read);
+        let ask = |r: BehaviorRead| (read.borrow_mut())(r);
+        let states = |at: usize| {
+            let mut atoms = solution.state.iter();
+            atoms.try_for_each(|&k| {
+                let atom = k as usize;
+                ask(BehaviorRead::State { at, atom }).map(drop)
+            })
+        };
+        let actions = |from: usize, to: usize| {
+            let mut checks = solution.action_checks.iter();
+            checks.try_for_each(|check| {
+                let source = |atom| ask(BehaviorRead::State { at: from, atom });
+                let step = |atom| ask(BehaviorRead::Step { from, to, atom });
+                check.evaluate(source, step).map(drop)
+            })
+        };
+        states(0)?;
+        actions(0, 0)?;
+        if solution.particles.is_empty() {
+            let mut met = HashSet::from([first]);
+            let mut steps = HashSet::from([(first, first)]);
+            for (source, pair) in path.windows(2).enumerate() {
+                let (from, to) = (pair[0], pair[1]);
+                let target = source + 1;
+                if met.insert(to) {
+                    states(target)?;
+                    actions(target, target)?;
+                    steps.insert((to, to));
+                }
+                if steps.insert((from, to)) {
+                    actions(source, target)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut nodes = HashSet::new();
+        // adds to `found` each of `particles` the state at `at` is consistent with, once a state
+        let mut enter = |at: usize, particles: &[u32], found: &mut Vec<u32>| {
+            for &p in particles {
+                let node = (path[at], p);
+                let particle = &solution.particles[p as usize];
+                if !nodes.contains(&node)
+                    && self.consistent(particle, |atom| ask(BehaviorRead::State { at, atom }))?
+                {
+                    nodes.insert(node);
+                    found.push(p);
+                }
+            }
+            Ok(())
+        };
+        let initial: Vec<u32> = (0..).take(solution.init_particles).collect();
+        let mut sources = Vec::new();
+        enter(0, &initial, &mut sources)?;
+        for at in 1..path.len() {
+            states(at)?;
+            actions(at - 1, at)?;
+            let mut found = Vec::new();
+            for &p in &sources {
+                enter(at, &solution.particles[p as usize].next, &mut found)?;
+            }
+            actions(at, at)?;
+            let mut next = 0;
+            while let Some(&p) = found.get(next) {
+                enter(at, &solution.particles[p as usize].next, &mut found)?;
+                next += 1;
+            }
+            sources = found;
+        }
+        Ok(())
     }
 
     fn literal<E>(
@@ -550,7 +659,6 @@ pub fn build_solutions(
     state_atoms: usize,
     tick: &mut dyn FnMut() -> R<()>,
 ) -> R<Schedule> {
-    #[derive(Default)]
     struct Pem {
         ae_action: Vec<u32>,
         ae_state: Vec<u32>,
@@ -560,6 +668,8 @@ pub fn build_solutions(
         cyclic: bool,
         tfs: Vec<Tf>,
         check: usize,
+        /// The whole disjunct
+        formula: Tf,
     }
     let mut tfbin: Vec<Option<Tf>> = Vec::new();
     let mut pembin: Vec<Vec<Pem>> = Vec::new();
@@ -567,7 +677,12 @@ pub fn build_solutions(
         for conj in to_dnf(f, tick)? {
             let mut pem = Pem {
                 check,
-                ..Pem::default()
+                formula: Tf::and(conj.clone()),
+                ae_action: Vec::new(),
+                ae_state: Vec::new(),
+                ea_action: Vec::new(),
+                cyclic: false,
+                tfs: Vec::new(),
             };
             for c in conj {
                 match &c {
@@ -700,7 +815,9 @@ pub fn build_solutions(
         for p in pems.iter().filter(|p| fair.is_empty() && !p.cyclic) {
             push_uniq(&mut safety_checks, p.check);
         }
+        let mut disjuncts = Vec::with_capacity(pems.len());
         for pem in pems {
+            disjuncts.push((pem.check, pem.formula));
             for a in pem.ae_action.into_iter().chain(pem.ea_action) {
                 tick()?;
                 push_uniq(&mut action, a);
@@ -723,6 +840,7 @@ pub fn build_solutions(
             particles: tn.particles,
             init_particles: tn.init_particles,
             safety_checks,
+            disjuncts,
         });
     }
     Ok(Schedule {
@@ -1113,6 +1231,45 @@ mod tests {
         let run = |value| schedule.test_node(&[4, 3], |k| if k == 0 { Ok(value) } else { Err(k) });
         assert_eq!(run(true), Ok(false));
         assert_eq!(run(false), Err(1));
+    }
+
+    /// The reads of one check's only solution on `path`, where every state atom is `held`
+    fn reads(check: Tf, path: &[u32], held: bool) -> Vec<BehaviorRead> {
+        let schedule = build_solutions(&[], &[check], &[], 4, &mut || Ok(())).unwrap();
+        let [solution] = &schedule.solutions[..] else {
+            panic!("one solution: {schedule:?}")
+        };
+        let mut reads = Vec::new();
+        let done: Result<(), ()> = schedule.read_behavior(solution, path, |r| {
+            reads.push(r);
+            Ok(matches!(r, BehaviorRead::State { .. }) && held)
+        });
+        assert_eq!(done, Ok(()));
+        reads
+    }
+
+    #[test]
+    fn a_behavior_without_a_tableau_reads_each_new_state_and_step_once() {
+        let step = |from, to| BehaviorRead::Step { from, to, atom: 0 };
+        // []<><<A>>_v on the states 0 1 0 1
+        let check = Tf::always(Tf::eventually(Tf::Step(0, true))).neg();
+        assert_eq!(
+            reads(check, &[0, 1, 0, 1], false),
+            [step(0, 0), step(1, 1), step(0, 1), step(1, 2)]
+        );
+    }
+
+    #[test]
+    fn a_behavior_tests_a_particle_only_where_it_reaches_it() {
+        let state = |at| BehaviorRead::State { at, atom: 0 };
+        // the one initial particle of []~P is consistent with no state where P holds
+        let check = Tf::eventually(Tf::State(0, true)).neg();
+        assert_eq!(reads(check.clone(), &[0, 1, 2], true), [state(0)]);
+        // where it is, each later state is tested until the behavior meets it again
+        assert_eq!(
+            reads(check, &[0, 1, 2, 0], false),
+            [state(0), state(1), state(2)]
+        );
     }
 
     #[test]

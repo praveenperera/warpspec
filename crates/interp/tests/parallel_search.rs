@@ -103,10 +103,10 @@ Reaches == <>(\E p \in P : f[p] = {reached})"
 
         let fails = search("OrbitFails", &spec(4), cfg, workers);
         assert_eq!(counts(&fails), (106, 35, 13), "{workers}");
-        let Verdict::LivenessViolated { property, lasso } = fails.verdict else {
+        let Verdict::LivenessViolated { properties, lasso } = fails.verdict else {
             panic!("{workers}: {:?}", fails.verdict);
         };
-        assert_eq!(property, "Reaches");
+        assert_eq!(properties, "Reaches");
         assert_eq!((lasso.stem, lasso.cycle), (12, 1), "{workers}");
         assert_eq!(
             lasso.json["cycle"][0]["vars"]["f"],
@@ -187,10 +187,10 @@ fn what_a_temporal_scope_captured_decides_who_searches_and_not_the_answer() {
 
             let fails = search(name, &counters(&late(34)), cfg, workers);
             assert_eq!(counts(&fails), (3100, 3100, 31), "{name} on {workers}");
-            let Verdict::LivenessViolated { property, lasso } = fails.verdict else {
+            let Verdict::LivenessViolated { properties, lasso } = fails.verdict else {
                 panic!("{name} on {workers}: {:?}", fails.verdict);
             };
-            assert_eq!(property, "Late");
+            assert_eq!(properties, "Late");
             assert_eq!((lasso.stem, lasso.cycle), (30, 1), "{name} on {workers}");
             lassos.push(lasso.json);
         }

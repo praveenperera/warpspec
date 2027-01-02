@@ -26,6 +26,7 @@
 
 mod atoms;
 mod attribute;
+mod behavior;
 mod recorded;
 mod revisit;
 mod rows;
@@ -56,6 +57,7 @@ use rows::{EdgeRows, Pending, StateRow};
 
 pub(crate) use atoms::{AtomFault, eval_state_raw};
 pub(super) use atoms::{state_atom, step_atom};
+pub(crate) use behavior::Raised;
 pub(crate) use recorded::settled;
 pub(crate) use revisit::{NoRevisits, Regenerate};
 
@@ -204,11 +206,6 @@ impl<'p> Recorder<'p> {
                 Repeats::Recorded | Repeats::Evaluated => None,
             },
         }
-    }
-
-    /// TLC evaluates each implied temporal again to name the violated properties
-    pub(super) fn replay_properties(&self, m: &Machine<'p>, path: &[u32], cycle: usize) -> R<()> {
-        self.plan.attribute(m, &self.states, path, cycle)
     }
 
     fn target(&self, ei: usize) -> &List<Value> {
@@ -783,57 +780,6 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Evaluates `plan.source_atoms` (`OrderOfSolution.checkState` and fairness `ENABLED`) on
-    /// `from` when `from` is expanded (`LiveCheck.addNextState`).
-    pub fn eval_source_state(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        if self.plan.source_atoms.is_empty() {
-            return Ok(());
-        }
-        let s = self.states[from as usize].clone();
-        let at = from as usize * self.sw;
-        for &k in &self.plan.source_atoms {
-            if eval_state(m, &self.plan.state[k], &s)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
-            }
-            self.sbits_set[at + k / 64] |= 1 << (k % 64);
-        }
-        Ok(())
-    }
-
-    /// Evaluate each particle on the concrete successor, including a simulated state
-    pub fn eval_tableau_state(&mut self, m: &Machine<'p>, id: u32) -> R<()> {
-        let at = id as usize * self.sw;
-        Self::tableau_row(
-            m,
-            &self.plan,
-            &self.states[id as usize],
-            &mut self.sbits[at..at + self.sw],
-            &mut self.sbits_set[at..at + self.sw],
-        )
-    }
-
-    fn tableau_row(
-        m: &Machine<'p>,
-        plan: &Plan<'p>,
-        state: &[Value],
-        row: &mut [u64],
-        set: &mut [u64],
-    ) -> R<()> {
-        for solution in &plan.schedule.solutions {
-            for particle in &solution.particles {
-                plan.schedule.test_node(&particle.lits, |k| {
-                    let value = eval_state(m, &plan.state[k], state)?;
-                    if value {
-                        row[k / 64] |= 1 << (k % 64);
-                    }
-                    set[k / 64] |= 1 << (k % 64);
-                    Ok::<_, Fault>(value)
-                })?;
-            }
-        }
-        Ok(())
-    }
-
     /// A merged state must preserve all temporal predicates, including ENABLED
     pub fn check_alias(&mut self, m: &Machine<'p>, id: u32, s: &[Value]) -> R<()> {
         if s == &self.states[id as usize][..] {
@@ -978,54 +924,6 @@ impl<'p> Recorder<'p> {
         self.pending.push(step, Some(&m.limits.memory), || {
             format!("the liveness graph of {kept} states")
         })
-    }
-
-    /// Ends the expansion of state `from`, whose successors are all generated: its edges, the
-    /// stuttering step among them, with their step atoms evaluated
-    pub fn expanded(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        debug_assert_eq!(from as usize + 1, self.off.len());
-        debug_assert!(!self.view);
-        let kept_states = self.states.len();
-        // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
-        // ask the memory gate again on every expanded state
-        let stutter = Pending {
-            to: from,
-            label: None,
-            reached: None,
-            ahead: StepRow::default(),
-        };
-        self.pending.push(stutter, Some(&m.limits.memory), || {
-            format!("the liveness graph of {kept_states} states")
-        })?;
-        self.pending.sort_by_key_budgeted(
-            Some(&m.limits.memory),
-            || format!("the liveness graph of {kept_states} states"),
-            |e| e.to,
-        )?;
-        self.pending.dedup_by_key(|e| e.to);
-        let edge_count = self.pending.len();
-        self.room(m, 1, edge_count)?;
-        let s = self.states[from as usize].clone();
-        for i in 0..edge_count {
-            let (t, label) = (self.pending[i].to, self.pending[i].label.take());
-            let at = self.ebits.len();
-            self.ebits
-                .resize(at + self.ew, 0, Some(&m.limits.memory), || {
-                    format!("the liveness graph of {} states", self.states.len())
-                })?;
-            let tv = self.states[t as usize].clone();
-            for &k in &self.plan.used_step {
-                if eval_step(m, &self.plan, k, &s, &tv)? {
-                    self.ebits[at + k / 64] |= 1 << (k % 64);
-                }
-            }
-            self.dst.push_within_capacity(t);
-            self.labels.push(label, Some(&m.limits.memory))?;
-        }
-        self.pending.clear();
-        self.ahead.clear();
-        self.off.push_within_capacity(self.dst.len());
-        Ok(())
     }
 
     /// Atom `atom` on state `s`, or `None` where the run never evaluated it there
@@ -1248,7 +1146,7 @@ mod tests {
                 .expect("a temporal property");
             let states: Vec<List<Value>> =
                 (0..4).map(|x| [Value::Int(x)].as_slice().into()).collect();
-            plan.attribute(&m, &states, &[0, 1, 2, 3], 3)
+            plan.violated(&m, "Stated", (&states, &[0, 1, 2, 3], 3))
                 .unwrap_or_else(|f| panic!("{stated}: {f}"));
             assert_eq!(
                 m.output.prints.take().into_values().concat(),

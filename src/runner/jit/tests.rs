@@ -459,8 +459,8 @@ Spec == Init /\\ [][Next]_x
     assert!(
         matches!(
             &report.verdict,
-            Verdict::LivenessViolated { property, lasso }
-                if property == "Live" && lasso.cycle > 0
+            Verdict::LivenessViolated { properties, lasso }
+                if properties == "Live" && lasso.cycle > 0
         ),
         "unexpected liveness verdict: {:?}",
         report.verdict

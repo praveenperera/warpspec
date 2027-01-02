@@ -68,7 +68,8 @@ pub(crate) struct Plan<'p> {
 
 pub(crate) struct LassoProperties<'p> {
     pub atoms: Atoms<&'p Expr, Env<'p>>,
-    pub formulas: Vec<Tf>,
+    /// Each temporal conjunct with the PROPERTY it is part of
+    pub formulas: Vec<(String, Tf)>,
 }
 
 /// The refusal of what the liveness pass does not check as TLC does
@@ -494,8 +495,8 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
 struct Translated {
     fair: Vec<Fair>,
     assume: Vec<Tf>,
-    /// Each temporal conjunct's formula in the order TLC evaluates it
-    ordered: Vec<Tf>,
+    /// Each temporal conjunct's PROPERTY and formula, in the order TLC evaluates it
+    ordered: Vec<(String, Tf)>,
 }
 
 struct Build<'m, 'p> {
@@ -528,7 +529,7 @@ impl<'m, 'p> Build<'m, 'p> {
                 Setup::Assumption(f) => tr.fairness(f, &None, &mut fair, &mut assume)?,
                 Setup::Property(part) => {
                     let f = tr.ordered_formula(&part.property, part.expr, &part.env)?;
-                    ordered.push(f.clone());
+                    ordered.push((part.property.clone(), f.clone()));
                     let f = f.simplified();
                     self.temporal.push((part.property.clone(), f));
                 }

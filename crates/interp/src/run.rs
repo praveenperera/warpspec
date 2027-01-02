@@ -345,6 +345,14 @@ impl<'run> VerifiedSearchExit<'run> {
     }
 }
 
+/// How a simulation's behaviors are settled
+enum Walks {
+    /// By a compiled search's evidence
+    Claimed(crate::simulate::Evidence),
+    /// By walking them, all or those another search left
+    Run(Option<crate::Resume>),
+}
+
 /// A finished check with what its finalizers did
 #[derive(Debug)]
 pub struct FinalReport {
@@ -573,7 +581,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
-        init_generated: u64,
+        init: crate::InitCount,
         claim: claim::ExitClaim,
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
@@ -586,25 +594,33 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let claim::SearchExit::Simulate(exit) = claim.outcome() else {
             return Err(self.rejected());
         };
-        if init_generated == 0 || exit.stats.initial != init_generated {
+        if init.distinct == 0 || exit.stats.initial != init.generated {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, |words| {
+        let evidence = crate::simulate::Evidence::decode(exit, init.distinct, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
             row.iter().map(value).collect()
         })?;
-        self.finish_walk(Some(evidence))
+        self.finish_walk(Walks::Claimed(evidence))
     }
 
     /// Walk on the machine that evaluated the assumptions, then apply its finalizers once
     pub fn walk(self) -> Result<FinalReport, Stop> {
-        self.finish_walk(None)
+        self.finish_walk(Walks::Run(None))
     }
 
-    fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
+    /// As [`Self::walk`], from the first behavior a compiled search left unsettled
+    pub fn resume_walk(self, resume: crate::Resume) -> Result<FinalReport, Stop> {
+        if self.needs_tlc_runtime() || self.writes_behavior_files() {
+            return Err(self.rejected());
+        }
+        self.finish_walk(Walks::Run(Some(resume)))
+    }
+
+    fn finish_walk(self, walks: Walks) -> Result<FinalReport, Stop> {
         let m = &self.m;
         let Some(mut context) = m.search.walk.get() else {
             return Err(self.rejected());
@@ -615,15 +631,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let found = settle_result(
             m,
             &self.limits,
-            match evidence {
-                Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
-                None => crate::simulate::search(
+            match walks {
+                Walks::Claimed(evidence) => {
+                    evidence.verify(m, *self.phase.started, plan, self.start)
+                }
+                Walks::Run(resume) => crate::simulate::search(
                     m,
                     *self.phase.started,
                     sim,
                     context.kind,
                     self.start,
                     &mut files,
+                    resume,
                 ),
             },
         )?;
@@ -761,20 +780,20 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// A compiled claim has no temporal transcript or ordered effects. Composition
     /// itself only needs the JVM property included in the startup projection.
     pub fn needs_tlc_runtime(&self) -> bool {
-        // the wire path has neither a TLC draw transcript nor initial and action property events
-        if let Some(walk) = &self.phase.walk
-            && (walk.options.refuse_draws
-                || !self.phase.started.props.init_props.is_empty()
-                || !self.phase.started.props.action_props.is_empty())
-        {
-            return true;
-        }
-        if self.phase.started.plan.is_some()
+        let transcript = match &self.phase.walk {
+            // a walk's PROPERTIES print nothing as it runs, but TLC's own draws show
+            Some(walk) => walk.options.refuse_draws,
+            None => self.phase.started.plan.is_some(),
+        };
+        transcript
             || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
-        {
-            return true;
-        }
-        reach::observes_runtime(&self.m)
+            || reach::observes_runtime(&self.m)
+    }
+
+    /// Whether the run checks a PROPERTY
+    pub fn checks_properties(&self) -> bool {
+        let Started { props, plan, .. } = &*self.phase.started;
+        plan.is_some() || !props.init_props.is_empty() || !props.action_props.is_empty()
     }
 
     /// Bind a detached projection only if this machine ran its startup

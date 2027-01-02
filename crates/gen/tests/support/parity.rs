@@ -125,7 +125,9 @@ impl From<&Verdict> for End {
             Verdict::Violated { invariant } => Self::Violated(invariant.clone()),
             Verdict::InvariantError { invariant, .. } => Self::InvariantError(invariant.clone()),
             Verdict::PropertyViolated { property, .. } => Self::PropertyViolated(property.clone()),
-            Verdict::LivenessViolated { property, .. } => Self::LivenessViolated(property.clone()),
+            Verdict::LivenessViolated { properties, .. } => {
+                Self::LivenessViolated(properties.first().to_string())
+            }
             Verdict::InitError { .. } => Self::InitError,
             Verdict::NextError { .. } => Self::NextError,
             Verdict::Assumption { .. } => Self::AssumeFailed,

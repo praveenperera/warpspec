@@ -90,8 +90,11 @@ fn agrees(v: &Verdict, result: &str) -> bool {
                     .is_some_and(|(property, _)| result == format!("evaluation error: {property}"))
         }
         // TLC's result names the property only sometimes
-        Verdict::LivenessViolated { property, .. } => {
-            result == format!("liveness failure: {property}") || result == "liveness failure"
+        Verdict::LivenessViolated { properties, .. } => {
+            result == "liveness failure"
+                || properties
+                    .names()
+                    .any(|name| result == format!("liveness failure: {name}"))
         }
         Verdict::Continued(_) => false,
     }

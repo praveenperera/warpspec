@@ -5,7 +5,8 @@
 //!
 //! [`ExitClaim::decode`]: super::claim::ExitClaim::decode
 use super::{CheckpointReport, LivenessStats, VisitedIndex, claim::Check};
-use serde::Serialize;
+use crate::search_counts::WalkStats;
+use serde::{Deserialize, Serialize};
 
 /// One complete host message
 #[derive(Serialize)]
@@ -18,7 +19,7 @@ pub struct Envelope<'a> {
     pub seen_states: SeenStates<'a>,
     pub arena: Option<&'a [u8]>,
     pub checkpoint: Option<&'a CheckpointReport>,
-    pub walk_fault: Option<WalkFault<'a>>,
+    pub walk_handoff: Option<&'a WalkHandoff>,
 }
 
 /// Register evidence at the original stop
@@ -40,10 +41,34 @@ pub enum SeenStates<'a> {
     Unavailable {},
 }
 
-/// An invariant that raised during a compiled walk
-#[derive(Serialize)]
-pub struct WalkFault<'a> {
-    pub which: &'a Check,
+/// The behavior of a random walk that compiled code leaves to the interpreter, which walks it
+/// and, where it passes, those after it
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkHandoff {
     pub behavior: u64,
-    pub generated: u64,
+    /// The totals of the behaviors before it, all of which passed
+    pub before: WalkStats,
+    pub found: WalkFound,
+}
+
+/// What compiled code found in the behavior it hands over
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case"
+)]
+pub enum WalkFound {
+    /// Nothing it can settle
+    Undecided,
+    /// An initial state fails this initial-state conjunct of a PROPERTY
+    InitialProperty(Check),
+    /// This invariant raised once the run had generated that many states
+    InvariantRaised { which: Check, generated: u64 },
+    /// A step fails this `[][A]_v` conjunct of a PROPERTY
+    ActionProperty(Check),
+    /// The finished behavior violates this temporal check
+    TemporalProperty(Check),
 }

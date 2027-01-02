@@ -10,25 +10,37 @@ use serde_json::json;
 use super::checks::{SimBreach, SimFail, SimInit, SimStep, render_sim_trace, step_failure};
 use super::choice::{Draw, generate_one, generation_effects};
 use super::evidence::{Claimed, Position, Witness, invalid};
-use super::{SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
+use super::{Resume, SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
 use crate::action::{Act, Label, Sink, Succ, action_states, enumerate_init, enumerate_named};
 use crate::check::{
     CheckError, Cursor, InitStep, InitTotals, InvariantErrorAt, NextCause, PrintPhase,
-    PropertyKind, Stop, Verdict, mismatch, replay_matches, stop_without_verdict,
+    PropertyKind, Stop, Trace, Verdict, mismatch, replay_matches, stop_without_verdict,
 };
 use crate::constraints::Asked;
 use crate::diag::sim_behavior_file;
 use crate::early::Known;
-use crate::error::{Fault, R};
+use crate::error::{Fault, TlcError};
 use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
 use crate::live::{self, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
 use crate::value::Value;
+use warpspec_abi::ViolationKind;
 use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
 };
 use warpspec_abi::walk::Rng;
+
+/// What the walks start from
+#[derive(Clone, Copy)]
+pub(super) enum Begin<'w> {
+    /// The run's first behavior
+    Fresh,
+    /// The one behavior a compiled search claims, every step compared
+    Claimed(&'w Witness),
+    /// The first behavior another search left unsettled
+    After(Resume),
+}
 
 pub(super) fn walk<'a>(
     m: &Machine<'a>,
@@ -37,8 +49,13 @@ pub(super) fn walk<'a>(
     kind: WalkKind,
     start: Instant,
     files: &mut Vec<crate::HeldWrite>,
-    witness: Option<&Witness>,
+    begin: Begin<'_>,
 ) -> Result<WalkResult, Stop> {
+    let (witness, resume) = match begin {
+        Begin::Fresh => (None, None),
+        Begin::Claimed(witness) => (Some(witness), None),
+        Begin::After(resume) => (None, Some(resume)),
+    };
     let prog = m.prog;
     let Started {
         init: init_expr,
@@ -287,16 +304,6 @@ pub(super) fn walk<'a>(
         }
     }
 
-    if temporal.as_ref().is_some_and(|plan| {
-        plan.checks
-            .windows(2)
-            .any(|w| w[0].property != w[1].property)
-    }) {
-        return Err(Stop::Unsupported(
-            "simulation with multiple temporal properties needs TLC’s joint violation report"
-                .into(),
-        ));
-    }
     if temporal.is_some()
         && (prog.plan.view.is_some() || prog.plan.symmetry.is_some() || prog.uses_trace)
     {
@@ -336,7 +343,7 @@ pub(super) fn walk<'a>(
             }
             id..id + 1
         }
-        None => 0..sim.traces,
+        None => resume.map_or(0, |r| r.behavior)..sim.traces,
     };
 
     let action_count = m.actions.get().expect("startup split").len();
@@ -365,6 +372,19 @@ pub(super) fn walk<'a>(
     let mut traces_completed: u64 = 0;
     let mut max_depth_reached: u64 = 0;
     let mut total_depth: u128 = 0;
+    if let Some(Resume { behavior, before }) = resume {
+        if before.initial != states_generated
+            || before.generated < before.initial
+            || behavior != trace_range.start
+            || before.completed_walks != sim.replay.map_or(behavior, |_| 0)
+        {
+            return Err(invalid());
+        }
+        states_generated = before.generated;
+        traces_completed = before.completed_walks;
+        max_depth_reached = before.max_depth_reached;
+        total_depth = u128::from(before.total_depth);
+    }
     let workers = u64::from(sim.workers.max(1));
 
     for trace_id in trace_range {
@@ -383,7 +403,7 @@ pub(super) fn walk<'a>(
         let mut retries = Rng::retries(sim.seed, trace_id);
         let init_idx = if let Some(w) = witness {
             // only the selected initial occurrence was retained for replay
-            if rng.below(w.initial_count) != w.ordinal {
+            if !w.draws(rng.below(w.kept)) {
                 return Err(invalid());
             }
             0
@@ -729,16 +749,10 @@ pub(super) fn walk<'a>(
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
             }
-            if let Some(live::Violation {
-                property,
-                lasso,
-                states: lasso_states,
-                ..
-            }) = check_behavior(m, &mut graph, &path).map_err(stop_without_verdict)?
-            {
+            if let Some(failed) = check_behavior(m, &mut graph, &path)? {
                 let seconds = start.elapsed().as_secs_f64();
                 return Ok(WalkResult {
-                    verdict: Verdict::LivenessViolated { property, lasso },
+                    verdict: failed.verdict,
                     stats: SimStats {
                         temporal_checks,
                         initial,
@@ -750,8 +764,8 @@ pub(super) fn walk<'a>(
                         seconds,
                         states_per_s: rate(states_generated, seconds),
                     },
-                    trace: None,
-                    walked: Walked::Lasso(lasso_states),
+                    trace: failed.trace,
+                    walked: failed.walked,
                 });
             }
             temporal = Some(graph.plan);
@@ -808,42 +822,58 @@ pub(super) fn start_behaviors(m: &Machine<'_>) {
     m.output.prints.enter(PrintPhase::Search);
 }
 
-/// LiveCheck.checkTrace merges repeated states of this walk, not states from other walks
+/// How the temporal checks ended the simulation on a finished behavior
+struct TemporalFailure {
+    verdict: Verdict,
+    trace: Option<Trace>,
+    walked: Walked,
+}
+
+/// `LiveCheck.checkTrace`: the temporal checks on one behavior. An atom that raises ends them
+/// unless an earlier solution is already violated
 fn check_behavior<'p>(
     m: &Machine<'p>,
     graph: &mut Recorder<'p>,
     path: &[(Vec<Value>, Option<Label>)],
-) -> R<Option<live::Violation>> {
-    // the lazy listing flag does not participate in value equality or hashing
-    #[allow(clippy::mutable_key_type)]
-    let mut ids = std::collections::HashMap::new();
-    let mut edges: Vec<Vec<(u32, Label)>> = Vec::new();
-    let mut prev: Option<u32> = None;
-    for (state, label) in path {
-        let id = match ids.get(state) {
-            Some(&id) => id,
-            None => {
-                let id = u32::try_from(ids.len())
-                    .map_err(|_| Fault::unsupported("too many states in a simulation trace"))?;
-                ids.insert(state, id);
-                graph.admit_state(m, id, &state.as_slice().into(), id == 0)?;
-                graph.eval_tableau_state(m, id)?;
-                edges.push(Vec::new());
-                id
-            }
-        };
-        if let Some(from) = prev {
-            edges[from as usize].push((id, label.clone().expect("a simulated step has an action")));
-        }
-        prev = Some(id);
+) -> Result<Option<TemporalFailure>, Stop> {
+    let raised = graph.behavior(m, path).map_err(stop_without_verdict)?;
+    let violated = match &raised {
+        None => live::check(m, graph, None, live::Recovery::Own),
+        Some(raised) => live::check_before_raise(m, graph, raised),
     }
-    for (from, outgoing) in (0u32..).zip(edges) {
-        for (to, label) in outgoing {
-            graph.edge(m, from, to, label, None, live::StepRow::default())?;
-        }
-        // expanded adds TLC's stuttering edge even at the last state
-        graph.expanded(m, from)?;
-        graph.eval_source_state(m, from)?;
+    .map_err(stop_without_verdict)?;
+    if let Some(found) = violated {
+        let properties = found.name(m, graph).map_err(stop_without_verdict)?;
+        let live::Violation { lasso, states, .. } = found;
+        return Ok(Some(TemporalFailure {
+            verdict: Verdict::LivenessViolated { properties, lasso },
+            trace: None,
+            walked: Walked::Lasso(states),
+        }));
     }
-    live::check(m, graph, None, live::Recovery::Own)
+    let Some(live::Raised { atom, fault, .. }) = raised else {
+        return Ok(None);
+    };
+    let fault = fault.fault();
+    let error = TlcError::of(fault).ok_or_else(|| crate::check::stop(fault.clone()))?;
+    // TLC prints the whole behavior, a state repeated by the next step once
+    let mut shown = path.to_vec();
+    shown.dedup_by(|next, kept| next.0 == kept.0);
+    let trace = render_sim_trace(
+        m,
+        &shown,
+        ViolationKind::AtomError.as_wire(),
+        Some(&atom),
+        &format!("Error: Evaluating the liveness check {atom} failed: {error}"),
+    )
+    .map_err(stop_without_verdict)?;
+    Ok(Some(TemporalFailure {
+        verdict: Verdict::LivenessError {
+            atom,
+            error,
+            stacked: false,
+        },
+        trace: Some(trace),
+        walked: Walked::finite(&shown),
+    }))
 }

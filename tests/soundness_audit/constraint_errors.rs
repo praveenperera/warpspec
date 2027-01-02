@@ -154,14 +154,9 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
             let out = run(&args);
             let v = json(&out);
             let at = format!("{b} {label}");
-            if forced(b) && matches!(label, "dfid" | "simulate") {
+            if forced(b) && label == "dfid" {
                 use crate::evaluation_order::{Decline, assert_declined};
-                let why = match label {
-                    "dfid" => Decline::Runner("incomplete Init batch"),
-                    _ => Decline::Generation(
-                        "compiled walks require safety checks and a complete initial vector without VIEW",
-                    ),
-                };
+                let why = Decline::Runner("incomplete Init batch");
                 assert_declined(&at, out.status.code(), &v, why);
                 continue;
             }
@@ -261,11 +256,8 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     ("LateError", "dfid") if forced(b) => {
                         Some(Decline::Runner("incomplete Init batch"))
                     }
-                    ("LateError", "simulate") if forced(b) => Some(Decline::Generation(
-                        "compiled walks require safety checks and a complete initial vector without VIEW",
-                    )),
                     ("LateCut", "simulate") if forced(b) => Some(Decline::Generation(
-                        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+                        "this walk requires the interpreter for TLC runtime operations or seeded draws",
                     )),
                     ("LateCut", "continue") if forced(b) => Some(Decline::Generation(
                         "continued checks with properties or runtime effects require the interpreter",

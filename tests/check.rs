@@ -4943,8 +4943,8 @@ fn view_collapses_states_with_one_view() {
         "{all}"
     );
 
-    // --dfid keeps a state per view in an order TLC randomizes, and a compiled walk could not
-    // start from every initial state
+    // --dfid keeps a state per view in an order TLC randomizes, and a compiled walk may hold
+    // fewer initial states than TLC draws from
     for (mode, kind, why) in [
         (
             &["--dfid", "5"][..],
@@ -4954,7 +4954,7 @@ fn view_collapses_states_with_one_view() {
         (
             &["--simulate"],
             "generation",
-            "compiled walks require safety checks and a complete initial vector without VIEW",
+            "compiled walks check no temporal property under SYMMETRY or any state under VIEW",
         ),
     ] {
         let out = run(&[
@@ -7082,8 +7082,8 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         assert_eq!(simulation_counts(&auto), simulation_counts(&cpu), "{auto}");
 
         // the kernels check invariants and deadlock only, so --gpu refuses a model with
-        // PROPERTIES, and the default backend hands it to the CPU, which cannot yet report
-        // several temporal PROPERTIES of one walk as TLC does and stops too
+        // PROPERTIES, and the default backend hands it to the CPU, where fairness makes every
+        // one of them hold on each walk
         let live = [
             "check",
             "specs/regress/LiveCounter.tla",
@@ -7092,10 +7092,8 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         ];
         let why = "these walks require the interpreter for TLC runtime operations, properties or seeded draws";
         gpu_refuses(&live, ("generation", why), "cpu_only_builtin");
-        let v = cpu_answers(&live, 1, "cpu_only_builtin");
-        assert_eq!(v["error"]["kind"], "generation", "{v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-        assert!(v["simulation"].is_null(), "{v}");
+        let v = cpu_answers(&live, 0, "cpu_only_builtin");
+        assert_eq!(v["result"], "ok", "{v}");
 
         // without the PROPERTIES, the GPU simulates
         let out = run(&[&live[..], &["--gpu", "--skip-liveness", "--json"]].concat());
@@ -9721,29 +9719,31 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
     assert_eq!(out.status.code(), Some(13), "{v}");
     assert_eq!(lasso(&v), want, "{v}");
 
-    // a simulation cannot report a joint temporal violation as a single failed property
-    let (out, v) = check_on("auto", "specs/regress/InternLive.cfg", &walk);
-    let why = ("generation", "needs TLC’s joint violation report");
-    assert_stopped("InternLive --simulate", &out, &v, why);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-
-    for cfg in [
-        "tests/specs/InternLiveSingle.cfg",
-        "specs/regress/InternLiveFail.cfg",
-    ] {
-        let (out, v) = check_on("cranelift", cfg, &walk);
-        let why = ("generation", "this walk requires the interpreter");
-        assert_stopped(cfg, &out, &v, why);
-        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-        let (out, v) = check_on("auto", cfg, &walk);
-        assert_eq!(v["cpu_backend"], "interp", "{v}");
-        if cfg == "tests/specs/InternLiveSingle.cfg" {
-            assert_eq!(out.status.code(), Some(0), "{v}");
-        } else {
-            assert_eq!(out.status.code(), Some(13), "{v}");
-            assert_eq!(v["violation"]["property"], "NeverFull", "{v}");
-            assert_eq!(lasso(&v), want, "{v}");
+    for backend in ["auto", "cranelift"] {
+        for cfg in [
+            "specs/regress/InternLive.cfg",
+            "tests/specs/InternLiveSingle.cfg",
+        ] {
+            let (out, v) = check_on(backend, cfg, &walk);
+            assert_eq!(out.status.code(), Some(0), "{cfg} on {backend}: {v}");
+            let traces = v["simulation"]["traces_completed"].as_u64().expect("traces");
+            assert!(traces > 0, "{cfg} on {backend}: {v}");
+            assert_eq!(
+                v["simulation"]["states_generated"],
+                traces * 20 + 1,
+                "{cfg} on {backend}: {v}"
+            );
         }
+        let (out, v) = check_on(backend, "specs/regress/InternLiveFail.cfg", &walk);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "NeverFull", "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["properties"],
+            Value::from(vec!["NeverFull"]),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["simulation"]["states_generated"], 21, "{backend}: {v}");
+        assert_eq!(lasso(&v), want, "{backend}: {v}");
     }
 
     // TLC's simulator counts no distinct states, so the POSTCONDITION that reads them fails

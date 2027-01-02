@@ -484,10 +484,17 @@
         {
           "description": "A temporal PROPERTY, with its lasso's dimensions",
           "type": "object",
-          "required": ["kind", "property", "lasso"],
+          "required": ["kind", "property", "properties", "lasso"],
           "properties": {
             "kind": { "const": "temporal" },
-            "property": { "type": "string" },
+            "property": { "type": "string", "description": "The first of `properties`" },
+            "properties": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string" },
+              "description": "Every temporal PROPERTY the lasso violates, in the cfg's order"
+            },
             "lasso": {
               "oneOf": [
                 { "type": "null" },

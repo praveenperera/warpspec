@@ -21,12 +21,12 @@ mod order;
 mod product;
 
 pub(crate) use ahead::{ReadAhead, ReadPlan, Reader, StepRow};
-pub(crate) use graph::{AtomFault, Expansion, Regenerate, eval_state_raw};
+pub(crate) use graph::{AtomFault, Expansion, Raised, Regenerate, eval_state_raw};
 
 use serde_json::{Value as Json, json};
 
 use crate::action::Label;
-use crate::check::{Lasso, PrintPhase};
+use crate::check::{Lasso, PrintPhase, ViolatedProperties};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::finalize::{
@@ -38,6 +38,7 @@ use crate::render::show_state;
 use crate::value::Value;
 use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts};
 use warpspec_tableau::Tf;
+use warpspec_tableau::gba::Tableau;
 
 pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Recorder, settled};
@@ -66,9 +67,10 @@ pub(crate) trait Replay {
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>>;
 }
 
-/// A temporal property's violation the liveness check found over its graph
+/// A temporal violation the liveness check found over its graph
 pub(crate) struct Violation {
-    pub(crate) property: String,
+    /// The property whose check found it
+    property: String,
     pub(crate) lasso: Lasso,
     pub(crate) states: LassoStates,
     /// The graph's states the lasso walks, stem first, where the graph keeps TLC's schedule
@@ -77,9 +79,19 @@ pub(crate) struct Violation {
 }
 
 impl Violation {
+    /// Every property the lasso violates, evaluated on its states where TLC's recovery of them
+    /// is not repeated
+    pub(crate) fn name<'p>(&self, m: &Machine<'p>, g: &Recorder<'p>) -> R<ViolatedProperties> {
+        let states = &self.states.states;
+        let path: Vec<u32> = (0..).take(states.len()).collect();
+        g.plan
+            .violated(m, &self.property, (states, &path, self.states.stem))
+    }
+
     /// TLC's liveness printer over the lasso: its recovery through `replay` where the graph
     /// `g` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
-    /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`
+    /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`.
+    /// Also every property the lasso violates, which TLC evaluates during the recovery
     pub(crate) fn print<'p>(
         &self,
         m: &Machine<'p>,
@@ -87,7 +99,7 @@ impl Violation {
         replay: &dyn Replay,
         finalizers: Option<&Finalizers>,
         counts: SearchCounts,
-    ) -> R<Option<Finalized>> {
+    ) -> R<(ViolatedProperties, Option<Finalized>)> {
         let LassoStates {
             states,
             stem,
@@ -104,15 +116,7 @@ impl Violation {
             reported: true,
             close: Some(&closing),
         };
-        let mut walked;
-        let recovery: &mut dyn LivenessRecovery = match &self.walk {
-            Some(walk) => {
-                walked = WalkReplay::lasso(m, g, replay, walk, *stem);
-                &mut walked
-            }
-            None => &mut Unreplayed,
-        };
-        match finalizers {
+        let mut print = |recovery: &mut dyn LivenessRecovery| match finalizers {
             Some(f) => f
                 .print_liveness(m, lasso, (states, steps), counts, recovery)
                 .map(Some),
@@ -123,6 +127,17 @@ impl Violation {
                     finalize::recover_liveness(lasso, states, recovery)
                 })
                 .map(|()| None),
+        };
+        match &self.walk {
+            Some(walk) => {
+                let mut walked = WalkReplay::lasso(m, g, replay, walk, (*stem, &self.property));
+                let finalized = print(&mut walked)?;
+                let named = walked.named.ok_or_else(|| {
+                    Fault::Internal("a lasso shown without naming its properties".into())
+                })?;
+                Ok((named, finalized))
+            }
+            None => Ok((self.name(m, g)?, print(&mut Unreplayed)?)),
         }
     }
 }
@@ -135,27 +150,32 @@ pub(crate) struct WalkReplay<'a, 'p> {
     g: &'a Recorder<'p>,
     replay: &'a dyn Replay,
     walk: &'a [u32],
-    /// How many states come before the cycle, none for a safety-temporal violation's trace
-    stem: Option<usize>,
+    /// How many states come before the cycle and the property whose check found it, none for
+    /// a safety-temporal violation's trace
+    cycle: Option<(usize, &'a str)>,
     last: Option<List<Value>>,
+    /// The properties the lasso violates, once named
+    named: Option<ViolatedProperties>,
 }
 
 impl<'a, 'p> WalkReplay<'a, 'p> {
-    /// Over the lasso `walk`, whose first `stem` states come before the cycle
+    /// Over the lasso `walk`, with how many of its states come before the cycle and the
+    /// property whose check found it
     fn lasso(
         m: &'a Machine<'p>,
         g: &'a Recorder<'p>,
         replay: &'a dyn Replay,
         walk: &'a [u32],
-        stem: usize,
+        cycle: (usize, &'a str),
     ) -> Self {
         WalkReplay {
             m,
             g,
             replay,
             walk,
-            stem: Some(stem),
+            cycle: Some(cycle),
             last: None,
+            named: None,
         }
     }
 
@@ -173,8 +193,9 @@ impl<'a, 'p> WalkReplay<'a, 'p> {
             g,
             replay,
             walk,
-            stem: None,
+            cycle: None,
             last: None,
+            named: None,
         }
     }
 }
@@ -204,8 +225,12 @@ impl LivenessRecovery for WalkReplay<'_, '_> {
     }
 
     fn name(&mut self, safety_prefix: bool) -> R<()> {
-        match (self.stem, safety_prefix) {
-            (Some(stem), false) => self.g.replay_properties(self.m, self.walk, stem),
+        match (self.cycle, safety_prefix) {
+            (Some((stem, found)), false) => {
+                let lasso = (&*self.g.states, self.walk, stem);
+                self.named = Some(self.g.plan.violated(self.m, found, lasso)?);
+                Ok(())
+            }
             (None, true) => Ok(()),
             (Some(_), true) | (None, false) => Err(Fault::unsupported(
                 "naming a property over a trace of another shape",
@@ -245,10 +270,51 @@ pub(crate) fn check<'p>(
     replay: Option<&dyn Replay>,
     recovery: Recovery<'_>,
 ) -> R<Option<Violation>> {
+    check_tableaux(
+        m,
+        g,
+        g.plan.checks.iter().map(|c| (c, &c.tableau)),
+        replay,
+        recovery,
+    )
+}
+
+/// What a simulated behavior shows once an atom raised: TLC checks each solution before it
+/// reads the next one's atoms, so a violation by a disjunct of an earlier solution stands
+pub(crate) fn check_before_raise<'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
+    raised: &Raised,
+) -> R<Option<Violation>> {
     let plan = &g.plan;
-    for c in &plan.checks {
+    let earlier = &plan.schedule.solutions[..raised.solution];
+    let budget = m.budget();
+    let mut tick = || budget.tick().map_err(|f| f.message().to_string());
+    let mut checked = Vec::new();
+    for (i, c) in plan.checks.iter().enumerate() {
+        let of = earlier.iter().flat_map(|s| &s.disjuncts);
+        let formula = Tf::or(of.filter(|d| d.0 == i).map(|d| d.1.clone()).collect());
+        if formula != Tf::Bool(false) {
+            let tableau = warpspec_tableau::gba::tableau_with(&formula, &mut tick)
+                .map_err(Fault::unsupported)?;
+            checked.push((c, tableau));
+        }
+    }
+    let tableaux = checked.iter().map(|(c, tableau)| (*c, tableau));
+    check_tableaux(m, g, tableaux, None, Recovery::Own)
+}
+
+fn check_tableaux<'a, 'p>(
+    m: &Machine<'p>,
+    g: &Recorder<'p>,
+    checks: impl Iterator<Item = (&'a formula::Check, &'a Tableau)>,
+    replay: Option<&dyn Replay>,
+    recovery: Recovery<'_>,
+) -> R<Option<Violation>> {
+    let plan = &g.plan;
+    for (c, tableau) in checks {
         let property = &c.property;
-        let Some(out) = product::check(m, g, property, &c.tableau, &plan.fair)? else {
+        let Some(out) = product::check(m, g, property, tableau, &plan.fair)? else {
             continue;
         };
         // TLC recovers the lasso by running Init and Next again, repeating what they print and
@@ -265,7 +331,7 @@ pub(crate) fn check<'p>(
         let (lasso, states, walk) = match (g.view, replay) {
             (false, _) => {
                 let (stem, cycle) = (out.stem, out.cycle);
-                let (lasso, states, all) = render(m, g, property, stem, cycle)?;
+                let (lasso, states, all) = render(m, g, stem, cycle)?;
                 (lasso, states, walked.then_some(all))
             }
             // the replay checks are bounded by the states they may meet rather than by the
@@ -273,7 +339,7 @@ pub(crate) fn check<'p>(
             // pipeline only to make the same checks there after its compile
             (true, Some(rp)) => {
                 let (lasso, states) =
-                    m.untimed(|| render_views(m, g, rp, property, out.stem, out.cycle))?;
+                    m.untimed(|| render_views(m, g, rp, out.stem, out.cycle))?;
                 (lasso, states, None)
             }
             (true, None) => unreachable!("a graph of views is checked with TLC's replay"),
@@ -308,12 +374,7 @@ fn warns_on_stutter(formula: &Tf) -> bool {
     visit(formula, true, false)
 }
 
-/// The operator an action names: `Send` for the call `Send(p1, 0)`
-fn op_name(action: &str) -> &str {
-    action.split_once('(').map_or(action, |(op, _)| op)
-}
-
-/// The lasso through `stem` into `cycle` as TLC prints it and as the runner's JSON:
+/// The lasso through `stem` into `cycle` as the runner's JSON:
 /// `{"stem": [state], "cycle": [state], "back_to": {"state", "action"}}`. Stuttering steps
 /// (a state repeated) are dropped, as a temporal property cannot tell a behavior from one
 /// with stuttering steps added or removed, so a cycle of one state stutters there forever.
@@ -321,13 +382,12 @@ fn op_name(action: &str) -> &str {
 fn render<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
-    property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
 ) -> R<(Lasso, LassoStates, Vec<u32>)> {
     normalize_walk(&mut stem, &mut cycle);
     let all: Vec<u32> = stem.iter().chain(&cycle).copied().collect();
-    let (lasso, states) = render_walk(m, property, &g.states, &all, stem.len(), |s, t| {
+    let (lasso, states) = render_walk(m, &g.states, &all, stem.len(), |s, t| {
         g.edge_between(s, t).and_then(|e| g.labels.get(e))
     })?;
     Ok((lasso, states, all))
@@ -338,7 +398,6 @@ pub(crate) use warpspec_tableau::product::normalize_walk;
 /// Render a checked behavior using only its indexed states and action labels
 pub(crate) fn render_walk<'a>(
     m: &Machine<'_>,
-    property: &str,
     states: &[List<Value>],
     all: &[u32],
     stem: usize,
@@ -346,18 +405,11 @@ pub(crate) fn render_walk<'a>(
 ) -> R<(Lasso, LassoStates)> {
     let cycle = all.len() - stem;
     let label = |s, t| lookup(s, t).ok_or_else(|| Fault::unsupported("missing lasso action"));
-    let mut text = format!(
-        "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
-    );
     let (mut stem_json, mut cycle_json) = (Vec::new(), Vec::new());
     for (i, &s) in all.iter().enumerate() {
         let l = (i > 0).then(|| label(all[i - 1], s)).transpose()?;
         let action = l.map_or("Initial predicate", |l| &*l.name);
-        text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown, vars, tla) =
-            show_state(m.prog, m.budget(), states[s as usize].iter().map(Some))?;
-        text.push_str(&shown);
-        text.push_str("\n\n");
+        let (_, vars, tla) = show_state(m.prog, m.budget(), states[s as usize].iter().map(Some))?;
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});
         if let Some(call) = l.and_then(|l| l.call()) {
             step["call"] = json!(call);
@@ -382,10 +434,6 @@ pub(crate) fn render_walk<'a>(
         cycle,
     );
     let back_to = if let Some(l) = back {
-        text.push_str(&format!(
-            "Back to state {first}: <{}>\n\n",
-            op_name(&l.name)
-        ));
         let mut back = json!({"state": first, "action": &*l.name});
         if let Some(call) = l.call() {
             back["call"] = json!(call);
@@ -394,14 +442,12 @@ pub(crate) fn render_walk<'a>(
     } else {
         // a one-state cycle repeats that state, which TLC prints as stuttering even when an
         // action of Next leaves it unchanged
-        text.push_str(&format!("State {}: Stuttering\n", last + 1));
         json!({"state": last, "action": "Stuttering"})
     };
     Ok((
         Lasso {
             stem: stem as u64,
             cycle: cycle as u64,
-            text: text.trim_end().to_string(),
             json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
         },
         behavior,
@@ -413,7 +459,6 @@ fn render_views<'p>(
     m: &Machine<'p>,
     g: &Recorder<'p>,
     rp: &dyn Replay,
-    property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
 ) -> R<(Lasso, LassoStates)> {
@@ -439,16 +484,10 @@ fn render_views<'p>(
         .collect();
     let stem_len = witness.first;
     let cycle_len = shown.len() - stem_len;
-    let mut text = format!(
-        "Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n"
-    );
     let (mut stem_json, mut cycle_json) = (Vec::new(), Vec::new());
     for (i, (st, l)) in shown.iter().enumerate() {
         let action = l.as_ref().map_or("Initial predicate", |l| &*l.name);
-        text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown_text, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
-        text.push_str(&shown_text);
-        text.push_str("\n\n");
+        let (_, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});
         if let Some(call) = l.as_ref().and_then(Label::call) {
             step["call"] = json!(call);
@@ -468,24 +507,18 @@ fn render_views<'p>(
     );
     let (first, last) = (stem_len + 1, shown.len());
     let back_to = if let Some(l) = witness.back {
-        text.push_str(&format!(
-            "Back to state {first}: <{}>\n\n",
-            op_name(&l.name)
-        ));
         let mut back = json!({"state": first, "action": &*l.name});
         if let Some(call) = l.call() {
             back["call"] = json!(call);
         }
         back
     } else {
-        text.push_str(&format!("State {}: Stuttering\n", last + 1));
         json!({"state": last, "action": "Stuttering"})
     };
     Ok((
         Lasso {
             stem: stem_len as u64,
             cycle: cycle_len as u64,
-            text: text.trim_end().to_string(),
             json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
         },
         behavior,

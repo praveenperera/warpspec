@@ -537,7 +537,7 @@ fn stop_path_verifies_finite_temporal_and_lasso_exits() {
     let r = confirm(text, "PROPERTY Live", None, None, lasso_exit).expect("verified lasso");
     assert!(matches!(
         &r.report.verdict,
-        Verdict::LivenessViolated { property, .. } if property == "Live"
+        Verdict::LivenessViolated { properties, .. } if properties == "Live"
     ));
 
     // finite temporal exit backed by StopPath (nested temporal safety property violated at 0 -> 1)

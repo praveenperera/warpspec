@@ -22,6 +22,7 @@ use crate::list::List;
 use crate::load::Program;
 use crate::startup::{Begun, Started, StartupMode, run_startup};
 use crate::value::Value;
+use warpspec_abi::search_counts::WalkStats;
 
 pub(crate) use evidence::Evidence;
 
@@ -72,6 +73,15 @@ pub struct SimReport {
     pub draws: Draws,
     /// Inputs for finalizers or the reason replay is unavailable
     pub replay_inputs: Result<crate::ReplayInputs, String>,
+}
+
+/// Where the interpreter takes up walks whose earlier behaviors another search settled
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    /// The first behavior still to walk
+    pub behavior: u64,
+    /// The totals of the settled behaviors before it
+    pub before: WalkStats,
 }
 
 /// How a behavior chooses its next state
@@ -210,7 +220,15 @@ fn run_inner<'a>(
         Begun::Settled { verdict, .. } => (verdict, SimStats::default(), None),
         Begun::Searching(started) => {
             let mut files = Vec::new();
-            let found = search(m, *started, sim, WalkKind::Simulate, start, &mut files)?;
+            let found = search(
+                m,
+                *started,
+                sim,
+                WalkKind::Simulate,
+                start,
+                &mut files,
+                None,
+            )?;
             for file in files {
                 m.authority
                     .output_file(&file.path)
@@ -241,8 +259,10 @@ pub(crate) fn search<'a>(
     kind: WalkKind,
     start: Instant,
     files: &mut Vec<crate::HeldWrite>,
+    resume: Option<Resume>,
 ) -> Result<WalkResult, Stop> {
-    walk::walk(m, started, sim, kind, start, files, None)
+    let begin = resume.map_or(walk::Begin::Fresh, walk::Begin::After);
+    walk::walk(m, started, sim, kind, start, files, begin)
 }
 
 fn rate(n: u64, secs: f64) -> f64 {

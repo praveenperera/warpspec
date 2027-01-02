@@ -343,7 +343,7 @@ pub(super) fn dispatch_walks<'a>(
         return ready.walk().map(report::Completion::finished);
     }
     ready
-        .accept_walk(&walked.bound, &package, walked.init_generated, walked.claim)
+        .accept_walk(&walked.bound, &package, walked.init, walked.claim)
         .map(report::Completion::finished)
 }
 
@@ -355,7 +355,7 @@ pub(super) fn behavior_files(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocke
 
 /// The interpreter owns initial and action PROPERTY checks, prints, draws and registers
 pub(super) fn walk_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker> {
-    ready.needs_tlc_runtime().then(|| {
+    (ready.needs_tlc_runtime() || ready.checks_properties()).then(|| {
         cpu_blocker(
             Kind::CpuOnlyBuiltin,
             "these walks require the interpreter for TLC runtime operations, properties or seeded draws",
@@ -366,7 +366,7 @@ pub(super) fn walk_runtime(ready: &ReadyRun<'_, LiveEffects>) -> Option<Blocker>
 /// A device's walks with the run they are bound to
 struct Walked<'run, 's> {
     bound: BoundInput<'run, 's>,
-    init_generated: u64,
+    init: warpspec_interp::InitCount,
     claim: ExitClaim,
 }
 
@@ -381,7 +381,11 @@ fn walks<'run, 's>(
     let model = package
         .lir()
         .ok_or_else(|| Refusal::Damaged(Mismatch::Package.to_string()))?;
-    let init_generated = model.meta.init_generated;
+    let (generated, distinct) = model.meta.init_counts();
+    let init = warpspec_interp::InitCount {
+        generated,
+        distinct,
+    };
     let bound = bind(ready, input)?;
     let request = ready.walk_request(&bound, package).map_err(damaged)?;
     // walk admission reads no device, so its refusal names the walk rather than a missing GPU
@@ -397,11 +401,7 @@ fn walks<'run, 's>(
         |_| {},
         output,
     )?;
-    Ok(Walked {
-        bound,
-        init_generated,
-        claim,
-    })
+    Ok(Walked { bound, init, claim })
 }
 
 fn bind<'run, 's>(

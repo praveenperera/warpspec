@@ -4,7 +4,7 @@
 use super::atoms::{
     AtomFault, eval_state_body, eval_state_raw, eval_step_body, state_atom, step_atom,
 };
-use crate::check::CheckRaised;
+use crate::check::{CheckRaised, ViolatedProperties};
 use crate::error::{Fault, R};
 use crate::eval::{Env, Machine};
 use crate::list::List;
@@ -15,30 +15,37 @@ use warpspec_sema::hir::Expr;
 use warpspec_tableau::product::Literal;
 
 impl<'p> Plan<'p> {
-    /// TLC evaluates each implied temporal again to name the violated properties
-    /// on the lasso `path` over `states`, whose cycle starts at `cycle`
-    pub(crate) fn attribute(
+    /// The properties the lasso `path` over `states` violates, whose cycle starts at `cycle`:
+    /// those TLC finds false when it evaluates each implied temporal again on it. `found` is
+    /// the one whose check found the lasso, named alone where the plan keeps no formulas
+    pub(crate) fn violated(
         &self,
         m: &Machine<'p>,
-        states: &[List<Value>],
-        path: &[u32],
-        cycle: usize,
-    ) -> R<()> {
+        found: &str,
+        (states, path, cycle): (&[List<Value>], &[u32], usize),
+    ) -> R<ViolatedProperties> {
         let Some(replay) = &self.replay else {
-            return Ok(());
+            return Ok(ViolatedProperties::new(None, found));
         };
-        for f in &replay.formulas {
+        let mut names = Vec::new();
+        for (property, f) in &replay.formulas {
             // TLC emits a separate diagnostic on a failed attribution. Do not
             // publish a lasso without that diagnostic
-            on_lasso(m, (states, path, cycle), 0, f, &replay.atoms).map_err(|fault| {
-                if fault.is_tlc_error() {
-                    Fault::unsupported(format!("attributing a temporal violation raised {fault}"))
-                } else {
-                    fault
-                }
-            })?;
+            let holds =
+                on_lasso(m, (states, path, cycle), 0, f, &replay.atoms).map_err(|fault| {
+                    if fault.is_tlc_error() {
+                        Fault::unsupported(format!(
+                            "attributing a temporal violation raised {fault}"
+                        ))
+                    } else {
+                        fault
+                    }
+                })?;
+            if !holds {
+                names.push(property.clone());
+            }
         }
-        Ok(())
+        Ok(ViolatedProperties::new(names, found))
     }
 
     /// How the temporal predicate `name` raises an error of class `kind` on the step from
