@@ -288,7 +288,7 @@ fn a_list_of_states_has_no_label() {
 fn a_label_tlc_cannot_give_stops_the_check() {
     let dir = tempfile::tempdir().expect("temp dir");
     for (alias, why) in [
-        ("BadFormat", "unsupported ALIAS _format"),
+        ("BadFormat", r#"whose _format "%d\n" Java rejects"#),
         ("Behavior", "TLCExt!Trace in the ALIAS that labels"),
     ] {
         for backend in ["interp", "auto"] {

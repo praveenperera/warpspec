@@ -500,24 +500,24 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
-        assert_eq!(errors.len(), 6, "{json}");
-        assert_eq!(errors[3]["cause"]["kind"], "limit");
-        assert_eq!(errors[3]["cause"]["at"], "capacity");
+        assert_eq!(errors.len(), 5, "{json}");
+        assert_eq!(errors[2]["cause"]["kind"], "limit");
+        assert_eq!(errors[2]["cause"]["at"], "capacity");
         assert_eq!(
-            errors[3]["cause"]["detail"],
+            errors[2]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
         );
-        assert!(errors[4]["cause"].is_null());
-        assert_eq!(errors[5]["invariant"], "Inv");
-        assert_eq!(errors[5]["cause"]["kind"], "limit");
-        assert_eq!(errors[5]["cause"]["at"], "capacity");
+        assert!(errors[3]["cause"].is_null());
+        assert_eq!(errors[4]["invariant"], "Inv");
+        assert_eq!(errors[4]["cause"]["kind"], "limit");
+        assert_eq!(errors[4]["cause"]["at"], "capacity");
         assert_eq!(
-            errors[5]["cause"]["detail"],
+            errors[4]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
         );
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 6, "{stderr}");
+        assert_eq!(lines.len(), 5, "{stderr}");
         for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
             let tag = if i < 2 {
                 assert_eq!(error["kind"], "runner");

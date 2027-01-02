@@ -270,7 +270,9 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
     assert_eq!(untimed(&child.stdout), untimed(&bytes));
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
-    assert_eq!(envelope.as_object().unwrap().len(), 9);
+    assert_eq!(envelope.as_object().unwrap().len(), 10);
+    // no request here asks for the state graph
+    assert_eq!(envelope["graph"], Value::Null);
     assert_eq!(envelope["walk_fault"], Value::Null);
     assert!(envelope.get("index").is_some());
     assert!(envelope.get("arena").is_some());

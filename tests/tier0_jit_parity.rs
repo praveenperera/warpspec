@@ -437,7 +437,6 @@ fn compare_both_refuses_the_options_it_cannot_compare() {
         &["--checkpoint", &saved],
         &["--max-temps", "5000"],
         &["--max-code-mb", "5"],
-        &["--no-auto-widen", "--int-bits", "16"],
         &["--coverage"],
         &["--dump-states", &dump],
         &["--dump-dot", &dot],
@@ -457,8 +456,12 @@ fn compare_both_refuses_the_options_it_cannot_compare() {
         assert!(v["tier0"].is_null(), "{extra:?}: {v}");
     }
 
-    // a table both engines keep is still compared
-    for extra in [&["--slots", "1024"][..], &["--threads", "2"]] {
+    // a table both engines keep is still compared, and so is a model whose values fit the limits
+    for extra in [
+        &["--slots", "1024"][..],
+        &["--threads", "2"],
+        &["--no-auto-widen", "--int-bits", "16"],
+    ] {
         let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", extra);
         assert_eq!(code, Some(0), "{extra:?}: {v}");
         assert_eq!(v["tier0"]["compare"]["status"], "agreed", "{extra:?}: {v}");

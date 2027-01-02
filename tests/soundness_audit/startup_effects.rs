@@ -298,7 +298,7 @@ fn a_failed_build_only_makes_no_prints_or_writes() {
     }
 
     // empty Init (`x \in {}`) reaches compilation instead of settling in startup, so
-    // `--build-only` declines without publishing an answer or performing the skipped write
+    // `--build-only` builds its model without an answer or the write a check makes at startup
     for (name, path, check_exit) in [("BF6", "BF6.csv", 0), ("BF7", "/no/such/dir/out.csv", 10)] {
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"{path}\")\nInit == x \\in {{}}\nNext == x' = x\n====\n"
@@ -307,8 +307,8 @@ fn a_failed_build_only_makes_no_prints_or_writes() {
             let dir = tempdir().unwrap();
             write_spec(dir.path(), name, &tla, cfg);
             let (code, v) = check_in(dir.path(), name, b, &["--build-only"]);
-            assert_eq!(code, Some(1), "{name} {b}: {v}");
-            assert_eq!(v["result"], "stopped", "{name} {b}: {v}");
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(v["result"], "built", "{name} {b}: {v}");
             assert!(v["stats"].is_null(), "{name} {b}: {v}");
             assert!(
                 !dir.path().join(path).exists(),
@@ -741,7 +741,13 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
         let (code, v) = check_in(d, "AliasWrite", backend, &["--dump-dot", "graph.dot"]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["prints"], serde_json::json!([r#""start""#]), "{v}");
-        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        // the compiler declines the ALIAS, and the interpreter stops before its search
+        let kind = match backend {
+            "jit" | "rustc" => "generation",
+            _ => "runner",
+        };
+        assert_eq!(v["error"]["kind"], kind, "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
         assert!(v["trace"].is_null(), "{v}");
         assert!(v["postcondition"].is_null(), "{backend}: {v}");
         for file in ["graph.dot", "alias.csv"] {
