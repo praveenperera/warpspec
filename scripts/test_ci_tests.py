@@ -405,6 +405,85 @@ class FastLocal(unittest.TestCase):
             self.assertEqual([call.args[0].name for call in run.call_args_list], ["fmt"] * ran)
             self.assertIn("left to quick-gate in ci.yml", log.getvalue())
 
+    def test_static_checks_start_current_xtask_directly(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            package = Path(tmp) / "xtask"
+            source = package / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            (package / "Cargo.toml").write_text(
+                '[package]\nname = "xtask"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n'
+                '[profile.ci-test]\ninherits = "test"\n'
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUST", "WARPSPEC_"))}
+            for profile in ("", "ci-test"):
+                extra = ("--profile", profile) if profile else ()
+                merged = {**env, "CARGO_TARGET_DIR": str(package / "target")}
+                if profile:
+                    merged["WARPSPEC_CARGO_PROFILE"] = profile
+                with patch.dict(os.environ, merged, clear=True):
+                    subprocess.run(
+                        ("cargo", "build", "--manifest-path", str(package / "Cargo.toml"), *extra, "--offline"),
+                        check=True, capture_output=True,
+                    )
+                    with patch.object(ci, "run_beside", return_value=True) as run:
+                        self.assertTrue(ci.run_static("base", {"README.md"}))
+                    checks = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual(len(checks), 6)
+                    for check in checks:
+                        self.assertNotEqual(check.command[0], "cargo")
+                    built = ci.xtask_is_built()
+                    self.assertIsInstance(built, Path)
+                    self.assertTrue(built.is_file())
+                    for check in checks:
+                        self.assertEqual(Path(check.command[0]), built)
+                    # other callers of xtask_command keep using cargo
+                    self.assertEqual(ci.xtask_command("check-arch")[0], "cargo")
+
+    def test_static_checks_refuse_direct_start_when_xtask_is_not_current(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            package = Path(tmp) / "xtask"
+            source = package / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            (package / "Cargo.toml").write_text(
+                '[package]\nname = "xtask"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n'
+                '[profile.ci-test]\ninherits = "test"\n'
+            )
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUST", "WARPSPEC_"))}
+            base_env = {**env, "CARGO_TARGET_DIR": str(package / "target")}
+            with patch.dict(os.environ, base_env, clear=True):
+                subprocess.run(
+                    ("cargo", "build", "--manifest-path", str(package / "Cargo.toml"), "--offline"),
+                    check=True, capture_output=True,
+                )
+                built = ci.xtask_is_built()
+                self.assertIsInstance(built, Path)
+                self.assertTrue(built.is_file())
+                # a different unbuilt profile must not reuse the debug binary on disk
+                with patch.dict(os.environ, {**base_env, "WARPSPEC_CARGO_PROFILE": "ci-test"}, clear=True):
+                    self.assertIsNone(ci.xtask_is_built())
+                    with patch.object(ci, "run_beside", return_value=True) as run, \
+                            redirect_stderr(io.StringIO()) as log:
+                        self.assertTrue(ci.run_static("base", {"xtask/src/main.rs"}))
+                    checks = [call.args[0] for call in run.call_args_list]
+                    self.assertEqual([c.name for c in checks], ["fmt"] * 3)
+                    self.assertTrue(all(Path(c.command[0]) != built for c in checks))
+                    self.assertIn("left to quick-gate in ci.yml", log.getvalue())
+                    self.assertEqual(ci.xtask_command("check-arch", binary=ci.xtask_is_built())[0], "cargo")
+                # modifying source leaves the stale binary on disk, which must not be started directly
+                source.write_text('fn main() { println!("stale"); }')
+                self.assertTrue(built.is_file())
+                self.assertIsNone(ci.xtask_is_built())
+                with patch.object(ci, "run_beside", return_value=True) as run, \
+                        redirect_stderr(io.StringIO()) as log:
+                    self.assertTrue(ci.run_static("base", {"xtask/src/main.rs"}))
+                checks = [call.args[0] for call in run.call_args_list]
+                self.assertEqual([c.name for c in checks], ["fmt"] * 3)
+                self.assertTrue(all(Path(c.command[0]) != built for c in checks))
+                self.assertIn("left to quick-gate in ci.yml", log.getvalue())
+                self.assertEqual(ci.xtask_command("check-arch", binary=ci.xtask_is_built())[0], "cargo")
+
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
             "crates/gen/src/pipeline/specialize.rs", "crates/gen/src/pipeline/specialize/env.rs",
