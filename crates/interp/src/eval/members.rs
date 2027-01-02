@@ -676,8 +676,37 @@ impl<'p> Machine<'p> {
             .inspect_err(|f| self.leaves_enumerator(f))
     }
 
-    pub(crate) fn bind_sets(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
-        Self::bounds(binds, |set| self.eval(set, env, cx))
+    /// The members of each of an action's bounds, opened as [`Self::opened`] says
+    pub(crate) fn action_bounds(
+        &self,
+        binds: &'p [Bind],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Vec<Members>> {
+        self.opened(binds, |set| {
+            let set = self.eval(set, env, cx)?;
+            Ok(Bound::Set { set, keep: None })
+        })
+    }
+
+    /// The members of each bound. TLC opens a bound's set before it evaluates the next one, so
+    /// one that is no set, or that TLC cannot list, fails first
+    fn opened(
+        &self,
+        binds: &'p [Bind],
+        eval: impl Fn(&'p Expr) -> R<Bound<'p>>,
+    ) -> R<Vec<Members>> {
+        let mut last: Option<Bound<'p>> = None;
+        let mut dims = Vec::with_capacity(binds.len());
+        for b in binds {
+            let bound = match &last {
+                Some(shared) if b.shares_set => shared.clone(),
+                _ => eval(&b.set)?,
+            };
+            dims.push(self.open(bound.clone())?);
+            last = Some(bound);
+        }
+        Ok(dims)
     }
 
     pub(super) fn function_domains(
@@ -703,14 +732,14 @@ impl<'p> Machine<'p> {
         Ok(sets)
     }
 
-    /// The bounds of a quantifier, each evaluated before any is opened
+    /// The members of each of a quantifier's bounds, opened as [`Self::opened`] says
     pub(super) fn quantifier_bounds(
         &self,
         binds: &'p [Bind],
         env: &Env<'p>,
         cx: &Ctx,
-    ) -> R<Vec<Bound<'p>>> {
-        Self::bounds(binds, |set| self.quantifier_bound(set, env, cx))
+    ) -> R<Vec<Members>> {
+        self.opened(binds, |set| self.quantifier_bound(set, env, cx))
     }
 
     pub(super) fn quantifier_bound(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Bound<'p>> {
@@ -763,20 +792,6 @@ impl<'p> Machine<'p> {
     /// fastest and walks each set normalized, so a quantifier over two bounds meets an error
     /// or a witness when TLC does
     pub(crate) fn each_binding(
-        &self,
-        binds: &'p [Bind],
-        sets: &[Value],
-        env: &Env<'p>,
-        f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
-    ) -> R<bool> {
-        let dims = (sets.iter().cloned())
-            .map(|set| self.open(Bound::Set { set, keep: None }))
-            .collect::<R<Vec<_>>>()?;
-        self.each_member_binding(binds, &dims, env, f)
-    }
-
-    /// [`Machine::each_binding`] over opened bounds
-    pub(super) fn each_member_binding(
         &self,
         binds: &'p [Bind],
         dims: &[Members],

@@ -1290,26 +1290,26 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.go(body, &env, k, act)
             }
             ExprKind::Quant(false, binds, body) => {
-                let sets = {
+                let dims = {
                     let cx = self.cx();
-                    self.m.bind_sets(binds, env, &cx)?
+                    self.m.action_bounds(binds, env, &cx)?
                 };
                 let m = self.m;
                 let mut cont = true;
-                m.each_binding(binds, &sets, env, &mut |env| {
+                m.each_binding(binds, &dims, env, &mut |env| {
                     cont = self.go(body, env, k, act)?;
                     Ok(cont)
                 })?;
                 Ok(cont)
             }
             ExprKind::Quant(true, binds, body) => {
-                let sets = {
+                let dims = {
                     let cx = self.cx();
-                    self.m.bind_sets(binds, env, &cx)?
+                    self.m.action_bounds(binds, env, &cx)?
                 };
                 let mut items: Vec<(&'p Expr, Env<'p>)> = Vec::new();
                 let budget = self.m.budget();
-                self.m.each_binding(binds, &sets, env, &mut |env| {
+                self.m.each_binding(binds, &dims, env, &mut |env| {
                     budget.push(&mut items, (&**body, env.clone()))?;
                     Ok(true)
                 })?;

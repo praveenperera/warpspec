@@ -140,10 +140,8 @@ impl<'p> Machine<'p> {
         let bind = match binds {
             [bind] if !bind.tuple => bind,
             _ => {
-                let dims = (self.quantifier_bounds(binds, env, cx)?.into_iter())
-                    .map(|bound| self.open(bound))
-                    .collect::<R<Vec<_>>>()?;
-                return self.each_member_binding(binds, &dims, env, f);
+                let dims = self.quantifier_bounds(binds, env, cx)?;
+                return self.each_binding(binds, &dims, env, f);
             }
         };
         let members = self.open(self.quantifier_bound(&bind.set, env, cx)?)?;

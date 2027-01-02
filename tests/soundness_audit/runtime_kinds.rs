@@ -2417,3 +2417,48 @@ Next == x < 3 /\ UNCHANGED y /\ (\A i \in y : (x' = x + 1 \/ x' = x + 2) /\ (i <
         want: Want::Passes((5, 7, 3)),
     },
 }
+
+crate::support::case_tests! {
+    /// A bound TLC cannot list fails before it evaluates the next bound
+    a_bound_is_opened_before_the_next, agrees;
+    subset => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ (\A i \in SUBSET z, j \in H : TRUE) /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    union => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ {<<i, j>> : i \in UNION z, j \in H} = {} /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    product => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ (\A i \in (z \X {1}), j \in H : TRUE) /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    functions => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ {<<i, j>> : i \in [z -> {1}], j \in H} = {} /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    witness => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ (\E i \in z, j \in H : x' = x) /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+}
