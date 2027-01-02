@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::analysis::{Shift, index_in_bounds};
 use crate::interp::{self, Value};
-use crate::ir::{BinOp, Block, Expr, ExprKind, Func, Int, Stmt, Ty, UnOp};
+use crate::ir::{BinOp, Expr, ExprKind, Func, Int, Stmt, Ty, UnOp};
+use crate::walk::{MutVisitor, walk_expr_mut, walk_stmt_mut};
 
 /// Local lookups a field or a test is followed through, so a pathological chain cannot recurse
 /// without bound
@@ -151,7 +152,7 @@ pub(super) fn masked_tests(f: &mut Func) {
         kept_whole: RefCell::new(HashSet::new()),
     };
     let mut body = std::mem::take(&mut f.body);
-    cx.block(&mut body);
+    cx.visit_block(&mut body);
     f.body = body;
 }
 
@@ -165,89 +166,25 @@ struct Cx {
     kept_whole: RefCell<HashSet<u32>>,
 }
 
-impl Cx {
-    fn block(&mut self, b: &mut Block) {
-        for s in &mut b.stmts {
-            self.stmt(s);
+impl MutVisitor for Cx {
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        walk_stmt_mut(self, s);
+        if let Stmt::Let { local, init } = s
+            && self.stable[local.0 as usize]
+        {
+            self.defs.insert(local.0, init.clone());
         }
     }
 
-    fn stmt(&mut self, s: &mut Stmt) {
-        match s {
-            Stmt::Let { local, init } => {
-                self.expr(init);
-                if self.stable[local.0 as usize] {
-                    self.defs.insert(local.0, init.clone());
-                }
-            }
-            Stmt::LetRef { .. } | Stmt::Break | Stmt::Continue => {}
-            Stmt::Assign { value: e, .. } | Stmt::Expr(e) => self.expr(e),
-            Stmt::If { cond, then, els } => {
-                self.expr(cond);
-                self.block(then);
-                if let Some(e) = els {
-                    self.block(e);
-                }
-            }
-            Stmt::While { cond, body } => {
-                self.expr(cond);
-                self.block(body);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                self.block(body)
-            }
-            Stmt::Return(e) | Stmt::Exit { value: e, .. } => {
-                if let Some(e) = e {
-                    self.expr(e);
-                }
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                self.expr(scrutinee);
-                for a in arms {
-                    self.block(&mut a.body);
-                }
-            }
-        }
-    }
-
-    /// Rewrites `e`'s operands, then `e` itself where it is a field comparison or a join of
-    /// two tests
-    fn expr(&mut self, e: &mut Expr) {
-        match &mut e.kind {
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => self.expr(x),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                self.expr(a);
-                self.expr(b);
-            }
-            ExprKind::Select(c, a, b) => {
-                self.expr(c);
-                self.expr(a);
-                self.expr(b);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter_mut().for_each(|x| self.expr(x)),
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    if let crate::ir::Arg::Value(x) = a {
-                        self.expr(x);
-                    }
-                }
-            }
-            ExprKind::Sink(s) => s.operands_mut().into_iter().for_each(|x| self.expr(x)),
-            ExprKind::Block { body, .. } => self.block(body),
-            _ => {}
-        }
+    fn visit_expr(&mut self, e: &mut Expr) {
+        walk_expr_mut(self, e);
         if let Some(r) = self.rewrite(e) {
             *e = r;
         }
     }
+}
 
+impl Cx {
     /// `e` rewritten, when it is a field comparison that is not a masked test already, or a
     /// chain of `&` (or `|`) in which two tests of one word join
     fn rewrite(&self, e: &Expr) -> Option<Expr> {
@@ -596,4 +533,70 @@ fn literal_test(f: Field, c: &Expr, eq: bool) -> Option<Test> {
         value: field << f.shift,
         eq,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::build::{ModuleBuilder, StagedArg, StagedVal as V};
+    use crate::interp::{Interp, Value};
+    use crate::ir::{Int, Pass, Ty};
+    use crate::opt::optimize;
+
+    #[test]
+    fn rewrites_field_tests_inside_place_indices() {
+        let u = Ty::Int(Int::U64);
+        let mut m = ModuleBuilder::new();
+        m.func("bump", Ty::Unit, false, |f| {
+            let slot = f.param("slot", u.clone(), Pass::RefMut)?;
+            let mut b = f.body();
+            let next = slot.get().wrapping_add(V::u64(1))?;
+            b.assign_local(&slot, next)?;
+            Ok(())
+        })
+        .unwrap();
+        m.func("places", u.clone(), false, |f| {
+            let w = f.param("w", u.clone(), Pass::Value)?.get();
+            let mut b = f.body();
+            let arr = b.let_val("arr", V::fill(V::u64(0), 2))?;
+            let test = || -> Result<V, _> {
+                let f1 = w
+                    .clone()
+                    .shift_right(V::u32(4))?
+                    .bit_and(V::u64(3))?
+                    .eq(V::u64(1))?;
+                let f2 = w
+                    .clone()
+                    .shift_right(V::u32(8))?
+                    .bit_and(V::u64(3))?
+                    .eq(V::u64(2))?;
+                f1.bit_and(f2)
+            };
+            // Place::Index inside Stmt::Assign
+            let i_assign = V::select(test()?, V::u64(1), V::u64(0))?;
+            b.assign(arr.place().index(i_assign)?, V::u64(10))?;
+            // Place::Index inside ExprKind::Call(Arg::Place)
+            let i_call = V::select(test()?, V::u64(1), V::u64(0))?;
+            b.call_stmt("bump", vec![StagedArg::Place(arr.place().index(i_call)?)])?;
+            // Place::Index inside Stmt::LetRef
+            let i_ref = V::select(test()?, V::u64(1), V::u64(0))?;
+            let r = b.let_ref("r", arr.place().index(i_ref)?, false)?;
+            b.ret(r.get())
+        })
+        .unwrap();
+
+        let raw = m.finish().unwrap();
+        let opt = optimize(&raw);
+        let body = format!("{:?}", opt.func("places").unwrap().body);
+        assert_eq!(body.matches("Shr").count(), 0, "{body}");
+
+        let (a, b) = (Interp::new(&raw).unwrap(), Interp::new(&opt).unwrap());
+        for w in [0u64, 1 << 4, 2 << 8, (1 << 4) | (2 << 8), u64::MAX] {
+            let want = a.call("places", &mut [Value::int(Int::U64, w.into())], None);
+            assert_eq!(want, Ok(Value::int(Int::U64, 11)));
+            assert_eq!(
+                b.call("places", &mut [Value::int(Int::U64, w.into())], None),
+                want
+            );
+        }
+    }
 }

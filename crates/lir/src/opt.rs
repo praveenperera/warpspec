@@ -30,10 +30,9 @@ use crate::analysis::{Bounds, Shift, may_trap};
 use crate::build::reachable_stmts;
 use crate::interp::{self, Value};
 use crate::ir::{
-    Arg, BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Local, Module, Pass, Place, Stmt, Ty,
-    UnOp,
+    BinOp, Block, ConstVal, Expr, ExprKind, Func, Int, Local, Module, Pass, Place, Stmt, Ty, UnOp,
 };
-use crate::walk::{Access, Node, Walk};
+use crate::walk::{Access, MutVisitor, Node, Walk, walk_expr_mut, walk_stmt_mut};
 
 pub use table::truth_tables;
 
@@ -152,10 +151,14 @@ pub fn simplify(m: &Module) -> Module {
                 info: &info,
                 subst: HashMap::new(),
             };
-            fw.block(&mut f.body);
+            fw.visit_block(&mut f.body);
             masks::masked_tests(f);
             let reads = reads(f);
-            sweep(&mut f.body, &info, &reads);
+            Sweep {
+                info: &info,
+                reads: &reads,
+            }
+            .visit_block(&mut f.body);
             if f.body == before {
                 break;
             }
@@ -224,11 +227,11 @@ struct Forward<'a> {
     subst: HashMap<u32, Expr>,
 }
 
-impl Forward<'_> {
-    fn block(&mut self, b: &mut Block) {
+impl MutVisitor for Forward<'_> {
+    fn visit_block(&mut self, b: &mut Block) {
         let stmts = std::mem::take(&mut b.stmts);
         for mut s in stmts {
-            self.stmt(&mut s);
+            self.visit_stmt(&mut s);
             match s {
                 Stmt::If {
                     cond:
@@ -258,73 +261,27 @@ impl Forward<'_> {
         }
     }
 
-    fn stmt(&mut self, s: &mut Stmt) {
-        match s {
-            Stmt::Let { local, init } => {
-                self.expr(init);
-                let k = local.0 as usize;
-                if self.info.bindings[k] == Binding::Fixed && init.ty == self.info.tys[k] {
-                    let fwd = match &init.kind {
-                        ExprKind::Int(_) | ExprKind::Bool(_) => true,
-                        ExprKind::Local(b) => {
-                            self.info.bindings[b.0 as usize] == Binding::Fixed && b.0 as usize != k
-                        }
-                        _ => false,
-                    };
-                    if fwd {
-                        self.subst.insert(local.0, init.clone());
+    fn visit_stmt(&mut self, s: &mut Stmt) {
+        walk_stmt_mut(self, s);
+        if let Stmt::Let { local, init } = s {
+            let k = local.0 as usize;
+            if self.info.bindings[k] == Binding::Fixed && init.ty == self.info.tys[k] {
+                let fwd = match &init.kind {
+                    ExprKind::Int(_) | ExprKind::Bool(_) => true,
+                    ExprKind::Local(b) => {
+                        self.info.bindings[b.0 as usize] == Binding::Fixed && b.0 as usize != k
                     }
-                }
-            }
-            Stmt::LetRef { place, .. } => self.place(place),
-            Stmt::Assign { place, value } => {
-                self.place(place);
-                self.expr(value);
-            }
-            Stmt::Expr(e) => self.expr(e),
-            Stmt::If { cond, then, els } => {
-                self.expr(cond);
-                self.block(then);
-                if let Some(e) = els {
-                    self.block(e);
-                }
-            }
-            Stmt::While { cond, body } => {
-                self.expr(cond);
-                self.block(body);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                self.block(body)
-            }
-            Stmt::Return(e) | Stmt::Exit { value: e, .. } => {
-                if let Some(e) = e {
-                    self.expr(e);
-                }
-            }
-            Stmt::Break | Stmt::Continue => {}
-            Stmt::Switch { scrutinee, arms } => {
-                self.expr(scrutinee);
-                for a in arms {
-                    self.block(&mut a.body);
+                    _ => false,
+                };
+                if fwd {
+                    self.subst.insert(local.0, init.clone());
                 }
             }
         }
     }
 
-    fn place(&mut self, p: &mut Place) {
-        match p {
-            Place::Local(_) => {}
-            Place::Index(b, i) => {
-                self.place(b);
-                self.expr(i);
-            }
-            Place::Field(b, _) => self.place(b),
-        }
-    }
-
-    fn expr(&mut self, e: &mut Expr) {
-        match &mut e.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) => {}
+    fn visit_expr(&mut self, e: &mut Expr) {
+        match &e.kind {
             ExprKind::Local(l) => {
                 if let Some(v) = self.subst.get(&l.0) {
                     *e = v.clone();
@@ -335,34 +292,7 @@ impl Forward<'_> {
                     *e = v.clone();
                 }
             }
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => self.expr(x),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                self.expr(a);
-                self.expr(b);
-            }
-            ExprKind::Select(c, a, b) => {
-                self.expr(c);
-                self.expr(a);
-                self.expr(b);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter_mut().for_each(|x| self.expr(x)),
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    match a {
-                        Arg::Value(x) => self.expr(x),
-                        Arg::Place(p) => self.place(p),
-                    }
-                }
-            }
-            ExprKind::Sink(s) => s.operands_mut().into_iter().for_each(|x| self.expr(x)),
-            ExprKind::Block { body, .. } => self.block(body),
+            _ => walk_expr_mut(self, e),
         }
         if let Some(v) = fold(e) {
             *e = v;
@@ -528,46 +458,49 @@ fn reads(f: &Func) -> Vec<u32> {
 
 /// Removes `let`s and assignments of owned locals nothing reads, whose values (and indices)
 /// can be skipped, expression statements that can be, and code after a jump
-fn sweep(b: &mut Block, info: &Info, reads: &[u32]) {
-    let dead = |l: Local| info.bindings[l.0 as usize].owned() && reads[l.0 as usize] == 0;
-    b.stmts.truncate(reachable_stmts(b).len());
-    b.stmts.retain_mut(|s| {
-        match s {
-            // only a local nothing else writes, so no assignment is left without its `let`
-            Stmt::Let { local, init }
-                if info.bindings[local.0 as usize] == Binding::Fixed
-                    && dead(*local)
-                    && droppable(init) =>
-            {
-                return false;
-            }
-            Stmt::Assign { place, value }
-                if dead(place.root())
-                    && droppable(value)
-                    && in_bounds(place, &info.tys).is_some() =>
-            {
-                return false;
-            }
-            Stmt::Expr(e) if droppable(e) => return false,
-            Stmt::If { then, els, .. } => {
-                sweep(then, info, reads);
-                if let Some(e) = els {
-                    sweep(e, info, reads);
+struct Sweep<'a> {
+    info: &'a Info,
+    reads: &'a [u32],
+}
+
+impl MutVisitor for Sweep<'_> {
+    fn visit_block(&mut self, b: &mut Block) {
+        let dead =
+            |l: Local| self.info.bindings[l.0 as usize].owned() && self.reads[l.0 as usize] == 0;
+        b.stmts.truncate(reachable_stmts(b).len());
+        b.stmts.retain_mut(|s| {
+            let drop_stmt = match s {
+                // only a local nothing else writes, so no assignment is left without its `let`
+                Stmt::Let { local, init } => {
+                    self.info.bindings[local.0 as usize] == Binding::Fixed
+                        && dead(*local)
+                        && droppable(init)
                 }
+                Stmt::Assign { place, value } => {
+                    dead(place.root())
+                        && droppable(value)
+                        && in_bounds(place, &self.info.tys).is_some()
+                }
+                Stmt::Expr(e) => droppable(e),
+                Stmt::LetRef { .. }
+                | Stmt::If { .. }
+                | Stmt::While { .. }
+                | Stmt::Loop { .. }
+                | Stmt::Labeled { .. }
+                | Stmt::Block(_)
+                | Stmt::Switch { .. }
+                | Stmt::Return(_)
+                | Stmt::Exit { .. }
+                | Stmt::Break
+                | Stmt::Continue => false,
+            };
+            if drop_stmt {
+                return false;
             }
-            Stmt::While { body, .. }
-            | Stmt::Loop { body }
-            | Stmt::Labeled { body, .. }
-            | Stmt::Block(body) => sweep(body, info, reads),
-            Stmt::Switch { arms, .. } => arms
-                .iter_mut()
-                .for_each(|a| sweep(&mut a.body, info, reads)),
-            _ => {}
-        }
-        // expression blocks inside statements are swept where their statements are visited
-        sweep_exprs(s, info, reads);
-        true
-    });
+            walk_stmt_mut(self, s);
+            true
+        });
+    }
 }
 
 /// The type of `p` when naming it cannot panic, as writing a dead store to it must not:
@@ -583,72 +516,6 @@ fn in_bounds<'t>(p: &Place, tys: &'t [Ty]) -> Option<&'t Ty> {
             Ty::Tuple(ts) => ts.get(*j as usize),
             _ => None,
         },
-    }
-}
-
-/// Sweeps the blocks of the expression blocks in `s`'s own expressions
-fn sweep_exprs(s: &mut Stmt, info: &Info, reads: &[u32]) {
-    let f = |e: &mut Expr| sweep_expr(e, info, reads);
-    match s {
-        Stmt::Assign { place, value } => {
-            sweep_place(place, info, reads);
-            f(value);
-        }
-        Stmt::LetRef { place, .. } => sweep_place(place, info, reads),
-        Stmt::Let { init: e, .. }
-        | Stmt::Expr(e)
-        | Stmt::If { cond: e, .. }
-        | Stmt::While { cond: e, .. }
-        | Stmt::Switch { scrutinee: e, .. } => f(e),
-        Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => f(e),
-        _ => {}
-    }
-}
-
-fn sweep_place(p: &mut Place, info: &Info, reads: &[u32]) {
-    match p {
-        Place::Local(_) => {}
-        Place::Field(base, _) => sweep_place(base, info, reads),
-        Place::Index(base, index) => {
-            sweep_place(base, info, reads);
-            sweep_expr(index, info, reads);
-        }
-    }
-}
-
-fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
-    match &mut e.kind {
-        ExprKind::Block { body, .. } => sweep(body, info, reads),
-        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            sweep_expr(x, info, reads)
-        }
-        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            sweep_expr(a, info, reads);
-            sweep_expr(b, info, reads);
-        }
-        ExprKind::Select(c, a, b) => {
-            sweep_expr(c, info, reads);
-            sweep_expr(a, info, reads);
-            sweep_expr(b, info, reads);
-        }
-        ExprKind::Intrinsic(_, xs)
-        | ExprKind::Array(xs)
-        | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter_mut().for_each(|x| sweep_expr(x, info, reads)),
-        ExprKind::Call { args, .. } => {
-            for a in args {
-                match a {
-                    Arg::Value(x) => sweep_expr(x, info, reads),
-                    Arg::Place(p) => sweep_place(p, info, reads),
-                }
-            }
-        }
-        ExprKind::Sink(s) => s
-            .operands_mut()
-            .into_iter()
-            .for_each(|x| sweep_expr(x, info, reads)),
-        _ => {}
     }
 }
 
