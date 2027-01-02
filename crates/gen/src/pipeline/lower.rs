@@ -726,6 +726,7 @@ mod tests {
     use std::fs;
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
     use warpspec_lir::interp::{Interp, Value};
+    use warpspec_lir::ir::MisfitKind;
     use warpspec_lir::verify;
 
     use crate::pipeline::control::{PollState, Unbounded};
@@ -1078,21 +1079,133 @@ Next == LET sm == Small(x) IN
         });
     }
 
+    /// The values a build of `tla` can stop on, each with the variable whose place was too small
+    fn misfits(name: &str, tla: &str) -> Vec<(MisfitKind, String, Option<u32>)> {
+        let mut found = Vec::new();
+        with_core(name, tla, |core, control| {
+            let (m, _, _) = optimized(core, Repeats::InPlace, control).unwrap();
+            let misfits = m.meta.sites.iter().filter_map(|s| s.misfit.as_ref());
+            found.extend(misfits.map(|v| (v.kind, v.at.clone(), v.stored)));
+        });
+        found
+    }
+
+    #[test]
+    fn each_limit_of_one_place_is_a_misfit_of_its_own() {
+        // a record that does not fit says which of its parts was past which limit
+        let found = misfits(
+            "ManyLimits",
+            r"---- MODULE ManyLimits ----
+EXTENDS Integers, Sequences
+VARIABLE r
+Init == r = [n |-> 0, log |-> <<>>, s |-> {}]
+Next == r' = [n |-> r.n + 1, log |-> Append(r.log, r.n), s |-> r.s \cup {r.n * 1000}]
+====",
+        );
+        let stored: Vec<_> = (found.iter())
+            .filter(|(_, _, stored)| *stored == Some(0))
+            .map(|(kind, at, _)| (*kind, at.as_str()))
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                (MisfitKind::SeqLen, "Append"),
+                (MisfitKind::Int, "r"),
+                (MisfitKind::SetCap, "r"),
+                (MisfitKind::Value, "r"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_is_named_by_the_one_place_it_goes_to() {
+        let named = |name: &str, next: &str| {
+            let tla = format!(
+                "---- MODULE {name} ----\n\
+                 EXTENDS Integers, Sequences\n\
+                 VARIABLES p, q\n\
+                 Init == p = <<>> /\\ q = <<>>\n\
+                 Next == {next}\n\
+                 ===="
+            );
+            misfits(name, &tla)
+        };
+        // where q's own words have no bits for one more element, no wider store would hold the
+        // result either, and the operator is named. One value for two variables names neither
+        for (name, next, operator, store) in [
+            ("OneHome", r"q' = Append(q, 1) /\ p' = p", "q", &["q"][..]),
+            (
+                "TwoHomes",
+                r"LET x == Append(q, 1) IN q' = x /\ p' = x",
+                "Append",
+                &["p", "q"],
+            ),
+            (
+                "FullHome",
+                r"q' = Append(q, Len(q)) /\ p' = p",
+                "Append",
+                &["Append"],
+            ),
+            (
+                "Chosen",
+                r"q' = (IF Len(q) = 3 THEN Append(q, Len(q)) ELSE Append(q, 0)) /\ p' = p",
+                "Append",
+                &["Append"],
+            ),
+            (
+                "Mixed",
+                r"q' = (IF Len(q) = 3 THEN Append(q, Len(q)) ELSE q \o <<0>>) /\ p' = p",
+                "Append",
+                &["q"],
+            ),
+            ("Joined", r"q' = q \o <<Len(q)>> /\ p' = p", r"\o", &[r"\o"]),
+        ] {
+            let found = named(name, next);
+            let long = |stored: bool| {
+                (found.iter())
+                    .filter(move |(kind, _, at)| {
+                        *kind == MisfitKind::SeqLen && at.is_some() == stored
+                    })
+                    .map(|(_, at, _)| at.as_str())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(long(false)[0], operator, "{name}");
+            assert_eq!(long(true), store, "{name}");
+        }
+    }
+
     #[test]
     fn a_shared_statement_leaves_no_number_for_a_value_that_does_not_fit() {
-        let tla = r"---- MODULE SharedAppend ----
-EXTENDS Naturals, Sequences
-VARIABLES n, q
-Init == n = 0 /\ q = <<>>
-Next == \/ n = 0 /\ n' = 1 /\ q' = Append(q, Len(q))
-        \/ n = 1 /\ n' = 0 /\ q' = Append(q, Len(q))
-====";
+        let shared = |name: &str, next: &str| {
+            format!(
+                "---- MODULE {name} ----\n\
+                 EXTENDS Naturals, Sequences, SequencesExt\n\
+                 VARIABLES n, q\n\
+                 Init == n = 0 /\\ q = <<>>\n\
+                 Next == \\/ n = 0 /\\ n' = 1 /\\ q' = {next}\n\
+                 \x20       \\/ n = 1 /\\ n' = 0 /\\ q' = {next}\n\
+                 ===="
+            )
+        };
         let word = |n: u64| Value::int(Int::U64, n.into());
-        for (repeats, numbered) in [(Repeats::InPlace, true), (Repeats::Called, false)] {
-            with_core("SharedAppend", tla, |core, control| {
+        // one Append is too small for a function of its own, so its place has a number however
+        // repeats are lowered. The function of a fold answers only the code of its stop
+        let append = ("SharedAppend", "Append(q, Len(q))");
+        let folded = (
+            "SharedFold",
+            "FoldLeft(LAMBDA a, x : Append(a, x + 1), q, <<1, 2, 3, 4>>)",
+        );
+        for ((name, next), repeats, named) in [
+            (append, Repeats::InPlace, Some(MisfitKind::SeqLen)),
+            (append, Repeats::Called, Some(MisfitKind::SeqLen)),
+            (folded, Repeats::InPlace, Some(MisfitKind::SeqLen)),
+            (folded, Repeats::Called, None),
+        ] {
+            with_core(name, &shared(name, next), |core, control| {
+                let called = matches!(repeats, Repeats::Called);
                 let (m, _, _) = optimized(core, repeats, control).unwrap();
-                let shared = m.funcs.iter().any(|f| f.name.contains("part_"));
-                assert_eq!(shared, !numbered);
+                let shared = m.funcs.iter().any(|f| f.name.starts_with("part_"));
+                assert_eq!(shared, called && name == folded.0, "{name}");
                 let mut arena = m.intern.as_ref().map(arena::ArenaSink::new);
                 let interp = Interp::new(&m).unwrap();
                 let mut state = Value::Array(m.meta.init.iter().copied().map(word).collect());
@@ -1120,9 +1233,8 @@ Next == \/ n = 0 /\ n' = 1 /\ q' = Append(q, Len(q))
                     })
                     .expect("the sequence outgrows its room");
                 let site = warpspec_abi::classify_site(site);
-                let named = m.meta.misfit(site).map(|v| v.kind);
-                let want = numbered.then_some(warpspec_lir::ir::MisfitKind::SeqLen);
-                assert_eq!(named, want, "{site:?}");
+                let found = m.meta.misfit(site).map(|v| v.kind);
+                assert_eq!(found, named, "{name} {site:?}");
                 // the report lists this one as possible
                 assert!(m.meta.sites.iter().any(|s| s.misfit.is_some()));
             });
