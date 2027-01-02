@@ -17,4 +17,6 @@ WORKING
 
 - Item 1 (`-metadir`, `-lncheck off`): pushed in `776bee98`.
 - Item 2 (`CSVRead`, and `IOExec` results, which share their names the same way): pushed in `d6d8455e`.
-- Item 3: started.
+- Item 3 (`--no-auto-widen`): pushed in `5e91914d`. A test expectation it needs changed (`startup_effects::a_fallback_after_overflow_withholds_the_committed_write`) comes with the item 4 commit.
+- Item 4 (small `--slots`): coded, suites running.
+- Item 5: started.
