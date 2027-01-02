@@ -50,7 +50,7 @@ use crate::pipeline::analysis::{
     unwrap_set,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -408,7 +408,24 @@ impl<'a> Spec<'a> {
             None => return too_large("a set no stored form bounds", None, id),
         };
         if capacity as usize > MAX_UNROLL {
-            return too_large("a set temporary", Some(capacity as usize), id);
+            if !self.has_arena() {
+                return too_large("a set temporary", Some(capacity as usize), id);
+            }
+            // a search thread's stack has no room for it, and the arena does
+            return match source {
+                SetSource::Combine(op, x, y) => self.on_arena(ArenaOp::Combine(op), [x, y], id),
+                SetSource::Flatten(sets) => self.on_arena(ArenaOp::Flatten, [sets], id),
+                SetSource::Power(_) => too_large("a set temporary", Some(capacity as usize), id),
+                SetSource::Listed(_)
+                | SetSource::Image { .. }
+                | SetSource::Comprehension { .. } => {
+                    let set = SetExpr {
+                        capacity: 0,
+                        source,
+                    };
+                    Ok(self.bind(CoreExpr::Set(Box::new(set)), Sort::Dynamic))
+                }
+            };
         }
         Ok(self.bind(CoreExpr::Set(Box::new(SetExpr { capacity, source })), sort))
     }
@@ -435,20 +452,38 @@ impl<'a> Spec<'a> {
                 return Ok(folded);
             }
         }
+        self.collect_rows(
+            &RowBody {
+                kind,
+                value: &|s, members| {
+                    let inner = s.bind_loop(binds, members, width, env, id)?;
+                    match kind {
+                        Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
+                        Collect::Map => s.value(body, &inner, st),
+                    }
+                },
+            },
+            sets,
+            id,
+        )
+    }
+
+    /// The set a run collects from the rows `of` the members of `sets`, by a loop
+    pub(super) fn collect_rows(
+        &mut self,
+        of: &RowBody<'_, 'a>,
+        sets: Vec<CoreVal>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let kind = of.kind;
         let filtered = sets.first().cloned();
         let (plan, members) = self.plan(sets.into_iter().map(Domain::Set).collect());
         let body_in = |s: &mut Self, members: Vec<CoreVal>| {
-            let inner = s.bind_loop(binds, members, width, env, id)?;
-            match kind {
-                Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
-                Collect::Map => {
-                    let v = s.value(body, &inner, st)?;
-                    Ok(match s.needs_arena(&[&v]) {
-                        true => s.whole(v, id),
-                        false => v,
-                    })
-                }
-            }
+            let v = (of.value)(s, members)?;
+            Ok(match kind == Collect::Map && s.needs_arena(&[&v]) {
+                true => s.whole(v, id),
+                false => v,
+            })
         };
         let body = self.looped(|s| s.block(|s| body_in(s, members)))?;
         let elem = match kind {

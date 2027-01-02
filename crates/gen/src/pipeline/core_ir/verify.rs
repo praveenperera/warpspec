@@ -970,10 +970,14 @@ impl Verifier<'_> {
                             })
                     }
                     SetSource::Comprehension { kind, plan, body } => {
-                        let want = match kind {
-                            Collect::Map => member,
-                            Collect::Filter => {
-                                if !matches!(plan.bounds.as_slice(), [b] if b.sort == *member) {
+                        // a set held whole takes members of any form
+                        let held = *member == Sort::Dynamic;
+                        let want = match (kind, &body.end) {
+                            (Collect::Map, End::Yield(x)) if held => &sorts::of(x),
+                            (Collect::Map, _) => member,
+                            (Collect::Filter, _) => {
+                                if !matches!(plan.bounds.as_slice(), [b] if held || b.sort == *member)
+                                {
                                     return Err(bad());
                                 }
                                 &Sort::Bool

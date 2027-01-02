@@ -395,7 +395,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The set `e` as the product of its known factors, where it has more members than code is
+    /// The set `e` as the product of its factors, where it may have more members than code is
     /// written for
     pub(super) fn known_product(
         &mut self,
@@ -411,16 +411,17 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         let id = Some(e.id());
-        let made = self.try_fold(|s| {
-            let set = s.set_val(e, env, st)?;
-            if !s.b.top_stmts().is_empty() {
-                return Ok(None);
-            }
-            s.factored(set, id)
+        let made = self.attempt(|s| {
+            let made = match s.set_val(e, env, st) {
+                Ok(set) => s.factored(set, id)?,
+                Err(Halt::Fails(_)) => None,
+                Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
+            };
+            made.map_or_else(|| unsupported("a set listed whole"), Ok)
         });
         match made {
-            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
-            made => made,
+            Err(Halt::Decline(_)) => Ok(None),
+            made => made.map(Some),
         }
     }
 
@@ -475,8 +476,8 @@ impl<'a> Spec<'a> {
         Ok(factors.and_then(|factors| large(keys, factors)))
     }
 
-    /// How many members the factor `set` has, and a loop's domain over them, where both are
-    /// known
+    /// The most members the factor `set` may have, and a loop's domain over them, where both
+    /// are known
     fn known_factor(&mut self, set: &SetVal<'a>) -> R<Option<(usize, Domain)>> {
         let domain = match set {
             SetVal::Sourced(set) => return self.known_factor(set),
@@ -498,7 +499,11 @@ impl<'a> Spec<'a> {
             | SetVal::Product(_)
             | SetVal::Filter { .. } => return Ok(None),
         };
-        Ok(size(&domain).map(|n| (n, domain)))
+        let most = match &domain {
+            Domain::Set(set @ CoreVal::Dynamic(..)) => self.most(set).map(|n| n as usize),
+            Domain::Set(CoreVal::Static(_)) | Domain::Interval { .. } => size(&domain),
+        };
+        Ok(most.map(|n| (n, domain)))
     }
 
     /// `e` as a set TLC lists before it uses a member, where only a run knows what its tests

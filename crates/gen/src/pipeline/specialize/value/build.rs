@@ -230,7 +230,12 @@ impl<'a> Spec<'a> {
                     let set = self.op(self.tree.set(kept), id)?;
                     Ok(Evaluated::bounded(CoreVal::Static(set), listed))
                 }
-                Rows::Runtime => too_large("a set temporary", None, id),
+                Rows::Runtime => {
+                    self.require_fit(plan, id)?;
+                    let sets = statics.into_iter().map(CoreVal::Static).collect();
+                    let set = self.collect_rows(&of, sets, id)?;
+                    Ok(Evaluated::bounded(set, listed))
+                }
             };
         }
         let ctxs = self.contexts(&statics)?;

@@ -3,8 +3,9 @@
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
+use super::super::entries::SetMaterializationPlan;
 use super::super::env::Env;
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_bool, too_large, unsupported};
+use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_bool, unsupported};
 use super::SetVal;
 use super::binds::TupleWidth;
 use super::each::{RowBody, Rows};
@@ -50,7 +51,7 @@ impl<'a> Spec<'a> {
                             Some(row) => self.raise_row(&of, row),
                             None => self.op(self.tree.set(kept), id).map(CoreVal::Static),
                         },
-                        Rows::Runtime => too_large("a set temporary", None, id),
+                        Rows::Runtime => self.collect_rows(&of, vec![CoreVal::Static(s)], id),
                     };
                 }
                 let mut kept: Vec<CanonValue> = Vec::new();
@@ -207,6 +208,23 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Stops the run where the members `kept` by `test`, whose fault sites start at `first`,
+    /// pass what `plan` leaves room for
+    fn check_kept(
+        &mut self,
+        plan: SetMaterializationPlan,
+        kept: &CoreVal,
+        (first, test): (usize, &'a Expr),
+        id: Option<ExprId>,
+    ) -> R<()> {
+        // A check after the loop is equivalent only when later tests
+        // cannot raise an earlier error or perform an effect.
+        if self.b.sites().len() != first || self.facts.effects.at(test.id()).any() {
+            return self.require_fit(plan, id);
+        }
+        self.check_appended(plan, |s| s.set_count(kept, id), id)
+    }
+
     /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
     /// time: every member's predicate evaluated in order
     pub(in crate::pipeline::specialize) fn filter(
@@ -237,13 +255,7 @@ impl<'a> Spec<'a> {
                 st,
                 id,
             )?;
-            // A check after the loop is equivalent only when later tests
-            // cannot raise an earlier error or perform an effect.
-            if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
-                self.require_fit(plan, id)?;
-            } else {
-                self.check_appended(plan, |s| s.set_count(&output, id), id)?;
-            }
+            self.check_kept(plan, &output, (first_site, p), id)?;
             return Ok(output);
         };
         if self.set_members(&set, id)?.len() > MAX_UNROLL {
@@ -264,7 +276,12 @@ impl<'a> Spec<'a> {
                     }
                     self.op(self.tree.set(kept), id).map(CoreVal::Static)
                 }
-                Rows::Runtime => too_large("a set temporary", None, id),
+                Rows::Runtime => {
+                    let first = self.b.sites().len();
+                    let kept = self.collect_rows(&of, vec![CoreVal::Static(set)], id)?;
+                    self.check_kept(plan, &kept, (first, p), id)?;
+                    Ok(kept)
+                }
             };
         }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
