@@ -266,7 +266,7 @@ mod available {
         match live::run(model, &sized) {
             Ok(out) => Ok(out.verdict.into()),
             Err(e) if e.is::<TooLarge>() || e.is::<TableFull>() => {
-                Err(DeviceStop::Memory(e.to_string()))
+                Err(DeviceStop::GraphMemory(e.to_string()))
             }
             Err(e) => Err(DeviceStop::Driver(e.to_string())),
         }

@@ -41,14 +41,14 @@ mod sim;
 pub mod toolchain;
 
 #[allow(unused_imports)]
-pub use options::{MetalLimits, MetalSizes, SearchOptions, Spill, TraceLimit, Visited};
+pub use options::{Holds, MetalLimits, MetalSizes, SearchOptions, Spill, TraceLimit, Visited};
 pub use result::{
     DeviceExit, DeviceStop, Disagreement, Evidence, GraphSize, LevelProgress, PassEnd, live_stop,
     settle, settle_with,
 };
 
 #[allow(unused_imports)]
-pub use result::{Sighting, Unsettled};
+pub use result::{SKIP_LIVENESS, Sighting, Unsettled};
 
 #[allow(unused_imports)]
 pub use toolchain::{Arch, BuildFor};

@@ -111,6 +111,8 @@ pub enum DeviceStop {
     Nvrtc(Box<warpspec_lir::Blocker>),
     /// The buffers the options ask for do not fit the device
     Memory(String),
+    /// The state graph the PROPERTIES are checked over does not fit the device
+    GraphMemory(String),
     /// The driver failed mid-run
     Driver(String),
     /// The model's metadata cannot support a verdict
@@ -264,6 +266,7 @@ impl DeviceStop {
             | Self::Arch(_)
             | Self::Nvrtc(_)
             | Self::Memory(_)
+            | Self::GraphMemory(_)
             | Self::Driver(_)
             | Self::Evidence(Evidence::TraceLimit(_)) => ClaimStop::Internal { message: text },
             _ => match self.decline_blocker() {
@@ -296,6 +299,14 @@ impl DeviceStop {
             Self::Device(m) | Self::Arch(m) => Some(cpu_blocker(Kind::Device, m)),
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
+            Self::GraphMemory(m) => Some(warpspec_lir::Blocker::new(
+                Kind::Capacity,
+                m.clone(),
+                format!(
+                    "shrink the state graph with smaller CONSTANTS or a tighter CONSTRAINT in the \
+                     .cfg, {SKIP_LIVENESS}, or run with --cpu"
+                ),
+            )),
             Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(
                 warpspec_lir::Blocker::new(
                     Kind::Capacity,
@@ -377,9 +388,12 @@ impl DeviceStop {
 impl fmt::Display for DeviceStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Device(m) | Self::Load(m) | Self::Arch(m) | Self::Memory(m) | Self::Driver(m) => {
-                f.write_str(m)
-            }
+            Self::Device(m)
+            | Self::Load(m)
+            | Self::Arch(m)
+            | Self::Memory(m)
+            | Self::GraphMemory(m)
+            | Self::Driver(m) => f.write_str(m),
             Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => write!(f, "{b}"),
             Self::Metadata(m) => write!(f, "{m}"),
             Self::Request(m) => write!(f, "{m}"),
@@ -394,6 +408,10 @@ impl fmt::Display for DeviceStop {
         }
     }
 }
+
+/// How a check whose PROPERTIES keep it off the GPU gets its safety checked there
+pub const SKIP_LIVENESS: &str = "rerun with --skip-liveness to check safety on the GPU, leaving \
+                                 the liveness PROPERTIES unchecked";
 
 /// Evidence a claim needs that the device or its trace lacks or contradicts
 #[derive(Debug, PartialEq, Eq)]
@@ -642,8 +660,8 @@ pub fn live_stop(error: LiveError) -> DeviceStop {
     match error {
         LiveError::Device(m) => DeviceStop::Device(m),
         LiveError::Load(m) => DeviceStop::Load(m),
-        LiveError::TooLarge(m) => DeviceStop::Memory(m),
-        e @ LiveError::TableFull { .. } => DeviceStop::Memory(e.to_string()),
+        LiveError::TooLarge(m) => DeviceStop::GraphMemory(m),
+        e @ LiveError::TableFull { .. } => DeviceStop::GraphMemory(e.to_string()),
         LiveError::Failed(m) => DeviceStop::Driver(m),
     }
 }
