@@ -1069,3 +1069,431 @@ Pick(x, t) == IF x = 1 THEN F(t) ELSE G(t)",
         },
     ]);
 }
+
+/// Startup keeps one filter for every use, which tests its predicate until a use lists it and the
+/// members after that. It is answered wherever the two agree
+#[test]
+fn a_filter_startup_keeps_is_tested_where_both_forms_agree() {
+    models(&[
+        Model {
+            name: "Walked",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"s' \in F",
+            inv: r"s \in F",
+            cfg: "",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "WalkedFails",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"s' \in F",
+            inv: r"3 \notin s",
+            cfg: "",
+            want: (12, (4, 4, 2)),
+        },
+        Model {
+            name: "WalkedListed",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"\E q \in L : s' = q",
+            test: "F = L",
+            inv: r"s \in F",
+            cfg: "",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "NotWalked",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = {n, 3}",
+            test: r"s' \in F",
+            inv: r"3 \notin s \/ 1 \notin s",
+            cfg: "",
+            want: (12, (3, 3, 2)),
+        },
+        Model {
+            name: "SameSet",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"F = L /\ L = F",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "SameSetFirst",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = s",
+            test: r"F = F /\ {n, 3} \in F",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "Counted",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = s",
+            test: r"Cardinality(F) = 3 /\ {n} \in F",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "InSetOfSets",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = s",
+            test: r"F \in {L, {{1}}} /\ F \in SUBSET SUBSET (1..3)",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "Included",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = s",
+            test: r"F \subseteq L /\ L \subseteq F /\ {{1, n}} \subseteq F",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (3, 5, 2)),
+        },
+        Model {
+            name: "PredicateFails",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = s",
+            test: r"{n} \in B",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "PredicateFailsAt",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: "s' = s",
+            test: r"{n + 1} \in B",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (3, 3, 2)),
+        },
+        Model {
+            name: "FunctionsLonger",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = <<1, 2>>",
+            next: r"\E f \in G : s' = f",
+            test: r"<<n, 1, 1>> \in G",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (12, 74, 2)),
+        },
+        Model {
+            name: "Records",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = [p |-> 1, q |-> 2]",
+            next: r"\E x \in Rs : s' = x",
+            test: r"s' \in Rs /\ [p |-> n, q |-> 1] \in Rs",
+            inv: r"s \in Rs",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "RecordsOther",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = [p |-> 1, q |-> 2]",
+            next: r"\E x \in Rs : s' = x",
+            test: r"[p |-> n] \in Rs",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "InRecord",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = [v |-> {1, 2}]",
+            next: r"\E q \in F : s' = [v |-> q]",
+            test: r"s' \in In",
+            inv: r"s \in In",
+            cfg: "",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "InTuple",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"<<s, n>> \in F \X {1}",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (7, 23, 2)),
+        },
+        Model {
+            name: "InPower",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"{s} \in SUBSET F",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "InFunctions",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = <<{1, 2}>>",
+            next: r"\E q \in F : s' = <<q>>",
+            test: r"s' \in [1..1 -> F]",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "OfNumbers",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = 0",
+            next: r"\E k \in 0..1 : s' = k",
+            test: r"s' \in N /\ n \in N",
+            inv: r"s \in N",
+            cfg: "",
+            want: (0, (5, 12, 2)),
+        },
+        Model {
+            name: "ChosenMember",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"s' = CHOOSE q \in F : n \in q",
+            test: r"s' \in F",
+            inv: r"2 \in s",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "ChosenNone",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {1, 2}",
+            next: r"s' = CHOOSE q \in F : 4 \in q",
+            test: r"s' \in F",
+            inv: "n > 0",
+            cfg: "",
+            want: (75, (2, 2, 1)),
+        },
+        Model {
+            name: "Stored",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = F",
+            next: r"s' = F \ {{1, n}}",
+            test: r"{1, 3} \in s'",
+            inv: r"{2, 3} \in s",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "StoredKept",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}",
+            init: "s = {F}",
+            next: "s' = s",
+            test: "{L} = s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (4, 6, 2)),
+        },
+        Model {
+            name: "Viewed",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}
+V == <<s, F>>",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"s' \in F",
+            inv: r"s \in F",
+            cfg: "VIEW V\n",
+            want: (0, (3, 11, 2)),
+        },
+        Model {
+            name: "Constrained",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}
+Co == s \in F",
+            init: "s = {1, 2}",
+            next: r"\E q \in F : s' = q",
+            test: r"s' \in F",
+            inv: r"s \in F",
+            cfg: "CONSTRAINT Co\n",
+            want: (0, (8, 26, 2)),
+        },
+        Model {
+            name: "UnderSymmetry",
+            defs: r"F == {q \in SUBSET (1..3) : Cardinality(q) = 2}
+L == {{1, 2}, {1, 3}, {2, 3}}
+B == {q \in SUBSET (1..3) : \A e \in q : 6 \div (3 - e) > 2}
+G == {f \in [1..2 -> 1..3] : f[1] # f[2]}
+Rs == {x \in [p : 1..2, q : 1..2] : x.p < x.q}
+In == [v : F]
+N == {k \in Nat : k < 2}
+Sy == {q \in SUBSET {a, b} : q # {a, b}}
+Perms == Permutations({a, b})",
+            init: "s = {a}",
+            next: r"\E q \in Sy : s' = q",
+            test: r"s' \in Sy",
+            inv: r"s \in Sy \/ s = {a}",
+            cfg: "SYMMETRY Perms\n",
+            want: (0, (6, 20, 2)),
+        },
+    ]);
+}

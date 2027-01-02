@@ -577,6 +577,52 @@ pub(crate) fn unwrap_set<'a, F: ShapeFrames<'a>>(
     None
 }
 
+impl<F> SetForm<'_, F> {
+    /// Whether TLC tests a member by another rule once it lists the set: a filter in it that it
+    /// can list tests its predicate no more
+    fn may_be_listed(&self) -> bool {
+        match self {
+            Self::Filter { base, .. } => !base.endless() || base.may_be_listed(),
+            Self::Sequences(s) | Self::Subset(s) | Self::Sourced(s) => s.may_be_listed(),
+            Self::FuncSet(a, b) | Self::Intersect(a, b) | Self::Difference(a, b) => {
+                a.may_be_listed() || b.may_be_listed()
+            }
+            Self::RecordSet(fields) => fields.iter().any(|(_, s)| s.may_be_listed()),
+            Self::Product(parts) | Self::Union { parts, .. } => {
+                parts.iter().any(Self::may_be_listed)
+            }
+            Self::SharedDomain
+            | Self::Nat
+            | Self::Int
+            | Self::Strings
+            | Self::Interval(..)
+            | Self::Converted { .. }
+            | Self::BigUnionProduct { .. }
+            | Self::Value { .. } => false,
+        }
+    }
+
+    /// Whether TLC can list no set of this form, and fails wherever it needs the members
+    fn endless(&self) -> bool {
+        match self {
+            Self::Nat | Self::Int | Self::Strings | Self::Sequences(_) => true,
+            Self::Filter { base, .. } => base.endless(),
+            Self::Subset(s) | Self::Sourced(s) => s.endless(),
+            Self::FuncSet(_, range) => range.endless(),
+            Self::RecordSet(fields) => fields.iter().any(|(_, s)| s.endless()),
+            Self::Product(parts) => parts.iter().any(Self::endless),
+            Self::SharedDomain
+            | Self::Interval(..)
+            | Self::Union { .. }
+            | Self::Intersect(..)
+            | Self::Difference(..)
+            | Self::Converted { .. }
+            | Self::BigUnionProduct { .. }
+            | Self::Value { .. } => false,
+        }
+    }
+}
+
 /// Whether enumerating `e` yields each member once without repeats
 pub(crate) fn enumerates_distinct<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
@@ -806,6 +852,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                 };
                 match self.inspect(&def.body, effects, &inner, child_fresh, next) {
                     SetForm::Value { .. } => value(e, frames.clone()),
+                    // the one value every use shares is listed by whichever use needs its
+                    // members first
+                    form if kept && form.may_be_listed() => value(e, frames.clone()),
                     form => form,
                 }
             }

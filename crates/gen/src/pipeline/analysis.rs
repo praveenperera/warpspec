@@ -807,8 +807,8 @@ fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(),
 }
 
 /// Constructors whose source still describes the value startup kept. Leave membership,
-/// enumeration and whole-value demands to their respective specializers. In particular,
-/// never turn a filter with a deferred predicate into an eagerly computed set.
+/// enumeration and whole-value demands to their respective specializers. A filter among them is
+/// one TLC may have listed since, so `SetForm` names no form for it that a later use could end.
 fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
     use BuiltinId as B;
     match &e.kind {
@@ -834,9 +834,13 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
             | B::Minus
             | B::Plus
             | B::Neg
-            | B::Boolean,
+            | B::Boolean
+            | B::Nat
+            | B::IntSet
+            | B::Strings,
             _,
         ) => {}
+        ExprKind::SetFilter(b, _) => return startup_constructor(input, &b.set),
         _ => return false,
     }
     let mut safe = true;
