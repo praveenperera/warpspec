@@ -304,7 +304,9 @@ mod tests {
     use super::Field;
     use crate::pipeline::control::{PollState, Polling, Unbounded};
     use crate::pipeline::lower::stop::{LR, Stop};
-    use crate::pipeline::types::{Bounds, DeclineReason, LayoutDecision, Sort, VarRepr, Width};
+    use crate::pipeline::types::{
+        Bounds, DeclineReason, LayoutDecision, Slots, Sort, VarRepr, Width,
+    };
 
     fn var_layout(name: &str, repr: VarRepr) -> LayoutDecision {
         LayoutDecision::placed(
@@ -335,7 +337,7 @@ mod tests {
         for _ in 0..4 {
             repr = VarRepr::Function {
                 keys: keys.clone(),
-                range: Box::new(repr),
+                range: Slots::alike(repr),
             };
         }
         let layout = var_layout("f", repr);
@@ -369,7 +371,7 @@ mod tests {
         let keys: Vec<_> = (0..12_000).map(|i| tree.int(i)).collect();
         let repr = VarRepr::Function {
             keys,
-            range: Box::new(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
+            range: Slots::alike(VarRepr::Tuple(vec![VarRepr::Bool, VarRepr::Bool])),
         };
         let layout = var_layout("f", repr);
         assert_eq!(layout.bit_width().words_u64(), 375);

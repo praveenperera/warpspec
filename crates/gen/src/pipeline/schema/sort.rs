@@ -1,7 +1,7 @@
 //! How a value is described and stored: its mathematical [`Sort`], the [`Bounds`] found for
 //! it, and the [`VarRepr`] chosen from the two, with checked [`Width`]s
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
@@ -106,10 +106,62 @@ impl Bounds {
                 *max_len != super::OPEN_LEN || elem.holds_known_length()
             }
             Self::Map { range: elem, .. } | Self::SetCap { elem, .. } => elem.holds_known_length(),
+            Self::Function { range, .. } => range.holds_known_length(),
             Self::Tuple(parts) => parts.iter().any(Self::holds_known_length),
             Self::Record(fields) => fields.values().any(Self::holds_known_length),
             Self::None | Self::IntRange { .. } | Self::FiniteDomain(_) | Self::Dynamic => false,
         }
+    }
+}
+
+/// What the slots of a sequence or a function are like: a form that holds the value of every
+/// slot, which this dereferences to, and the narrower form each has of its own where that is
+/// known. Registers hold a value in the form all share. Only the place of a slot in the state
+/// reads [`Self::own`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slots<T> {
+    all: Box<T>,
+    own: Option<Vec<T>>,
+}
+
+impl<T> Slots<T> {
+    /// Slots that all have the form `all`
+    pub fn alike(all: T) -> Self {
+        Self {
+            all: Box::new(all),
+            own: None,
+        }
+    }
+
+    /// Slots within `all` that have the forms `own`, by position
+    pub(crate) fn each(all: T, own: Vec<T>) -> Self
+    where
+        T: PartialEq,
+    {
+        let own = own.iter().any(|o| *o != all).then_some(own);
+        Self {
+            all: Box::new(all),
+            own,
+        }
+    }
+
+    /// The form of each slot by position, none where all have the shared one
+    pub fn own(&self) -> Option<&[T]> {
+        self.own.as_deref()
+    }
+
+    /// Calls `f` on the shared form and on each slot's own
+    pub(crate) fn each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        f(&mut self.all);
+        self.own.iter_mut().flatten().for_each(f);
+    }
+}
+
+impl<T> std::ops::Deref for Slots<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.all
     }
 }
 
@@ -132,15 +184,19 @@ pub enum Bounds {
         max_len: u32,
         /// Every sequence has `max_len` elements
         fixed: bool,
-        elem: Box<Bounds>,
+        elem: Slots<Bounds>,
+    },
+    /// Functions on exactly these keys, in TLC's order
+    Function {
+        keys: Vec<CanonValue>,
+        range: Slots<Bounds>,
     },
     /// Fixed-arity tuple bounds
     Tuple(Vec<Bounds>),
     /// Fixed-field record bounds
     Record(BTreeMap<String, Bounds>),
     /// Functions whose domains differ: every key one of them has, once each in TLC's order,
-    /// and the bounds of the values at them. A function whose domain never changes is a
-    /// [`Bounds::Tuple`] of its keys and range instead
+    /// and the bounds of the values at them
     Map {
         universe: Vec<CanonValue>,
         range: Box<Bounds>,
@@ -152,13 +208,91 @@ pub enum Bounds {
 }
 
 impl Bounds {
+    /// These bounds of every slot, narrowed to what is known of one of them. A side or a part
+    /// left open stays as all the slots have it
+    pub(crate) fn narrowed(&self, slot: &Self) -> Self {
+        match (self, slot) {
+            (
+                &Self::IntRange {
+                    min,
+                    max,
+                    open_low,
+                    open_high,
+                },
+                &Self::IntRange {
+                    min: lo,
+                    max: hi,
+                    open_low: below,
+                    open_high: above,
+                },
+            ) => Self::IntRange {
+                min: if open_low || below { min } else { lo.max(min) },
+                max: if open_high || above { max } else { hi.min(max) },
+                open_low,
+                open_high,
+            },
+            (Self::FiniteDomain(all), Self::FiniteDomain(some))
+                if !some.is_empty() && some.len() < all.len() =>
+            {
+                let all: HashSet<&CanonValue> = all.iter().collect();
+                match some.iter().all(|v| all.contains(v)) {
+                    true => slot.clone(),
+                    false => self.clone(),
+                }
+            }
+            (
+                Self::SeqLen { max_len, elem, .. },
+                Self::SeqLen {
+                    max_len: longest,
+                    fixed,
+                    elem: part,
+                },
+            ) => Self::SeqLen {
+                max_len: *max_len.min(longest),
+                fixed: *fixed,
+                elem: Slots::alike(elem.narrowed(part)),
+            },
+            (
+                Self::SetCap { max_len, elem },
+                Self::SetCap {
+                    max_len: most,
+                    elem: part,
+                },
+            ) => Self::SetCap {
+                max_len: *max_len.min(most),
+                elem: Box::new(elem.narrowed(part)),
+            },
+            (Self::Tuple(all), Self::Tuple(parts)) if all.len() == parts.len() => {
+                Self::Tuple(all.iter().zip(parts).map(|(a, p)| a.narrowed(p)).collect())
+            }
+            (Self::Record(all), Self::Record(parts)) if all.keys().eq(parts.keys()) => {
+                let narrowed = (all.iter().zip(parts.values()))
+                    .map(|((name, a), p)| (name.clone(), a.narrowed(p)))
+                    .collect();
+                Self::Record(narrowed)
+            }
+            (
+                Self::Function { keys, range },
+                Self::Function {
+                    keys: same,
+                    range: part,
+                },
+            ) if keys == same => Self::Function {
+                keys: keys.clone(),
+                range: Slots::alike(range.narrowed(part)),
+            },
+            (all, _) => all.clone(),
+        }
+    }
+
     /// Lets every sequence be shorter than its longest
     pub(super) fn vary_lengths(&mut self) {
         match self {
             Self::SeqLen { fixed, elem, .. } => {
                 *fixed = false;
-                elem.vary_lengths();
+                elem.each_mut(Self::vary_lengths);
             }
+            Self::Function { range, .. } => range.each_mut(Self::vary_lengths),
             Self::SetCap { elem, .. } => elem.vary_lengths(),
             Self::Tuple(parts) => parts.iter_mut().for_each(Self::vary_lengths),
             Self::Record(fields) => fields.values_mut().for_each(Self::vary_lengths),
@@ -193,14 +327,14 @@ pub enum VarRepr {
         max_len: u32,
         /// Every sequence has `max_len` elements, so a state stores no length
         fixed: bool,
-        elem: Box<VarRepr>,
+        elem: Slots<VarRepr>,
         word_bits: Width,
     },
     Tuple(Vec<VarRepr>),
     Record(Vec<(String, VarRepr)>),
     Function {
         keys: Vec<CanonValue>,
-        range: Box<VarRepr>,
+        range: Slots<VarRepr>,
     },
     /// A function whose domain changes between states: one presence bit per key of `universe`,
     /// in TLC's order, then one slot per key, all zero bits where the key is absent, so equal

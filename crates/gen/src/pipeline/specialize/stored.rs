@@ -120,7 +120,7 @@ impl Stored<'_> {
                 .iter()
                 .flat_map(|row| row.0.iter())
                 .try_for_each(|(_, x)| self.integers(*x, out, seen)),
-            Shape::Fun { keys, range } | Shape::Map { keys, range } => {
+            Shape::Fun { keys, range, .. } | Shape::Map { keys, range } => {
                 keys.iter().for_each(|k| set_members_of(k, out));
                 self.integers(*range, out, seen)
             }
@@ -319,10 +319,11 @@ fn always_compares(shapes: &ProvenShapes<'_>, a: ProvenShape, b: ProvenShape) ->
             _ => false,
         },
         (
-            Shape::Fun { keys, range: x },
+            Shape::Fun { keys, range: x, .. },
             Shape::Fun {
                 keys: same,
                 range: y,
+                ..
             },
         ) => keys == same && always_compares(shapes, *x, *y),
         // TLC also compares the members of one set with each other
@@ -621,7 +622,7 @@ impl Spec<'_> {
                 }),
                 _ => false,
             },
-            Shape::Fun { keys, range } | Shape::Map { keys, range } => match sort {
+            Shape::Fun { keys, range, .. } | Shape::Map { keys, range } => match sort {
                 Sort::Function { dom, range: r } => {
                     keys.iter()
                         .all(|k| super::sorts::join(&super::sorts::of_value(k), dom) == **dom)
@@ -859,7 +860,7 @@ impl Spec<'_> {
                 let (f, v) = (self.shape(base), self.shape(value));
                 let shape = self.inserted(f, &domain.listed, v);
                 // the loop may give it some of them alone
-                let Shape::Fun { keys, range } = self.shapes.get(shape) else {
+                let Shape::Fun { keys, range, .. } = self.shapes.get(shape) else {
                     return shape;
                 };
                 let (keys, range) = (keys.to_vec(), *range);
@@ -900,7 +901,7 @@ impl Spec<'_> {
     fn inserted(&mut self, f: ProvenShape, given: &[CanonValue], v: ProvenShape) -> ProvenShape {
         let f = self.shapes.open(f);
         let (mut keys, range) = match self.shapes.get(f) {
-            Shape::Fun { keys, range } => (keys.to_vec(), *range),
+            Shape::Fun { keys, range, .. } => (keys.to_vec(), *range),
             Shape::Map { keys, range } => {
                 let (keys, range) = (keys.to_vec(), *range);
                 let range = self.shapes.join(range, v);
@@ -917,6 +918,7 @@ impl Spec<'_> {
         self.shapes.add(Shape::Fun {
             keys: keys.into(),
             range,
+            own: None,
         })
     }
 

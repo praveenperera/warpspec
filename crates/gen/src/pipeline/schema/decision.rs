@@ -91,24 +91,30 @@ pub(super) struct Unplaced {
 impl Unplaced {
     /// The decision placed from bit `start`, which is less than `u32::MAX`
     pub fn place(&self, start: Width) -> Result<LayoutDecision, DeclineReason> {
-        let placement = Placement::of(&self.repr, start, Some(self.var))?;
-        let reason = match &self.repr {
+        let repr = self.repr.without_own_slots();
+        let placement = Placement::of(&repr, start, Some(self.var))?;
+        Ok(self.decided(repr, placement))
+    }
+
+    /// The decision to store the variable as `repr` at `placement`
+    fn decided(&self, repr: VarRepr, placement: Placement) -> LayoutDecision {
+        let reason = match &repr {
             _ if self.whole_sequences => Reason::WholeSequences,
             VarRepr::Interned => Reason::Interned,
             repr if repr.uses_intern() => Reason::InternedParts,
             _ => Reason::Packed,
         };
-        Ok(LayoutDecision {
+        LayoutDecision {
             var: self.var,
             name: self.name.clone(),
             sort: self.sort.clone(),
             bounds: self.bounds.clone(),
             proof: self.proof,
-            repr: self.repr.clone(),
+            repr,
             reason,
             capped: self.capped,
             placement,
-        })
+        }
     }
 }
 
@@ -203,11 +209,8 @@ fn lost(bounds: &Bounds, repr: &VarRepr, at: &mut Vec<Part>, out: &mut Vec<Loss>
                 _ => return,
             }
         }
-        (Bounds::Tuple(parts), VarRepr::Function { range: r, .. }) => {
-            if let [_, range] = parts.as_slice() {
-                inside(Part::Range, range, r, out);
-            }
-            return;
+        (Bounds::Function { range, .. }, VarRepr::Function { range: r, .. }) => {
+            return inside(Part::Range, range, r, out);
         }
         (Bounds::Map { range, .. }, VarRepr::Map { range: r, .. }) => {
             return inside(Part::Range, range, r, out);
@@ -274,16 +277,32 @@ impl StateSchema {
     ///
     /// A set of more than 64 members takes whole words, so one placed after narrower variables
     /// wastes the rest of their word. The wide sets go first where that saves a word, and
-    /// otherwise every variable keeps its declared place
+    /// otherwise every variable keeps its declared place. A state still wider than it has to be
+    /// gives each slot of a sequence or function its own width, and each leaf the first word with
+    /// room for it
     pub(super) fn pack(vars: &[Unplaced]) -> Result<Self, DeclineReason> {
-        let declared = Self::placed_in(vars, |_| true)?;
-        if !vars.iter().any(|v| v.repr.holds_wide_set()) {
-            return Ok(declared);
+        let mut best = Self::placed_in(vars, |_| true)?;
+        if vars.iter().any(|v| v.repr.holds_wide_set()) {
+            let wide_first = Self::placed_in(vars, |v| v.repr.holds_wide_set())?;
+            if wide_first.state_words < best.state_words {
+                best = wide_first;
+            }
         }
-        let wide_first = Self::placed_in(vars, |v| v.repr.holds_wide_set())?;
-        Ok(match wide_first.state_words < declared.state_words {
-            true => wide_first,
-            false => declared,
+        if best.state_words == 1 {
+            return Ok(best);
+        }
+        let reprs: Vec<&VarRepr> = vars.iter().map(|v| &v.repr).collect();
+        eprintln!(
+            "DBG {:.600}",
+            format!("{:?} {:?}", vars[0].proof, vars[0].bounds)
+        );
+        Ok(match Placement::first_fit(&reprs, best.state_words)? {
+            Some(placed) => Self::of(
+                (vars.iter().zip(placed))
+                    .map(|(v, at)| v.decided(v.repr.clone(), at))
+                    .collect(),
+            ),
+            None => best,
         })
     }
 

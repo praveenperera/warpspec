@@ -363,8 +363,8 @@ Inv ==
                 &schema.vars[1].repr,
                 VarRepr::Function { range, .. }
                     if matches!(
-                        range.as_ref(),
-                        VarRepr::Seq { elem, .. } if matches!(elem.as_ref(), VarRepr::Enum { .. })
+                        &**range,
+                        VarRepr::Seq { elem, .. } if matches!(&**elem, VarRepr::Enum { .. })
                     )
             ),
             "expected Function -> packed Seq(Enum) for q, got {:?}",
@@ -728,7 +728,7 @@ Inv == (pc = [tag |-> "s50"]) => (Len(q) = 3 /\ q[3] = Late)
             matches!(
                 &q_var.repr,
                 VarRepr::Seq { elem, .. }
-                    if matches!(elem.as_ref(), VarRepr::Enum { values, .. } if values.len() == 2)
+                    if matches!(&**elem, VarRepr::Enum { values, .. } if values.len() == 2)
             ),
             "expected narrow Seq(Enum(2)) missing Late, got {:?}",
             q_var.repr

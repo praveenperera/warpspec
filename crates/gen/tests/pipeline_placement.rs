@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use warpspec_gen::pipeline::passes::{analyze, specialize};
 use warpspec_gen::pipeline::schema::Placement;
-use warpspec_gen::pipeline::{DeclineReason, VarRepr, Width};
+use warpspec_gen::pipeline::{DeclineReason, Slots, VarRepr, Width};
 use warpspec_trace::Val;
 use warpspec_trace::layout::{Lay, Layout, Pos, Ty, Var};
 
@@ -97,7 +97,7 @@ fn sequence_length_ends_at_bit_63_and_elements_cross_words() {
     let seq = VarRepr::Seq {
         max_len: 3,
         fixed: false,
-        elem: Box::new(int(30)),
+        elem: Slots::alike(int(30)),
         word_bits: Width::new(30),
     };
     let plan = Placement::of(&seq, Width::new(61), None).unwrap();
@@ -120,7 +120,7 @@ fn a_sequence_of_one_length_stores_only_its_elements() {
     let seq = VarRepr::Seq {
         max_len: 3,
         fixed: true,
-        elem: Box::new(int(30)),
+        elem: Slots::alike(int(30)),
         word_bits: Width::new(30),
     };
     let plan = Placement::of(&seq, Width::new(4), None).unwrap();
@@ -180,7 +180,7 @@ fn deeply_nested_functions_place_without_memory_blowup() {
     for _ in 0..5 {
         depth5 = VarRepr::Function {
             keys: keys.clone(),
-            range: Box::new(depth5),
+            range: Slots::alike(depth5),
         };
     }
     let plan = Placement::of(&depth5, Width::ZERO, None).unwrap();
@@ -205,7 +205,7 @@ fn deeply_nested_functions_place_without_memory_blowup() {
 
     let depth6 = VarRepr::Function {
         keys: keys.clone(),
-        range: Box::new(depth5),
+        range: Slots::alike(depth5),
     };
     assert!(matches!(
         Placement::of(&depth6, Width::ZERO, None),
@@ -217,7 +217,7 @@ fn deeply_nested_functions_place_without_memory_blowup() {
     for _ in 0..5 {
         padded = VarRepr::Function {
             keys: keys.clone(),
-            range: Box::new(padded),
+            range: Slots::alike(padded),
         };
     }
     let padded_plan = Placement::of(&padded, Width::ZERO, None).unwrap();

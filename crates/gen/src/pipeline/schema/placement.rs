@@ -1,8 +1,9 @@
 //! Where each packed leaf of a stored value sits
 //!
-//! Leaves go in the order the lowering reads them, one that would span two words starting on
-//! the next. [`Placement::of`] is the only way to a placement, so a value's span is always
-//! that of its leaves
+//! [`Placement::of`] puts leaves in the order the lowering reads them, one that would span two
+//! words starting on the next. [`Placement::first_fit`] puts the leaves of a whole state wherever
+//! a word has room. There is no other way to a placement, so a value's span is always that of
+//! its leaves
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use warpspec_sema::hir::VarId;
 
 use super::repr::{HANDLE_BITS, WORD_BITS, length_width, limit};
-use super::sort::{VarRepr, Width};
+use super::sort::{Slots, VarRepr, Width};
 use crate::pipeline::admission::DeclineReason;
 
 /// One scalar position, including zero-bit constants that occupy no storage
@@ -89,6 +90,7 @@ fn placement_eq(
     }
     match (a.parts.as_ref(), b.parts.as_ref()) {
         (Parts::Scalar(x), Parts::Scalar(y)) => x == y,
+        (Parts::Listed(xs), Parts::Listed(ys)) => xs == ys,
         (Parts::Group(xs), Parts::Group(ys)) => {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| placement_eq(x, y, seen))
         }
@@ -117,6 +119,8 @@ fn placement_eq(
 enum Parts {
     Scalar(Position),
     Group(Vec<Placement>),
+    /// Leaves anywhere in the state, in the order the lowering reads them
+    Listed(Vec<Position>),
     Run {
         samples: Vec<Placement>,
         cycle_start: usize,
@@ -137,6 +141,104 @@ impl Placement {
                     placed.end
                 ),
             }),
+        }
+    }
+
+    /// The places of the values stored as `reprs` with each leaf in the first word that has room
+    /// for it, the widest leaves first. None where that takes `most` words or more, or where the
+    /// values have more leaves than a state is loaded from
+    pub(super) fn first_fit(
+        reprs: &[&VarRepr],
+        most: u64,
+    ) -> Result<Option<Vec<Self>>, DeclineReason> {
+        const MOST_LEAVES: u64 = warpspec_abi::MAX_WORDS as u64 * WORD_BITS;
+        let in_order = (reprs.iter())
+            .map(|r| place(r, 0, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        let leaves = (in_order.iter()).fold(0u64, |n, p| n.saturating_add(p.leaves));
+        if leaves > MOST_LEAVES {
+            return Ok(None);
+        }
+        let mut placed: Vec<Vec<Position>> = Vec::with_capacity(reprs.len());
+        for p in &in_order {
+            let mut found = Vec::new();
+            p.each(0, &mut |at| found.push(at));
+            placed.push(found);
+        }
+        let mut widest: Vec<(usize, usize)> = (placed.iter().enumerate())
+            .flat_map(|(v, leaves)| (0..leaves.len()).map(move |l| (v, l)))
+            .filter(|&(v, l)| placed[v][l].width != Width::ZERO)
+            .collect();
+        widest.sort_by_key(|&(v, l)| std::cmp::Reverse(placed[v][l].width));
+        let mut used: Vec<u32> = Vec::new();
+        for (v, l) in widest {
+            let bits = placed[v][l].width.bits();
+            let word = (used.iter())
+                .position(|u| u64::from(u + bits) <= WORD_BITS)
+                .unwrap_or(used.len());
+            if word as u64 >= most {
+                return Ok(None);
+            }
+            if word == used.len() {
+                used.push(0);
+            }
+            placed[v][l].word = word as u64;
+            placed[v][l].offset = used[word];
+            used[word] += bits;
+        }
+        Ok(Some(placed.into_iter().map(Self::listed).collect()))
+    }
+
+    /// The value whose leaves are at `leaves`. A leaf of no bits stays in the first word
+    fn listed(mut leaves: Vec<Position>) -> Self {
+        let start = |p: &Position| p.word * WORD_BITS + u64::from(p.offset);
+        for leaf in leaves.iter_mut().filter(|p| p.width == Width::ZERO) {
+            (leaf.word, leaf.offset) = (0, 0);
+        }
+        let stored = || leaves.iter().filter(|p| p.width != Width::ZERO);
+        Self {
+            start: stored().map(start).min().unwrap_or(0),
+            end: (stored().map(|p| start(p) + u64::from(p.width.bits())))
+                .max()
+                .unwrap_or(0),
+            leaves: leaves.len() as u64,
+            word_shift: 0,
+            parts: Arc::new(Parts::Listed(leaves)),
+        }
+    }
+
+    /// Calls `f` on the place of each leaf in order, `shift` words on
+    pub(crate) fn each(&self, shift: u64, f: &mut impl FnMut(Position)) {
+        let shift = shift + self.word_shift;
+        let on = |pos: &Position, shift: u64| Position {
+            word: pos.word + shift,
+            ..*pos
+        };
+        match self.parts.as_ref() {
+            Parts::Scalar(pos) => f(on(pos, shift)),
+            Parts::Listed(all) => all.iter().for_each(|pos| f(on(pos, shift))),
+            Parts::Group(parts) => parts.iter().for_each(|p| p.each(shift, f)),
+            Parts::Run {
+                samples,
+                cycle_start,
+                stride_words,
+            } => {
+                let Some(per) = samples.first().map(|s| s.leaves).filter(|&n| n > 0) else {
+                    return;
+                };
+                for element in 0..self.leaves / per {
+                    let element = element as usize;
+                    let (sample, cycles) = match element.checked_sub(samples.len()) {
+                        None => (element, 0),
+                        Some(_) => {
+                            let period = samples.len() - cycle_start;
+                            let past = element - cycle_start;
+                            (cycle_start + past % period, (past / period) as u64)
+                        }
+                    };
+                    samples[sample].each(shift + cycles * stride_words, f);
+                }
+            }
         }
     }
 
@@ -162,7 +264,10 @@ impl Placement {
 
     /// The bits it takes, with the padding between its parts
     pub(super) fn width(&self) -> Width {
-        bits(self.end - self.start)
+        match self.parts.as_ref() {
+            Parts::Listed(all) => Width::new(all.iter().map(|p| p.width.bits()).sum()),
+            Parts::Scalar(_) | Parts::Group(_) | Parts::Run { .. } => bits(self.end - self.start),
+        }
     }
 
     /// [`Self::start`] as a checked width
@@ -182,6 +287,7 @@ impl Placement {
         }
         let mut pos = match self.parts.as_ref() {
             Parts::Scalar(pos) => *pos,
+            Parts::Listed(all) => *all.get(usize::try_from(index).ok()?)?,
             Parts::Group(parts) => {
                 let mut found = None;
                 for part in parts {
@@ -349,6 +455,23 @@ fn place_at_word_offset(
         }
         group(words)
     };
+    let mut slots = |slots: &Slots<VarRepr>, n: u32, at: u64| match slots.own() {
+        Some(own) => {
+            let parts = place_parts(own, at, var, memo)?;
+            let end = parts.last().map_or(at, Placement::end);
+            let leaves = (parts.iter())
+                .try_fold(0u64, |n, p| n.checked_add(p.leaves))
+                .ok_or_else(|| limit(var))?;
+            Ok(Placement {
+                start: at,
+                end,
+                leaves,
+                word_shift: 0,
+                parts: Arc::new(Parts::Group(parts)),
+            })
+        }
+        None => repeat(slots, n, at, var, memo),
+    };
     match r {
         VarRepr::Bool => leaf(Width::new(1)),
         VarRepr::Int { bits, .. } | VarRepr::Enum { bits, .. } => leaf(*bits),
@@ -356,12 +479,10 @@ fn place_at_word_offset(
         VarRepr::Interned => leaf(Width::new(HANDLE_BITS)),
         VarRepr::Tuple(xs) => group(place_parts(xs, at, var, memo)?),
         VarRepr::Record(fs) => group(place_parts(fs.iter().map(|(_, x)| x), at, var, memo)?),
-        VarRepr::Function { keys, range } => repeat(
+        VarRepr::Function { keys, range } => slots(
             range,
             u32::try_from(keys.len()).map_err(|_| limit(var))?,
             at,
-            var,
-            memo,
         ),
         VarRepr::Map { universe, range } => {
             let n = u32::try_from(universe.len()).map_err(|_| limit(var))?;
@@ -376,7 +497,7 @@ fn place_at_word_offset(
             ..
         } => {
             let length = leaf(length_width(*n, *fixed, var)?)?;
-            let run = repeat(elem, *n, length.end, var, memo)?;
+            let run = slots(elem, *n, length.end)?;
             group(vec![length, run])
         }
         VarRepr::SparseSet { cap: n, elem } => {

@@ -18,7 +18,7 @@ use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
-    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
+    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Slots, Sort, StateSchema,
     VarRepr, Width,
 };
 use warpspec_interp::{
@@ -1022,7 +1022,7 @@ fn functions_records_tuples_sets_and_model_values_count_as_tlc() {
                     },
                     VarRepr::Function {
                         keys: ints(tree, 1..=3),
-                        range: Box::new(int(0, 2)),
+                        range: Slots::alike(int(0, 2)),
                     },
                 ),
                 (
@@ -1207,7 +1207,7 @@ fn a_part_that_would_span_two_words_starts_the_next() {
                     VarRepr::Seq {
                         max_len: 3,
                         fixed: false,
-                        elem: Box::new(int(0, 40)),
+                        elem: Slots::alike(int(0, 40)),
                         word_bits: Width::new(40),
                     },
                 ),
@@ -1791,7 +1791,7 @@ fn rotated(bits: u32, fixed: bool) -> Vec<(Sort, VarRepr)> {
     let seq = VarRepr::Seq {
         max_len: 3,
         fixed,
-        elem: Box::new(int(0, bits)),
+        elem: Slots::alike(int(0, bits)),
         word_bits: Width::new(bits),
     };
     vec![
@@ -1830,7 +1830,7 @@ fn queue_vars(_: &Tree) -> Vec<(Sort, VarRepr)> {
             VarRepr::Seq {
                 max_len: 3,
                 fixed: false,
-                elem: Box::new(int(0, 2)),
+                elem: Slots::alike(int(0, 2)),
                 word_bits: Width::new(2),
             },
         ),
@@ -2412,7 +2412,7 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     },
                     VarRepr::Function {
                         keys,
-                        range: Box::new(VarRepr::Bool),
+                        range: Slots::alike(VarRepr::Bool),
                     },
                 )
             };
@@ -2446,7 +2446,7 @@ fn a_pruned_successor_decodes_as_tlc_prints_it() {
                     VarRepr::Seq {
                         max_len: 2,
                         fixed: false,
-                        elem: Box::new(int(0, 1)),
+                        elem: Slots::alike(int(0, 1)),
                         word_bits: Width::new(1),
                     },
                 ),
@@ -3780,7 +3780,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
                         },
                         VarRepr::Function {
                             keys: vec![],
-                            range: Box::new(int(0, 1)),
+                            range: Slots::alike(int(0, 1)),
                         },
                     ),
                     (Sort::Int, int(0, 1)),
@@ -3807,7 +3807,7 @@ Next == x' = ((10 :> 20) @@ (20 :> 10))[x]
                     },
                     VarRepr::Function {
                         keys: vec![],
-                        range: Box::new(int(0, 1)),
+                        range: Slots::alike(int(0, 1)),
                     },
                 ),
                 (Sort::Int, int(0, 1)),

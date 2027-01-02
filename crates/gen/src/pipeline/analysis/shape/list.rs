@@ -55,7 +55,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
             Shape::Records(rows) => rows.iter().try_fold(0u64, |n, r| {
                 n.checked_add(r.0.iter().map(|(_, s)| s).try_fold(1, product)?)
             }),
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range, .. } => {
                 count(range)?.checked_pow(u32::try_from(keys.len()).ok()?)
             }
             Shape::Map { keys, range } => count(range)?
@@ -158,7 +158,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 }
                 Some(out)
             }
-            Shape::Fun { keys, range } => rows(&vec![*range; keys.len()])?
+            Shape::Fun { keys, range, .. } => rows(&vec![*range; keys.len()])?
                 .into_iter()
                 .map(|row| {
                     self.tree

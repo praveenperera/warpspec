@@ -142,10 +142,16 @@ impl<'l> Stored<'l> {
                         .collect::<Result<_, _>>()?,
                 )
             }
+            (Sort::Function { dom, range }, VarRepr::Function { keys, range: repr }) => {
+                StoredForm::Function {
+                    dom,
+                    keys,
+                    range: part(range, repr)?,
+                }
+            }
             (
                 Sort::Function { dom, range },
-                VarRepr::Function { keys, range: repr }
-                | VarRepr::Map {
+                VarRepr::Map {
                     universe: keys,
                     range: repr,
                 },
@@ -366,7 +372,7 @@ mod tests {
 
     use super::{AtomCounts, SetForm, Stored, StoredForm};
     use crate::pipeline::schema::{
-        Bounds, LayoutDecision, LayoutPlan, Sort, StateSchema, VarRepr, Width,
+        Bounds, LayoutDecision, LayoutPlan, Slots, Sort, StateSchema, VarRepr, Width,
     };
 
     const FEW: AtomCounts = AtomCounts {
@@ -445,7 +451,7 @@ mod tests {
                 pair(),
                 VarRepr::Function {
                     keys: Vec::new(),
-                    range: Box::new(int()),
+                    range: Slots::alike(int()),
                 },
             ),
             (record, VarRepr::Record(vec![("b".into(), int())])),
@@ -492,7 +498,7 @@ mod tests {
             VarRepr::Seq {
                 max_len: 1,
                 fixed: false,
-                elem: Box::new(as_list.1.clone()),
+                elem: Slots::alike(as_list.1.clone()),
                 word_bits: Width::new(10),
             },
         );

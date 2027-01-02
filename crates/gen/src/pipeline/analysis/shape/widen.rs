@@ -87,10 +87,25 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 self.canonicalize_rows(&mut rows, JoinMode::Standard);
                 Shape::Records(rows.into())
             }
-            (Shape::Fun { range: x, .. }, Shape::Fun { keys, range: y }) => Shape::Fun {
-                keys,
-                range: self.widen(x, y, steps),
-            },
+            (
+                Shape::Fun {
+                    keys: was,
+                    range: x,
+                    own: xs,
+                },
+                Shape::Fun {
+                    keys,
+                    range: y,
+                    own: ys,
+                },
+            ) => {
+                let range = self.widen(x, y, steps);
+                let own = match was == keys {
+                    true => self.paired((x, xs), (y, ys), |s, x, y| s.widen(x, y, steps)),
+                    false => None,
+                };
+                self.ranged(keys, range, own)
+            }
             (
                 Shape::Fun { range: x, .. } | Shape::Map { range: x, .. },
                 Shape::Map { keys, range: y },

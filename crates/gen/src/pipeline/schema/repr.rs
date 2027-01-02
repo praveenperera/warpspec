@@ -4,14 +4,12 @@
 //! [`Bounds`] has no variant for a length or cardinality left open, so an open sequence
 //! length or set cardinality is [`OPEN_LEN`]; [`repr_of`] gives it the capacity the
 //! options name (`--seq-words`, `--set-cap`). The compiled run checks every value against its
-//! storage as it encodes it, so nothing here has to be proven.
-//! A function on one domain throughout has the bounds
-//! `Bounds::Tuple([FiniteDomain(keys), range])` under `Sort::Function`
+//! storage as it encodes it, so nothing here has to be proven
 
 use warpspec_sema::{IntegerPolicy, hir::VarId, startup::CompilerInput};
 use warpspec_value::canon::{CanonValue, Tree};
 
-use super::sort::{Bounds, Sort, VarRepr, Width};
+use super::sort::{Bounds, Slots, Sort, VarRepr, Width};
 use super::stored::WORD_MEMBERS;
 use crate::pipeline::admission::{DeclineReason, EncodingLimit};
 use crate::pipeline::analysis::MAX_SET_BITS;
@@ -41,26 +39,123 @@ impl VarRepr {
             Self::Interned => true,
             Self::Tuple(xs) => xs.iter().any(Self::uses_intern),
             Self::Record(fs) => fs.iter().any(|(_, f)| f.uses_intern()),
-            Self::Function { range: elem, .. }
-            | Self::Map { range: elem, .. }
-            | Self::SparseSet { elem, .. }
-            | Self::Seq { elem, .. } => elem.uses_intern(),
+            Self::Function { range: elem, .. } | Self::Seq { elem, .. } => elem.uses_intern(),
+            Self::Map { range: elem, .. } | Self::SparseSet { elem, .. } => elem.uses_intern(),
             Self::Bool | Self::Int { .. } | Self::Enum { .. } | Self::BitSet { .. } => false,
         }
     }
 }
 
 impl VarRepr {
+    /// This form with no slot narrower than the ones beside it, none where it has none
+    pub(super) fn without_own_slots(&self) -> Self {
+        let alike = |slots: &Slots<Self>| Slots::alike(slots.without_own_slots());
+        match self {
+            Self::Tuple(xs) => Self::Tuple(xs.iter().map(Self::without_own_slots).collect()),
+            Self::Record(fs) => {
+                Self::Record((fs.iter().map(|(n, f)| (n.clone(), f.without_own_slots()))).collect())
+            }
+            Self::Function { keys, range } => Self::Function {
+                keys: keys.clone(),
+                range: alike(range),
+            },
+            Self::Seq {
+                max_len,
+                fixed,
+                elem,
+                word_bits,
+            } => Self::Seq {
+                max_len: *max_len,
+                fixed: *fixed,
+                elem: alike(elem),
+                word_bits: *word_bits,
+            },
+            Self::Map { universe, range } => Self::Map {
+                universe: universe.clone(),
+                range: Box::new(range.without_own_slots()),
+            },
+            Self::SparseSet { cap, elem } => Self::SparseSet {
+                cap: *cap,
+                elem: Box::new(elem.without_own_slots()),
+            },
+            Self::Bool
+            | Self::Int { .. }
+            | Self::Enum { .. }
+            | Self::BitSet { .. }
+            | Self::Interned => self.clone(),
+        }
+    }
+
+    /// Whether this form of one slot is the kind of form `all` the slots share, with no part that
+    /// holds more: the register sized for `all` then holds its values
+    fn narrows(&self, all: &Self) -> bool {
+        match (self, all) {
+            (Self::Bool, Self::Bool)
+            | (Self::Int { .. }, Self::Int { .. })
+            | (Self::Enum { .. }, Self::Enum { .. })
+            | (Self::BitSet { .. }, Self::BitSet { .. })
+            | (Self::Interned, Self::Interned) => true,
+            (
+                Self::SparseSet { cap, elem },
+                Self::SparseSet {
+                    cap: most,
+                    elem: all,
+                },
+            ) => cap <= most && elem.narrows(all),
+            (
+                Self::Seq { max_len, elem, .. },
+                Self::Seq {
+                    max_len: most,
+                    elem: all,
+                    ..
+                },
+            ) => max_len <= most && elem.narrows(all),
+            (Self::Tuple(xs), Self::Tuple(all)) => {
+                xs.len() == all.len() && xs.iter().zip(all).all(|(x, a)| x.narrows(a))
+            }
+            (Self::Record(xs), Self::Record(all)) => {
+                xs.len() == all.len()
+                    && (xs.iter().zip(all)).all(|((n, x), (m, a))| n == m && x.narrows(a))
+            }
+            (
+                Self::Function { keys, range },
+                Self::Function {
+                    keys: same,
+                    range: all,
+                },
+            ) => keys == same && range.narrows(all),
+            (
+                Self::Map { universe, range },
+                Self::Map {
+                    universe: same,
+                    range: all,
+                },
+            ) => universe == same && range.narrows(all),
+            (
+                Self::Bool
+                | Self::Int { .. }
+                | Self::Enum { .. }
+                | Self::BitSet { .. }
+                | Self::SparseSet { .. }
+                | Self::Seq { .. }
+                | Self::Tuple(_)
+                | Self::Record(_)
+                | Self::Function { .. }
+                | Self::Map { .. }
+                | Self::Interned,
+                _,
+            ) => false,
+        }
+    }
+
     /// Whether some part is a set stored as more bits than a word has, which starts a word
     pub(super) fn holds_wide_set(&self) -> bool {
         match self {
             Self::BitSet { bits, .. } => u64::from(bits.bits()) > WORD_BITS,
             Self::Tuple(xs) => xs.iter().any(Self::holds_wide_set),
             Self::Record(fs) => fs.iter().any(|(_, f)| f.holds_wide_set()),
-            Self::Function { range: elem, .. }
-            | Self::Map { range: elem, .. }
-            | Self::SparseSet { elem, .. }
-            | Self::Seq { elem, .. } => elem.holds_wide_set(),
+            Self::Function { range: elem, .. } | Self::Seq { elem, .. } => elem.holds_wide_set(),
+            Self::Map { range: elem, .. } | Self::SparseSet { elem, .. } => elem.holds_wide_set(),
             Self::Bool | Self::Int { .. } | Self::Enum { .. } | Self::Interned => false,
         }
     }
@@ -71,12 +166,13 @@ impl VarRepr {
             Self::Bool | Self::Int { .. } => false,
             Self::Interned => true,
             Self::Enum { values: vs, .. } | Self::BitSet { universe: vs, .. } => group.moves(vs),
-            Self::Function { keys: vs, range }
-            | Self::Map {
+            Self::Function { keys: vs, range } => group.moves(vs) || range.moved(group),
+            Self::Map {
                 universe: vs,
                 range,
             } => group.moves(vs) || range.moved(group),
-            Self::SparseSet { elem, .. } | Self::Seq { elem, .. } => elem.moved(group),
+            Self::SparseSet { elem, .. } => elem.moved(group),
+            Self::Seq { elem, .. } => elem.moved(group),
             Self::Tuple(xs) => xs.iter().any(|x| x.moved(group)),
             Self::Record(fs) => fs.iter().any(|(_, x)| x.moved(group)),
         }
@@ -89,7 +185,8 @@ impl VarRepr {
 pub(super) fn holds_map(bounds: &Bounds) -> bool {
     match bounds {
         Bounds::Map { .. } => true,
-        Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => holds_map(elem),
+        Bounds::SeqLen { elem, .. } | Bounds::Function { range: elem, .. } => holds_map(elem),
+        Bounds::SetCap { elem, .. } => holds_map(elem),
         Bounds::Tuple(parts) => parts.iter().any(holds_map),
         Bounds::Record(fields) => fields.values().any(holds_map),
         Bounds::None | Bounds::IntRange { .. } | Bounds::FiniteDomain(_) | Bounds::Dynamic => false,
@@ -188,7 +285,7 @@ pub(crate) fn repr_of(
                 elem,
             },
         ) => {
-            let (er, ew) = repr_of(s, elem, opts, input, tree, var)?;
+            let (er, ew) = slots_of(s, elem, opts, input, tree, var)?;
             // an element past a CONSTRAINT's cap has another length than the others
             let fixed = *fixed && !opts.cap_room();
             let max_len = match *max_len {
@@ -205,7 +302,7 @@ pub(crate) fn repr_of(
                 VarRepr::Seq {
                     max_len,
                     fixed,
-                    elem: Box::new(er),
+                    elem: er,
                     word_bits: ew,
                 },
                 w,
@@ -231,20 +328,17 @@ pub(crate) fn repr_of(
             }
             Ok((VarRepr::Record(parts), w))
         }
-        (Sort::Function { range, .. }, Bounds::Tuple(bs)) => match bs.as_slice() {
-            [Bounds::FiniteDomain(keys), rb] => {
-                let (rr, rw) = repr_of(range, rb, opts, input, tree, var)?;
-                let n = u32::try_from(keys.len()).map_err(|_| limit(var))?;
-                Ok((
-                    VarRepr::Function {
-                        keys: keys.clone(),
-                        range: Box::new(rr),
-                    },
-                    rw.try_mul(n, var)?,
-                ))
-            }
-            _ => interned(),
-        },
+        (Sort::Function { range, .. }, Bounds::Function { keys, range: rb }) => {
+            let (rr, rw) = slots_of(range, rb, opts, input, tree, var)?;
+            let n = u32::try_from(keys.len()).map_err(|_| limit(var))?;
+            Ok((
+                VarRepr::Function {
+                    keys: keys.clone(),
+                    range: rr,
+                },
+                rw.try_mul(n, var)?,
+            ))
+        }
         (
             Sort::Function { range, .. },
             Bounds::Map {
@@ -264,6 +358,38 @@ pub(crate) fn repr_of(
         }
         _ => interned(),
     }
+}
+
+/// The storage of slots of `sort` within `bounds`, with the width of the form all share
+fn slots_of(
+    sort: &Sort,
+    bounds: &Slots<Bounds>,
+    opts: &CompileOptions,
+    input: &CompilerInput<'_>,
+    tree: &Tree,
+    var: Option<VarId>,
+) -> Result<(Slots<VarRepr>, Width), DeclineReason> {
+    let of = |bounds: &Bounds| repr_of(sort, bounds, opts, input, tree, var);
+    let (all, width) = of(bounds)?;
+    let slots = match bounds.own() {
+        // a handle is as wide whatever it holds
+        Some(own) if all != VarRepr::Interned => {
+            let narrowed = |b: &Bounds| {
+                let (own, _) = of(b)?;
+                Ok(match own.narrows(&all) {
+                    true => own,
+                    false => all.clone(),
+                })
+            };
+            let own = own
+                .iter()
+                .map(narrowed)
+                .collect::<Result<_, DeclineReason>>()?;
+            Slots::each(all, own)
+        }
+        _ => Slots::alike(all),
+    };
+    Ok((slots, width))
 }
 
 /// The bits a state stores the length of a sequence of at most `max_len` elements in, none where

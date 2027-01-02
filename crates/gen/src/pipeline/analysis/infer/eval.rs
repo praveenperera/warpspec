@@ -16,6 +16,9 @@ use super::{Cx, EnvId, Infer, ROOT, strip_label};
 /// Members of a known set a body is run for one at a time, in every round
 pub(super) const EACH_MEMBER: usize = 256;
 
+/// Runs of neighbouring keys a constructor over more members is read for
+const KEY_RUNS: usize = 64;
+
 impl<'a> Infer<'a, '_> {
     pub(super) fn eval(&mut self, e: &'a Expr, cx: Cx) -> ShapeId {
         if self.halted.is_some() {
@@ -617,14 +620,14 @@ impl<'a> Infer<'a, '_> {
                 _ => Shapes::DYNAMIC,
             };
         }
-        let env = self.bind(binds, cx, site);
-        let val = self.eval(body, Cx { env, ..cx });
         let fixed = binds.iter().all(|b| self.domain(&b.set, cx).is_some());
         let keys = self.keys(binds, cx);
         if fixed && let Some(keys) = keys {
-            let vals = vec![val; keys.len()];
+            let vals = self.run_values(binds, body, cx, site, keys.len());
             return self.s.function(keys, vals);
         }
+        let env = self.bind(binds, cx, site);
+        let val = self.eval(body, Cx { env, ..cx });
         if let [b] = binds
             && let ExprKind::Builtin(BuiltinId::Range, ends) = &b.set.kind
             && let [lo, hi] = ends.as_slice()
@@ -643,8 +646,35 @@ impl<'a> Infer<'a, '_> {
         }
     }
 
-    /// The keys of a constructor over `binds`, the first bound varying slowest as
-    /// [`Self::contexts`] lists them
+    /// What `body` may be at each of the `count` keys of a constructor over `binds`, read once for
+    /// each run of neighbouring members of the first domain
+    fn run_values(
+        &mut self,
+        binds: &'a [Bind],
+        body: &'a Expr,
+        cx: Cx,
+        site: impl Fn(u32) -> BinderSite,
+        count: usize,
+    ) -> Vec<ShapeId> {
+        let Some((first, rest)) = binds.split_first() else {
+            return Vec::new();
+        };
+        let slowest = self.domain(&first.set, cx).unwrap_or_default();
+        if slowest.is_empty() {
+            return Vec::new();
+        }
+        let inner = count / slowest.len();
+        let mut vals = Vec::with_capacity(count);
+        for run in slowest.chunks(slowest.len().div_ceil(KEY_RUNS)) {
+            let x = self.s.join_values(run);
+            let env = self.bind_one(first, x, cx.env, site(0));
+            let env = self.bind(rest, Cx { env, ..cx }, |i| site(i.saturating_add(1)));
+            let val = self.eval(body, Cx { env, ..cx });
+            vals.extend(std::iter::repeat_n(val, run.len() * inner));
+        }
+        vals
+    }
+
     /// The members of the domain `e` where every state gives it the same ones. A record set is one
     /// of those, though its shape says only what each field holds
     fn domain(&mut self, e: &'a Expr, cx: Cx) -> Option<Vec<CanonValue>> {
@@ -677,6 +707,8 @@ impl<'a> Infer<'a, '_> {
         }
     }
 
+    /// The keys of a constructor over `binds`, the first bound varying slowest as
+    /// [`Self::contexts`] lists them
     pub(super) fn keys(&mut self, binds: &'a [Bind], cx: Cx) -> Option<Vec<CanonValue>> {
         let mut rows: Vec<Vec<CanonValue>> = vec![Vec::new()];
         for b in binds {

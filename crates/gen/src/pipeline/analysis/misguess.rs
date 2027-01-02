@@ -77,11 +77,16 @@ impl Draw {
                 };
                 Shape::Records(rows.iter().take(kept).map(&mut row).collect())
             }
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range, own } => {
                 let kept = keys.len() - usize::from(keys.len() > 1 && self.below(8) == 7);
+                let own = own.map(|own| {
+                    let own = own.iter().take(kept);
+                    own.map(|x| self.wrong(shapes, *x)).collect()
+                });
                 Shape::Fun {
                     keys: keys.iter().take(kept).cloned().collect(),
                     range: self.wrong(shapes, range),
+                    own,
                 }
             }
             Shape::Map { keys, range } => {

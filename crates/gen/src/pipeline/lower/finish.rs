@@ -142,7 +142,7 @@ pub(in crate::pipeline) fn verified(
     .map_err(malformed)
 }
 
-/// Checks the layout contract on `schema`: every variable inside the state and apart from
+/// Checks the layout contract on `schema`: every leaf inside the state and apart from
 /// every other, and every record field it names ranked in the startup name table. The rest
 /// (enumerations, widths) [`Field::loaded`](super::state::Field::loaded) checks as it
 /// places each part
@@ -150,24 +150,30 @@ pub(in crate::pipeline) fn check_schema(
     schema: &StateSchema,
     tree: &Tree,
 ) -> Result<(), LowerError> {
-    let mut spans: Vec<(u64, u64, &str)> = Vec::with_capacity(schema.vars.len());
-    let bits = schema.state_words.saturating_mul(64);
+    let mut taken = vec![0u64; usize::try_from(schema.state_words).unwrap_or(usize::MAX)];
     for v in &schema.vars {
-        let at = u64::from(v.bit_offset().bits());
-        let end = at + u64::from(v.bit_width().bits());
-        if end > bits {
+        let mut wrong = None;
+        v.placement().each(0, &mut |leaf| {
+            let width = leaf.width().bits();
+            if width == 0 {
+                return;
+            }
+            let held = (u64::MAX >> (64 - width)) << leaf.offset();
+            match usize::try_from(leaf.word())
+                .ok()
+                .and_then(|w| taken.get_mut(w))
+            {
+                None => wrong = Some("past the state's last word"),
+                Some(word) if *word & held != 0 => wrong = Some("over another part"),
+                Some(word) => *word |= held,
+            }
+        });
+        if let Some(wrong) = wrong {
             return Err(LowerError::Internal(format!(
-                "the layout places {} at bits {at}..{end}, past the state's {bits}",
+                "the layout places a part of {} {wrong}",
                 v.name
             )));
         }
-        if let Some((_, _, other)) = spans.iter().find(|(a, e, _)| at < *e && *a < end) {
-            return Err(LowerError::Internal(format!(
-                "the layout places {} over {other}",
-                v.name
-            )));
-        }
-        spans.push((at, end, &v.name));
         ranked(&v.repr, tree)?;
     }
     Ok(())

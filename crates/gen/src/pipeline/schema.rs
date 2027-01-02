@@ -36,7 +36,7 @@ pub use self::placement::{Placement, Position};
 pub use self::repr::OPEN_LEN;
 pub(super) use self::repr::length_width;
 pub(crate) use self::sort::INT_SET;
-pub use self::sort::{Bounds, Sort, VarRepr, Width};
+pub use self::sort::{Bounds, Slots, Sort, VarRepr, Width};
 pub(crate) use self::stored::{
     AtomCounts, SetForm, Stored, StoredForm, StoredLayout, WORD_MEMBERS,
 };
@@ -303,11 +303,11 @@ fn choose(
     if !input.request.target().is_gpu()
         && opts.seq_words.is_none()
         && !opts.no_auto_widen
-        && let (Sort::Function { range, .. }, Bounds::Tuple(parts)) = (&mut sort, &mut bounds)
-        && let [Bounds::FiniteDomain(_), values] = parts.as_mut_slice()
+        && let (Sort::Function { range, .. }, Bounds::Function { range: values, .. }) =
+            (&mut sort, &mut bounds)
         && matches!(&**range, Sort::Seq(elem) if **elem == Sort::Dynamic)
         && matches!(
-            values,
+            &**values,
             Bounds::SeqLen {
                 max_len: OPEN_LEN,
                 ..
@@ -315,7 +315,7 @@ fn choose(
         )
     {
         **range = Sort::Dynamic;
-        *values = Bounds::Dynamic;
+        *values = Slots::alike(Bounds::Dynamic);
         whole_sequences = true;
     }
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;

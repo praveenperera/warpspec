@@ -11,7 +11,7 @@ use super::write::all_fit;
 use super::{Field, Length};
 use crate::pipeline::control::Polling;
 use crate::pipeline::schema::{Placement, length_width};
-use crate::pipeline::types::{DeclineReason, VarRepr, Width};
+use crate::pipeline::types::{DeclineReason, Slots, VarRepr, Width};
 
 pub(super) fn limit(var: VarId, why: impl Into<String>) -> DeclineReason {
     DeclineReason::LayoutLimit {
@@ -109,6 +109,20 @@ impl Fields<'_> {
         (0..count).map(|_| self.field(elem)).collect()
     }
 
+    /// The fields of `count` slots, each of its own form where the layout gives it one
+    fn slots(&mut self, slots: &Slots<VarRepr>, count: usize) -> LR<Vec<Field>> {
+        self.check_budget(count)?;
+        match slots.own() {
+            Some(own) if own.len() != count => bug(format!(
+                "the layout of variable {} has {} forms for {count} slots",
+                self.var.index(),
+                own.len()
+            )),
+            Some(own) => own.iter().map(|slot| self.field(slot)).collect(),
+            None => (0..count).map(|_| self.field(slots)).collect(),
+        }
+    }
+
     pub(super) fn field(&mut self, r: &VarRepr) -> LR<Field> {
         // lowering unrolls every field node, even when a singleton element takes no state bits
         self.charge_node()?;
@@ -196,10 +210,9 @@ impl Fields<'_> {
                         self.var.index()
                     ));
                 }
-                self.check_budget(keys.len())?;
                 Field::Fun {
                     keys: keys.clone(),
-                    range: keys.iter().map(|_| self.field(range)).collect::<LR<_>>()?,
+                    range: self.slots(range, keys.len())?,
                 }
             }
             VarRepr::Map { universe, range } => {
@@ -230,7 +243,7 @@ impl Fields<'_> {
                         Some(leaf) => Length::Stored(leaf),
                         None => Length::Fixed(*max_len),
                     },
-                    elems: self.elements(elem, *max_len)?,
+                    elems: self.slots(elem, *max_len as usize)?,
                 }
             }
             VarRepr::SparseSet { cap, elem } => {

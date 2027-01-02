@@ -1,6 +1,6 @@
 //! The storage a shape asks for, with what it cannot hold exactly
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use warpspec_value::canon::{CanonValue, Node};
 
@@ -8,7 +8,7 @@ use super::list::has_mixed_seq_lens;
 use super::widen::STEP_SIZE;
 use super::{Guessed, MAX_MAP_KEYS, MAX_SET_BITS, Maps, Shape, ShapeId, Shapes};
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::types::{Bounds, Sort};
+use crate::pipeline::types::{Bounds, Slots, Sort};
 
 /// Most bits of one packed leaf
 const LEAF_BITS: usize = 64;
@@ -90,7 +90,7 @@ impl Shapes<'_, Guessed> {
                             Bounds::SeqLen {
                                 max_len,
                                 fixed: !has_mixed_seq_lens(&vs),
-                                elem: Box::new(elem_bounds),
+                                elem: Slots::alike(elem_bounds),
                             },
                         )
                     }
@@ -225,7 +225,7 @@ impl Shapes<'_, Guessed> {
                     Bounds::SeqLen {
                         max_len,
                         fixed: false,
-                        elem: Box::new(bounds),
+                        elem: Slots::alike(bounds),
                     },
                 )
             }
@@ -249,12 +249,13 @@ impl Shapes<'_, Guessed> {
                 let elem = self.join_all(xs.iter().copied());
                 let exact_elem = exact_parts.map(|ys| self.join_all(ys));
                 let (sort, bounds) = self.project_with(elem, exact_elem, maps);
+                let own = parts.iter().map(|(_, b)| bounds.narrowed(b)).collect();
                 (
                     Sort::Seq(Box::new(sort)),
                     Bounds::SeqLen {
                         max_len: u32::try_from(xs.len()).unwrap_or(u32::MAX),
                         fixed: true,
-                        elem: Box::new(bounds),
+                        elem: Slots::each(bounds, own),
                     },
                 )
             }
@@ -304,7 +305,7 @@ impl Shapes<'_, Guessed> {
                 }
                 (Sort::Record(sorts), Bounds::Record(bounds))
             }
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range, own } => {
                 let exact_range = exact.and_then(|e| match self.get(e) {
                     Shape::Fun { range, .. } | Shape::Map { range, .. } => Some(*range),
                     _ => None,
@@ -314,14 +315,41 @@ impl Shapes<'_, Guessed> {
                 if range == Sort::Bottom {
                     return nothing;
                 }
+                let at: HashMap<&CanonValue, ShapeId> = (own.iter())
+                    .flat_map(|own| keys.iter().zip(own.iter().copied()))
+                    .collect();
+                // neighbours mostly share their shape
+                let mut told: HashMap<ShapeId, Bounds> = HashMap::new();
+                let mut slot = |this: &mut Self, v: ShapeId| {
+                    told.entry(v)
+                        .or_insert_with(|| {
+                            let (_, own) = this.project_with(v, exact_range, maps);
+                            bounds.narrowed(&own)
+                        })
+                        .clone()
+                };
                 match self.sorted(keys.to_vec()) {
-                    Some(keys) if !sorts::has_dynamic(&dom) => (
-                        Sort::Function {
-                            dom: Box::new(dom),
-                            range: Box::new(range),
-                        },
-                        Bounds::Tuple(vec![Bounds::FiniteDomain(keys), bounds]),
-                    ),
+                    Some(sorted) if !sorts::has_dynamic(&dom) => {
+                        let own = sorted
+                            .iter()
+                            .filter_map(|k| at.get(k).copied())
+                            .map(|v| slot(self, v))
+                            .collect::<Vec<_>>();
+                        let range_bounds = match own.len() == sorted.len() {
+                            true => Slots::each(bounds, own),
+                            false => Slots::alike(bounds),
+                        };
+                        (
+                            Sort::Function {
+                                dom: Box::new(dom),
+                                range: Box::new(range),
+                            },
+                            Bounds::Function {
+                                keys: sorted,
+                                range: range_bounds,
+                            },
+                        )
+                    }
                     _ => dynamic,
                 }
             }

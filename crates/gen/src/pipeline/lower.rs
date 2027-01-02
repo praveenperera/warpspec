@@ -429,8 +429,8 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
             }
             ranked(x, tree)
         }),
-        VarRepr::Function { range, .. } | VarRepr::Map { range, .. } => ranked(range, tree),
-        VarRepr::Seq { elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
+        VarRepr::Function { range: elem, .. } | VarRepr::Seq { elem, .. } => ranked(elem, tree),
+        VarRepr::Map { range: elem, .. } | VarRepr::SparseSet { elem, .. } => ranked(elem, tree),
     }
 }
 

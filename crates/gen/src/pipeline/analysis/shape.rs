@@ -25,7 +25,7 @@ mod project;
 mod span;
 mod widen;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 use std::marker::PhantomData;
@@ -137,10 +137,12 @@ pub(crate) enum Shape<C = Guessed> {
     Tuple(Rc<[ShapeId<C>]>),
     /// Records of any of these forms
     Records(Rc<[Row<C>]>),
-    /// Functions on exactly these keys, in TLC's order
+    /// Functions on exactly these keys, in TLC's order. `range` holds the value at every key, and
+    /// `own` the value at each by position, where one is narrower than the others
     Fun {
         keys: Rc<[CanonValue]>,
         range: ShapeId<C>,
+        own: Option<Rc<[ShapeId<C>]>>,
     },
     /// Functions, sequences and records on any of these keys
     Map {
@@ -324,6 +326,14 @@ impl<'t, C: Claim> Shapes<'t, C> {
         let f = self.open(f);
         match self.get(f).clone() {
             Shape::Bottom => Self::BOTTOM,
+            Shape::Fun {
+                keys,
+                own: Some(own),
+                range,
+            } => match self.positions(&keys, key) {
+                Some(at) => self.join_all(at.into_iter().map(|i| own[i])),
+                None => range,
+            },
             Shape::Fun { range, .. } | Shape::Map { range, .. } => range,
             Shape::Seq { elem, .. } => elem,
             Shape::Tuple(xs) => {
@@ -420,11 +430,56 @@ impl<'t, C: Claim> Shapes<'t, C> {
             let row = names.into_iter().map(|n| Rc::from(n.as_str())).zip(vals);
             return self.record(row.collect());
         }
-        let range = self.join_all(vals);
-        self.add(Shape::Fun {
-            keys: keys.into(),
+        self.valued(keys.into(), vals)
+    }
+
+    /// The functions whose value at each of `keys` is the shape beside it
+    pub(super) fn valued(&mut self, keys: Rc<[CanonValue]>, vals: Vec<ShapeId<C>>) -> ShapeId<C> {
+        let range = self.join_all(vals.iter().copied());
+        let own = vals.iter().any(|v| *v != range).then(|| vals.into());
+        self.add(Shape::Fun { keys, range, own })
+    }
+
+    /// The functions on `keys` with a value of `range` at each, and of `own` by position
+    pub(super) fn ranged(
+        &self,
+        keys: Rc<[CanonValue]>,
+        range: ShapeId<C>,
+        own: Option<Vec<ShapeId<C>>>,
+    ) -> Shape<C> {
+        let own = own.filter(|own| own.iter().any(|v| *v != range));
+        Shape::Fun {
+            keys,
             range,
-        })
+            own: own.map(Into::into),
+        }
+    }
+
+    /// The shapes two functions on the same keys have at each, put together by `with`, none where
+    /// neither tells its keys apart
+    pub(super) fn paired(
+        &mut self,
+        (x, xs): (ShapeId<C>, Option<Rc<[ShapeId<C>]>>),
+        (y, ys): (ShapeId<C>, Option<Rc<[ShapeId<C>]>>),
+        mut with: impl FnMut(&mut Self, ShapeId<C>, ShapeId<C>) -> ShapeId<C>,
+    ) -> Option<Vec<ShapeId<C>>> {
+        let count = xs.as_ref().or(ys.as_ref())?.len();
+        let at = |own: &Option<Rc<[ShapeId<C>]>>, all, i: usize| match own {
+            Some(own) => own[i],
+            None => all,
+        };
+        Some(
+            (0..count)
+                .map(|i| with(self, at(&xs, x, i), at(&ys, y, i)))
+                .collect(),
+        )
+    }
+
+    /// Where in `keys` a value of `key` may be, none where its shape lists no values
+    pub(super) fn positions(&mut self, keys: &[CanonValue], key: ShapeId<C>) -> Option<Vec<usize>> {
+        let held: HashSet<CanonValue> = self.list(key, MAX_SET_BITS)?.into_iter().collect();
+        let at = (keys.iter().enumerate()).filter(|(_, k)| held.contains(k));
+        Some(at.map(|(i, _)| i).collect())
     }
 
     pub fn empty_seq(&mut self) -> ShapeId<C> {
@@ -519,6 +574,7 @@ mod tests {
         let fun_s = s.add(Shape::Fun {
             keys: Rc::from([a1, a2]),
             range: i_small,
+            own: None,
         });
 
         let shapes = [
@@ -641,7 +697,7 @@ mod tests {
                 max_len: 2,
                 fixed: false,
                 elem,
-            } if matches!(*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
+            } if matches!(&*elem, Bounds::IntRange { min: 1, max: 2, open_low: false, open_high: false })
         ));
     }
 
@@ -1013,10 +1069,12 @@ mod tests {
         let old_fun = s.add(Shape::Fun {
             keys: Rc::from([p1.clone()]),
             range: old_seq,
+            own: None,
         });
         let new_fun = s.add(Shape::Fun {
             keys: Rc::from([p1.clone()]),
             range: new_seq,
+            own: None,
         });
         let widened_fun = s.widen(old_fun, new_fun, &[]);
         assert_eq!(
@@ -1024,6 +1082,7 @@ mod tests {
             &Shape::Fun {
                 keys: Rc::from([p1]),
                 range: widened_seq,
+                own: None,
             }
         );
     }

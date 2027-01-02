@@ -776,7 +776,7 @@ impl<'a> Infer<'a, '_> {
             out
         };
         match self.s.get(held).clone() {
-            Shape::Fun { keys, range } => {
+            Shape::Fun { keys, range, own } => {
                 if keys.is_empty()
                     || (!domain_of && !keys.iter().all(|k| self.args_cover(args, k, f_scoped, cx)))
                 {
@@ -789,10 +789,15 @@ impl<'a> Infer<'a, '_> {
                 if next_range == range {
                     return Some(cx);
                 }
-                let next_f = self.s.add(Shape::Fun {
-                    keys,
-                    range: next_range,
-                });
+                let own = self.s.paired((range, own), (new, None), Shapes::meet);
+                if own
+                    .as_ref()
+                    .is_some_and(|own| own.contains(&Shapes::BOTTOM))
+                {
+                    return None;
+                }
+                let held = self.s.ranged(keys, next_range, own);
+                let next_f = self.s.add(held);
                 propagate(self, next_f)
             }
             Shape::Map { keys, range } => {

@@ -459,7 +459,7 @@ impl Rooms {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::types::{VarRepr, Width};
+    use crate::pipeline::types::{Slots, VarRepr, Width};
     use std::collections::BTreeMap;
     use warpspec_value::canon::{NameTable, Tree};
 
@@ -618,7 +618,7 @@ mod tests {
             max_len,
             fixed: false,
             word_bits: Width::new(3),
-            elem: Box::new(VarRepr::Int {
+            elem: Slots::alike(VarRepr::Int {
                 min,
                 max,
                 bits: Width::new(3),
