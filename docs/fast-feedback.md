@@ -67,6 +67,14 @@ answers on one runner. It builds the product and runs the sentinel models only w
 can reach them. The tests of the sentinel's grader run only when the change can reach `xtask`, a
 crate it builds from, or the models. `ci.yml` runs the slice's tests again and decides the merge.
 
+Beside these tests, at the lowest priority, the job makes the quick gate's checks of the sources:
+formatting, internal IDs in files, commits and the title, architecture rules, the release inventory,
+kept tests, and changes to recorded answers. Each runs to its end and prints its own failure. They
+need `xtask`, and the job does not compile it for them: with a compiler that only refuses,
+`cargo build` shows whether the cached one is current. If it is not, the log says that they are left
+to `quick-gate` in `ci.yml`, which always runs them, and the job checks the formatting of changed
+Rust alone.
+
 The job starts from the crates the last push to `master` compiled. Cargo rebuilds a crate whose
 files are newer than its build, and a checkout makes every file new, so `scripts/ci_mtimes.py`
 gives each file whose Git object is in the cached record the time its content first came in. A

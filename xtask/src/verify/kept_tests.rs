@@ -116,15 +116,18 @@ fn check(
     release: Option<Commit<'_>>,
     commit: &str,
 ) -> Result<bool> {
-    let (now, renamed) = join(|| inventory(root, commit), || renames::load(root));
+    let of = |was: Option<&Commit<'_>>| was.map(|was| inventory(root, was.sha)).transpose();
+    let ((now, renamed), (at_base, at_release)) = join(
+        || join(|| inventory(root, commit), || renames::load(root)),
+        || join(|| of(base.as_ref()), || of(release.as_ref())),
+    );
     let (now, renamed) = (now?, renamed?);
     let replaced = Replaced::load(root, commit, &now)?;
     let tables = tables::at(root, commit)?;
-    let since = |was: Option<&Commit<'_>>| -> Result<Vec<Problem>> {
-        let Some(was) = was else {
+    let since = |was: Option<&Commit<'_>>, old: Option<Inventory>| -> Result<Vec<Problem>> {
+        let (Some(was), Some(old)) = (was, old) else {
             return Ok(Vec::new());
         };
-        let old = inventory(root, was.sha)?;
         let mut found = problems(&old, &now, &renamed);
         found.extend(tables::problems(&tables::at(root, was.sha)?, &tables));
         found.retain(|problem| !replaced.excuses(problem));
@@ -138,8 +141,8 @@ fn check(
         );
         Ok(found)
     };
-    let (new, old) = join(|| since(base.as_ref()), || since(release.as_ref()));
-    let (new, old) = (new?, old?);
+    let new = since(base.as_ref(), at_base?)?;
+    let old = since(release.as_ref(), at_release?)?;
     let shown: BTreeSet<&TestId> = new.iter().map(|problem| &problem.test).collect();
     let unseen = old.iter().filter(|p| !shown.contains(&p.test));
     let named = |problem, commit: &Option<Commit<'_>>| {
