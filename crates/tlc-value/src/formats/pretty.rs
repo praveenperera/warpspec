@@ -360,4 +360,34 @@ mod tests {
         assert_eq!(ppr("<<1, 2>>"), "<<1, 2>>");
         assert_eq!(mypp("<<1, 2>>", 4), "<< 1,\n   2 >>");
     }
+    #[test]
+    fn short_values_print_as_they_are() {
+        assert_eq!(ppr("<<1, \"a\">>"), "<<1, \"a\">>");
+        assert_eq!(ppr("[a |-> 1, b |-> {}]"), "[a |-> 1, b |-> {}]");
+        // text that does not parse prints as it is
+        assert_eq!(ppr("a_b"), "a_b");
+    }
+
+    #[test]
+    fn long_values_wrap_at_80_columns_as_tlc_wraps_them() {
+        let xs: Vec<String> = (1..=30).map(|i| (i * 1000).to_string()).collect();
+        let v = format!("<<{}>>", xs.join(", "));
+        let want: Vec<String> = xs
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let lead = if i == 0 { "<< " } else { "   " };
+                let tail = if i + 1 == xs.len() { " >>" } else { "," };
+                format!("{lead}{x}{tail}")
+            })
+            .collect();
+        assert_eq!(ppr(&v), want.join("\n"));
+        let r = format!("[a |-> {v}, b |-> 2]");
+        let got = ppr(&r);
+        assert!(
+            got.starts_with("[ a |->\n      << 1000,\n         2000,"),
+            "{got}"
+        );
+        assert!(got.ends_with(" >>,\n  b |-> 2 ]"), "{got}");
+    }
 }

@@ -686,6 +686,23 @@ mod tests {
         assert!(ModelMeta::parse(extra).is_err());
     }
 
+    /// What a probe left out survives the metadata's wire form
+    #[test]
+    fn a_dropped_check_survives_the_metadata_wire() {
+        for missing in [
+            MissingChecks::Pruned,
+            MissingChecks::ConfiguredAndPruned,
+            MissingChecks::Configured(PrunedChecks::NotNeeded),
+        ] {
+            let m = ModelMeta {
+                checks: CheckCoverage::Incomplete(missing),
+                ..meta()
+            };
+            let wire = serde_json::to_value(&m).expect("serialize");
+            assert_eq!(ModelMeta::parse(wire).expect("parse").checks, m.checks);
+        }
+    }
+
     /// Only a module that kept every check gives a verdict, and a probe may leave out only
     /// those on pruned states
     #[test]
