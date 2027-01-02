@@ -354,6 +354,15 @@ class Workspace:
         return frozenset({Target(package.name, None),
                           *(Target(package.name, suite) for suite in package.suites)})
 
+    def built_by(self, job: str) -> frozenset[Target]:
+        """The targets the `cargo test --no-run` commands in a workflow job's text build"""
+        found: set[Target] = set()
+        for command in re.findall(r"^ +cargo test (.*--no-run.*)$", job, re.M):
+            suites = re.findall(r"--test (\w+)", command)
+            for name in re.findall(r"-p ([\w-]+)", command):
+                found |= {Target(name, suite) for suite in suites} or self.own_targets(self.packages[name])
+        return frozenset(found)
+
     def suites(self, package: Package, path: str) -> frozenset[Target]:
         """The suites a file under `package`'s tests belongs to; empty for a file they share"""
         inner = path.removeprefix(package.root + "tests/")

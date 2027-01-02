@@ -828,6 +828,11 @@ def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: b
     return focused_plan(workspace, claim, soundness=needs_soundness(workspace, changed, claim))
 
 
+def metal_build(workspace: Workspace) -> frozenset[Target]:
+    """The test targets METAL_JOB builds, some of whose code no other job compiles"""
+    return workspace.built_by(workflow_job((workspace.root / ".github/workflows/ci.yml").read_text(), "macos"))
+
+
 def needs_soundness(workspace: Workspace, changed: set[str], claim: Claim) -> bool:
     """Whether select-audit can pick a module, or a test the release inventory lists can change"""
     return bool(claim.whole or claim.linked) or any(map(workspace.audited, changed))
@@ -855,7 +860,7 @@ def focused_plan(workspace: Workspace, claim: Claim, *, soundness: bool = True) 
     ported = {name for name in touched & workspace.packages.keys()
               if (name == CLI or CLI in workspace.dependents[name])
               and workspace.platform_specific(workspace.packages[name])}
-    macos = [METAL_JOB] if any(t.package == METAL for t in whole) else []
+    macos = [METAL_JOB] if metal_build(workspace) & whole else []
     if ported or core & whole:
         macos.append(core_job("macos"))
     return plan_jobs(

@@ -579,33 +579,33 @@ pub enum ShardStatus {
     TimedOut,
 }
 
-/// The CPU engines a soundness-audit shard ran its cases on. A record can name only the whole
-/// set, and [`AuditEngines::require`] makes a test run cover it
+/// The CPU engines a run of `soundness_audit`, `cross_product` or another suite compared. A
+/// record can name only the whole set, and [`SuiteEngines::require`] makes a test run cover it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<Engine>", into = "Vec<Engine>")]
-pub struct AuditEngines(());
+pub struct SuiteEngines(());
 
-impl AuditEngines {
+impl SuiteEngines {
     const ALL: [Engine; 3] = [Engine::Interp, Engine::Jit, Engine::Rustc];
     /// What `tests/support/harness.rs` reads before it checks a case on the rustc runner
     const TEST_RUSTC: &str = "WARPSPEC_TEST_RUSTC";
 
     pub(crate) const EVERY: Self = Self(());
 
-    /// Has the audit tests `cmd` runs cover these engines, whatever this process's environment
+    /// Has the tests `cmd` runs cover these engines, whatever this process's environment
     /// says
     pub(crate) fn require(self, cmd: &mut Command) {
         cmd.env(Self::TEST_RUSTC, "1");
     }
 }
 
-impl From<AuditEngines> for Vec<Engine> {
-    fn from(_: AuditEngines) -> Self {
-        AuditEngines::ALL.to_vec()
+impl From<SuiteEngines> for Vec<Engine> {
+    fn from(_: SuiteEngines) -> Self {
+        SuiteEngines::ALL.to_vec()
     }
 }
 
-impl TryFrom<Vec<Engine>> for AuditEngines {
+impl TryFrom<Vec<Engine>> for SuiteEngines {
     type Error = String;
 
     fn try_from(engines: Vec<Engine>) -> Result<Self, String> {
@@ -613,7 +613,7 @@ impl TryFrom<Vec<Engine>> for AuditEngines {
             Ok(Self::EVERY)
         } else {
             Err(format!(
-                "an audit shard must run on interp, jit and rustc, not {engines:?}"
+                "a suite must run on interp, jit and rustc, not {engines:?}"
             ))
         }
     }
@@ -626,7 +626,7 @@ pub struct ShardResult {
     pub(crate) platform: Platform,
     pub commit_sha: CommitSha,
     pub tests_sha256: Sha256Digest,
-    pub engines: AuditEngines,
+    pub engines: SuiteEngines,
     pub index: u32,
     pub passed: u64,
     pub failed: u64,
@@ -1882,15 +1882,15 @@ mod tests {
         assert_eq!(violations(&record_json(&[])), [Violation::NoArchives]);
     }
 
-    #[test]
-    fn an_audit_shard_must_name_every_engine() {
+    /// The record is refused when the run at `place` names no engines or too few
+    fn must_name_every_engine(place: &str) {
         let refusal = |change: &dyn Fn(&mut Value)| {
             let mut v = good();
-            change(&mut v["soundness_audit"]["shards"][4]);
+            change(v.pointer_mut(place).unwrap());
             parse(&v).unwrap_err()
         };
-        let err = refusal(&|shard| {
-            shard.as_object_mut().unwrap().remove("engines");
+        let err = refusal(&|run| {
+            run.as_object_mut().unwrap().remove("engines").unwrap();
         });
         assert!(err.contains("missing field `engines`"), "{err}");
         for engines in [
@@ -1898,13 +1898,23 @@ mod tests {
             json!(["interp", "jit"]),
             json!(["jit", "jit", "rustc"]),
         ] {
-            let err = refusal(&|shard| shard["engines"] = engines.clone());
+            let err = refusal(&|run| run["engines"] = engines.clone());
             assert!(err.contains("must run on interp, jit and rustc"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_cross_product_must_name_every_engine() {
+        must_name_every_engine("/summaries/cross_product");
+    }
+
+    #[test]
+    fn an_audit_shard_must_name_every_engine() {
+        must_name_every_engine("/soundness_audit/shards/4");
 
         // the test harness reads the variable the collectors set
         let harness = include_str!("../../../tests/support/harness.rs");
-        let name = format!("const TEST_RUSTC: &str = {:?};", AuditEngines::TEST_RUSTC);
+        let name = format!("const TEST_RUSTC: &str = {:?};", SuiteEngines::TEST_RUSTC);
         assert!(harness.contains(&name), "{name}");
     }
 

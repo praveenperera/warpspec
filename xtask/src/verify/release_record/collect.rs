@@ -172,6 +172,20 @@ impl Suites {
                 .args(["--list", "--format", "terse"]),
         )
     }
+
+    /// Runs a suite's tests, comparing every engine, and gives its output with the engines its
+    /// evidence has to record
+    fn run<'a>(
+        &self,
+        root: &Path,
+        name: &str,
+        args: impl IntoIterator<Item = &'a &'a str>,
+    ) -> Result<(String, SuiteEngines)> {
+        let engines = SuiteEngines::EVERY;
+        let mut cmd = self.command(root, name)?;
+        engines.require(&mut cmd);
+        Ok((output(cmd.args(args))?, engines))
+    }
 }
 
 const INVENTORY: &str = "results/release-inventory.json";
@@ -312,59 +326,52 @@ fn check_tests(log: &str, expected: &[&str], filtered: usize) -> Result<()> {
     Ok(())
 }
 
-fn test_result(root: &Path, suites: &Suites, head: CommitSha, index: Option<u32>) -> Result<Value> {
-    if let Some(index) = index {
-        ensure!(
-            (1..=AUDIT_SHARDS).contains(&index),
-            "unknown audit shard {index}"
-        );
-        let text = suites.list(root, "soundness_audit")?;
-        let names = audit_shards::listed(&text)?;
-        let mine = selected(&names, index);
-        let tests = inventory_of(&mine)?;
-        let mut cmd = suites.command(root, "soundness_audit")?;
-        let engines = AuditEngines::EVERY;
-        engines.require(&mut cmd);
-        let log = output(
-            cmd.args(["--exact", "--test-threads=2", "--color", "never"])
-                .args(&mine),
-        )?;
-        check_tests(&log, &mine, names.len() - mine.len())?;
-        Ok(json!(ShardResult {
-            commit_sha: head,
-            index,
-            platform: platform()?,
-            tests_sha256: tests.tests_sha256,
-            engines,
-            passed: tests.passed,
-            failed: 0,
-            status: ShardStatus::Passed
-        }))
-    } else {
-        let jar = env::var_os("TLA2TOOLS_JAR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "tools/tla2tools.jar".into());
-        ensure!(
-            root.join(jar).is_file(),
-            "cross-product requires the TLC jar"
-        );
-        util::run_checked(Command::new("java").arg("-version"))?;
-        let text = suites.list(root, "cross_product")?;
-        let names = audit_shards::listed(&text)?;
-        check_tests(
-            &output(
-                suites
-                    .command(root, "cross_product")?
-                    .args(["--color", "never"]),
-            )?,
-            &names,
-            0,
-        )?;
-        Ok(json!(CrossProduct {
-            commit_sha: head,
-            tests: names.into_iter().map(str::to_owned).collect()
-        }))
-    }
+fn audit_shard(root: &Path, suites: &Suites, head: CommitSha, index: u32) -> Result<ShardResult> {
+    ensure!(
+        (1..=AUDIT_SHARDS).contains(&index),
+        "unknown audit shard {index}"
+    );
+    let text = suites.list(root, "soundness_audit")?;
+    let names = audit_shards::listed(&text)?;
+    let mine = selected(&names, index);
+    let tests = inventory_of(&mine)?;
+    let args = ["--exact", "--test-threads=2", "--color", "never"];
+    let (log, engines) = suites.run(root, "soundness_audit", args.iter().chain(&mine))?;
+    check_tests(&log, &mine, names.len() - mine.len())?;
+    Ok(ShardResult {
+        commit_sha: head,
+        index,
+        platform: platform()?,
+        tests_sha256: tests.tests_sha256,
+        engines,
+        passed: tests.passed,
+        failed: 0,
+        status: ShardStatus::Passed,
+    })
+}
+
+/// Fails unless the jar and the `java` that `cross_product` compares its answers with are here
+fn require_tlc(root: &Path) -> Result<()> {
+    let jar = env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "tools/tla2tools.jar".into());
+    ensure!(
+        root.join(jar).is_file(),
+        "cross-product requires the TLC jar"
+    );
+    util::run_checked(Command::new("java").arg("-version"))
+}
+
+fn cross_product(root: &Path, suites: &Suites, head: CommitSha) -> Result<CrossProduct> {
+    let text = suites.list(root, "cross_product")?;
+    let names = audit_shards::listed(&text)?;
+    let (log, engines) = suites.run(root, "cross_product", &["--color", "never"])?;
+    check_tests(&log, &names, 0)?;
+    Ok(CrossProduct {
+        commit_sha: head,
+        engines,
+        tests: names.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -489,11 +496,12 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
         Capture::Corpus => return corpus::capture(root, &head, work.path(), &path),
         Capture::CrossProduct => {
             let suites = Suites::from_env(&head)?;
-            test_result(root, &suites, head.clone(), None)?
+            require_tlc(root)?;
+            json!(cross_product(root, &suites, head.clone())?)
         }
         Capture::Audit(index) => {
             let suites = Suites::from_env(&head)?;
-            test_result(root, &suites, head.clone(), Some(index))?
+            json!(audit_shard(root, &suites, head.clone(), index)?)
         }
         Capture::TlcSuite => {
             let tsv = work.path().join("tlc-suite.tsv");
@@ -1832,22 +1840,19 @@ mod tests {
         assert!(Suites::new(None, None, &head).is_ok());
     }
 
-    /// A stand-in for the audit binary whose only test passes when it covers the rustc runner
+    /// Stand-ins for the two test binaries, whose only test passes when it covers the rustc runner
     #[cfg(unix)]
-    #[test]
-    fn an_audit_shard_covers_every_engine_it_records() {
+    fn suites_that_need_rustc(root: &Path) -> Suites {
         use std::os::unix::fs::PermissionsExt;
 
-        if !matches!(env::consts::OS, "linux" | "macos") {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
         let path = manifest(
             root,
-            &json!({"commit_sha": HEAD, "suites": {"soundness_audit": "bin/audit"}}),
+            &json!({
+                "commit_sha": HEAD,
+                "suites": {"soundness_audit": "bin/suite", "cross_product": "bin/suite"},
+            }),
         );
-        let bin = root.join("bin/audit");
+        let bin = root.join("bin/suite");
         fs::write(
             &bin,
             "#!/bin/sh\n\
@@ -1858,10 +1863,29 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let head: CommitSha = HEAD.parse().unwrap();
-        let suites = Suites::new(Some(&path), None, &head).unwrap();
-        let shard = test_result(root, &suites, head, Some(1)).unwrap();
-        assert_eq!(shard["engines"], json!(["interp", "jit", "rustc"]));
-        assert_eq!(shard["passed"], 1);
+        Suites::new(Some(&path), None, &HEAD.parse().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audit_shard_covers_every_engine_it_records() {
+        if !matches!(env::consts::OS, "linux" | "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let shard = audit_shard(dir.path(), &suites, HEAD.parse().unwrap(), 1).unwrap();
+        assert_eq!(shard.passed, 1);
+        assert_eq!(json!(shard)["engines"], json!(["interp", "jit", "rustc"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_product_covers_every_engine_it_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let cells = cross_product(dir.path(), &suites, HEAD.parse().unwrap()).unwrap();
+        assert_eq!(cells.tests, ["a::b"]);
+        assert_eq!(json!(cells)["engines"], json!(["interp", "jit", "rustc"]));
     }
 }

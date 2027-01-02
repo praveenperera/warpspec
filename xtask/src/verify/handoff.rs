@@ -586,6 +586,13 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
             cargo(&["test", "--locked", "--test", "soundness_audit"]).arg(a.0.clone()),
         ));
     }
+    if !opts.audits.is_empty() {
+        notes.push(
+            "the audits compare with the rustc runner only if WARPSPEC_TEST_RUSTC=1 is set; \
+             without it a test of that runner alone passes with nothing compared"
+                .into(),
+        );
+    }
 
     if let Some(paths) = changes.by_owner.get(&Owner::RootTests)
         && opts.audits.is_empty()
@@ -1322,6 +1329,12 @@ mod tests {
             shown.contains(&"cargo test --locked --test soundness_audit liveness".to_string()),
             "{shown:?}"
         );
+        let names_rustc = |opts: &HandoffOpts| {
+            let notes = plan(&map(), &changes, opts, &INPUTS).notes;
+            notes.iter().any(|n| n.contains("WARPSPEC_TEST_RUSTC=1"))
+        };
+        assert!(names_rustc(&audits));
+        assert!(!names_rustc(&opts()), "no audit ran");
         assert!(
             shown
                 .iter()
