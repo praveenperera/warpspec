@@ -186,10 +186,10 @@ impl<'a> Spec<'a> {
                 unbuilt |= entry.is_err();
                 entry
             })
-        })?;
+        });
         match unbuilt {
             true => unsupported(DeclineRule::LazyValue, UNBUILT),
-            false => Ok(entry),
+            false => entry,
         }
     }
 
