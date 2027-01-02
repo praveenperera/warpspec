@@ -45,17 +45,16 @@
           "distinct": 5,
           "depth": 3
         },
-        "failure": {
-          "properties": [
-            "NoStep"
-          ]
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "0"
           },
           {
             "x": "1"
+          },
+          {
+            "x": "3"
           }
         ],
         "back_to": null,

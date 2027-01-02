@@ -94,54 +94,28 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           }
-        },
-        "trace": [
-          {
-            "n": "11",
-            "x": "0"
-          },
-          {
-            "n": "11",
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
           }
-        },
-        "trace": [
-          {
-            "n": "11",
-            "x": "0"
-          },
-          {
-            "n": "11",
-            "x": "1"
-          }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",
@@ -267,127 +241,27 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [
-            {
-              "n": "10",
-              "x": "0"
-            },
-            {
-              "n": "10",
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [
-            {
-              "n": "10",
-              "x": "0"
-            },
-            {
-              "n": "10",
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [
-            {
-              "n": "10",
-              "x": "0"
-            },
-            {
-              "n": "10",
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "error": {
-              "invariant": null
-            }
-          },
-          "trace": [
-            {
-              "n": "10",
-              "x": "0"
-            },
-            {
-              "n": "10",
-              "x": "1"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

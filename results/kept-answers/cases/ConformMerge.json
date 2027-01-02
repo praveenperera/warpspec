@@ -45,14 +45,10 @@
           "distinct": 3,
           "depth": 2
         },
-        "failure": {
-          "properties": [
-            "NotFromOne"
-          ]
-        },
+        "failure": "deadlock",
         "trace": [
           {
-            "x": "1"
+            "x": "0"
           },
           {
             "x": "2"
@@ -91,50 +87,36 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "NotFromOne"
-          ]
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
         },
-        "trace": [
-          {
-            "x": "1"
-          },
-          {
-            "x": "2"
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "NotFromOne"
+            ]
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "NotFromOne"
-          ]
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
         },
-        "trace": [
-          {
-            "x": "1"
-          },
-          {
-            "x": "2"
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "NotFromOne"
+            ]
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",
@@ -260,103 +242,27 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

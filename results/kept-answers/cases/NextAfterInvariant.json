@@ -41,7 +41,9 @@
           "depth": 2
         },
         "failure": {
-          "invariant": "I"
+          "error": {
+            "invariant": "I"
+          }
         },
         "trace": [
           {

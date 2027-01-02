@@ -79,25 +79,16 @@
       ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Live"
-          ]
-        },
-        "trace": [
-          {
-            "n": "0",
-            "x": "a"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Live"
+            ]
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",
@@ -235,57 +226,15 @@
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "properties": [
-              "Live"
-            ]
-          },
-          "trace": [
-            {
-              "n": "0",
-              "x": "a"
-            }
-          ],
-          "back_to": 1,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "properties": [
-              "Live"
-            ]
-          },
-          "trace": [
-            {
-              "n": "0",
-              "x": "a"
-            }
-          ],
-          "back_to": 1,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

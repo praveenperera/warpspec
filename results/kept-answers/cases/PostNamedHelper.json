@@ -2,7 +2,10 @@
   "case": {
     "id": "PostNamedHelper",
     "spec": "tests/specs/tlc/PostNamedHelper.tla",
-    "cfg": "PostNamedHelper"
+    "cfg": "PostNamedHelper",
+    "flags": {
+      "one_worker": true
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
@@ -124,27 +127,9 @@
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "(\"s:helper\" :> <<17, 17, 17, 17>> @@ \"s:instance\" :> <<2, 2, 2, 2>>)"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {

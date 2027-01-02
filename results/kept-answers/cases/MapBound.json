@@ -49,9 +49,7 @@
           "distinct": 18,
           "depth": 6
         },
-        "failure": {
-          "invariant": "TypeOK"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "s": "(0 :> 0 @@ 1 :> 0)"
@@ -64,6 +62,9 @@
           },
           {
             "s": "(0 :> 3 @@ 1 :> 0)"
+          },
+          {
+            "s": "(0 :> 3)"
           }
         ],
         "back_to": null,

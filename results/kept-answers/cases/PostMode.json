@@ -2,7 +2,10 @@
   "case": {
     "id": "PostMode",
     "spec": "tests/specs/tlc/PostMode.tla",
-    "cfg": "PostMode"
+    "cfg": "PostMode",
+    "flags": {
+      "one_worker": true
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
@@ -120,27 +123,9 @@
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 10,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "postcondition": "After"
-          },
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {

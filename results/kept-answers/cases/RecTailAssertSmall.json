@@ -88,50 +88,36 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 76,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": "Inv"
-          }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
         },
-        "trace": [
-          {
-            "parent": "<<1, 2>>"
-          },
-          {
-            "parent": "<<2, 2>>"
+        {
+          "exit": 76,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 76,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": "Inv"
-          }
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
         },
-        "trace": [
-          {
-            "parent": "<<1, 2>>"
-          },
-          {
-            "parent": "<<2, 2>>"
+        {
+          "exit": 76,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",
@@ -323,53 +309,15 @@
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "parent": "<<1, 2>>"
-            },
-            {
-              "parent": "<<1, 1>>"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 11,
-          "counts": null,
-          "failure": "deadlock",
-          "trace": [
-            {
-              "parent": "<<1, 2>>"
-            },
-            {
-              "parent": "<<1, 1>>"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

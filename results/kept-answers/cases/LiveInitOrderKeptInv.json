@@ -33,11 +33,13 @@
         "exit": 13,
         "counts": null,
         "failure": {
-          "invariant": "NotZero"
+          "properties": [
+            "NotOne"
+          ]
         },
         "trace": [
           {
-            "x": "0"
+            "x": "1"
           }
         ],
         "back_to": null,

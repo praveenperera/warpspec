@@ -65,9 +65,7 @@
           "distinct": 22,
           "depth": 7
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "history": "<<>>",
@@ -93,9 +91,30 @@
           {
             "history": "<<0, 1, 2>>",
             "label": "\"say \\\"hi\\\"\"",
-            "next": "3",
+            "next": "2",
             "pc": "\"busy\"",
             "total": "3"
+          },
+          {
+            "history": "<<0, 1, 2>>",
+            "label": "\"say \\\"hi\\\"\"",
+            "next": "1",
+            "pc": "\"idle\"",
+            "total": "2"
+          },
+          {
+            "history": "<<0, 1, 2>>",
+            "label": "\"say \\\"hi\\\"\"",
+            "next": "0",
+            "pc": "\"idle\"",
+            "total": "1"
+          },
+          {
+            "history": "<<0, 1, 2>>",
+            "label": "\"say \\\"hi\\\"\"",
+            "next": "0",
+            "pc": "\"idle\"",
+            "total": "0"
           }
         ],
         "back_to": null,
@@ -148,6 +167,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     },
@@ -156,6 +181,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     }
@@ -463,101 +494,15 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "history": "<<>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "1",
-              "pc": "\"start\"",
-              "total": "0"
-            },
-            {
-              "history": "<<0>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "2",
-              "pc": "\"busy\"",
-              "total": "1"
-            },
-            {
-              "history": "<<0, 1>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "3",
-              "pc": "\"busy\"",
-              "total": "2"
-            },
-            {
-              "history": "<<0, 1, 2>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "3",
-              "pc": "\"busy\"",
-              "total": "3"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "history": "<<>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "1",
-              "pc": "\"start\"",
-              "total": "0"
-            },
-            {
-              "history": "<<0>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "2",
-              "pc": "\"busy\"",
-              "total": "1"
-            },
-            {
-              "history": "<<0, 1>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "3",
-              "pc": "\"busy\"",
-              "total": "2"
-            },
-            {
-              "history": "<<0, 1, 2>>",
-              "label": "\"say \\\"hi\\\"\"",
-              "next": "3",
-              "pc": "\"busy\"",
-              "total": "3"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {

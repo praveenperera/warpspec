@@ -53,9 +53,7 @@
           "distinct": 22,
           "depth": 7
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "canDrop": "FALSE",
@@ -72,6 +70,18 @@
           {
             "canDrop": "TRUE",
             "count": "3"
+          },
+          {
+            "canDrop": "TRUE",
+            "count": "2"
+          },
+          {
+            "canDrop": "TRUE",
+            "count": "1"
+          },
+          {
+            "canDrop": "FALSE",
+            "count": "0"
           }
         ],
         "back_to": null,
@@ -124,6 +134,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     },
@@ -132,6 +148,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     }
@@ -391,77 +413,15 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "canDrop": "FALSE",
-              "count": "0"
-            },
-            {
-              "canDrop": "TRUE",
-              "count": "1"
-            },
-            {
-              "canDrop": "TRUE",
-              "count": "2"
-            },
-            {
-              "canDrop": "TRUE",
-              "count": "3"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "canDrop": "FALSE",
-              "count": "0"
-            },
-            {
-              "canDrop": "TRUE",
-              "count": "1"
-            },
-            {
-              "canDrop": "TRUE",
-              "count": "2"
-            },
-            {
-              "canDrop": "TRUE",
-              "count": "3"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {

@@ -37,9 +37,7 @@
           "distinct": 10,
           "depth": 2
         },
-        "failure": {
-          "invariant": "InitInv"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "(\"f\" :> \"zz_q\")",

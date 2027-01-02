@@ -52,9 +52,7 @@
           "distinct": 4,
           "depth": 4
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "first": "0",
@@ -70,6 +68,11 @@
             "first": "0",
             "len": "3",
             "x": "2"
+          },
+          {
+            "first": "0",
+            "len": "4",
+            "x": "3"
           }
         ],
         "back_to": null,

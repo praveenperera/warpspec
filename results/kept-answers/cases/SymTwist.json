@@ -83,62 +83,28 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Prop"
-          ]
-        },
-        "trace": [
-          {
-            "phase": "\"start\"",
-            "x": "b"
-          },
-          {
-            "phase": "\"L\"",
-            "x": "b"
-          },
-          {
-            "phase": "\"R\"",
-            "x": "b"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
           }
-        ],
-        "back_to": 2,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": [
-            "Prop"
-          ]
-        },
-        "trace": [
-          {
-            "phase": "\"start\"",
-            "x": "b"
-          },
-          {
-            "phase": "\"L\"",
-            "x": "b"
-          },
-          {
-            "phase": "\"R\"",
-            "x": "b"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
           }
-        ],
-        "back_to": 2,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",
@@ -592,175 +558,27 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "properties": [
-              "Prop"
-            ]
-          },
-          "trace": [
-            {
-              "phase": "\"start\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "b"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "b"
-            }
-          ],
-          "back_to": 2,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "properties": [
-              "Prop"
-            ]
-          },
-          "trace": [
-            {
-              "phase": "\"start\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "b"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "b"
-            }
-          ],
-          "back_to": 2,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "properties": [
-              "Prop"
-            ]
-          },
-          "trace": [
-            {
-              "phase": "\"start\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "b"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "b"
-            }
-          ],
-          "back_to": 2,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 13,
-          "counts": null,
-          "failure": {
-            "properties": [
-              "Prop"
-            ]
-          },
-          "trace": [
-            {
-              "phase": "\"start\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "a"
-            },
-            {
-              "phase": "\"L\"",
-              "x": "b"
-            },
-            {
-              "phase": "\"R\"",
-              "x": "b"
-            }
-          ],
-          "back_to": 2,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

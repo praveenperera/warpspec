@@ -12,13 +12,13 @@
   "tlc": {
     "breadth": {
       "answered": {
-        "exit": 150,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
+        "exit": 0,
+        "counts": {
+          "generated": 38,
+          "distinct": 9,
+          "depth": 6
         },
+        "failure": null,
         "trace": [],
         "back_to": null,
         "prints": [],
@@ -28,13 +28,13 @@
     },
     "continue": {
       "answered": {
-        "exit": 150,
-        "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
+        "exit": 0,
+        "counts": {
+          "generated": 38,
+          "distinct": 9,
+          "depth": 6
         },
+        "failure": null,
         "trace": [],
         "back_to": null,
         "prints": [],
@@ -44,13 +44,9 @@
     },
     "deepening": {
       "answered": {
-        "exit": 150,
+        "exit": 0,
         "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
+        "failure": null,
         "trace": [],
         "back_to": null,
         "prints": [],
@@ -60,13 +56,9 @@
     },
     "simulate": {
       "answered": {
-        "exit": 150,
+        "exit": 0,
         "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
+        "failure": null,
         "trace": [],
         "back_to": null,
         "prints": [],
@@ -76,13 +68,9 @@
     },
     "generate": {
       "answered": {
-        "exit": 150,
+        "exit": 0,
         "counts": null,
-        "failure": {
-          "error": {
-            "invariant": null
-          }
-        },
+        "failure": null,
         "trace": [],
         "back_to": null,
         "prints": [],
@@ -94,69 +82,21 @@
   "baseline": "0.4.0",
   "was": {
     "interp": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 38,
-            "distinct": 9,
-            "depth": 6
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_cold": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 38,
-            "distinct": 9,
-            "depth": 6
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_warm": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 38,
-            "distinct": 9,
-            "depth": 6
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_unprobed": {
@@ -178,25 +118,9 @@
       }
     },
     "auto_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 38,
-            "distinct": 9,
-            "depth": 6
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "jit_fp128": {
@@ -254,27 +178,11 @@
       }
     },
     "auto_continue": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 38,
-            "distinct": 9,
-            "depth": 6
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": {
-            "kind": null,
-            "reason": "the compiled pipeline refused the spec (an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced)"
-          }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced)"
         }
       }
     },
@@ -297,23 +205,11 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": null,
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": {
-            "kind": null,
-            "reason": "the compiled pipeline refused the spec (an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced)"
-          }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced)"
         }
       }
     },

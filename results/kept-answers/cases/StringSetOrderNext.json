@@ -45,9 +45,7 @@
           "distinct": 10,
           "depth": 2
         },
-        "failure": {
-          "invariant": "NextInv"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "(\"f\" :> \"zz_q\")",
@@ -73,11 +71,11 @@
         },
         "trace": [
           {
-            "x": "(\"f\" :> \"aa_q\")",
+            "x": "(\"f\" :> \"zz_q\")",
             "y": "<<>>"
           },
           {
-            "x": "(\"f\" :> \"aa_q\")",
+            "x": "(\"f\" :> \"zz_q\")",
             "y": "<<\"zz_n\", \"zz_n\">>"
           }
         ],
@@ -88,27 +86,14 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "NextInv"
-        },
-        "trace": [
-          {
-            "x": "(\"f\" :> \"aa_q\")",
-            "y": "<<>>"
-          },
-          {
-            "x": "(\"f\" :> \"aa_q\")",
-            "y": "<<\"zz_n\", \"zz_n\">>"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "NextInv"
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "generate": {
       "walks": [
@@ -286,119 +271,27 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "NextInv"
-          },
-          "trace": [
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<>>"
-            },
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<\"zz_n\", \"zz_n\">>"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "NextInv"
-          },
-          "trace": [
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<>>"
-            },
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<\"zz_n\", \"zz_n\">>"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "NextInv"
-          },
-          "trace": [
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<>>"
-            },
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<\"zz_n\", \"zz_n\">>"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "NextInv"
-          },
-          "trace": [
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<>>"
-            },
-            {
-              "x": "(\"f\" :> \"zz_q\")",
-              "y": "<<\"zz_n\", \"zz_n\">>"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {

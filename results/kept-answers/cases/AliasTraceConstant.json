@@ -23,28 +23,28 @@
         },
         "trace": [
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "0",
             "log": "<<>>",
             "pc": "\"start\"",
             "secret": "7"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "1",
             "log": "<<0>>",
             "pc": "\"busy\"",
             "secret": "7"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "2",
             "log": "<<0, 1>>",
             "pc": "\"busy\"",
             "secret": "7"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "3",
             "log": "<<0, 1, 2>>",
             "pc": "\"busy\"",
@@ -65,37 +65,56 @@
           "distinct": 22,
           "depth": 7
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "0",
             "log": "<<>>",
             "pc": "\"start\"",
             "secret": "7"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "1",
             "log": "<<0>>",
             "pc": "\"busy\"",
             "secret": "7"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "2",
             "log": "<<0, 1>>",
             "pc": "\"busy\"",
             "secret": "7"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Constant cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
             "count": "3",
             "log": "<<0, 1, 2>>",
             "pc": "\"busy\"",
             "secret": "7"
+          },
+          {
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
+            "count": "2",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"idle\"",
+            "secret": "6"
+          },
+          {
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
+            "count": "1",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"idle\"",
+            "secret": "5"
+          },
+          {
+            "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
+            "count": "0",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"idle\"",
+            "secret": "4"
           }
         ],
         "back_to": null,
@@ -148,6 +167,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     },
@@ -156,6 +181,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     }
@@ -163,851 +194,99 @@
   "baseline": "0.4.0",
   "was": {
     "interp": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_cold": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_warm": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_unprobed": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "jit_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_compact": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_compact": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_spill": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_spill": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_checkpoint": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_checkpoint": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_recover": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_recover": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 5,
-            "distinct": 5,
-            "depth": 4
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_continue": {
@@ -1215,101 +494,15 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "_ALIASEvalError": "\"The alias Constant cannot be a constant.\"",
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {

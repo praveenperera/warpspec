@@ -102,595 +102,99 @@
   "baseline": "0.4.0",
   "was": {
     "interp": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_cold": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "auto_warm": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_unprobed": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
       }
     },
     "jit_fp128": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_compact": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_compact": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_spill": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_spill": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_checkpoint": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_checkpoint": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_recover": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_recover": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 3,
-            "distinct": 3,
-            "depth": 3
-          },
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_continue": {
@@ -834,135 +338,27 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "0"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "1"
-            },
-            {
-              "_format": "\"%1$s=%2$s (%<s)%n\"",
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

@@ -52,7 +52,11 @@
           "distinct": 2,
           "depth": 2
         },
-        "failure": "deadlock",
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
         "trace": [
           {
             "x": "0"

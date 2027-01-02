@@ -25,9 +25,7 @@
         "depth": 7
       },
       "failure": {
-        "error": {
-          "invariant": null
-        }
+        "postcondition": "Fails"
       },
       "trace": [],
       "back_to": null,
@@ -48,9 +46,7 @@
             "depth": 7
           },
           "failure": {
-            "error": {
-              "invariant": null
-            }
+            "postcondition": "Fails"
           },
           "trace": [],
           "back_to": null,

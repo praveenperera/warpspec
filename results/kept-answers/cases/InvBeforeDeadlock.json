@@ -45,15 +45,10 @@
           "distinct": 3,
           "depth": 2
         },
-        "failure": {
-          "invariant": "Inv"
-        },
+        "failure": "deadlock",
         "trace": [
           {
-            "x": "0"
-          },
-          {
-            "x": "2"
+            "x": "1"
           }
         ],
         "back_to": null,
@@ -85,40 +80,32 @@
       }
     },
     "simulate": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "1"
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [
-          "[Seen |-> 0, Never |-> 0]"
-        ],
-        "registers": []
-      }
+        }
+      ]
     },
     "generate": {
-      "answered": {
-        "exit": 11,
-        "counts": null,
-        "failure": "deadlock",
-        "trace": [
-          {
-            "x": "1"
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [
-          "[Seen |-> 0, Never |-> 0]"
-        ],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

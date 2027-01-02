@@ -160,63 +160,15 @@
       }
     },
     "auto_continue": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "798"
-            }
-          ],
-          "back_to": null,
-          "prints": [
-            "798"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_continue": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": {
-            "generated": 2,
-            "distinct": 1,
-            "depth": 1
-          },
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "798"
-            }
-          ],
-          "back_to": null,
-          "prints": [
-            "798"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_dfid": {

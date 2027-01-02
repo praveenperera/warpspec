@@ -46,9 +46,7 @@
           "distinct": 3,
           "depth": 3
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "0"

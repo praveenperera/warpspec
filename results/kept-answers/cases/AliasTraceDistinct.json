@@ -53,25 +53,35 @@
           "distinct": 22,
           "depth": 7
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "count": "0",
-            "distinct": "5"
+            "distinct": "22"
           },
           {
             "count": "1",
-            "distinct": "5"
+            "distinct": "22"
           },
           {
             "count": "2",
-            "distinct": "5"
+            "distinct": "22"
           },
           {
             "count": "3",
-            "distinct": "5"
+            "distinct": "22"
+          },
+          {
+            "count": "2",
+            "distinct": "22"
+          },
+          {
+            "count": "1",
+            "distinct": "22"
+          },
+          {
+            "count": "0",
+            "distinct": "22"
           }
         ],
         "back_to": null,
@@ -124,6 +134,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     },
@@ -132,6 +148,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     }
@@ -452,50 +474,11 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "count": "0",
-              "log": "<<>>",
-              "pc": "\"start\"",
-              "secret": "7"
-            },
-            {
-              "count": "1",
-              "log": "<<0>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "count": "3",
-              "log": "<<0, 1, 2>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "interp",
-          "fallback": {
-            "kind": null,
-            "reason": "the compiled pipeline refused the spec (ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44))"
-          }
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44))"
         }
       }
     },

@@ -89,27 +89,14 @@
       ]
     },
     "generate": {
-      "answered": {
-        "exit": 13,
-        "counts": null,
-        "failure": {
-          "properties": []
-        },
-        "trace": [
-          {
-            "phase": "\"start\"",
-            "x": "b"
-          },
-          {
-            "phase": "\"loop\"",
-            "x": "a"
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": []
           }
-        ],
-        "back_to": 2,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     }
   },
   "baseline": "0.4.0",

@@ -31,7 +31,7 @@
             "ratio": "6"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "_ALIASEvalError": "\"The second argument of \\\\div is 0.\"",
             "count": "2",
             "log": "<<0, 1>>",
             "pc": "\"busy\"",
@@ -56,9 +56,7 @@
           "distinct": 22,
           "depth": 7
         },
-        "failure": {
-          "invariant": "Small"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "count": "0",
@@ -69,7 +67,7 @@
             "ratio": "6"
           },
           {
-            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "_ALIASEvalError": "\"The second argument of \\\\div is 0.\"",
             "count": "2",
             "log": "<<0, 1>>",
             "pc": "\"busy\"",
@@ -78,6 +76,21 @@
           {
             "count": "3",
             "ratio": "-6"
+          },
+          {
+            "_ALIASEvalError": "\"The second argument of \\\\div is 0.\"",
+            "count": "2",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"idle\"",
+            "secret": "6"
+          },
+          {
+            "count": "1",
+            "ratio": "6"
+          },
+          {
+            "count": "0",
+            "ratio": "3"
           }
         ],
         "back_to": null,
@@ -130,6 +143,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     },
@@ -138,6 +157,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Small"
+          }
         }
       ]
     }
@@ -1017,83 +1042,15 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "count": "0",
-              "ratio": "3"
-            },
-            {
-              "count": "1",
-              "ratio": "6"
-            },
-            {
-              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "count": "3",
-              "ratio": "-6"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Small"
-          },
-          "trace": [
-            {
-              "count": "0",
-              "ratio": "3"
-            },
-            {
-              "count": "1",
-              "ratio": "6"
-            },
-            {
-              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
-              "count": "2",
-              "log": "<<0, 1>>",
-              "pc": "\"busy\"",
-              "secret": "7"
-            },
-            {
-              "count": "3",
-              "ratio": "-6"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {

@@ -44,17 +44,19 @@
           "depth": 2
         },
         "failure": {
-          "invariant": "Second"
+          "properties": [
+            "Eventually"
+          ]
         },
         "trace": [
           {
             "x": "0"
           },
           {
-            "x": "1"
+            "x": "2"
           }
         ],
-        "back_to": null,
+        "back_to": 2,
         "prints": [],
         "trace_prints": [],
         "registers": []

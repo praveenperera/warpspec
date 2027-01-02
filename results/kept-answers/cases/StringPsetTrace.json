@@ -52,9 +52,7 @@
           "distinct": 34,
           "depth": 3
         },
-        "failure": {
-          "invariant": "Inv"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "phase": "0",
@@ -69,7 +67,7 @@
           {
             "phase": "2",
             "s": "{\"sa\", \"sb\", \"sc\", \"se\", \"sf\"}",
-            "x": "{\"se\", \"sf\"}"
+            "x": "{}"
           }
         ],
         "back_to": null,

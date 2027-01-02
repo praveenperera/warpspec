@@ -47,7 +47,9 @@
           "depth": 3
         },
         "failure": {
-          "invariant": "Low"
+          "properties": [
+            "Settles"
+          ]
         },
         "trace": [
           {
@@ -60,7 +62,7 @@
             "x": "2"
           }
         ],
-        "back_to": null,
+        "back_to": 1,
         "prints": [],
         "trace_prints": [],
         "registers": []

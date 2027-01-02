@@ -521,9 +521,7 @@
           "distinct": 3721,
           "depth": 121
         },
-        "failure": {
-          "invariant": "NotFar"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "0",

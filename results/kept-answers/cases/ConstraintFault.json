@@ -92,7 +92,9 @@
         "exit": 255,
         "counts": null,
         "failure": {
-          "possible": "ActionErr"
+          "error": {
+            "invariant": null
+          }
         },
         "trace": [
           {
@@ -112,7 +114,9 @@
         "exit": 255,
         "counts": null,
         "failure": {
-          "possible": "ActionErr"
+          "error": {
+            "invariant": null
+          }
         },
         "trace": [
           {

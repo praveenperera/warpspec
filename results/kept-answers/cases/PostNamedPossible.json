@@ -2,7 +2,10 @@
   "case": {
     "id": "PostNamedPossible",
     "spec": "tests/specs/tlc/PostNamed.tla",
-    "cfg": "PostNamedPossible"
+    "cfg": "PostNamedPossible",
+    "flags": {
+      "one_worker": true
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
@@ -124,27 +127,9 @@
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 0,
-          "counts": {
-            "generated": 2,
-            "distinct": 2,
-            "depth": 2
-          },
-          "failure": null,
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "(\"s:demo\" :> <<17, 17, 17, 17>> @@ \"s:_possible\" :> <<[One |-> 1], [One |-> 0], [One |-> 0], [One |-> 0]>>)"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {

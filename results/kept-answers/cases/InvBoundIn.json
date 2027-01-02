@@ -46,9 +46,7 @@
           "distinct": 4,
           "depth": 4
         },
-        "failure": {
-          "invariant": "Inv"
-        },
+        "failure": "deadlock",
         "trace": [
           {
             "x": "0"
@@ -58,6 +56,9 @@
           },
           {
             "x": "2"
+          },
+          {
+            "x": "3"
           }
         ],
         "back_to": null,

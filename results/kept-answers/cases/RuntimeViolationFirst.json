@@ -48,15 +48,10 @@
           "distinct": 3,
           "depth": 2
         },
-        "failure": {
-          "invariant": "Inv"
-        },
+        "failure": "deadlock",
         "trace": [
           {
-            "x": "0"
-          },
-          {
-            "x": "2"
+            "x": "1"
           }
         ],
         "back_to": null,
@@ -93,6 +88,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
         }
       ]
     },
@@ -101,6 +102,12 @@
         {
           "exit": 11,
           "failure": "deadlock"
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
         }
       ]
     }
@@ -600,119 +607,27 @@
       }
     },
     "auto_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [
-            "<<\"next\", 0>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_simulate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [
-            "<<\"next\", 0>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_generate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [
-            "<<\"next\", 0>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_generate": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "x": "0"
-            },
-            {
-              "x": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [
-            "<<\"next\", 0>>"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     }
   }

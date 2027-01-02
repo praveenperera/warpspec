@@ -2,7 +2,10 @@
   "case": {
     "id": "IniFalsePass",
     "spec": "tests/specs/tlc/IniFalsePass.tla",
-    "cfg": "IniFalsePass"
+    "cfg": "IniFalsePass",
+    "flags": {
+      "one_worker": true
+    }
   },
   "tlc_revision": "faafd1753",
   "inputs": {
@@ -124,29 +127,9 @@
       }
     },
     "jit_table": {
-      "answered": {
-        "answer": {
-          "exit": 10,
-          "counts": {
-            "generated": 4,
-            "distinct": 2,
-            "depth": 1
-          },
-          "failure": {
-            "postcondition": "Show"
-          },
-          "trace": [],
-          "back_to": null,
-          "prints": [
-            "[P |-> 5]"
-          ],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_fp128": {
