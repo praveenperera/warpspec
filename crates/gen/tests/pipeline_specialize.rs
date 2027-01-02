@@ -2865,12 +2865,22 @@ fn effects_and_model_values_run_as_tlc() {
 
 #[test]
 fn forms_tlc_answers_by_representation_decline() {
+    let integer: Vars = |_| vec![(Sort::Int, int(0, 1))];
+    let pair: Vars = |_| {
+        let repr = VarRepr::Seq {
+            max_len: 2,
+            elem: Box::new(int(0, 1)),
+            word_bits: Width::new(1),
+        };
+        vec![(Sort::Seq(Box::new(Sort::Int)), repr)]
+    };
     let cases = [
         // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
         (
             "PrintSet",
             "VARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x",
             "INIT Init\nNEXT Next\n",
+            integer,
             Declined::Identity,
         ),
         // TLC fails (exit 75) applying a function with an integer domain to a model value,
@@ -2879,16 +2889,17 @@ fn forms_tlc_answers_by_representation_decline() {
             "ExModel",
             "CONSTANT mv\nVARIABLE x\nInit == x = [i \\in 1..2 |-> 0]\nNext == x' = [x EXCEPT ![mv] = 1]",
             "CONSTANT mv = mv\nINIT Init\nNEXT Next\n",
+            pair,
             Declined::Identity,
         ),
     ];
-    for (name, body, cfg, declined) in cases {
+    for (name, body, cfg, vars, declined) in cases {
         let spec = format!("---- MODULE {name} ----\nEXTENDS Integers, TLC\n{body}\n====\n");
         let ran = run(
             &format!("pin_{name}"),
             &spec,
             cfg,
-            |_| vec![(Sort::Int, int(0, 1))],
+            vars,
             ModelPurpose::VerdictReady,
         );
         assert_eq!(ran.core, Err(declined), "{name}");
