@@ -237,7 +237,12 @@ impl<'a> Spec<'a> {
     }
 
     /// `made` with its value as demand `d` asks for it
-    fn demanded(&mut self, made: Evaluated, d: Demand, id: Option<ExprId>) -> R<Evaluated> {
+    pub(super) fn demanded(
+        &mut self,
+        made: Evaluated,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         Ok(Evaluated {
             value: self.demand(made.value, d, id)?,
             ..made

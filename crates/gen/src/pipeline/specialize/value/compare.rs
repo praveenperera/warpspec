@@ -56,13 +56,15 @@ impl<'a> Spec<'a> {
         {
             return self.unfold(|s| s.tuple_parts(&def.body, &None, out));
         }
-        if let ExprKind::Local(slot) = &x.kind {
+        // the parts of a name with effects are one value, which TLC computes once
+        if let ExprKind::Local(slot) = &x.kind
+            && !self.effects_of(x, env).any()
+        {
             match lookup(env, *slot) {
                 Some((Bound::Lazy(scoped), _)) => {
                     return self.tuple_parts(scoped.expr, &scoped.env, out);
                 }
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.no_let_effects(def)?;
                     return self.unfold(|s| s.tuple_parts(&def.body, &at, out));
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {}

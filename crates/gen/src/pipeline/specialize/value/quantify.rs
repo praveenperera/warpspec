@@ -135,7 +135,7 @@ impl<'a> Spec<'a> {
         // CHOOSE requests normalized enumeration. Unlike direct assignment it
         // forces a lazy product (or its filtered output) before the first test.
         let domain = if let ExprKind::SetFilter(bind, pred) = &b.set.kind
-            && !self.facts.effects.at(b.set.id()).any()
+            && !self.effects_of(&b.set, env).any()
             && let Some(rows) = self.product_filter(bind, pred, env, st)?
         {
             self.check_listed(rows.len() as u64, id)?;

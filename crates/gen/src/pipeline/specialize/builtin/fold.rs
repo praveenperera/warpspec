@@ -177,7 +177,7 @@ impl<'a> Spec<'a> {
             && (matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck)
                 || matches!(&shape, Sort::Record(_) if sorts::has_dynamic(&sorts::apply(&shape)))
                 || matches!(&shape, Sort::Tuple(parts) if parts.windows(2).any(|p| p[0] != p[1]))
-                || self.facts.effects.at(body.id()).any())
+                || self.effects_under(body, 1, &step.outer).any())
         {
             let mut keys = self.set_members(d, id)?.to_vec();
             if method.reverse() {

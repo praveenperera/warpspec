@@ -427,7 +427,7 @@ impl<'a> Spec<'a> {
             )?;
             // A check after the loop is equivalent only when later tests
             // cannot raise an earlier error or perform an effect.
-            if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
+            if self.b.sites().len() != first_site || self.effects_under(p, 1, env).any() {
                 self.require_fit(plan, id)?;
             } else {
                 self.check_appended(plan, |s| s.set_count(&output, id), id)?;

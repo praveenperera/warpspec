@@ -84,7 +84,7 @@ impl<'a> Spec<'a> {
             let [b] = c.binds else {
                 return unsupported("EXCEPT on a multi-bound lazy function");
             };
-            if self.facts.effects.at(b.set.id()).any() {
+            if self.effects_of(&b.set, &c.env).any() {
                 self.require_effects()?;
                 return unsupported("repeating an effectful lazy domain for EXCEPT");
             }

@@ -180,7 +180,7 @@ impl<'a> Spec<'a> {
             .iter()
             .all(|b| self.form(st, &b.set, env).lists_canonically());
         let Some(statics) = all_static(&sets) else {
-            let counted = exact && sets.len() == 1 && !self.facts.effects.at(body.id()).any();
+            let counted = exact && sets.len() == 1 && !self.effects_under(body, 1, env).any();
             let plan = self.materialization(charge, counted, id)?;
             let first = self.b.sites().len();
             let result = self.collect_set(map, (binds, sets.clone()), body, env, st, id)?;

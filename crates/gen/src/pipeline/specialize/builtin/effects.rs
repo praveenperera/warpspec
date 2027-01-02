@@ -155,11 +155,15 @@ impl<'a> Spec<'a> {
     pub(super) fn effect(&mut self, effect: Effect, mode: Mode) -> R<()> {
         self.require_effects()?;
         self.effect_gate(mode)?;
-        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) && self.loops > 0 {
+        if matches!(self.phase, EffectPhase::Init | EffectPhase::InitCheck) && self.frames.loops > 0
+        {
             return Err(Halt::from(DeclineReason::UnsupportedEffect {
                 op: None,
                 why: "an effect of Init inside a loop over a set known only at run time".into(),
             }));
+        }
+        if matches!(effect, Effect::WriteRegister { .. }) {
+            self.register_writes += 1;
         }
         let site = self.b.effect_site(self.phase);
         self.b.effect(effect, site);

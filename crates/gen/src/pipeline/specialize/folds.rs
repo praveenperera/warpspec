@@ -198,7 +198,7 @@ fn is_scalar(v: &CoreVal) -> bool {
 
 /// The slots `e` reads past the `depth` frames opened around it, as the frames outside them
 /// number them
-fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
+pub(super) fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
     let mut read = |slot: &LocalSlot| {
         if let Some(outside) = slot.depth.checked_sub(depth) {
             let slot = LocalSlot {

@@ -5,6 +5,7 @@ use warpspec_sema::startup::StartupRegister;
 
 use super::super::analysis::ShapeId;
 use super::super::core_ir::{Mark, TempId};
+use super::lazy::NameId;
 use super::outcome::Halt;
 use super::{InitExpansion, R, RegisterValue, Spec, env};
 
@@ -12,6 +13,7 @@ use super::{InitExpansion, R, RegisterValue, Spec, env};
 #[derive(Default)]
 pub(super) struct Changes {
     pub(super) arguments: Vec<env::ArgumentChange>,
+    pub(super) evaluated: Vec<(NameId, Option<u32>)>,
     pub(super) registers: Vec<(StartupRegister, Option<RegisterValue>)>,
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
@@ -22,6 +24,7 @@ pub(super) struct Changes {
 pub(super) struct SpecMark {
     core: Mark,
     outer: Option<usize>,
+    evaluated: usize,
     registers: usize,
     held: usize,
     narrowed: usize,
@@ -112,6 +115,7 @@ impl<'a> Spec<'a> {
         SpecMark {
             core: self.b.mark(),
             outer,
+            evaluated: log.evaluated.len(),
             registers: log.registers.len(),
             held: log.held.len(),
             narrowed: log.narrowed.len(),
@@ -172,6 +176,12 @@ impl<'a> Spec<'a> {
         let log = self.changes.as_mut().expect("active mark");
         for change in log.arguments.drain(mark.outer.unwrap_or(0)..).rev() {
             change.undo();
+        }
+        for (name, previous) in log.evaluated.drain(mark.evaluated..).rev() {
+            match previous {
+                Some(writes) => self.evaluated.insert(name, writes),
+                None => self.evaluated.remove(&name),
+            };
         }
         self.discard_code(mark);
     }

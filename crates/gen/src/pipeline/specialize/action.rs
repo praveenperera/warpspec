@@ -312,7 +312,6 @@ enum MemberOrder {
 // UNCHANGED retains the frames of expressions compared later, so allocate
 // tracked frames here. Assignment targets only need the shared shape walk.
 struct UnchangedHost<'a, 'f> {
-    loops: u32,
     input: &'a CompilerInput<'a>,
     frames: &'f mut FrameAlloc,
     assignment: Assignment,
@@ -353,7 +352,7 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     ) -> Result<Self::Frames, Self::Error> {
         let slots = args
             .iter()
-            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.loops)))
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.frames.loops)))
             .collect();
         Ok(push(self.frames, callee, slots))
     }
@@ -634,7 +633,6 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(arg), at)) => self.argument_action(arg, at, *slot, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.no_let_effects(def)?;
                     self.unfold(|s| s.act(&def.body, &at, k, st))
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
@@ -758,7 +756,6 @@ impl<'a> Spec<'a> {
     ) -> A {
         match lookup(env, slot) {
             Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                self.no_let_effects(def)?;
                 self.unfold(|s| s.act(&def.body, &at, k, st))
             }
             Some((Bound::Let(def), at)) => self.act_call(&Callable::Let(def, at), args, env, k, st),
@@ -1131,10 +1128,13 @@ impl<'a> Spec<'a> {
             return self.act(arg.expr, &arg.env, k, st);
         }
         // the formula requires a Boolean even when the first use accepted any value
-        let Some(result) = at
-            .and_then(|f| f.id())
-            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
-        else {
+        let Some(result) = at.and_then(|f| f.id()).and_then(|frame| {
+            self.cached_local(frame, slot.idx, &st, Demand::Value)
+                .or_else(|| match self.effects_of(arg.expr, &arg.env).any() {
+                    true => self.kept_name((frame, slot.idx), &st),
+                    false => None,
+                })
+        }) else {
             if self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);
             }
@@ -1467,7 +1467,7 @@ impl<'a> Spec<'a> {
             return Ok(ForallDomains::Unordered(domains));
         };
         // only the order of effects shows, and the loop takes its bounds in any other
-        if bind.tuple || !self.facts.effects.at(body.id()).any() {
+        if bind.tuple || !self.effects_under(body, 1, env).any() {
             return Ok(ForallDomains::Unordered(domains));
         }
         match domain {
@@ -1605,9 +1605,12 @@ impl<'a> Spec<'a> {
         } else {
             Order::Next
         };
+        let named = self.effects_of(x, env).any() && !self.facts.effects.at(x.id()).any();
+        if named {
+            return unsupported("an UNCHANGED of a name with effects");
+        }
         let mut parts = Vec::new();
         let mut host = UnchangedHost {
-            loops: self.loops,
             input: self.input,
             frames: &mut self.frames,
             assignment: if st.mode == Mode::Init {

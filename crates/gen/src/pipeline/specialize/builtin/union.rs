@@ -37,7 +37,7 @@ impl<'a> Spec<'a> {
             && let [param] = params.as_slice()
             && !param.tuple
             && matches!(param.set.kind, ExprKind::Local(slot) if slot == domain)
-            && !self.facts.effects.at(def.body.id()).any()
+            && !self.effects_of(&def.body, env).any()
             && self.form(st, &bind.set, env).reduces().is_none()
         {
             let id = Some(a.id());

@@ -752,7 +752,7 @@ impl<'a> Spec<'a> {
                 {
                     Some(self.vector_limit())
                 }
-                ExprKind::Field(..) if !self.facts.effects.at(expr.id()).any() => {
+                ExprKind::Field(..) if !self.effects_of(expr, env).any() => {
                     match self.trial(|s| s.field_entries(expr, env, st)) {
                         Ok(n) => n,
                         Err(h @ Halt::Halted(_)) => return Err(h),

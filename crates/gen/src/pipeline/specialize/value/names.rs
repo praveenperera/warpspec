@@ -150,7 +150,7 @@ impl<'a> Spec<'a> {
         let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
             EnabledState::Stored => return self.enabled(a, None, env),
             EnabledState::ActionSource => {
-                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() {
+                if self.intermediate.is_none() && !self.effects_of(a, env).any() {
                     return self.enabled(a, None, env);
                 }
                 "an ENABLED outside a predicate over a stored state"
@@ -215,6 +215,19 @@ impl<'a> Spec<'a> {
         {
             arg.read(self, st)?;
         }
+        let effects = self.effects_bound(&b, &at);
+        if effects.any()
+            && let Some(frame) = &at
+        {
+            let scoped = match &b {
+                Bound::Lazy(arg) => (arg.expr, &arg.env),
+                Bound::Let(def) if def.params.is_empty() => (&def.body, &at),
+                Bound::Let(_) | Bound::Op(_) | Bound::Val(_) => {
+                    return unsupported("an operator used as a value");
+                }
+            };
+            return self.effectful_name((frame, slot.idx), scoped, effects, st, d);
+        }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
             _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
@@ -231,7 +244,6 @@ impl<'a> Spec<'a> {
             Bound::Val(_) => unreachable!("handled above"),
             Bound::Lazy(scoped) => s.evaluated(scoped.expr, &scoped.env, st, d),
             Bound::Let(def) if def.params.is_empty() => {
-                s.no_let_effects(def)?;
                 s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
             Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
@@ -263,21 +275,6 @@ impl<'a> Spec<'a> {
         Ok(v)
     }
 
-    /// Declines a LET definition with effects: whether TLC runs them at each use or once is
-    /// a matter of how its lazy values cache, which this pass does not follow
-    pub(in crate::pipeline::specialize) fn no_let_effects(
-        &self,
-        def: &'a warpspec_sema::hir::LetDef,
-    ) -> R<()> {
-        if self.facts.effects.at(def.body.id()).any() {
-            return Err(Halt::from(DeclineReason::UnsupportedEffect {
-                op: None,
-                why: format!("the LET definition {} has effects", def.name),
-            }));
-        }
-        Ok(())
-    }
-
     pub(super) fn call_local(
         &mut self,
         slot: LocalSlot,
@@ -290,10 +287,7 @@ impl<'a> Spec<'a> {
             Some((Bound::Let(def), _)) if def.params.is_empty() && args.is_empty() => {
                 self.local(slot, env, st, d)
             }
-            Some((Bound::Let(def), at)) => {
-                self.no_let_effects(def)?;
-                self.call(&Callable::Let(def, at), args, env, st, d)
-            }
+            Some((Bound::Let(def), at)) => self.call(&Callable::Let(def, at), args, env, st, d),
             Some((Bound::Op(c), _)) => self.call(&c, args, env, st, d),
             Some((Bound::Lazy(..) | Bound::Val(_), _)) if args.is_empty() => {
                 self.local(slot, env, st, d)
@@ -348,7 +342,11 @@ impl<'a> Spec<'a> {
     }
 
     /// TLC's error for a variable the state it reads gives no value
-    pub(super) fn undefined(&mut self, v: VarId, site: Option<ExprId>) -> R<CoreVal> {
+    pub(in crate::pipeline::specialize) fn undefined(
+        &mut self,
+        v: VarId,
+        site: Option<ExprId>,
+    ) -> R<CoreVal> {
         self.fail(
             FaultCause::UndefinedIdent,
             format!(
@@ -460,16 +458,7 @@ impl<'a> Spec<'a> {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
             }
-            if self.facts.effects.at(a.id()).any() {
-                return Err(Halt::Decline(crate::pipeline::admission::Decline::path(
-                    TrapReason::Unsupported,
-                    DeclineReason::UnsupportedEffect {
-                        op: None,
-                        why: "an argument with effects, which TLC evaluates at each use".into(),
-                    },
-                )));
-            }
-            out.push(Bound::Lazy(LazyArgument::new(a, env, self.loops)));
+            out.push(Bound::Lazy(LazyArgument::new(a, env, self.frames.loops)));
         }
         Ok(out)
     }

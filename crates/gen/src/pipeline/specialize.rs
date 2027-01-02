@@ -40,6 +40,7 @@ mod expansion;
 mod folds;
 mod guard;
 mod kinds;
+mod lazy;
 mod lexical;
 mod outcome;
 mod product;
@@ -329,6 +330,11 @@ pub(crate) struct Spec<'a> {
     primed_reads: Vec<env::PrimedReads>,
     /// The values names were given in each open scope of the builder
     names: Vec<Vec<env::Named>>,
+    /// The names with effects some path evaluated, each with how many register writes the walk
+    /// had written by then
+    evaluated: HashMap<lazy::NameId, u32>,
+    /// How many register writes the walk has written
+    register_writes: u32,
     /// The recursive definitions being unfolded, innermost last
     levels: Vec<apply::Level>,
     entries: entries::LazyListings,
@@ -353,8 +359,6 @@ pub(crate) struct Spec<'a> {
     order: OperandOrder,
     /// TLC leaves constructors in the target of a function application lazy
     target: FunctionTarget,
-    /// How many run-time loops enclose the current point
-    loops: u32,
     /// Operator calls unfolded around the current point
     depth: u32,
     types: ModelTypes,
@@ -437,6 +441,8 @@ impl<'a> Spec<'a> {
             changes: None,
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
+            evaluated: HashMap::new(),
+            register_writes: 0,
             joined: 0,
             kept_domains: kept_domains(input),
             levels: Vec::new(),
@@ -452,7 +458,6 @@ impl<'a> Spec<'a> {
             branching: HashSet::new(),
             changing: false,
             in_method: false,
-            loops: 0,
             depth: 0,
             unlisted: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
@@ -615,14 +620,14 @@ impl<'a> Spec<'a> {
 
     /// Runs `f` as the body of a loop over members known only at run time
     fn looped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        self.loops += 1;
+        self.frames.loops += 1;
         let r = self.conditional(|s| {
             if let Some(met) = s.collected() {
                 *met = met.or(action::Met::Yes);
             }
             f(s)
         });
-        self.loops -= 1;
+        self.frames.loops -= 1;
         r
     }
 

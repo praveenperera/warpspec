@@ -35,6 +35,30 @@ impl EffectSummary {
         reads_registers || writes_registers || prints || draws || unknown_call
     }
 
+    /// Whether it may read registers or the level, and do nothing else
+    pub const fn only_reads(self) -> bool {
+        let Self {
+            reads_registers: _,
+            writes_registers,
+            prints,
+            draws,
+            unknown_call,
+        } = self;
+        !(writes_registers || prints || draws || unknown_call)
+    }
+
+    /// What evaluating both may do
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            reads_registers: self.reads_registers || other.reads_registers,
+            writes_registers: self.writes_registers || other.writes_registers,
+            prints: self.prints || other.prints,
+            draws: self.draws || other.draws,
+            unknown_call: self.unknown_call || other.unknown_call,
+        }
+    }
+
     fn of(needs: CompilerNeeds) -> Self {
         Self {
             reads_registers: needs.has(CompilerEffect::ReadRegister),

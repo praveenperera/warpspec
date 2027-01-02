@@ -61,11 +61,11 @@ impl<'a> Spec<'a> {
             let source = &union.source;
             let before = &union.before;
             // only reuse a pure source. Replaying an effect would run it twice
-            if self.facts.effects.at(source.expr.id()).any() {
+            if self.effects_of(source.expr, &source.env).any() {
                 return unsupported("enumerating a previously assigned union with effects");
             }
             if let Some(body) = private_union(self.input, source.expr)
-                && !self.facts.effects.at(body.id()).any()
+                && !self.effects_of(body, &None).any()
             {
                 return self.stream(body, &None, before);
             }
@@ -134,7 +134,7 @@ impl<'a> Spec<'a> {
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
             if st.mode == super::super::Mode::Init
-                && !self.facts.effects.at(e.id()).any()
+                && !self.effects_of(e, env).any()
                 && let Some(rows) = self.product_filter(b, p, env, st)?
             {
                 return Ok(Stream::Static(rows));
@@ -144,7 +144,7 @@ impl<'a> Spec<'a> {
             }
             let base = self.stream(&b.set, env, st)?;
             if !matches!(&base, Stream::Static(xs) if xs.is_empty())
-                && self.facts.effects.at(p.id()).any()
+                && self.effects_under(p, 1, env).any()
             {
                 return unsupported("a filter with effects TLC runs as it enumerates a lazy set");
             }
@@ -193,8 +193,7 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<Stream>> {
-        if !self.form(st, inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any()
-        {
+        if !self.form(st, inner, env).lists_canonically() || self.effects_of(inner, env).any() {
             return Ok(None);
         }
         let Some((src, src_env)) = self.unwrap_set_tracked(st, inner, env) else {
@@ -277,7 +276,7 @@ impl<'a> Spec<'a> {
         ) {
             (Some(true) | Some(false), Some(false)) => false,
             (Some(false), Some(true)) => {
-                if self.facts.effects.at(a.id()).any() {
+                if self.effects_of(a, env).any() {
                     return identity(
                         "an assignment from a union whose lazy left operand has effects that \
                          may interleave with enumerating the right operand",

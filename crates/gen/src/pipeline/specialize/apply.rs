@@ -133,13 +133,14 @@ impl<'a> Spec<'a> {
             return self.constructor_at(body, &inner, plan, next);
         }
         if let ExprKind::Local(slot) = &f.kind {
+            if self.effects_of(f, env).any() {
+                return None;
+            }
             let shared = match lookup(env, *slot)? {
                 (Bound::Lazy(scoped), _) => {
                     self.constructor_at(scoped.expr, &scoped.env, None, next)
                 }
-                (Bound::Let(def), at)
-                    if def.params.is_empty() && !self.facts.effects.at(def.body.id()).any() =>
-                {
+                (Bound::Let(def), at) if def.params.is_empty() => {
                     let plan = self.facts.recursion.local(def);
                     self.constructor_at(&def.body, &at, plan, next)
                 }
@@ -154,7 +155,7 @@ impl<'a> Spec<'a> {
         if let ExprKind::Call(op, args) = &f.kind
             && (!args.is_empty()
                 || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
-            && !self.facts.effects.op(*op).any()
+            && !self.effects_of(f, env).any()
         {
             let def = &self.input.program.ops[*op];
             let plan = self.facts.recursion.op(*op);
