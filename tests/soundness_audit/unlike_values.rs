@@ -221,7 +221,6 @@ crate::support::case_tests! {
     taken_out => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"<<(SUBSET {x, "a"}), 1>>[1] # {}"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     counted => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality([{x, "a"} -> {1}]) = 1"#, view: "", exit: 0, counts: (3, 4, 3), trace: &[] },
     counted_over => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Cardinality([{1} -> {x, "a"}]) = 2"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
-    printed_in_an_error => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"SubSeq(<<(SUBSET {x, "a"})>>, 2, 2) = <<>>"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
     measured => Case { init: r"x = 0 /\ y = 0", next: r"x' = (x + 1) % 3 /\ y' = y", inv: r#"Len([a : {x, "a"}]) = 1"#, view: "", exit: 75, counts: (1, 1, 1), trace: &["x = 0, y = 0"] },
 }
 

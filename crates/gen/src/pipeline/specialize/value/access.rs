@@ -715,7 +715,7 @@ impl<'a> Spec<'a> {
                 if f_kind == GraphKeys::Listed && self.has_arena() =>
             {
                 let dom = self.domain(f.clone(), id)?;
-                return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
+                return self.on_arena(ArenaOp::In, [k.clone(), dom], id);
             }
             Sort::Dynamic
                 if matches!(
@@ -726,13 +726,11 @@ impl<'a> Spec<'a> {
                 let dom = self.domain(f.clone(), id)?;
                 return self.on_arena_or_trap(ArenaOp::In, [k.clone(), dom], id);
             }
+            // a number is compared with the keys of every form but a record, which refuses it as
+            // any function on strings does. No empty function has one, and none fails on it
             Sort::Dynamic if ks == Sort::Int && self.has_arena() => {
-                // a history stored whole has no element sort in its register. Check
-                // the handle before using the sequence domain, never a layout hint
-                let len = self.on_arena_or_trap(ArenaOp::TupleLen, [f.clone()], id)?;
-                let positive = self.compare(CoreBinOp::Ge, k.clone(), self.int(1)?, id)?;
-                let within = self.compare(CoreBinOp::Le, k.clone(), len, id)?;
-                return Ok(self.connect(true, positive, within));
+                let dom = self.domain(f.clone(), id)?;
+                return self.on_arena(ArenaOp::In, [k.clone(), dom], id);
             }
             Sort::Dynamic if ks == Sort::Str && self.has_arena() => {
                 // a name is found among the keys of a record and of a function on strings
@@ -748,7 +746,7 @@ impl<'a> Spec<'a> {
                             "an EXCEPT at a name, which the empty function's form decides".into(),
                         )
                     },
-                    |s| s.on_arena_or_trap(ArenaOp::In, [k.clone(), dom.clone()], id),
+                    |s| s.on_arena(ArenaOp::In, [k.clone(), dom.clone()], id),
                 );
             }
             Sort::Function { .. } => false,

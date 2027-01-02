@@ -8,7 +8,7 @@ use warpspec_sema::startup::{
     CompileRequest, EffectGrant, ModelPurpose, PackedModel, StartupIdentity,
 };
 use warpspec_trace::{Layout, Val};
-use warpspec_value::canon::{CanonValue, MadeStrings, Tree};
+use warpspec_value::canon::{CanonValue, CheckedGraph, CheckedSet, MadeStrings, Tree};
 
 use super::admission::LowerError;
 use super::core_ir::Trap;
@@ -269,7 +269,11 @@ pub fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
                 .into_iter()
                 .map(|x| canon(x, tree))
                 .collect::<Result<Vec<_>, _>>()?;
-            tree.set(members).map_err(|e| err(&e))
+            // the model listed them in TLC's order, knowing which one they were written in
+            tree.set(members.clone()).or_else(|_| {
+                let set = CheckedSet::sorted(tree, members).map_err(|e| err(&e))?;
+                set.build().map_err(|e| err(&e))
+            })
         }
         Val::Seq(xs) => {
             let elems = xs
@@ -290,7 +294,10 @@ pub fn canon(v: Val, tree: &Tree) -> Result<CanonValue, String> {
                 .into_iter()
                 .map(|(k, x)| Ok((canon(k, tree)?, canon(x, tree)?)))
                 .collect::<Result<Vec<_>, String>>()?;
-            tree.function(graph).map_err(|e| err(&e))
+            tree.function(graph.clone()).or_else(|_| {
+                let function = CheckedGraph::sorted(tree, graph).map_err(|e| err(&e))?;
+                function.build().map_err(|e| err(&e))
+            })
         }
     }
 }
