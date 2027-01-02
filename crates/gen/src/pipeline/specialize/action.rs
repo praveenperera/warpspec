@@ -64,23 +64,6 @@ fn choose(mut alts: Vec<Action>) -> Action {
     }
 }
 
-/// A replay must have a finite, statically bounded number of intermediate
-/// paths. Count alternatives even when they yield the same assignment.
-fn intermediate_bound(action: &Action) -> Option<usize> {
-    match action {
-        Action::Disabled | Action::Found | Action::Generate(_) => Some(1),
-        Action::Raise(_) => Some(0),
-        Action::Do(_, next) => intermediate_bound(next),
-        Action::If { then, els, .. } => {
-            Some(intermediate_bound(then)?.max(intermediate_bound(els)?))
-        }
-        Action::Choose(alts) => alts
-            .iter()
-            .try_fold(0usize, |n, a| n.checked_add(intermediate_bound(a)?)),
-        Action::ForEach { .. } => None,
-    }
-}
-
 /// The conjuncts a path still has to evaluate, innermost first
 pub(super) enum Cont<'a> {
     /// The successor is generated
@@ -860,10 +843,6 @@ impl<'a> Spec<'a> {
         let mut walks = Vec::new();
         let preflight = self.trial(|s| {
             let collect = first(s, Cont::Collect)?;
-            let bound = intermediate_bound(&collect);
-            if bound.is_none_or(|n| n > MAX_UNROLL) {
-                return too_large("an action's intermediate states", bound, Some(a.id()));
-            }
             Ok(action_raises(&collect) && !one_path(&collect))
         })?;
         if preflight {
