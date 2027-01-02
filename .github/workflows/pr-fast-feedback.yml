@@ -86,7 +86,7 @@ jobs:
           cp target/debug/warpspec xtask/target/debug/xtask bin/
       # a filter applies to every target of one cargo test, so the suites run apart
       - name: Test the sentinel and its completion grades
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.plan.outputs.grader == 'true' }}
         run: |
           set +e
           cargo test --locked --no-fail-fast --manifest-path xtask/Cargo.toml --lib sentinel::

@@ -53,7 +53,8 @@ depends on the policy. See [local audit limits](../xtask/README.md#select-soundn
 
 On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
 answers on one runner. It builds the product and runs the sentinel models only when the change
-can reach them. `ci.yml` runs these tests again and decides the merge.
+can reach them. The tests of the sentinel's grader run only when the change can reach `xtask`, a
+crate it builds from, or the models. `ci.yml` runs the slice's tests again and decides the merge.
 
 ## What CI skips
 
@@ -81,6 +82,7 @@ does not exist.
 | Release archives and packaged install | `build-linux`, `crates-smoke`, `upload-assets` | The change touches the release files, npm packages or manifests | They take about 20 minutes, and `master` checks them before any tag | `release.yml` `build-linux`, `release.yml` `crates-smoke`, `release.yml` `upload-assets`: push to `master` |
 | Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a path the workflow lists | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
 | Sentinel models and their TLC samples | `sentinel` | The change can reach the product, the models or `xtask` | A test, a script or documentation cannot change an answer of the product | `pr-fast-feedback.yml` `slice`: push to `master` |
+| Tests of the sentinel's grader | `sentinel_grader` | The change can reach `xtask`, a crate it builds from, or the models | The grader's tests run on fake checkers, so a change to the product alone cannot fail them | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Generated specs against TLC | `fuzz_diff` | Never | It needs Java and TLC, and new specs each night find more than the same ones per change | `nightly-soundness.yml` `fuzz`: nightly on `master`; `fuzztla-nightly.yml` `diff`: by hand |
 
 These checks run in no workflow. They are known holes, not intentional skips:

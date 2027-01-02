@@ -1732,18 +1732,29 @@ def require_answer(paths: set[str], found: Slice, checks: list[Check]) -> None:
         fail(f"{found.handed[0].reason}, but the plan of ci.yml leaves out some of them")
 
 
-def reaches_product(workspace: Workspace, paths: set[str]) -> bool:
-    """Whether a change can alter what the sentinel models answer, or how they are checked"""
-    def reaches(path: str) -> bool:
+def reaches(workspace: Workspace, paths: set[str], held: Callable[[Claim], bool]) -> bool:
+    """Whether a path feeds the sentinel check, can reach all code, or has a claim that is `held`"""
+    def one(path: str) -> bool:
         match workspace.claim(path):
-            case Claim(linked=linked):
-                return bool(linked)
+            case Claim() as claim:
+                return held(claim)
             case Everything() | Unclaimed():
                 return not path.startswith(("scripts/", ".github/", "docs/"))
             case Untested():
                 return False
 
-    return any(path.startswith(SENTINEL_INPUTS) or reaches(path) for path in paths)
+    return any(path.startswith(SENTINEL_INPUTS) or one(path) for path in paths)
+
+
+def reaches_product(workspace: Workspace, paths: set[str]) -> bool:
+    """Whether a change can alter what the sentinel models answer, or how they are checked"""
+    return reaches(workspace, paths, lambda claim: bool(claim.linked))
+
+
+def reaches_grader(workspace: Workspace, paths: set[str]) -> bool:
+    """Whether a change can alter how xtask grades the sentinel: xtask, what it builds from or reads"""
+    return reaches(workspace, paths, lambda claim: XTASK in claim.linked
+                   or any(target.package == XTASK for target in claim.whole))
 
 
 def changed_since(base: str) -> set[str]:
@@ -1759,8 +1770,11 @@ def slice_plan(base: str | None) -> None:
     paths = changed_since(base) if base else set()
     runs = base is None or changes_rust(paths) or any(
         check.name in TEST_CHECKS for check in slice_checks(paths, sliced(base, paths)))
-    product = base is None or reaches_product(workspace_at(ROOT), paths)
-    print(f"rust={json.dumps(runs or product)}\nproduct={json.dumps(product)}")
+    workspace = workspace_at(ROOT)
+    product = base is None or reaches_product(workspace, paths)
+    grader = base is None or product and reaches_grader(workspace, paths)
+    for name, needed in (("rust", runs or product), ("product", product), ("grader", grader)):
+        print(f"{name}={json.dumps(needed)}")
 
 
 def run_slice(base: str) -> None:

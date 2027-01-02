@@ -88,6 +88,7 @@ ARCHIVES = tuple(Job("release.yml", job) for job in ("build-linux", "upload-asse
 PROOFS = (Job("kani.yml", "verify"), Job("miri.yml", "miri-core"), Job("miri.yml", "miri-tableau"),
           Job("lean.yml", "verify"))
 SENTINEL = Job("pr-fast-feedback.yml", "slice", "sentinel")
+GRADER = Job("pr-fast-feedback.yml", "slice", "sentinel_grader")
 FUZZ = Job("fuzztla-nightly.yml", "diff", "fuzz_diff")
 
 
@@ -136,6 +137,10 @@ SKIPS = (
          "the change can reach the product, the models or `xtask`",
          "a test, a script or documentation cannot change an answer of the product",
          (Run(Trigger.PUSH),)),
+    Skip("Tests of the sentinel's grader", GRADER.__eq__,
+         "the change can reach `xtask`, a crate it builds from, or the models",
+         "the grader's tests run on fake checkers, so a change to the product alone cannot fail them",
+         (Run(Trigger.PUSH),)),
     Skip("Generated specs against TLC", FUZZ.__eq__, "never",
          "it needs Java and TLC, and new specs each night find more than the same ones per change",
          (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "fuzz")), Run(Trigger.HAND))),
@@ -174,7 +179,7 @@ def left_out() -> set[Job]:
     audit = {Job("soundness-audit.yml", "shards", j["name"])
              for j in linux_matrix(soundness_only=True)}
     return (ci_jobs(pr_plan(set(), full_batch=True)) - ci_jobs(least) | audit
-            | {*ARCHIVES, *PROOFS, SENTINEL, FUZZ})
+            | {*ARCHIVES, *PROOFS, SENTINEL, GRADER, FUZZ})
 
 
 def read_workflows() -> dict[str, str]:

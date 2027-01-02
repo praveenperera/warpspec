@@ -191,23 +191,53 @@ class FastLocal(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         ci.script_tests()
 
+    def slice_plan(self, *paths):
+        with patch.object(ci, "changed_since", return_value=set(paths)), \
+                patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            ci.main(["slice-plan", *(["--base", "master"] if paths else [])])
+        return {name for name, value in (line.split("=") for line in out.getvalue().splitlines())
+                if json.loads(value)}
+
     def test_the_slice_job_builds_only_what_the_change_can_alter(self):
-        for path, rust, product in [
-            (None, True, True), ("src/main.rs", True, True), ("crates/gen/src/lib.rs", True, True),
-            ("tests/support/harness.rs", True, True), ("Cargo.lock", True, True),
-            ("specs/sentinel/Live.tla", True, True), ("xtask/src/sentinel.rs", True, True),
-            (".github/workflows/pr-fast-feedback.yml", True, True),
-            ("tests/alias.rs", True, False), ("tests/specs/AliasTrace.tla", True, False),
-            ("README.md", False, False), ("scripts/ci_timings.py", False, False),
-            ("scripts/ci_tests.py", False, False), (".github/workflows/ci.yml", False, False),
-            (".cargo/config.toml", True, True),
+        everything, product = {"rust", "product", "grader"}, {"rust", "product"}
+        for path, needed in [
+            (None, everything), ("src/main.rs", product), ("crates/gen/src/lib.rs", product),
+            ("crates/interp/src/eval/closures.rs", product), ("build.rs", product),
+            ("tests/support/harness.rs", everything), (".cargo/config.toml", everything),
+            ("Cargo.lock", everything), ("Cargo.toml", everything), ("xtask/Cargo.lock", everything),
+            ("specs/sentinel/Live.tla", everything), ("specs/sentinel/manifest.json", everything),
+            ("xtask/src/sentinel.rs", everything), ("xtask/tests/completion_gate.rs", everything),
+            (".github/workflows/pr-fast-feedback.yml", everything),
+            ("tests/alias.rs", {"rust"}), ("tests/specs/AliasTrace.tla", {"rust"}),
+            ("README.md", set()), ("scripts/ci_timings.py", set()),
+            ("scripts/ci_tests.py", set()), (".github/workflows/ci.yml", set()),
         ]:
-            with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
-                    patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
-                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
-                ci.main(["slice-plan", *(["--base", "master"] if path else [])])
-            self.assertEqual(out.getvalue(),
-                             f"rust={json.dumps(rust)}\nproduct={json.dumps(product)}\n")
+            with self.subTest(path):
+                self.assertEqual(self.slice_plan(*([path] if path else [])), needed)
+        # a file the grader's tests read, beside a change that builds the product
+        self.assertEqual(self.slice_plan("src/main.rs", "specs/completion/cases.toml"), everything)
+
+    def test_a_change_to_any_crate_xtask_builds_from_tests_the_grader(self):
+        """The crates come from cargo, which checks the planner's own reading of the manifests"""
+        links = {}
+        for manifest in ("Cargo.toml", "xtask/Cargo.toml"):
+            graph = json.loads(subprocess.run(
+                ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+                 "--manifest-path", manifest],
+                cwd=ci.ROOT, check=True, capture_output=True, text=True).stdout)
+            links |= {Path(p["manifest_path"]).parent: {
+                Path(d["path"]) for d in p["dependencies"]
+                if d.get("path") and d["kind"] != "dev" and not d["optional"]} for p in graph["packages"]}
+        homes, stack = set(), [ci.ROOT / "xtask"]
+        while stack:
+            if (home := stack.pop()) not in homes:
+                homes.add(home)
+                stack += links[home]
+        self.assertGreater(len(homes), 5)
+        for home in homes:
+            with self.subTest(home.name):
+                self.assertIn("grader", self.slice_plan(f"{home.relative_to(ci.ROOT)}/src/lib.rs"))
 
     def test_no_check_runs_a_fixed_test_in_place_of_the_edited_ones(self):
         for path in ("tests/check.rs", "tests/tlc.rs", "crates/gen/src/pipeline/specialize.rs",
