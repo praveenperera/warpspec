@@ -42,8 +42,16 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | Know a key no value of a set can reach | an integer span apart from every possible member of the set is not in it, which ends `IsLexLeq` | `crates/gen/tests/recursion_ends.rs` |
 | Join branches that assign the same variables | the rest of an action is compiled once after branches that assign the same variables | `crates/gen/tests/joined_branches.rs` |
 | Count recursive calls over all their arguments | definitions that call each other are planned together; the depth is counted from the values of every call, not of the first | `crates/gen/tests/recursion_ends.rs`, `tests/check.rs` |
+| Compile the body of a long function once | `[i \in 1..n \|-> e]` whose body computes the same way at every key is one loop over the keys in order; the first key that fails raises TLC's error | `crates/gen/tests/fixed_domains.rs`, `tests/check.rs` `a_function_of_thousands_of_keys_matches_tlc` |
+| Decide an impossible key before its domain | a key no value of the function can have raises the error without building the domain | `crates/gen/tests/recursion_ends.rs` `a_key_out_of_reach_builds_no_domain` |
+| Expect the SDP answers from the JIT again | test only | `tests/check.rs` `interned_corpus_models_check_without_a_rust_toolchain` |
+| Check the recursive and branching models on the JIT | test only: LeastCircularSubstring Small and BufferedRandomAccessFile | `tests/corpus_gap.rs` `recursion_and_branches_compile_within_the_limit` |
 
 `crates/gen/tests/maps.rs`: `MapZSeq` and `MapZSeqTrace` were expected to be refused for possible repeats. They now compile and agree with the interpreter and with TLC (547 / 667 depth 5; exit 12 `Bad`, 277 / 280). The assertion got stricter, from "declines" to "compiles".
+
+# Tests of v0.4.0 without a full replacement (`corpus-budget.tsv`)
+
+- `interned_corpus_models_check_on_cranelift`: restored in `tests/check.rs` `interned_corpus_models_check_without_a_rust_toolchain`. Forced JIT again gives SDP_Attack_Spec's violation of DataAccessSafeLaw with 11 states and SDP_Attack_New_Solution_Spec's 2,881 / 6,826 / 21 with `--int-bits 16`. Both pass `--seq-words`, which v0.4.0 did not need.
 
 # What multiplies the work
 
@@ -57,7 +65,7 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 - SDP_Attack_Spec: with `--seq-words 4`, TLC's exit 12, DataAccessSafeLaw, 526 / 1,103. 3.3 s and 247 MB: 0.38 of the time, 0.29 of the memory.
 - Without that option both stop with `encoding_overflow`: the guessed room for a sequence is too small. The retry that widens it is "Search again with a wider layout on overflow" on `cloud/jit-representation`. Both models need the two branches together; I did not copy the retry.
 - LeastCircularSubstring Small: TLC's 8,554 / 8,681. 0.17 s and 42 MB.
-- BufferedRandomAccessFile: TLC's 3,316 / 128,581. 10 to 12 s and 285 MB.
+- BufferedRandomAccessFile: TLC's 3,316 / 128,581. 9.6 s and 261 MB. It needs 228,285 of the 250,000 units, so it has little slack.
 - RecDataWalk 36 / 469, RecTreeSplit 27 / 38, RecFaultOrder exit 14 with 2 / 2: as TLC and v0.4.0.
 - DeepRecursion: still stops ("operator calls nest past 256 levels"). Its calls have constant arguments of 300 and 500; the cause is the nesting limit, not a missing bound, so the rules above do not reach it. Still a loss against v0.4.0.
 - AnomaliesCosmosDB: no longer stops on the budget. It now stops in 2.9 s with "a Java operand with an unresolved evaluation order" (v0.4.0 stopped too).
@@ -68,10 +76,11 @@ These times are of a build without LTO. The final table uses the release profile
 
 # Open
 
-- A function with a fixed domain of thousands of keys (the later case): not started.
+- Functions with a fixed domain: 1,500, 2,000 and 4,096 keys `1..n` give TLC's answer in under 0.1 s, also with `--compact 1024` (v0.4.0: 1.8, 3.1 and 17.6 s). Stored functions over another domain of more than 64 keys, such as `0..N`, need the presence words of `cloud/jit-representation` first ("a function over more than 64 values of one kind"); the loop does not cover them.
+- `Append` to a stored sequence of 64 or more entries stops with `encoding_overflow` on forced JIT. TLC and v0.4.0 answer. It stopped before this work too. The room of a computed sequence belongs to `cloud/jit-representation`.
+- When the retry of `cloud/jit-representation` is merged, `interned_corpus_models_check_without_a_rust_toolchain` can drop its two `--seq-words` and expect `jit` instead of `interp` for the automatic choice.
 - `either` or `IF` where only some branches assign a variable: a later `y' = e` is taken as a test when its range is computed, so the range is too narrow and forced JIT stops with `encoding_overflow`. TLC and v0.4.0 answer `(IF c % 2 = 0 THEN x' = 1 /\ y' = 2 ELSE x' = 3) /\ y' = c + 2`. The branch stopped here before my work too. No wrong answer. Owner: `analysis/infer/step.rs`.
-- `interned_corpus_models_check_on_cranelift` of v0.4.0 (`corpus-budget.tsv`): SlidingPuzzles is checked on forced JIT in `tests/check.rs`; the two SDP models are still to be restored.
-- Final formatting, clippy, root suites, architecture checks and the release-profile comparison have not been run on the current commit.
+- Final checks and the release-profile comparison have not been run on the current commit.
 
 # Not mine, seen on the way
 
