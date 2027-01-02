@@ -521,7 +521,7 @@ unless `--allow-new` is given.
 
 ```bash
 cargo xtask audit-shards 1/18 2/18 --workers 4
-cargo xtask audit-shards --all --test-timeout-secs 300 --json-out audit.json
+cargo xtask audit-shards --all --json-out audit.json
 ```
 
 The runner builds the test executable once. To reuse a build from the same
@@ -536,7 +536,8 @@ The worker count defaults to the number of available CPUs and cannot exceed
 or when memory is limited. Allow extra time for the first model builds on
 large machines. This run does not verify GPU toolchains in your usual home.
 
-Each test has 300 seconds by default. A timeout stops its process group.
+Each test has one hour by default: with rustc the slowest took 49 minutes on a hosted
+runner. Change it with `--test-timeout-secs`. A timeout stops its process group.
 An empty shard, ignored test, incorrect test count, timeout or test failure
 makes the command fail. The JSON contains `shards` for diagnostics. Only builds
 from a known, clean Git checkout on Linux or macOS without `--bin` include `soundness_audit`
