@@ -134,9 +134,9 @@ impl<'p> Machine<'p> {
         };
         // `Tool` gives the operand TLC returns as it is the source of the union
         if is_empty_reducible(&a) {
-            self.returned_operand(&args[1], &b, env, cx);
+            self.returned_operand(&args[1], &b);
         } else if !is_reducible(&a) && is_empty_reducible(&b) {
-            self.returned_operand(&args[0], &a, env, cx);
+            self.returned_operand(&args[0], &a);
         }
         let budget = self.budget();
         // the standard implementation owns lazy dispatch and the written order of set

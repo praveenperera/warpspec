@@ -207,12 +207,10 @@ impl<'p> Machine<'p> {
             FunctionTarget::Reduce
         };
         match self.eval_lazy_mode(e, env, cx, mode)? {
-            Callable::Lambda {
-                binds, sets, env, ..
-            } => {
+            Callable::Lambda { binds, sets, .. } => {
                 if sets.len() == 1 {
                     let set = sets.into_iter().next().expect("one bound");
-                    self.returned_operand(&binds[0].set, &set, &env, cx);
+                    self.returned_operand(&binds[0].set, &set);
                     Ok(set)
                 } else {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
@@ -712,7 +710,7 @@ impl<'p> Machine<'p> {
                 ValueSource::Unsourced | ValueSource::Parts | ValueSource::Unknown,
                 built @ ValueSource::Built(_),
             ) => built,
-            (_, built) if self.adopted(v) => match self.makes_anew(e, env, cx) {
+            (_, built) if self.adopted(v) => match self.makes_anew(e) {
                 true => built,
                 false => ValueSource::Unknown,
             },
@@ -769,22 +767,30 @@ impl<'p> Machine<'p> {
 
     /// Notes that TLC returns `v`, the value of `e`, as the result of an operator it gives a
     /// source, a `\cup` with an empty set or a `DOMAIN`, unless nothing else can reach it
-    pub(crate) fn returned_operand(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) {
-        if self.in_diagnostic() && !self.makes_anew(e, env, cx) {
+    pub(crate) fn returned_operand(&self, e: &Expr, v: &Value) {
+        if self.in_diagnostic() && !self.makes_anew(e) {
             self.adopt(v);
         }
     }
 
-    /// Whether `e` makes the value it evaluates to in `env` and `cx` anew, so nothing else
-    /// shares it
-    fn makes_anew(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> bool {
-        self.origin(e, env, cx).is_ok_and(|at| match &at.e.kind {
+    /// Whether each evaluation of `e` makes its value anew, so nothing else shares it. TLC
+    /// keeps the value of a bound name, an argument and a `LET` definition
+    fn makes_anew(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Label(inner) => self.makes_anew(inner),
+            ExprKind::Call(id, args) if args.is_empty() => {
+                let op = &self.prog.hir.ops[*id];
+                op.params.is_empty()
+                    && !op.rec_fn
+                    && !self.may_keep(*id)
+                    && self.makes_anew(&op.body)
+            }
             // these may return an operand itself
             ExprKind::Builtin(BuiltinId::Union | BuiltinId::Domain, _) => false,
             ExprKind::FuncCons(..)
             | ExprKind::Builtin(BuiltinId::ColonGt | BuiltinId::Range, _) => true,
-            _ => builds_with_source(at.e),
-        })
+            _ => builds_with_source(e),
+        }
     }
 
     /// The source an error comparing two operands leaves through. TLC compares through the left

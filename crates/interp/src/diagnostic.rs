@@ -304,7 +304,7 @@ pub(crate) struct CallStack {
     gone_on: RefCell<Option<GoneOn>>,
     /// Values other expressions share that `\cup` with an empty set returned as its result in
     /// this pass, which gave each a source
-    adopted: RefCell<Vec<Value>>,
+    adopted: RefCell<HashSet<Value>>,
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
@@ -316,7 +316,7 @@ pub(crate) fn is_scalar(v: &Value) -> bool {
 }
 
 /// Whether TLC holds `v` as a function it built (`FcnRcdValue`), the one value with parts that
-/// its evaluator never gives a source
+/// its evaluator gives no source as it builds it ([`Machine::adopt`] owns the exception)
 pub(crate) fn is_built_function(v: &Value) -> bool {
     match v {
         Value::Fun(..) => true,
@@ -333,7 +333,7 @@ pub(crate) fn is_built_function(v: &Value) -> bool {
 }
 
 /// Whether neither `v` nor any part of it can hold a source: TLC's evaluator gives one to the
-/// tuples, records and sets it builds, but a function it builds never keeps one
+/// tuples, records and sets it builds, and none to a function
 fn holds_no_source(v: &Value) -> bool {
     is_scalar(v) || is_built_function(v) && parts_hold_no_source(v)
 }
@@ -425,6 +425,7 @@ impl Machine<'_> {
         self.calls.pass.set(None);
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
+        self.calls.adopted.borrow_mut().clear();
         self.calls.failure.take().map(|f| f.diagnostic)
     }
 
@@ -915,15 +916,16 @@ impl Machine<'_> {
     /// Notes that the result of an operator TLC gives a source is `v` itself, a value other
     /// expressions share, which holds that source from here on
     pub(crate) fn adopt(&self, v: &Value) {
-        if self.in_diagnostic() && !self.untraced() && !self.adopted(v) {
-            self.calls.adopted.borrow_mut().push(v.clone());
+        if self.in_diagnostic() && !self.untraced() {
+            self.calls.adopted.borrow_mut().insert(v.clone());
         }
     }
 
     /// Whether `v` may be a value that holds the source of an operator that returned it
     /// ([`Self::adopt`]), which an equal value is not told apart from
     pub(crate) fn adopted(&self, v: &Value) -> bool {
-        self.calls.adopted.borrow().contains(v)
+        let adopted = self.calls.adopted.borrow();
+        !adopted.is_empty() && adopted.contains(v)
     }
 
     /// The source of `v` as far as the value alone tells: no evaluator gives one to a scalar, to
