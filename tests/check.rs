@@ -124,8 +124,8 @@ fn fan_fill_spill_to_files_keeps_tlc_counts() {
 /// about 200 MiB past the plain search's peak
 #[test]
 fn a_wide_frontier_spills_within_a_byte_budget() {
-    // thirteen functions whose entries all vary and need 31 bits, beside WideFan's one of 1,024
-    // keys, whose small entries take 2 KiB
+    // thirteen functions whose entries all vary and need 31 bits. Of WideFan's function of 1,024
+    // keys only the entry that varies is stored
     let vars: Vec<String> = (1..=13).map(|v| format!("v{v}")).collect();
     let init: String = vars
         .iter()
@@ -187,7 +187,7 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
         "--spill-ram",
         "64K",
     ];
-    for (spec, bytes) in [(spec, 3 << 10), ("tests/specs/WideFan.tla", 2 << 10)] {
+    for (spec, bytes) in [(spec, 3 << 10), ("tests/specs/WideFan.tla", 8)] {
         let (_, plain) = check(spec, bytes, &[]);
         let (spilled, peak) = check(spec, bytes, &spilling);
         let index = &spilled["runner"]["index"];
