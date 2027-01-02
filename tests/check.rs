@@ -9357,13 +9357,57 @@ fn interned_action_exists_follows_tlc() {
     assert_eq!(counts(&v), (49, 80, 8), "{v}");
 }
 
+/// TLC asks whether what a bound ranges over is a set before it takes a member, and no compiled
+/// backend may take an integer for an empty one or for a value without room
+#[test]
+fn a_bound_over_no_set_fails_as_in_tlc() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (i, inv) in [
+        "\\E q \\in m[1] : q = 1",
+        "\\A q \\in m[1] : q < 3",
+        "~ \\E k \\in {}, q \\in m[1] : q = 1",
+        "~ \\E q \\in m[1], k \\in {} : q = 1",
+        "(CHOOSE q \\in m[1] : q >= 1) = 1",
+        "{q \\in m[1] : q > 5} = {}",
+        "{q + 1 : q \\in m[1]} # {}",
+        "m[1] \\subseteq {1, 2}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let spec = tmp.path().join(format!("NoSet{i}.tla"));
+        let body = format!(
+            "---- MODULE NoSet{i} ----\nEXTENDS Integers, Sequences\nVARIABLES m, n\n\
+             Init == m = <<{{1}}, TRUE>> /\\ n = 0\n\
+             Next == n < 2 /\\ n' = n + 1\n\
+             \x20       /\\ m' = IF n = 1 THEN <<7, TRUE, 0>> ELSE <<{{1, 2}}, FALSE>>\n\
+             Inv == {inv}\n====\n"
+        );
+        std::fs::write(&spec, body).unwrap();
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        for backend in ["jit", "interp"] {
+            let path = spec.to_str().unwrap();
+            let out = run(&["check", path, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(76), "{inv} {backend}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{inv} {backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().unwrap().len(),
+                3,
+                "{inv} {backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Regression tests for soundness edge cases in interned `\E` loops and sparse-bitset unions:
 /// an empty later bound does not hide a non-set earlier bound (`InternActionBadDom` and
 /// `InternActionBadDomTup`), an earlier member's invariant violation is reported before a
 /// later member's guard error (`InternActionEarlyInv`), a packed record EXCEPT with an
 /// arena-held key succeeds for strings (`InternActionRecKeyGood`) and stops with TLC's exit
 /// 75 for an untyped model value (`InternActionRecKey`), a compiled search asked for by name
-/// stopping where its layout has no room for the bad value, and neither an invariant union nor a
+/// stopping where its layout has no room for that value, and neither an invariant union nor a
 /// set difference dropping out-of-universe members falsely overflows against a wide bitset
 /// variable's universe (`SparseBitsetTransientUnion` and `SparseTupleTransientUnion`)
 #[test]
@@ -9386,12 +9430,6 @@ fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
                 "--json",
             ]);
             let v = json(&out);
-            // the compiled layout of BadDom's `msgs` has no room for the integer
-            if backend != "auto" && cfg.ends_with("BadDom.cfg") {
-                let why = ("encoding_overflow", "a value left the");
-                assert_stopped(&format!("{cfg} {backend}"), &out, &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
             assert_eq!(
                 v["error"]["kind"], "next_evaluation",

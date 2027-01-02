@@ -47,7 +47,7 @@ use crate::pipeline::analysis::{
     unwrap_set,
 };
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
+    ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
 };
 use crate::pipeline::types::DeclineReason;
 
@@ -220,7 +220,11 @@ impl<'a> Spec<'a> {
                 Ok(v)
             }
             CoreVal::Dynamic(_, Sort::Set(_)) => Ok(v),
-            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => Ok(v),
+            // only the run tells whether it is a set, and TLC asks before it takes a member
+            CoreVal::Dynamic(_, Sort::Dynamic) if self.has_arena() => {
+                self.on_arena(ArenaOp::SetSize, [v.clone()], id)?;
+                Ok(v)
+            }
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 unsupported("a bound whose domain's shape varies across states")
             }
