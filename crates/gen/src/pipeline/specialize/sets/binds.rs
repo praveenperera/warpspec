@@ -6,7 +6,7 @@ use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
 use super::super::value::Demand;
-use super::super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_int};
+use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -53,12 +53,24 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
-        self.sets_of(binds, env, st, self.raising, id)
+        self.binds_tuples(st, binds, env)?;
+        let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
+        for b in binds {
+            let s = match self.shared_set(b, &sets) {
+                Some(prev) => prev,
+                None => {
+                    let v = self.bound_value(b, env, st, Demand::Listed)?;
+                    self.enumerable(v, id)?
+                }
+            };
+            sets.push(s);
+        }
+        Ok(sets)
     }
 
-    /// [`Self::bind_sets`] of a function constructor. TLC keeps a function over what is no set
-    /// unbuilt, and asks for the members only once something reads it. Where `listed` does not
-    /// say that is next, such a domain stops the run instead
+    /// The domains of a function constructor. TLC evaluates them all, and asks for their
+    /// members only once something reads the function. Where `listed` does not say that is
+    /// next, a domain that is no set stops the run instead
     pub(in crate::pipeline::specialize) fn constructor_sets(
         &mut self,
         binds: &'a [Bind],
@@ -67,37 +79,56 @@ impl<'a> Spec<'a> {
         listed: bool,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
+        let demand = match listed {
+            true => Demand::Listed,
+            false => Demand::Value,
+        };
+        let sets = self.evaluated_sets(binds, env, st, demand)?;
         let raising = match listed {
             true => self.raising,
             false => self.raising.entry(),
         };
-        self.sets_of(binds, env, st, raising, id)
+        self.raising(raising, |s| s.all_enumerable(sets, id))
     }
 
-    fn sets_of(
+    /// Each bound's domain, evaluated once in source order
+    pub(in crate::pipeline::specialize) fn evaluated_sets(
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
         st: &St,
-        raising: Raising,
-        id: Option<ExprId>,
+        demand: Demand,
     ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
         for b in binds {
-            let s = match sets.last() {
-                Some(prev) if b.shares_set => prev.clone(),
-                Some(_) | None => {
-                    let v = match self.kept_domains.get(&b.set.id()) {
-                        Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value_by(&b.set, env, st, Demand::Listed)?,
-                    };
-                    self.raising(raising, |s| s.enumerable(v, id))?
-                }
+            let s = match self.shared_set(b, &sets) {
+                Some(prev) => prev,
+                None => self.bound_value(b, env, st, demand)?,
             };
             sets.push(s);
         }
         Ok(sets)
+    }
+
+    pub(in crate::pipeline::specialize) fn all_enumerable(
+        &mut self,
+        sets: Vec<CoreVal>,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        sets.into_iter().map(|v| self.enumerable(v, id)).collect()
+    }
+
+    /// The domain `b` shares with the bound before it, whose domain is the last of `sets`
+    fn shared_set(&self, b: &Bind, sets: &[CoreVal]) -> Option<CoreVal> {
+        sets.last().filter(|_| b.shares_set).cloned()
+    }
+
+    fn bound_value(&mut self, b: &'a Bind, env: &Env<'a>, st: &St, demand: Demand) -> R<CoreVal> {
+        match self.kept_domains.get(&b.set.id()) {
+            Some(kept) => Ok(CoreVal::Static(kept.clone())),
+            None => self.value_by(&b.set, env, st, demand),
+        }
     }
 
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,

@@ -111,6 +111,14 @@ impl<'a, F> SetForm<'a, F> {
         }
     }
 
+    /// The form under any source TLC attached to it
+    pub(crate) fn unsourced(&self) -> &Self {
+        match self {
+            Self::Sourced(inner) => inner.unsourced(),
+            form => form,
+        }
+    }
+
     /// The expression this is the powerset of the value of
     pub(crate) fn power_base(self) -> Option<(&'a Expr, F)> {
         match self {

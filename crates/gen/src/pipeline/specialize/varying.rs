@@ -252,6 +252,25 @@ impl Spec<'_> {
         self.on_arena(ArenaOp::Power, [v], id)
     }
 
+    /// Whether `x` can be a model value in some state
+    pub(super) fn may_be_model(&self, x: &CoreVal) -> bool {
+        let none = (self.models.as_ref().and_then(super::members)).is_some_and(|m| m.is_empty());
+        match sorts::of(x) {
+            Sort::Model => true,
+            Sort::Dynamic | Sort::Symbol => !none,
+            Sort::Bottom
+            | Sort::Bool
+            | Sort::Int
+            | Sort::Str
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. } => false,
+        }
+    }
+
     /// Whether the value `x` held whole is a model value, which TLC finds in no set of
     /// integers, functions, tuples or records. One that may be typed stops the check: TLC
     /// fails to compare it

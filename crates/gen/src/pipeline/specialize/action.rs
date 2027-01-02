@@ -672,7 +672,10 @@ impl<'a> Spec<'a> {
     ) -> A {
         match self.target(lhs, env, &st)? {
             Some(v) if st.primed[v.index()].is_none() => {
-                let x = self.value(rhs, env, &st)?;
+                let outer = std::mem::replace(&mut self.assigned, true);
+                let x = self.value(rhs, env, &st);
+                self.assigned = outer;
+                let x = x?;
                 let binding = self.binding(Given::Value, rhs, env, &st);
                 self.assign(v, x, &binding, k, st)
             }

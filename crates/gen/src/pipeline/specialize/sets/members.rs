@@ -7,7 +7,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
 use super::super::operand::Reads;
-use super::super::value::mixed;
+use super::super::value::{Demand, mixed, raises_nothing};
 use super::super::varying::varies;
 use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
@@ -17,7 +17,7 @@ use super::SetVal;
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
-use crate::pipeline::analysis::{FuncKind, Shape};
+use crate::pipeline::analysis::{FuncKind, SetForm, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan,
     SetSource, Sort, Stmt,
@@ -36,7 +36,11 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let left_val = self.value(left, env, st)?;
+        let listed = match raises_nothing(right, st) {
+            true => Demand::Listed,
+            false => Demand::Value,
+        };
+        let left_val = self.value_by(left, env, st, listed)?;
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, env, st)?;
@@ -234,8 +238,28 @@ impl<'a> Spec<'a> {
             }
             return Ok(found);
         }
+        // a product asks its parts nothing for what is no tuple of as many components, and
+        // evaluates them all first
+        let asked = if let SetForm::Product(parts) = form.unsourced() {
+            let fits = match &xv {
+                CoreVal::Static(c) => {
+                    matches!(c.node(), Node::Seq(xs) if xs.len() == parts.len())
+                }
+                CoreVal::Dynamic(_, sort) => {
+                    matches!(sort, Sort::Tuple(xs) if xs.len() == parts.len())
+                }
+            };
+            let settled = |part: &SetForm<'a, Env<'a>>| matches!(part, SetForm::Value { expr, .. } if raises_nothing(expr, st));
+            fits && parts.iter().skip(1).all(settled)
+        } else {
+            true
+        };
+        let demand = match asked {
+            true => Demand::Tested,
+            false => Demand::Value,
+        };
         let known = !form.tests_subsets() || self.computed_val(st, x, env, &xv);
-        let sv = self.form_val(form, st)?;
+        let sv = self.form_val_by(form, demand, st)?;
         let unlisted = self.may_be_unlisted(st, x, env, &xv);
         let outer = std::mem::replace(&mut self.unlisted, unlisted);
         let r = self.order_free(known, id, |s| s.member(xv, &sv, x_kind, st, id));

@@ -60,6 +60,25 @@ fn agrees_by_default(case: Case) {
     });
 }
 
+/// Requires it of the interpreter and the default backend. The JIT may refuse the case, but never
+/// claims an error that TLC does not raise, which would stop the default too
+fn agrees_or_refuses(case: Case) {
+    agrees_on(case, |dir, tla, cfg, assert_case| {
+        for backend in ["interp", AUTO_COLD] {
+            let (spec, conf) = write_spec(dir, "M", tla, cfg);
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_case(backend, code, &v);
+        }
+        for (at, (code, v)) in check_modes(tla, cfg, &[], "jit") {
+            if v["result"] == "stopped" {
+                assert_ne!(v["error"]["reason"], "fault", "jit {at}: {v}");
+            } else {
+                assert_case(&format!("jit {at}"), code, &v);
+            }
+        }
+    });
+}
+
 /// Requires it of both compiled backends too, which takes a compile by `rustc` for each storage
 fn agrees_everywhere(case: Case) {
     agrees_on(case, |dir, tla, cfg, assert_case| {
@@ -2419,6 +2438,212 @@ Next == x < 3 /\ UNCHANGED y /\ (\A i \in y : (x' = x + 1 \/ x' = x + 2) /\ (i <
 }
 
 crate::support::case_tests! {
+    /// TLC lists the factors of a product, a record set or a function set in turn and stops at an
+    /// empty one, so a later one may be no set
+    an_empty_factor_ends_the_listing, agrees_or_refuses;
+    quantified => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ \A a \in (y \X z) : a[1] < 9 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "incomplete_successor", (2, 3, 1), &[r#"{"x":"0","y":"{}","z":"5"}"#, r#"{"x":"1","y":"null","z":"null"}"#]),
+    },
+    functions => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ \A a \in [y -> z] : a # <<9>> /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    records => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ \A a \in [a: y, b: z] : a.a < 9 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "incomplete_successor", (2, 3, 1), &[r#"{"x":"0","y":"{}","z":"5"}"#, r#"{"x":"1","y":"null","z":"null"}"#]),
+    },
+    chosen => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ (CHOOSE a \in [y -> z] : TRUE) # <<7>> /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    counted => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ Cardinality([y -> z]) < 5 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    record_count => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ Cardinality([a: y, b: z]) < 5 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    three => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ \A a \in ({1} \X y \X z) : a[1] < 9 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "incomplete_successor", (2, 3, 1), &[r#"{"x":"0","y":"{}","z":"5"}"#, r#"{"x":"1","y":"null","z":"null"}"#]),
+    },
+    constructor => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ [a \in (y \X z) |-> 1] # <<7>> /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"{1}","z":"{2}"}"#]),
+    },
+    model_value_beside => Case {
+        body: r#"CONSTANT mv
+VARIABLES x, y, z
+Init == x = 0 /\ ((y = mv /\ z = 5) \/ (y = <<1>> /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ y # [i \in z |-> 1] /\ UNCHANGED <<y, z>>"#,
+        cfg: "CONSTANT mv = mv",
+        want: Want::Passes((6, 6, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// Two sets of functions compare their domains and ranges, and a model value equals no set, without
+    /// TLC listing either
+    a_side_tlc_never_lists, agrees_or_refuses;
+    function_sets => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ {<<>>} = [y -> z] /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((4, 4, 3)),
+    },
+    products => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ {} = (y \X z) /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((4, 4, 3)),
+    },
+    unequal => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = {} /\ z = 5) \/ (y = {1} /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ (y \X z) # {7} /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"{1}","z":"{2}"}"#]),
+    },
+    model_value => Case {
+        body: r#"CONSTANT mv
+VARIABLES x, y, z
+Init == x = 0 /\ ((y = mv /\ z = 5) \/ (y = mv /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ mv # [i \in z |-> 1] /\ UNCHANGED <<y, z>>"#,
+        cfg: "CONSTANT mv = mv",
+        want: Want::Passes((6, 6, 3)),
+    },
+    model_value_left => Case {
+        body: r#"CONSTANT mv
+VARIABLES x, y, z
+Init == x = 0 /\ ((y = mv /\ z = 5) \/ (y = mv /\ z = {2}))
+Next == x < 2 /\ x' = x + 1 /\ y # [z -> {1}] /\ UNCHANGED <<y, z>>"#,
+        cfg: "CONSTANT mv = mv",
+        want: Want::Passes((6, 6, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC keeps these sets as written until it lists them, so an operand that is no set fails only then
+    a_lazy_set_of_no_set, agrees_or_refuses;
+    cap => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = 5 /\ z = {1}) \/ (y = {{3}} /\ z = {{}}))
+Next == x < 2 /\ x' = x + 1 /\ Len(<<(SUBSET z) \cap y>>) = 1 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"{{3}}","z":"{{}}"}"#]),
+    },
+    subset => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = 5 /\ z = {1}) \/ (y = {{3}} /\ z = {{}}))
+Next == x < 2 /\ x' = x + 1 /\ Len(<<SUBSET y>>) = 1 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    union => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = 5 /\ z = {1}) \/ (y = {{3}} /\ z = {{}}))
+Next == x < 2 /\ x' = x + 1 /\ Len(<<UNION y>>) = 1 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    counted => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = 5 /\ z = {1}) \/ (y = {{3}} /\ z = {{}}))
+Next == x < 2 /\ x' = x + 1 /\ Cardinality({SUBSET y}) = 1 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    members => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = 5 /\ z = {1}) \/ (y = {{3}} /\ z = {{}}))
+Next == x < 2 /\ x' = x + 1 /\ Len(<<UNION z>>) = 1 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    in_a_union => Case {
+        body: r#"VARIABLES x, y, z
+Init == x = 0 /\ ((y = 5 /\ z = {1}) \/ (y = {{3}} /\ z = {{}}))
+Next == x < 2 /\ x' = x + 1 /\ {} \in (SUBSET z) \cup y /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// TLC tests that a bound is a set, and that an applied value is a function, before it evaluates
+    /// what follows
+    what_fails_first, agrees;
+    bound => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ \A i \in z, j \in H : TRUE /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    images => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ {<<i, j>> : i \in y, j \in H} = z /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    applied => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ (IF y = 5 THEN 5 ELSE <<1>>)[H] = {} /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    applied_case => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ (CASE y = 5 -> 5 [] OTHER -> <<1>>)[H] = {} /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+    key => Case {
+        body: r#"VARIABLES x, y, z
+H == Head(SubSeq(<<1>>, x + 2, 1))
+Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
+Next == x < 2 /\ x' = x + 1 /\ [i \in z, j \in H |-> 1] = 1 /\ UNCHANGED <<y, z>>"#,
+        cfg: "",
+        want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+}
+
+crate::support::case_tests! {
     /// A bound TLC cannot list fails before it evaluates the next bound
     a_bound_is_opened_before_the_next, agrees;
     subset => Case {
@@ -2460,5 +2685,106 @@ Init == x = 0 /\ ((y = 5 /\ z = 5) \/ (y = 6 /\ z = {1}))
 Next == x < 2 /\ (\E i \in z, j \in H : x' = x) /\ UNCHANGED <<y, z>>"#,
         cfg: "",
         want: Want::Stops(75, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"5","z":"5"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// An operator that lists or tests a set TLC keeps over what is no set raises the error
+    listing_a_set_of_no_set, agrees;
+    power_bound => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ (\A b \in SUBSET x : TRUE) /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    power_counted => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ Cardinality(SUBSET x) = 0 /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    power_subset => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ SUBSET x \subseteq {2} /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    union_member => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ 1 \in UNION x /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    union_finite => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ IsFiniteSet(UNION x) /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    union_product => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ <<1,1>> \in (UNION x \X {1}) /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    filter_subset => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ y \subseteq {a \in x : TRUE} /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    filter_met => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ y' = {a \in x : TRUE} \cap {1}"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    filter_within => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ {1} \in SUBSET {a \in x : TRUE} /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// So does one that lists a union or a difference TLC keeps over such an operand
+    listing_a_kept_operand, agrees;
+    union => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ Cardinality(({a \in x : TRUE} \cup {1})) = 0 /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    swapped => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ y = ({1} \cup {a \in x : TRUE}) /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    tested => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ 3 \in ({a \in x : TRUE} \cup {1}) /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
+    },
+    difference => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x = 0 /\ x' = 1 /\ (\A b \in ({a \in x : TRUE} \ {1}) : TRUE) /\ y' = y"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1}"}"#]),
     },
 }

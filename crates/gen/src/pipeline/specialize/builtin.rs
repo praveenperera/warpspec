@@ -26,7 +26,7 @@ use warpspec_value::integer::Division;
 use super::bags::Combine;
 use super::env::Env;
 use super::operand::Reads;
-use super::value::{Demand, all_static, comparable};
+use super::value::{Demand, all_static, comparable, raises_nothing};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
 use crate::pipeline::admission::Decline;
@@ -124,8 +124,10 @@ impl<'a> Spec<'a> {
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(if b == B::BigUnion {
-                self.union_operand(a, env, st)?
-            } else if b == B::Cardinality {
+                self.union_operand(a, env, st, Demand::Value)?
+            } else if b == B::Subseteq && raises_nothing(&args[1], st)
+                || matches!(b, B::Cardinality | B::IsFiniteSet)
+            {
                 self.value_by(a, env, st, Demand::Listed)?
             } else {
                 self.value(a, env, st)?
@@ -180,7 +182,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The built-in `b` of `vals`, the values of `args`
-    fn builtin_of(
+    pub(super) fn builtin_of(
         &mut self,
         b: BuiltinId,
         args: &'a [Expr],
@@ -266,7 +268,7 @@ impl<'a> Spec<'a> {
                     self.produce(SetSource::Power(v), sort, id)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
-                CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
+                v @ CoreVal::Dynamic(..) => self.enumerable(v, id),
             },
             B::BigUnion => self
                 .big_union(arg(0), &args[0], env, st, id)
@@ -282,7 +284,7 @@ impl<'a> Spec<'a> {
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
-                CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
+                v @ CoreVal::Dynamic(..) => self.enumerable(v, id),
             },
             B::IsFiniteSet => self.is_finite(&arg(0), id),
             B::Len => match arg(0) {

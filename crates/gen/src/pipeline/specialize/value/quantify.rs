@@ -224,9 +224,11 @@ impl<'a> Spec<'a> {
         p: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (e, demand): (&'a Expr, Demand),
     ) -> R<CoreVal> {
         let computed = self.form(st, &b.set, env).reduces() == Some(true);
-        self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, e))
+        self.order_free(computed, Some(e.id()), |s| {
+            s.filter(b, p, env, st, (e, demand))
+        })
     }
 }

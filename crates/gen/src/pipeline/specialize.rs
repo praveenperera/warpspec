@@ -361,6 +361,9 @@ pub(crate) struct Spec<'a> {
     models: Option<CanonValue>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// The value being computed is the one a state keeps for a variable, which TLC asks for its
+    /// members only once the whole state is there
+    assigned: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -436,6 +439,7 @@ impl<'a> Spec<'a> {
             loops: 0,
             depth: 0,
             unlisted: false,
+            assigned: false,
             types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
             models,
             regs: None,

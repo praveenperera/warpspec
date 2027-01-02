@@ -8,7 +8,7 @@ use warpspec_value::entries::{self, Allocation};
 
 use super::env::{Callable, Env};
 use super::sets::SetVal;
-use super::value::{Demand, all_static, comparable};
+use super::value::{Demand, all_static, comparable, raises_nothing};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
 use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
@@ -736,7 +736,18 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
-        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        self.operand_by(expr, env, st, Demand::Value)
+    }
+
+    /// [`Self::operand`] under what the operation asks of it next
+    fn operand_by(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        demand: Demand,
+    ) -> R<Evaluated> {
+        let v = self.evaluated(expr, env, st, demand)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
             let bound = match &expr.kind {
@@ -850,7 +861,7 @@ impl<'a> Spec<'a> {
         op: BuiltinId,
         [left, right]: [&'a Expr; 2],
         env: &Env<'a>,
-        st: &St,
+        (st, demand): (&St, Demand),
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let op = match op {
@@ -876,8 +887,26 @@ impl<'a> Spec<'a> {
             }
             return self.narrow_receiver(b, target, (right, env, st), op, id);
         }
-        let a = self.operand(left, env, st)?;
-        let b = self.operand(right, env, st)?;
+        // TLC lists an operand and tests its members against the other one. Otherwise it keeps
+        // both until something lists the result or tests it, which asks the left one first
+        let outer = match demand.listed() {
+            d @ (Demand::Listed | Demand::Tested) => d,
+            _ => Demand::Kept,
+        };
+        let settled = raises_nothing(right, st);
+        let of_left = match op {
+            SetOp::Intersect if reduces[1] => Demand::Tested,
+            // the right operand is evaluated before the left one is asked
+            SetOp::Union | SetOp::Intersect | SetOp::Difference if settled => outer,
+            SetOp::Union | SetOp::Intersect | SetOp::Difference => Demand::Kept,
+        };
+        let of_right = match (op, outer) {
+            (SetOp::Intersect | SetOp::Difference, _) if reduces[0] => Demand::Tested,
+            (SetOp::Union, Demand::Listed) => Demand::Listed,
+            _ => Demand::Kept,
+        };
+        let a = self.operand_by(left, env, st, of_left)?;
+        let b = self.operand_by(right, env, st, of_right)?;
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
         let reduces = [ca, cb].map(|c| c == Some(true));

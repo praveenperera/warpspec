@@ -10,10 +10,12 @@ use super::super::env::{Bound, Env, lookup};
 use super::super::sets::TupleWidth;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
-use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
+use super::super::{
+    Halt, Mode, R, Spec, St, members, model_member, sorts, static_int, unsupported,
+};
 use super::Demand;
 use super::build::{all_static, module_set};
-use crate::pipeline::analysis::{FuncKind, GraphKeys};
+use crate::pipeline::analysis::{FuncKind, GraphKeys, LazyForm, SetClass};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreVal, Sort};
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
@@ -203,21 +205,39 @@ impl<'a> Spec<'a> {
             self.forced_operands(&c, b, env, st, id)?
         } else {
             // the right side is evaluated before the left is listed
-            let first = match written_out(b) {
+            let first = match raises_nothing(b, st) {
                 true => Demand::Listed,
-                false => Demand::Value,
+                false => Demand::Kept,
             };
             let x = self.value_by(a, env, st, first)?;
             if sorts::of(&x) == Sort::Model
                 && model_member(&x, self.types.typed()) == Some(false)
                 && let Some(c) = self.unbuilt(b, env, st)
             {
-                self.bind_sets(c.binds, &c.env, st, id)?;
+                self.constructor_sets(c.binds, &c.env, st, false, id)?;
                 return Ok(self.bool(false));
             }
-            (x, self.value_by(b, env, st, Demand::Listed)?)
+            let demand = self.right_demand([a, b], &x, env, st);
+            (x, self.value_by(b, env, st, demand)?)
         };
         self.equal_values([a, b], [x, y], env, st, id)
+    }
+
+    /// What an equality asks of its right side `b` once the left one, `a`, is `x`. A model value
+    /// never lists what it is compared with, and two sets of functions compare their domains
+    /// and ranges
+    fn right_demand(&self, sides: [&'a Expr; 2], x: &CoreVal, env: &Env<'a>, st: &St) -> Demand {
+        let product = |e: &'a Expr| {
+            matches!(
+                self.form(st, e, env),
+                SetClass::Lazy(LazyForm::Product) | SetClass::Unknown
+            )
+        };
+        if self.may_be_model(x) || sides.into_iter().all(product) {
+            Demand::Kept
+        } else {
+            Demand::Listed
+        }
     }
 
     /// The function constructor `e` stands for, where TLC still holds it unbuilt
@@ -250,8 +270,14 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<(CoreVal, CoreVal)> {
-        let sets = self.bind_sets(c.binds, &c.env, st, id)?;
+        // the domains are evaluated first, and asked for their members only once `b` is known
+        let demand = match raises_nothing(b, st) {
+            true => Demand::Listed,
+            false => Demand::Kept,
+        };
+        let sets = self.evaluated_sets(c.binds, &c.env, st, demand)?;
         let y = self.value(b, env, st)?;
+        let sets = self.all_enumerable(sets, id)?;
         if !sorts::of(&y).is_function() {
             return unsupported("a lazy function compared to a possible non-function");
         }
@@ -648,12 +674,14 @@ impl<'a> Spec<'a> {
     }
 }
 
-/// Whether `e` is a literal to its last part, whose evaluation raises nothing
-fn written_out(e: &Expr) -> bool {
+/// Whether `e` is built of literals and a stored state's variables alone, so that its
+/// evaluation raises nothing
+pub(in crate::pipeline::specialize) fn raises_nothing(e: &Expr, st: &St) -> bool {
     if let ExprKind::SetEnum(xs) | ExprKind::Tuple(xs) = &e.kind {
-        return xs.iter().all(written_out);
+        return xs.iter().all(|x| raises_nothing(x, st));
     }
-    matches!(e.kind, ExprKind::Lit(_))
+    let stored = matches!(st.mode, Mode::Next | Mode::State);
+    matches!(e.kind, ExprKind::Lit(_)) || stored && matches!(e.kind, ExprKind::Var(_))
 }
 
 /// Values TLC may compare only by their Java class

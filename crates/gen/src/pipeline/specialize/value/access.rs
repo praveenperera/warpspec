@@ -9,6 +9,7 @@ use super::super::apply::{Choice, Constructor as Lambda, Receiver};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Callable, Env};
 use super::super::operand::Reads;
+use super::super::sets::stmts_pure;
 use super::super::varying::varies;
 use super::super::{
     Halt, R, Spec, St, decline, members, model_member, sorts, static_int, static_str, unsupported,
@@ -399,7 +400,19 @@ impl<'a> Spec<'a> {
             let label = "A value that is no function was applied as one".to_owned();
             return self.fail(FaultCause::EvalError, label, id);
         }
-        let k = self.key(args, env, st, id)?.value;
+        let k = if fs == Sort::Dynamic && self.has_arena() {
+            self.open();
+            let key = self.key(args, env, st, id);
+            let stmts = self.close();
+            // a value that is no function fails before a key that may fail
+            if key.is_err() || !stmts_pure(&stmts) {
+                self.on_arena(ArenaOp::Domain, [fv.clone()], id)?;
+            }
+            stmts.into_iter().for_each(|s| self.b.push(s));
+            key?.value
+        } else {
+            self.key(args, env, st, id)?.value
+        };
         if matches!(fs, Sort::Function { .. } | Sort::Dynamic) {
             // An unconverted multi-bound lambda can consume only a prefix.
             // When selection hid the constructor, even its arity is unknown.

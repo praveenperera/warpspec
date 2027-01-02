@@ -38,12 +38,13 @@ use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
+use super::value::Demand;
 use super::varying::varies;
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
-    ExceptUpdate, FuncKind, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, computed,
-    enumerates_distinct, func_kind, func_kind_at, inspect_set, member_func_kind, set_form,
-    unwrap_set,
+    ExceptUpdate, FuncKind, Origin, SetClass, SetForm, Shape, ShapeFrames, ShapeId, UnionOrder,
+    computed, enumerates_distinct, func_kind, func_kind_at, inspect_set, member_func_kind,
+    set_form, unwrap_set,
 };
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreExpr, CoreVal, Domain, End, SetExpr, SetSource, Sort, stmts_need_runtime,
@@ -545,6 +546,16 @@ impl<'a> Spec<'a> {
     }
 
     fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+        self.form_val_by(form, Demand::Value, st)
+    }
+
+    /// [`Self::form_val`] of a set of which `demand` says what TLC asks next
+    fn form_val_by(
+        &mut self,
+        form: SetForm<'a, Env<'a>>,
+        demand: Demand,
+        st: &St,
+    ) -> R<SetVal<'a>> {
         self.charge(1)?;
         match form {
             SetForm::SharedDomain => {
@@ -618,15 +629,24 @@ impl<'a> Spec<'a> {
             }
             SetForm::Product(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
-                for p in parts {
-                    out.push(self.form_val(p, st)?);
+                for (i, p) in parts.into_iter().enumerate() {
+                    // a later part is asked only where the first one holds its component
+                    let demand = if i == 0 { demand } else { Demand::Value };
+                    out.push(self.form_val_by(p, demand, st)?);
                 }
                 Ok(SetVal::Product(out))
             }
             SetForm::Union { order, parts } => {
                 let mut out = Vec::with_capacity(parts.len());
                 for p in parts {
-                    out.push(self.form_val(p, st)?);
+                    let mut part = self.form_val(p, st)?;
+                    // only a set TLC lists is tested before the operand on its left
+                    if order == Some(UnionOrder::Swapped)
+                        && let SetVal::Value(v) = part
+                    {
+                        part = SetVal::Value(self.operand_set(v, Demand::Value, None)?);
+                    }
+                    out.push(part);
                 }
                 Ok(union(order, out))
             }
@@ -652,9 +672,14 @@ impl<'a> Spec<'a> {
                     env,
                 })
             }
-            SetForm::Sourced(inner) => Ok(SetVal::Sourced(Box::new(self.form_val(*inner, st)?))),
+            SetForm::Sourced(inner) => {
+                let inner = self.form_val_by(*inner, demand, st)?;
+                Ok(SetVal::Sourced(Box::new(inner)))
+            }
             SetForm::BigUnionProduct { expr, frames: env } => {
-                let val = self.order_free(false, Some(expr.id()), |s| s.value(expr, &env, st))?;
+                let val = self.order_free(false, Some(expr.id()), |s| {
+                    s.value_by(expr, &env, st, demand)
+                })?;
                 Ok(SetVal::Doubtful(Box::new(SetVal::Value(val))))
             }
             SetForm::Value {
@@ -662,7 +687,7 @@ impl<'a> Spec<'a> {
                 frames: env,
                 class,
             } => {
-                let val = self.value(expr, &env, st)?;
+                let val = self.value_by(expr, &env, st, demand)?;
                 if class.reduces() != Some(true) {
                     // a proven non-set cannot be a lazy TLC set, so let membership raise
                     // TLC's exact non-set evaluation error

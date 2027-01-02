@@ -65,6 +65,25 @@ pub fn of(v: &CoreVal) -> Sort {
     }
 }
 
+/// Whether no value of sort `s` is a set. A value held whole and a model value may yet act as one
+pub fn is_no_set(s: &Sort) -> bool {
+    match s {
+        Sort::Int
+        | Sort::Bool
+        | Sort::Str
+        | Sort::Seq(_)
+        | Sort::Tuple(_)
+        | Sort::Record(_)
+        | Sort::Function { .. } => true,
+        Sort::Set(_)
+        | Sort::Dynamic
+        | Sort::Symbol
+        | Sort::Model
+        | Sort::Variants(_)
+        | Sort::Bottom => false,
+    }
+}
+
 /// Why a register holds the values of two sorts as handles into the run's arena
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WhyInterned {

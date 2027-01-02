@@ -29,14 +29,14 @@ use warpspec_value::canon::CanonValue;
 
 use super::entries::{Evaluated, RawEntries};
 use super::env::Env;
-use super::{Halt, R, Spec, St, admission, decline, sorts, unsupported};
+use super::{Halt, R, Raising, Spec, St, admission, decline, sorts, unsupported};
 use crate::pipeline::analysis::FoldMethod;
 use crate::pipeline::core_ir::{CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
 pub(super) use access::SEQ_ROOM;
 pub(super) use build::{all_static, static_domains};
-pub(super) use compare::{comparable, contains_model, mixed};
+pub(super) use compare::{comparable, contains_model, mixed, raises_nothing};
 pub(super) use quantify::INIT_LISTED;
 
 /// What a function has at a key
@@ -56,6 +56,10 @@ pub(super) enum Demand {
     /// The value as it is, where TLC lists or compares it next: an operand of a lazy set that
     /// is no set fails here, and not when TLC first asks for its members
     Listed,
+    /// The value as it is, where TLC tests a member of it next
+    Tested,
+    /// The value as it is, where TLC may keep it and never ask it for members
+    Kept,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
     /// IsInjective distinguishes a record set from its enumerated value.
@@ -63,6 +67,16 @@ pub(super) enum Demand {
 }
 
 impl Demand {
+    /// What a set TLC lists only once it is listed itself asks of the set it draws from
+    pub(super) fn listed(self) -> Self {
+        match self {
+            Self::Listed | Self::Assignment => Self::Listed,
+            Self::Tested => Self::Tested,
+            Self::Kept => Self::Kept,
+            Self::Value | Self::Truth(_) | Self::Injectivity(_) => Self::Value,
+        }
+    }
+
     /// Whether a value already evaluated on a dominating path under `self` (yielding `val`)
     /// satisfies a later use with demand `needed`
     pub(super) fn satisfies(self, val: &CoreVal, needed: Self) -> bool {
@@ -71,11 +85,15 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Listed | Self::Truth(_), Self::Value | Self::Listed) => true,
+            (
+                Self::Value | Self::Listed | Self::Tested | Self::Kept | Self::Truth(_),
+                Self::Value | Self::Listed | Self::Tested | Self::Kept,
+            ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Listed | Self::Truth(_), Self::Truth(_)) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
+            (
+                Self::Value | Self::Listed | Self::Tested | Self::Kept | Self::Truth(_),
+                Self::Truth(_),
+            ) => self == needed || sorts::of(val) == Sort::Bool,
         }
     }
 }
@@ -162,7 +180,7 @@ impl<'a> Spec<'a> {
             ExprKind::SetEnum(xs) => return self.set_literal(xs, env, st, d, id),
             ExprKind::SetFilter(b, p) => {
                 return self
-                    .filter_value(b, p, env, st, e)
+                    .filter_value(b, p, env, st, (e, d))
                     .and_then(|v| self.demanded(Evaluated::new(v, RawEntries::Distinct), d, id));
             }
             ExprKind::SetMap(body, binds) => {
@@ -257,9 +275,16 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let made = match (b, args) {
             (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
-                self.combine_sets(b, [x, y], env, st, id)
+                self.combine_sets(b, [x, y], env, (st, d), id)
             }
-            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, id),
+            // TLC keeps both lazily, whatever their operand holds
+            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d, id),
+            (BuiltinId::Subset, [base]) => {
+                let v = self.value(base, env, st)?;
+                let raising = self.listing(d);
+                self.raising(raising, |s| s.builtin_of(b, args, vec![v], env, st, id))
+                    .map(Evaluated::from)
+            }
             _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
             (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary
@@ -316,10 +341,38 @@ impl<'a> Spec<'a> {
         })
     }
 
+    /// What an error of listing a set TLC keeps lazily does under demand `d`. Where nothing
+    /// says that TLC lists the set next, it stops the run instead
+    pub(super) fn listing(&self, d: Demand) -> Raising {
+        match d {
+            Demand::Listed | Demand::Assignment => self.raising,
+            Demand::Value
+            | Demand::Tested
+            | Demand::Kept
+            | Demand::Truth(_)
+            | Demand::Injectivity(_) => self.raising.entry(),
+        }
+    }
+
+    /// [`Self::listing`] of the set a filter draws from. An operator asks the filter it is given
+    /// for its members unless it says that TLC may keep it, as a state does
+    pub(super) fn filtering(&self, d: Demand) -> Raising {
+        match d {
+            Demand::Listed | Demand::Tested | Demand::Assignment => self.raising,
+            Demand::Kept => self.raising.entry(),
+            Demand::Value | Demand::Truth(_) | Demand::Injectivity(_) if self.assigned => {
+                self.raising.entry()
+            }
+            Demand::Value | Demand::Truth(_) | Demand::Injectivity(_) => self.raising,
+        }
+    }
+
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Listed | Demand::Assignment => Ok(v),
+            Demand::Value | Demand::Listed | Demand::Tested | Demand::Kept | Demand::Assignment => {
+                Ok(v)
+            }
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }

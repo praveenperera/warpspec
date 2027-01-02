@@ -103,7 +103,8 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let base = self.enumerable(base, id)?;
+        // TLC keeps the two operands where neither is a set it holds listed
+        let base = self.operand_set(base, Demand::Kept, id)?;
         match base {
             CoreVal::Static(s) => {
                 let ms = self.set_members(&s, id)?.to_vec();
@@ -404,12 +405,13 @@ impl<'a> Spec<'a> {
         p: &'a Expr,
         env: &Env<'a>,
         st: &St,
-        e: &'a Expr,
+        (e, demand): (&'a Expr, Demand),
     ) -> R<CoreVal> {
         let id = Some(e.id());
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
-        let set = self.value_by(&b.set, env, st, Demand::Listed)?;
-        let set = self.enumerable(set, id)?;
+        // TLC keeps a filter over what is no set, as it keeps one over a lazy set
+        let set = self.value_by(&b.set, env, st, demand.listed())?;
+        let set = self.raising(self.filtering(demand), |s| s.enumerable(set, id))?;
         let (one, sets) = (std::slice::from_ref(b), std::slice::from_ref(&set));
         let charge = self.contexts_charge(st, one, sets, env, id)?;
         let class = self.form(st, &b.set, env);

@@ -562,12 +562,42 @@ impl<'a> Spec<'a> {
 
     /// An operand `v` of a set TLC keeps lazily, which is asked for members only once the set
     /// is. Where nothing says that is next, a value that is no set stops the run instead
-    fn operand_set(&mut self, v: CoreVal, demand: Demand, id: Option<ExprId>) -> R<CoreVal> {
-        let raising = match demand {
-            Demand::Listed | Demand::Assignment => self.raising,
-            Demand::Value | Demand::Truth(_) | Demand::Injectivity(_) => self.raising.entry(),
-        };
+    pub(in crate::pipeline::specialize) fn operand_set(
+        &mut self,
+        v: CoreVal,
+        demand: Demand,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let raising = self.listing(demand);
         self.raising(raising, |s| s.enumerable(v, id))
+    }
+
+    /// [`Self::operand_set`] of an operand after `earlier`. TLC lists the operands in turn and
+    /// asks nothing of this one where an earlier one has no member, so there any value stands
+    /// for a set of none
+    fn later_set(
+        &mut self,
+        earlier: &[CoreVal],
+        v: CoreVal,
+        demand: Demand,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let proven = match &v {
+            CoreVal::Static(c) => members(c).is_some(),
+            CoreVal::Dynamic(_, sort) => matches!(sort, Sort::Set(_)),
+        };
+        if proven {
+            return Ok(v);
+        }
+        let mut none = self.bool(false);
+        for set in earlier {
+            none = self.short(false, none, |s| s.is_empty_set(set, id))?;
+        }
+        self.cond(
+            none,
+            |s| s.op(s.tree.set(Vec::new()), id).map(CoreVal::Static),
+            |s| s.operand_set(v, demand, id),
+        )
     }
 
     /// A set of functions `[d -> r]`, evaluating domain and range once in order
@@ -591,7 +621,7 @@ impl<'a> Spec<'a> {
                 .op(self.tree.set(vec![empty_fn]), id)
                 .map(CoreVal::Static);
         }
-        let rng = self.operand_set(rng, demand, id)?;
+        let rng = self.later_set(std::slice::from_ref(&dom), rng, demand, id)?;
         if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
             let keys = self.set_members(dc, id)?.to_vec();
             if normalize
@@ -676,16 +706,18 @@ impl<'a> Spec<'a> {
         let mut names = Vec::with_capacity(fields.len());
         let mut keys = Vec::with_capacity(fields.len());
         let mut vals = Vec::with_capacity(fields.len());
+        let mut sets = Vec::with_capacity(fields.len());
         for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
             keys.push(self.string(*n)?);
-            let v = self.operand_set(value.clone(), demand, id)?;
+            let v = self.later_set(&sets, value.clone(), demand, id)?;
             // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
+            sets.push(v.clone());
             vals.push(self.factor(v, x, env, st));
         }
         if let Some(choices) = vals.iter().map(Factor::constant).collect() {
@@ -718,14 +750,16 @@ impl<'a> Spec<'a> {
             raw.push(self.value(x, env, st)?);
         }
         let mut vals = Vec::with_capacity(raw.len());
+        let mut sets = Vec::with_capacity(raw.len());
         for (v, x) in raw.into_iter().zip(xs) {
-            let v = self.operand_set(v, demand, id)?;
+            let v = self.later_set(&sets, v, demand, id)?;
             // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
             if let CoreVal::Static(c) = &v
                 && matches!(c.node(), Node::Set(xs) if xs.is_empty())
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
+            sets.push(v.clone());
             vals.push(self.factor(v, x, env, st));
         }
         if let Some(choices) = vals.iter().map(Factor::constant).collect() {

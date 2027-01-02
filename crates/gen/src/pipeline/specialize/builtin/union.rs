@@ -7,7 +7,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
 use super::super::sets::TupleWidth;
-use super::super::value::comparable;
+use super::super::value::{Demand, comparable};
 use super::super::{R, Spec, St, members, sorts, unsupported};
 use super::Listing;
 use crate::pipeline::analysis::{Application, application};
@@ -20,7 +20,14 @@ impl<'a> Spec<'a> {
     /// In UNION `{f[x] : x \in S}`, a local `f == [x \in S |-> body]` needs no
     /// membership test against S. The two references must name the very same
     /// binding in the defining frame, even when its lazy set form is unknown.
-    pub(super) fn union_operand(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    /// Under `demand`, a UNION TLC lists or tests lists its operand first
+    pub(super) fn union_operand(
+        &mut self,
+        a: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        demand: Demand,
+    ) -> R<CoreVal> {
         if let ExprKind::SetMap(map, binds) = &a.kind
             && let [bind] = binds.as_slice()
             && !bind.tuple
@@ -53,7 +60,12 @@ impl<'a> Spec<'a> {
                 id,
             );
         }
-        self.value(a, env, st)
+        let demand = match demand {
+            Demand::Listed | Demand::Tested | Demand::Assignment => Demand::Listed,
+            Demand::Kept => Demand::Kept,
+            Demand::Value | Demand::Truth(_) | Demand::Injectivity(_) => Demand::Value,
+        };
+        self.value_by(a, env, st, demand)
     }
 
     /// `UNION sets`, which lists every member of each set in `sets`
@@ -62,10 +74,18 @@ impl<'a> Spec<'a> {
         sets: &'a Expr,
         env: &Env<'a>,
         st: &St,
+        demand: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        let v = self.union_operand(sets, env, st)?;
-        self.big_union(v, sets, env, st, id)
+        let v = self.union_operand(sets, env, st, demand)?;
+        // a test asks the operand for its members, and a member of it only where no earlier one
+        // holds the value
+        let fails = demand == Demand::Tested && sorts::is_no_set(&sorts::of(&v));
+        let raising = match fails {
+            true => self.raising,
+            false => self.listing(demand),
+        };
+        self.raising(raising, |s| s.big_union(v, sets, env, st, id))
     }
 
     /// A lazy UNION can repeat both entire component sets and members within each one.
@@ -126,6 +146,9 @@ impl<'a> Spec<'a> {
                 let charge = outer.zip(each).and_then(|(n, m)| walk.charge(n, m));
                 let listed = self.charge_union(walk, charge, id)?;
                 (all, listed)
+            }
+            v if sorts::is_no_set(&sorts::of(&v)) => {
+                return self.enumerable(v, id).map(Evaluated::from);
             }
             CoreVal::Dynamic(..) => {
                 return unsupported("UNION of a value other than a set of sets");
