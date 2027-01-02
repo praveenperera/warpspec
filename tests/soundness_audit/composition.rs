@@ -699,18 +699,11 @@ PostCondition == TLCSet(42, TLCGet("generated")) /\ TLCGet(0) = 63
         ]);
         let v = json(&out);
         let at = format!("ChainedCdots {b}: {v}");
-        if b == "auto-cold" {
-            assert_eq!(out.status.code(), Some(11), "{at}");
-            assert_eq!(v["result"], "deadlock", "{at}");
-            assert_eq!(v["cpu_backend"], "interp", "{at}");
-            assert_eq!(stopped(&v), (9, 4, 2, 2), "{at}");
-            let states = v["trace"].as_array().expect("deadlock trace");
-            assert_eq!(states.len(), 2, "{at}");
-        } else {
-            // compiled tiers do not yet lower nested `\cdot` and must refuse rather than diverge
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert_eq!(v["error"]["kind"], "generation", "{at}");
-        }
+        assert_eq!(out.status.code(), Some(11), "{at}");
+        assert_eq!(v["result"], "deadlock", "{at}");
+        assert_eq!(stopped(&v), (9, 4, 2, 2), "{at}");
+        let states = v["trace"].as_array().expect("deadlock trace");
+        assert_eq!(states.len(), 2, "{at}");
     }
 }
 
