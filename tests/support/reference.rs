@@ -14,7 +14,10 @@ fn reference() -> &'static Path {
             .ancestors()
             .find(|dir| dir.join("crates/reference/Cargo.toml").is_file())
             .expect("the checkout that holds crates/reference");
-        let mut cargo = Command::new(env!("CARGO"));
+        // not `env!("CARGO")`, which names a toolchain's own cargo: run outside `cargo test`, as
+        // CI's shards run a suite, that one leaves rustup to pick a toolchain in each
+        // dependency's directory, and a dependency can name another one there
+        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cargo.args(["build", "--locked", "--package", "warpspec-reference"]);
         cargo.args(["--message-format", "json-render-diagnostics"]);
         if !cfg!(debug_assertions) {
