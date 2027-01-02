@@ -2,7 +2,7 @@
 //! with the values earlier reads on the same path left
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
+use warpspec_sema::evaluation::OperatorSource;
 use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, VarId};
 
 use super::super::entries::Evaluated;
@@ -177,6 +177,7 @@ impl<'a> Spec<'a> {
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
+            target: self.target,
             changing: self.changing,
             st,
         };
@@ -216,7 +217,6 @@ impl<'a> Spec<'a> {
             arg.read(self, st)?;
         }
         let cache_frame = match (d, at.as_ref().and_then(|f| f.id())) {
-            _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
@@ -252,6 +252,7 @@ impl<'a> Spec<'a> {
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
+            target: self.target,
             primed,
         };
         if let Some(scope) = self.names.last_mut() {

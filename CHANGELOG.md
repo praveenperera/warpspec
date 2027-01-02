@@ -26,6 +26,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A `\cup` of more than 30 sets compiles where one of them is infinite or a record set. A record of several shapes is tested only against the record sets with as many fields.
 - Code for a listed record writes out only its own shape, so specs with records of dozens of shapes compile again.
 - A set of functions, records or tuples with an infinite part compiles where an empty part makes it finite, as in `[a : {}, b : Nat]`.
+- A name or an argument read several times in a function TLC keeps unbuilt is expanded once. An invariant with a recursive function over a sequence could pass the compiler's size limit, because the code grew with a power of the length.
 - An equation on a next-state variable assigns it on the paths that had not, as in `(c => x' = 1) /\ x' = 2`. A forced `jit` used to stop there.
 - A spec whose next-state relation has no action ends with TLC's error, totals and exit code on every CPU backend, with `--compact`, `--spill`, `--simulate` and `--skip-liveness` too. It used to stop without an answer there.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.

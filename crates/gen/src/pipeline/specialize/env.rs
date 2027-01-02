@@ -7,6 +7,7 @@ use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
 use warpspec_abi::FaultStage;
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 
 use super::super::admission::Decline;
@@ -449,6 +450,7 @@ pub(super) struct NamedKey {
     pub raising: Raising,
     pub stage: FaultStage,
     pub phase: EffectPhase,
+    pub target: FunctionTarget,
     pub primed: PrimedDeps,
 }
 
@@ -461,6 +463,7 @@ pub(super) struct LookupCtx<'a> {
     pub raising: Raising,
     pub stage: FaultStage,
     pub phase: EffectPhase,
+    pub target: FunctionTarget,
     pub changing: bool,
     pub st: &'a St<'a>,
 }
@@ -483,6 +486,7 @@ impl Named {
             raising,
             stage,
             phase,
+            target,
             primed,
         } = &self.key;
         let LookupCtx {
@@ -493,6 +497,7 @@ impl Named {
             raising: want_raising,
             stage: want_stage,
             phase: want_phase,
+            target: want_target,
             changing,
             st,
         } = *ctx;
@@ -501,6 +506,7 @@ impl Named {
             && *mode == want_mode
             && *stage == want_stage
             && *phase == want_phase
+            && *target == want_target
             && raising.satisfies(want_raising)
             && demand.satisfies(&self.result.value, want_demand)
             && primed.matches(st, changing)
@@ -510,6 +516,7 @@ impl Named {
 #[cfg(test)]
 mod tests {
     use warpspec_abi::FaultStage;
+    use warpspec_sema::evaluation::FunctionTarget;
     use warpspec_value::canon::{NameTable, Tree};
 
     use super::{
@@ -583,6 +590,7 @@ mod tests {
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 primed: PrimedDeps::Slots {
                     slots: vec![(0, Some(one)), (1, None)],
                     changing: Some(false),
@@ -598,6 +606,7 @@ mod tests {
             raising: Raising::Entry,
             stage: FaultStage::Next,
             phase: EffectPhase::Successor,
+            target: FunctionTarget::Reduce,
             changing: false,
             st: &st_assigned_and_missing,
         };
@@ -636,6 +645,10 @@ mod tests {
         }));
         assert!(!entry.matches(&LookupCtx {
             phase: EffectPhase::State,
+            ..base_ctx
+        }));
+        assert!(!entry.matches(&LookupCtx {
+            target: FunctionTarget::KeepLazy,
             ..base_ctx
         }));
         assert!(!entry.matches(&LookupCtx {
@@ -747,6 +760,7 @@ mod tests {
                 raising,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 changing,
                 st,
             }
@@ -763,6 +777,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 primed: PrimedDeps::None,
             },
             result: truth_val.clone().into(),
@@ -806,6 +821,7 @@ mod tests {
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 primed: PrimedDeps::None,
             },
             result: one.clone().into(),
@@ -842,6 +858,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 primed: PrimedDeps::None,
             },
             result: dynamic_val.into(),
@@ -879,6 +896,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 primed: PrimedDeps::Slots {
                     slots: vec![(0, Some(one))],
                     changing: None,
@@ -919,6 +937,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                target: FunctionTarget::Reduce,
                 primed: PrimedDeps::Slots {
                     slots: vec![(1, None)],
                     changing: Some(false),

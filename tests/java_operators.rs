@@ -479,3 +479,22 @@ fn dyadic_rationals_answer() {
         ],
     );
 }
+
+/// `SortSeq` beside an insertion sort written with a recursive function, whose steps read the
+/// sequence sorted so far by name several times. Each name is expanded once on a path, as the
+/// work would grow with a power of the length otherwise
+#[test]
+fn a_sort_agrees_with_one_a_recursive_function_makes() {
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/specs/regress/SortSeqRuntime.tla"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let runs = tmp.path().to_str().unwrap();
+    for storage in [&[][..], &["--compact", "65536", "--spill", runs]] {
+        let args = ["check", root, "--cpu", "--json", "--cpu-backend", "jit"];
+        let v = json(&run(&[&args[..], storage].concat()));
+        assert_eq!(v["exit_code"], 0, "{storage:?}: {v}");
+        assert_eq!(counts(&v), (4665, 4665, 5), "{storage:?}: {v}");
+    }
+}
