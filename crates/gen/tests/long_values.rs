@@ -6,7 +6,9 @@
 mod parity;
 
 use parity::{Case, End, on_checker_stack};
-use warpspec_cranelift::{CompiledModel, bfs};
+use warpspec_cranelift::{CompiledModel, LiveModel, bfs};
+use warpspec_lir::interp::{Interp, Value};
+use warpspec_lir::ir::Int;
 use warpspec_lir::opt::node_counts;
 
 /// The nodes of a model whose search finds `counts`, distinct, generated and depth
@@ -60,58 +62,43 @@ fn a_message_of_several_values_is_written_and_cleared() {
     });
 }
 
-/// The one element past its width stops the check wherever it is
+/// The function that stores a sequence finds the one number past its width wherever it is, and
+/// leaves what lies past the length alone
 #[test]
 fn every_position_is_checked_to_fit() {
     on_checker_stack(|| {
-        for at in [1, 8, 9, 12] {
-            let model = Case::new(
-                "Fits",
-                &format!(
-                    r"EXTENDS Naturals, Sequences
+        let case = Case::new(
+            "Fits",
+            r"EXTENDS Naturals, Sequences
 VARIABLE q
-Init == q = [i \in 1..12 |-> 0]
-Next == q' = [i \in 1..12 |-> IF i = {at} THEN q[i] * 2 + 1 ELSE q[i]]"
-                ),
-                "INIT Init\nNEXT Next\n",
-            )
-            .int_bits(4)
-            .compile_only()
-            .expect("a compiled model");
-            // 0, 1, 3, 7 and 15 fit, and 31 does not
-            assert_eq!(model.failures(), (5, 0, 1), "position {at}");
-            model.engines_agree();
+Init == q = <<[a |-> 0, b |-> 0]>>
+Next == Len(q) < 12 /\ q' = Append(q, [a |-> q[1].b + 1, b |-> q[Len(q)].b * 2 + 1])",
+            "INIT Init\nNEXT Next\n",
+        )
+        // two to an element are too wide for a packed register
+        .int_bits(31);
+        let pkg = case.compile_under(&warpspec_gen::pipeline::control::Unbounded);
+        let pkg = pkg.unwrap();
+        let module = pkg.lir().unwrap().module();
+        let lir = Interp::new(module).unwrap();
+        let stored = |len: u64, past: Option<usize>| {
+            let elems = (0..13).map(|i| {
+                let a = if Some(i) == past { 1 << 40 } else { 1 };
+                Value::Tuple(vec![Value::int(Int::I64, a), Value::int(Int::I64, 1)])
+            });
+            let seq = Value::Tuple(vec![
+                Value::int(Int::U64, len.into()),
+                Value::Array(elems.collect()),
+            ]);
+            let state = vec![Value::int(Int::U64, 0); module.meta.words as usize];
+            let args = &mut [Value::Array(state), seq];
+            lir.call("store_part_0", args, None).unwrap().bits() == Some(1)
+        };
+        assert!(stored(12, None) && !stored(13, None));
+        for at in 0..12 {
+            assert!(!stored(12, Some(at)), "position {at}");
+            assert!(stored(at as u64, Some(at)), "past the length {at}");
         }
-    });
-}
-
-/// Two functions of `keys` large numbers, of which each step changes one entry or all
-fn words(keys: usize, idle: &str) -> Case {
-    Case::new(
-        "Words",
-        &format!(
-            r"EXTENDS Naturals
-VARIABLES f, g, n
-vars == <<f, g, n>>
-Zero == [i \in 1..{keys} |-> 0]
-Init == f = Zero /\ g = Zero /\ n = 0
-Set(i) == n < 2 /\ f[i] = 0 /\ f' = [f EXCEPT ![i] = 1000000000 + i] /\ n' = n + 1 /\ UNCHANGED g
-Move == n = 2 /\ n' = 3 /\ g' = f /\ f' = Zero
-Idle == n = 3 /\ n' = 4 /\ UNCHANGED <<f, g>>
-Next == (\E i \in 1..{keys} : Set(i)) \/ Move{idle}
-Spec == Init /\ [][Next]_vars
-Seen == [][f' # f]_vars
-One == [][UNCHANGED g \/ n' = 3]_vars"
-        ),
-        "SPECIFICATION Spec\nPROPERTIES Seen One\nCHECK_DEADLOCK FALSE\n",
-    )
-}
-
-#[test]
-fn a_change_in_any_word_is_seen() {
-    on_checker_stack(|| {
-        words(12, "").compiles(End::Pass, (145, 211, 4));
-        words(12, r" \/ Idle").compiles(End::PropertyViolated("Seen".into()), (146, 212, 5));
     });
 }
 
@@ -119,7 +106,7 @@ fn a_change_in_any_word_is_seen() {
 fn kept(atoms: usize) -> Case {
     let names: Vec<String> = (1..=atoms).map(|k| format!("Kept{k}")).collect();
     let properties: Vec<String> = (1..=atoms)
-        .map(|k| format!("Kept{k} == [][n = {k} => UNCHANGED still]_vars"))
+        .map(|k| format!("Kept{k} == [][n = {k} - 1 => UNCHANGED still]_vars"))
         .collect();
     Case::new(
         "Kept",
@@ -145,5 +132,32 @@ fn comparing_a_long_variable_takes_one_loop() {
     on_checker_stack(|| {
         let [few, many] = [4, 16].map(|atoms| nodes(&kept(atoms), (42, 42, 21)));
         assert!(many < few + 12 * 200, "{few} and {many} nodes");
+    });
+}
+
+/// The two initial states differ in every word of `still`, and a step that takes any one of
+/// them from the other state does not keep it
+#[test]
+fn a_change_in_any_word_is_seen() {
+    on_checker_stack(|| {
+        let pkg = kept(1).compile_under(&warpspec_gen::pipeline::control::Unbounded);
+        let pkg = pkg.unwrap();
+        let lir = pkg.lir().unwrap();
+        let live = LiveModel::compile(lir).unwrap().expect("liveness atoms");
+        let words = lir.module().meta.words as usize;
+        let [s, other] = [0, 1].map(|i| &lir.module().meta.init[i * words..][..words]);
+        let atoms = |s: &[u64], t: &[u64]| {
+            let mut bits = vec![0; live.step_words()];
+            assert_eq!(live.live_step(s, t, true, &mut bits), 0);
+            bits
+        };
+        let kept = atoms(s, s);
+        let differ: Vec<usize> = (0..words).filter(|&w| s[w] != other[w]).collect();
+        assert!(differ.len() >= 32, "{differ:?}");
+        for w in differ {
+            let mut t = s.to_vec();
+            t[w] = other[w];
+            assert_ne!(atoms(s, &t), kept, "word {w}");
+        }
     });
 }
