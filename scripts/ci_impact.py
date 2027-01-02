@@ -319,14 +319,17 @@ class Workspace:
         return found
 
     @cache
+    def specs_in(self, folder: str) -> dict[str, str]:
+        return {p.relative_to(self.root).as_posix(): p.read_text(errors="replace")
+                for p in (self.root / folder).glob("*.tla")}
+
+    @cache
     def extending(self, path: str) -> frozenset[str]:
         """The specs beside `path` that load it, directly or through each other"""
         if not path.endswith(".tla"):
             return frozenset()
-        folder = (self.root / path).parent
         found, stack = {path}, [path]
-        texts = {p.relative_to(self.root).as_posix(): p.read_text(errors="replace")
-                 for p in folder.glob("*.tla")} if folder.is_dir() else {}
+        texts = self.specs_in(os.path.dirname(path))
         while stack:
             stem = re.compile(rf"\b{re.escape(PurePosixPath(stack.pop()).stem)}\b")
             more = {p for p, text in texts.items() if p not in found and stem.search(text)}
