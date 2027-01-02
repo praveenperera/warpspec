@@ -29,7 +29,7 @@ mod shape;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use warpspec_sema::evaluation::Entry;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
@@ -492,9 +492,9 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
-        let kept_functions = KeptFunctions::of(input, &prepared, &graph);
+        let steps = prepared.steps();
         let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
+        let stepped = composition && composes(input, &CallGraph::new(input, steps.clone()));
         let search = prepared.admit()?;
         if composition {
             // A pure operand can be replayed to visit its paths in order. Include
@@ -513,6 +513,8 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         }
         let recursion = RecursionPlans::of(input);
         let (forms, frozen) = forms::variables(input, &recursion, &search);
+        let constants = FormScope::new(&forms, &recursion, FunctionTarget::Reduce);
+        let kept_functions = KeptFunctions::of(input, &steps, &graph, constants);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,

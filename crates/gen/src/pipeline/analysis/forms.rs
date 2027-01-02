@@ -440,6 +440,18 @@ pub(crate) fn set_form<'a, F: ShapeFrames<'a>>(
     Forms::new(input, vars, frozen, Asked::Computed).class(e, frames, DEPTH)
 }
 
+/// Whether TLC constructs the constant function over `binds` without computing an entry, as it
+/// does where it keeps the set of one of them lazily
+pub(super) fn constructed_unbuilt(
+    input: &CompilerInput<'_>,
+    vars: FormScope<'_>,
+    binds: &[Bind],
+) -> bool {
+    binds.iter().any(|b| {
+        set_form(input, vars, None, &b.set, &scope::Scope::global()).reduces() == Some(false)
+    })
+}
+
 /// Whether TLC computed the set `e` evaluates to and every set inside it at once, so that it
 /// lists each in canonical order
 pub(crate) fn computed<'a, F: ShapeFrames<'a>>(
