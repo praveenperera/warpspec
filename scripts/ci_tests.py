@@ -330,7 +330,7 @@ def validate_workflow(source):
             fail(f"ci-required focused PR check must verify length == {len(expected)}")
         for name in expected - set(always_required):
             flag = re.search(r"needs\.test-plan\.outputs\.(run_\w+) == 'true'", jobs[name])
-            if not flag or f'"{name}": "{flag[1]}"' not in required:
+            if not flag or f'"{flag[1]}": "{name}"' not in required:
                 fail(f"ci-required must compare {name} with what the plan asked for")
         if 'all(.[]; .result == "success" or .result == "skipped")' not in required:
             fail("ci-required focused PR check must reject failed or cancelled jobs")

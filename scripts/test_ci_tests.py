@@ -408,7 +408,7 @@ class Preflight(unittest.TestCase):
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
             ("length == 15", "length == 14"),
-            ('"macos": "run_macos"', '"macos": "run_host"'),
+            ('"run_macos": "macos"', '"run_host": "macos"'),
             ("fail-fast: false", "fail-fast: true"),
             ("check metal:: -- --test-threads 2", "check metal:: -- --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
@@ -420,20 +420,21 @@ class Preflight(unittest.TestCase):
             with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.validate_workflow(workflow.replace(old, new, 1))
 
-    def test_a_planned_job_cannot_be_skipped_and_one_left_out_may(self):
+    def test_the_gate_accepts_a_skipped_job_only_when_the_plan_left_it_out(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         required = workflow.split("\n  ci-required:\n")[1]
         script = textwrap.dedent(required.split("        run: |\n")[1])
         jobs = re.search(r"needs: \[(.+)\]", required)[1].split(", ")
-        planned = dict(re.findall(r'"([\w-]+)": "(run_\w+)"', script))
-        self.assertEqual(len(planned), 8)
+        flags = {job: flag for flag, job in re.findall(r'"(run_\w+)": "([\w-]+)"', script)}
+        self.assertEqual(len(flags), 8)
 
-        def passes(ran, scope="focused", modules="[]", **results):
-            """Whether the gate passes when the plan asks for the flags in `ran`"""
-            needs = {job: {"result": "success" if planned.get(job) in {None, *ran} else "skipped",
+        def passes(asked, modules="[]", *, scope="focused", missing=None, **results):
+            """Whether the gate passes when the plan asks for the jobs `asked`"""
+            needs = {job: {"result": "skipped" if job in flags.keys() - asked else "success",
                            "outputs": {}} for job in jobs}
-            needs["test-plan"]["outputs"] = {flag: str(flag in ran).lower() for flag in planned.values()}
-            needs["audit-plan"]["outputs"] = {"modules": modules}
+            needs["test-plan"]["outputs"] = {flag: "true" if job in asked else "false"
+                                             for job, flag in flags.items() if flag != missing}
+            needs["audit-plan"]["outputs"] = {} if modules is None else {"modules": modules}
             for job, result in results.items():
                 needs[job.replace("_", "-")]["result"] = result
             with tempfile.NamedTemporaryFile() as summary:
@@ -442,20 +443,36 @@ class Preflight(unittest.TestCase):
                     env=dict(os.environ, RESULTS=json.dumps(needs), GITHUB_STEP_SUMMARY=summary.name,
                              ALLOW_FOCUSED_SKIP=str(scope == "focused").lower())).returncode == 0
 
-        every = set(planned.values())
+        audit = {"build-linux", "soundness", "tests"}
+        for name, accepted in [
+            ("documentation alone", passes(set())),
+            ("every job asked for ran", passes(audit, '["x"]')),
+        ]:
+            self.assertTrue(accepted, name)
+        for name, accepted in [
+            ("audit modules chosen, soundness skipped", passes(set(), '["lazy_union"]')),
+            ("no list of modules", passes(set(), None)),
+            ("the build skipped, and its tests with it",
+             passes({"build-linux", "tests-prebuilt"}, build_linux="skipped", tests_prebuilt="skipped")),
+            ("a flag the plan did not give", passes(set(), missing="run_soundness")),
+            ("a job asked for failed", passes({"host"}, host="failure")),
+            ("a job asked for was cancelled", passes({"host"}, host="cancelled")),
+        ]:
+            self.assertFalse(accepted, name)
+        every = set(flags)
         self.assertTrue(passes(every, scope="full"))
-        self.assertFalse(passes(every - {"run_build_linux"}, scope="full"))
-        # documentation builds nothing
-        self.assertTrue(passes(set()))
-        self.assertTrue(passes({"run_build_linux", "run_tests_prebuilt"}))
-        for job, flag in planned.items():
+        for job in jobs:
             self.assertFalse(passes(every, **{job: "skipped"}), job)
-            self.assertFalse(passes(every, **{job: "failure"}), job)
-            self.assertFalse(passes(every - {flag}, **{job: "cancelled"}), job)
-        self.assertFalse(passes(set(), quick_gate="skipped"))
-        # tests and audit modules that lose the build they run on
-        self.assertFalse(passes({"run_tests_prebuilt"}, tests_prebuilt="skipped"))
-        self.assertFalse(passes(set(), modules='["membership"]'))
+            self.assertFalse(passes(every, **{job: "skipped"}, scope="full"), job)
+
+    def test_a_full_batch_asks_for_every_job(self):
+        plan = ci.pr_plan({"README.md"}, full_batch=True)
+        asked = {key: value for key, value in plan.items() if key.startswith("run_")}
+        self.assertEqual(asked, dict.fromkeys(asked, True))
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        for flag in asked:
+            self.assertIn(f"      {flag}: ${{{{ steps.plan.outputs.{flag} }}}}\n", workflow)
+        self.assertEqual(len(asked), 8)
 
     def test_pr_plan_focuses_routine_prs_and_keeps_full_batch_complete(self):
         full = ci.pr_plan({"docs/readme.md"}, full_batch=True)
