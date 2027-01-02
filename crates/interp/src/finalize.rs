@@ -1206,9 +1206,14 @@ impl Program {
     /// once for each state it finds, as it writes the node. None where the run draws no graph:
     /// a list of states shows their variables
     pub(crate) fn node_alias(&self) -> Option<&CfgOp> {
-        match self.dump.as_ref()?.format {
-            DumpFormat::Dot { .. } => self.plan.alias.as_ref(),
-            DumpFormat::States => None,
+        (self.plan.alias.as_ref()).filter(|_| self.draws_graph())
+    }
+
+    /// Whether the run dumps its states as a graph, whose edges are every step to a kept state
+    pub(crate) fn draws_graph(&self) -> bool {
+        match self.dump.as_ref().map(|d| d.format) {
+            Some(DumpFormat::Dot { .. }) => true,
+            Some(DumpFormat::States) | None => false,
         }
     }
 }
@@ -2370,7 +2375,7 @@ pub(crate) fn finish_walk(
     let states = walk.walked.states();
     let counts = SearchCounts {
         generated: walk.stats.states_generated,
-        initial: walk.stats.initial.map_or(0, |i| i.generated),
+        initial: walk.stats.initial.map_or(0, |i| i.0),
         distinct: 0,
         diameter: 0,
         queue: 0,

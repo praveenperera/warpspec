@@ -30,7 +30,7 @@ use harness::json;
 use runner::jit::JitRun;
 use serde_json::{Value, json};
 use warpspec_abi::check_order::Fate;
-use warpspec_abi::search_counts::WalkRoots;
+use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::walk::Rng;
 use warpspec_abi::wire::claim::{
     ExitClaim, ExpansionFault, Request, Search, SearchExit, SimulationExit, SuccessorCheck,
@@ -43,8 +43,8 @@ use warpspec_gpu::SearchError;
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, WALK_DONE, WALK_FAILED};
 use warpspec_gpu::sim::{Failed, SimOptions, SimOutcome, Totals, Walk, Walker};
 use warpspec_interp::{
-    Limits, Options, RunConfig, SimOptions as WalkOptions, StartupOutcome, Stop, Verdict, WalkKind,
-    WalkPlan, startup_walk,
+    InitCount, Limits, Options, RunConfig, SimOptions as WalkOptions, StartupOutcome, Stop,
+    Verdict, WalkKind, WalkPlan, startup_walk,
 };
 use warpspec_lir::Dialect;
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
@@ -272,8 +272,12 @@ fn with_case(
             cpu: &cpu,
         });
         let Some(claim) = claim else { return Ok(None) };
-        let roots = package.lir().unwrap().meta.walk_roots();
-        Ok(Some(ready.accept_walk(&bound, &package, roots, claim).map(
+        let (generated, distinct) = package.lir().unwrap().meta.init_counts();
+        let init = InitCount {
+            generated,
+            distinct,
+        };
+        Ok(Some(ready.accept_walk(&bound, &package, init, claim).map(
             |done| {
                 let stats = done.simulation.expect("walks").stats;
                 (done.report.verdict, stats.states_generated)
@@ -349,7 +353,7 @@ impl Device {
         device.out.totals = Totals {
             completed: stats.completed_walks,
             steps: stats.total_depth,
-            generated: stats.generated - stats.initial.generated,
+            generated: stats.generated - stats.initial,
             max_depth: stats.max_depth_reached,
         };
         if let WalkEnd::Failure {
@@ -362,7 +366,7 @@ impl Device {
             let alone = (case.cpu)(Some(id));
             let alone = simulation(&alone);
             assert_eq!(alone.end, walks.end, "behavior {id} alone");
-            let mut generated = alone.stats.generated - alone.stats.initial.generated;
+            let mut generated = alone.stats.generated - alone.stats.initial;
             let (err, code) = match failure {
                 ExpansionFault::Check(SuccessorCheck::Invariant { .. }) => (
                     ERR_INVARIANT,
@@ -665,11 +669,10 @@ fn a_walk_names_its_first_state_by_its_place_in_init() {
         });
         end.unwrap()
     };
-    let roots = |kept| WalkRoots { generated: 6, kept };
     let mut ordinals = BTreeSet::new();
     for seed in 0..8 {
         let (initial, walked) = end(GATE_LOW, seed);
-        assert_eq!(initial, roots(3));
+        assert_eq!(initial, 6);
         let WalkEnd::Failure { path, .. } = walked else {
             panic!("{walked:?}")
         };
@@ -677,9 +680,9 @@ fn a_walk_names_its_first_state_by_its_place_in_init() {
         ordinals.insert(path.initial.ordinal);
     }
     assert_eq!(ordinals, BTreeSet::from([1, 3, 5]));
-    for (cfg, kept, place) in [(GATE_PRUNED, 3, 2), (GATE_KEPT, 3, 3), (GATE_NONE, 0, 2)] {
+    for (cfg, place) in [(GATE_PRUNED, 2), (GATE_KEPT, 3), (GATE_NONE, 2)] {
         let (initial, walked) = end(cfg, 1);
-        assert_eq!(initial, roots(kept), "{cfg}");
+        assert_eq!(initial, 6, "{cfg}");
         let WalkEnd::Init(WalkInit::Check {
             initial,
             failure: InitialCheck::Invariant { fate, .. },
@@ -695,6 +698,24 @@ fn a_walk_names_its_first_state_by_its_place_in_init() {
         // TLC's simulator checks the invariants before the CONSTRAINT
         assert_eq!(fate, Fate::Kept, "{cfg}");
     }
+}
+
+#[test]
+fn no_behavior_passes_where_every_initial_state_is_pruned() {
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT None\nCHECK_DEADLOCK FALSE\n";
+    let outcome = with_case(GATE, cfg, ask(WalkKind::Simulate, 20, 4, 7), |case| {
+        let stats = WalkStats {
+            initial: 6,
+            generated: 6,
+            completed_walks: 20,
+            max_depth_reached: 0,
+            total_depth: 0,
+        };
+        let end = WalkEnd::Completed;
+        let walks = SearchExit::Simulate(SimulationExit { stats, end });
+        Some(ExitClaim::new(case.request.clone(), walks).unwrap())
+    });
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
 }
 
 /// The stop of a settlement whose device `damage` changed first

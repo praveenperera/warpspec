@@ -290,9 +290,8 @@ fn ordered_runner_keeps_the_first_parent_when_workers_find_two_failures() {
         storage::{Memory, Storage, Table, policy, search},
     };
     use warpspec_abi::{
-        CapacityKind,
         search_counts::ClosingTotals,
-        wire::claim::{BfsExit, ExpansionFault, Request, Search, SearchExit, Stop},
+        wire::claim::{BfsExit, ExpansionFault, Request, Search, SearchExit},
     };
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
     let fixture = pipeline::Fixture::load(
@@ -337,7 +336,7 @@ Inv == x < 3
             },
         ),
     ] {
-        let mut storage = policy(
+        let storage = policy(
             Storage {
                 table,
                 workers: std::num::NonZeroUsize::new(2),
@@ -358,10 +357,5 @@ Inv == x < 3
         assert_eq!(e.path.steps.len(), 1);
         assert_eq!(e.path.last.parent, 1);
         assert_eq!(e.path.last.emissions[0].candidate.state, [3]);
-        storage.frontier = std::num::NonZeroU64::new(1);
-        let stopped = search(&run, &storage).unwrap();
-        assert!(
-            matches!(stopped.claim().outcome(),SearchExit::Stopped(e) if e.reason == Stop::Capacity {limit:CapacityKind::FrontierFull})
-        );
     }
 }

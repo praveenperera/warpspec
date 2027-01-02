@@ -409,16 +409,27 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<(&'p Expr, Value)> {
+        self.selected_operand(e, env, cx, Self::eval)
+    }
+
+    /// The expression whose value `e` is, past each conditional, with the value `give` finds
+    pub(super) fn selected_operand(
+        &self,
+        e: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+        give: fn(&Self, &'p Expr, &Env<'p>, &Ctx) -> R<Value>,
+    ) -> R<(&'p Expr, Value)> {
         if matches!(e.kind, ExprKind::If(..) | ExprKind::Case(..)) {
             return self.frame(e, || {
                 let _guard = self.enter()?;
                 let Branch::Into { expr, env: None } = self.branch(e, env, cx)? else {
                     unreachable!("a conditional selects a branch without binding names")
                 };
-                self.comparison_operand(expr, env, cx)
+                self.selected_operand(expr, env, cx, give)
             });
         }
-        self.eval(e, env, cx).map(|value| (e, value))
+        give(self, e, env, cx).map(|value| (e, value))
     }
 
     /// Whether TLC fails to list the set `v` whatever its members are

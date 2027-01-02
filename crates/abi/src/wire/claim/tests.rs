@@ -1,5 +1,5 @@
 use super::*;
-use crate::search_counts::{DfidIteration, WalkRoots};
+use crate::search_counts::DfidIteration;
 use serde_json::json;
 use std::vec;
 
@@ -345,7 +345,7 @@ fn claims_bind_startup_completion_and_pause_to_the_request() {
             search,
             SearchExit::Simulate(SimulationExit {
                 stats: WalkStats {
-                    initial: WalkRoots::all(1),
+                    initial: 1,
                     generated: 2,
                     completed_walks: 1,
                     max_depth_reached: 1,

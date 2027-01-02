@@ -10,8 +10,11 @@ use crate::diagnostic::DiagnosticPass;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::St;
+use crate::execution::{NodeLabel, RunningCounts};
+use crate::finalize::node_label;
 use crate::fingerprint::State;
 use crate::list::List;
+use crate::regenerated::{Rewritten, RewrittenTo};
 use crate::value::Value;
 
 use crate::check::PrintPhase;
@@ -274,28 +277,37 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let norm = derived.state.clone();
             let found = label.name.clone();
             let repeated = match self.evidence.standing(self.m.budget(), succ_seq, &t)? {
-                RowStanding::New => false,
-                RowStanding::CheckedRepeat => true,
+                RowStanding::New => None,
+                RowStanding::CheckedRepeat => Some(None),
                 RowStanding::Repeats(prior) => {
                     let prior_key = self.derived_key(State::Built(&prior), depth + 1)?;
                     require(derived.same_state(State::Built(&t), &prior_key, &prior))?;
-                    true
+                    Some(Some(prior))
                 }
             };
-            let seen = repeated
-                || matches!(
-                    self.admit(
-                        State::Built(&t),
-                        derived,
-                        Some(i),
-                        || Some(label.clone()),
-                        depth + 1,
-                    )?,
-                    Admitted::Seen(_)
-                );
+            let admitted = match &repeated {
+                Some(_) => None,
+                None => Some(self.admit(
+                    State::Built(&t),
+                    derived,
+                    Some(i),
+                    || Some(label.clone()),
+                    depth + 1,
+                )?),
+            };
+            let seen = !matches!(admitted, Some(Admitted::New(_)));
             if !seen {
                 self.m.output.regenerated.found(&found);
             }
+            let stands = match admitted {
+                Some(Admitted::New(id) | Admitted::Seen(id)) => {
+                    Some(self.nodes[id as usize].state.clone())
+                }
+                // nothing but the state itself stands for it where no key merges states
+                None if self.perms.is_empty() && self.prog.plan.view.is_none() => Some(t.clone()),
+                None => repeated.flatten(),
+            };
+            self.write_again(s, succ_seq, &label, depth + 1, stands, seen, *queued)?;
             if let Some(norm) = norm {
                 t = norm;
             }
@@ -378,6 +390,47 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | CheckRaised::Overflow
             | CheckRaised::Assert => {}
         }
+    }
+
+    /// Writes successor `at` of `from`, by the action `act`, to the dump again, which `state` of
+    /// `level` stands for. TLC has queued `queued` states more than the search did
+    #[allow(clippy::too_many_arguments)]
+    fn write_again(
+        &self,
+        from: &List<Value>,
+        at: u64,
+        act: &Label,
+        level: u64,
+        state: Option<List<Value>>,
+        seen: bool,
+        queued: u64,
+    ) -> R<()> {
+        let m = self.m;
+        if self.prog.dump.is_none() || (seen && !self.prog.draws_graph()) {
+            return Ok(());
+        }
+        let to = match state {
+            Some(state) if !seen => {
+                let label = match self.prog.node_alias() {
+                    Some(alias) => {
+                        let stop = self.stop_counts();
+                        let counts = Some(RunningCounts {
+                            generated: stop.generated,
+                            queue: stop.queue.saturating_add(queued),
+                            diameter: stop.diameter,
+                        });
+                        node_label(m, alias, &state, NodeLabel { level, counts })?
+                    }
+                    None => None,
+                };
+                RewrittenTo::New(state, label)
+            }
+            state => RewrittenTo::Seen(state),
+        };
+        let (from, act) = (from.clone(), act.clone());
+        m.output
+            .regenerated
+            .write(m, Rewritten::Step { from, at, act, to })
     }
 
     /// What a false check does to TLC's replay in this search's mode: it ends it, or under

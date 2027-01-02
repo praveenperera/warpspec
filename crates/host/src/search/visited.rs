@@ -204,14 +204,13 @@ enum Store {
     Released(VisitedIndex),
 }
 
-/// The most states a search may find: a run's `--slots`, which a search may pass in the level it
-/// is in, and its `--frontier`
+/// The most states a search may find under a run's `--slots`, which it may pass in the level it
+/// is in
 #[derive(Clone, Copy, Debug, Default)]
 struct Limits {
     total: Option<u64>,
     /// Table slots the successors of a level may take, and how many there may be
     level: Option<u64>,
-    frontier: Option<u64>,
     /// Table slots the successors of one state may take
     row: Option<u64>,
 }
@@ -323,13 +322,12 @@ impl Visited {
             }
         };
         let limit = policy.slots.map(|n| n.get());
-        let limits = Limits { frontier: policy.frontier.map(|n| n.get()), ..Limits::default() };
         let limits = match (policy.table, &spill) {
-            (Policy::Automatic | Policy::Exact | Policy::Wide, _) => Limits { total: limit, ..limits },
-            (Policy::Compact(_), None) => Limits { level: limit, ..limits },
+            (Policy::Automatic | Policy::Exact | Policy::Wide, _) => Limits { total: limit, ..Limits::default() },
+            (Policy::Compact(_), None) => Limits { level: limit, ..Limits::default() },
             // the tier takes a level past its level table in parts, the least of them one
             // state's successors
-            (Policy::Compact(_), Some(_)) => Limits { row: limit, ..limits },
+            (Policy::Compact(_), Some(_)) => Limits { row: limit, ..Limits::default() },
         };
         Ok(Self { keying, numbering, store, spill, limits, level_start: 0, row_start: 0, past_slots: false })
     }
@@ -914,22 +912,20 @@ impl Visited {
     pub(crate) fn room(&self, len: usize) -> Room {
         let len = len as u64;
         let left = |limit: Option<u64>, start: u64| limit.map_or(u64::MAX, |n| n.saturating_sub(len - start));
-        let frontier = left(self.limits.frontier, self.level_start);
         if self.past_slots {
-            return Room { states: frontier, row: u64::MAX };
+            return Room { states: u64::MAX, row: u64::MAX };
         }
         Room {
-            states: left(self.limits.total, 0).min(left(self.limits.level, self.level_start)).min(frontier),
+            states: left(self.limits.total, 0).min(left(self.limits.level, self.level_start)),
             row: self.limits.row.unwrap_or(u64::MAX),
         }
     }
 
     /// Meets the limits with discovery `id`, the row's newest
-    fn meet_limits(&mut self, id: u64) -> Result<(), IndexStop> {
+    fn meet_limits(&mut self, id: u64) {
         let passed = |limit: Option<u64>, start: u64| limit.is_some_and(|n| id - start >= n);
         self.past_slots |=
             passed(self.limits.total, 0) || passed(self.limits.level, self.level_start) || passed(self.limits.row, self.row_start);
-        if passed(self.limits.frontier, self.level_start) { Err(IndexStop::Full(CapacityKind::FrontierFull)) } else { Ok(()) }
     }
 
     /// Whether `state` is new, on the only thread that uses the store. `id` is the next
@@ -955,7 +951,7 @@ impl Visited {
         match entered {
             Some(Some(discovery)) => return Ok(Admitted::Repeat(discovery)),
             Some(None) => {
-                self.meet_limits(id)?;
+                self.meet_limits(id);
                 return Ok(Admitted::New);
             }
             None => {}
@@ -975,7 +971,7 @@ impl Visited {
         if let Store::Runs(runs) = &mut self.store {
             runs.insert(key, id)?;
         }
-        self.meet_limits(id)?;
+        self.meet_limits(id);
         Ok(Admitted::New)
     }
 

@@ -838,12 +838,16 @@ fn sized_searches_fail(backend: &str) {
         &["--slots", "2^18"][..],
         &["--compact", "1024"],
         &["--compact", "1024", "--spill", tier, "--spill-ram", "64K"],
-        &["--trace-limit", "1"],
     ] {
         let v = fails(flags);
         assert_eq!(v["trace"], plain["trace"], "{flags:?}");
         assert_eq!(counts(&v), counts(&plain), "{flags:?}");
     }
+    // the limit hides the trace, and the GPU still finds the failure by it
+    let hidden = fails(&["--trace-limit", "1"]);
+    assert!(hidden["trace"].is_null(), "{hidden}");
+    assert_eq!(hidden["backend"], plain["backend"], "{hidden}");
+    assert_eq!(counts(&hidden), counts(&plain), "{hidden}");
 }
 
 /// `--gpu-device` picks a GPU by number, and a number past the last one is refused by name

@@ -64,7 +64,7 @@ impl Logged<'_> {
     }
 
     /// The states numbered `ids`
-    fn numbered(&self, m: &Machine<'_>, ids: &[u32]) -> R<Vec<List<Value>>> {
+    pub(super) fn numbered(&self, m: &Machine<'_>, ids: &[u32]) -> R<Vec<List<Value>>> {
         let wanted: HashSet<u32> = ids.iter().copied().collect();
         let mut found = HashMap::with_capacity(wanted.len());
         self.states(m, |id, words| {
@@ -276,21 +276,26 @@ fn regenerated(
             }
         }
     }
+    let mut targets: Vec<u32> = (reached(m, perms, logged, &kept, level + 1)?.into_iter())
+        .flatten()
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
     Ok(Regenerated {
         counts,
-        targets: reached(m, perms, logged, &kept, level + 1)?,
+        targets,
         raised,
     })
 }
 
-/// The states of the search that `successors`, at `level`, are
-fn reached(
+/// The state of the search each of `successors`, at `level`, is, none for one it never found
+pub(super) fn reached(
     m: &Machine<'_>,
     perms: &Permutations,
     logged: &Logged<'_>,
     successors: &[List<Value>],
     level: u64,
-) -> R<Vec<u32>> {
+) -> R<Vec<Option<u32>>> {
     let wanted = successors
         .iter()
         .map(|t| {
@@ -298,7 +303,7 @@ fn reached(
             Ok((key.hash(State::Built(t)), key, t))
         })
         .collect::<R<Vec<_>>>()?;
-    let mut found = Vec::new();
+    let mut found = vec![None; wanted.len()];
     if wanted.is_empty() {
         return Ok(found);
     }
@@ -306,11 +311,10 @@ fn reached(
         let state = List::from((logged.decode)(words)?);
         let key = state_key(m, m.prog, perms, State::Built(&state), level)?;
         let hash = key.hash(State::Built(&state));
-        if wanted
-            .iter()
-            .any(|(h, k, t)| *h == hash && k.same_state(State::Built(t), &key, &state))
-        {
-            found.push(id);
+        for ((h, k, t), found) in wanted.iter().zip(&mut found) {
+            if *h == hash && k.same_state(State::Built(t), &key, &state) {
+                *found = Some(id);
+            }
         }
         Ok(())
     })?;

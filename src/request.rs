@@ -898,8 +898,8 @@ pub(crate) struct Features {
     /// used bits, which otherwise searches with a bitmap of one bit per possible state
     #[arg(long, conflicts_with = "compact")]
     pub no_dense_bitmap: bool,
-    /// Fixed frontier capacity in states, e.g. 2^24
-    #[arg(long, value_name = "N", value_parser = parse_count)]
+    /// Fixed GPU frontier capacity in states, e.g. 2^24
+    #[arg(long, value_name = "N", value_parser = parse_count, conflicts_with = "cpu")]
     pub frontier: Option<u64>,
     /// Host memory limit for automatic spilling
     #[arg(

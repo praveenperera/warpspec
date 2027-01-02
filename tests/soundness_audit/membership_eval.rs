@@ -826,12 +826,14 @@ fn choose_and_set_equality_follow_tlc_value_order() {
     use crate::support::{check, write_spec};
 
     let cfg = "INIT Init\nNEXT Next\n";
+    let wrap = |body: &str| {
+        format!("---- MODULE Main ----\n{body}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n")
+    };
     let ok_cases = [
         (
             "tlcorder",
-            r#"---- MODULE Main ----
-EXTENDS FiniteSets, Naturals
-VARIABLE x
+            wrap(
+                r#"EXTENDS FiniteSets, Naturals
 ASSUME (CHOOSE t \in {<<0, 0>>, <<1>>} : TRUE) = <<1>>
 ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {2}
 ASSUME (CHOOSE r \in {[a |-> 0, b |-> 0], [z |-> 1]} : TRUE) = [z |-> 1]
@@ -840,28 +842,27 @@ ASSUME (CHOOSE f \in {<<0, 0>>, [i \in {7} |-> 0]} : TRUE) = [i \in {7} |-> 0]
 ASSUME [a |-> 0] = [i \in {"a"} |-> 0]
 ASSUME Cardinality({[a |-> 0], [i \in {"a"} |-> 0]}) = 1
 ASSUME Cardinality({[{} -> Nat], [{1} -> {0, 1}]} \cup {{<<0>>, <<1>>, <<2>>}, [{} -> Nat]}) = 3
-ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}
-Init == x = 0
-Next == x' = x
-====
-"#,
+ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
+            ),
         ),
         (
-            "large_order",
-            "---- MODULE Main ----\nEXTENDS Naturals\nVARIABLE x\n\
-             ASSUME (CHOOSE S \\in {(1..512) \\X (1..256), (2..257) \\X (1..512)} : TRUE) # {}\n\
-             Init == x = 0\nNext == x' = x\n====\n",
+            "large",
+            wrap(&format!(
+                "EXTENDS Naturals\n{}",
+                r#"ASSUME (CHOOSE S \in {(1..512) \X (1..256), (2..257) \X (1..512)} : TRUE) # {}"#
+            )),
         ),
         (
-            "dual_form",
-            "---- MODULE Main ----\nEXTENDS Naturals\nVARIABLE x\n\
-             ASSUME <<{0} \\X {0}>> \\in {<<{<<0, 0>>}>>, <<{<<1, 1>>, <<2, 2>>}>>}\n\
-             Init == x = 0\nNext == x' = x\n====\n",
+            "forms",
+            wrap(&format!(
+                "EXTENDS Naturals\n{}",
+                r#"ASSUME <<{0} \X {0}>> \in {<<{<<0, 0>>}>>, <<{<<1, 1>>, <<2, 2>>}>>}"#
+            )),
         ),
     ];
     for (name, tla) in ok_cases {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (spec, conf) = write_spec(dir.path(), "Main", tla, cfg);
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, cfg);
         for backend in ["interp", AUTO_COLD, "jit"] {
             let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
             assert_eq!(code, Some(0), "{name} on {backend}: {v}");
@@ -870,11 +871,9 @@ Next == x' = x
         }
     }
 
-    let lex_tla = "---- MODULE Main ----\nVARIABLE x\n\
-        ASSUME (CHOOSE E \\in SUBSET {1, 2} : 2 \\in E) = {1, 2}\n\
-        Init == x = 0\nNext == x' = x\n====\n";
+    let lex_tla = wrap(r#"ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {1, 2}"#);
     let dir = tempfile::tempdir().expect("temp dir");
-    let (spec, conf) = write_spec(dir.path(), "Main", lex_tla, cfg);
+    let (spec, conf) = write_spec(dir.path(), "Main", &lex_tla, cfg);
     for backend in ["interp", AUTO_COLD, "jit"] {
         let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
         assert_eq!(code, Some(10), "lexorder on {backend}: {v}");
@@ -917,39 +916,41 @@ fn powersets_take_one_form_across_representations() {
     use crate::support::{check, write_spec};
 
     let cfg = "INIT Init\nNEXT Next\n";
-    let ok_tla = "---- MODULE Main ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\n\
-        ASSUME Cardinality({SUBSET {1}, {{}, {1}}}) = 1\n\
-        ASSUME {E \\in SUBSET (1..13) : TRUE} = SUBSET (1..13)\n\
-        ASSUME Cardinality({{E \\in SUBSET (1..13) : TRUE}, SUBSET (1..13)}) = 1\n\
-        ASSUME (SUBSET {1}) \\in SUBSET SUBSET {1, 2}\n\
-        ASSUME Cardinality({{E \\in SUBSET [a : 1..21] : \\A e \\in E : e.a = 1}, SUBSET [a : {1}]}) = 1\n\
-        ASSUME (SUBSET (1..13)) \\in SUBSET {E \\in SUBSET (1..21) : \\A e \\in E : e <= 13}\n\
-        Init == x = 0\nNext == x' = x\n====\n";
+    let main = r#"EXTENDS Naturals, FiniteSets
+ASSUME Cardinality({SUBSET {1}, {{}, {1}}}) = 1
+ASSUME {E \in SUBSET (1..13) : TRUE} = SUBSET (1..13)
+ASSUME Cardinality({{E \in SUBSET (1..13) : TRUE}, SUBSET (1..13)}) = 1
+ASSUME (SUBSET {1}) \in SUBSET SUBSET {1, 2}
+ASSUME Cardinality({{E \in SUBSET [a : 1..21] : \A e \in E : e.a = 1}, SUBSET [a : {1}]}) = 1
+ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}"#;
+    let ok_tla =
+        format!("---- MODULE Main ----\n{main}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n");
     let dir = tempfile::tempdir().expect("temp dir");
-    let (spec, conf) = write_spec(dir.path(), "Main", ok_tla, cfg);
+    let (spec, conf) = write_spec(dir.path(), "Main", &ok_tla, cfg);
     for backend in ["interp", AUTO_COLD, "jit"] {
         let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
-        assert_eq!(code, Some(0), "powersets_ok on {backend}: {v}");
-        assert_eq!(v["result"], "ok", "powersets_ok on {backend}: {v}");
-        assert_eq!(counts(&v), (1, 2, 1), "powersets_ok on {backend}: {v}");
+        assert_eq!(code, Some(0), "powersets on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "powersets on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "powersets on {backend}: {v}");
     }
 
-    let diff_tla = "---- MODULE Main ----\nEXTENDS Naturals\nVARIABLE x\n\
-        ASSUME SUBSET (1..13) = SUBSET (1..14)\n\
-        Init == x = 0\nNext == x' = x\n====\n";
+    let diff_body = "EXTENDS Naturals\nASSUME SUBSET (1..13) = SUBSET (1..14)";
+    let diff_tla = format!(
+        "---- MODULE Main ----\n{diff_body}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+    );
     let dir = tempfile::tempdir().expect("temp dir");
-    let (spec, conf) = write_spec(dir.path(), "Main", diff_tla, cfg);
+    let (spec, conf) = write_spec(dir.path(), "Main", &diff_tla, cfg);
     for backend in ["interp", AUTO_COLD, "jit"] {
         let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
-        assert_eq!(code, Some(10), "powersets_diff on {backend}: {v}");
+        assert_eq!(code, Some(10), "powersetsdiffer on {backend}: {v}");
         assert_eq!(
             v["error"]["kind"], "assumption",
-            "powersets_diff on {backend}: {v}"
+            "powersetsdiffer on {backend}: {v}"
         );
         let msg = v["error"]["message"].as_str().expect("error message");
         assert!(
             msg.contains("of module Main is false"),
-            "powersets_diff on {backend}: {msg}"
+            "powersetsdiffer on {backend}: {msg}"
         );
     }
 }

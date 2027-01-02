@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use warpspec_abi::wire::graph::{Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, Unread};
 
-use crate::action::Act;
 use crate::action::split::Planned;
+use crate::action::{Act, Called};
 use crate::capability::Authority;
 use crate::check::PrintAt;
 use crate::check::{CheckError, InitTotals, Trace};
@@ -27,7 +27,7 @@ use crate::host::OutputPermit;
 use crate::live::{NumberedWalk, Plan, RowEnd};
 use crate::load::Program;
 use crate::memory::BudgetedDeque;
-use crate::regenerated::{ActionRows, Regenerated};
+use crate::regenerated::{ActionRows, Regenerated, Rewritten, RewrittenTo};
 use crate::render::{push_state, show_state};
 use crate::value::{Budget, Value};
 use warpspec_tlc_value::tlc_ext::ValueFp64;
@@ -305,6 +305,11 @@ pub(crate) struct Graph {
     dump: Option<DumpWriter>,
     /// The node of the state being expanded, once a step names it
     from: Option<Node>,
+    /// The steps of that state in a graph, each with its action, none for one pruned
+    row: Vec<DrawnStep>,
+    /// The nodes of its successors past the one the search stopped at, by their place, where
+    /// the search names no state for them
+    past: Vec<(u64, Node)>,
     stopped: bool,
     follows: LiveSteps,
     /// What the cfg's ALIAS labels each initial state with ([`Label`]), in the order Init kept
@@ -327,6 +332,9 @@ pub(crate) enum LiveSteps {
 }
 
 type Node = i64;
+
+/// A step a graph draws: the action that takes it, by its index, and where it goes
+type DrawnStep = Option<(usize, Node)>;
 
 /// What the cfg's ALIAS gives in place of a node's variables, none where those are its label
 type Label = Option<String>;
@@ -372,6 +380,8 @@ impl Graph {
                 .map(|opt| dump_writer(opt, prog, &m.authority))
                 .transpose()?,
             from: None,
+            row: Vec::new(),
+            past: Vec::new(),
             stopped: false,
             follows,
             initial: Vec::new(),
@@ -464,6 +474,7 @@ impl Graph {
         queue: u64,
     ) -> R<()> {
         self.from = None;
+        self.row.clear();
         self.level = level + 1;
         self.counts.generated = generated;
         self.counts.queue = queue - 1;
@@ -554,7 +565,12 @@ impl Graph {
             Went::New(_, s) => (s, true),
             Went::Seen(_, s) => (s, false),
             // TLC writes nothing of it, not even the rank of `from`
-            Went::Pruned => return Ok(()),
+            Went::Pruned => {
+                if w.format != DumpFormat::States {
+                    self.row.push(None);
+                }
+                return Ok(());
+            }
         };
         if w.format == DumpFormat::States {
             return if new {
@@ -570,6 +586,7 @@ impl Graph {
         let to = w.id(m.prog, state, m.budget())?;
         let drawn = w.drawn(act);
         w.edge(from, to, &drawn)?;
+        self.row.push(Some((act.split() as usize, to)));
         if new {
             let label = alias_label(m, state, self.level, Some(self.counts))?;
             w.node(m.prog, m.budget(), to, state, label)?;
@@ -592,15 +609,79 @@ impl Graph {
         self.stopped = true;
     }
 
+    /// The level of the states the last step of a compiled search found
+    pub(crate) fn reached(&self) -> u64 {
+        self.level
+    }
+
+    /// Successor `at` of the state the search stopped at goes to `state`, which it found before
+    pub(crate) fn stands(&mut self, m: &Machine<'_>, at: u64, state: &[Value]) -> R<()> {
+        if let Some(w) = &self.dump {
+            self.past.push((at, w.id(m.prog, state, m.budget())?));
+        }
+        Ok(())
+    }
+
+    /// Writes what the replay of the error the search stopped at writes again
+    fn rewrite(&mut self, m: &Machine<'_>) -> R<()> {
+        let again = m.output.regenerated.take_written();
+        let Some(w) = &mut self.dump else {
+            return Ok(());
+        };
+        let (prog, budget) = (m.prog, m.budget());
+        let unnamed = || Fault::Internal("a step written again that names no state".into());
+        for again in again.as_slice() {
+            let (from, at, act, to) = match again {
+                Rewritten::Row => {
+                    let actions = m.actions.get().map_or(&[][..], |a| a);
+                    for &(action, to) in self.row.iter().flatten() {
+                        let drawn = w.drawn(&actions[action].act);
+                        w.edge(self.from.ok_or_else(unnamed)?, to, &drawn)?;
+                    }
+                    continue;
+                }
+                Rewritten::Step { from, at, act, to } => (from, *at, act, to),
+            };
+            if w.format == DumpFormat::States {
+                if let RewrittenTo::New(state, _) = to {
+                    w.state(prog, budget, state)?;
+                }
+                continue;
+            }
+            let from = match self.from {
+                Some(node) => node,
+                None => w.id(prog, from, budget)?,
+            };
+            let drawn = w.drawn(act);
+            let taken = usize::try_from(at).ok().and_then(|at| self.row.get(at));
+            let past = self.past.iter().find(|(past, _)| *past == at);
+            let named = (taken.copied().flatten().map(|(_, node)| node))
+                .or_else(|| past.map(|&(_, node)| node));
+            let node = match (named, to) {
+                (Some(node), _) => node,
+                (_, RewrittenTo::New(state, _) | RewrittenTo::Seen(Some(state))) => {
+                    w.id(prog, state, budget)?
+                }
+                (None, RewrittenTo::Seen(None)) => return Err(unnamed()),
+            };
+            w.edge(from, node, &drawn)?;
+            if let RewrittenTo::New(state, label) = to {
+                w.node(prog, budget, node, state, label.clone())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The reports of a search, its dump written out. Where it stopped in Init, that had
     /// generated and found the `init` states
     pub(crate) fn finish(
-        self,
-        prog: &Program,
+        mut self,
+        m: &Machine<'_>,
         init: u64,
     ) -> R<(Option<CoverageReport>, Option<DumpReport>)> {
+        self.rewrite(m)?;
         let dump = self.dump.map(DumpWriter::finish).transpose()?;
-        Ok((self.cov.map(|c| c.finish(prog, init)), dump))
+        Ok((self.cov.map(|c| c.finish(m.prog, init)), dump))
     }
 
     /// Feeds the steps a compiled search logged, whose Init generated `initial` states of `words`
@@ -645,6 +726,11 @@ impl Graph {
                 Unread::Invalid(why) => invalid(why),
                 Unread::Reader(fault) => fault,
             })?;
+        if let Some(steps) = steps {
+            self.level = steps.level + 1;
+            self.from = steps.last;
+            self.row = steps.drawn_row;
+        }
         if let Some(c) = &mut self.cov {
             c.init = Some(initial);
             for ([new, seen, pruned], action) in counts.into_iter().zip(actions) {
@@ -679,6 +765,9 @@ struct LoggedSteps<'a, 'p> {
     /// States expanded, and whether the next entry starts another one
     row: usize,
     fresh: bool,
+    /// The node of the state expanded last in a graph, and its steps
+    last: Option<Node>,
+    drawn_row: Vec<DrawnStep>,
     /// The words of the states found and not yet expanded, where each is listed again once the
     /// search is done with it
     waiting: Option<BudgetedDeque<u64>>,
@@ -706,6 +795,8 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
             level: 1,
             row: 0,
             fresh: true,
+            last: None,
+            drawn_row: Vec::new(),
         }
     }
 
@@ -737,10 +828,16 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
             self.level_end = self.found;
             return Ok(());
         }
-        if std::mem::take(&mut self.fresh) && self.row == self.level_end {
-            w.level()?;
-            self.level_end = self.found;
-            self.level += 1;
+        if std::mem::take(&mut self.fresh) {
+            if graph {
+                self.last = self.nodes.get(self.row).copied();
+                self.drawn_row.clear();
+            }
+            if self.row == self.level_end {
+                w.level()?;
+                self.level_end = self.found;
+                self.level += 1;
+            }
         }
         match entry {
             Entry::Root(_) => {}
@@ -761,6 +858,7 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
                 self.edge(action, self.nodes[logged(discovery)?])?
             }
             // TLC writes nothing of a pruned successor, not even the rank of its predecessor
+            Entry::Pruned { .. } if graph => self.drawn_row.push(None),
             Entry::Seen { .. } | Entry::Pruned { .. } => {}
             Entry::End(_) => {
                 if let Some(waiting) = &mut self.waiting {
@@ -782,7 +880,9 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
             Some(drawn) => drawn,
             none => none.insert(self.w.drawn(&self.actions[action].act)),
         };
-        self.w.edge(self.nodes[self.row], to, drawn)
+        self.w.edge(self.nodes[self.row], to, drawn)?;
+        self.drawn_row.push(Some((action, to)));
+        Ok(())
     }
 }
 
@@ -1010,7 +1110,7 @@ impl DumpWriter {
     }
 
     /// How a graph draws the edges of `act`, which stays the same from the first one on
-    fn drawn(&mut self, act: &Act) -> String {
+    fn drawn(&mut self, act: &Called) -> String {
         let DumpFormat::Dot { labels, colorize } = self.format else {
             return String::new();
         };

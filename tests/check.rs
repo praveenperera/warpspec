@@ -6576,6 +6576,23 @@ mod metal {
         }
     }
 
+    #[test]
+    fn a_one_word_model_keeps_a_bitmap_on_metal_unless_told_otherwise() {
+        for (extra, dense) in [
+            (&[][..], true),
+            (&["--no-dense-bitmap"], false),
+            (&["--slots", "2^18"], false),
+        ] {
+            let v = on_metal(&[&["check", "tests/specs/Grid.tla"], extra].concat(), 0);
+            assert_eq!(counts(&v), (197_136, 673_217, 236), "{extra:?}: {v}");
+            assert_eq!(
+                v["runner"]["extra"]["dense"].is_object(),
+                dense,
+                "{extra:?}: {v}"
+            );
+        }
+    }
+
     /// PaxosCommit with RM = 2 and 3 acceptors: TLC finds 1,321,761 distinct states,
     /// 16,959,159 generated, depth 28
     const PAXOS_COMMIT: [&str; 2] = [
@@ -12242,22 +12259,6 @@ struct Dot {
     ranks: Vec<Vec<String>>,
 }
 
-impl Dot {
-    /// TLC, as it stops at an error in a state's successors, writes that state's steps up to
-    /// the error a second time, the same edges of its strict digraph; drops the second copy
-    fn drop_rewritten_steps(&mut self) {
-        let Some((from, _, _)) = self.edges.last() else {
-            return;
-        };
-        let tail = self.edges.iter().rev().take_while(|e| &e.0 == from).count();
-        let start = self.edges.len() - tail;
-        let half = tail / 2;
-        if tail % 2 == 0 && self.edges[start..start + half] == self.edges[start + half..] {
-            self.edges.truncate(start + half);
-        }
-    }
-}
-
 fn parse_dot(text: &str) -> Dot {
     let body = text
         .strip_prefix("strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n")
@@ -12474,12 +12475,13 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
     }
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
-    // the plain search's verdict, TLC's: Live holds, and Settles fails, on a lasso only the
-    // interpreter closes
+    // the plain search's verdict, TLC's: Live holds, and Settles fails
     for (cfg, backend, code, property) in harness::active_rows(
         [
             ("ViewLive", "jit", 0, None),
             ("ViewLive", "rustc", 0, None),
+            ("ViewLiveFail", "jit", 13, Some("Settles")),
+            ("ViewLiveFail", "rustc", 13, Some("Settles")),
             ("ViewLiveFail", "auto", 13, Some("Settles")),
         ],
         |row| row.1,
@@ -12917,8 +12919,8 @@ fn dump_dot_and_coverage_match_tlc() {
     );
 
     // and at the first step whose action PROPERTY fails to evaluate: A's step to x = 1, so
-    // B's step from the same state is not written. TLC writes that edge twice, the same edge
-    // of its strict digraph
+    // B's step from the same state is not written. The replay of the error writes that edge
+    // once more
     let act = dir.path().join("actionfail.dot");
     let act_arg = act.to_str().expect("utf-8 path");
     let out = run(&[
@@ -12932,26 +12934,23 @@ fn dump_dot_and_coverage_match_tlc() {
     ]);
     // TLC's exit for a false Assert evaluating an action property
     assert_eq!(out.status.code(), Some(14), "{}", stdout(&out));
-    let mut tlc = parse_dot(
+    let tlc = parse_dot(
         &std::fs::read_to_string(repo().join("results/tlc/dump/actionfail.dot"))
             .expect("TLC's dump"),
     );
-    tlc.drop_rewritten_steps();
     let ours = parse_dot(&std::fs::read_to_string(&act).expect("the dump"));
     assert_eq!(ours, tlc);
-    assert_eq!(
-        ours.edges,
-        [("x = 0".to_string(), "x = 1".to_string(), "A".to_string())]
-    );
+    let step = ("x = 0".to_string(), "x = 1".to_string(), "A".to_string());
+    assert_eq!(ours.edges, [step.clone(), step]);
 
     // a run that ends in an error still reports what it explored: a step that fails to
     // evaluate stops LiveDiv's search before any state is new, and Prop's conjunct fails to
-    // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too
+    // evaluate on LiveAssert's first step, x = 0 to itself, which the replay writes once more
     // TLC counts Init again where it rebuilds a trace, and Next where it replays the error
     for (spec, extra, code, init, next, graph) in [
         // Next's division by zero, the Integers module's error, exits 255 as in TLC
         ("LiveDiv", &["--skip-liveness"][..], 255, 2, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 14, 1, (0, 5), (1, 1)),
+        ("LiveAssert", &[][..], 14, 1, (0, 5), (1, 2)),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         let mut args = vec![
@@ -16203,13 +16202,12 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
     let dir = tempfile::tempdir().expect("temp dir");
     for name in ["FailOrder", "OverflowRepeat", "Prefix"] {
         let spec = format!("tests/specs/{name}.tla");
-        let mut tlc = parse_dot(
+        let tlc = parse_dot(
             &std::fs::read_to_string(
                 repo().join(format!("results/tlc/dump/{}.dot", name.to_lowercase())),
             )
             .expect("TLC's dump"),
         );
-        tlc.drop_rewritten_steps();
         let mut seen = Vec::new();
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let plain = json(&run(&[
@@ -18225,6 +18223,37 @@ fn startup_prints_and_unseeded_random_element_bypass_warm_cache() {
         draw_keys[0], draw_keys[1],
         "unseeded RandomElement in Init must redraw a distinct code cache key"
     );
+
+    // Seeded BFS through `warpspec tlc -seed 42` reproduces its startup draw across all backends
+    let seeded_bfs = dir.path().join("SeededBfs.tla");
+    std::fs::write(
+        &seeded_bfs,
+        "---- MODULE SeededBfs ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         ASSUME RandomElement({1, 2}) \\in {1, 2}\n\
+         Init == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("write SeededBfs");
+    for backend in ["interp", "auto", "jit"] {
+        let out = warpspec(&[
+            "tlc",
+            "-workers",
+            "1",
+            "-seed",
+            "42",
+            "-config",
+            cfg.to_str().unwrap(),
+            seeded_bfs.to_str().unwrap(),
+        ])
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .output()
+        .expect("run seeded bfs");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "seeded bfs {backend}: {text}");
+        assert!(
+            text.contains("2 states generated, 1 distinct states found"),
+            "seeded bfs {backend}: {text}"
+        );
+    }
 }
 
 #[test]
@@ -18232,14 +18261,17 @@ fn sparse_var_widens_existing_rec_field_from_rec_source() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spec = dir.path().join("SparseWiden.tla");
     let cfg = dir.path().join("SparseWiden.cfg");
-    std::fs::write(
-        &spec,
-        "---- MODULE SparseWiden ----\nEXTENDS Naturals\nVARIABLES dst, src\n\
-         Init ==\n    /\\ dst \\in {{[a |-> 0], [b |-> x]} : x \\in 0..300}\n\
-             /\\ src \\in {{[a |-> x]} : x \\in 0..300}\n\
-         Next ==\n    /\\ dst' = dst \\cup src\n    /\\ src' = src\n====\n",
-    )
-    .expect("write spec");
+    let body = r#"
+EXTENDS Naturals
+VARIABLES dst, src
+Init ==
+    /\ dst \in {{[a |-> 0], [b |-> x]} : x \in 0..300}
+    /\ src \in {{[a |-> x]} : x \in 0..300}
+Next ==
+    /\ dst' = dst \cup src
+    /\ src' = src
+"#;
+    std::fs::write(&spec, format!("---- MODULE SparseWiden ----{body}====\n")).expect("write spec");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("write cfg");
 
     for backend in ["interp", AUTO_COLD, "jit"] {

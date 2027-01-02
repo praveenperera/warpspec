@@ -524,6 +524,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 self.exec
                     .diagnostic_expansion()
                     .map_err(|r| Fault::unsupported(r.to_string()))?;
+                self.regenerate_expansion(i)?;
                 self.failed_after(f, (Replay::Quiet, None), decision)
                     .map(Some)
             }

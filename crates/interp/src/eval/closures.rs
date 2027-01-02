@@ -362,7 +362,7 @@ impl Reachable<'_> {
         self.walked += 1;
         match v {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
-            Value::Misread(m) => self.values(m.readings()),
+            Value::Misread(m) => self.values(m.both()),
             Value::LazyFun(id) => {
                 self.mark(Handle::Function(*id));
                 Ok(())

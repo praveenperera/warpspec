@@ -445,7 +445,6 @@ fn compare_both_refuses_the_options_it_cannot_compare() {
         &["--compact", "1024"],
         &["--spill", &spill],
         &["--auto-ram", "1G"],
-        &["--frontier", "1024"],
         &["--build-only"],
     ] {
         let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", extra);
@@ -456,10 +455,12 @@ fn compare_both_refuses_the_options_it_cannot_compare() {
         assert!(v["tier0"].is_null(), "{extra:?}: {v}");
     }
 
-    // a table both engines keep is still compared, and so is a model whose values fit the limits
+    // a table both engines keep is still compared, and a GPU's frontier bars neither, nor does a
+    // model whose values fit the limits
     for extra in [
         &["--slots", "1024"][..],
         &["--threads", "2"],
+        &["--frontier", "1024"],
         &["--no-auto-widen", "--int-bits", "16"],
     ] {
         let (code, v) = run_with_policy(&tla, &cfg, "auto", "compare-both", extra);
@@ -582,6 +583,7 @@ fn tier0_only_compiles_nothing_on_any_route() {
         &["--continue"],
         &["--coverage"],
         &["--slots", "1024"],
+        &["--frontier", "1024"],
         &["--max-temps", "5000"],
     ] {
         let (code, v) = warm("tier0-only", extra);
@@ -595,7 +597,6 @@ fn tier0_only_compiles_nothing_on_any_route() {
         &["--checkpoint", saved.as_str()][..],
         &["--spill", spill.as_str()],
         &["--compact", "1024"],
-        &["--frontier", "1024"],
         &["--build-only"],
     ] {
         let (code, v) = warm("tier0-only", extra);

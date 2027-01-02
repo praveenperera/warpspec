@@ -3,8 +3,9 @@
 //! the root's declaration, reaches that reference when the root shares the declaration,
 //! while the named copy `I!G`, a declaration of its own, keeps its body
 
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::startup_checks::{Answer, assert_tlc_or_stop};
-use crate::support::{Verdict, assert_startup_verdict};
+use crate::support::{Verdict, assert_startup_verdict, assert_verdict, check_modes};
 
 const HELPER: &str = "---- MODULE Helper ----\nG == 1\nF == G\n====\n";
 
@@ -194,5 +195,143 @@ fn a_root_local_instance_owns_a_nat_apart_from_its_nested_module() {
             &[],
             want,
         );
+    }
+}
+
+/// A module whose VARIABLE an INSTANCE must substitute, and which reads it primed and under `WF_`
+const COUNTER: &str = "---- MODULE C ----\nEXTENDS Naturals\nVARIABLE ctr\nInit == ctr = 0\nInc == ctr < 2 /\\ ctr' = ctr + 1\nFair == WF_ctr(Inc)\n====\n";
+
+/// SANY refuses each INSTANCE before TLC evaluates anything (exit 150), one that nothing uses
+/// included. Every run reports SANY's error with no part of an answer
+#[test]
+fn an_instance_sany_refuses_ends_every_run_at_the_parse() {
+    let pair = ("E", "---- MODULE E ----\nVARIABLES c, v\nRead == c\n====\n");
+    let bare = ("N", "---- MODULE N ----\nINSTANCE C\n====\n");
+    let value = ("A", "---- MODULE A ----\nctr == 0\n====\n");
+    let reader = ("B", "---- MODULE B ----\nI == INSTANCE C\n====\n");
+    let level = "Level error in instantiating module 'C':";
+    let missing = "Substitution missing for symbol ctr declared at";
+    let cases: [(&str, &str, &[(&str, &str)], &str); 15] = [
+        (
+            "",
+            "P(k) == INSTANCE C WITH nope <- k",
+            &[],
+            "Identifier 'nope' is not a legal target of a substitution.",
+        ),
+        (
+            "",
+            "P(k) == INSTANCE C WITH ctr <- 0, ctr <- 1",
+            &[],
+            "Multiple substitutions for symbol 'ctr' in substitution.",
+        ),
+        (
+            "",
+            "P(k) == INSTANCE E WITH c <- k",
+            &[pair],
+            "Substitution missing for symbol v declared at",
+        ),
+        ("", "P(k) == INSTANCE N", &[bare], missing),
+        // B reads no definition of a module that the root extends beside it
+        ("EXTENDS A, B\n", "", &[value, reader], missing),
+        (
+            "",
+            "ctr(k) == k\nP(k) == INSTANCE C",
+            &[],
+            "Wrong number of arguments (0) given to operator 'ctr'",
+        ),
+        (
+            "",
+            "P(k, k) == INSTANCE C WITH ctr <- k",
+            &[],
+            "Multiply-defined symbol 'k'",
+        ),
+        (
+            "",
+            "P(x) == INSTANCE C WITH ctr <- x",
+            &[],
+            "Multiply-defined symbol 'x'",
+        ),
+        (
+            "",
+            "P(k) == INSTANCE C WITH ctr <- k\nP(k, q) == INSTANCE C WITH ctr <- k",
+            &[],
+            "Multiply-defined symbol 'P!",
+        ),
+        (
+            "",
+            "P(k) == INSTANCE C WITH ctr <- k\nP == INSTANCE C WITH ctr <- 0",
+            &[],
+            "Multiply-defined symbol 'P!",
+        ),
+        ("", "P(k) == INSTANCE C WITH ctr <- x'", &[], level),
+        (
+            "",
+            "P(k) == INSTANCE C WITH ctr <- (TRUE \\cdot TRUE)",
+            &[],
+            level,
+        ),
+        (
+            "",
+            "Bad == x'\nP(k) == INSTANCE C WITH ctr <- Bad",
+            &[],
+            level,
+        ),
+        ("", "ctr == x'\nP(k) == INSTANCE C", &[], level),
+        ("", "ctr == x'\nP == INSTANCE C", &[], level),
+    ];
+    for (extends, defs, others, message) in cases {
+        let tla = format!(
+            "---- MODULE M ----\n{extends}VARIABLE x\n{defs}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        );
+        let modules = [&[("C", COUNTER)], others].concat();
+        for backend in EVERY_BACKEND {
+            for (at, (code, v)) in check_modes(&tla, "INIT Init\nNEXT Next\n", &modules, backend) {
+                let at = format!("{extends}{defs} on {at}: {v}");
+                assert_eq!(code, Some(150), "{at}");
+                let found = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(found.contains(message), "{at}");
+                for part in ["stats", "violation", "trace", "simulation"] {
+                    assert!(v[part].is_null(), "{part}: {at}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC takes `= [N]value` for a name that `N` does not define, leaving `I!Get` at 1, for an
+/// operator with a parameter, whose every application is then the value, and for `A`'s LOCAL
+/// `Val`, which `A`'s own operators read and the `Val` of `B` is not (each exit 0, 1 distinct,
+/// 2 generated, and exit 12 where `Inv` wants another value)
+#[test]
+fn a_value_scoped_to_a_module_reaches_only_that_modules_definition() {
+    let plain = [("N", "---- MODULE N ----\nGet == 1\n====\n")];
+    let applied = [("N", "---- MODULE N ----\nGet(a) == a\n====\n")];
+    let local = [
+        (
+            "A",
+            "---- MODULE A ----\nLOCAL Val == 0\nRead == Val\n====\n",
+        ),
+        ("B", "---- MODULE B ----\nVal == 0\n====\n"),
+    ];
+    let named = "CONSTANT V\nI == INSTANCE N";
+    let both = "EXTENDS A, B\nCONSTANT V";
+    for (head, read, others, scoped, holds, fails) in [
+        (named, "I!Get", &plain[..], "Nope = [N]v", "1", "V"),
+        (named, "I!Get(1)", &applied, "Get = [N]v", "V", "1"),
+        (both, "Read", &local, "Val = [A]1", "1", "0"),
+        (both, "Val", &local, "Val = [A]1", "0", "1"),
+    ] {
+        let what = format!("{read} under {scoped}");
+        let cfg =
+            format!("CONSTANT V = v\nCONSTANT {scoped}\nINIT Init\nNEXT Next\nINVARIANT Inv\n");
+        for (want, verdict) in [
+            (holds, Verdict::Ok(1, 2)),
+            (fails, Verdict::Violated(12, "Inv")),
+        ] {
+            let tla = format!(
+                "---- MODULE M ----\n{head}\nVARIABLE x\nInit == x = {read}\nNext == UNCHANGED x\nInv == x = {want}\n====\n"
+            );
+            assert_verdict(&what, &tla, &cfg, others, verdict);
+        }
     }
 }

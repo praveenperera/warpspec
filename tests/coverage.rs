@@ -35,6 +35,31 @@ fn states(text: &str) -> String {
     shown.collect::<Vec<_>>().join(" | ")
 }
 
+/// The edges of a DOT graph in the order it has them, each with its action and the variables of
+/// its two states
+fn edges(text: &str) -> String {
+    let (mut names, mut edges) = (BTreeMap::new(), Vec::new());
+    for line in text.lines() {
+        let Some((ids, label)) = line.split_once(" [label=\"") else {
+            continue;
+        };
+        let label = label.split_once('"').expect("a closed label").0;
+        match ids.split_once(" -> ") {
+            Some((from, to)) => edges.push((from, label, to)),
+            None => {
+                let label = label.replace("/\\\\ ", "");
+                let parts = label.split("\\n").map(|v| v.split_whitespace().collect());
+                let mut state: Vec<String> = parts.collect();
+                state.sort();
+                names.insert(ids, state.join(";"));
+            }
+        }
+    }
+    let shown =
+        (edges.iter()).map(|(from, by, to)| format!("{} -{by}> {}", names[from], names[to]));
+    shown.collect::<Vec<_>>().join(" | ")
+}
+
 fn rows(report: &Value) -> BTreeMap<String, String> {
     let rows = report["coverage"].as_array().expect("coverage rows").iter();
     rows.map(|row| {
@@ -93,6 +118,7 @@ fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
         rows(&report),
         states(&std::fs::read_to_string(&list).expect("the list of states")),
     );
+    let drawn = want["graph"].as_str();
     let tlc: BTreeMap<String, String> =
         serde_json::from_value(want["coverage"].clone()).expect("TLC's rows");
     let want = (
@@ -100,7 +126,20 @@ fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
         tlc,
         text("states"),
     );
-    (got != want).then(|| format!("\n   TLC {want:?}\n  here {got:?}"))
+    if got != want {
+        return Some(format!("\n   TLC {want:?}\n  here {got:?}"));
+    }
+    let drawn = drawn?;
+    let graph = dir.join("states.dot");
+    let mut args = vec!["check", &spec, path.to_str().unwrap()];
+    args.extend(["--dump-dot", graph.to_str().unwrap()]);
+    args.extend(engine);
+    let out = run(&args);
+    if out.status.code() != exit {
+        return Some(format!("exit {:?}, not {exit:?}: {out:?}", out.status));
+    }
+    let got = edges(&std::fs::read_to_string(&graph).expect("the graph"));
+    (got != drawn).then(|| format!("\n   TLC draws {drawn}\n  here {got}"))
 }
 
 fn agree(spec: &str) {
@@ -145,6 +184,13 @@ fn a_failure_counts_what_tlc_generates_again() {
 #[test]
 fn a_raising_check_counts_the_successor_it_raised_on() {
     agree("CoverRaise.tla");
+}
+
+/// An error after which TLC steps the state it stopped at again, to successors the search never
+/// reached, and where its liveness step raised, whose replay meets no error
+#[test]
+fn an_error_replay_counts_lists_and_draws_its_steps() {
+    agree("CoverReplay.tla");
 }
 
 /// A failure whose Init, Next or VIEW reads a register, or whose successor has no fingerprint,

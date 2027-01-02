@@ -96,7 +96,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use warpspec_abi::search_counts::{ClosingTotals, WalkRoots};
+use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 use warpspec_abi::wire::graph::GraphLog;
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
@@ -584,7 +584,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
-        roots: WalkRoots,
+        init: crate::InitCount,
         claim: claim::ExitClaim,
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
@@ -597,16 +597,19 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let claim::SearchExit::Simulate(exit) = claim.outcome() else {
             return Err(self.rejected());
         };
-        if roots.generated == 0 || exit.stats.initial != roots {
+        // with every initial state pruned, no behavior starts and only one of them can fail
+        let starts = init.distinct > 0 || matches!(exit.end, claim::WalkEnd::Init(_));
+        if init.generated == 0 || exit.stats.initial != init.generated || !starts {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, claim.seconds(), |words| {
-            let row = model
-                .decode(&input.input.startup.tree, words)
-                .map_err(|_| self.rejected())?;
-            value(&row)
-        })?;
+        let evidence =
+            crate::simulate::Evidence::decode(exit, (init.distinct, claim.seconds()), |words| {
+                let row = model
+                    .decode(&input.input.startup.tree, words)
+                    .map_err(|_| self.rejected())?;
+                value(&row)
+            })?;
         self.finish_walk(Some(evidence))
     }
 
@@ -638,10 +641,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         context.seconds = Some(found.stats.seconds as u64);
         m.search.walk.set(Some(context));
         let stats = crate::Stats {
-            init: found.stats.initial.map(|roots| crate::InitCount {
-                generated: roots.generated,
-                distinct: roots.kept,
-            }),
+            init: found
+                .stats
+                .initial
+                .map(|(generated, distinct)| crate::InitCount {
+                    generated,
+                    distinct,
+                }),
             seconds: found.stats.seconds,
             ..Default::default()
         };
@@ -932,7 +938,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 graph,
             )) => {
                 let (coverage, dump) = graph
-                    .reports(prog)
+                    .reports(&self.m)
                     .map_err(|f| after_startup(&self.m, stop(f)))?
                     .ok_or_else(|| Stop::Fault("a passing search that stopped in Init".into()))?;
                 self.m.output.prints.enter(PrintPhase::Search);
@@ -959,16 +965,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 )))
             }
             SearchInput::Compiled((BoundEvidence::Witness(w), graph)) => {
-                let logged = graph
-                    .reports(prog)
-                    .map_err(|f| after_startup(&self.m, stop(f)))?;
-                run(*self.phase.started, finalizing, SearchInput::Compiled(w)).map(|answer| {
-                    answer.map(
+                let answer = run(*self.phase.started, finalizing, SearchInput::Compiled(w));
+                // the recovery of a failure writes to the dump after the search
+                let logged = graph.reports(&self.m).map_err(stop);
+                answer.and_then(|answer| {
+                    let logged = logged?;
+                    Ok(answer.map(
                         |((verdict, stats, trace, symmetry, coverage, dump), ending)| {
                             let (coverage, dump) = logged.unwrap_or((coverage, dump));
                             ((verdict, stats, trace, symmetry, coverage, dump), ending)
                         },
-                    )
+                    ))
                 })
             }
             // only TLC's graph of orbits tells where its search meets the error, or whether it

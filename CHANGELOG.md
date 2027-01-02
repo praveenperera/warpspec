@@ -21,7 +21,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 ### Compiler and backends
 
 - Automatic selection runs `--coverage`, `--dump-dot` and `--dump-states` on the JIT. A compiled search logs its steps in a byte or a few each. A dump with a set TLC may write by its definition, such as `1..3`, still comes from the interpreter.
-- `--coverage` counts what TLC counts after the search: the states it generates again when it checks temporal properties, rebuilds a counterexample or replays an error. Init's row gives every state `Init` gave and, as `generated`, those with the candidates it rejected. With a temporal property, `--dump-states` writes each expanded state again after its successors, as TLC does.
+- `--coverage` counts what TLC counts after the search: the states it generates again when it checks temporal properties, rebuilds a counterexample or replays an error. Init's row gives every state `Init` gave and, as `generated`, those with the candidates it rejected. With a temporal property, `--dump-states` writes each expanded state again after its successors, as TLC does. After an evaluation error, `--dump-states` and `--dump-dot` also write what TLC's replay of the error writes: the steps of the failing state once more and the states only the replay reaches.
 - The Cranelift JIT, the rustc runner, Metal and CUDA (direct PTX and NVRTC) all compile from one verified intermediate representation, built from the typed spec.
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
@@ -40,6 +40,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
 - A GPU check that cannot order a failure within 2^26 states, or within a higher `--trace-limit`, goes to the CPU. So does one that lacks the memory to. This holds with `--gpu` too, and the report names the GPU that searched and the CPU that settled the check (`gpu_ineligible.outcome` is `cpu_settled`).
 - A GPU search that fills a table, a frontier or a compact set that cannot grow is run again on the CPU under the same options. `--gpu` stops and names the option to raise. A violation found in the same level is still reported.
+- A check with `--frontier` that runs on the CPU says in `notes` that the option sizes only a GPU search.
 - `--gpu --threads 1` runs under a `VIEW`. GPU searches keep the state TLC keeps for each view.
 - NVRTC now compiles the search of a model with `PROPERTIES` too, under `WARPSPEC_CUDA_BACKEND=nvrtc`. Direct PTX kernels check its liveness.
 - An NVRTC download replaces a damaged copy in the cache.

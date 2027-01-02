@@ -14,7 +14,7 @@ use pipeline::Fixture;
 use runner::jit::JitRun;
 use serde_json::json;
 use warpspec_abi::check_order::Fate;
-use warpspec_abi::search_counts::{InitBatch, WalkRoots, WalkStats, WorkerStop};
+use warpspec_abi::search_counts::{InitBatch, WalkStats, WorkerStop};
 use warpspec_abi::wire::claim::{
     Admission, BfsExit, Candidate, Check, EngineStop, InitExit, InitFault, InitTail, Initial,
     InitialCheck, Predicate, Progress, Request, Search, SearchExit, SimulationExit, Stop, WalkEnd,
@@ -153,7 +153,7 @@ Keep == {keep}
     };
     let exit = run.unwrap().search_with(&Default::default()).unwrap();
     if let SearchExit::Simulate(walk) = exit.claim().outcome() {
-        assert_eq!(walk.stats.initial.generated, generated);
+        assert_eq!(walk.stats.initial, generated);
     }
     exit
 }
@@ -272,14 +272,14 @@ fn compiled_walks_apply_only_constraints_before_the_failing_state() {
     const THREE: &str = r"TLCSet(1, 0) /\ x \in 0..2";
     const PRUNE_FIRST: &str = r"TLCSet(1, x + 1) /\ x # 0";
     const PRUNE_MIDDLE: &str = r"TLCSet(1, x + 1) /\ x # 1";
-    for (init, inv, keep, [batch, kept], ordinal, last) in [
-        (ONE, State("x # 0"), "TLCSet(1, 9)", [1, 1], 0, 0),
+    for (init, inv, keep, batch, ordinal, last) in [
+        (ONE, State("x # 0"), "TLCSet(1, 9)", 1, 0, 0),
         // the first invariant reads zero, the second reads the first constraint's write
-        (TWO, Register(0), "TLCSet(1, 9)", [2, 2], 1, 9),
-        (TWO, Register(0), PRUNE_FIRST, [2, 1], 1, 1),
-        (TWO, State("x # 1"), PRUNE_FIRST, [2, 1], 1, 1),
-        (THREE, State("x # 1"), PRUNE_FIRST, [3, 2], 1, 1),
-        (THREE, State("x # 2"), PRUNE_MIDDLE, [3, 2], 2, 2),
+        (TWO, Register(0), "TLCSet(1, 9)", 2, 1, 9),
+        (TWO, Register(0), PRUNE_FIRST, 2, 1, 1),
+        (TWO, State("x # 1"), PRUNE_FIRST, 2, 1, 1),
+        (THREE, State("x # 1"), PRUNE_FIRST, 3, 1, 1),
+        (THREE, State("x # 2"), PRUNE_MIDDLE, 3, 2, 2),
     ] {
         for search in [Search::Simulate(WALK), Search::Generate(WALK)] {
             let (claim, registers, seen) = compiled(init, inv, keep, search).into_parts();
@@ -287,10 +287,7 @@ fn compiled_walks_apply_only_constraints_before_the_failing_state() {
                 claim.outcome(),
                 &SearchExit::Simulate(SimulationExit {
                     stats: WalkStats {
-                        initial: WalkRoots {
-                            generated: batch,
-                            kept
-                        },
+                        initial: batch,
                         generated: batch,
                         completed_walks: 0,
                         max_depth_reached: 0,

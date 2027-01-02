@@ -318,11 +318,13 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        // the replay follows the branch a conditional takes, whose value this updates
-        let (f, mut v) = match self.in_diagnostic() {
-            true => self.comparison_operand(f, env, cx)?,
-            false => (f, self.eval(f, env, cx)?),
+        // the replay follows the branch a conditional takes, whose value this updates, and the
+        // parts no path names are passed on
+        let (f, v) = match self.in_diagnostic() {
+            true => self.selected_operand(f, env, cx, Self::held)?,
+            false => (f, self.held(f, env, cx)?),
         };
+        let mut v = self.taken_whole(v)?;
         for (done, (path, x)) in ups.iter().enumerate() {
             let keys = path
                 .iter()

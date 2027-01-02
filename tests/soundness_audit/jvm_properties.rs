@@ -736,6 +736,102 @@ fn typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot() 
             "native cdot on {backend}: {v}"
         );
     }
+
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let java_opts = [
+        "-Djava.version=warpspec-sentinel",
+        "-Djava.vendor=sentinel",
+        "-Dsun.java.command=sentinel",
+        "-Dos.name=sentinel",
+        "-Djdk.debug=sentinel",
+        "-Dnative.encoding=sentinel",
+        "-Dstdin.encoding=sentinel",
+        "-Dfoo=bar",
+        "-Dtlc2.tool.impl.Tool.cdot=TrUe",
+        "-Dtlc2.TLC.foo=custom",
+    ];
+    let jvm_owned = [
+        "-Djava.version",
+        "-Djava.vendor",
+        "-Dsun.java.command",
+        "-Dos.name",
+        "-Djdk.debug",
+        "-Dnative.encoding",
+        "-Dstdin.encoding",
+    ];
+    for (i, key) in jvm_owned.into_iter().enumerate() {
+        let name = format!("JvmOverride{i}");
+        write_spec(
+            dir.path(),
+            &name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\n\
+                 ASSUME TLCGet({key:?}) = \"sentinel\"\n\
+                 Init == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let out = java(dir.path(), backend, &java_opts, &format!("{name}.tla"));
+            let out_text = text(&out);
+            assert_eq!(out.status.code(), Some(1), "{key} on {backend}: {out_text}");
+            assert!(
+                out_text.contains("JVM owns"),
+                "{key} on {backend}: {out_text}"
+            );
+        }
+    }
+
+    write_spec(
+        dir.path(),
+        "JavaUserAndTlcProps",
+        "---- MODULE JavaUserAndTlcProps ----\nEXTENDS TLC\nVARIABLE x\n\
+         ASSUME TLCGet(\"-Dfoo\") = \"bar\"\n\
+         ASSUME TLCGet(\"-Dunset.prop\") = \"-Dunset.prop\"\n\
+         ASSUME TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") = \"TrUe\"\n\
+         ASSUME TLCGet(\"-Dtlc2.TLC.foo\") = \"custom\"\n\
+         Init == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    write_spec(
+        dir.path(),
+        "JavaUnsetTlc",
+        "---- MODULE JavaUnsetTlc ----\nEXTENDS TLC\nVARIABLE x\n\
+         ASSUME TLCGet(\"-Dtlc2.TLC.bar\") = \"-Dtlc2.TLC.bar\"\n\
+         Init == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+        let ok = java(dir.path(), backend, &java_opts, "JavaUserAndTlcProps.tla");
+        let ok_text = text(&ok);
+        assert_eq!(
+            ok.status.code(),
+            Some(0),
+            "user+tlc on {backend}: {ok_text}"
+        );
+        assert!(
+            ok_text.contains("2 states generated, 1 distinct states found"),
+            "user+tlc on {backend}: {ok_text}"
+        );
+
+        let unset = java(dir.path(), backend, &java_opts, "JavaUnsetTlc.tla");
+        let unset_text = text(&unset);
+        assert_eq!(
+            unset.status.code(),
+            Some(1),
+            "unset tlc on {backend}: {unset_text}"
+        );
+        assert!(
+            unset_text.contains("TLC may set"),
+            "unset tlc on {backend}: {unset_text}"
+        );
+    }
 }
 
 #[test]
