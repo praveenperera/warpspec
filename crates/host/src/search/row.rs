@@ -373,6 +373,20 @@ pub(crate) fn failed_build(fault: u32, site: u64, occurrence: Occurrence) -> Row
     stop
 }
 
+/// Whether a build past the one that fails a depth-first row is a member of TLC's vector, which
+/// it is once generated, whether or not its own fingerprint would fail
+fn completes_vector(outcome: BuildOutcome) -> bool {
+    match outcome {
+        BuildOutcome::Kept | BuildOutcome::Pruned { .. } => true,
+        BuildOutcome::Failed { fault, site } => {
+            matches!(classify_site(site), SiteRef::Generated)
+                && FaultKind::from_code(fault)
+                    .is_some_and(|kind| kind.raised().is_some() && !kind.is_pruning())
+        }
+        BuildOutcome::Intermediate | BuildOutcome::Fork => false,
+    }
+}
+
 fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
     let constraint = ConstraintKind::of(kind.stage());
     let classified = classify_site(site);
@@ -590,7 +604,7 @@ impl<P: Spec> Expansion<'_, P> {
             if failed != action {
                 return Err(stop);
             }
-            if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
+            if !completes_vector(b.outcome) {
                 return Err(RowStop::Refusal("incomplete depth-first action vector"));
             }
             if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
@@ -601,7 +615,18 @@ impl<P: Spec> Expansion<'_, P> {
         }
         match b.outcome {
             BuildOutcome::Intermediate => unreachable!("counted above"),
-            BuildOutcome::Failed { fault, site } => Err(self.failed(action, &b, fault, site)),
+            BuildOutcome::Failed { fault, site } => {
+                let stop = self.failed(action, &b, fault, site);
+                if let Visit::Iteration { unchecked, .. } = &mut self.row.visit
+                    && matches!(stop, RowStop::Fault(ExpansionFault::Fingerprint { .. }))
+                {
+                    // TLC has the action's whole vector before it fingerprints the first member
+                    *unchecked = u64::from(b.copies - 1);
+                    self.tail = Some((action, stop));
+                    return Ok(());
+                }
+                Err(stop)
+            }
             BuildOutcome::Fork => Err(self.fork(action, &b)),
             BuildOutcome::Kept => self.copies(action, &b, Successor::Kept),
             BuildOutcome::Pruned { code } => {
@@ -742,7 +767,7 @@ impl<P: Spec> Expansion<'_, P> {
             return RowStop::Fault(failure);
         }
         let stop = build_stop(kind, site, at);
-        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. } | ExpansionFault::Fingerprint { .. })) {
+        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. })) {
             return RowStop::Refusal("incomplete depth-first action vector");
         }
         stop

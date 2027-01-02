@@ -737,3 +737,34 @@ fn typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot() 
         );
     }
 }
+
+#[test]
+fn native_jvm_and_config_tlcget_in_init_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "JvmInit",
+            "---- MODULE JvmInit ----\nEXTENDS TLC, Integers\nVARIABLE x\n\
+             Init == x = TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\")\nNext == UNCHANGED x\n====\n",
+        ),
+        (
+            "ConfigInit",
+            "---- MODULE ConfigInit ----\nEXTENDS TLC, Integers\nVARIABLE x\n\
+             Init == x = TLCGet(\"config\").mode\nNext == UNCHANGED x\n====\n",
+        ),
+    ];
+    for (name, tla) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, tla, "INIT Init\nNEXT Next\n");
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(0), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+            assert_eq!(
+                crate::harness::counts(&v),
+                (1, 2, 1),
+                "{name} on {backend}: {v}"
+            );
+        }
+    }
+}

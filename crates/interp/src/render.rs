@@ -151,7 +151,7 @@ impl Trace {
 }
 
 /// The field of an ALIAS's record that formats the others
-const FORMAT: &str = "_format";
+pub(crate) const FORMAT: &str = "_format";
 
 /// A record in TLC field order, with the optional format applied only to the printed fields, or
 /// why that format gives no text

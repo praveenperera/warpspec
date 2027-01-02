@@ -9,12 +9,37 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use warpspec_abi::CapacityKind;
+use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_cuda::search as cuda;
 use warpspec_host::BucketCount;
 use warpspec_lir::Blocker;
 use warpspec_lir::gpu::{Kind, SubjectKind};
 use warpspec_lir::meta::ModelMeta;
 use warpspec_store::cset;
+
+/// What a run keeps on the device, which decides how a person can make it ask for less
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// The states a search visited, whose keys `--compact` can hold in less memory
+    Keys,
+    /// The states a search visited, for a VIEW or PROPERTIES, which `--compact` refuses
+    Whole,
+    /// Random walks, which visit without a record
+    Walks,
+}
+
+impl Holds {
+    /// What the run `claim` asks for keeps, where `view` says the model has a VIEW
+    pub fn of(claim: &Request, view: bool) -> Self {
+        match claim.search {
+            Search::Simulate(_) | Search::Generate(_) => Self::Walks,
+            Search::Bfs | Search::Dfid { .. } | Search::Continue if view || claim.liveness => {
+                Self::Whole
+            }
+            Search::Bfs | Search::Dfid { .. } | Search::Continue => Self::Keys,
+        }
+    }
+}
 
 /// The search a check asks a GPU for
 #[derive(Clone, Debug)]
@@ -121,16 +146,23 @@ impl SearchOptions {
         }
     }
 
-    /// The blocker for a buffer of this search that filled, naming the option that sizes it
-    pub fn full(&self, kind: CapacityKind) -> Blocker {
+    /// The blocker for a buffer of this search, which keeps `holds`, that filled. It names the
+    /// option that sizes the buffer
+    pub fn full(&self, kind: CapacityKind, holds: Holds) -> Blocker {
         let reason = format!("GPU search reached its {} capacity limit", kind.as_wire());
         let (sized_by, hint) = match (kind, &self.visited) {
-            (CapacityKind::TableFull, Visited::Table { slots: Some(_), .. }) => (
-                Some("--slots"),
-                "raise --slots, leave it out to let the table grow, or use --compact",
-            ),
-            (CapacityKind::TableFull, Visited::Table { slots: None, .. }) => {
-                (None, "add --compact to keep the visited set in less memory")
+            (CapacityKind::TableFull, Visited::Table { slots, .. }) => {
+                let hint = match (slots, holds) {
+                    (Some(_), Holds::Keys) => {
+                        "raise --slots, leave it out to let the table grow, or use --compact"
+                    }
+                    (Some(_), Holds::Whole | Holds::Walks) => {
+                        "raise --slots, or leave it out to let the table grow"
+                    }
+                    (None, Holds::Keys) => "add --compact to keep the visited set in less memory",
+                    (None, Holds::Whole | Holds::Walks) => "",
+                };
+                (slots.map(|_| "--slots"), hint)
             }
             (CapacityKind::TableFull, Visited::Compact { .. }) => (
                 Some("--slots"),
@@ -174,28 +206,39 @@ impl SearchOptions {
         }
     }
 
-    /// The blocker for device memory this search could not get, as `why` says
-    pub fn unallocated(&self, why: String) -> Blocker {
-        let hint = match (&self.visited, self.frontier) {
-            (Visited::Table { slots: None, .. }, None) => "",
-            (Visited::Table { slots: None, .. }, Some(_)) => "lower --frontier, ",
-            (Visited::Table { slots: Some(_), .. }, None) => "lower --slots, ",
-            (Visited::Table { slots: Some(_), .. }, Some(_)) => "lower --slots or --frontier, ",
-            (Visited::Compact { .. }, _) => {
-                return Blocker::new(
+    /// The blocker for device memory a run that keeps `holds` could not get, as `why` says
+    pub fn unallocated(&self, why: String, holds: Holds) -> Blocker {
+        let sizes = match (&self.visited, self.frontier) {
+            _ if holds == Holds::Walks => {
+                return flag(
                     Kind::Capacity,
                     why,
-                    "lower --compact, --slots or --frontier, or run with --cpu",
+                    "lower --num-traces, which bounds the walks the GPU holds at once, or run \
+                     with --cpu"
+                        .into(),
+                    "--num-traces",
                 );
             }
+            (Visited::Table { slots: None, .. }, None) => None,
+            (Visited::Table { slots: None, .. }, Some(_)) => Some("lower --frontier"),
+            (Visited::Table { slots: Some(_), .. }, None) => Some("lower --slots"),
+            (Visited::Table { slots: Some(_), .. }, Some(_)) => Some("lower --slots or --frontier"),
+            (Visited::Compact { .. }, _) => Some("lower --compact, --slots or --frontier"),
         };
-        Blocker::new(
-            Kind::Capacity,
-            why,
-            format!(
-                "{hint}add --compact to keep the visited set in less memory, or run with --cpu"
-            ),
-        )
+        let compact = match (&self.visited, holds) {
+            (Visited::Table { .. }, Holds::Keys) => {
+                Some("add --compact to keep the visited set in less memory")
+            }
+            (Visited::Table { .. }, Holds::Whole | Holds::Walks) | (Visited::Compact { .. }, _) => {
+                None
+            }
+        };
+        let ways: Vec<&str> = sizes.into_iter().chain(compact).collect();
+        let hint = match ways.as_slice() {
+            [] => "run with --cpu".to_owned(),
+            ways => format!("{}, or run with --cpu", ways.join(", ")),
+        };
+        Blocker::new(Kind::Capacity, why, hint)
     }
 
     /// The CUDA search on device `device`, whose report of `deadlock` the check's claim fixes
@@ -784,13 +827,65 @@ mod tests {
             (&set, CapacityKind::CandidateOverflow, Some("--frontier")),
             (&set, CapacityKind::CompactSetFull, Some("--compact")),
         ] {
-            let why = options.full(kind);
+            let why = options.full(kind, Holds::Keys);
             assert_eq!(subject(&why), want, "{kind:?}");
             assert_eq!(why.kind, Kind::Capacity);
             assert_eq!(
                 why.reason,
                 format!("GPU search reached its {} capacity limit", kind.as_wire())
             );
+        }
+    }
+
+    /// Advice for less memory names only options the run takes: no --compact where a VIEW or the
+    /// PROPERTIES refuse it, and the count of walks for walks
+    #[test]
+    fn a_memory_hint_names_options_the_run_takes() {
+        let compact_set = "add --compact to keep the visited set in less memory";
+        let fixed = table(Some(1000), Some(100), true);
+        let grows = table(None, None, true);
+        for (options, holds, subject_is, hint) in [
+            (
+                &fixed,
+                Holds::Keys,
+                None,
+                format!("lower --slots or --frontier, {compact_set}, or run with --cpu"),
+            ),
+            (
+                &grows,
+                Holds::Keys,
+                None,
+                format!("{compact_set}, or run with --cpu"),
+            ),
+            (
+                &fixed,
+                Holds::Whole,
+                None,
+                "lower --slots or --frontier, or run with --cpu".into(),
+            ),
+            (&grows, Holds::Whole, None, "run with --cpu".into()),
+            (
+                &grows,
+                Holds::Walks,
+                Some("--num-traces"),
+                "lower --num-traces, which bounds the walks the GPU holds at once, or run with \
+                 --cpu"
+                    .into(),
+            ),
+        ] {
+            let why = options.unallocated("no room".into(), holds);
+            assert_eq!(why.hint, hint, "{holds:?}");
+            assert_eq!(subject(&why), subject_is, "{holds:?}");
+            assert_eq!((why.kind, why.reason.as_str()), (Kind::Capacity, "no room"));
+        }
+        for (options, holds, offered) in [
+            (&fixed, Holds::Keys, true),
+            (&fixed, Holds::Whole, false),
+            (&grows, Holds::Keys, true),
+            (&grows, Holds::Whole, false),
+        ] {
+            let why = options.full(CapacityKind::TableFull, holds);
+            assert_eq!(why.hint.contains("--compact"), offered, "{holds:?}");
         }
     }
 }

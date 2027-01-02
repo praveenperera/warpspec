@@ -225,6 +225,11 @@ gate still uses their runners. Waiting would end each of them about 5 minutes la
 
 A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
 a branch's caches for that branch alone, except for those of `master`, which every branch reads.
+Only pull requests and `master` save a cache. A run of another branch or of a tag reads what `master`
+saved, because the repository has 10 GB for all caches and GitHub removes old ones above that. When
+`quick-gate` starts without a cache, its summary says so, with the size of all caches. Such a run
+takes longer, because it compiles every dependency again, so leave it out of a comparison of times.
+`scripts/ci_tests.py validate` checks the condition of every step that saves a cache.
 
 Record durations again from a finished run, naming the timings to replace, the
 libtest threads the jobs used and a pattern for their names:

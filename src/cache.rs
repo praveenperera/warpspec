@@ -136,6 +136,12 @@ fn os_root(
     Some(parent.join("warpspec"))
 }
 
+/// The NVRTC installs beside the entries of the cache `cache` configures, which `--no-cache` does
+/// not turn off
+pub(crate) fn nvrtc_installs(cache: &crate::request::Cache) -> Result<Installs, NoDirectory> {
+    resolve(cache.directory().cloned()).map(Installs::under)
+}
+
 /// The encoded code image the cache at `root` holds under `key`
 pub(crate) fn read(root: &Path, key: &Key) -> Result<Vec<u8>> {
     EntryFile::Code.read(root, key)
@@ -216,11 +222,6 @@ impl Store {
             options: options.clone(),
             limits,
         }))
-    }
-
-    /// The NVRTC installs beside this cache's entries
-    pub(crate) fn nvrtc_installs(&self) -> Installs {
-        Installs::under(self.root.clone())
     }
 
     /// Whether JIT `.wscode` images may be read from or written to this cache

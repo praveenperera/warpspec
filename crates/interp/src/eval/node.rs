@@ -42,6 +42,17 @@ pub(super) enum Branch<'p> {
 }
 
 impl<'p> Branch<'p> {
+    /// Whether the two guards led to one branch
+    pub(super) fn is_one_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Into { expr: a, env: None }, Self::Into { expr: b, env: None }) => {
+                std::ptr::eq(*a, *b)
+            }
+            (Self::Leaf, Self::Leaf) => true,
+            (Self::Into { .. } | Self::Leaf, _) => false,
+        }
+    }
+
     /// The branch `e` always takes, which evaluates no guard, so a reader that must not run
     /// one again may ask
     pub(super) fn unguarded(e: &'p Expr, env: &Env<'p>) -> Self {

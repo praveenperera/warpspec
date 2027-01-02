@@ -98,6 +98,18 @@ Inv == x # 4
 ";
 const INV: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
+/// The invariant raises on the initial state 0, which the constraint of `RAISE_PRUNED` prunes
+const RAISE_INIT: &str = r"---- MODULE RaiseInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {1, 0}
+Next == x' = x
+Inv == 1 \div x = 1
+Positive == x > 0
+====
+";
+const RAISE_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Positive\nINVARIANT Inv\n";
+
 /// The constraint prunes every other initial state, so a behavior's draw and the place of its
 /// first state in Init's order differ
 const GATE: &str = r"---- MODULE Gate ----
@@ -109,13 +121,13 @@ Slip == x' = x + 1
 Next == Jump \/ Slip
 Odd == x % 2 = 1
 None == x > 50
-Any == x < 30
+Small == x < 30
 Low == x < 9
 Two == x # 2
 Three == x # 3
 ====
 ";
-const GATE_ANY: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANT Any\n";
+const GATE_SMALL: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANT Small\n";
 const GATE_LOW: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANT Low\n";
 /// The pruned initial state 2 fails, before the kept one that does
 const GATE_PRUNED: &str = "INIT Init\nNEXT Next\nCONSTRAINT Odd\nINVARIANTS Three Two\n";
@@ -294,11 +306,39 @@ struct Device {
 }
 
 impl Device {
-    fn new(case: &Case<'_>) -> Self {
+    /// A device that has judged the initial states and walked no behavior
+    fn idle(case: &Case<'_>) -> Self {
         let module = case.package.lir().unwrap();
         let model = CompiledModel::compile(module).unwrap();
         let meta = &module.meta;
-        let words = meta.words as usize;
+        Self {
+            codes: meta
+                .init
+                .chunks(meta.words as usize)
+                .map(|s| model.invariants_hold(s))
+                .collect(),
+            out: SimOutcome {
+                totals: Totals::default(),
+                failed: None,
+                device: "mock".into(),
+                setup_s: 0.0,
+                seconds: 0.0,
+                gpu_s: 0.0,
+                chunks: 1,
+                command_buffers: 1,
+            },
+            states: Vec::new(),
+            record: Walk::default(),
+            traced: TracedModel::compile(module).unwrap(),
+            actions: meta.tlc_action_ids.clone(),
+            model,
+            short_rows: false,
+            opened: 0,
+        }
+    }
+
+    fn new(case: &Case<'_>) -> Self {
+        let mut device = Self::idle(case);
         let exit = (case.cpu)(None);
         let walks = simulation(&exit);
         let stats = &walks.stats;
@@ -306,23 +346,12 @@ impl Device {
             Search::Simulate(w) | Search::Generate(w) => w.selected_walk.unwrap_or(0),
             other => panic!("{other:?}"),
         };
-        let mut out = SimOutcome {
-            totals: Totals {
-                completed: stats.completed_walks,
-                steps: stats.total_depth,
-                generated: stats.generated - stats.initial.generated,
-                max_depth: stats.max_depth_reached,
-            },
-            failed: None,
-            device: "mock".into(),
-            setup_s: 0.0,
-            seconds: 0.0,
-            gpu_s: 0.0,
-            chunks: 1,
-            command_buffers: 1,
+        device.out.totals = Totals {
+            completed: stats.completed_walks,
+            steps: stats.total_depth,
+            generated: stats.generated - stats.initial.generated,
+            max_depth: stats.max_depth_reached,
         };
-        let mut states = Vec::new();
-        let mut record = Walk::default();
         if let WalkEnd::Failure {
             path,
             successors,
@@ -337,20 +366,24 @@ impl Device {
             let (err, code) = match failure {
                 ExpansionFault::Check(SuccessorCheck::Invariant { .. }) => (
                     ERR_INVARIANT,
-                    model.invariants_hold(&successors.last().unwrap().state),
+                    device
+                        .model
+                        .invariants_hold(&successors.last().unwrap().state),
                 ),
                 ExpansionFault::Deadlock => (ERR_DEADLOCK, 0),
                 ExpansionFault::Next { .. } => {
                     generated -= successors.len() as u64;
-                    out.totals.generated -= successors.len() as u64;
+                    device.out.totals.generated -= successors.len() as u64;
                     (ERR_ENCODING, 0)
                 }
                 other => panic!("{other:?}"),
             };
             let steps = path.steps.len() as u64;
-            states.push(path.initial.state.clone());
-            states.extend(path.steps.iter().map(|s| s.state.clone()));
-            record = Walk {
+            device.states.push(path.initial.state.clone());
+            device
+                .states
+                .extend(path.steps.iter().map(|s| s.state.clone()));
+            device.record = Walk {
                 generated,
                 steps,
                 status: WALK_FAILED,
@@ -358,7 +391,7 @@ impl Device {
                 code,
                 ..Walk::default()
             };
-            out.failed = Some(Failed {
+            device.out.failed = Some(Failed {
                 id,
                 steps,
                 err,
@@ -366,21 +399,7 @@ impl Device {
                 generated,
             });
         }
-        Self {
-            codes: meta
-                .init
-                .chunks(words)
-                .map(|s| model.invariants_hold(s))
-                .collect(),
-            out,
-            states,
-            record,
-            traced: TracedModel::compile(module).unwrap(),
-            actions: meta.tlc_action_ids.clone(),
-            model,
-            short_rows: false,
-            opened: 0,
-        }
+        device
     }
 
     fn settle(&mut self, case: &Case<'_>) -> Result<DeviceExit, DeviceStop> {
@@ -538,7 +557,7 @@ fn cases() -> Vec<(&'static str, &'static str, Ask)> {
                 (GRID, TURN, ask(kind, 60, 12, seed)),
                 (GRID, START, ask(kind, 60, 12, seed)),
                 (STUCK, NEXT, ask(kind, 40, 20, seed)),
-                (GATE, GATE_ANY, ask(kind, 20, 4, seed)),
+                (GATE, GATE_SMALL, ask(kind, 20, 4, seed)),
                 (GATE, GATE_LOW, ask(kind, 20, 12, seed)),
                 (GATE, GATE_PRUNED, ask(kind, 20, 4, seed)),
                 (GATE, GATE_KEPT, ask(kind, 20, 4, seed)),
@@ -822,23 +841,6 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
                 // only a behavior whose first step meets the fault
                 traced.first_failure(&state, None)?;
                 let mut device = Device {
-                    codes: vec![0; meta.init.len() / words],
-                    out: SimOutcome {
-                        totals: Totals::default(),
-                        failed: Some(Failed {
-                            id: replay,
-                            steps: 0,
-                            err: ERR_ENCODING,
-                            code: 0,
-                            generated: 0,
-                        }),
-                        device: "mock".into(),
-                        setup_s: 0.0,
-                        seconds: 0.0,
-                        gpu_s: 0.0,
-                        chunks: 1,
-                        command_buffers: 1,
-                    },
                     states: vec![state],
                     record: Walk {
                         status: WALK_FAILED,
@@ -846,11 +848,15 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
                         ..Walk::default()
                     },
                     traced,
-                    actions: meta.tlc_action_ids.clone(),
-                    model: CompiledModel::compile(module).unwrap(),
-                    short_rows: false,
-                    opened: 0,
+                    ..Device::idle(case)
                 };
+                device.out.failed = Some(Failed {
+                    id: replay,
+                    steps: 0,
+                    err: ERR_ENCODING,
+                    code: 0,
+                    generated: 0,
+                });
                 stop = Some(device.settle(case).expect_err("an unjudged step settled"));
                 None
             });
@@ -862,6 +868,30 @@ fn a_step_the_kernels_cannot_judge_is_declined() {
         // another draw passes the fault by
         assert_eq!(left.sighting, Sighting::Possible);
         assert_eq!(left.why.reason, why.to_string());
+    }
+}
+
+/// The kernels report that an invariant raised on an initial state and not what it raised, so the
+/// CPU settles it, kept or pruned. It fails there whatever the walks would draw
+#[test]
+fn an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu() {
+    for cfg in [INV, RAISE_PRUNED] {
+        for kind in [WalkKind::Simulate, WalkKind::Generate] {
+            let mut stop = None;
+            with_case(RAISE_INIT, cfg, ask(kind, 5, 5, 7), |case| {
+                stop = Device::idle(case).settle(case).err();
+                None
+            });
+            let Some(DeviceStop::Unsettled(left)) = stop else {
+                panic!("{cfg}{kind:?}: {stop:?}")
+            };
+            assert_eq!(left.sighting, Sighting::Certain, "{cfg}{kind:?}");
+            assert_eq!(
+                left.why.reason,
+                DeviceStop::Evidence(Evidence::UnraisedInvariant(0)).to_string(),
+                "{cfg}{kind:?}"
+            );
+        }
     }
 }
 
@@ -1141,35 +1171,36 @@ fn the_gpu_walks_past_one_chunk() {
 #[test]
 #[ignore = "needs a GPU"]
 fn the_cpu_settles_a_fault_among_choices_the_gpu_walks_met() {
-    with_case(CHOICE, NEXT, ask(WalkKind::Simulate, 5, 5, 7), |case| {
-        let stop = on_gpu(case).expect_err("an unjudged step settled");
-        assert!(
-            matches!(&stop, DeviceStop::Unsettled(left)
-                if left.why.reason == WalkDecline::ChoiceFault.to_string()),
-            "{stop:?}"
-        );
-        None
-    });
-    let cache = tempfile::tempdir().unwrap();
-    let cpu = check(
-        CHOICE,
-        NEXT,
-        &[&WALK[..], &["--cpu"]].concat(),
-        &[],
-        cache.path(),
-    );
-    for choice in [&["--gpu"][..], &[]] {
-        let got = check(
-            CHOICE,
-            NEXT,
-            &[&WALK[..], choice].concat(),
-            &[],
-            cache.path(),
-        );
-        assert_eq!(answer(&got), answer(&cpu), "{choice:?}");
-        let r = json(&got);
-        assert_eq!(r["backend"], "cpu", "{r}");
-        assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_settled", "{r}");
+    for (src, cfg, why) in [
+        (CHOICE, NEXT, WalkDecline::ChoiceFault.to_string()),
+        (RAISE_INIT, INV, Evidence::UnraisedInvariant(0).to_string()),
+        (
+            RAISE_INIT,
+            RAISE_PRUNED,
+            Evidence::UnraisedInvariant(0).to_string(),
+        ),
+    ] {
+        with_case(src, cfg, ask(WalkKind::Simulate, 5, 5, 7), |case| {
+            let stop = on_gpu(case).expect_err("an unjudged state settled");
+            assert!(
+                matches!(&stop, DeviceStop::Unsettled(left) if left.why.reason == why),
+                "{cfg}: {stop:?}"
+            );
+            None
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let run = |choice: &[&str]| {
+            let args = [&WALK[..], choice].concat();
+            check(src, cfg, &args, &[], cache.path())
+        };
+        let cpu = run(&["--cpu"]);
+        for choice in [&["--gpu"][..], &[]] {
+            let got = run(choice);
+            assert_eq!(answer(&got), answer(&cpu), "{cfg}{choice:?}");
+            let r = json(&got);
+            assert_eq!(r["backend"], "cpu", "{r}");
+            assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_settled", "{r}");
+        }
     }
 }
 

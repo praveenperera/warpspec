@@ -47,7 +47,8 @@ fn a_local_or_locally_instantiated_definition_stays_in_its_module() {
 /// instantiates
 #[test]
 fn local_signs_and_standard_names_stay_in_their_module() {
-    let cases: [(&str, &str, &[(&str, &str)]); 4] = [
+    type Module<'a> = (&'a str, &'a str);
+    let cases: [(&str, &str, &[Module<'_>]); 4] = [
         (
             "signs",
             "EXTENDS Integers, Lib\na ++ b == a + b\nASSUME Val = 103 /\\ 1 ++ 2 = 3 /\\ -2 = 0 - 2",

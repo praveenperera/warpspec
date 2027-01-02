@@ -9,7 +9,7 @@ use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Deferral;
 use crate::finalize::Printer;
-use crate::fingerprint;
+use crate::fingerprint::{self, text_error};
 use crate::list::List;
 use crate::regenerated::Rebuilt;
 use crate::value::{self, Budget, Items, Value};
@@ -17,6 +17,7 @@ use crate::value::{self, Budget, Items, Value};
 use crate::check::failure::{At, recovery};
 use crate::check::recovery::Step;
 use crate::check::recovery::{PrintedPrefix, RecoveryNotes, recovered_fault};
+use crate::check::report::Unshown;
 use crate::check::search::Search;
 use crate::check::verdict::CheckRaised;
 use crate::check::witness::Evidence;
@@ -113,6 +114,22 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut buf = vec![None; prog.hir.vars.len()];
         let expanded = path.len()
             - usize::from(partial.is_none() && plan.performs(RecoveryPhase::FinalActionRebuild));
+        // TLC's printing ended on a state it cannot fingerprint, and its recovery with it
+        let ended = |mut evidence: PassEvidence| {
+            for (phase, step) in [
+                (RecoveryPhase::PrefixRecovery, &mut evidence.prefix),
+                (RecoveryPhase::LastStateRecovery, &mut evidence.last_state),
+                (RecoveryPhase::FinalActionRebuild, &mut evidence.final_step),
+            ] {
+                if plan.evidence_required(phase) && *step == StepEvidence::NotRequired {
+                    *step = StepEvidence::NotReached;
+                }
+            }
+            evidence
+        };
+        if printer.as_deref().is_some_and(|p| p.unshown().is_some()) {
+            return Ok(ended(evidence));
+        }
         let stored = |step: &Step| {
             step.3
                 .clone()
@@ -182,6 +199,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     p.reached(m, 0)?;
                     if p.threw() {
                         return Ok(plan.printed_pass());
+                    }
+                    if p.unshown().is_some() {
+                        return Ok(ended(evidence));
                     }
                 }
             } else {
@@ -376,14 +396,23 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     && printer.is_some()
                     && plan.exhausted_actions(RecoveryPhase::FinalActionRebuild)
                         == tr::RecoveryFailureKind::NullSuccessor
-                    && let Some(finalizing) = &self.finalizing
                 {
                     // The comparison did not recover this row. The diagnostic
                     // trace must end at the last row the printer could reach.
-                    finalizing.interrupted.set(Some(PrintedPrefix {
+                    self.interrupted.set(Some(PrintedPrefix {
                         path: path.len(),
                         shown: j + 1,
                     }));
+                }
+                // TLC prints the held state by itself before it exits, and a value it cannot
+                // sort raises there, which ends the trace and not the run
+                if held
+                    && let Some((to, ..)) = next
+                    && let Some(f) = text_error(m, to.iter())?
+                {
+                    notes.unshown = Some(Unshown::of(&f)?);
+                    *step = StepEvidence::NotReached;
+                    return Ok(evidence);
                 }
                 *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingTransition);
                 return Ok(evidence);
@@ -393,6 +422,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 p.reached(m, j + 1)?;
                 if p.threw() {
                     return Ok(plan.printed_pass());
+                }
+                if p.unshown().is_some() {
+                    return Ok(ended(evidence));
                 }
             }
         }

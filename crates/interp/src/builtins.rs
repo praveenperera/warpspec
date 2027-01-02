@@ -190,13 +190,13 @@ impl<'p> Machine<'p> {
             BuiltinId::DotDiGraph => self.dot_di_graph(args, env, cx),
 
             BuiltinId::Print => {
-                let (out, v) = both()?;
+                let (out, v) = (self.held(&args[0], env, cx)?, self.held(&args[1], env, cx)?);
                 let line = vec![self.print_operand(&out)?, self.print_operand(&v)?];
                 self.print_line(line)?;
                 Ok(v)
             }
             BuiltinId::PrintT => {
-                let out = self.print_operand(&ev(0)?)?;
+                let out = self.print_operand(&self.held(&args[0], env, cx)?)?;
                 self.print_line(vec![out])?;
                 Ok(Value::TRUE)
             }
@@ -230,7 +230,10 @@ impl<'p> Machine<'p> {
         let (replay, at) = match (bi.facts().replay(), self.effects()) {
             (_, Effects::Run | Effects::Deferred(Deferral::Recount))
             | (Replay::Direct | Replay::Native, _)
-            | (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => return Ok(()),
+            | (
+                Replay::ReadRegister,
+                Effects::Deferred(Deferral::FixedRegisters | Deferral::Reading),
+            ) => return Ok(()),
             (replay, Effects::Deferred(at)) => (replay, at),
         };
         if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {

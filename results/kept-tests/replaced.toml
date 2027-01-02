@@ -119,6 +119,12 @@ code_gone = ["bundled_file"]
 reason = "The bundled TLA+ modules were written to a cache directory for the external generator. They are now read from memory inside warpspec (crates/interp/src/bundled.rs), so there is no extracted tree to compare"
 
 [[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_tree_published_after_the_pruned_one_moves_aside_is_kept"
+change = "deleted"
+code_gone = ["MovedAside", "TreeKind", "runtime_dir"]
+reason = "This was a race inside the move-aside repair of an incomplete runtime tree. That repair is deleted: src/runner/runtime.rs only renames a fresh tree into place or checks the one there. The lost repair itself is listed under a_pruned_tree_is_replaced"
+
+[[replaced]]
 test = "warpspec/warpspec::runtime::tests::a_tree_published_while_staging_is_never_moved_aside"
 change = "deleted"
 code_gone = ["TreeKind", "runtime_dir"]
@@ -137,10 +143,28 @@ code_gone = ["for_test", "modules_dir", "runtime_dir"]
 reason = "It checked the contents of the extracted module directory the external generator read. That directory is no longer written; modules are built into the interpreter (crates/interp/src/bundled.rs)"
 
 [[replaced]]
+test = "warpspec/warpspec::cuda::tests::an_initial_predicate_error_agrees_with_the_cpu_rerun"
+change = "deleted"
+code_gone = ["liveness_atom_error_record", "parse_runner"]
+reason = "It compared the GPU's verdict with a CPU rerun's, and that comparison is deleted. The GPU pass still reports the Init phase of such an error, which init_order_and_initial_properties_match_tlc asserts, and hands it to the CPU"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation"
+change = "deleted"
+code_gone = ["parse_runner"]
+reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc holds the VIEW answers to TLC"
+
+[[replaced]]
 test = "warpspec/warpspec::cuda::tests::a_level_only_the_cpu_settles_stays_unsettled_when_the_cpu_stops_first"
 change = "deleted"
 code_gone = ["Draft", "gpu_capacity_stop_record", "gpu_stop_record", "parse_runner", "same_level", "without_trace"]
 reason = "The state \"only the CPU settles this level\" is gone with the rerun. The rule that an unsettled level gives no verdict is kept by the ordered walk, which the_tracer_opens_only_for_an_end_the_ordered_walk_settles and a_trapped_successor_stops_the_run_only_where_no_failure_comes_first cover"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::metal_s_failure_stands_through_the_cpu_rerun"
+change = "deleted"
+code_gone = ["OverflowSite", "parse_runner"]
+reason = "Metal no longer hands an overflow to a CPU rerun for its trace; the shared ordered walk names the overflow's site itself, which an_encoding_overflow_is_a_stop_with_its_site asserts"
 
 [[replaced]]
 test = "warpspec/warpspec::cuda::tests::a_search_stop_names_an_overflow_beside_its_failed_invariant"
@@ -171,6 +195,12 @@ test = "warpspec/warpspec::outcome::tests::parses_color_eyre_reports"
 change = "deleted"
 code_gone = ["parse_runner"]
 reason = "It read a verdict out of the runner's printed error report. Runners now return a typed claim (crates/abi/src/wire/claim), and no error text is parsed"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::generator_failures_come_from_the_record"
+change = "deleted"
+code_gone = ["generator_failure", "hinted"]
+reason = "The generator subprocess and its failure record are deleted; startup and compile failures are Rust values inside warpspec, so no stderr can be mistaken for one"
 
 [[replaced]]
 test = "warpspec/warpspec::upgrade::tests::companion_removed_only_beside_a_builtin_warpspec"
@@ -207,6 +237,12 @@ test = "warpspec-gen/lib::alias::tests::checks_over_constants_fold"
 change = "deleted"
 code_gone = ["const_bool"]
 reason = "Checks the text the staged generator emitted for a constant check. That text generator was deleted and replaced by typed LIR, so no such text exists"
+
+[[replaced]]
+test = "warpspec-gen/lib::emit::tests::block_reuses_pure_stmts_and_keeps_impure_ones"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp"]
+reason = "Internal of the staged text emitter's statement block (deduplicating generated Rust statements), deleted with it; typed LIR replaced it"
 
 [[replaced]]
 test = "warpspec-gen/lib::stage::tests::a_rewound_log_is_the_log_it_was_marked_at"
@@ -249,6 +285,12 @@ test = "warpspec-gen/lib::stage::stmts::tests::index_follows_pushes_and_truncati
 change = "deleted"
 code_gone = ["StageExpr", "Stmts", "Temp"]
 reason = "Private index of the staged generator's statement list, deleted with it"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::stmts::tests::first_definition_wins"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp"]
+reason = "Lookup rule of the staged generator's private statement index (generated temporaries, not TLA+ definitions), deleted with it"
 
 [[replaced]]
 test = "warpspec-gen/lib::stage::stored::tests::places_read_back_as_the_reps_they_record"
@@ -369,6 +411,12 @@ test = "warpspec-host/lib::continue_check::tests::a_failure_met_at_no_place_keep
 change = "deleted"
 code_gone = ["f", "somewhere"]
 reason = "The merge of failures found by parallel workers was deleted; failures settle in one-worker order, so each has a place"
+
+[[replaced]]
+test = "warpspec-host/lib::explore::tests::small_batches_write_the_same_dump_and_coverage"
+change = "deleted"
+code_gone = ["DiagArgs", "Dump", "FirstStop"]
+reason = "The labeled search's batches and their merge were deleted; one ordered writer makes the dump and coverage"
 
 [[replaced]]
 test = "warpspec-host/lib::fair::tests::gpu_coloring_refuses_pruned_checks_the_kernels_skip"
@@ -633,6 +681,15 @@ test = "warpspec/cache_eviction::symlinked_v1_spill_never_deletes_external_folde
 change = "deleted"
 code_gone = ["t"]
 reason = "The cache no longer has a spill/ area and no check sweeps old spill directories there; spill files go to the system temporary directory or the one the user names (crates/host/src/storage.rs)"
+
+[[replaced]]
+test = "warpspec/cache_eviction::edited_bundled_module_is_refused_and_preserved_untouched"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+]
+reason = "No check reads a module from the cache now. The new tests check that a tree with an edited or unknown file is not the program's own and that no command removes it"
 
 [[replaced]]
 test = "warpspec/cache_eviction::warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle"
@@ -1395,14 +1452,6 @@ test = "warpspec-interp/lib::formats::tests::json_round_trips_as_the_json_module
 change = "deleted"
 protected_by = ["warpspec-tlc-value/lib::formats::tests::json_round_trips_as_the_json_module_does"]
 reason = "The same test moved to another crate; only the name of the memory budget changed"
-
-[[replaced]]
-test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
-change = { weakened = "53934e66a8a5b08c9f28d409aad309ec87e7204f573b812fe79eb796ba5d505c" }
-protected_by = [
-    "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge",
-]
-reason = "The same lasso and its credited edge are asserted, with one more case that must be refused"
 
 [[replaced]]
 test = "warpspec-interp/parity::parallel_liveness_flush_preserves_cross_parent_step_vs_state_error_order"
@@ -2579,6 +2628,12 @@ protected_by = [
     "warpspec/warpspec::tlc::tests::resolves_worker_seed_and_depth_before_dispatch",
 ]
 reason = "These tests check that a walk takes its seed, number of walks and depth, and finds the same violation again on every CPU engine"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::a_finished_tree_holding_anything_else_or_edited_is_refused"
+change = "deleted"
+code_gone = ["TreeKind", "bundled_dir", "for_test", "modules_dir"]
+reason = "The program no longer writes the standard modules to a cache directory; it reads its own built-in text, so no edited copy can be used"
 
 [[replaced]]
 test = "warpspec/warpspec::sim_file::tests::trace_file_path_appends_worker_and_index"
@@ -3941,7 +3996,7 @@ reason = "Every flag still gets the same answer from each CPU backend. Those a G
 
 [[replaced]]
 test = "warpspec/device_result::kept_only_tracers_decline_pruned_init_for_passes_and_failures"
-change = "deleted"
+change = { weakened = "c0e9e306baa070dee3eb6ab7b9de8b53eb2f70166ad7fdf24a977a03fe7b5e5a" }
 protected_by = ["warpspec/device_result::tracers_decline_a_pruned_init_the_model_does_not_record"]
 reason = "The model records the pruned states for every target. The same decline is required of a model without them, where the CPU settles the failure"
 
@@ -3976,15 +4031,6 @@ protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_tot
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
 
 [[replaced]]
-test = "warpspec/backend_contract::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
-
-[[replaced]]
 test = "warpspec/check::cuda_fixture::device::Artifacts::admit"
 change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
@@ -3995,15 +4041,6 @@ test = "warpspec/check::cuda_fixture::device::Mismatch::fmt"
 change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
-
-[[replaced]]
-test = "warpspec/check::cuda_fixture::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
 
 [[replaced]]
 test = "warpspec/check::gpu_orbit_checks"
@@ -4024,15 +4061,6 @@ protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_tot
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
 
 [[replaced]]
-test = "warpspec/check::metal_fixture::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
-
-[[replaced]]
 test = "warpspec/cuda_matrix::fixture::device::Artifacts::admit"
 change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
@@ -4043,15 +4071,6 @@ test = "warpspec/cuda_matrix::fixture::device::Mismatch::fmt"
 change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
-
-[[replaced]]
-test = "warpspec/cuda_matrix::fixture::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
 
 [[replaced]]
 test = "warpspec/cuda_matrix::full_table"
@@ -4072,15 +4091,6 @@ protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_tot
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
 
 [[replaced]]
-test = "warpspec/cuda_package::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
-
-[[replaced]]
 test = "warpspec/device_result::device::Artifacts::admit"
 change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
@@ -4091,15 +4101,6 @@ test = "warpspec/device_result::device::Mismatch::fmt"
 change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
-
-[[replaced]]
-test = "warpspec/device_result::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
 
 [[replaced]]
 test = "warpspec/device_walks::device::Artifacts::admit"
@@ -4114,15 +4115,6 @@ protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_tot
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
 
 [[replaced]]
-test = "warpspec/device_walks::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
-
-[[replaced]]
 test = "warpspec/metal_matrix::fixture::device::Artifacts::admit"
 change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
@@ -4135,15 +4127,6 @@ protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_tot
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
 
 [[replaced]]
-test = "warpspec/metal_matrix::fixture::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
-
-[[replaced]]
 test = "warpspec/metal_package::device::Artifacts::admit"
 change = { weakened = "4904a215de74e396ad5ad2d5c6b36d4a834e401193f82d891de9f5ee6d616723" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
@@ -4154,15 +4137,6 @@ test = "warpspec/metal_package::device::Mismatch::fmt"
 change = { weakened = "eec65200c20c68d5c05c43c8ef057741f97f2450ca2b883c86200201ba4e2f00" }
 protected_by = ["warpspec/device_result::a_drained_search_claims_its_closing_totals_and_distinct_roots"]
 reason = "It lost the message that refused a compact or spilled search, which a GPU settles again"
-
-[[replaced]]
-test = "warpspec/metal_package::device::sim::settle_walks"
-change = { weakened = "5f84d1b40b8bc64eaa355e2112736e1328de18f76ba2bbc41b012359cdba3f94" }
-protected_by = [
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order. It declines only a model that does not record them"
 
 [[replaced]]
 test = "warpspec-interp/startup_reachability::a_definition_nothing_runs_never_makes_a_function_look_shared"
@@ -4184,9 +4158,15 @@ reason = "Each case named here stopped every forced compiled search before, whic
 
 [[replaced]]
 test = "warpspec/soundness_audit::lazy_apply::conversion_belongs_to_the_run_not_the_worker"
-change = { weakened = "4189ebeae304a386e498746b2ff02b736ee8684aded4002c1de9ead3e9f9e81a" }
+change = { weakened = "218eb692f91b7d98cd6549d5bbf4ff688427949073697889370ba4ee417e3fbe" }
 protected_by = ["warpspec/soundness_audit::lazy_apply::conversion_belongs_to_the_run_not_the_worker"]
 reason = "Each case named here stopped every forced compiled search before, which a shared helper asserted. The case now names the reason itself, and the interpreter and the default check must give the same answer as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::print_copies_functions_in_tuples_and_records_but_shares_set_members"
+change = { weakened = "a82cbbca527fa6f76d251b22b8927b3e391669639da74eb3ed6e96e4eb7682e2" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::print_copies_functions_in_tuples_and_records_but_shares_set_members"]
+reason = "Every forced compiled search stopped in this test before, which a shared helper asserted. Now the printed functions must be answered by all of them, and only the two cases whose key test fails stop, with the reason and startup's prints named"
 
 [[replaced]]
 test = "warpspec/soundness_audit::lazy_apply::conversion_changes_the_domain_test_and_lookup_key"
@@ -4223,6 +4203,104 @@ test = "warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_
 change = { weakened = "735b1b4e2b682a880d21068e1abe151c41836d674984a1c8fc96c0a775313977" }
 protected_by = ["warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_graph_for_selection"]
 reason = "The compiled searches stopped on DomainAfterExcept before too, for another reason"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/device_result::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/device_walks::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/metal_package::device::sim::settle_walks"
+change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
+change = { weakened = "53934e66a8a5b08c9f28d409aad309ec87e7204f573b812fe79eb796ba5d505c" }
+protected_by = [
+    "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge",
+]
+reason = "The same lasso and its credited edge are asserted, with one more case that must be refused"
 
 [[replaced]]
 test = "warpspec-gen/lib::tests::built_in_modules_load_and_the_spec_directory_wins"
@@ -4401,6 +4479,12 @@ protected_by = [
 reason = "The same equal and different sets of subsets"
 
 [[replaced]]
+test = "warpspec-gen/lib::tests::runtime_funcset_explosion_stops_within_staging_budget"
+change = { weakened = "46ba341fb3a5151b941b87cdea066c7a3c17889b0eac01493c7f01cde6883de0" }
+protected_by = ["warpspec/codegen_budget::runtime_funcset_explosion_stops_within_staging_budget"]
+reason = "The compiled engine still stops within a time and memory limit, and the default check now gives TLC's deadlock"
+
+[[replaced]]
 test = "warpspec-gen/lib::const_eval::tests::sort_seq_is_tlc_insertion_sort"
 change = "deleted"
 protected_by = [
@@ -4439,24 +4523,6 @@ test = "xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"
 change = { weakened = "6beab7492242bcd89a6281aaa540f0baf51f9a72f25036c6fdd0f73157ed43ae" }
 protected_by = ["xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"]
 reason = "A changed and an extra file are each named, and the command exits 1"
-
-[[replaced]]
-test = "warpspec-host/lib::explore::tests::small_batches_write_the_same_dump_and_coverage"
-change = "deleted"
-code_gone = ["DiagArgs", "Dump", "FirstStop"]
-reason = "The labeled search's batches and their merge were deleted; one ordered writer makes the dump and coverage"
-
-[[replaced]]
-test = "warpspec/warpspec::runtime::tests::a_finished_tree_holding_anything_else_or_edited_is_refused"
-change = "deleted"
-code_gone = ["TreeKind", "bundled_dir", "for_test", "modules_dir"]
-reason = "The program no longer writes the standard modules to a cache directory; it reads its own built-in text, so no edited copy can be used"
-
-[[replaced]]
-test = "warpspec/warpspec::runtime::tests::a_tree_published_after_the_pruned_one_moves_aside_is_kept"
-change = "deleted"
-code_gone = ["MovedAside", "TreeKind", "runtime_dir"]
-reason = "This was a race inside the move-aside repair of an incomplete runtime tree. That repair is deleted: src/runner/runtime.rs only renames a fresh tree into place or checks the one there. The lost repair itself is listed under a_pruned_tree_is_replaced"
 
 [[replaced]]
 test = "warpspec/soundness_audit::full_table::single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals"
@@ -4745,15 +4811,6 @@ protected_by = [
     "warpspec/cache_eviction::limit::the_default_limit_holds_for_what_a_check_leaves_and_spares_nvrtc",
 ]
 reason = "Checks a cache larger than the default limit: after a check what status reports as managed is within it, the large entry is gone and NVRTC stays"
-
-[[replaced]]
-test = "warpspec/cache_eviction::edited_bundled_module_is_refused_and_preserved_untouched"
-change = "deleted"
-protected_by = [
-    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
-    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
-]
-reason = "No check reads a module from the cache now. The new tests check that a tree with an edited or unknown file is not the program's own and that no command removes it"
 
 [[replaced]]
 test = "warpspec/cache_eviction::foreign_build_without_marker_or_with_foreign_out_file_survives_trim_prune_and_clean"
@@ -5126,42 +5183,6 @@ test = "warpspec/soundness_audit::multiplicity::min_int_div_minus_one_is_tlc_s_o
 change = { weakened = "fc410a91718bb230dd62c1744becde75758157ecb9677beb7a3b27c6700a3ad3" }
 protected_by = ["warpspec/soundness_audit::multiplicity::min_int_div_minus_one_is_tlc_s_overflow"]
 reason = "Integers are 64-bit unless --tlc-ints is given. With it the test still asks for TLC's exit 10 and 255; without it, for the exact quotient, and a compiled search, whose values are 32-bit, must stop without an answer"
-
-[[replaced]]
-test = "warpspec-gen/lib::emit::tests::block_reuses_pure_stmts_and_keeps_impure_ones"
-change = "deleted"
-code_gone = ["StageExpr", "Stmts", "Temp"]
-reason = "Internal of the staged text emitter's statement block (deduplicating generated Rust statements), deleted with it; typed LIR replaced it"
-
-[[replaced]]
-test = "warpspec-gen/lib::stage::stmts::tests::first_definition_wins"
-change = "deleted"
-code_gone = ["StageExpr", "Stmts", "Temp"]
-reason = "Lookup rule of the staged generator's private statement index (generated temporaries, not TLA+ definitions), deleted with it"
-
-[[replaced]]
-test = "warpspec/warpspec::cuda::tests::a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation"
-change = "deleted"
-code_gone = ["parse_runner"]
-reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc holds the VIEW answers to TLC"
-
-[[replaced]]
-test = "warpspec/warpspec::cuda::tests::an_initial_predicate_error_agrees_with_the_cpu_rerun"
-change = "deleted"
-code_gone = ["liveness_atom_error_record", "parse_runner"]
-reason = "It compared the GPU's verdict with a CPU rerun's, and that comparison is deleted. The GPU pass still reports the Init phase of such an error, which init_order_and_initial_properties_match_tlc asserts, and hands it to the CPU"
-
-[[replaced]]
-test = "warpspec/warpspec::cuda::tests::metal_s_failure_stands_through_the_cpu_rerun"
-change = "deleted"
-code_gone = ["OverflowSite", "parse_runner"]
-reason = "Metal no longer hands an overflow to a CPU rerun for its trace; the shared ordered walk names the overflow's site itself, which an_encoding_overflow_is_a_stop_with_its_site asserts"
-
-[[replaced]]
-test = "warpspec/warpspec::outcome::tests::generator_failures_come_from_the_record"
-change = "deleted"
-code_gone = ["generator_failure", "hinted"]
-reason = "The generator subprocess and its failure record are deleted; startup and compile failures are Rust values inside warpspec, so no stderr can be mistaken for one"
 
 [[replaced]]
 test = "warpspec-gen/lib::const_eval::tests::random_element_large_interval_and_tlc_ints"

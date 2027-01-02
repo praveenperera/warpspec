@@ -16,6 +16,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::rc::{Rc, Weak};
 
@@ -412,6 +413,12 @@ impl Order {
         }
     }
 
+    /// Whether TLC reads another value than its own for some field of the record
+    #[inline]
+    pub(crate) fn is_misread(&self) -> bool {
+        matches!(self, Order::Written(w) if w.sorted_under().is_some_and(|share| !share.apart.is_empty()))
+    }
+
     /// Notes a read of every field, which [`SharedNames::check`] refuses where a value is not
     /// its field's own
     #[inline]
@@ -444,6 +451,15 @@ impl Order {
         match self {
             Order::Written(_) => true,
             Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => false,
+        }
+    }
+
+    /// Whether a normalization would change the order TLC visits the entries in
+    pub(crate) fn may_move(&self) -> bool {
+        match self {
+            Order::Written(w) => !w.normalized() && !w.slots.is_identity(),
+            Order::Unsortable(_) => true,
+            Order::Sorted | Order::Unbuilt => false,
         }
     }
 
@@ -552,9 +568,48 @@ impl OrderSlot {
 /// The normalizations nested speculative evaluations made, each scope's undone when it fails
 /// or is isolated, as the comparison that made it never happened in TLC
 #[derive(Debug, Default)]
-pub(crate) struct OrderLog(RefCell<Vec<Vec<Weak<NormFlag>>>>);
+pub struct OrderLog(RefCell<Vec<Vec<Weak<NormFlag>>>>);
+
+/// The lists an evaluation normalized, as [`OrderLog::watch`] gives them
+#[must_use = "an enclosing scope sees the normalizations only once they are kept"]
+pub struct Normalized(Vec<Weak<NormFlag>>);
+
+impl Normalized {
+    /// Puts each list back as it was built
+    pub fn undo(&self) {
+        for flag in self.0.iter().filter_map(Weak::upgrade) {
+            flag.0.set(false);
+        }
+    }
+
+    /// Whether the two normalized the same lists, of those something still holds
+    pub fn same(&self, other: &Self) -> bool {
+        let held = |log: &Self| -> BTreeSet<*const NormFlag> {
+            (log.0.iter().filter_map(Weak::upgrade))
+                .map(|flag| Rc::as_ptr(&flag))
+                .collect()
+        };
+        held(self) == held(other)
+    }
+}
 
 impl OrderLog {
+    /// Runs `evaluate` and gives what it normalized apart, which the caller either undoes or
+    /// keeps in the enclosing scope
+    pub fn watch<T>(&self, evaluate: impl FnOnce() -> T) -> (T, Normalized) {
+        self.0.borrow_mut().push(Vec::new());
+        let value = evaluate();
+        let log = self.0.borrow_mut().pop().expect("active normalization");
+        (value, Normalized(log))
+    }
+
+    /// Keeps what an evaluation normalized, which an enclosing scope may still undo
+    pub fn keep(&self, normalized: Normalized) {
+        if let Some(scope) = self.0.borrow_mut().last_mut() {
+            scope.extend(normalized.0);
+        }
+    }
+
     /// Runs `evaluate` and undoes every normalization it made
     pub(crate) fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
         let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));
@@ -767,6 +822,58 @@ pub fn settle(v: Value, b: Budget<'_>) -> R<Settled> {
 pub fn settle_listed(mut v: Value, b: Budget<'_>) -> R<Settled> {
     listed(&mut v, Normalizer::permanent(), b)?;
     Ok(Settled(v))
+}
+
+/// The error TLC raises fingerprinting `v`, which the search does not keep, or None where it
+/// raises none. TLC fingerprints a `SUBSET` of more members than the interpreter lists too,
+/// whatever the heap that takes, so only what its base holds can fail there
+pub fn fingerprint_error(v: &Value, b: Budget<'_>) -> R<Option<Fault>> {
+    let refused = match settle_listed(v.clone(), b) {
+        Ok(_) => return Ok(None),
+        Err(f) if f.is_tlc_error() => return Ok(Some(f)),
+        Err(f) => f,
+    };
+    let first = |parts: &mut dyn Iterator<Item = &Value>| {
+        for part in parts {
+            if let Some(f) = fingerprint_error(part, b)? {
+                return Ok(Some(f));
+            }
+        }
+        Ok(None)
+    };
+    match v {
+        Value::Bool(_)
+        | Value::Int(_)
+        | Value::Str(_)
+        | Value::Model(_)
+        | Value::LazyFun(_)
+        | Value::Misread(_) => Err(refused),
+        Value::Set(xs) | Value::Seq(xs, _) => first(&mut xs.iter()),
+        Value::Rec(fs, _) => first(&mut fs.iter().map(|(_, x)| x)),
+        Value::Fun(kv, _) => first(&mut kv.iter().flat_map(|(k, x)| [k, x])),
+        Value::Lazy(l) => match &**l {
+            Lazy::Subset(base) if crate::listing_size(v, b).is_ok() => fingerprint_error(base, b),
+            Lazy::Any
+            | Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Seq(_)
+            | Lazy::Interval(..)
+            | Lazy::Subset(_)
+            | Lazy::Perms(_)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+            | Lazy::Cup(..)
+            | Lazy::Cap(..)
+            | Lazy::Diff(..)
+            | Lazy::Union(_)
+            | Lazy::Filter(_)
+            | Lazy::Unreduced(..)
+            | Lazy::Held(..)
+            | Lazy::FailedFilter(..) => Err(refused),
+        },
+    }
 }
 
 /// A settled value in the form the search keeps it, or None where it already is. TLC sorted

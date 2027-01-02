@@ -35,6 +35,9 @@ pub enum Deferral {
     /// A walk made for what it counts alone, which puts back the prints, registers and random
     /// numbers it changes, so only what reaches the host is refused
     Recount,
+    /// The rest of an evaluation that took one of two readings of a record TLC misreads, which
+    /// TLC may not reach, or one made again under the other
+    Reading,
     /// The search over every state that checks the temporal PROPERTIES under a SYMMETRY once
     /// the search by orbits is done, which TLC never makes
     Unreduced,
@@ -55,6 +58,9 @@ impl Deferral {
             }
             Deferral::Verification | Deferral::FixedRegisters => "compiled witness verification",
             Deferral::Recount => "a walk that only counts what TLC generates again",
+            Deferral::Reading => {
+                "an evaluation that depends on a record field whose name TLC sorted away from its value"
+            }
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
@@ -87,7 +93,10 @@ impl Drop for EffectScope<'_> {
 impl Machine<'_> {
     /// Whether an effect may run now
     pub(crate) fn effects(&self) -> Effects {
-        self.effects.get()
+        match self.took_reading() {
+            true => Effects::Deferred(Deferral::Reading),
+            false => self.effects.get(),
+        }
     }
 
     /// Defers effects for `why` where they would run. An outer deferral keeps its own,

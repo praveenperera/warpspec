@@ -97,6 +97,8 @@ impl<T: Part> Items<T> {
     pub(crate) fn noting_misread(self) -> Self {
         if self.0.iter().any(Part::part_misread) {
             self.0.mark_misread();
+        } else if self.0.iter().any(Part::holds_part_misread) {
+            self.0.mark_misread_within();
         }
         self
     }

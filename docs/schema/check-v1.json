@@ -70,6 +70,10 @@
       "type": "string",
       "description": "A temporal PROPERTY that the states up to the failure already violate, which TLC reports after the failure that stopped the search and which keeps its exit code; omitted where there is none"
     },
+    "trace_unshown": {
+      "enum": ["assert", "error", "module", "undefined", "unknown"],
+      "description": "What TLC raised writing or fingerprinting the state after the last one in `trace`, which it prints no row for. Omitted where it printed every state"
+    },
     "lasso_trace": {
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/lasso_trace" }],
       "description": "A liveness counterexample: a stem, a cycle, and the step that closes it"

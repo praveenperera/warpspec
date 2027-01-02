@@ -85,7 +85,7 @@ pub use check::{
     Limits, MemoryLimit, NextCause, NonBooleanInit, NumeralSite, Outdegree, POSSIBLE_REGISTER,
     PossibleRegisters, PrintAt, PrintEntry, PrintLog, PrintPhase, Progress, PropertyKind, Pruner,
     RecoveredTrace, Replay, Report, SpecError, StateCheck, Stats, Stop, Trace, UnderSymmetry,
-    Verdict,
+    Unshown, Verdict,
 };
 pub use config::RunConfig;
 pub use conform::{ConformOptions, ConformStop};

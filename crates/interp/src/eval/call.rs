@@ -258,6 +258,7 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let (binds, sets, body, fenv, state) = match target {
             Callable::Val(fv, source) => {
+                let fv = self.taken_whole(fv)?;
                 // TLC checks it applies a function before it evaluates the argument
                 if !fv.is_fcn() {
                     let reason = format!(
@@ -368,7 +369,7 @@ impl<'p> Machine<'p> {
         if let Some(mode) = result_mode {
             self.eval_entry(body, &inner, state, use_cx, mode)
         } else {
-            self.eval(body, &inner, cx)
+            self.held(body, &inner, cx)
                 .map(|v| Callable::Val(v, ValueSource::Unknown))
         }
     }

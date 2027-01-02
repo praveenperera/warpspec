@@ -143,7 +143,7 @@ impl<'a> Budget<'a> {
     }
 
     /// Track insertion order changes in the current evaluation
-    pub(crate) fn with_order_log(mut self, log: &'a OrderLog) -> Self {
+    pub fn with_order_log(mut self, log: &'a OrderLog) -> Self {
         self.order_log = Some(log);
         self
     }

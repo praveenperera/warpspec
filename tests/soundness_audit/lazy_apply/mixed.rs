@@ -107,6 +107,7 @@ fn building_a_function_sorts_its_keys_again() {
     let three = r"F == [k \in {<<>>, [a |-> 0], <<1, 2>>} |-> 0]";
     let model = r"F == [k \in {m, [a |-> 0], <<1, 2>>} |-> 0]";
     let update = "[F EXCEPT ![[a |-> 0]] = 1] # F";
+    let square = r"F == [j, k \in {<<>>, [a |-> 0], <<1, 2>>} |-> 0]";
     let two = r"[j \in {1}, k \in {<<>>, [a |-> 0], <<1, 2>>} |-> x] = [j \in {1}, k \in {<<>>, [a |-> 0], <<1, 2>>} |-> x]";
     let two_fail = r"[j \in {1}, k \in {[a |-> 0], <<1, 2>>} |-> x] = [j \in {1}, k \in {[a |-> 0], <<1, 2>>} |-> x]";
     check(&[
@@ -127,6 +128,7 @@ fn building_a_function_sorts_its_keys_again() {
             End::Passes(2),
         ),
         ("BuiltModel", model, STEP, "F = F", End::Passes(2)),
+        ("BuiltSquare", square, STEP, "F = F", End::FailsOr(PAIRS, 1)),
         ("BuiltBounds", "", STEP, two, End::PassesOr(PAIRS, 2)),
         (
             "BuiltBoundsFail",
