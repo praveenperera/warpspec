@@ -209,7 +209,8 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
 # GPU (`cargo test --locked --test cuda_matrix -- --ignored --test-threads=1`) and on Apple
 # silicon (`cargo test --locked --test metal_matrix -- --ignored --test-threads=1`);
-# device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
+# the other suites run their tests without a GPU in the CPU jobs and their ignored ones in the
+# queue, as docs/releasing.md lists them
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
 # crates whose harnesses leave out the default features, which link the whole front end
@@ -477,7 +478,9 @@ def validate():
     validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
         (ROOT / ".github/workflows").glob("*.yml"))})
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
-    validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
+    releasing = (ROOT / "docs/releasing.md").read_text()
+    validate_metal(ci_workflow, releasing, metal_sources())
+    validate_cuda(releasing, cuda_sources())
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
@@ -761,6 +764,12 @@ def metal_sources() -> dict[str, str]:
     return texts | {"tests/check.rs": re.search(r"^mod metal \{\n.*?^\}$", check, re.M | re.S)[0]}
 
 
+def gpu_runs(releasing: str, system: str) -> list[str]:
+    """The test commands of the section of docs/releasing.md on the run with `system`'s GPU"""
+    section = re.search(rf"^### Run the {system} tests .*?(?=^### )", releasing, re.M | re.S)
+    return re.findall(r"^  ((?:\w+=\w+ )?cargo test .*)$", section[0], re.M) if section else []
+
+
 # a device that is not demanded, or a message that the test was skipped
 QUIET_METAL = (r"Gpu::new\(\)(?!\?|\s*\.(?:(?:expect|unwrap|map_err)\(|unwrap_or_else\(\|e\| panic!))"
                r"|eprintln!\(\s*\"skipp")
@@ -775,11 +784,49 @@ def validate_metal(workflow: str, releasing: str, sources: dict[str, str]) -> No
         if tests and "runner.environment == 'self-hosted'" not in step:
             fail("ci.yml runs Metal tests on a hosted Mac, whose GPU the Metal backend refuses")
         runs += tests
-    if not runs or runs != re.findall(r"^  (cargo test .*)$", releasing, re.M):
+    if not runs or runs != gpu_runs(releasing, "Metal"):
         fail("docs/releasing.md and ci.yml's macos job must list the same Metal tests")
     for path, text in sources.items():
         if re.search(QUIET_METAL, text):
             fail(f"{path}: a Metal test without a GPU has to fail, not skip")
+
+
+def cuda_sources() -> dict[str, str]:
+    """The Rust code that holds or helps the tests of CUDA, NVRTC and ptxas"""
+    roots = ("tests", "crates/cuda", "crates/ptx")
+    return {str(path.relative_to(ROOT)): path.read_text()
+            for root in roots for path in sorted((ROOT / root).rglob("*.rs"))}
+
+
+# CUDA's driver, NVRTC or ptxas looked for and not demanded, or a message that they are missing
+QUIET_CUDA = (r"(?:Driver::load\(\)|Nvrtc::load\(\)|Nvrtc::for_device\([^()]*\)|\bptxas\(\)(?! ->|;))"
+              r"(?:\s*\.and_then\((?:[^()]|\([^()]*\))*\))?+"
+              r"(?!\?|\s*\.(?:(?:expect|unwrap|map_err)\(|unwrap_or_else\(\|e\| panic!))"
+              r"|if [^{}]*\"gpu_unavailable\""
+              r"|eprintln!\(\s*\"(?:skipp|no )[^\"]*(?:NVRTC|CUDA|GPU|ptxas|\{e)")
+IGNORED_CUDA = r"#\[ignore = \"needs (?:a GPU|an NVIDIA GPU|NVRTC|ptxas)\b"
+
+
+def validate_cuda(releasing: str, sources: dict[str, str]) -> None:
+    """A test of CUDA, NVRTC or ptxas that did not run never shows as passed"""
+    listed = set()
+    for command in gpu_runs(releasing, "CUDA"):
+        selection, _, arguments = command.partition(" -- ")
+        if arguments not in ("--ignored", "--ignored --test-threads=1"):
+            fail(f"docs/releasing.md: `{command}` has to run every ignored test")
+        package = re.search(r" -p (\S+)", selection)[1]
+        listed |= {(package, suite or "--lib")
+                   for suite in re.findall(r" --test (\w+)| --lib", selection)}
+    held = set()
+    for path, text in sources.items():
+        if re.search(QUIET_CUDA, text):
+            fail(f"{path}: a test without CUDA's driver, NVRTC or ptxas has to fail, not skip")
+        if re.search(IGNORED_CUDA, text):
+            crate, suite = re.fullmatch(r"(?:crates/(\w+)/)?(?:tests/(\w+)|src/).*\.rs", path).groups()
+            held.add((f"{CLI}-{crate}" if crate else CLI, suite or "--lib"))
+    if held != listed:
+        odd = ", ".join(" ".join(pair) for pair in sorted(held ^ listed))
+        fail(f"docs/releasing.md must run the ignored CUDA tests where they are: {odd}")
 
 
 def validate_platforms(workspace: Workspace, workflow: str, recorded: dict[str, list[str]]) -> None:
@@ -1738,9 +1785,9 @@ def target_owner(target: Target) -> str:
 
 
 def needs_gpu(target: Target) -> bool:
-    """Whether the target runs only through the GPU queue; unit tests need no device"""
-    gpu = target.package in {"warpspec-metal", "warpspec-cuda"}
-    return gpu and target.suite is not None or target.suite in GPU_ONLY_SUITES
+    """Whether the target runs only through the GPU queue; unit tests need no device, and the
+    tests of CUDA that need one are ignored"""
+    return target.package == "warpspec-metal" and target.suite is not None or target.suite in GPU_ONLY_SUITES
 
 
 def edited_target(path: str) -> Target | None:

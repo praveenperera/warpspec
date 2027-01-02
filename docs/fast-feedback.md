@@ -121,6 +121,7 @@ These checks run in no workflow. They are known holes, not intentional skips:
 | Check | Reason | Command |
 | --- | --- | --- |
 | CUDA suite | No free runner has an NVIDIA GPU | `cargo test --locked --test cuda_matrix -- --ignored --test-threads=1` |
+| CUDA, NVRTC and `ptxas` tests of the other suites | No free runner has an NVIDIA GPU or its toolkit. [Releasing](releasing.md#run-the-cuda-tests-on-an-nvidia-machine) has all the commands | `cargo test --locked -p warpspec-cuda -- --ignored` |
 | Metal suite | It needs a GPU the Metal backend accepts | `cargo test --locked --test metal_matrix -- --ignored --test-threads=1` |
 | Metal tests of the other suites | The free runner's GPU is not accepted, so `macos (metal-build)` only builds them. [Releasing](releasing.md#run-the-metal-tests-on-a-mac) has all the commands | `cargo test --locked -p warpspec-metal` |
 | Trace validation against TLC | It needs Java and `tla2tools.jar`, and no workflow with both runs it | `cargo test --locked --manifest-path xtask/Cargo.toml --test trace_validate` |

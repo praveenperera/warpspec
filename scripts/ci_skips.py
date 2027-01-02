@@ -150,6 +150,10 @@ SKIPS = (
 HOLES = (
     Hole("CUDA suite", frozenset({Target(CLI, "cuda_matrix")}), "no free runner has an NVIDIA GPU",
          "cargo test --locked --test cuda_matrix -- --ignored --test-threads=1"),
+    Hole("CUDA, NVRTC and `ptxas` tests of the other suites", frozenset(),
+         "no free runner has an NVIDIA GPU or its toolkit. "
+         "[Releasing](releasing.md#run-the-cuda-tests-on-an-nvidia-machine) has all the commands",
+         "cargo test --locked -p warpspec-cuda -- --ignored"),
     Hole("Metal suite", frozenset({Target(CLI, "metal_matrix")}),
          "it needs a GPU the Metal backend accepts",
          "cargo test --locked --test metal_matrix -- --ignored --test-threads=1"),

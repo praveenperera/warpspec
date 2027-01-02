@@ -100,6 +100,61 @@ test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$i
 
 Tests that a filter leaves out show as `filtered out`. Those need no GPU, and CI runs them on Linux. A missing or refused GPU fails a test rather than skipping it.
 
+### Run the CUDA tests on an NVIDIA machine
+
+No workflow runs a test that needs the CUDA driver, NVRTC or `ptxas`. Those tests are ignored, and each fails where what it needs is missing. Run them on Linux with an NVIDIA GPU of the Volta generation or later and the CUDA toolkit, from a clean checkout of the candidate.
+
+The first block needs the toolkit but no GPU. It also builds the tests of the second block.
+
+```bash
+set -eo pipefail
+unset WARPSPEC_NVRTC
+mkdir -p "$inputs"
+{
+  git rev-parse HEAD
+  git status --porcelain
+  "${WARPSPEC_PTXAS:-/usr/local/cuda/bin/ptxas}" --version
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec-cuda --test nvrtc --test nvrtc_discovery -- --ignored
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec-ptx --lib --test ptxas -- --ignored
+} 2>&1 | tee "$inputs/cuda-toolkit.log"
+cargo test --locked --profile ci-test --no-run -p warpspec-cuda --lib --test live --test sim
+cargo test --locked --profile ci-test --no-run -p warpspec --test cuda_matrix --test cuda_package --test backend_contract --test check --test symmetry_generated --test device_walks
+```
+
+Send the second block through the GPU queue. Nothing else should use the GPU.
+
+```bash
+set -eo pipefail
+unset WARPSPEC_NO_GPU WARPSPEC_ARCH WARPSPEC_CACHE_MAX WARPSPEC_CUDA_BACKEND WARPSPEC_LIBCUDA WARPSPEC_NVRTC
+{
+  git rev-parse HEAD
+  git status --porcelain
+  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec-cuda --lib --test live --test sim -- --ignored --test-threads=1
+  cargo test --locked --profile ci-test --no-fail-fast -p warpspec --test cuda_matrix --test cuda_package --test backend_contract --test check --test symmetry_generated -- --ignored --test-threads=1
+  WARPSPEC_CUDA_BACKEND=ptx cargo test --locked --profile ci-test --no-fail-fast -p warpspec --test device_walks -- --ignored --test-threads=1
+  WARPSPEC_CUDA_BACKEND=nvrtc cargo test --locked --profile ci-test --no-fail-fast -p warpspec --test device_walks -- --ignored --test-threads=1
+} 2>&1 | tee "$inputs/cuda.log"
+```
+
+The run counts as evidence only if all of these are true:
+
+- The first line of each log is the candidate commit, and `git status` printed nothing after it.
+- The first log has the version of `ptxas`, and the second names the GPU and its driver.
+- Both blocks ended with exit code 0.
+- 4 test binaries passed in the first log and 10 in the second, and none of them ignored a test or ran none:
+
+```bash
+for log in cuda-toolkit cuda; do
+  test "$(head -n 1 "$inputs/$log.log")" = "$(git rev-parse HEAD)"
+  test "$(grep -Ec '[1-9][0-9]* ignored|^running 0 tests|^test result: FAILED' "$inputs/$log.log")" -eq 0
+done
+test "$(grep -c '^test result: ok' "$inputs/cuda-toolkit.log")" -eq 4
+test "$(grep -c '^test result: ok' "$inputs/cuda.log")" -eq 10
+```
+
+Tests that need no GPU show as `filtered out`. CI runs them on Linux.
+
 ### Compare with earlier releases
 
 Capture the corpus comparison on the clean release commit before tagging. The collector writes `corpus.json` only if every run passes.

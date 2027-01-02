@@ -1925,6 +1925,48 @@ class JobShards(unittest.TestCase):
                 else:
                     ci.validate_metal(*planted)
 
+    def test_no_cuda_test_that_did_not_run_shows_as_passed(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        sources = ci.cuda_sources()
+        ci.validate_cuda(releasing, sources)
+        live = sources["crates/cuda/tests/live.rs"]
+        ignore = '#[ignore = "needs NVRTC: run with --ignored where it is installed"]'
+        skips = "has to fail, not skip"
+        quiet = {
+            "let Ok(nvrtc) = Nvrtc::load() else { return; };": True,
+            "let probe = Driver::load().and_then(|d| d.device(0));": True,
+            "let Some(ptxas) = ptxas() else { return };": True,
+            'if v["error"]["kind"] == "gpu_unavailable" { return; }': True,
+            'eprintln!("no NVRTC on this machine ({e}): its half is skipped");': True,
+            'let dev = Driver::load().and_then(|d| d.device(0)).unwrap_or_else(|e| panic!("{e}"));': False,
+            'let nvrtc = Nvrtc::load().expect("NVRTC");': False,
+            'assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");': False,
+            'eprintln!("skipped: no TLC (set TLA2TOOLS_JAR) or no java");': False,
+        }
+        for text, tests, refused in [
+            *((releasing, {"tests/new.rs": text}, skips if bad else None) for text, bad in quiet.items()),
+            (releasing, {"tests/new.rs": ignore}, "warpspec new"),
+            (releasing, {"crates/gen/src/new.rs": ignore}, "warpspec-gen --lib"),
+            (releasing, {"crates/cuda/tests/live.rs": live.replace("#[ignore", "#[cfg")}, "warpspec-cuda live"),
+            (releasing.replace(" --test live", ""), {}, "warpspec-cuda live"),
+            (releasing.replace(" -- --ignored --test-threads=1", " -- --test-threads=1"), {}, "every ignored test"),
+        ]:
+            with self.subTest(text=text[:60], tests=list(tests.values())), redirect_stderr(io.StringIO()) as log:
+                if refused:
+                    with self.assertRaises(SystemExit):
+                        ci.validate_cuda(text, sources | tests)
+                    self.assertIn(refused, log.getvalue())
+                else:
+                    ci.validate_cuda(text, sources | tests)
+
+    def test_the_cuda_run_expects_every_binary_it_starts(self):
+        releasing = (ci.ROOT / "docs/releasing.md").read_text()
+        binaries = sum(len(re.findall(r" --(?:test|lib)\b", run.partition(" -- ")[0]))
+                       for run in ci.gpu_runs(releasing, "CUDA"))
+        expected = re.findall(r'cuda\S*\.log"\)" -eq ([1-9]\d*)\n', releasing)
+        self.assertEqual(sum(map(int, expected)), binaries)
+        self.assertIn(f"- {expected[0]} test binaries passed in the first log and {expected[1]} in the second", releasing)
+
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         opens = []
         for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):
