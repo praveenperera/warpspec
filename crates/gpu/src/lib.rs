@@ -29,7 +29,6 @@ mod mock;
 
 use std::collections::HashMap;
 
-use warpspec_lir::gpu::{IntegerLimit, check_search_limits};
 pub use warpspec_lir::meta::{ChecksRefusal, check_model_checks};
 use warpspec_lir::meta::{InitError, ModelMeta, Stop};
 
@@ -76,27 +75,6 @@ impl From<InitError> for SearchError {
     fn from(error: InitError) -> Self {
         Self::Init(error)
     }
-}
-
-impl From<ChecksRefusal> for SearchError {
-    fn from(error: ChecksRefusal) -> Self {
-        Self::Checks(error)
-    }
-}
-
-/// Refuses models lowered without a check TLC makes: those on CONSTRAINT- or
-/// ACTION_CONSTRAINT-pruned states, or an INVARIANT or PROPERTY a probe's lowering left out.
-/// Every search, simulation and liveness pass reports what its checks find, so each calls it
-/// before it runs a kernel
-pub fn checks_pruned(meta: &ModelMeta) -> Result<(), SearchError> {
-    check_model_checks(meta)?;
-    Ok(())
-}
-
-// a search can size the liveness pass, but only the recorder can check temporal properties
-fn search_checks(meta: &ModelMeta) -> Result<(), SearchError> {
-    checks_pruned(meta)?;
-    check_search_limits(meta, IntegerLimit::Bits128).map_err(|b| SearchError::Load(b.to_string()))
 }
 
 /// What Init's pruned states fail, which no kernel sees: TLC checks them with Init's kept

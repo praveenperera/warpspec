@@ -8,7 +8,7 @@ use warpspec_lir::meta::ModelMeta;
 use warpspec_store::cset;
 
 use super::bfs::MockBfsModel;
-use super::{FpFn, InvFn, PLAIN, SuccFn, base_meta};
+use super::{FpFn, InvFn, PLAIN, SuccFn, admit, base_meta};
 use crate::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
     inv_key,
@@ -306,7 +306,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         levels: false,
         progress: None,
     };
-    let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(out.stop, None);
     assert_eq!(out.totals.distinct, 16);
     assert_eq!(out.totals.depth, 16);
@@ -320,7 +320,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         100,
         100,
     );
-    let err = run_device_compact(&mut full_dev, &meta, &cfg, Instant::now()).unwrap_err();
+    let err = run_device_compact(&mut full_dev, admit(&meta), &cfg, Instant::now()).unwrap_err();
     assert!(
         err.to_string().contains("compact set full at depth"),
         "{err}"
@@ -338,7 +338,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
     let mut sym_meta = base_meta(vec![0], vec!["Inv"]);
     sym_meta.symmetry = true;
     let sym_cfg = DeviceCompactConfig { cands: 2, ..cfg };
-    let out = run_device_compact(&mut sym_dev, &sym_meta, &sym_cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut sym_dev, admit(&sym_meta), &sym_cfg, Instant::now()).unwrap();
     let stop = out.stop.expect("stops on ERR_FRONTIER_FULL");
     assert_eq!(stop.err, ERR_FRONTIER_FULL);
     // Only checked level 0 (init), NOT level 1 where candidates overflowed!
@@ -370,7 +370,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
             levels: false,
             progress: None,
         };
-        let out = run_device_compact(&mut dl_dev, &m, &tight_cfg, Instant::now()).unwrap();
+        let out = run_device_compact(&mut dl_dev, admit(&m), &tight_cfg, Instant::now()).unwrap();
         let stop = out.stop.expect("stops at level 2");
         assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "sym={sym}: {stop:?}");
         if sym {
@@ -407,7 +407,7 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         levels: false,
         progress: None,
     };
-    let out = run_device_compact(&mut over_next, &m, &over_cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut over_next, admit(&m), &over_cfg, Instant::now()).unwrap();
     let stop = out.stop.expect("stops at level 2");
     assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
     assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "{stop:?}");
@@ -478,7 +478,7 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
         fourfold_below: 1 << 26,
         ..PLAIN
     };
-    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_plain(&dev, admit(&meta), &cfg, Instant::now()).unwrap();
     assert_eq!(
         out.stop, None,
         "asymmetric invariant must hold when (a, y) wins"
@@ -497,7 +497,7 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
         levels: false,
         progress: None,
     };
-    let cout = run_device_compact(&mut cdev, &meta, &ccfg, Instant::now()).unwrap();
+    let cout = run_device_compact(&mut cdev, admit(&meta), &ccfg, Instant::now()).unwrap();
     assert_eq!(cout.stop, None);
     assert_eq!(cout.totals.distinct, 192);
     assert_eq!(cout.totals.gen_all, 448);
@@ -513,7 +513,7 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
     }
     let mut rev_meta = base_meta(rev_init, vec!["AsymInv"]);
     rev_meta.symmetry = true;
-    let out_fail = run_plain(&dev, &rev_meta, &cfg, Instant::now()).unwrap();
+    let out_fail = run_plain(&dev, admit(&rev_meta), &cfg, Instant::now()).unwrap();
     let stop = out_fail
         .stop
         .expect("when (b, y) comes first, AsymInv must fail");
@@ -550,7 +550,7 @@ fn device_compact_symmetry_overflow_never_reports_later_parent_deadlock() {
         levels: false,
         progress: None,
     };
-    let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    let out = run_device_compact(&mut dev, admit(&meta), &cfg, Instant::now()).unwrap();
     let stop = out.stop.expect("must stop on candidate overflow");
     assert_eq!(
         stop.err, ERR_FRONTIER_FULL,

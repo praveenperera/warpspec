@@ -2,12 +2,12 @@
 
 use eyre::Result;
 
+use super::{admit, base_meta};
 use crate::abi::{ERR_INVARIANT, WALK_DONE, WALK_FAILED};
 use crate::error::SearchError;
-use crate::sim::{SimDevice, SimOptions, StepResult, Walk, run as run_sim, walkable};
+use crate::sim::{SimDevice, SimOptions, StepResult, Walk, run as run_sim};
 
 struct MockSim {
-    n_init: u64,
     fail_id: Option<u64>,
 }
 
@@ -22,10 +22,6 @@ impl SimDevice for MockSim {
 
     fn device_name(&self) -> String {
         "mock-sim".into()
-    }
-
-    fn n_init(&self) -> u64 {
-        self.n_init
     }
 
     fn max_chunk(&self) -> u64 {
@@ -119,13 +115,10 @@ impl SimDevice for MockSim {
 
 #[test]
 fn simulation_counts_behaviors_below_lowest_failure_across_chunks() {
-    assert!(walkable(0, SearchError::Stopped).is_err());
-    let sim = MockSim {
-        n_init: 1,
-        fail_id: Some(13),
-    };
+    let sim = MockSim { fail_id: Some(13) };
     let out = run_sim(
         &sim,
+        admit(&base_meta(vec![0], vec![])),
         &SimOptions {
             first: 0,
             traces: 50,
@@ -159,18 +152,28 @@ fn sim_options(first: u64, traces: u64) -> SimOptions {
 /// A run from a selected behavior keeps that behavior's number and counts nothing before it
 #[test]
 fn a_selected_behavior_walks_alone_under_its_number() {
-    let sim = MockSim {
-        n_init: 1,
-        fail_id: Some(9),
+    let sim = MockSim { fail_id: Some(9) };
+    let one = |id| {
+        run_sim(
+            &sim,
+            admit(&base_meta(vec![0], vec![])),
+            &sim_options(id, 1),
+            0.0,
+        )
+        .unwrap()
     };
-    let one = |id| run_sim(&sim, &sim_options(id, 1), 0.0).unwrap();
     let failing = one(9);
     assert_eq!(failing.failed.map(|f| f.id), Some(9));
     assert_eq!(failing.totals.completed, 0);
     let passing = one(8);
     assert_eq!(passing.failed, None);
     assert_eq!((passing.totals.completed, passing.totals.steps), (1, 10));
-    let past = run_sim(&sim, &sim_options(u64::MAX, 2), 0.0);
+    let past = run_sim(
+        &sim,
+        admit(&base_meta(vec![0], vec![])),
+        &sim_options(u64::MAX, 2),
+        0.0,
+    );
     assert!(matches!(past, Err(SearchError::Stopped(m)) if m.contains("passes a u64")));
 }
 

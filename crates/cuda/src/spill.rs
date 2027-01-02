@@ -7,6 +7,7 @@ use eyre::{Result, bail};
 use serde_json::json;
 use warpspec_gpu::abi::{ERR_SET_FULL, ERR_TABLE_FULL, inv_code};
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
+use warpspec_lir::admission::{Admitted, Compact};
 use warpspec_store::spill::{Config, Faults, Misses, decode};
 
 use crate::cset;
@@ -15,7 +16,7 @@ use crate::search::{
     Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable, Totals,
     drv_err, finish,
 };
-use crate::{Model, ModelMeta, Stop};
+use crate::{ModelMeta, Stop};
 
 /// Extra staging buffers for deterministic SYMMETRY expansion in CUDA `--spill`.
 struct SpillSymBufs {
@@ -289,7 +290,7 @@ impl SpillDevice for CudaSpill<'_> {
 
 /// The compact search with the spill tier `cfg` behind its compact set of `nb` buckets.
 pub(crate) fn run(
-    model: &Model,
+    admitted: Admitted<'_, Compact>,
     gpu: Gpu,
     opts: &Options,
     frontier: u64,
@@ -298,10 +299,11 @@ pub(crate) fn run(
     device: String,
 ) -> R<Searched> {
     let (nb, cfg) = tier;
-    let (w, m) = (model.meta().words, model.meta());
+    let m = admitted.meta();
+    let w = m.words;
     let slots = opts.slots;
     let cands = frontier;
-    let threads = opts.threads.max(1);
+    let threads = cfg.threads.max(1);
     let sym = if m.symmetry {
         Some(SpillSymBufs {
             cand_key: gpu.alloc(cands, 1)?,
@@ -353,7 +355,7 @@ pub(crate) fn run(
     };
     let mut adapter = SpillAdapter::new(dev);
     let start = Instant::now();
-    match run_spill(&mut adapter, m, &config, threads, opts.levels) {
+    match run_spill(&mut adapter, admitted, &config, threads, opts.levels) {
         Ok(SpillOutcome::Done { totals, spill }) => {
             let extra = json!({
                 "level_slots": slots,

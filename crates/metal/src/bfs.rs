@@ -11,7 +11,8 @@ use eyre::Result;
 use serde_json::Value;
 use warpspec_gpu::SearchError;
 use warpspec_gpu::bfs::{PlainConfig, PlainOutcome, run_plain};
-use warpspec_lir::meta::{ChecksRefusal, InitError};
+use warpspec_lir::admission::{Admitted, Search};
+use warpspec_lir::meta::InitError;
 
 use crate::runtime::{AllocError, ArchiveUse, CompileError, Gpu};
 use crate::{Model, Stop};
@@ -123,13 +124,13 @@ pub struct Searched {
     pub group: NonZeroUsize,
 }
 
-/// Compiles `model` and searches its state space
+/// Compiles the admitted model and searches its state space
 ///
 /// A failure keeps its typed source for downcasting: `runtime::CompileError` for MSL or a
 /// pipeline Metal refused, `runtime::AllocError` for a buffer it could not give,
 /// `warpspec_gpu::CapacityLimit` for a typed capacity stop, else a [`SearchError`]
-pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    let s = searched(model, opts)?;
+pub fn run(admitted: Admitted<'_, Search, Model>, opts: &Options) -> Result<Outcome> {
+    let s = searched(admitted, opts)?;
     let out = s.plain;
     Ok(Outcome {
         totals: out.totals,
@@ -153,14 +154,17 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 /// `run`, keeping the shared plain outcome and typing why no outcome came: options the
 /// Metal buffers cannot take, no device, kernels that would not load, or what the search
 /// itself stopped on
-pub fn search(model: &Model, opts: &Options) -> Result<Searched, SearchError> {
-    searched(model, opts).map_err(search_error)
+pub fn search(
+    admitted: Admitted<'_, Search, Model>,
+    opts: &Options,
+) -> Result<Searched, SearchError> {
+    searched(admitted, opts).map_err(search_error)
 }
 
 /// The one search `run` and `search` share, its failure an eyre report whose typed source
 /// [`search_error`] reads
-fn searched(model: &Model, opts: &Options) -> Result<Searched> {
-    warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
+fn searched(admitted: Admitted<'_, Search, Model>, opts: &Options) -> Result<Searched> {
+    let meta = admitted.meta();
     let range = MIN_SLOTS_LOG2..=MAX_SLOTS_LOG2;
     if !range.contains(&opts.slots_log2) || !range.contains(&opts.max_slots_log2) {
         return Err(eyre::Report::new(SearchError::Capacity(format!(
@@ -174,7 +178,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
         Some(MAX_FRONTIER),
     )
     .map_err(eyre::Report::new)?;
-    let n_init = model.init_states() as u64;
+    let n_init = meta.init_states() as u64;
     if n_init > opts.max_frontier {
         return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
             warpspec_gpu::CapacityKind::FrontierOverflow,
@@ -184,7 +188,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
 
     let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.source(), model.pipeline_cache())?;
+    let lib = crate::load(&gpu, admitted, ())?;
     let kernel = |name: &str| gpu.kernel(&lib, name);
     let seed = kernel("ws_seed")?;
     let seed_ordered = kernel("ws_seed_ordered")?;
@@ -201,8 +205,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
 
     // a dense bitmap is a fixed table of 2^k slots, 2^(k+6) bits, which no state the model
     // reaches fills; the table's smallest size may hold more bits than the model's keys
-    let dense =
-        warpspec_gpu::dense::plain_key(model.meta(), opts.dense, 8u64 << opts.max_slots_log2);
+    let dense = warpspec_gpu::dense::plain_key(meta, opts.dense, 8u64 << opts.max_slots_log2);
     let (slots_log2, max_slots_log2) = match dense {
         Some(key) => {
             let k = key.bits().saturating_sub(6).max(MIN_SLOTS_LOG2);
@@ -222,10 +225,10 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
         step,
         zero,
         rehash,
-        words: model.meta().words,
+        words: meta.words,
         group,
         group_u32,
-        deadlock: model.meta().check_deadlock,
+        deadlock: meta.check_deadlock,
         dense: dense.is_some(),
         max_table_bytes: gpu.max_buffer(),
     };
@@ -245,7 +248,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
         log2_grows: true,
         log_post_level: true,
     };
-    let plain = run_plain(&dev, model.meta(), &cfg, t_setup);
+    let plain = run_plain(&dev, admitted.model(), &cfg, t_setup);
     drop(dev);
     // written back before the outcome returns, so a later run of the same program loads it
     let archive = lib.finish();
@@ -260,7 +263,7 @@ fn searched(model: &Model, opts: &Options) -> Result<Searched> {
 
 /// Why a Metal search or tracer gave no outcome, typed by the error it raised: a stop already
 /// typed, a typed capacity stop, MSL or a pipeline Metal refused (`ws_init_eval`'s too), a
-/// buffer that did not fit, the model's Init evidence or checks, else the driver
+/// buffer that did not fit, the model's Init evidence, else the driver
 pub(crate) fn search_error(e: eyre::Report) -> SearchError {
     let e = match e.downcast::<SearchError>() {
         Ok(s) => return s,
@@ -291,10 +294,7 @@ pub(crate) fn search_error(e: eyre::Report) -> SearchError {
         Ok(r) => return SearchError::OrderedRecord(r),
         Err(e) => e,
     };
-    match e.downcast::<ChecksRefusal>() {
-        Ok(r) => SearchError::Checks(r),
-        Err(e) => SearchError::Stopped(format!("{e:#}")),
-    }
+    SearchError::Stopped(format!("{e:#}"))
 }
 
 #[cfg(test)]
@@ -306,6 +306,7 @@ mod tests {
     use crate::ModelMeta;
     use crate::bfs::args::{CTL_DEPTH, CTL_STOPPED, Stats, StepArgs};
     use crate::runtime::{Arg, Library};
+    use crate::test_support::admit;
     use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_TABLE_FULL};
 
     /// State 0 has no successor and every other state steps to the next; no invariant fails
@@ -510,13 +511,13 @@ bool fingerprint(thread const State& st, thread ulong& key) {
         let zero = Options::fixed(MIN_SLOTS_LOG2, 0);
         assert_eq!(zero.group.get(), 256);
         assert!(matches!(
-            search(&stepper(), &zero),
+            search(admit(&stepper()), &zero),
             Err(SearchError::Capacity(_))
         ));
         let mut opts = Options::fixed(MIN_SLOTS_LOG2, 1);
         opts.max_frontier = 0;
         assert!(matches!(
-            search(&stepper(), &opts),
+            search(admit(&stepper()), &opts),
             Err(SearchError::Capacity(_))
         ));
     }
@@ -527,80 +528,25 @@ bool fingerprint(thread const State& st, thread ulong& key) {
     fn msl_metal_refuses_stays_a_typed_compile_error() {
         let broken = Model::raw_for_test(stepper().meta().clone(), "not MSL".to_string());
         let opts = Options::fixed(MIN_SLOTS_LOG2, 64);
-        let Err(err) = run(&broken, &opts) else {
+        let Err(err) = run(admit(&broken), &opts) else {
             panic!("a search of MSL Metal refuses");
         };
         assert!(err.downcast_ref::<CompileError>().is_some(), "{err:#}");
         assert!(
-            matches!(search(&broken, &opts), Err(SearchError::Load(_))),
+            matches!(search(admit(&broken), &opts), Err(SearchError::Load(_))),
             "a load stop"
         );
-        let Err(err) = crate::trace::Tracer::with_run(&broken, crate::trace::MAX_RUN) else {
+        let Err(err) = crate::trace::Tracer::with_run(admit(&broken), crate::trace::MAX_RUN) else {
             panic!("trace kernels of MSL Metal refuses");
         };
         assert!(err.downcast_ref::<CompileError>().is_some(), "{err:#}");
         assert!(
             matches!(
-                crate::trace::Tracer::open(&broken, crate::trace::MAX_RUN),
+                crate::trace::Tracer::open(admit(&broken), crate::trace::MAX_RUN),
                 Err(SearchError::Load(_))
             ),
             "a load stop"
         );
-    }
-
-    #[test]
-    fn a_model_that_left_out_a_check_never_reaches_the_search() {
-        let mut m = stepper();
-        m.meta_mut_for_test().checks = warpspec_lir::CheckCoverage::Incomplete(
-            warpspec_lir::MissingChecks::Configured(warpspec_lir::PrunedChecks::NotNeeded),
-        );
-        let Err(err) = run(&m, &Options::fixed(MIN_SLOTS_LOG2, 64)) else {
-            panic!("a verdict search of a probe's model");
-        };
-        assert_eq!(
-            err.to_string(),
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-        );
-    }
-
-    #[test]
-    fn a_model_that_leaves_out_a_check_never_reaches_sim_trace_or_liveness() {
-        let mut dropped = stepper();
-        dropped.meta_mut_for_test().checks = warpspec_lir::CheckCoverage::Incomplete(
-            warpspec_lir::MissingChecks::Configured(warpspec_lir::PrunedChecks::NotNeeded),
-        );
-        let mut skipped = stepper();
-        skipped.meta_mut_for_test().checks =
-            warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Pruned);
-        for (m, why) in [
-            (
-                dropped,
-                "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it",
-            ),
-            (
-                skipped,
-                "the model's kernels skip the checks TLC makes on the states its CONSTRAINT or ACTION_CONSTRAINT prunes; generate it again with this warpspec",
-            ),
-        ] {
-            let Err(err) = crate::sim::Simulator::new(&m, crate::StepRule::Successor) else {
-                panic!("a simulation of a model without its checks");
-            };
-            assert_eq!(err.to_string(), why);
-            let Err(err) = crate::trace::Tracer::new(&m) else {
-                panic!("a trace of a model without its checks");
-            };
-            assert_eq!(err.to_string(), why);
-            let live_opts = crate::live::Options {
-                slots_log2: MIN_SLOTS_LOG2,
-                states: 1,
-                edges: 1,
-                group: NonZeroUsize::new(64).unwrap(),
-            };
-            let Err(err) = crate::live::run(&m, &live_opts) else {
-                panic!("liveness on a model without its checks");
-            };
-            assert_eq!(err.to_string(), why);
-        }
     }
 
     /// A successor whose fingerprint traps has no key to look up, so every Metal pass that
@@ -612,7 +558,8 @@ bool fingerprint(thread const State& st, thread ulong& key) {
 
         let model = crate::test_support::trapped_key(false);
         let group = crate::DEFAULT_GROUP;
-        let exact = run(&model, &Options::fixed(MIN_SLOTS_LOG2, 64)).expect("the exact search");
+        let exact =
+            run(admit(&model), &Options::fixed(MIN_SLOTS_LOG2, 64)).expect("the exact search");
         let compact = crate::compact::Options {
             buckets: 1000,
             level_slots_log2: MIN_SLOTS_LOG2,
@@ -622,7 +569,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
             levels: false,
             spill: None,
         };
-        let compact = crate::compact::run(&model, &compact).expect("the compact search");
+        let compact = crate::compact::run(admit(&model), &compact).expect("the compact search");
         for (search, stop) in [("exact", exact.stop), ("compact", compact.stop)] {
             let stop = stop.unwrap_or_else(|| panic!("the {search} search passed"));
             assert_eq!(stop.err, warpspec_abi::ERR_ENCODING, "{search}");
@@ -637,14 +584,14 @@ bool fingerprint(thread const State& st, thread ulong& key) {
             edges: 1,
             group,
         };
-        let live = crate::live::run(&crate::test_support::trapped_key(true), &live)
+        let live = crate::live::run(admit(&crate::test_support::trapped_key(true)), &live)
             .expect("the liveness pass");
         let Verdict::Stopped(stop) = live.verdict else {
             panic!("the liveness pass answered {:?}", live.verdict);
         };
         assert_eq!(stop.err, warpspec_abi::ERR_ENCODING);
 
-        let mut tracer = crate::trace::Tracer::new(&model).expect("the trace kernels");
+        let mut tracer = crate::trace::Tracer::new(admit(&model)).expect("the trace kernels");
         let shown = reconstruct(&mut tracer, Target::Invariant(1), 100);
         assert!(matches!(
             shown,
@@ -809,7 +756,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
             log_post_level: true,
         };
         dev.max_table_bytes = bytes0;
-        let capped = run_plain(&dev, meta, &base_cfg, Instant::now()).unwrap();
+        let capped = run_plain(&dev, admit(&model).model(), &base_cfg, Instant::now()).unwrap();
         assert_eq!(capped.stop, None);
         assert_eq!(
             (
@@ -824,7 +771,7 @@ bool fingerprint(thread const State& st, thread ulong& key) {
 
         // 4. End-to-end run_plain: 4x exceeds capacity, 2x fits -> grows once to 2x and finishes
         dev.max_table_bytes = bytes0 * 2;
-        let stepped = run_plain(&dev, meta, &base_cfg, Instant::now()).unwrap();
+        let stepped = run_plain(&dev, admit(&model).model(), &base_cfg, Instant::now()).unwrap();
         assert_eq!(stepped.stop, None);
         assert_eq!(
             (

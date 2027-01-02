@@ -13,7 +13,7 @@ use crate::bfs::{
 };
 use crate::compact::Options;
 use crate::runtime::{Arg, Buffer, Gpu, Kernel, Library};
-use crate::{Model, cset};
+use crate::{ModelMeta, cset};
 
 /// msl/compact.metal's `CGeo`
 #[repr(C)]
@@ -105,7 +105,7 @@ impl<'g> Metal<'g> {
     pub(super) fn new(
         gpu: &'g Gpu,
         lib: &'g Library,
-        model: &Model,
+        meta: &ModelMeta,
         opts: &Options,
         threads: usize,
     ) -> Result<Self> {
@@ -127,10 +127,10 @@ impl<'g> Metal<'g> {
         let group = [&seed, &expand, &expand_sym, &filter, &insert, &check]
             .iter()
             .fold(opts.group, |g, k| g.min(k.max_threads()));
-        let words = model.meta().words;
+        let words = meta.words;
         let g = cset::Geo::new(opts.buckets);
         let cands_fp = usize::try_from(opts.cands)? * 8;
-        let sym = if model.meta().symmetry {
+        let sym = if meta.symmetry {
             Some(MetalCompactSym {
                 cand_key: gpu.buffer(cands_fp, "symmetry candidate keys")?,
                 init_code: gpu
@@ -179,7 +179,7 @@ impl<'g> Metal<'g> {
             chunk: opts.chunk,
             cands: opts.cands,
             group,
-            deadlock: model.meta().check_deadlock,
+            deadlock: meta.check_deadlock,
             threads,
             gpu_s: 0.0,
             sym,

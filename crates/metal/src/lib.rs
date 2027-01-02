@@ -48,6 +48,9 @@ fn level_depth(raw: u32) -> Option<u64> {
 pub use warpspec_abi::walk::StepRule;
 pub use warpspec_cachefile::CacheDir;
 use warpspec_lir::Dialect;
+#[cfg(target_os = "macos")]
+use warpspec_lir::admission::{Admitted, KernelMode};
+use warpspec_lir::admission::{Artifact, Mode};
 use warpspec_lir::gpu::{Blocker, step_rule_source};
 pub use warpspec_lir::meta::{Check, Fair, InvFailure, LiveMeta, Liveness, ModelMeta, Node, Stop};
 
@@ -144,6 +147,71 @@ pub struct Model {
     pipeline_cache: Option<CacheDir>,
 }
 
+/// Metal compiles a mode's kernels when it launches, so a model has every mode's
+impl Artifact for Model {
+    fn meta(&self) -> &ModelMeta {
+        self.meta()
+    }
+
+    fn holds(&self, _: Mode) -> bool {
+        true
+    }
+}
+
+/// A mode whose program [`load`] renders from the model itself
+#[cfg(target_os = "macos")]
+trait ModeProgram: KernelMode {
+    /// What the program depends on beside the model
+    type Options;
+
+    fn source(model: &Model, options: Self::Options) -> Result<String, Blocker>;
+}
+
+#[cfg(target_os = "macos")]
+macro_rules! mode_programs {
+    ($($mode:ident => $source:ident),+ $(,)?) => {$(
+        impl ModeProgram for warpspec_lir::admission::$mode {
+            type Options = ();
+
+            fn source(model: &Model, (): ()) -> Result<String, Blocker> {
+                Ok(model.$source())
+            }
+        }
+    )+};
+}
+
+#[cfg(target_os = "macos")]
+mode_programs! {
+    Search => source,
+    Compact => compact_source,
+    Trace => trace_source,
+    Live => live_source,
+}
+
+#[cfg(target_os = "macos")]
+impl ModeProgram for warpspec_lir::admission::Simulate {
+    type Options = StepRule;
+
+    fn source(model: &Model, rule: StepRule) -> Result<String, Blocker> {
+        model.sim_source(rule)
+    }
+}
+
+/// Compiles the program of the admitted model for the mode it is admitted to, or takes its
+/// pipelines from the model's cache: the one way a model's kernels reach the GPU. No caller
+/// gives the text, so the kernels are always those of the model that was checked, and the
+/// cache names its archive by that text
+#[cfg(target_os = "macos")]
+fn load<M: ModeProgram>(
+    gpu: &runtime::Gpu,
+    admitted: Admitted<'_, M, Model>,
+    options: M::Options,
+) -> eyre::Result<runtime::Library> {
+    let model = admitted.program();
+    let source = M::source(model, options).map_err(|b| eyre::eyre!("{b}"))?;
+    gpu.compile_cached(&source, model.pipeline_cache())
+}
+
 impl Model {
     /// Build a Metal model from a sealed verdict-ready GPU artifact, refusing any other dialect
     pub fn from_runnable(
@@ -216,7 +284,6 @@ impl Model {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn raw_for_test(meta: ModelMeta, msl: String) -> Self {
         Self {
             inner: ModelInner::Raw {
@@ -224,15 +291,6 @@ impl Model {
                 msl,
             },
             pipeline_cache: None,
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn meta_mut_for_test(&mut self) -> &mut ModelMeta {
-        match &mut self.inner {
-            ModelInner::Raw { meta, .. } => meta,
-            _ => panic!("meta_mut_for_test requires a raw test model"),
         }
     }
 
@@ -345,6 +403,59 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use warpspec_lir::admission::{
+        Admitted, Compact, KernelMode, Live, Refusal, Search, Simulate, Trace,
+    };
+    use warpspec_lir::meta::{CheckCoverage, ChecksRefusal, MissingChecks, PrunedChecks, ViewMode};
+
+    fn refused<M: KernelMode>(change: fn(&mut ModelMeta)) -> Option<Refusal> {
+        let mut meta = Model::golden_ewd998(3).expect("golden").meta().clone();
+        change(&mut meta);
+        let model = Model::raw_for_test(meta, String::new());
+        Admitted::<M, _>::check(&model).err()
+    }
+
+    /// What each mode's admission says of the golden model after `change`
+    fn refusals(change: fn(&mut ModelMeta)) -> [Option<Refusal>; 5] {
+        [
+            refused::<Search>(change),
+            refused::<Compact>(change),
+            refused::<Simulate>(change),
+            refused::<Trace>(change),
+            refused::<Live>(change),
+        ]
+    }
+
+    #[test]
+    fn models_are_admitted_only_with_every_check_and_outside_a_view_that_breaks_them() {
+        let no_liveness = Some(Refusal::Checks(ChecksRefusal::NoLiveness));
+        assert_eq!(
+            refusals(|_| ()),
+            [None, None, None, None, no_liveness.clone()]
+        );
+        assert_eq!(
+            refusals(|meta| meta.view = true),
+            [
+                None,
+                Some(Refusal::View(ViewMode::Compact)),
+                Some(Refusal::View(ViewMode::Simulate)),
+                None,
+                no_liveness,
+            ]
+        );
+        assert_eq!(
+            refusals(|meta| {
+                let dropped = MissingChecks::Configured(PrunedChecks::NotNeeded);
+                meta.checks = CheckCoverage::Incomplete(dropped);
+            }),
+            [const { Some(Refusal::Checks(ChecksRefusal::DroppedChecks)) }; 5]
+        );
+        assert_eq!(
+            refusals(|meta| meta.checks = CheckCoverage::Incomplete(MissingChecks::Pruned)),
+            [const { Some(Refusal::Checks(ChecksRefusal::SkippedPruned)) }; 5]
+        );
+    }
 
     #[test]
     fn dispatch_limits() {

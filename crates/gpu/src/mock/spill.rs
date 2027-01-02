@@ -7,7 +7,7 @@ use eyre::{Result, bail};
 use warpspec_store::cset;
 use warpspec_store::spill::{Config as SpillConfig, Faults, Misses};
 
-use super::base_meta;
+use super::{admit, base_meta};
 use crate::abi::{ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL};
 use crate::compact::{HostCompactOutcome, run_host_compact};
 use crate::error::{Full, Limit};
@@ -232,7 +232,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        let res = run_spill(&mut adapter, &meta, &cfg, 2, false).unwrap();
+        let res = run_spill(&mut adapter, admit(&meta), &cfg, 2, false).unwrap();
         assert!(matches!(
             res,
             SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))
@@ -255,7 +255,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        let res = run_spill(&mut adapter, &meta, &cfg, 2, false).unwrap();
+        let res = run_spill(&mut adapter, admit(&meta), &cfg, 2, false).unwrap();
         let SpillOutcome::Stopped(stop) = res else {
             panic!("expected invariant stop");
         };
@@ -270,7 +270,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         let mut mock = MockSpill::new(|_| 0..BATCH as u64, BATCH as u64);
         mock.room = BATCH - 1;
         let mut adapter = SpillAdapter::new(mock);
-        let err = run_host_compact(&mut adapter, &meta, 2, false)
+        let err = run_host_compact(&mut adapter, admit(&meta), 2, false)
             .err()
             .expect("full set stops search");
         let Some(&Limit::SetFull { lost, .. }) = err.downcast_ref::<Limit>() else {
@@ -293,7 +293,9 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             let mut meta = base_meta(init, vec!["I1", "I2"]);
             meta.symmetry = true;
             let mut a1 = SpillAdapter::new(MockSpill::new(succ, 2));
-            let err = run_host_compact(&mut a1, &meta, 2, false).err().unwrap();
+            let err = run_host_compact(&mut a1, admit(&meta), 2, false)
+                .err()
+                .unwrap();
             assert_eq!(
                 err.downcast_ref::<Limit>(),
                 Some(&Limit::Span(Full::Candidates))
@@ -301,7 +303,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             assert!(a1.dev().checked.is_empty());
 
             let mut a2 = SpillAdapter::new(MockSpill::new(succ, 2));
-            let out = run_spill(&mut a2, &meta, &cfg, 2, false).unwrap();
+            let out = run_spill(&mut a2, admit(&meta), &cfg, 2, false).unwrap();
             assert!(matches!(
                 out,
                 SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))
@@ -336,7 +338,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        let out = run_spill(&mut adapter, &meta, &cfg, 1, false).unwrap();
+        let out = run_spill(&mut adapter, admit(&meta), &cfg, 1, false).unwrap();
         match out {
             SpillOutcome::Done { totals, .. } => {
                 // Seed level emits 2 + 4 = 6 distinct states; depth 1 emits 0.
@@ -361,7 +363,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        let err = run_spill(&mut adapter, &meta, &cfg, 1, false)
+        let err = run_spill(&mut adapter, admit(&meta), &cfg, 1, false)
             .err()
             .expect("GPU device error must propagate, not turn into a spec verdict");
         assert!(
@@ -369,7 +371,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             "{err:#}"
         );
         // Reusing a consumed SpillAdapter is refused rather than silently reading stale hot keys
-        let reuse = run_spill(&mut adapter, &meta, &cfg, 1, false)
+        let reuse = run_spill(&mut adapter, admit(&meta), &cfg, 1, false)
             .err()
             .expect("reusing SpillAdapter must fail");
         assert!(reuse.to_string().contains("cannot be reused"), "{reuse:#}");
@@ -394,7 +396,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        let out = run_spill(&mut adapter, &meta, &cfg, 1, false).unwrap();
+        let out = run_spill(&mut adapter, admit(&meta), &cfg, 1, false).unwrap();
         let SpillOutcome::Stopped(stop) = out else {
             panic!("expected Stopped with both ERR_INVARIANT and ERR_DEADLOCK");
         };
@@ -422,7 +424,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        let out = run_spill(&mut adapter, &meta, &cfg, 1, false).unwrap();
+        let out = run_spill(&mut adapter, admit(&meta), &cfg, 1, false).unwrap();
         let SpillOutcome::Stopped(stop) = out else {
             panic!("expected Stopped with both ERR_DEADLOCK and ERR_INVARIANT");
         };
@@ -462,12 +464,12 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
                 if sym {
                     // Under SYMMETRY, once an overflowing single-state span drops orbits
                     // unchecked, later parents are skipped so the capacity limit stops cleanly.
-                    let err = run_host_compact(&mut a1, &meta, 1, false)
+                    let err = run_host_compact(&mut a1, admit(&meta), 1, false)
                         .err()
                         .expect("expected capacity limit for sym host compact");
                     assert_eq!(err.downcast_ref::<Limit>(), Some(&Limit::Span(want_full)));
                 } else {
-                    let out1 = run_host_compact(&mut a1, &meta, 1, false).unwrap();
+                    let out1 = run_host_compact(&mut a1, admit(&meta), 1, false).unwrap();
                     let HostCompactOutcome::Stopped { stop } = out1 else {
                         panic!("expected Stopped for host compact (sym={sym}, want={want_bit})");
                     };
@@ -479,7 +481,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
                 m2.chunk_size = 1;
                 m2.level_slots = level_slots;
                 let mut a2 = SpillAdapter::new(m2);
-                let out2 = run_spill(&mut a2, &meta, &cfg, 1, false).unwrap();
+                let out2 = run_spill(&mut a2, admit(&meta), &cfg, 1, false).unwrap();
                 if sym {
                     assert!(
                         matches!(out2, SpillOutcome::SpanLimit(Limit::Span(f)) if f == want_full),
@@ -512,7 +514,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         mock.chunk_size = 1;
         mock.room = BATCH - 1;
         let mut adapter = SpillAdapter::new(mock);
-        let err = run_host_compact(&mut adapter, &meta, 1, false)
+        let err = run_host_compact(&mut adapter, admit(&meta), 1, false)
             .err()
             .expect("expected SetFull capacity stop, not later deadlock");
         assert!(
@@ -544,7 +546,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         let mut mock1 = MockSpill::new(inv_then_deadlock_then_overflow, 2);
         mock1.chunk_size = 1;
         let mut a1 = SpillAdapter::new(mock1);
-        let err = run_host_compact(&mut a1, &meta, 1, false)
+        let err = run_host_compact(&mut a1, admit(&meta), 1, false)
             .err()
             .expect("host-compact must return capacity when unchecked misses precede deadlock");
         assert_eq!(
@@ -555,7 +557,7 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         let mut mock2 = MockSpill::new(inv_then_deadlock_then_overflow, 2);
         mock2.chunk_size = 1;
         let mut a2 = SpillAdapter::new(mock2);
-        let out = run_spill(&mut a2, &meta, &cfg, 1, false).unwrap();
+        let out = run_spill(&mut a2, admit(&meta), &cfg, 1, false).unwrap();
         assert!(
             matches!(out, SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))),
             "spill must return SpanLimit, not deadlock from B while A's misses went unchecked"

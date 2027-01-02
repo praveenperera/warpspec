@@ -14,7 +14,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::time::Instant;
 
-use warpspec_lir::meta::{AtomError, Check, InitItem, LiveMeta, ModelMeta, Stop};
+use warpspec_lir::admission::{self, Admitted};
+use warpspec_lir::meta::{AtomError, Check, InitItem, Stop};
 use warpspec_trace::Lasso;
 
 use crate::Totals;
@@ -242,11 +243,10 @@ fn checker(why: impl fmt::Display) -> LiveError {
 /// Runs the liveness recording search and temporal property checks on `dev`.
 pub fn run<D: LiveDevice>(
     dev: &mut D,
-    meta: &ModelMeta,
-    live: &LiveMeta,
+    admitted: Admitted<'_, admission::Live>,
     params: RunParams,
 ) -> Result<Outcome, LiveError> {
-    crate::checks_pruned(meta).map_err(|e| LiveError::Load(e.to_string()))?;
+    let (meta, live) = (admitted.meta(), admitted.tables());
     let slots = dev.slots();
     let device = dev.device_name();
     let mut state = State {
@@ -323,7 +323,7 @@ mod tests {
 
     use super::*;
     use crate::abi::ERR_DEADLOCK;
-    use warpspec_lir::meta::{AtomPhase, LIVE_TRAPPED};
+    use warpspec_lir::meta::{AtomPhase, LIVE_TRAPPED, LiveMeta};
 
     fn node(init: bool, lits: &[u32], succ: &[u32]) -> Node {
         Node {
@@ -599,8 +599,9 @@ mod tests {
             deadlock: true,
             setup_s: 0.0,
         };
-        let meta = crate::mock::base_meta(vec![0], vec![]);
-        run(&mut dev, &meta, &live, params).map(|out| out.verdict)
+        let mut meta = crate::mock::base_meta(vec![0], vec![]);
+        meta.liveness = Some(warpspec_lir::meta::Liveness::Lowered(live));
+        run(&mut dev, crate::mock::admit(&meta), params).map(|out| out.verdict)
     }
 
     /// The pair no failure touched, whose least is every bit set

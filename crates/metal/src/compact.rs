@@ -12,7 +12,7 @@ use eyre::{Result, bail, eyre};
 use serde_json::Value;
 use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
 use warpspec_gpu::spill::{SpillAdapter, SpillOutcome, run_spill};
-use warpspec_lir::meta::ViewMode;
+use warpspec_lir::admission::{Admitted, Compact};
 use warpspec_store::spill::Config as SpillConfig;
 
 use crate::bfs::{MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Totals};
@@ -84,13 +84,9 @@ pub struct Outcome {
     pub opts: Options,
 }
 
-/// Compiles `model` with the compact kernels and searches it
-pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
-    warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
-    model
-        .meta()
-        .refuse_under_view(ViewMode::Compact)
-        .map_err(|why| eyre!(why))?;
+/// Compiles the admitted model with the compact kernels and searches it
+pub fn run(admitted: Admitted<'_, Compact, Model>, opts: &Options) -> Result<Outcome> {
+    let meta = admitted.meta();
     if !(cset::MIN_NB..=1 << 32).contains(&opts.buckets) {
         bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
     }
@@ -112,7 +108,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             opts.cands
         );
     }
-    let words = model.meta().words;
+    let words = meta.words;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let avail = crate::memory::available();
     let spill = match &opts.spill {
@@ -135,10 +131,10 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
 
     let gpu = Gpu::new()?;
     let t_compile = Instant::now();
-    let lib = gpu.compile_cached(&model.compact_source(), model.pipeline_cache())?;
+    let lib = crate::load(&gpu, admitted, ())?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let t_setup = Instant::now();
-    let eng = Metal::new(&gpu, &lib, model, opts, threads)?;
+    let eng = Metal::new(&gpu, &lib, meta, opts, threads)?;
     let group = eng.group;
     let g = eng.g;
     let setup_s = t_setup.elapsed().as_secs_f64();
@@ -146,7 +142,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let mut adapter = SpillAdapter::new(eng);
     let start = Instant::now();
     let (totals, spill_report, per_level, stop) = match &spill {
-        Some(cfg) => match run_spill(&mut adapter, model.meta(), cfg, threads, opts.levels)? {
+        Some(cfg) => match run_spill(&mut adapter, admitted.model(), cfg, threads, opts.levels)? {
             SpillOutcome::Done { totals, mut spill } => {
                 let levels = spill
                     .as_object_mut()
@@ -158,7 +154,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             SpillOutcome::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
             SpillOutcome::SpanLimit(limit) => return Err(limit.into()),
         },
-        None => match run_host_compact(&mut adapter, model.meta(), threads, opts.levels)? {
+        None => match run_host_compact(&mut adapter, admitted.model(), threads, opts.levels)? {
             HostCompactOutcome::Done { totals, levels } => (totals, None, levels, None),
             HostCompactOutcome::Stopped { stop } => {
                 (Totals::default(), None, Vec::new(), Some(stop))
@@ -192,42 +188,10 @@ mod tests {
 
     use super::*;
     use crate::compact::device::{ZERO_PIECE, pieces};
-    use crate::{GOLDEN_EWD998, ModelMeta};
 
     /// The golden EWD998 at three nodes, whose program defines the `EWD_N` its source reads
     fn model() -> Model {
         Model::golden_ewd998(3).expect("three nodes fit the golden layout")
-    }
-
-    /// Metadata alone, for checks that refuse a model before its program compiles
-    fn raw_model() -> Model {
-        Model::raw_for_test(
-            ModelMeta {
-                checks: warpspec_lir::CheckCoverage::UNPRUNED,
-                name: "golden".into(),
-                words: 1,
-                init: vec![0],
-                init_generated: 1,
-                check_deadlock: false,
-                invariant_names: Vec::new(),
-                inv_eval_error: 1 << 30,
-                inv_overflow: 1 << 29,
-                liveness: None,
-                runtime: None,
-                uses_intern: false,
-                invariant_failed: false,
-                init_at: Vec::new(),
-                tlc_action_ids: Vec::new(),
-                cursor_words: 1,
-                symmetry: false,
-                view: false,
-                view_init_error: false,
-                inv_one_code: false,
-                dense_key_bits: 0,
-                int_bits: 64,
-            },
-            GOLDEN_EWD998.to_string(),
-        )
     }
 
     #[test]
@@ -239,30 +203,6 @@ mod tests {
         assert_eq!(big.len(), 16);
         assert_eq!(big[15], (15 << 30, 1 << 30));
         assert!(big.iter().all(|&(_, n)| n <= u64::from(u32::MAX)));
-    }
-
-    #[test]
-    fn a_model_that_left_out_a_check_never_reaches_the_compact_search() {
-        let mut m = raw_model();
-        m.meta_mut_for_test().checks = warpspec_lir::CheckCoverage::Incomplete(
-            warpspec_lir::MissingChecks::Configured(warpspec_lir::PrunedChecks::NotNeeded),
-        );
-        let opts = Options {
-            buckets: 1000,
-            level_slots_log2: MIN_SLOTS_LOG2,
-            chunk: 1,
-            cands: 64,
-            group: crate::DEFAULT_GROUP,
-            levels: false,
-            spill: None,
-        };
-        let Err(err) = run(&m, &opts) else {
-            panic!("a verdict search of a probe's model");
-        };
-        assert_eq!(
-            err.to_string(),
-            "the model was lowered for a probe without an INVARIANT or PROPERTY TLC checks, so no verdict comes from it"
-        );
     }
 
     #[test]
@@ -279,7 +219,7 @@ mod tests {
             levels: false,
             spill: None,
         };
-        let mut eng = Metal::new(&gpu, &lib, &m, &opts, 1).expect("engine");
+        let mut eng = Metal::new(&gpu, &lib, m.meta(), &opts, 1).expect("engine");
         let words = eng.set.bytes / 8;
         // SAFETY: nothing is queued
         unsafe { eng.set.slice_mut::<u64>(words).fill(u64::MAX) };
@@ -312,7 +252,7 @@ mod tests {
                 levels: false,
                 spill: None,
             };
-            let mut eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
+            let mut eng = Metal::new(&gpu, &lib, m.meta(), &opts, 4).expect("engine");
             let g = eng.g;
             let cap = g.nb * g.per as u64;
             let keys: Vec<u64> = (0..cap * 4 / 5)

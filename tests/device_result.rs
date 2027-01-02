@@ -33,6 +33,7 @@ use warpspec_gpu::bfs::PlainOutcome;
 use warpspec_gpu::live::ProductWalk;
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
 use warpspec_gpu::{SearchError, Totals, init_pruned_stop, resolve_init_stop};
+use warpspec_lir::admission::{Admitted, Refusal, Trace};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{
     self as lir_meta, CheckCoverage, ChecksRefusal, InitCutoff, InitError, LiveMeta, Liveness,
@@ -425,7 +426,7 @@ fn level_search(meta: &ModelMeta, dev: &Device, table: Option<usize>) -> PlainOu
 
 fn run(meta: &ModelMeta, dev: Device, table: Option<usize>) -> Result<DeviceExit, DeviceStop> {
     let search = level_search(meta, &dev, table);
-    let mut tracer = Tracer::new(dev, meta, 2).unwrap();
+    let mut tracer = Tracer::new(dev, Admitted::check(meta).unwrap(), 2).unwrap();
     settle(&request(meta), Ok(search), &mut tracer)
 }
 
@@ -1229,12 +1230,7 @@ fn incomplete_or_corrupted_metadata_is_refused() {
 
     let admitted = admit(&m).unwrap();
     assert_eq!(admitted.backend(), Backend::Metal);
-    let refused = settle(
-        &admitted,
-        Err(SearchError::Checks(ChecksRefusal::PrunedLiveness)),
-        &mut DisplayOnly,
-    )
-    .unwrap_err();
+    let refused = DeviceStop::from(Refusal::Checks(ChecksRefusal::PrunedLiveness));
     assert!(matches!(
         refused,
         DeviceStop::Metadata(Metadata::Checks(ChecksRefusal::PrunedLiveness))
@@ -1248,12 +1244,7 @@ fn incomplete_or_corrupted_metadata_is_refused() {
             progress: Progress::Unavailable,
         })
     ));
-    let view_refused = settle(
-        &admitted,
-        Err(SearchError::Checks(ChecksRefusal::ViewLiveness)),
-        &mut DisplayOnly,
-    )
-    .unwrap_err();
+    let view_refused = DeviceStop::from(Refusal::Checks(ChecksRefusal::ViewLiveness));
     assert!(matches!(
         view_refused,
         DeviceStop::Metadata(Metadata::Checks(ChecksRefusal::ViewLiveness))
@@ -1488,7 +1479,7 @@ fn a_failure_past_the_trace_limit_is_a_capacity_decline() {
         next: |s| vec![kept(0, s + 1, u32::from(s == 39))],
         inv: no_inv,
     };
-    let mut tracer = Tracer::new(dev, &m, 4).unwrap();
+    let mut tracer = Tracer::new(dev, Admitted::check(&m).unwrap(), 4).unwrap();
     // `admit` keeps at most 10 states, and the failure is the 41st
     let Err(stop) = settle(&admit(&m).unwrap(), Ok(failed), &mut tracer) else {
         panic!("a walk past its limit settled");
@@ -1608,7 +1599,7 @@ fn a_report_the_ordered_walk_contradicts_is_refused() {
         ..Totals::default()
     };
     // the device says deadlock, the ordered walk meets an invariant first
-    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev(), Admitted::check(&m).unwrap(), 2).unwrap();
     let got = settle(
         &request(&m),
         Ok(outcome(partial, Some(Stop::new(ERR_DEADLOCK, 0)))),
@@ -1624,7 +1615,7 @@ fn a_report_the_ordered_walk_contradicts_is_refused() {
         )))
     ));
     // the device says Init failed, the ordered walk passes Init
-    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev(), Admitted::check(&m).unwrap(), 2).unwrap();
     let at_init = Stop::in_init(
         ERR_INVARIANT,
         1,
@@ -1651,7 +1642,7 @@ fn a_report_the_ordered_walk_contradicts_is_refused() {
         )))
     ));
     // a drained search the device seeded differently from the ordered Init
-    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev(), Admitted::check(&m).unwrap(), 2).unwrap();
     let wrong = outcome(
         Totals {
             init: 2,
@@ -1715,7 +1706,7 @@ fn a_raising_constraint_names_its_check() {
     )
     .unwrap();
     let search = level_search(&m, &dev(), None);
-    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev(), Admitted::check(&m).unwrap(), 2).unwrap();
     let exit = settle(&admitted, Ok(search), &mut tracer).unwrap();
     assert_eq!(
         exit.claim().outcome(),
@@ -1745,7 +1736,7 @@ fn a_raising_constraint_names_its_check() {
     );
     // with no names, the same failure cannot be reported
     let search = level_search(&m, &dev(), None);
-    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev(), Admitted::check(&m).unwrap(), 2).unwrap();
     assert!(matches!(
         settle(&request(&m), Ok(search), &mut tracer),
         Err(DeviceStop::Evidence(Evidence::UnnamedConstraint(0)))
@@ -1765,7 +1756,7 @@ fn a_fully_pruned_init_passes_with_depth_one() {
         next: |_| Vec::new(),
         inv: no_inv,
     };
-    let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev, Admitted::check(&m).unwrap(), 2).unwrap();
     let search = outcome(
         Totals {
             init: 0,
@@ -1802,7 +1793,7 @@ fn a_wrong_initial_distinct_cutoff_is_refused() {
         next: |_| Vec::new(),
         inv,
     };
-    let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev, Admitted::check(&m).unwrap(), 2).unwrap();
     let wrong_stop = Stop::in_init(
         ERR_INVARIANT,
         1,
@@ -1907,7 +1898,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     let failure = with_pruned_init(meta(vec![], true), vec![1], vec![0], 1);
     let mut search = level_search(&failure, &device(), None);
     search.totals.gen_all = 0;
-    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&failure).unwrap(), 2).unwrap();
     let stop = settle(&request(&failure), Ok(search), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
     assert!(stop.decline_blocker().is_none());
@@ -1929,7 +1920,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             },
         )),
     );
-    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&failure).unwrap(), 2).unwrap();
     let stop = settle(&request(&failure), Ok(corrupt_cut), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
     assert!(stop.decline_blocker().is_none());
@@ -1950,7 +1941,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             },
         )),
     );
-    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&failure).unwrap(), 2).unwrap();
     let stop = settle(&request(&failure), Ok(corrupt_distinct), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
     assert!(stop.decline_blocker().is_none());
@@ -1971,7 +1962,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             },
         )),
     );
-    let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&failure).unwrap(), 2).unwrap();
     let stop = settle(&request(&failure), Ok(valid_cut), &mut tracer).unwrap_err();
     assert!(matches!(
         stop,
@@ -1999,7 +1990,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             },
         )),
     );
-    let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&partial_failure).unwrap(), 2).unwrap();
     let stop = settle(
         &request(&partial_failure),
         Ok(corrupt_partial_distinct),
@@ -2027,7 +2018,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             },
         )),
     );
-    let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&partial_failure).unwrap(), 2).unwrap();
     let stop = settle(
         &request(&partial_failure),
         Ok(corrupt_nonsym_init),
@@ -2053,7 +2044,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
             },
         )),
     );
-    let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&partial_failure).unwrap(), 2).unwrap();
     let stop = settle(&request(&partial_failure), Ok(valid_partial), &mut tracer).unwrap_err();
     assert!(matches!(
         stop,
@@ -2073,7 +2064,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
         },
         None,
     );
-    let mut tracer = Tracer::new(device(), &m, 2).unwrap();
+    let mut tracer = Tracer::new(device(), Admitted::check(&m).unwrap(), 2).unwrap();
     let stop = settle(&request(&m), Ok(corrupt_finished_distinct), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
     assert!(stop.decline_blocker().is_none());
@@ -2082,7 +2073,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
         let mut search = level_search(&m, &device(), None);
         search.totals.init = init;
         search.totals.gen_all = gen_all;
-        let mut tracer = Tracer::new(device(), &m, 2).unwrap();
+        let mut tracer = Tracer::new(device(), Admitted::check(&m).unwrap(), 2).unwrap();
         let stop = settle(&request(&m), Ok(search), &mut tracer).unwrap_err();
         assert!(matches!(
             stop,
@@ -2126,7 +2117,7 @@ fn symmetric_init_failure_with_unupdated_frontier_count_settles() {
             },
         )),
     );
-    let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+    let mut tracer = Tracer::new(dev, Admitted::check(&m).unwrap(), 2).unwrap();
     let exit = settle(&request(&m), Ok(sym_init_fail), &mut tracer).unwrap();
     assert_eq!(
         exit.into_claim().outcome(),
@@ -2150,7 +2141,7 @@ fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, Devi
         states: search.totals.distinct,
         edges: search.totals.gen_in,
     };
-    let mut tracer = Tracer::new(dev, m, 2).unwrap();
+    let mut tracer = Tracer::new(dev, Admitted::check(m).unwrap(), 2).unwrap();
     let claim = Request {
         liveness: true,
         seen_states: false,
@@ -2357,8 +2348,11 @@ fn a_finite_failure_never_reaches_a_liveness_pass() {
         assert!(admit(&cycles).is_ok(), "{backend:?}");
         assert!(admit(&fair).is_ok(), "{backend:?}");
     }
-    assert!(Tracer::new(ring_device(), &finite, 2).is_err());
-    assert!(Tracer::new(ring_device(), &cycles, 2).is_ok());
+    assert!(matches!(
+        Admitted::<Trace>::check(&finite),
+        Err(Refusal::Checks(ChecksRefusal::SafetyTemporal))
+    ));
+    assert!(Tracer::new(ring_device(), Admitted::check(&cycles).unwrap(), 2).is_ok());
 }
 
 /// What the pass keeps no order for goes to the CPU: a PROPERTY that fails on a state or step,

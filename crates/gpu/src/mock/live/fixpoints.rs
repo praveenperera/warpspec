@@ -2,15 +2,20 @@
 
 use std::collections::BTreeSet;
 
-use warpspec_lir::meta::{
-    Check, CheckCoverage, Fair, InitItem, LiveMeta, MissingChecks, ModelMeta, Node, PrunedChecks,
-};
+use warpspec_lir::meta::{Check, Fair, InitItem, LiveMeta, Liveness, ModelMeta, Node};
 
-use super::super::base_meta;
+use super::super::{admit, base_meta};
 use super::MockLiveModel;
 use crate::distinct_init;
 use crate::error::LiveError;
 use crate::live::{RunParams, Verdict, run as run_live};
+
+fn with_live(meta: &ModelMeta, live: &LiveMeta) -> ModelMeta {
+    ModelMeta {
+        liveness: Some(Liveness::Lowered(live.clone())),
+        ..meta.clone()
+    }
+}
 
 #[test]
 fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
@@ -77,8 +82,7 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     let mut dev = MockLiveModel::new(live_wf.clone(), &init_d, edges, sbits);
     let out = run_live(
         &mut dev,
-        &meta,
-        &live_wf,
+        admit(&with_live(&meta, &live_wf)),
         RunParams {
             cap_states: 3,
             cap_edges: 4,
@@ -116,8 +120,7 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
     let out = run_live(
         &mut dev,
-        &meta,
-        &live_sf,
+        admit(&with_live(&meta, &live_sf)),
         RunParams {
             cap_states: 3,
             cap_edges: 4,
@@ -131,41 +134,12 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     assert_eq!(out.verdict, Verdict::Holds);
 
     // a model without a check TLC makes never reaches the recording
-    for unchecked in [
-        ModelMeta {
-            checks: CheckCoverage::Incomplete(MissingChecks::Configured(PrunedChecks::NotNeeded)),
-            ..meta.clone()
-        },
-        ModelMeta {
-            checks: CheckCoverage::Incomplete(MissingChecks::Pruned),
-            ..meta.clone()
-        },
-    ] {
-        let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
-        let err = run_live(
-            &mut dev,
-            &unchecked,
-            &live_sf,
-            RunParams {
-                cap_states: 3,
-                cap_edges: 4,
-                n_init: 1,
-                kept_id: kept_id.clone(),
-                deadlock: true,
-                setup_s: 0.0,
-            },
-        )
-        .expect_err("the liveness pass refuses it");
-        assert!(matches!(err, LiveError::Load(_)), "{err:?}");
-    }
-
     // ERR_TABLE_FULL in recording returns LiveError::TableFull
     let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
     dev.inject_table_full = true;
     let err = run_live(
         &mut dev,
-        &meta,
-        &live_sf,
+        admit(&with_live(&meta, &live_sf)),
         RunParams {
             cap_states: 3,
             cap_edges: 4,
@@ -183,8 +157,7 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
     dev.inject_unordered_depth1 = true;
     let out = run_live(
         &mut dev,
-        &meta,
-        &live_sf,
+        admit(&with_live(&meta, &live_sf)),
         RunParams {
             cap_states: 3,
             cap_edges: 4,
@@ -224,8 +197,7 @@ fn liveness_initial_property_violation_respects_init_order() {
     );
     let out = run_live(
         &mut dev,
-        &meta,
-        &live,
+        admit(&with_live(&meta, &live)),
         RunParams {
             cap_states: 2,
             cap_edges: 2,
@@ -295,8 +267,7 @@ fn liveness_long_multi_level_stem_validates_in_log_time() {
     );
     let out = run_live(
         &mut dev,
-        &meta,
-        &live,
+        admit(&with_live(&meta, &live)),
         RunParams {
             cap_states: 202,
             cap_edges: 202,

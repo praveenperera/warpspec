@@ -5,6 +5,7 @@
 //! and [`opt`] prepares it for Cranelift and PTX. The crate's README maps each rule to the module
 //! that owns it and the tests that check it
 
+pub mod admission;
 pub mod analysis;
 pub mod budget;
 pub mod build;

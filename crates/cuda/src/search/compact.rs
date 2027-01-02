@@ -6,11 +6,12 @@ use serde_json::json;
 use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
 use warpspec_gpu::launch::buffer_words;
 use warpspec_gpu::{SearchError, init_pruned_stats};
+use warpspec_lir::admission::{Admitted, Compact};
 
 use crate::driver::Buffer;
 use crate::search::kernels::{Commit, Gpu, Level, Ranked, SymTable};
 use crate::search::{Options, R, Searched, drv_err};
-use crate::{Model, ModelMeta, cset};
+use crate::{ModelMeta, cset};
 
 /// Device-resident compact-set adapter for `warpspec_gpu::compact::run_device_compact`.
 struct CudaCompact<'g> {
@@ -232,21 +233,22 @@ impl CompactDevice for CudaCompact<'_> {
 }
 
 pub(super) fn compact(
-    model: &Model,
+    admitted: Admitted<'_, Compact>,
     gpu: &Gpu,
     opts: &Options,
     frontier: u64,
     nb: u64,
     t_setup: Instant,
 ) -> R<Searched> {
+    let meta = admitted.meta();
     let cands = frontier;
-    if (model.meta().init_states() as u64) > frontier.min(cands) {
+    if (meta.init_states() as u64) > frontier.min(cands) {
         return Err(SearchError::CapacityLimit {
             kind: warpspec_gpu::CapacityKind::FrontierOverflow,
             message: "frontier or candidate buffer smaller than Init".into(),
         });
     }
-    let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb, model.meta().symmetry)?;
+    let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb, meta.symmetry)?;
     let cfg = DeviceCompactConfig {
         slots: opts.slots,
         frontier,
@@ -255,7 +257,7 @@ pub(super) fn compact(
         levels: opts.levels,
         progress: opts.progress,
     };
-    let out = run_device_compact(&mut dev, model.meta(), &cfg, t_setup)?;
+    let out = run_device_compact(&mut dev, admitted, &cfg, t_setup)?;
     let mut extra = out.extra;
     extra["levels"] = json!(out.per_level);
     Ok(Searched {

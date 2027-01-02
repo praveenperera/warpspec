@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use warpspec_gpu::abi::WALK_RUNNING;
-use warpspec_gpu::sim::{SimDevice, StepResult, Walker, run as run_sim, walkable};
-use warpspec_lir::meta::ViewMode;
+use warpspec_gpu::sim::{SimDevice, StepResult, Walker, run as run_sim};
+use warpspec_lir::admission::{Admitted, Simulate};
 
 pub use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 pub use warpspec_gpu::sim::{
@@ -15,7 +15,6 @@ pub use warpspec_gpu::sim::{
 use crate::compile::Kernels;
 use crate::driver::{Arg, Buffer, Device, Function};
 use crate::search::{R, SearchError, drv_err};
-use crate::{Model, Program};
 
 use warpspec_gpu::launch::{BLOCK, grid};
 
@@ -35,15 +34,14 @@ fn walk_of(w: &[u64]) -> Walk {
 }
 
 /// A model's simulation kernels loaded on a CUDA device, with Init's states on the device
-pub struct Simulator {
+pub struct Simulator<'k> {
+    admitted: Admitted<'k, Simulate, Kernels>,
     dev: Device,
     start: Function,
     walk: Function,
     replay: Function,
     init_codes: Function,
     init: Buffer,
-    n_init: u64,
-    words: usize,
     /// Loading the kernels and Init's states
     pub setup_s: f64,
 }
@@ -55,18 +53,14 @@ struct RunBufs {
     alive: Buffer,
 }
 
-struct CudaSim<'s>(&'s Simulator);
+struct CudaSim<'s, 'k>(&'s Simulator<'k>);
 
-impl SimDevice for CudaSim<'_> {
+impl SimDevice for CudaSim<'_, '_> {
     type RunState = RunBufs;
     type Error = SearchError;
 
     fn device_name(&self) -> String {
         self.0.dev.name().to_string()
-    }
-
-    fn n_init(&self) -> u64 {
-        self.0.n_init
     }
 
     fn max_chunk(&self) -> u64 {
@@ -78,7 +72,7 @@ impl SimDevice for CudaSim<'_> {
     }
 
     fn alloc_run(&self, chunk: u64, max_per_sync: u32) -> R<RunBufs> {
-        let w = self.0.words;
+        let w = self.0.words();
         let too_big = || {
             SearchError::Capacity(format!(
                 "{chunk} walks of {w}-word states do not fit in memory"
@@ -120,7 +114,7 @@ impl SimDevice for CudaSim<'_> {
                 BLOCK,
                 &[
                     Arg::Buf(&self.0.init),
-                    Arg::U64(self.0.n_init),
+                    Arg::U64(self.0.n_init()),
                     Arg::U64(seed),
                     Arg::U64(base),
                     Arg::U64(n),
@@ -208,43 +202,38 @@ impl SimDevice for CudaSim<'_> {
     }
 }
 
-impl Simulator {
-    /// Loads `kernels`, which must be the simulation's ([`Program::Simulate`]), on CUDA
-    /// device `device`.
-    pub fn open(kernels: &Kernels, device: usize) -> R<Self> {
-        if !matches!(kernels.program(), Program::Simulate(_)) {
-            return Err(SearchError::Load(
-                "the simulation needs the simulation kernels, not the search's".into(),
-            ));
-        }
+impl<'k> Simulator<'k> {
+    /// Loads the admitted simulation kernels on CUDA device `device`
+    pub fn open(admitted: Admitted<'k, Simulate, Kernels>, device: usize) -> R<Self> {
         let t = Instant::now();
-        let model: &Model = kernels.model();
-        warpspec_gpu::checks_pruned(model.meta())?;
-        model
-            .meta()
-            .refuse_under_view(ViewMode::Simulate)
-            .map_err(|why| SearchError::Stopped(why.into()))?;
-        let (dev, f) = crate::search::load_functions(kernels, device)?;
+        let (dev, f) = crate::search::load_functions(admitted, device)?;
         let (start, walk, replay, init_codes) = (
             f("ws_sim_start")?,
             f("ws_sim_walk")?,
             f("ws_sim_replay")?,
             f("ws_sim_init")?,
         );
-        let meta = model.meta();
+        let meta = admitted.meta();
         let mut init = dev.alloc(meta.init.len().max(1)).map_err(drv_err)?;
         init.upload(&meta.init).map_err(drv_err)?;
         Ok(Self {
+            admitted,
             dev,
             start,
             walk,
             replay,
             init_codes,
             init,
-            n_init: meta.init_states() as u64,
-            words: meta.words,
             setup_s: t.elapsed().as_secs_f64(),
         })
+    }
+
+    fn n_init(&self) -> u64 {
+        self.admitted.tables().get()
+    }
+
+    fn words(&self) -> usize {
+        self.admitted.meta().words
     }
 
     /// The GPU's name
@@ -254,21 +243,19 @@ impl Simulator {
 
     /// The invariant code of each of Init's states
     pub fn init_codes(&self) -> R<Vec<u32>> {
-        let n = self.n_init;
-        let codes = self.dev.alloc(n.max(1) as usize).map_err(drv_err)?;
-        if n > 0 {
-            // SAFETY: arguments follow ws_sim_init's parameters in cu/sim.cuh
-            unsafe {
-                self.dev.launch(
-                    &self.init_codes,
-                    grid(n),
-                    BLOCK,
-                    &[Arg::Buf(&self.init), Arg::U64(n), Arg::Buf(&codes)],
-                )
-            }
-            .map_err(drv_err)?;
-            self.dev.synchronize().map_err(drv_err)?;
+        let n = self.n_init();
+        let codes = self.dev.alloc(n as usize).map_err(drv_err)?;
+        // SAFETY: arguments follow ws_sim_init's parameters in cu/sim.cuh
+        unsafe {
+            self.dev.launch(
+                &self.init_codes,
+                grid(n),
+                BLOCK,
+                &[Arg::Buf(&self.init), Arg::U64(n), Arg::Buf(&codes)],
+            )
         }
+        .map_err(drv_err)?;
+        self.dev.synchronize().map_err(drv_err)?;
         Ok(codes
             .download_prefix(n as usize)
             .map_err(drv_err)?
@@ -280,14 +267,13 @@ impl Simulator {
     /// Walks the behaviors `o` asks for: the totals of every behavior before the first that
     /// failed, and that failure.
     pub fn run(&self, o: &Options) -> R<Outcome> {
-        run_sim(&CudaSim(self), o, self.setup_s)
+        run_sim(&CudaSim(self), self.admitted.model(), o, self.setup_s)
     }
 
     /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one to
     /// the last it reached, and how it ended.
     pub fn replay(&self, o: &Options, id: u64, depth: u64) -> R<(Vec<Vec<u64>>, Walk)> {
-        walkable(self.n_init, SearchError::Stopped)?;
-        let w = self.words;
+        let w = self.words();
         let max = depth
             .checked_add(1)
             .and_then(|m| usize::try_from(m).ok())
@@ -303,7 +289,7 @@ impl Simulator {
                 1,
                 &[
                     Arg::Buf(&self.init),
-                    Arg::U64(self.n_init),
+                    Arg::U64(self.n_init()),
                     Arg::U64(o.seed),
                     Arg::U64(id),
                     Arg::U64(depth),
@@ -326,7 +312,7 @@ impl Simulator {
     }
 }
 
-impl Walker for Simulator {
+impl Walker for Simulator<'_> {
     fn device_name(&self) -> String {
         self.device().to_owned()
     }
@@ -347,14 +333,6 @@ impl Walker for Simulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn no_initial_state_stops_a_walk() {
-        assert!(
-            matches!(walkable(0, SearchError::Stopped), Err(SearchError::Stopped(m)) if m.contains("no initial"))
-        );
-        assert!(walkable(1, SearchError::Stopped).is_ok());
-    }
 
     #[test]
     fn sim_kernels_match_abi_error_bits() {

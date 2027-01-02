@@ -11,12 +11,13 @@ use warpspec_gpu::bfs::{
 };
 use warpspec_gpu::launch::buffer_words;
 use warpspec_gpu::{SearchError, init_pruned_stats};
+use warpspec_lir::admission::{Admitted, Search};
 use warpspec_ptx::abi::{CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS};
 
+use crate::ModelMeta;
 use crate::driver::Buffer;
 use crate::search::kernels::{Commit, Gpu, Level, Ranked, SymTable, Visited};
 use crate::search::{Options, R, Searched, drv_err};
-use crate::{Model, ModelMeta};
 
 /// Staging buffers allocated only when `meta.needs_ordered_representatives()` is true for
 /// deterministic parent-order tie-breaking in plain BFS.
@@ -327,15 +328,18 @@ impl BfsDevice for CudaBfs<'_> {
 }
 
 pub(super) fn plain(
-    model: &Model,
+    admitted: Admitted<'_, Search>,
     gpu: &Gpu,
     opts: &Options,
     frontier: u64,
     t_setup: Instant,
 ) -> R<(PlainOutcome, Option<warpspec_gpu::dense::DenseKey>)> {
     // a dense bitmap is a fixed table of its words, which no state the model reaches fills
-    let dense =
-        warpspec_gpu::dense::plain_key(model.meta(), opts.dense, opts.max_slots.saturating_mul(8));
+    let dense = warpspec_gpu::dense::plain_key(
+        admitted.meta(),
+        opts.dense,
+        opts.max_slots.saturating_mul(8),
+    );
     let (slots, max_slots, visited) = match dense {
         Some(key) => (key.words(), key.words(), Visited::Dense),
         None => (opts.slots, opts.max_slots, Visited::Hashed),
@@ -355,7 +359,7 @@ pub(super) fn plain(
         log2_grows: false,
         log_post_level: false,
     };
-    let out = run_plain(&CudaBfs(gpu, visited), model.meta(), &cfg, t_setup)?;
+    let out = run_plain(&CudaBfs(gpu, visited), admitted, &cfg, t_setup)?;
     Ok((out, dense))
 }
 

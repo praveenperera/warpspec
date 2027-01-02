@@ -10,10 +10,11 @@
 //! - `live.rs`: graph recording, product fixpoints and lassos
 //! - `sim.rs`: random walks
 //! - `trace.rs`: two-pass counterexample reconstruction
-//! - `refusals.rs`: what no search starts on
+//! - `refusals.rs`: what no launch is admitted for, and sizes no engine has
 
 use std::time::Duration;
 
+use warpspec_lir::admission::{Admitted, KernelMode};
 use warpspec_lir::meta::{CheckCoverage, ModelMeta};
 
 use crate::bfs::PlainConfig;
@@ -53,6 +54,11 @@ fn plain_cfg(slots: u64, max_slots: u64) -> PlainConfig {
         max_slots,
         ..PLAIN
     }
+}
+
+/// A launch of `meta`'s kernels, which a mock device plays
+pub(crate) fn admit<M: KernelMode>(meta: &ModelMeta) -> Admitted<'_, M> {
+    Admitted::check(meta).expect("the mock model is admitted")
 }
 
 pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {

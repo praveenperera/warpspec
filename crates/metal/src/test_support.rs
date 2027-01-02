@@ -4,6 +4,7 @@
 mod trapped_key;
 
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::{Admitted, KernelMode};
 
 use crate::Model;
 
@@ -15,4 +16,9 @@ pub(crate) fn trapped_key(live: bool) -> Model {
         .expect("the model lowers")
         .into_runnable();
     Model::from_runnable(&lowered).expect("an MSL model")
+}
+
+/// A launch of `model`'s kernels
+pub(crate) fn admit<M: KernelMode>(model: &Model) -> Admitted<'_, M, Model> {
+    Admitted::check(model).expect("the model is admitted")
 }

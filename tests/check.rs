@@ -1219,6 +1219,7 @@ fn device_orbit_checks(dir: &Path) {
     use warpspec_abi::ERR_INVARIANT;
     use warpspec_cuda::{Program, driver::Driver, search};
     use warpspec_gpu::LevelStop;
+    use warpspec_lir::admission::Admitted;
 
     let dev = match Driver::load().and_then(|d| d.device(0)) {
         Ok(dev) => dev,
@@ -1239,16 +1240,19 @@ fn device_orbit_checks(dir: &Path) {
                 cuda_fixture::compile(&dev, compiler, &model, Program::Search, None).unwrap();
             for (buckets, spill) in [(128, None), (64, Some(dir))] {
                 let mut opts = cuda_fixture::options(&model);
-                opts.compact = Some(buckets);
-                opts.spill = spill.map(|dir| search::SpillConfig {
-                    dir: dir.into(),
-                    ram: 0,
-                });
+                let tier = search::CompactOptions {
+                    buckets,
+                    spill: spill.map(|dir| search::SpillConfig {
+                        dir: dir.into(),
+                        ram: 0,
+                        threads: 1,
+                    }),
+                };
                 if let Some(slots) = c.gpu {
                     (opts.slots, opts.max_slots) = (slots, slots);
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
-                let out = search::run(&kernels, &opts);
+                let out = search::compact(Admitted::check(&kernels).unwrap(), &opts, &tier);
                 match c.compact {
                     Verdict::Passes(want) => {
                         let out = out.unwrap_or_else(|e| panic!("{at}: {e}"));
@@ -5912,6 +5916,7 @@ mod metal {
     use warpspec_abi::CapacityKind;
     use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop as ClaimStop};
     use warpspec_gpu::LevelStop;
+    use warpspec_lir::admission::Admitted;
     use warpspec_lir::{Dialect, RunnableGpu};
     use warpspec_metal::compact;
 
@@ -5929,7 +5934,7 @@ mod metal {
     /// Runs the compact search `opts` asks for, with the spill tier's report
     pub fn compact_end(art: &RunnableGpu, opts: &compact::Options) -> (End, Option<Value>) {
         let model = metal_fixture::model(art);
-        let out = match compact::run(&model, opts) {
+        let out = match compact::run(Admitted::check(&model).unwrap(), opts) {
             Ok(out) => out,
             Err(e) => match e.downcast_ref::<warpspec_gpu::Limit>() {
                 Some(limit) => return (End::Full(limit.capacity_kind()), None),
@@ -5945,7 +5950,9 @@ mod metal {
             Some(LevelStop::Capacity(kind)) => End::Full(kind),
             Some(LevelStop::Replay(stop)) => {
                 assert_ne!(stop.err & warpspec_abi::ERR_INVARIANT, 0, "{stop:?}");
-                let mut tracer = warpspec_metal::trace::Tracer::new(&model).expect("a tracer");
+                let mut tracer =
+                    warpspec_metal::trace::Tracer::new(Admitted::check(&model).unwrap())
+                        .expect("a tracer");
                 let first = warpspec_trace::reconstruct_first_invariant(
                     &mut tracer,
                     &|code| model.meta().inv_failure(code).is_some(),
@@ -6178,10 +6185,15 @@ mod metal {
             .expect("Init's evidence")
             .expect("Init's failure")
             .stop;
-        let plain = warpspec_metal::bfs::search(&model, &growing(64)).expect("a search");
+        let plain = warpspec_metal::bfs::search(Admitted::check(&model).unwrap(), &growing(64))
+            .expect("a search");
         assert_eq!(plain.plain.stop, Some(init));
         for spilled in [None, Some((Path::new(spill), 1))] {
-            let out = compact::run(&model, &compact_options(1024, spilled)).expect("a search");
+            let out = compact::run(
+                Admitted::check(&model).unwrap(),
+                &compact_options(1024, spilled),
+            )
+            .expect("a search");
             assert_eq!(out.stop, Some(init), "{spilled:?}");
         }
     }
@@ -6264,9 +6276,11 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
         let model = metal_fixture::model(&art);
         let spill = dir.path().join("spill");
         std::fs::create_dir_all(&spill).expect("spill dir");
-        let out =
-            warpspec_metal::compact::run(&model, &compact_options(1024, Some((&spill, 64 << 10))))
-                .expect("a spilled Metal search");
+        let out = warpspec_metal::compact::run(
+            Admitted::check(&model).unwrap(),
+            &compact_options(1024, Some((&spill, 64 << 10))),
+        )
+        .expect("a spilled Metal search");
         assert_eq!(out.device, gpu.name());
         assert_eq!(out.stop, None);
         let t = out.totals;
@@ -6280,8 +6294,11 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
         assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
 
         // without --spill the set too small for the model stops on its typed capacity limit
-        let full = warpspec_metal::compact::run(&model, &compact_options(1024, None))
-            .expect_err("a compact set of 1,024 buckets cannot hold 65,536 states");
+        let full = warpspec_metal::compact::run(
+            Admitted::check(&model).unwrap(),
+            &compact_options(1024, None),
+        )
+        .expect_err("a compact set of 1,024 buckets cannot hold 65,536 states");
         assert!(
             matches!(
                 full.downcast_ref::<warpspec_gpu::Limit>(),
@@ -6708,7 +6725,8 @@ Next == UNCHANGED <<x, y>>
         let art = artifact(spec, cfg);
         assert_eq!(exact_full(&art, &options(2, 2)), CapacityKind::FrontierFull);
         let model = metal_fixture::model(&art);
-        let grown = warpspec_metal::bfs::search(&model, &growing(2)).expect("a search");
+        let grown = warpspec_metal::bfs::search(Admitted::check(&model).unwrap(), &growing(2))
+            .expect("a search");
         assert!(grown.plain.frontier > 2, "{:?}", grown.plain);
         let stop = grown.plain.stop.expect("the violation");
         assert_eq!(stop.err, warpspec_abi::ERR_INVARIANT);
@@ -6860,7 +6878,8 @@ Next == UNCHANGED <<x, y>>
             edges: 320_000,
             group: warpspec_metal::DEFAULT_GROUP,
         };
-        let pass = warpspec_metal::live::run(&model, &sized).expect("a liveness pass");
+        let pass = warpspec_metal::live::run(Admitted::check(&model).unwrap(), &sized)
+            .expect("a liveness pass");
         assert_eq!(pass.totals.distinct, 160_000, "{pass:?}");
         assert!(
             matches!(pass.verdict, warpspec_gpu::live::Verdict::Holds),
@@ -6988,11 +7007,15 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         for frontier in [1 << 31, 1 << 62] {
             let mut opts = compact_options(16, None);
             opts.cands = frontier;
-            let err = compact::run(&model, &opts).expect_err("too many candidates");
+            let err = compact::run(Admitted::check(&model).unwrap(), &opts)
+                .expect_err("too many candidates");
             assert!(format!("{err:#}").contains("2^31 - 1 states"), "{err:#}");
         }
-        let err = warpspec_metal::bfs::search(&model, &options(1 << 32, 1 << 32))
-            .expect_err("a frontier past the count");
+        let err = warpspec_metal::bfs::search(
+            Admitted::check(&model).unwrap(),
+            &options(1 << 32, 1 << 32),
+        )
+        .expect_err("a frontier past the count");
         assert!(err.to_string().contains("frontier"), "{err}");
 
         // the default backend checks it on the CPU instead, which ignores --frontier
@@ -7044,7 +7067,10 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         let mut model = metal_fixture::model(&art);
         model.set_pipeline_cache(Some(CacheDir::root(dir.path())));
         let archive = || {
-            let sim = Simulator::new(&model, warpspec_metal::StepRule::Successor);
+            let sim = Simulator::new(
+                Admitted::check(&model).unwrap(),
+                warpspec_metal::StepRule::Successor,
+            );
             sim.expect("the simulation kernels").archive
         };
         let cold = archive();

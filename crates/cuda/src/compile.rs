@@ -12,7 +12,7 @@ mod nvrtc;
 use std::fmt;
 
 use crate::driver::{Device, DriverError, Image, Module};
-use crate::{Model, Program};
+use crate::{Model, ModelMeta, Program};
 use cache::CacheStatus;
 pub use cache::{CUBIN_CACHE_MAGIC, KERNEL_HEAD, PTX_CACHE_HEADER, is_kernel_head};
 pub(crate) use cache::{read_cached_with_prefix, write_cached};
@@ -20,6 +20,7 @@ pub(crate) use direct::target;
 pub use direct::{compile_direct, compile_direct_for_device, compile_direct_program};
 pub use error::CompileError;
 pub use nvrtc::{compile, compile_program, options};
+use warpspec_lir::admission::{self, Mode};
 
 /// A model's kernels, compiled or read from the cache, with the model they were compiled
 /// from. The state layout the search sizes its buffers by is the one the kernels were built for
@@ -50,6 +51,23 @@ impl fmt::Display for Compiler {
         match self {
             Self::Nvrtc(v) => write!(f, "NVRTC {v}"),
             Self::DirectPtx => f.write_str("the built-in direct PTX emitter"),
+        }
+    }
+}
+
+impl admission::Artifact for Kernels {
+    fn meta(&self) -> &ModelMeta {
+        self.model.meta()
+    }
+
+    fn holds(&self, mode: Mode) -> bool {
+        match (self.program, mode) {
+            (Program::Search, Mode::Search | Mode::Compact | Mode::Trace)
+            | (Program::Simulate(_), Mode::Simulate) => true,
+            (Program::Search, Mode::Simulate | Mode::Live)
+            | (Program::Simulate(_), Mode::Search | Mode::Compact | Mode::Trace | Mode::Live) => {
+                false
+            }
         }
     }
 }

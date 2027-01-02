@@ -18,10 +18,16 @@ decisions themselves.
 | `--simulate`, `--generate` | `sim::run` | `sim::SimDevice` |
 | A counterexample | `trace::Tracer` | `trace::TraceDevice` |
 
+Each call takes an `Admitted` of its mode, which only `Admitted::check` in
+`crates/lir/src/admission.rs` makes. The check covers the model's `CheckCoverage`,
+Init's evidence, the widths a device can run and the cfg's VIEW. The launches in
+`crates/gpu/tests/compile_fail/` have none and do not compile.
+
 ## Who owns each rule
 
 | Rule | Owner |
 | --- | --- |
+| Whether a model's kernels may run in a mode | `Admitted::check` in `crates/lir/src/admission.rs` |
 | Buffer sizes, and growing, refilling, restarting or ending a plain search | `Buffers` in `crates/gpu/src/bfs/growth.rs` |
 | The first state of each SYMMETRY orbit or VIEW class | `crates/gpu/src/symmetry.rs` |
 | A failure kept across a retry of an ordered level | `Failures` in `crates/gpu/src/bfs/ordered.rs` |

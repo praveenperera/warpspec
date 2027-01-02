@@ -54,6 +54,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** the LIR (`crates/lir/src/verify.rs`), Cranelift, rustc, PTX, CUDA C++ and Metal.
 - **Tests:** `tests/compiled_admission.rs`, `tests/compiled_stop.rs`, `tests/trap_reasons.rs`, `crates/gen/tests/pipeline_parity.rs` and the cases in `specs/completion/cases.toml`.
 
+### Admission to a GPU launch
+
+- **Must hold:** no kernel runs for a model that lacks a check TLC makes, for a mode the cfg's `VIEW` breaks, or for a mode its program was not compiled for.
+- **Owner:** `Admitted::check` in `crates/lir/src/admission.rs` alone makes the value every launch takes. An `Admitted` names its mode and borrows the program it admits.
+- **On failure:** `Refusal` says why, and `src/device/result.rs` turns it into the check's stop. A launch without an `Admitted` of the right mode does not compile.
+- **Affects:** the engines in `crates/gpu`, `crates/cuda` with both compilers, and `crates/metal`.
+- **Tests:** `crates/gpu/src/mock/refusals.rs`, and the launches that must not compile in `crates/gpu/tests/compile_fail/`, `crates/cuda/tests/compile_fail/` and `crates/metal/tests/compile_fail/`.
+
 ### Trace rows and failing successors
 
 - **Must hold:** nothing emitted after the first failure of a parent is read, and a state that trapped has no fingerprint to look up.

@@ -1,6 +1,7 @@
 pub fn nested_blocks(limit: u64) -> warpspec_lir::build::ModuleBuilder {
     use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
     use warpspec_lir::ir::{Int, Pass, Ty};
+    use warpspec_lir::meta::CheckCoverage;
 
     let mut mb = ModuleBuilder::new(CheckCoverage::UNPRUNED);
     mb.set_init(1, vec![0u64], 1);

@@ -20,11 +20,12 @@ use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_cuda::{
     CacheDir, Compiler, Kernels, Model, Program,
     nvrtc::Nvrtc,
-    search::{self, SpillConfig},
+    search::{self, CompactOptions, SpillConfig},
 };
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
 use warpspec_gpu::{CapacityKind, LevelStop};
 use warpspec_lir::Dialect;
+use warpspec_lir::admission::Admitted;
 
 const RING: &str = "---- MODULE Ring ----
 EXTENDS Naturals
@@ -106,7 +107,7 @@ fn build_only(backend: CudaCompiler) {
     assert!(!rebuilt.cached() && rebuilt.cache_written());
     assert!(build().cached());
     opts.frontier = 64;
-    let result = search::run(&rebuilt, &opts).unwrap();
+    let result = search::run(Admitted::check(&rebuilt).unwrap(), &opts).unwrap();
     assert_eq!(result.stop, None);
     assert_eq!(
         (
@@ -129,7 +130,7 @@ fn storage(backend: CudaCompiler) {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(&model);
     opts.dense = true;
-    let dense = search::run(&kernels, &opts).unwrap();
+    let dense = search::run(Admitted::check(&kernels).unwrap(), &opts).unwrap();
     assert!(dense.extra["dense"].is_object(), "{dense:?}");
     assert_eq!(dense.stop, None);
     assert_eq!(
@@ -140,18 +141,21 @@ fn storage(backend: CudaCompiler) {
         ),
         (4, 3, 3)
     );
-    opts.compact = Some(1024);
     for spill in [
         None,
         Some(SpillConfig {
             dir: dir.path().into(),
             ram: 1,
+            threads: 1,
         }),
     ] {
-        opts.spill = spill;
-        let out = search::run(&kernels, &opts).unwrap();
+        let tier = CompactOptions {
+            buckets: 1024,
+            spill,
+        };
+        let out = search::compact(Admitted::check(&kernels).unwrap(), &opts, &tier).unwrap();
         assert_eq!(out.extra["compact"]["buckets"], 1024);
-        assert_eq!(out.extra["spill"].is_object(), opts.spill.is_some());
+        assert_eq!(out.extra["spill"].is_object(), tier.spill.is_some());
         assert_eq!(out.stop, None);
         assert_eq!(
             (out.totals.gen_all, out.totals.distinct, out.totals.depth),
@@ -167,7 +171,7 @@ fn full_table(backend: CudaCompiler) {
     opts.slots = 1;
     opts.max_slots = 1;
     let start = Instant::now();
-    let out = search::verdict(&kernels, &opts).unwrap();
+    let out = search::verdict(Admitted::check(&kernels).unwrap(), &opts).unwrap();
     assert!(start.elapsed() < Duration::from_secs(15));
     let stop = out.stop.expect("two distinct states cannot fit one slot");
     assert_eq!(stop.err, search::ERR_TABLE_FULL);
@@ -650,7 +654,7 @@ View == Weight[x]
     let model = cuda::model(&pkg).unwrap();
     assert!(model.meta().view && !model.meta().view_init_error);
     let kernels = compile(&device(), compiler, &model, Program::Search, None).unwrap();
-    let searched = search::verdict(&kernels, &options(&model)).unwrap();
+    let searched = search::verdict(Admitted::check(&kernels).unwrap(), &options(&model)).unwrap();
     assert_eq!(searched.stop.map(|s| s.err), Some(search::ERR_ENCODING));
     assert_eq!(searched.totals.distinct, 4);
 

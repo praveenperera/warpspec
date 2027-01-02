@@ -9,6 +9,7 @@ mod model;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use warpspec_lir::admission::Admitted;
     use warpspec_metal::bfs::{self, Options};
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,7 +32,7 @@ fn main() {
     let runs = arg(4, 3);
     let model = model::lowered(name);
     for _ in 0..runs {
-        let out = bfs::run(&model, &opts).expect("search");
+        let out = bfs::run(Admitted::check(&model).unwrap(), &opts).expect("search");
         let t = out.totals;
         println!(
             "{}",

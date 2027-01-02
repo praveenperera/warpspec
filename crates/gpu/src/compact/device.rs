@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use eyre::Result;
 use serde_json::{Value, json};
-use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
+use warpspec_lir::admission::{Admitted, Compact};
+use warpspec_lir::meta::{ModelMeta, Stop};
 use warpspec_store::cset;
 
 use crate::abi::{ERR_SET_FULL, inv_code, span_full};
@@ -134,13 +135,11 @@ pub trait CompactDevice {
 /// invariants, and insert `next` into the compact set.
 pub fn run_device_compact<D: CompactDevice>(
     dev: &mut D,
-    meta: &ModelMeta,
+    admitted: Admitted<'_, Compact>,
     cfg: &DeviceCompactConfig,
     t_setup: Instant,
 ) -> Result<DeviceCompactOutcome, D::Error> {
-    crate::search_checks(meta).map_err(|e| D::stopped_error(e.to_string()))?;
-    meta.refuse_under_view(ViewMode::Compact)
-        .map_err(|why| D::stopped_error(why.into()))?;
+    let meta = admitted.meta();
     let g = cset::Geo::new(cfg.buckets);
     let n_init = meta.init_states() as u64;
     if n_init > cfg.frontier.min(cfg.cands) {

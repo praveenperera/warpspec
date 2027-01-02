@@ -4,6 +4,7 @@
 
 use warpspec_gpu::SearchError;
 use warpspec_gpu::launch::{BLOCK, buffer_words, grid};
+use warpspec_lir::admission::{Admitted, KernelMode};
 use warpspec_ptx::abi::{CTL_WORDS, FLAG_CSET, FLAG_DEADLOCK, FLAG_DEFER_INV, FLAG_DENSE};
 
 use crate::compile::Kernels;
@@ -110,9 +111,13 @@ impl Gpu {
         self.fns.ordered.is_some()
     }
 
-    pub(super) fn open(kernels: &Kernels, opts: &Options) -> R<Self> {
-        let (dev, f) = load_functions(kernels, opts.device)?;
-        let ordered = kernels.model().meta().needs_ordered_representatives();
+    pub(super) fn open<M: KernelMode>(
+        admitted: Admitted<'_, M, Kernels>,
+        opts: &Options,
+    ) -> R<Self> {
+        let meta = admitted.meta();
+        let (dev, f) = load_functions(admitted, opts.device)?;
+        let ordered = meta.needs_ordered_representatives();
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
@@ -136,7 +141,7 @@ impl Gpu {
         Ok(Self {
             dev,
             fns,
-            w: kernels.model().meta().words,
+            w: meta.words,
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
         })
