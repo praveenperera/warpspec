@@ -544,14 +544,63 @@ fn flags_a_check_refuses_stop_the_report() {
         "{text}"
     );
 
-    let v = report_json(ELIGIBLE, &["--continue", "--compact", "64"]);
-    let flags: Vec<&Value> = v["blockers"]
-        .as_array()
-        .expect("blockers")
-        .iter()
-        .map(|b| &b["subject"]["name"])
-        .collect();
-    assert_eq!(flags, ["--continue", "--compact"], "{v}");
+    let v = report_json(ELIGIBLE, &["--continue", "--fp128"]);
+    assert_eq!(flags(&v), ["--continue", "--fp128"], "{v}");
+}
+
+/// The names of the blockers' subjects
+fn flags(v: &Value) -> Vec<&Value> {
+    let blockers = v["blockers"].as_array().expect("blockers").iter();
+    blockers.map(|b| &b["subject"]["name"]).collect()
+}
+
+/// The flags that size a GPU search leave the spec eligible, and each combination no GPU search
+/// runs names the flag to change
+#[test]
+fn flags_that_size_a_gpu_search_leave_the_spec_eligible() {
+    for sized in [
+        &["--compact", "64"][..],
+        &["--compact", "64", "--spill", "runs", "--spill-ram", "0"],
+        &["--compact", "64", "--slots", "2^20", "--frontier", "2^10"],
+        &["--slots", "2^20"],
+        &["--frontier", "2^10"],
+        &["--no-dense-bitmap"],
+        &["--threads", "1"],
+        &["--threads", "8"],
+    ] {
+        let v = report_json(ELIGIBLE, sized);
+        assert_eq!(
+            (&v["eligible"], &v["blockers"]),
+            (&json!(true), &json!([])),
+            "{sized:?}: {v}"
+        );
+    }
+
+    // --spill alone spills the CPU search's tables
+    let v = report_json(ELIGIBLE, &["--spill", "runs"]);
+    assert_eq!(flags(&v), ["--spill"], "{v}");
+    assert_eq!(
+        v["blockers"][0]["hint"], "add --compact to spill the GPU search's visited set",
+        "{v}"
+    );
+
+    // the GPU liveness pass keeps its own graph
+    let (live, cfg) = (
+        "tests/specs/tlc/Counter.tla",
+        "tests/specs/tlc/CounterLiveness.cfg",
+    );
+    let v = report_json(live, &[cfg, "--compact", "64"]);
+    assert_eq!(v["eligible"], false, "{v}");
+    assert_eq!(flags(&v), ["--compact"], "{v}");
+    let hint = v["blockers"][0]["hint"].as_str().expect("a hint");
+    assert!(hint.contains("--skip-liveness"), "{v}");
+    let v = report_json(live, &[cfg, "--compact", "64", "--skip-liveness"]);
+    assert_eq!(v["eligible"], true, "{v}");
+
+    // a GPU search keeps the state of each view that one TLC worker meets first
+    let (seen, cfg) = ("tests/specs/Countdown.tla", "tests/specs/CountdownView.cfg");
+    let v = report_json(seen, &[cfg, "--threads", "1"]);
+    assert_eq!(v["eligible"], true, "{v}");
 }
 
 /// The hint of a generation limit names the limit that admits the model

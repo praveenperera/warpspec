@@ -1,12 +1,12 @@
-//! The Metal runner: a verified model's plain breadth-first search on Apple silicon, settled
+//! The Metal runner: a verified model's breadth-first search on Apple silicon, settled
 //! through [`super::settle_with`], and its random walks, settled through
 //! [`super::settle_walks`]
 //!
 //! The runner takes a [`DeviceRequest`] bound to a verified MSL artifact, which admits it
 //! for [`Backend::Metal`] ([`DeviceRequest::for_runnable`]), and the `warpspec_metal::Model`
 //! sealed from that very artifact, its kernel code as well as its metadata, and refuses
-//! anything else before a kernel compiles. It runs `warpspec_metal::bfs::search` and hands the
-//! result to [`super::settle_with`], the one owner of the claim, which compiles the ordered
+//! anything else before a kernel compiles. It runs `warpspec_metal::bfs::search`, or
+//! `warpspec_metal::compact::search` under `--compact`, and hands the result to [`super::settle_with`], the one owner of the claim, which compiles the ordered
 //! tracer only for an end the trace walk settles. A host without Metal gets a typed
 //! [`DeviceStop::Device`], never a claim
 //!
@@ -16,7 +16,7 @@
 //! [`DeviceStop::Device`]: super::DeviceStop::Device
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub use available::{MetalRun, Options, run, run_reporting, walk};
+pub use available::{MetalRun, Options, run, run_reporting, search, walk};
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 pub use unavailable::{run, walk};
 
@@ -51,18 +51,87 @@ fn admit(request: &DeviceRequest<'_>, sealed: Option<&RunnableGpu>) -> Result<()
 mod available {
     use warpspec_metal::Model;
     use warpspec_metal::live::{self, TableFull, TooLarge};
-    use warpspec_metal::runtime::ArchiveUse;
+    use warpspec_metal::runtime::{ArchiveUse, Gpu};
     use warpspec_metal::trace::{MAX_RUN, Tracer};
 
     use warpspec_metal::sim::Simulator;
 
+    use super::super::options::{METAL_CANDIDATES, METAL_FRONTIER, METAL_SLOTS_LOG2};
     use super::super::{
-        DeviceExit, DeviceRequest, DeviceStop, GraphSize, PassEnd, WalkRequest, settle_walks,
-        settle_with,
+        DeviceExit, DeviceRequest, DeviceStop, GraphSize, MetalLimits, MetalSizes, Mismatch,
+        PassEnd, SearchOptions, Visited, WalkRequest, settle_walks, settle_with,
     };
     use super::admit;
 
+    use warpspec_metal::bfs::{MAX_FRONTIER, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2};
+    use warpspec_metal::compact;
+
     pub use warpspec_metal::bfs::Options;
+
+    const _: () = assert!(
+        METAL_SLOTS_LOG2.0 == MIN_SLOTS_LOG2
+            && METAL_SLOTS_LOG2.1 == MAX_SLOTS_LOG2
+            && METAL_FRONTIER == MAX_FRONTIER
+            && METAL_CANDIDATES == compact::MAX_CANDS
+    );
+
+    /// Runs the search `options` asks for, in the buffers this GPU has room for, and settles it
+    /// into the canonical claim or a typed stop
+    pub fn search(
+        request: &DeviceRequest<'_>,
+        model: &Model,
+        options: &SearchOptions,
+    ) -> Result<DeviceExit, DeviceStop> {
+        admit(request, model.sealed())?;
+        let gpu = Gpu::new().map_err(|e| DeviceStop::Device(e.to_string()))?;
+        let limits = MetalLimits {
+            max_buffer: gpu.max_buffer() as u64,
+            working_set: gpu.working_set(),
+            device: gpu.name(),
+        };
+        drop(gpu);
+        let sizes = options
+            .metal(model.meta().words, &limits)
+            .map_err(|why| DeviceStop::Options(Box::new(why)))?;
+        let sizes = match sizes {
+            MetalSizes::Table {
+                slots_log2,
+                max_slots_log2,
+                frontier,
+                max_frontier,
+                bitmap,
+            } => {
+                let mut opts = Options::fixed(slots_log2, frontier);
+                opts.max_slots_log2 = max_slots_log2;
+                opts.max_frontier = max_frontier;
+                opts.dense = bitmap;
+                return run(request, model, &opts);
+            }
+            MetalSizes::Compact(sizes) => sizes,
+        };
+        let spill = match &options.visited {
+            Visited::Table { .. } => None,
+            Visited::Compact { spill, .. } => spill.as_ref(),
+        };
+        let opts = compact::Options {
+            buckets: sizes.buckets,
+            level_slots_log2: sizes.level_slots_log2,
+            chunk: sizes.chunk,
+            cands: sizes.candidates,
+            group: warpspec_metal::DEFAULT_GROUP,
+            levels: false,
+            spill: spill.map(|s| compact::SpillOptions {
+                dir: s.dir.clone(),
+                ram: s.ram,
+            }),
+        };
+        settle_with(
+            request,
+            compact::search(model, &opts),
+            || Tracer::open(model, MAX_RUN).map(Box::new),
+            |_| Err(DeviceStop::Request(Mismatch::Liveness)),
+        )
+    }
 
     /// A Metal run's settled claim or stop, with how the model's binary archive served the
     /// search's pipelines
@@ -95,7 +164,7 @@ mod available {
         }
         let searched = warpspec_metal::bfs::search(model, opts);
         let archive = searched.as_ref().ok().map(|s| s.archive);
-        let search = searched.map(|s| s.plain);
+        let search = searched.map(|s| s.plain.into_searched(s.dense));
         let exit = settle_with(
             request,
             search,

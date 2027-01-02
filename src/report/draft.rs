@@ -289,7 +289,10 @@ fn envelope<'a>(
                 out["timings"]["build_s"] = json!(model.build.as_secs_f64());
             }
             let cpu = match path {
-                Path::Device(backend, name) => {
+                Path::Device(backend, name, search) => {
+                    if halt.is_none() && !search.is_null() {
+                        out["runner"]["extra"] = search.clone();
+                    }
                     out["backend"] = json!(match backend {
                         crate::device::Backend::Metal => "metal",
                         crate::device::Backend::Cuda(_) => "gpu",

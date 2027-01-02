@@ -814,8 +814,8 @@ Post == PrintT(Total)
     }
 }
 
-/// Only threads the user asked for keep a check off the GPU: the default leaves it a
-/// candidate, and still fills the cores of a check that falls back to the CPU
+/// No count of threads keeps a check off the GPU, and the default still fills the cores of a
+/// check that falls back to the CPU
 #[test]
 fn default_threads_leave_the_gpu_a_candidate() {
     let cores = std::thread::available_parallelism().unwrap().get();
@@ -823,7 +823,7 @@ fn default_threads_leave_the_gpu_a_candidate() {
     let off_gpu =
         |args: &[&str], code| run(check(&dir).args(args).env("WARPSPEC_NO_GPU", "1"), code);
     let named = |blocker: &Value| blocker["subject"]["name"].clone();
-    for (flags, eligible) in [(&[][..], true), (&["--threads", "2"], false)] {
+    for flags in [&[][..], &["--threads", "1"], &["--threads", "2"]] {
         let out = check(&dir)
             .arg("--gpu-report")
             .args(flags)
@@ -832,36 +832,23 @@ fn default_threads_leave_the_gpu_a_candidate() {
             .unwrap();
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["eligible"], eligible, "{flags:?}: {report}");
-        let blockers: Vec<_> = report["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(named)
-            .collect();
-        assert_eq!(
-            blockers,
-            flags.first().into_iter().copied().collect::<Vec<_>>()
-        );
+        assert_eq!(report["eligible"], true, "{flags:?}: {report}");
+        assert_eq!(report["blockers"], json!([]), "{flags:?}: {report}");
     }
 
-    // with no device, the machine is what stops a default --gpu check
-    for (flags, blocker) in [
-        (&["--gpu"][..], "WARPSPEC_NO_GPU"),
-        (&["--gpu", "--threads", "2"], "--threads"),
-    ] {
+    // with no device, the machine is what stops a --gpu check
+    for flags in [&["--gpu"][..], &["--gpu", "--threads", "2"]] {
         let r = off_gpu(flags, 1);
         assert_eq!(r["result"], "stopped", "{r}");
-        assert_eq!(named(&r["gpu_ineligible"]["blockers"][0]), blocker, "{r}");
+        let blocker = named(&r["gpu_ineligible"]["blockers"][0]);
+        assert_eq!(blocker, "WARPSPEC_NO_GPU", "{r}");
         assert!(r["stats"].is_null(), "{r}");
     }
-    for (flags, blocker, threads) in [
-        (&[][..], "WARPSPEC_NO_GPU", cores),
-        (&["--threads", "2"], "--threads", 2),
-    ] {
+    for (flags, threads) in [(&[][..], cores), (&["--threads", "2"], 2)] {
         let r = off_gpu(flags, 0);
         assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback", "{r}");
-        assert_eq!(named(&r["gpu_ineligible"]["blockers"][0]), blocker, "{r}");
+        let blocker = named(&r["gpu_ineligible"]["blockers"][0]);
+        assert_eq!(blocker, "WARPSPEC_NO_GPU", "{r}");
         assert_eq!(r["backend"], "cpu", "{r}");
         assert_eq!(r["threads"], threads, "{r}");
         assert_eq!(r["stats"]["generated"], 4, "{r}");
@@ -884,30 +871,42 @@ fn default_threads_leave_the_gpu_a_candidate() {
 #[test]
 fn cpu_storage_and_depth_are_resolved_before_device_selection() {
     let dir = model();
-    for flags in [
-        &["--compact", "2^10"][..],
-        &["--compact", "2^10", "--slots", "1"],
-        &["--spill", "spill"],
-        &["--spill", "spill", "--spill-ram", "0"],
-        &["--auto-ram", "0"],
-        &["--fp128"],
-        &["--no-dense-bitmap"],
-        &["--dfid", "4"],
-        &["--slots", "2^6"],
-        &["--frontier", "1"],
-        &["--threads", "2"],
+    let off_gpu = |args: &[&str]| {
+        let mut cmd = check(&dir);
+        cmd.env("WARPSPEC_NO_GPU", "1").args(args);
+        cmd
+    };
+    // the flags both devices take reach the machine's GPU, and those of the CPU search alone
+    // are refused before it
+    for (flags, on_gpu) in [
+        (&["--compact", "2^10"][..], true),
+        (&["--compact", "2^10", "--slots", "1"], true),
+        (&["--spill", "spill"], false),
+        (&["--spill", "spill", "--spill-ram", "0"], false),
+        (&["--auto-ram", "0"], false),
+        (&["--fp128"], false),
+        (&["--no-dense-bitmap"], true),
+        (&["--dfid", "4"], false),
+        (&["--slots", "2^6"], true),
+        (&["--frontier", "1"], true),
+        (&["--threads", "2"], true),
     ] {
-        let refused = run(check(&dir).args(flags).arg("--gpu"), 1);
+        let refused = run(off_gpu(flags).arg("--gpu"), 1);
         assert_eq!(refused["gpu_ineligible"]["outcome"], "refused", "{refused}");
-        assert_eq!(refused["gpu_ineligible"]["blockers"][0]["kind"], "mode");
-        assert_eq!(
-            refused["gpu_ineligible"]["blockers"][0]["subject"]["name"],
-            flags[0]
-        );
-        assert_eq!(refused["error"]["reason"], "unsupported");
+        let blocker = &refused["gpu_ineligible"]["blockers"][0];
+        let (kind, subject) = match on_gpu {
+            true => ("device", "WARPSPEC_NO_GPU"),
+            false => ("mode", flags[0]),
+        };
+        assert_eq!(blocker["kind"], kind, "{refused}");
+        assert_eq!(blocker["subject"]["name"], subject, "{refused}");
+        match on_gpu {
+            true => assert_eq!(refused["error"]["kind"], "gpu_unavailable"),
+            false => assert_eq!(refused["error"]["reason"], "unsupported"),
+        }
         assert!(refused["stats"].is_null());
         for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
-            let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
+            let r = run(off_gpu(flags).args(["--cpu-backend", cpu]), 0);
             assert_answered_by(&r, cpu);
             if cpu == "auto" {
                 assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback");

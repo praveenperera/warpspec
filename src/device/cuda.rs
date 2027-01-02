@@ -1,4 +1,4 @@
-//! The CUDA runner: a verified model's plain breadth-first search on an NVIDIA GPU, settled
+//! The CUDA runner: a verified model's breadth-first search on an NVIDIA GPU, settled
 //! through [`super::settle_with`], and its random walks, settled through
 //! [`super::settle_walks`]
 //!
@@ -189,9 +189,6 @@ pub fn build(
             request: request.claim().deadlock,
             model: opts.deadlock,
         }));
-    }
-    if opts.compact.is_some() || opts.spill.is_some() {
-        return Err(DeviceStop::Request(Mismatch::Storage));
     }
     compile(request, model, Program::Search, opts.device, cache)
 }

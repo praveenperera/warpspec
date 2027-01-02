@@ -194,12 +194,6 @@ fn only_the_admitted_gpu_model_can_use_its_kernels() {
                 model: !model.meta().check_deadlock,
             }
         );
-        let mut opts = options(&model);
-        opts.compact = Some(1024);
-        assert_eq!(
-            refused(cuda::run(&admitted, &sealed.model, &opts, Some(&cache))),
-            Mismatch::Storage
-        );
     }
     // an MSL artifact admits a Metal request, which the CUDA runner refuses
     let msl = package.runnable_gpu(Dialect::Msl).unwrap();

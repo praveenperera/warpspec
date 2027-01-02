@@ -1120,48 +1120,10 @@ fn cpu_orbit_checks(backend: &str) {
     }
 }
 
-/// Asserts that `--gpu` refuses the check `args` because `flag` needs a CPU search, naming the
-/// flag, before any device runs, and that without `--gpu` the check would go to the CPU
-fn gpu_refuses_flag(args: &[&str], flag: &str) {
-    let args = [args, &["--gpu", "--json"]].concat();
-    let out = warpspec(&args)
-        .env_remove("WARPSPEC_NO_GPU")
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    let why = format!("{flag} requires a CPU search");
-    assert_stopped(&format!("{args:?}"), &out, &v, ("runner", &why));
-    assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
-    assert!(
-        v["backend"].is_null() && v["device"].is_null(),
-        "{args:?}: {v}"
-    );
-    let off = &v["gpu_ineligible"];
-    assert_eq!(off["outcome"], "refused", "{args:?}: {v}");
-    let b = &off["blockers"][0];
-    assert_eq!(b["kind"], "mode", "{args:?}: {v}");
-    assert_eq!(
-        b["subject"],
-        serde_json::json!({"kind": "flag", "name": flag}),
-        "{args:?}: {v}"
-    );
-}
-
 /// The compact and spill searches of `orbit_cases` on each GPU backend this machine runs:
-/// Metal, or CUDA's direct PTX and NVRTC. `--gpu` runs the exact search only, so it refuses the
-/// flags by name, and the device searches run on the model the check compiles
+/// Metal, or CUDA's direct PTX and NVRTC, on the model the check compiles
 fn gpu_orbit_checks() {
     let dir = spill_dir("compact-sym-defer-gpu");
-    for c in &orbit_cases() {
-        gpu_refuses_flag(
-            &[&["check", c.spec, c.cfg][..], ORBIT_COMPACT].concat(),
-            "--compact",
-        );
-        gpu_refuses_flag(
-            &[&["check", c.spec, c.cfg][..], &orbit_spill(&dir)].concat(),
-            "--spill",
-        );
-    }
     device_orbit_checks(&dir);
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
@@ -1187,8 +1149,9 @@ fn device_orbit_checks(dir: &Path) {
             if let Some(states) = c.gpu {
                 let roomy = (opts.chunk, opts.cands);
                 (opts.chunk, opts.cands) = (states, states);
-                // a full buffer ends a device search without a verdict, even where one of the
-                // successors it kept breaks Inv, and a search with room for them all fails
+                // a full buffer hides which failure comes first from the search itself, even
+                // where one of the successors it kept breaks Inv, and one with room for them
+                // all fails
                 if matches!(c.compact, Verdict::Fails(_)) {
                     let (end, _) = metal::compact_end(&art, &opts);
                     assert!(matches!(end, metal::End::Full(_)), "{at}: {end:?}");
@@ -1259,13 +1222,12 @@ fn device_orbit_checks(dir: &Path) {
                 match c.compact {
                     Verdict::Passes(want) => {
                         let out = out.unwrap_or_else(|e| panic!("{at}: {e}"));
-                        assert_eq!(out.stop, None, "{at}");
-                        let t = &out.totals;
+                        let t = out.drained().unwrap_or_else(|| panic!("{at}: {out:?}"));
                         assert_eq!((t.distinct, t.gen_all, t.depth), want, "{at}");
                     }
                     Verdict::Fails(inv) => {
                         let out = out.unwrap_or_else(|e| panic!("{at}: {e}"));
-                        let stop = out.stop.unwrap_or_else(|| panic!("{at}: no failure"));
+                        let stop = out.stop().unwrap_or_else(|| panic!("{at}: no failure"));
                         assert_ne!(stop.err & ERR_INVARIANT, 0, "{at}: {stop:?}");
                         assert_eq!(
                             model.meta().inv_failure(stop.inv),
@@ -1275,7 +1237,7 @@ fn device_orbit_checks(dir: &Path) {
                     }
                     Verdict::Overflows => {
                         let full = match &out {
-                            Ok(out) => out.stop.is_some_and(|stop| {
+                            Ok(out) => out.stop().is_some_and(|stop| {
                                 matches!(LevelStop::try_from(stop), Ok(LevelStop::Capacity(_)))
                             }),
                             Err(e) => {
@@ -5999,16 +5961,33 @@ mod metal {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
-    /// The buffer that filled in the exact search of `art` under `opts`, which claims no answer
-    fn exact_full(art: &RunnableGpu, opts: &metal_fixture::device::metal::Options) -> CapacityKind {
-        let exit = settle(art, &[], opts).expect("a settled search");
-        match exit.claim().outcome() {
-            SearchExit::Stopped(EngineStop {
-                reason: ClaimStop::Capacity { limit },
-                ..
-            }) => *limit,
-            other => panic!("expected a capacity stop, got {other:?}"),
-        }
+    /// The report of the check `args` under `--gpu`, which Metal answers with exit `code`
+    fn on_metal(args: &[&str], code: i32) -> Value {
+        let args = [args, &["--gpu", "--json"]].concat();
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {v}");
+        assert_eq!(v["backend"], "metal", "{args:?}: {v}");
+        v
+    }
+
+    /// Asserts that the check `args` under `--gpu` stops because the buffer `full` filled, naming
+    /// the flag `sized_by` that sizes it
+    fn gpu_fills(args: &[&str], full: &str, sized_by: &str) {
+        let args = [args, &["--gpu", "--json"]].concat();
+        let out = run(&args);
+        let v = json(&out);
+        let why = format!("GPU search reached its {full} capacity limit");
+        assert_stopped(&format!("{args:?}"), &out, &v, ("capacity", &why));
+        let hint = v["error"]["hint"].as_str().expect("a hint");
+        assert!(hint.contains(sized_by), "{args:?}: {v}");
+        let b = &v["gpu_ineligible"]["blockers"][0];
+        assert_eq!(b["kind"], "capacity", "{args:?}: {v}");
+        assert_eq!(
+            b["subject"],
+            serde_json::json!({"kind": "flag", "name": sized_by}),
+            "{args:?}: {v}"
+        );
     }
 
     /// Asserts that `--gpu` refuses the check `args` for `why`, naming `subject` where one part
@@ -6179,13 +6158,14 @@ mod metal {
         }
         let spill = tempfile::tempdir().expect("a spill directory");
         let spill = spill.path().to_str().expect("utf-8 path");
-        for (extra, flag) in [
-            (&["--compact", "1024"][..], "--compact"),
-            (&["--compact", "1024", "--spill", spill][..], "--spill"),
+        for extra in [
+            &["--compact", "1024"][..],
+            &["--compact", "1024", "--spill", spill][..],
         ] {
             let args = [&["check", spec][..], extra].concat();
-            gpu_refuses_flag(&args, flag);
-            let v = cpu_answers(&args, 12, "mode");
+            let why = "the GPU does not retain constraint-pruned initial states";
+            gpu_refuses(&args, ("runner", why), construct);
+            let v = cpu_answers(&args, 12, construct);
             assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
             assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
         }
@@ -6237,9 +6217,9 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
 ";
     const GRID_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
-    /// The compact set and the spill tier keep TLC's counts on Metal. The CLI takes neither
-    /// mode on the GPU yet, so the Metal searches run on the model the check compiles, beside
-    /// the CPU's exact check of the same spec. A missing Metal device fails the test
+    /// The compact set and the spill tier keep TLC's counts on Metal, as `--gpu` and as searches
+    /// of the model the check compiles, beside the CPU's exact check of the same spec. A missing
+    /// Metal device fails the test
     #[test]
     fn compact_and_spill_on_metal_keep_tlc_counts() {
         use metal_fixture::{compact_options, growing, package, settle};
@@ -6293,6 +6273,23 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
             "{report}"
         );
         assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
+
+        let (spec, tier) = (
+            spec.to_str().expect("utf-8"),
+            spill.to_str().expect("utf-8"),
+        );
+        let small = ["check", spec, "--compact", "1024", "--frontier", "2^12"];
+        let spilled = ["--spill", tier, "--spill-ram", "64K"];
+        let v = on_metal(&[&small[..], &spilled].concat(), 0);
+        assert_eq!(counts(&v), (65_536, 130_561, 511), "{v}");
+        let report = &v["runner"]["extra"]["spill"];
+        assert!(report["flushes"].as_u64().expect("flushes") > 4, "{v}");
+        assert!(report["file_runs"].as_u64().expect("file runs") > 0, "{v}");
+        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
+        let v = on_metal(&["check", spec, "--compact", "2^14"], 0);
+        assert_eq!(counts(&v), (65_536, 130_561, 511), "{v}");
+        assert_eq!(v["runner"]["extra"]["compact"]["buckets"], 1 << 14, "{v}");
+        gpu_fills(&small, "compact_set_full", "--compact");
 
         // without --spill the set too small for the model stops on its typed capacity limit
         let full = warpspec_metal::compact::run(&model, &compact_options(1024, None))
@@ -6616,21 +6613,11 @@ State 6: <Send(p2, 0)>
         }
     }
 
-    /// A compact set that fills in the initial level stops the search with no answer, even
-    /// where a state seeded after it filled fails the invariant: the states it dropped were
-    /// never checked, so nothing says which failure comes first. The exact search reports it
+    /// A compact set that fills in the initial level stops the search with its capacity, and a
+    /// state of that level that fails the invariant is the violation the exact search reports
     #[test]
-    fn a_full_compact_set_on_metal_gives_no_verdict() {
-        let spec = "tests/specs/CompactFull.tla";
-        for cfg in [
-            "tests/specs/CompactFull.cfg",
-            "tests/specs/CompactFullNoInv.cfg",
-        ] {
-            gpu_refuses_flag(&["check", spec, cfg, "--compact", "16"], "--compact");
-        }
-
-        // CompactFull's 300,001 initial states over two variables, whose ranges fit the
-        // compiled layout
+    fn full_compact_set_on_metal_still_reports_the_violation() {
+        // 301,000 initial states over two variables, whose ranges fit the compiled layout
         let tla = "---- MODULE CompactFull ----
 EXTENDS Naturals
 VARIABLES x, y
@@ -6650,18 +6637,25 @@ Next == UNCHANGED <<x, y>>
         let dir = tempfile::tempdir().expect("temp dir");
         let spec = dir.path().join("CompactFull.tla");
         std::fs::write(&spec, tla).expect("write spec");
+        let full = dir.path().join("CompactFullNoInv.cfg");
+        std::fs::write(&full, none).expect("write cfg");
         std::fs::write(spec.with_extension("cfg"), inv).expect("write cfg");
-        let spec = spec.to_str().expect("utf-8");
-        let out = run(&["check", spec, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(v["violation"]["property"], "Small", "{v}");
-        assert_eq!(
-            v["trace"][0]["vars"],
-            serde_json::json!({"x": 300, "y": 999}),
-            "{v}"
+        let (spec, full) = (spec.to_str().expect("utf-8"), full.to_str().expect("utf-8"));
+        let sized = ["--compact", "16", "--frontier", "2^16"];
+        gpu_fills(
+            &[&["check", spec, full][..], &sized].concat(),
+            "compact_set_full",
+            "--compact",
         );
+        for sized in [&[][..], &sized] {
+            let v = on_metal(&[&["check", spec][..], sized].concat(), 12);
+            assert_eq!(v["violation"]["property"], "Small", "{v}");
+            assert_eq!(
+                v["trace"][0]["vars"],
+                serde_json::json!({"x": 300, "y": 999}),
+                "{v}"
+            );
+        }
     }
 
     /// The walk fills a 16-bucket compact set long before the violation, so the search reaches
@@ -6670,10 +6664,9 @@ Next == UNCHANGED <<x, y>>
     fn spilled_violation_on_metal_has_its_gpu_trace() {
         let dir = tempfile::tempdir().expect("a spill directory");
         let (spec, cfg) = ("tests/specs/SpillTrace.tla", "tests/specs/SpillTrace.cfg");
-        let spilled = ["--spill", dir.path().to_str().expect("utf-8")];
-        let args = ["check", spec, "--compact", "16"];
-        gpu_refuses_flag(&args, "--compact");
-        gpu_refuses_flag(&[&args[..], &spilled].concat(), "--spill");
+        let path = dir.path().to_str().expect("utf-8");
+        let spilled = ["--spill", path, "--spill-ram", "0"];
+        let args = ["check", spec, "--compact", "16", "--frontier", "64"];
 
         let art = artifact(spec, cfg);
         let sized = |spill| {
@@ -6692,11 +6685,14 @@ Next == UNCHANGED <<x, y>>
         let (end, _) = compact_end(&art, &sized(None));
         assert_eq!(end, End::Full(CapacityKind::CompactSetFull));
 
-        // the exact search gives the same failure, and its trace is the walk to the corner
-        let out = run(&["check", spec, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
+        gpu_fills(&args, "compact_set_full", "--compact");
+
+        // the spilled search's trace is the exact search's, the walk to the corner
+        let exact = on_metal(&["check", spec], 12);
+        let v = on_metal(&[&args[..], &spilled].concat(), 12);
+        assert_eq!(v["trace"], exact["trace"], "{v}");
+        assert!(v["runner"]["extra"]["compact"].is_object(), "{v}");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("spill dir").count(), 0);
         assert_eq!(v["violation"]["property"], "NotFar", "{v}");
         let steps = v["trace"].as_array().expect("trace array");
         assert_eq!(steps.len(), 121, "{v}");
@@ -6711,33 +6707,34 @@ Next == UNCHANGED <<x, y>>
         gpu_orbit_checks();
     }
 
-    /// A level past a full frontier is incomplete, so a fixed frontier stops with no answer and
-    /// one that may grow finds the violation TLC, with no frontier, reports
+    /// A state of the level past a full frontier still has its invariants checked, and the
+    /// violation outranks the full frontier, as TLC, with no frontier, reports it
     #[test]
     fn an_invariant_past_a_full_frontier_on_metal_still_fails() {
         let (spec, cfg) = (
             "tests/specs/LateFrontierInvariant.tla",
             "tests/specs/LateFrontierInvariant.cfg",
         );
-        gpu_refuses_flag(&["check", spec, "--frontier", "2"], "--frontier");
-        let art = artifact(spec, cfg);
-        assert_eq!(exact_full(&art, &options(2, 2)), CapacityKind::FrontierFull);
-        let model = metal_fixture::model(&art);
+        let model = metal_fixture::model(&artifact(spec, cfg));
+        let fixed = warpspec_metal::bfs::search(&model, &options(2, 2)).expect("a search");
+        assert_eq!(
+            LevelStop::try_from(fixed.plain.stop.expect("a full frontier")),
+            Ok(LevelStop::Capacity(CapacityKind::FrontierFull))
+        );
         let grown = warpspec_metal::bfs::search(&model, &growing(2)).expect("a search");
         assert!(grown.plain.frontier > 2, "{:?}", grown.plain);
         let stop = grown.plain.stop.expect("the violation");
         assert_eq!(stop.err, warpspec_abi::ERR_INVARIANT);
 
-        let out = run(&["check", spec, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{v}");
-        assert_eq!(counts(&v), (5, 5, 2), "{v}");
-        let xs: Vec<&Value> = (v["trace"].as_array().expect("a trace").iter())
-            .map(|s| &s["vars"]["x"])
-            .collect();
-        assert_eq!(xs, [0, 4], "{v}");
+        for sized in [&[][..], &["--frontier", "2"]] {
+            let v = on_metal(&[&["check", spec][..], sized].concat(), 12);
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert_eq!(counts(&v), (5, 5, 2), "{v}");
+            let xs: Vec<&Value> = (v["trace"].as_array().expect("a trace").iter())
+                .map(|s| &s["vars"]["x"])
+                .collect();
+            assert_eq!(xs, [0, 4], "{v}");
+        }
     }
 
     #[test]
@@ -6842,7 +6839,8 @@ Next == UNCHANGED <<x, y>>
             ["Initial predicate", "Inc", "Inc", "Inc", "Reset"]
         );
 
-        // --compact needs the CPU, whose liveness pass checks the same PROPERTIES beside it
+        // the GPU liveness pass keeps its own graph, so --compact leaves the PROPERTIES to the
+        // CPU, whose pass checks them beside it
         let compact = [
             "check",
             "specs/regress/LiveCounter.tla",
@@ -6850,23 +6848,26 @@ Next == UNCHANGED <<x, y>>
             "--compact",
             "16",
         ];
-        gpu_refuses_flag(&compact, "--compact");
+        let out = run(&[&compact[..], &["--gpu", "--json"]].concat());
+        let v = json(&out);
+        let why = "the GPU liveness pass keeps its own state graph, which --compact does not hold";
+        assert_stopped("--compact", &out, &v, ("runner", why));
+        let hint = v["error"]["hint"].as_str().expect("a hint");
+        assert!(hint.contains("--skip-liveness"), "{v}");
         let v = cpu_answers(&compact, 0, "mode");
+        assert_eq!(counts(&v), (4, 5, 4), "{v}");
+        let v = on_metal(&[&compact[..], &["--skip-liveness"]].concat(), 0);
         assert_eq!(counts(&v), (4, 5, 4), "{v}");
     }
 
-    /// The liveness recording fits the table it is given, though the safety search left one that
-    /// size over half full, and the CLI, which takes no `--slots` on the GPU, checks the same
-    /// model with TLC's counts
+    /// A fixed `--slots` holds the safety search, and the liveness recording fits the table it is
+    /// given, though the safety search left one that size over half full
     #[test]
     fn a_fixed_slots_sizes_the_liveness_pass() {
         let (spec, cfg) = ("tests/specs/LiveSlots.tla", "tests/specs/LiveSlots.cfg");
-        gpu_refuses_flag(&["check", spec, cfg, "--slots", "262144"], "--slots");
-        let out = run(&["check", spec, cfg, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
+        let v = on_metal(&["check", spec, cfg, "--slots", "262144"], 0);
         assert_eq!(counts(&v), (160_000, 320_001, 799), "{v}");
+        assert_eq!(v["runner"]["extra"]["slots"], 262_144, "{v}");
 
         let model = metal_fixture::model(&artifact(spec, cfg));
         let sized = warpspec_metal::live::Options {
@@ -6883,23 +6884,26 @@ Next == UNCHANGED <<x, y>>
         );
     }
 
-    /// The invariant a safety search finds violated is not the failure TLC reports first where
-    /// a PROPERTY's initial predicate failed before it, so the CPU checks the model, with a
-    /// `--frontier` the GPU search has no use for or without one
+    /// A safety search that fills a fixed frontier sizes no liveness pass, and the invariant one
+    /// with room finds violated is not the failure TLC reports first where a PROPERTY's initial
+    /// predicate failed before it, so the CPU checks the model
     #[test]
     fn an_unsized_liveness_pass_goes_to_the_cpu() {
-        for cfg in ["LiveFrontier", "LiveFrontierInit"] {
+        for (cfg, full) in [
+            ("LiveFrontier", "frontier_full"),
+            // two initial states, more than the frontier holds
+            ("LiveFrontierInit", "frontier_overflow"),
+        ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", "tests/specs/LiveFrontier.tla", &cfg];
             let sized = [&args[..], &["--frontier", "1"]].concat();
-            gpu_refuses_flag(&sized, "--frontier");
+            gpu_fills(&sized, full, "--frontier");
             let why = "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own";
             gpu_refuses(&args, ("runner", why), "liveness");
-            for (args, blocker) in [(&sized[..], "mode"), (&args[..], "liveness")] {
+            for (args, blocker) in [(&sized[..], "capacity"), (&args[..], "liveness")] {
                 let v = cpu_answers(args, 13, blocker);
                 assert_eq!(v["violation"]["kind"], "initial", "{v}");
                 assert_eq!(v["violation"]["property"], "P", "{v}");
-                assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{v}");
             }
         }
     }
@@ -6987,16 +6991,26 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
 
     #[test]
     fn frontier_past_metals_counts_names_the_flag() {
-        // the kernels count states in uints, so these sizes are past any Mac's GPU, and none
-        // reaches one: the GPU sizes its own frontiers, so --gpu names the flag it refuses
+        // the kernels count states in uints, so these sizes are past any Mac's GPU and none
+        // allocates: 2^31 candidates under --compact, 2^32 frontier states without it, and a
+        // --frontier whose level table would pass u64
         let spec = "tests/specs/Jugs.tla";
-        for (flags, named) in [
-            (&["--compact", "16", "--frontier", "2^31"][..], "--compact"),
-            (&["--compact", "16", "--frontier", "2^62"][..], "--compact"),
-            (&["--frontier", "2^32"][..], "--frontier"),
-            (&["--slots", "2^20", "--frontier", "2^32"][..], "--frontier"),
+        for flags in [
+            &["--compact", "16", "--frontier", "2^31"][..],
+            &["--compact", "16", "--frontier", "2^62"],
+            &["--frontier", "2^32"],
+            &["--slots", "2^20", "--frontier", "2^32"],
         ] {
-            gpu_refuses_flag(&[&["check", spec][..], flags].concat(), named);
+            let out = run(&[&["check", spec, "--gpu", "--json"][..], flags].concat());
+            let v = json(&out);
+            assert_stopped(&format!("{flags:?}"), &out, &v, ("capacity", "--frontier "));
+            let b = &v["gpu_ineligible"]["blockers"][0];
+            assert_eq!(b["kind"], "capacity", "{v}");
+            assert_eq!(
+                b["subject"],
+                serde_json::json!({"kind": "flag", "name": "--frontier"}),
+                "{v}"
+            );
         }
         // the Metal searches refuse the same sizes, and name the count they hold
         let model = metal_fixture::model(&artifact(spec, "tests/specs/Jugs.cfg"));
@@ -7155,9 +7169,9 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
 
     /// A buffer that overflows beside a deadlock or a Next evaluation error on Metal never
     /// lets the check report that secondary failure, since the successors it dropped were not
-    /// checked: a compact, spilled or exact search under sizes too small for a level stops on
-    /// what filled, and one with room, as the CLI's sizes have by growing, gives TLC's
-    /// invariant violation
+    /// checked: the ordered walk settles a compact, spilled or exact search on TLC's invariant
+    /// violation, and a SYMMETRY state whose successors overflow one span, which no partial
+    /// orbit can check, stops on its capacity
     #[test]
     fn capacity_overflow_beside_fault_on_metal_settles_to_tlc_verdict() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7269,22 +7283,35 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         }
         assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
 
-        // a fixed table or frontier too small for the level that breaks Inv gives no answer
-        for (name, tla, cfg) in [plain_dl, view_late] {
-            let art = built(name, tla, cfg);
-            for (opts, full) in [
-                (options(1 << 20, 1 << 20), CapacityKind::TableFull),
-                (options(1024, 1024), CapacityKind::FrontierFull),
-            ] {
-                assert_eq!(exact_full(&art, &opts), full, "{name}");
-            }
-        }
-        for (name, tla, cfg) in [det_dl, sym_dl, det_enc, plain_dl, view_late] {
+        let small = ["--compact", "64", "--frontier", "32"];
+        let spill_path = spill.to_str().expect("utf-8");
+        let spilled = [&small[..], &["--spill", spill_path, "--spill-ram", "0"]].concat();
+        let table = ["--slots", "262144"];
+        let both = [&table[..], &["--frontier", "1024"]].concat();
+        for ((name, tla, cfg), sizes) in [
+            (det_dl, &[&small[..], &spilled[..]][..]),
+            (det_enc, &[&small[..], &spilled[..]]),
+            (sym_dl, &[&small[..], &spilled[..]]),
+            (plain_dl, &[&table[..], &both[..]]),
+            (view_late, &[&table[..], &both[..]]),
+        ] {
             let spec = dir.path().join(format!("{name}.tla"));
             std::fs::write(&spec, tla).expect("write tla");
             std::fs::write(spec.with_extension("cfg"), cfg).expect("write cfg");
             let spec = spec.to_str().expect("utf-8");
-            gpu_refuses_flag(&["check", spec, "--slots", "262144"], "--slots");
+            let exact = on_metal(&["check", spec], 12);
+            assert_eq!(exact["violation"]["property"], "Inv", "{name}: {exact}");
+            for sizes in sizes {
+                let args = [&["check", spec][..], sizes].concat();
+                if cfg.contains("SYMMETRY") {
+                    gpu_fills(&args, "frontier_full", "--frontier");
+                    continue;
+                }
+                let v = on_metal(&args, 12);
+                assert_eq!(v["violation"], exact["violation"], "{args:?}: {v}");
+                assert_eq!(v["trace"], exact["trace"], "{args:?}: {v}");
+                assert_eq!(counts(&v), counts(&exact), "{args:?}: {v}");
+            }
             if cfg.contains("VIEW") {
                 // a compact search under a VIEW is refused on every device
                 let args = ["check", spec, "--compact", "64", "--gpu", "--json"];
@@ -7293,16 +7320,9 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
                 let why = "--compact under the cfg's VIEW is not supported";
                 assert_stopped(&format!("{args:?}"), &out, &v, ("generation", why));
                 assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
-            } else {
-                gpu_refuses_flag(&["check", spec, "--compact", "64"], "--compact");
             }
-            let args = ["check", spec, "--gpu", "--no-trace", "--json"];
-            let out = run(&args);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-            assert_eq!(v["backend"], "metal", "{args:?}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{args:?}: {v}");
         }
+        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
     }
 }
 

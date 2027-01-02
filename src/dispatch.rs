@@ -371,7 +371,8 @@ fn before_decode(
 
 #[derive(Clone)]
 pub(crate) enum Path {
-    Device(crate::device::Backend, String),
+    /// The device's name, and its search's own report of its buffers
+    Device(crate::device::Backend, String, serde_json::Value),
     Compiled(Engine),
     Interpreter,
     Fallback(report::Fallback),

@@ -29,11 +29,15 @@ pub mod cuda;
 #[allow(dead_code, unused_imports)]
 #[path = "device/metal.rs"]
 pub mod metal;
+#[path = "device/options.rs"]
+mod options;
 #[path = "device/result.rs"]
 mod result;
 #[path = "device/sim.rs"]
 mod sim;
 
+#[allow(unused_imports)]
+pub use options::{MetalLimits, MetalSizes, SearchOptions, Spill, Visited};
 pub use result::{
     DeviceExit, DeviceStop, Disagreement, Evidence, GraphSize, LevelProgress, PassEnd, live_stop,
     settle, settle_with,
@@ -148,8 +152,6 @@ pub enum Mismatch {
     /// The request asks for temporal checks the model does not make, the model makes ones it
     /// does not ask for, or the run has no liveness pass to check the PROPERTIES with
     Liveness,
-    /// The device settles only the exact in-memory search, not `--compact` or `--spill`
-    Storage,
     /// The request was admitted for another backend than the runner's
     Backend { request: Backend, runner: Runner },
     /// The package was not compiled for a GPU verdict, so it has no verified GPU artifact
@@ -175,9 +177,6 @@ impl fmt::Display for Mismatch {
             ),
             Self::Liveness => f.write_str(
                 "the GPU run does not check the PROPERTIES the request and the model name",
-            ),
-            Self::Storage => f.write_str(
-                "the GPU settles only the exact in-memory search, not --compact or --spill",
             ),
             Self::Backend { request, runner } => write!(
                 f,
@@ -552,13 +551,15 @@ impl Artifacts {
         })
     }
 
-    /// The search or walks `claim` asks `target` for, admitted for this artifact of `package`
+    /// The search under `options` or the walks `claim` asks `target` for, admitted for this
+    /// artifact of `package`
     fn admit(
         &self,
         target: Backend,
         package: &CompiledPackage,
         claim: Request,
         constraints: ConstraintNames,
+        options: &SearchOptions,
     ) -> Result<Run<'_>, DeviceStop> {
         let runs = Runs::of(&claim.search)
             .ok_or_else(|| DeviceStop::Request(Mismatch::Search(claim.search.clone())))?;
@@ -579,7 +580,10 @@ impl Artifacts {
             runs,
         )?;
         Ok(match runs {
-            Runs::Search => Run::Search(request),
+            Runs::Search => match options.refuses(request.meta()) {
+                Some(why) => return Err(DeviceStop::Options(Box::new(why))),
+                None => Run::Search(request),
+            },
             Runs::Walks => Run::Walks(WalkRequest::admit(request)?),
         })
     }
@@ -591,16 +595,17 @@ enum Run<'m> {
     Walks(WalkRequest<'m>),
 }
 
-/// Whether `target` would run `claim` on the package's artifact, as [`run_package`] decides it
-/// before it reads any device
+/// Whether `target` would run `claim` under `options` on the package's artifact, as
+/// [`run_package`] decides it before it reads any device
 pub fn admit_package(
     target: Backend,
     package: &CompiledPackage,
     claim: Request,
     constraints: ConstraintNames,
+    options: &SearchOptions,
 ) -> Result<(), DeviceStop> {
     Artifacts::lower(target, package)?
-        .admit(target, package, claim, constraints)
+        .admit(target, package, claim, constraints, options)
         .map(drop)
 }
 
@@ -610,21 +615,18 @@ pub fn run_package(
     package: &CompiledPackage,
     claim: Request,
     constraints: ConstraintNames,
+    options: &SearchOptions,
     cache: Option<impl cuda::KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let artifacts = Artifacts::lower(target, package)?;
-    let run = artifacts.admit(target, package, claim, constraints)?;
+    let run = artifacts.admit(target, package, claim, constraints, options)?;
     match &artifacts {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         Artifacts::Metal(gpu) => {
             let model = warpspec_metal::Model::from_runnable(gpu)
                 .map_err(|_| DeviceStop::Request(Mismatch::Model))?;
-            let mut options = metal::Options::fixed(warpspec_metal::bfs::MIN_SLOTS_LOG2, 1 << 16);
-            options.max_slots_log2 = warpspec_metal::bfs::MAX_SLOTS_LOG2;
-            // as CUDA's, the frontiers grow while the device has memory for them
-            options.max_frontier = warpspec_metal::bfs::MAX_FRONTIER;
             match &run {
-                Run::Search(request) => metal::run(request, &model, &options),
+                Run::Search(request) => metal::search(request, &model, options),
                 Run::Walks(request) => metal::walk(request, &model),
             }
         }
@@ -635,22 +637,9 @@ pub fn run_package(
         },
         Artifacts::Ptx(model) | Artifacts::Nvrtc(_, model) => match &run {
             Run::Search(request) => {
-                let opts = warpspec_cuda::search::Options {
-                    device: 0,
-                    slots: 1 << 18,
-                    max_slots: 1 << 32,
-                    frontier: 1 << 16,
-                    max_frontier: u32::MAX.into(),
-                    batch: 1,
-                    deadlock: request.claim().deadlock,
-                    fit_frontier: true,
-                    compact: None,
-                    spill: None,
-                    threads: 1,
-                    levels: false,
-                    progress: None,
-                    dense: false,
-                };
+                let opts = options
+                    .cuda(0, request.claim().deadlock)
+                    .map_err(|why| DeviceStop::Options(Box::new(why)))?;
                 cuda::run(request, model, &opts, cache)
             }
             Run::Walks(request) => cuda::walk(request, model, cache),

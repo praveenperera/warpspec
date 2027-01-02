@@ -495,8 +495,8 @@ View == Weight[x]
     }
 
     /// A level that overflowed its frontier and broke an invariant starts over with a larger
-    /// frontier before the violation settles, so the ordered walk finds TLC's; with no room to
-    /// grow, the provisional violation is never claimed
+    /// frontier before the violation settles; with no room to grow, the ordered walk settles the
+    /// violation beside the full frontier the same way
     #[test]
     #[ignore = "needs a Metal GPU: run through the GPU queue with --ignored"]
     fn an_overflowed_level_restarts_before_its_violation_settles() {
@@ -505,18 +505,23 @@ View == Weight[x]
         let searched = bfs::search(&model, &growing(64)).unwrap().plain;
         assert!(!searched.frontier_restarts.is_empty(), "{searched:?}");
         assert_eq!(searched.stop.map(|s| s.err), Some(ERR_INVARIANT));
-        let exit = settle(&art, &[], &growing(64)).unwrap();
-        assert!(
-            matches!(
-                exit.claim().outcome(),
-                SearchExit::Bfs(BfsExit::ExpansionFailure(_))
-            ),
-            "{:?}",
-            exit.claim()
+        let fixed = bfs::search(&model, &options(64, 64)).unwrap().plain;
+        assert_eq!(
+            fixed.stop.map(|s| LevelStop::try_from(s).unwrap()),
+            Some(LevelStop::Capacity(CapacityKind::FrontierFull))
         );
+        for sizes in [growing(64), options(64, 64)] {
+            let exit = settle(&art, &[], &sizes).unwrap();
+            assert!(
+                matches!(
+                    exit.claim().outcome(),
+                    SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+                ),
+                "{:?}",
+                exit.claim()
+            );
+        }
         assert_eq!(first_failure(&model), (1, vec![vec![0], vec![50]]));
-        let fixed = settle(&art, &[], &options(64, 64)).unwrap();
-        assert_eq!(capacity(fixed.claim()), CapacityKind::FrontierFull);
 
         let dir = tempfile::tempdir().unwrap();
         let v = report(

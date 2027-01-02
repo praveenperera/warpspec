@@ -119,7 +119,7 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
     let mut opts = options(&model);
     let dir = tempfile::tempdir().unwrap();
     let plain = search::verdict(&kernels, &opts).unwrap();
-    assert_eq!(plain.stop, Some(initial.stop));
+    assert_eq!(plain.stop(), Some(initial.stop));
     opts.compact = Some(1024);
     for spill in [
         None,
@@ -130,7 +130,7 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
     ] {
         opts.spill = spill;
         let out = search::run(&kernels, &opts).unwrap();
-        assert_eq!(out.stop, Some(initial.stop));
+        assert_eq!(out.stop(), Some(initial.stop));
     }
     let mut tracer = Tracer::open(&kernels, 0).unwrap();
     let first = reconstruct_first_invariant(&mut tracer, &|code| code == 1, 10).unwrap();

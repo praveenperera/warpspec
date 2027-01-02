@@ -8,23 +8,22 @@ mod plain;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use serde_json::{Value, json};
-use warpspec_gpu::bfs::PlainOutcome;
+use serde_json::json;
 use warpspec_gpu::checks_pruned;
 use warpspec_lir::meta::ViewMode;
 
-use crate::Stop;
 use crate::compile::Kernels;
+use crate::cset;
 use crate::driver::{Device, Driver, DriverError, Function};
 use compact::compact;
 pub(crate) use kernels::{Commit, Gpu, Level, SymTable};
-use plain::{plain, summarize};
+use plain::plain;
 
 pub use warpspec_gpu::abi::{
     ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL,
 };
 pub use warpspec_gpu::bfs::{BATCH, MAX_SLOTS, check_frontier, first_fit, growth_sizes};
-pub use warpspec_gpu::{Progress, SearchError, Totals};
+pub use warpspec_gpu::{Progress, SearchError, Searched, Totals};
 
 /// How to search, from the check's flags
 #[derive(Clone, Debug)]
@@ -75,22 +74,6 @@ pub struct SpillConfig {
     pub ram: u64,
 }
 
-/// A search that ran: its counts, or the error bits it stopped on
-#[derive(Clone, Debug)]
-pub struct Searched {
-    pub totals: Totals,
-    /// Why the search stopped early, if it did
-    pub stop: Option<Stop>,
-    /// The GPU's name
-    pub device: String,
-    /// Seconds loading the kernels and allocating
-    pub setup_s: f64,
-    /// Seconds searching
-    pub seconds: f64,
-    /// The search's own report: levels, compact set and spill tier
-    pub extra: Value,
-}
-
 pub(crate) type R<T> = Result<T, SearchError>;
 
 pub(crate) fn drv_err(e: DriverError) -> SearchError {
@@ -138,7 +121,7 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let mut searched = match (opts.compact, &opts.spill) {
         (None, None) => {
             let (out, dense) = plain(model, &gpu, opts, frontier, t_setup)?;
-            Ok(summarize(out, dense))
+            Ok(out.into_searched(dense))
         }
         (Some(nb), None) => compact(model, &gpu, opts, frontier, nb, t_setup),
         (Some(nb), Some(cfg)) => {
@@ -155,18 +138,14 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     Ok(searched)
 }
 
-/// Run plain BFS and preserve all evidence for verdict settlement
-pub fn verdict(kernels: &Kernels, opts: &Options) -> R<PlainOutcome> {
-    if opts.compact.is_some()
-        || opts.spill.is_some()
-        || opts.deadlock != kernels.model().meta().check_deadlock
-    {
+/// Runs the search a verdict settles from, which checks deadlock exactly where the model does
+pub fn verdict(kernels: &Kernels, opts: &Options) -> R<Searched> {
+    if opts.deadlock != kernels.model().meta().check_deadlock {
         return Err(SearchError::Stopped(
-            "CUDA verdict requires plain BFS with the model's deadlock setting".into(),
+            "a CUDA verdict checks deadlock as the model does".into(),
         ));
     }
-    let (gpu, frontier, start) = prepare(kernels, opts)?;
-    plain(kernels.model(), &gpu, opts, frontier, start).map(|(out, _)| out)
+    run(kernels, opts)
 }
 
 fn prepare(kernels: &Kernels, opts: &Options) -> R<(Gpu, u64, Instant)> {
@@ -186,35 +165,17 @@ fn prepare(kernels: &Kernels, opts: &Options) -> R<(Gpu, u64, Instant)> {
     checks_pruned(model.meta())?;
     let t_setup = Instant::now();
     let gpu = Gpu::open(kernels, opts)?;
-    let budget = (gpu.dev.total_mem() as u64).saturating_sub(opts.slots.saturating_mul(8)) / 2;
+    let set = opts
+        .compact
+        .map_or(0, |buckets| buckets.saturating_mul(cset::WORDS as u64 * 8));
+    let visited = opts.slots.saturating_mul(8).saturating_add(set);
+    let budget = (gpu.dev.total_mem() as u64).saturating_sub(visited) / 2;
     let frontier = if opts.fit_frontier {
         opts.frontier.min(model.meta().default_frontier(budget))
     } else {
         opts.frontier
     };
     Ok((gpu, frontier, t_setup))
-}
-
-/// The search's result, with `extra` and the per-level timings
-pub(crate) fn finish(
-    totals: Totals,
-    stop: Option<Stop>,
-    device: String,
-    setup_s: f64,
-    start: Instant,
-    per_level: Vec<Value>,
-    mut extra: Value,
-) -> Searched {
-    let seconds = start.elapsed().as_secs_f64();
-    extra["levels"] = json!(per_level);
-    Searched {
-        totals,
-        stop,
-        device,
-        setup_s,
-        seconds,
-        extra,
-    }
 }
 
 #[cfg(test)]

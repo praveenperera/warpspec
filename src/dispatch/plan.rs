@@ -4,6 +4,7 @@
 //! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
+use crate::device::{SearchOptions, Spill, Visited};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -167,6 +168,8 @@ pub(super) struct Plan {
     /// The option that bars the interpreter whatever the spec
     barred: Option<NeedsCompiled>,
     live_spill_ram: Option<u64>,
+    /// The breadth-first search a GPU runs for these options
+    pub(super) gpu: SearchOptions,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
@@ -196,13 +199,9 @@ pub(super) enum CpuOnly {
     Graph(&'static str),
     Dfid,
     AutoRam,
+    /// `--spill` with no compact set, which spills the CPU search's own tables
     Spill,
-    Compact,
     Fp128,
-    NoDenseBitmap,
-    Frontier,
-    Slots,
-    Threads,
 }
 
 impl CpuOnly {
@@ -213,12 +212,7 @@ impl CpuOnly {
             Self::Dfid => "--dfid",
             Self::AutoRam => "--auto-ram",
             Self::Spill => "--spill",
-            Self::Compact => "--compact",
             Self::Fp128 => "--fp128",
-            Self::NoDenseBitmap => "--no-dense-bitmap",
-            Self::Frontier => "--frontier",
-            Self::Slots => "--slots",
-            Self::Threads => "--threads",
         }
     }
 }
@@ -353,6 +347,26 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         Table::Fixed(n) => (plain, Some(n)),
         Table::Growing => (plain, None),
     };
+    let frontier = frontier.and_then(NonZeroU64::new);
+    let slots = slots.and_then(NonZeroU64::new);
+    let gpu = SearchOptions {
+        visited: match r.storage.table {
+            Table::Compact { buckets, .. } => Visited::Compact {
+                buckets,
+                level_slots: slots,
+                spill: r.storage.spill.as_ref().map(|spill| Spill {
+                    dir: spill.dir.clone(),
+                    ram: spill.ram,
+                }),
+            },
+            Table::Fixed(_) | Table::Growing => Visited::Table {
+                slots,
+                bitmap: !no_dense_bitmap,
+            },
+        },
+        frontier,
+        threads: NonZeroUsize::new(r.options.workers as usize).unwrap_or(NonZeroUsize::MIN),
+    };
     let memory = match (&r.storage.spill, auto_ram) {
         (None, None) => Memory::Automatic,
         (None, Some(bytes)) => Memory::AutoRam(*bytes),
@@ -375,14 +389,9 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         graph.map(CpuOnly::Graph),
         depth.is_some().then_some(CpuOnly::Dfid),
         matches!(memory, Memory::AutoRam(_)).then_some(CpuOnly::AutoRam),
-        matches!(memory, Memory::Spill { .. }).then_some(CpuOnly::Spill),
-        matches!(table, Keys::Compact(_)).then_some(CpuOnly::Compact),
+        (matches!(memory, Memory::Spill { .. }) && !matches!(table, Keys::Compact(_)))
+            .then_some(CpuOnly::Spill),
         matches!(table, Keys::Wide).then_some(CpuOnly::Fp128),
-        matches!(table, Keys::Exact).then_some(CpuOnly::NoDenseBitmap),
-        frontier.is_some().then_some(CpuOnly::Frontier),
-        (slots.is_some() && !matches!(table, Keys::Compact(_))).then_some(CpuOnly::Slots),
-        (workers > 1 && r.options.worker_choice == interp::WorkerChoice::Requested)
-            .then_some(CpuOnly::Threads),
     ]
     .into_iter()
     .flatten()
@@ -408,8 +417,8 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
     let storage = storage::policy(
         Storage {
             table,
-            slots: slots.and_then(NonZeroU64::new),
-            frontier: frontier.and_then(NonZeroU64::new),
+            slots,
+            frontier,
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,
@@ -424,6 +433,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         depth,
         barred: needs_compiled(&r.asked()),
         live_spill_ram: r.storage.live_spill_ram,
+        gpu,
         cpu_only,
         graph,
         draws_graph: r

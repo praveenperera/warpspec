@@ -18,7 +18,7 @@ use warpspec_store::spill::{
 
 use crate::abi::{ERR_TABLE_FULL, SPEC_ERRS, capacity, span_full};
 use crate::error::{Full, Limit};
-use crate::{CapacityKind, Totals, init_pruned_stop, level_stop};
+use crate::{CapacityKind, Ended, SearchError, Totals, init_pruned_stop, level_stop};
 
 /// Result of expanding one span of states through the GPU level table.
 #[derive(Clone, Copy, Debug, Default)]
@@ -444,6 +444,24 @@ pub enum SpillOutcome {
     Stopped(Stop),
     /// A single state overflowed the candidate buffer or level table with no spec fault.
     SpanLimit(Limit),
+}
+
+impl SpillOutcome {
+    /// How the search ended, with the tier's report of one that drained. The tier counts no
+    /// part of a level it stopped in
+    pub fn ended(self) -> Result<(Ended, Option<Value>), SearchError> {
+        match self {
+            Self::Done { totals, spill } => Ok((Ended::Drained(totals), Some(spill))),
+            Self::Stopped(stop) => Ok((
+                Ended::Stopped {
+                    stop,
+                    partial: None,
+                },
+                None,
+            )),
+            Self::SpanLimit(limit) => Err(limit.into()),
+        }
+    }
 }
 
 /// Typed verdict error returned by `Shape::check` so `run_spill` classifies the error that

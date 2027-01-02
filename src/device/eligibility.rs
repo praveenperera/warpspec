@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{
     device::{
-        Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, WalkDecline, cpu_blocker,
-        run_package,
+        Backend, ConstraintNames, CudaCompiler, DeviceStop, Mismatch, SearchOptions, WalkDecline,
+        cpu_blocker, run_package,
     },
     report,
     request::{Backend as Selection, Cpu, CudaBackend},
@@ -275,8 +275,21 @@ pub(super) fn target(cuda: Option<CudaBackend>) -> Backend {
 }
 
 fn cpu_only(option: CpuOnly) -> Blocker {
-    let flag = option.flag();
-    cpu_blocker(Kind::Mode, format!("{flag} requires a CPU search")).about(SubjectKind::Flag, flag)
+    match option {
+        CpuOnly::Spill => super::gpu_report::flag(
+            option,
+            "drop --gpu, or add --compact to spill the GPU search's visited set",
+        ),
+        CpuOnly::Continue
+        | CpuOnly::Graph(_)
+        | CpuOnly::Dfid
+        | CpuOnly::AutoRam
+        | CpuOnly::Fp128 => {
+            let flag = option.flag();
+            cpu_blocker(Kind::Mode, format!("{flag} requires a CPU search"))
+                .about(SubjectKind::Flag, flag)
+        }
+    }
 }
 
 /// Runs random walks on the selected backend, with `on_cpu` for a CPU selection and for what
@@ -393,6 +406,7 @@ fn walks<'run, 's>(
         package,
         request,
         ConstraintNames::default(),
+        &SearchOptions::default(),
         cache,
         |_| {},
         output,
@@ -418,13 +432,14 @@ fn damaged(stop: Stop) -> Refusal {
     Refusal::Damaged(stop.message().into_owned())
 }
 
-/// Runs `request` on the device and gives the claim of an answer, naming the device in the
+/// Runs `request` on the device, a search of it under `options`, and gives the claim of an answer, naming the device in the
 /// report; `starts` runs once the device is found, right before its search
 fn on_device(
     target: Backend,
     package: &CompiledPackage,
     request: Request,
     constraints: ConstraintNames,
+    options: &SearchOptions,
     cache: Option<&crate::cache::Store>,
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
@@ -436,17 +451,22 @@ fn on_device(
         Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
         Backend::Metal => None,
     };
-    let exit = run_package(target, package, request, constraints, session)
-        .map_err(classify_device_stop)?;
+    let mut exit =
+        run_package(target, package, request, constraints, options, session).map_err(|stop| {
+            match stop {
+                DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
+                stop => classify_device_stop(stop),
+            }
+        })?;
     if let SearchExit::Stopped(stop) = exit.claim().outcome() {
-        return Err(classify_claim_stop(&stop.reason));
+        return Err(classify_claim_stop(&stop.reason, options));
     }
-    let Some(name) = exit.device.clone() else {
+    let Some(name) = exit.device.take() else {
         return Err(Refusal::Damaged(
             "GPU search returned a claim without a device name".into(),
         ));
     };
-    output.ran(Path::Device(target, name), started);
+    output.ran(Path::Device(target, name, exit.search.take()), started);
     Ok(exit.into_claim())
 }
 
@@ -785,6 +805,7 @@ fn claim<'a>(
         &package,
         request,
         constraints,
+        &plan.options.gpu,
         engines.cache,
         starts,
         output,
@@ -808,12 +829,9 @@ fn claim<'a>(
     Ok(claim)
 }
 
-fn classify_claim_stop(reason: &ClaimStop) -> Refusal {
+fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions) -> Refusal {
     match reason {
-        ClaimStop::Capacity { limit } => Refusal::Declined(cpu_blocker(
-            Kind::Capacity,
-            format!("GPU search reached its {} capacity limit", limit.as_wire()),
-        )),
+        ClaimStop::Capacity { limit } => Refusal::Declined(options.full(*limit)),
         ClaimStop::Fork { .. } => Refusal::Declined(cpu_blocker(
             Kind::UnsupportedConstruct,
             "GPU successor multiplicity overflow",
@@ -1043,9 +1061,12 @@ mod tests {
                 "expected Damaged stop"
             );
         }
-        let Refusal::Damaged(msg) = classify_claim_stop(&ClaimStop::Internal {
-            message: "kernel fault".to_owned().try_into().unwrap(),
-        }) else {
+        let Refusal::Damaged(msg) = classify_claim_stop(
+            &ClaimStop::Internal {
+                message: "kernel fault".to_owned().try_into().unwrap(),
+            },
+            &SearchOptions::default(),
+        ) else {
             panic!("expected Damaged stop");
         };
         assert_eq!(msg, "GPU search failed: kernel fault");
@@ -1148,9 +1169,12 @@ mod tests {
             };
             assert_eq!(decline.stop_tag().kind(), expected_stop_kind);
         }
-        let Refusal::Declined(cap) = classify_claim_stop(&ClaimStop::Capacity {
-            limit: CapacityKind::TableFull,
-        }) else {
+        let Refusal::Declined(cap) = classify_claim_stop(
+            &ClaimStop::Capacity {
+                limit: CapacityKind::TableFull,
+            },
+            &SearchOptions::default(),
+        ) else {
             panic!("expected Declined for Capacity");
         };
         assert_eq!(cap.kind, Kind::Capacity);
@@ -1158,20 +1182,26 @@ mod tests {
             cap.reason,
             "GPU search reached its table_full capacity limit"
         );
-        let Refusal::Declined(enc) = classify_claim_stop(&ClaimStop::Encoding {
-            stage: None,
-            site: NonZeroU64::new(7).unwrap(),
-            reason: None,
-        }) else {
+        let Refusal::Declined(enc) = classify_claim_stop(
+            &ClaimStop::Encoding {
+                stage: None,
+                site: NonZeroU64::new(7).unwrap(),
+                reason: None,
+            },
+            &SearchOptions::default(),
+        ) else {
             panic!("expected Declined for Encoding");
         };
         assert_eq!(enc.kind, Kind::UnsupportedConstruct);
         assert_eq!(enc.reason, "GPU encoding overflow at site 7");
-        let Refusal::Declined(enc_trap) = classify_claim_stop(&ClaimStop::Encoding {
-            stage: None,
-            site: NonZeroU64::new(9).unwrap(),
-            reason: Some(warpspec_abi::TrapReason::Capacity),
-        }) else {
+        let Refusal::Declined(enc_trap) = classify_claim_stop(
+            &ClaimStop::Encoding {
+                stage: None,
+                site: NonZeroU64::new(9).unwrap(),
+                reason: Some(warpspec_abi::TrapReason::Capacity),
+            },
+            &SearchOptions::default(),
+        ) else {
             panic!("expected Declined for typed Encoding trap");
         };
         assert_eq!(enc_trap.kind, Kind::UnsupportedConstruct);

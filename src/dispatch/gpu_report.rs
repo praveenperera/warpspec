@@ -28,6 +28,7 @@ use warpspec_interp::{
 };
 use warpspec_lir::Blocker;
 use warpspec_lir::gpu::{Kind, Location, SubjectKind};
+use warpspec_lir::meta::ViewMode;
 use warpspec_syntax::ast::{Def, ExprKind, Ident, Module, PathKind, Unit};
 use warpspec_syntax::{Checked, cfg};
 
@@ -233,7 +234,27 @@ impl Report<'_> {
     fn blockers(&self, ready: &ReadyRun<'_, LiveEffects>) -> Result<Vec<Blocker>, Stop> {
         let deps = ready.source_deps();
         let places = Places::of(self.spec, deps, &self.libraries);
-        let mut found: Vec<Blocker> = self.plan.cpu_only.iter().map(|o| flag(*o)).collect();
+        let mut found: Vec<Blocker> = self
+            .plan
+            .cpu_only
+            .iter()
+            .map(|option| {
+                flag(
+                    *option,
+                    "add --compact to spill the GPU search's visited set",
+                )
+            })
+            .collect();
+        if self.plan.refuses_view(ready.has_view()) {
+            found.push(
+                Blocker::new(
+                    Kind::Mode,
+                    ViewMode::Compact.why(),
+                    "drop --compact and --spill",
+                )
+                .about(SubjectKind::Flag, "--compact"),
+            );
+        }
         if self.plan.spills_graph(ready.has_liveness()) {
             found.push(eligibility::live_spill());
         }
@@ -317,7 +338,7 @@ impl Report<'_> {
             ready.packed_request(&bound, &package)
         }?;
         let target = eligibility::target(self.cuda);
-        match crate::device::admit_package(target, &package, request, constraints) {
+        match crate::device::admit_package(target, &package, request, constraints, &self.plan.gpu) {
             Ok(()) => Ok(found),
             Err(stop) => match stop.decline_blocker() {
                 Some(why) => Ok(vec![why]),
@@ -432,8 +453,10 @@ fn op_name<'a>(input: &'a CompilerInput<'_>, id: OpId) -> &'a str {
     &input.program.ops[id].name
 }
 
-/// The blocker of an option only a CPU search has
-fn flag(option: CpuOnly) -> Blocker {
+/// The blocker of an option only a CPU search has, whose hint for a spill tier with no compact
+/// set is `spills`
+pub(super) fn flag(option: CpuOnly, spills: &str) -> Blocker {
+    let name = option.flag();
     let (does, instead) = match option {
         CpuOnly::Continue => (
             "searches on the CPU; the GPU searches stop at the first violation",
@@ -451,42 +474,26 @@ fn flag(option: CpuOnly) -> Blocker {
             "spills the CPU search's tables to disk; the GPU searches keep theirs in device memory",
             "to search in the GPU's memory",
         ),
-        CpuOnly::Spill => (
-            "spills the CPU search's tables to disk; the GPU searches keep theirs in device memory",
-            "to search in the GPU's memory",
-        ),
-        CpuOnly::Compact => (
-            "keeps compact fingerprints, which the GPU searches do not",
-            "to search on the GPU with full fingerprints",
-        ),
+        CpuOnly::Spill => {
+            return Blocker::new(
+                Kind::Mode,
+                "--spill without --compact spills the CPU search's tables and the liveness \
+                 pass's state graph, which the GPU keeps in its own memory",
+                spills,
+            )
+            .about(SubjectKind::Flag, name);
+        }
         CpuOnly::Fp128 => (
             "keys the visited set on 128-bit fingerprints, which the GPU searches do not",
             "to search on the GPU with 64-bit fingerprints",
         ),
-        CpuOnly::NoDenseBitmap => (
-            "picks between the CPU search's tables, which the GPU searches do not use",
-            "to search on the GPU",
-        ),
-        CpuOnly::Frontier => (
-            "fixes the CPU search's frontier; the GPU searches size their own",
-            "to let the GPU search size its frontier",
-        ),
-        CpuOnly::Slots => (
-            "fixes the CPU search's table; the GPU searches size their own",
-            "to let the GPU search size its table",
-        ),
-        CpuOnly::Threads => (
-            "searches on CPU threads, which the GPU searches do not use",
-            "to search on the GPU",
-        ),
     };
-    let flag = option.flag();
     Blocker::new(
         Kind::Mode,
-        format!("{flag} {does}"),
-        format!("drop {flag} {instead}"),
+        format!("{name} {does}"),
+        format!("drop {name} {instead}"),
     )
-    .about(SubjectKind::Flag, flag)
+    .about(SubjectKind::Flag, name)
 }
 
 /// What to change so the model packs or compiles for the GPU, empty where only the CPU checks it

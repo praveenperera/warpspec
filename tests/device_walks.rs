@@ -981,6 +981,7 @@ fn on_gpu(case: &Case<'_>) -> Result<DeviceExit, DeviceStop> {
         case.package,
         case.request.clone(),
         Default::default(),
+        &Default::default(),
         None::<&warpspec_cuda::CacheDir>,
     )
 }

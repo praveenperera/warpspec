@@ -9,14 +9,13 @@ use warpspec_gpu::abi::{
     ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL, STOP_DONE,
 };
 use warpspec_gpu::bfs::{
-    BfsControl, BfsDevice, BfsStats, PlainConfig, PlainEnd, SymCommitResult, SymExpandResult,
-    run_plain,
+    BfsControl, BfsDevice, BfsStats, PlainConfig, SymCommitResult, SymExpandResult, run_plain,
 };
 use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
 use warpspec_gpu::dense::plain_key;
 use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
-use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchError, Totals};
+use warpspec_gpu::{CapacityKind, Full, LevelStop, Limit, SearchEnd, SearchError, Totals};
 use warpspec_lir::meta::{ModelMeta, Pruned, PrunedCodes, Stop};
 use warpspec_store::cset;
 use warpspec_store::dense::{AtomicBitmap, Insert};
@@ -356,11 +355,11 @@ fn dense_batches_preserve_duplicates_and_never_settle_an_incomplete_level() {
         let out = run(&m, None);
         assert_eq!(out.totals, TOTALS);
         assert!(matches!(
-            out.end(&m),
-            Ok(PlainEnd::Finished { seeded: 2, .. })
+            out.ended().read(&m),
+            Ok(SearchEnd::Finished { seeded: 2, .. })
         ));
         assert!(
-            matches!(run(&m,Some(3)).end(&m),Ok(PlainEnd::Failed {stop, ..}) if stop == Stop::invariant(1))
+            matches!(run(&m,Some(3)).ended().read(&m),Ok(SearchEnd::Failed {stop, ..}) if stop == Stop::invariant(1))
         );
         // the first span fits exactly, the second cannot enter the table
         m.symmetry = true;
@@ -374,10 +373,11 @@ fn dense_batches_preserve_duplicates_and_never_settle_an_incomplete_level() {
             let out = run(&m, fail_at);
             assert_eq!(out.stop.unwrap().err & ERR_TABLE_FULL, ERR_TABLE_FULL);
             assert_eq!(
-                out.end(&m).unwrap(),
-                PlainEnd::Capacity {
+                out.ended().read(&m).unwrap(),
+                SearchEnd::Capacity {
                     kind: CapacityKind::TableFull,
-                    partial: out.totals
+                    failed: fail_at.is_some(),
+                    partial: Some(out.totals),
                 }
             );
         }

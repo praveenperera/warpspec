@@ -23,8 +23,8 @@ use warpspec_cuda::{
     search::{self, SpillConfig},
 };
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
-use warpspec_gpu::{CapacityKind, LevelStop};
-use warpspec_lir::Dialect;
+use warpspec_gpu::{CapacityKind, Ended, LevelStop};
+use warpspec_lir::{Dialect, meta::Stop};
 
 const RING: &str = "---- MODULE Ring ----
 EXTENDS Naturals
@@ -107,15 +107,24 @@ fn build_only(backend: CudaCompiler) {
     assert!(build().cached());
     opts.frontier = 64;
     let result = search::run(&rebuilt, &opts).unwrap();
-    assert_eq!(result.stop, None);
-    assert_eq!(
-        (
-            result.totals.gen_all,
-            result.totals.distinct,
-            result.totals.depth
-        ),
-        (4, 3, 3)
-    );
+    assert_eq!(drained(&result), (4, 3, 3));
+}
+
+/// The generated and distinct states and the depth of a search that drained its queue
+fn drained(out: &search::Searched) -> (u64, u64, u64) {
+    let totals = out.drained().expect("a drained search");
+    (totals.gen_all, totals.distinct, totals.depth)
+}
+
+/// The stop of a search that counted the level it stopped in, with its distinct states
+fn stopped(out: &search::Searched) -> (Stop, u64) {
+    match out.ended {
+        Ended::Stopped {
+            stop,
+            partial: Some(partial),
+        } => (stop, partial.distinct),
+        Ended::Stopped { partial: None, .. } | Ended::Drained(_) => panic!("{out:?}"),
+    }
 }
 
 fn storage(backend: CudaCompiler) {
@@ -131,15 +140,7 @@ fn storage(backend: CudaCompiler) {
     opts.dense = true;
     let dense = search::run(&kernels, &opts).unwrap();
     assert!(dense.extra["dense"].is_object(), "{dense:?}");
-    assert_eq!(dense.stop, None);
-    assert_eq!(
-        (
-            dense.totals.gen_all,
-            dense.totals.distinct,
-            dense.totals.depth
-        ),
-        (4, 3, 3)
-    );
+    assert_eq!(drained(&dense), (4, 3, 3));
     opts.compact = Some(1024);
     for spill in [
         None,
@@ -152,11 +153,7 @@ fn storage(backend: CudaCompiler) {
         let out = search::run(&kernels, &opts).unwrap();
         assert_eq!(out.extra["compact"]["buckets"], 1024);
         assert_eq!(out.extra["spill"].is_object(), opts.spill.is_some());
-        assert_eq!(out.stop, None);
-        assert_eq!(
-            (out.totals.gen_all, out.totals.distinct, out.totals.depth),
-            (4, 3, 3)
-        );
+        assert_eq!(drained(&out), (4, 3, 3));
     }
 }
 
@@ -169,13 +166,13 @@ fn full_table(backend: CudaCompiler) {
     let start = Instant::now();
     let out = search::verdict(&kernels, &opts).unwrap();
     assert!(start.elapsed() < Duration::from_secs(15));
-    let stop = out.stop.expect("two distinct states cannot fit one slot");
+    let (stop, distinct) = stopped(&out);
     assert_eq!(stop.err, search::ERR_TABLE_FULL);
     assert_eq!(
         LevelStop::try_from(stop).unwrap(),
         LevelStop::Capacity(CapacityKind::TableFull)
     );
-    assert_eq!(out.totals.distinct, 1);
+    assert_eq!(distinct, 1);
 }
 
 fn cli(spec: &Path, cache: &Path, backend: Option<&str>) -> Command {
@@ -651,8 +648,8 @@ View == Weight[x]
     assert!(model.meta().view && !model.meta().view_init_error);
     let kernels = compile(&device(), compiler, &model, Program::Search, None).unwrap();
     let searched = search::verdict(&kernels, &options(&model)).unwrap();
-    assert_eq!(searched.stop.map(|s| s.err), Some(search::ERR_ENCODING));
-    assert_eq!(searched.totals.distinct, 4);
+    let (stop, distinct) = stopped(&searched);
+    assert_eq!((stop.err, distinct), (search::ERR_ENCODING, 4));
 
     let dir = tempfile::tempdir().unwrap();
     let spec = write_spec(
