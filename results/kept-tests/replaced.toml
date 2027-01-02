@@ -5216,3 +5216,78 @@ protected_by = [
     "warpspec/codegen_budget::runtime_funcset_explosion_stops_within_staging_budget",
 ]
 reason = "Checks the same model: the default check now gives TLC's deadlock with its counts, and a compiled search asked for by name refuses with no part of an answer, inside a limit of time and memory"
+
+[[replaced]]
+test = "warpspec/warpspec::tlc::tests::prints_times_as_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::report::render::tlc::tests::prints_run_times_as_tlc",
+    "warpspec/warpspec::commands::cache::report::tests::times_print_as_utc",
+]
+reason = "The same four run times are checked with two more, and the conversion of a clock time to UTC is checked at the epoch, on a leap day and at a year's last second"
+
+[[replaced]]
+test = "warpspec/warpspec::tlc::tests::takes_tlcs_options"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::tlc::tests::dumps_take_tlcs_formats_and_extensions",
+    "warpspec/warpspec::tlc::tests::options_a_search_does_not_use_are_named",
+    "warpspec/warpspec::tlc::tests::walks_take_tlcs_counts",
+    "warpspec/warpspec::tlc::tests::generator_limits_use_the_shared_units_and_defaults",
+    "warpspec/warpspec::tlc::tests::carries_checkpoint_paths_and_seconds_into_preflight",
+    "warpspec/warpspec::tlc::tests::resolves_worker_seed_and_depth_before_dispatch",
+    "warpspec/warpspec::tlc::tests::bounds_numbers_as_tlc",
+    "warpspec/tool_frames::bad_arguments_and_unsupported_requests_never_publish_search_results",
+]
+reason = "Its option cases are split by subject: dumps, ignored options, walks, generator limits, checkpoints, workers and seeds, and number bounds. -dumpTrace is no longer ignored under -continue, since it works there"
+
+[[replaced]]
+test = "warpspec/warpspec::trace_dump::tests::diffs_a_trace_as_tlc_difftrace_does"
+change = "deleted"
+protected_by = [
+    "warpspec/tlc::a_continued_check_diffs_every_trace_as_tlc",
+    "warpspec/tlc::a_walk_dumps_and_diffs_its_trace_as_tlc",
+    "warpspec/tlc::closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does",
+    "warpspec/cli_surface::diff_trace_shows_what_each_step_changed",
+]
+reason = "The printed output is checked instead of the text function: a search keeps its last state whole, a walk and a lasso do not, a value is compared as a value, and each line an ALIAS formats is compared apart"
+
+[[replaced]]
+test = "warpspec/tlc::symmetry_liveness_is_tlcs_unless_asked_to_be_sound"
+change = "deleted"
+protected_by = ["warpspec/tlc::symmetry_liveness_is_checked_over_every_state"]
+reason = "TLC's check over orbits misses a violation in one of these specs and reports a false one in the other, so the sound check is now the only one. The test asks for the sound exit of both, with and without the option that used to request it"
+
+[[replaced]]
+test = "warpspec/warpspec::symmetry_liveness::tests::the_generator_record_settles_the_mode"
+change = "deleted"
+protected_by = [
+    "warpspec/check::a_temporal_check_under_symmetry_searches_every_state_and_says_so",
+    "warpspec/check::the_retired_orbit_liveness_option_can_be_dropped",
+    "warpspec/tlc::symmetry_liveness_is_checked_over_every_state",
+]
+reason = "There is one mode left, the sound one. The report names it with the properties that need a tableau, and the retired option is an error that says it can be dropped"
+
+[[replaced]]
+test = "warpspec/check::unsafe_symmetry_liveness_checks_orbits_as_tlc_does"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::symmetry_liveness::tier0_checks_every_state_as_the_compiled_pipeline_does",
+    "warpspec/check::a_temporal_check_under_symmetry_searches_every_state_and_says_so",
+    "warpspec/check::the_retired_orbit_liveness_option_can_be_dropped",
+]
+reason = "The unsound check over orbits is retired. Every spec it ran is checked over every state with its verdict, counts and lasso on each backend, and the option is an error that says it can be dropped"
+
+[[replaced]]
+test = "warpspec/check::a_pruned_successor_cut_short_names_its_action"
+change = "deleted"
+protected_by = ["warpspec/check::a_pruned_successor_past_its_cap_passes"]
+reason = "Both specs now give TLC's answer in the same three searches, with and without widening, where they stopped and had to be searched again"
+
+[[replaced]]
+test = "warpspec/soundness_audit::view_liveness::unbounded_sequences_under_a_view_check_their_liveness_on_tier_0"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::view_liveness::logs_that_grow_behind_a_view_violate_as_tlc_reports",
+]
+reason = "Checks the same model with the same verdict and counts on the interpreter and the default check. The lasso may be any that the spec allows, and each of its steps and its return are checked against the spec"
