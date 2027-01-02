@@ -56,3 +56,10 @@ The parent `7e32ce3` already has every one of these stops (exit 1, no answer). T
 - **An `EXCEPT` at a model-value key of a tuple `Init` builds** (`specs/regress/RuntimeTupleModelKey.tla`): `auto` stops too. v0.4.0 gave TLC's exit 75. The parent fails `a_model_value_key_on_an_initial_tuple_is_tlcs_error` in `tests/check.rs` the same way.
 - **Several temporal properties under `--simulate` or `--generate`** (`specs/regress/LiveCounter.tla`): `auto` stops too, where v0.4.0 answered. The parent fails `random_walks_check_several_temporal_properties` the same way.
 - **A non-boolean invariant**, such as `T == []c` with `c` an integer: v0.4.0's JIT gave TLC's error.
+
+## Tests that fail here and on the parent
+
+The parent's commit `666dc3ab` made tests expect TLC's answer where checks stop, so these are red on both. I ran each model with the parent's binary and got the same stop.
+
+- `tests/check.rs`: `a_model_value_key_on_an_initial_tuple_is_tlcs_error`, `random_walks_check_several_temporal_properties`
+- `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used` (forced `jit`: "the compilation is granted no effects")
