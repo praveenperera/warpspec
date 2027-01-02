@@ -58,8 +58,12 @@ jobs:
       - name: Plan
         id: plan
         run: python3 scripts/ci_tests.py slice-plan ${BASE:+--base "$BASE"} >> "$GITHUB_OUTPUT"
-      # beside the steps that wait for the network. The runner's own compiler builds the program
-      # first, as the next step replaces it
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: rust
+        if: steps.plan.outputs.rust == 'true'
+        with:
+          toolchain: stable
+      # beside the steps that wait for the network
       - name: Start to fetch the corpus and libraries the tests parse
         if: steps.plan.outputs.rust == 'true'
         run: |
@@ -68,11 +72,6 @@ jobs:
             xtask/fetch-corpus/target/debug/fetch-corpus && echo 0 > "$RUNNER_TEMP/corpus.exit" \
               || echo 1 > "$RUNNER_TEMP/corpus.exit"
           ) > "$RUNNER_TEMP/corpus.log" 2>&1 &
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        id: rust
-        if: steps.plan.outputs.rust == 'true'
-        with:
-          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.plan.outputs.rust == 'true'
         with:
@@ -113,7 +112,7 @@ jobs:
       # a failed test above must not hide what the models say
       - name: Build the CPU checker and xtask
         id: build
-        if: ${{ !cancelled() && steps.plan.outputs.product == 'true' }}
+        if: ${{ !cancelled() && steps.plan.outputs.rust == 'true' && steps.plan.outputs.product == 'true' }}
         run: |
           cargo build --locked -p warpspec
           cargo build --locked --manifest-path xtask/Cargo.toml
@@ -121,7 +120,7 @@ jobs:
           cp target/debug/warpspec xtask/target/debug/xtask bin/
       # each selection of packages gives some dependencies other features, and so its own builds
       - name: Compile what pull requests start from
-        if: github.event_name == 'push'
+        if: steps.plan.outputs.rust == 'true' && github.event_name == 'push'
         run: |
           cargo test --locked --no-run -p warpspec --test alias --test soundness_audit
           for crate in gen interp tableau; do
@@ -136,7 +135,7 @@ jobs:
           key: ${{ steps.own.outputs.cache-primary-key }}
       # a filter applies to every target of one cargo test, so the suites run apart
       - name: Test the sentinel and its completion grades
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.plan.outputs.grader == 'true' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.plan.outputs.rust == 'true' && steps.plan.outputs.grader == 'true' }}
         run: |
           set +e
           cargo test --locked --no-fail-fast --manifest-path xtask/Cargo.toml --lib sentinel::
