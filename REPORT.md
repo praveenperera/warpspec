@@ -1,4 +1,4 @@
-READY: 2ccbf0174dfed188b323dfd37f53e76ea6784061
+READY: be5a08e40286bab37d7d31254e13a27788fe05c9
 Mode: 1 "permissionMode":"auto"
 
 Branch `cloud/init-error-totals`, based on `7e32ce302792ae7a87953215552dada455f66dd8`. Two sessions worked on it. The report of the first one, with its comparison scripts, is in this branch's history at `5af204c`.
@@ -7,35 +7,60 @@ Branch `cloud/init-error-totals`, based on `7e32ce302792ae7a87953215552dada455f6
 
 - The five lost configs answer again with TLC's exit code, totals and error: `MapClashCmpValues`, `MapClashCmpKeys` and `MapClashExceptKey` 3 generated / 3 distinct, `MapApplyInv` and `MapQuantErr` 1 / 1.
 - `MapClashCmpBool`, `MapClashCmpModel` and `MapCmpErrCmpInt` still stop, because TLC's totals move there.
-- **One existing test half still fails** and needs the owner of `crates/gen` (first open point).
-- **Two configs that answered on the base now stop**, because the base and v0.4.0 gave a wrong count (`MapClashTupleKeys`, `MapNestedClashClash`).
-- **Some contrived errors that v0.4.0 counted right still stop.** They are losses nobody has approved, listed under open points.
+- **Merge `be5a08e`, not the earlier READY tip `2ccbf01`.** An independent review found wrong totals in that one. `be5a08e` fixes them.
+- **The brief is not finished:** one test fails on the compiled engine, some errors v0.4.0 counted right still stop, and the long suites did not finish. See "Left open" and "Checks".
+- **One wrong answer that I know of remains** (Left open, row 6). It is not from this branch: the base and v0.4.0 give it too.
 
-# For the project's owner to decide
+# The fix since the first READY
 
-1. Whether the remaining stops against v0.4.0 (open points 2 and 3) are acceptable for v0.5.0.
-2. Who takes the compiled half of `RuntimeTupleModelKey` (open point 1).
-3. Refresh `results/release-inventory.json`. I did not edit it. `soundness_audit::init_error_totals` is new, with 10 tests, so the `passed` counts per shard and `tests_sha256` under `audits` change for every platform.
+The review found four ways the check gave a wrong number of generated states or ran an effect twice. I reproduced all four. Each now gives TLC's answer or stops.
 
-# Ready to merge, and what is missing
+| Case | TLC | `2ccbf01` | Base | `be5a08e` |
+| --- | --- | --- | --- | --- |
+| An `EXCEPT` on an unbuilt function ran its entry again in the error pass: `PrintT` printed once more, `TLCSet` counted once more | 1 generated | 2 | stops | 1 |
+| `[i \in SUBSET {1} \|-> <<1>>] = [i \in SUBSET {1} \|-> 5]`, a part of a function TLC built late | 2 | 1 | stops | stops |
+| `[[i \in Nat \|-> <<1>>] EXCEPT ![1]["a"] = 1] = 5` | 2 | 1 | 1 | stops |
+| `({} \cup 1) = 1 /\ UNION {{1}, {"a"}} = {}`, a shared number that `\cup` gave a source | 2 | 1 | 1 | stops |
 
-**What this tip closes:** the five lost configs, the earlier session's regression on `interp` and `auto`, and most of the unapproved stops it listed. I have not merged the base or any other branch.
+I ran the reviewer's 3,054 cases on both builds with `interp`. `2ccbf01` gave 76 wrong answers and `be5a08e` gives none. Of the 76, 8 now give TLC's answer and 68 stop.
 
-**No wrong answer is known that this branch adds.** One existing test half fails (open point 1). It failed on the base too.
+# Checks
+
+On the tip, `be5a08e`:
+
+| Check | Result |
+| --- | --- |
+| `crates/interp/tests/init_error_totals.rs` | 32 of 32 pass. The 3 tests added with the last fix fail without it |
+| All tests of `warpspec-interp` and `warpspec-tlc-value` | 866 pass, 8 fail because the `corpus/` folder is not on this machine: 1 in `community`, 3 in `parity`, 4 in `scoped_corpus` |
+| Clippy `-D warnings`, workspace, all targets | pass |
+| Format, `check-arch`, `check-internal-ids`, `ci_tests.py validate` | pass |
+| `specs/regress`, 913 configs on `interp`, against the base | no difference beyond the table below |
+| The five configs and the three that must stop, on `interp`, `auto` and forced `jit` | as in the table below |
+| `soundness_audit`, 4 tests: 3 of `init_error_totals`, 1 of `maps` | pass |
+| `tests/tool_frames.rs`, the 4 tests nearest the change | pass |
+| `tests/check.rs::a_model_value_key_on_an_initial_tuple_is_tlcs_error` | **fails**, Left open row 1 |
+
+Before the last fix. The interpreter changed after these, so they do not vouch for the tip:
 
 | Check | Commit | Result |
 | --- | --- | --- |
-| The five configs and the three that must stop, on `interp`, `auto` cold and forced `jit` | `1de26de` | as in the table below |
-| `crates/interp/tests/init_error_totals.rs` | `1de26de` | 29 of 29 pass |
-| `xtask`, all test binaries | `2ccbf01` | pass, run without this machine's `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS`, which break 3 cache tests |
-| Format (workspace, `xtask`), `check-arch`, `check-internal-ids`, `ci_tests.py validate` | `2ccbf01` | pass |
-| `tests/tool_frames.rs` | `1de26de`, `9d36452` | 71 of 72 passed in the full run. The last expected a stop that is now TLC's answer; I changed it and it passes alone |
-| `tests/tier0.rs`, `eval_errors`, `function_domain_error_parity`, `init_constraint`, `print_order`, `pruned_init`, `seq_errors` | `1de26de` | pass |
-| `tests/check.rs`, one test at a time | `1de26de` | 32 of 227 run: 31 pass, 1 fails (open point 1) |
-| `tests/integer_policy.rs` | `1de26de` | reached my 20 minute limit on the loaded machine; the 11 tests that finished pass, the rest run again |
-| Fuzz `init-order`, 300 specs, seeds 9803 and 9804 | `1de26de` | `interp` agrees with TLC on every spec it answers. Forced `jit` differs on 2 specs of one shape that needs `crates/gen` (Decisions). I took that shape out of the template |
+| `soundness_audit`, filtered | `1de26de` | 17 of 437 run, all pass: the 10 `init_error_totals` tests it then had and 7 of `maps` |
+| Root test binaries | `1de26de` | 22 of 99 ran to the end. 21 pass; `tool_frames` had one expectation that I corrected in `9d36452` |
+| `tests/tlc.rs` | `1de26de` | 50 of 126 run, all pass |
+| `tests/view_identity.rs` | `1de26de` | 30 of 45 run, all pass |
+| `tests/integer_policy.rs` | `1de26de` | 10 of 11 pass. `wide_values_and_machine_limits` did not finish alone in 18 minutes; it builds many checkers with `rustc` |
+| `tests/check.rs` | `1de26de` | 37 of 227 run: 36 pass, 1 fails (row 1) |
+| `warpspec-gen` | `2ccbf01` | 31 test binaries pass, stopped in a later one with no failure |
+| `xtask`, all tests, and its clippy and format | `2ccbf01` | pass, without this machine's `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS`, which break 3 cache tests |
+| Fuzz `init-order`, 300 specs, seeds 9803 and 9804 | `1de26de` | `interp` agrees with TLC wherever it answers; forced `jit` differs on 2 specs of the shape in row 7 |
 
-**Still running or to run on this tip:** the rest of the root suites and of `tests/check.rs`, all tests of `warpspec-interp`, `warpspec-tlc-value` and `warpspec-gen`, clippy, and the filtered `soundness_audit`. Its 3 new tests in `init_error_totals` have not finished yet. An earlier tip, `3fcf7b1`, passed 383 filtered audit tests.
+**Not run on any commit of this session:**
+- 77 of the 99 root test binaries to the end, `conform` and `cross_product` among them, and the rest of `check`, `tlc` and `view_identity`.
+- 420 of the 437 filtered audit tests. The earlier session passed 383 on `3fcf7b1`.
+- The mode matrix with `--compact`, `--spill`, several workers, a warm cache and `WARPSPEC_TIER0=off` over all neighbours. The earlier session ran it on `4261055`.
+- Fuzz and the random cases again after the last fix, a speed comparison, doc tests, GPU, and the unfiltered audit.
+
+The root suites need many hours here, because each test builds a checker with `rustc`. I stopped them when asked to end.
 
 # What changed
 
@@ -43,7 +68,7 @@ Branch `cloud/init-error-totals`, based on `7e32ce302792ae7a87953215552dada455f6
 2. **Values TLC makes with no source are followed through the expressions that pass them on** (new file `crates/interp/src/eval/made.rs`): members of sets of functions, records, tuples and subsets, function keys of several bounds, and results of Java methods.
 3. **Filters and function constructors over a value that is no set stay unevaluated, as in TLC.** They fail only where something lists or applies them, so `{} \cap {i \in 1 : TRUE} = {}` holds. `IsFiniteSet` is true of functions, tuples and records. v0.4.0 exited 75 for these.
 4. **Keys that TLC cannot sort are an error.** `[k \in {[a |-> 0], <<1, 2>>} |-> 0]` passed on the base. It now exits 75 as in TLC.
-5. **Wrong counts are gone**, all from taking a value inside a function, or one that `\cup` or `DOMAIN` returned, for unsourced. v0.4.0 had them too.
+5. **Wrong counts of v0.4.0 are gone**, all from taking a value inside a function, or one that `\cup` or `DOMAIN` returned, for unsourced. v0.4.0 had them too.
 6. Tests, rows in `docs/tlc-compatibility.md`, changelog lines and new shapes in the `init-order` fuzz template.
 7. One type annotation in a test in `xtask/src/sentinel.rs`, which the base does not compile on stable Rust 1.100.1.
 
@@ -79,7 +104,7 @@ Branch `cloud/init-error-totals`, based on `7e32ce302792ae7a87953215552dada455f6
 - **An answer with a tracked source stays an answer.** For `x \in {<<1>>, <<2>>}` with `x[2] = 1`, TLC gives 2 generated states in place and 1 when the set is named. The interpreter knows the source in place and answers 2. The named form stops.
 - **Where a part may hold a source that the interpreter cannot follow, both forms stop**, also where v0.4.0 happened to be right about one of them. The brief asks for this.
 - The brief says TLC gives 2 for `MapClashCmpModel` in place. My run gave 4 generated, 1 distinct. It must stop either way.
-- **`crates/gen` is unchanged**, as the brief asks. It fails filters and constructors over a value that is no set at once. Where TLC passes, a compiled run therefore stops with "compiled evidence differs". The base and v0.4.0 gave a wrong exit 75 there, so no answer is lost.
+- **`crates/gen/src` is unchanged**, as the brief asks. It fails filters and constructors over a value that is no set at once. Where TLC passes, a compiled run therefore stops with "compiled evidence differs". The base and v0.4.0 gave a wrong exit 75 there, so no answer is lost.
 - **Test expectations I changed, each confirmed with TLC.** All went from a stop to TLC's exact answer.
   - `crates/interp/tests/review.rs`: `except_at_a_key_of_the_wrong_type_is_refused` is now `except_at_a_key_of_the_wrong_type_counts_every_initial_state` (2 generated, 1 distinct).
   - `tests/tool_frames.rs`: one case each in `an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on_it` and `formatting_an_operand_can_change_the_initial_state_count` (both 2 generated, 1 distinct). The other cases still have to stop.
@@ -105,26 +130,99 @@ Generated / distinct, exit 75 unless noted.
 | `MapClashCmpModel` | 4 / 1, named 1 / 1 | 1 / 1 | stops | stops | stops |
 | `MapCmpErrCmpInt` | 2 / 1, named 1 / 1 | 1 / 1 | stops | stops | stops |
 
-- **All 913 configs of `specs/regress` on `interp`, base against `89881cd`:** nothing else is lost. The changes are the five configs, `MapSortShapesMixed`, `MapTupleModelConst`, `MapTupleModelTuple` and `RuntimeTupleModelKey`, which now give TLC's answer, and the two that stop because their count was wrong.
-- **Case pairs, Init's set in place and named, `interp` against TLC, the base and v0.4.0:** no wrong answer in the families run on `1de26de` or just before it. They hold my listed neighbours and 120 pairs of function constructors over values that are no set. Every family where v0.4.0 was right and this tip stops is in open point 2.
-- `--compact` and `--spill` need a compiled search and give the forced JIT's answer.
+- **All 913 configs of `specs/regress` on `interp`, base against `be5a08e`:** the five configs, `MapSortShapesMixed`, `MapTupleModelConst`, `MapTupleModelTuple` and `RuntimeTupleModelKey` now give TLC's answer. `MapClashTupleKeys` and `MapNestedClashClash` stop, because their count was wrong. Nothing else differs.
+- **Eight families of case pairs on `be5a08e`**, Init's set in place and named, against TLC, the base and v0.4.0: no wrong answer. Where v0.4.0 was right and the check stops, the case is in row 2 of Left open.
+- `--compact` and `--spill` need a compiled search and give the forced JIT's answer. I last measured that before this tip.
 
-# Open points
+# Left open
 
-1. **`tests/check.rs::a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails in its `cranelift` half.** `auto` and `interp` now give TLC's 75 with 1 distinct, 2 generated. The forced JIT declines with "identity-sensitive: an EXCEPT whose key's kind depends on the function's form" (`crates/gen/src/pipeline/specialize/value/update.rs`). On the base all three parts stopped, so this branch did not cause it. The earlier report said it did, and that was wrong. I left the test as it is.
-2. **Errors that still stop although TLC's totals are the same in both forms and v0.4.0 had them right:**
-   - a value equal to one that `\cup` or `DOMAIN` returned, such as `(x[1] \cup {}) = x[1] /\ x[2] = 5`. TLC compares objects, the code compares values;
-   - `(<<>> \o x) = 5` for a function `x`;
-   - an `EXCEPT` of an `EXCEPT`, or two updates of one path, such as `[x EXCEPT !.a[1] = 1, !.a["b"] = 3] = 5`;
-   - a value drawn from a mixed set, `\E s \in {x.a, x.b} : s = 5`;
-   - a filter or constructor over a value that is no set, where a Java method reads or prints it: `Len({i \in x : i = 1})`, `ToString(...)`, or `EXCEPT` on such a filter;
-   - a few random combinations, such as `x \in x` and `x[1] = x` for functions that share a value.
-3. **`MapClashTupleKeys` and `MapNestedClashClash` stop.** TLC gives 4 / 2 and 4 / 1 in place, and fewer once the set is named. The base and v0.4.0 answered 2 / 2 and 1 / 1, which is wrong.
-4. **A wrong answer left, the same in v0.4.0, outside this rule:** a constant recursive function on a domain mixing a record and a tuple, `F[k \in {[a |-> 0], <<1, 2>>}] == IF ... ELSE F[<<1, 2>>]`. `F[<<1, 2>>] = 0` is exit 0 in TLC and 75 here. `F[[a |-> 0]] = 0` is 75 in TLC and passes here. TLC sorts the domain at startup and searches it in halves. It belongs to startup and domain membership.
-5. **Compiled engines decline `MapStopExceptEmpty` and four neighbours** with `Decline::Identity`, which v0.4.0 compiled. See the next section.
-6. **Merge conflicts are likely** in `crates/interp/src/builtins.rs`, `builtins/{arithmetic,sets}.rs`, `eval/{call,filter,function,lazy,member_of,members,node}.rs` and `action.rs`. Each edit there tells the owner where an error was raised or what a value came from.
+Nothing here is accepted. Totals are generated / distinct, exit 75 unless noted.
+
+**1. A failing test.** `tests/check.rs::a_model_value_key_on_an_initial_tuple_is_tlcs_error`, config `RuntimeTupleModelKey`.
+
+| Engine | TLC | v0.4.0 | Base | This tip |
+| --- | --- | --- | --- | --- |
+| `interp`, `auto` | 2 / 1 | not measured | stops | 2 / 1 |
+| forced `jit` | 2 / 1 | not measured | stops | stops |
+
+The forced JIT declines with "identity-sensitive: an EXCEPT whose key's kind depends on the function's form" (`crates/gen/src/pipeline/specialize/value/update.rs`). The brief leaves `crates/gen` to others. I did not change the test. The earlier session called this its own regression; the base fails it too.
+
+**2. Errors v0.4.0 counted right that still stop.** TLC gives the same totals with Init's set in place and named.
+
+| Expression in the invariant | `x` from | TLC | v0.4.0 | This tip |
+| --- | --- | --- | --- | --- |
+| `(x[1] \cup {}) = x[1] /\ x[2] = 5` | `[1..2 -> SUBSET {1, 2}]` | 1 / 1 | 1 / 1 | stops |
+| `\A s \in {x[1]} : (s \cup {}) = s /\ s = 5` | `[1..2 -> SUBSET {1, 2}]` | 1 / 1 | 1 / 1 | stops |
+| `(x.v[1] \cup {}) = x.v[1] /\ x.v = ...` | `[v : [1..2 -> SUBSET {1, 2}], t : {1, 2} \X {3}]` | 1 / 1 | 1 / 1 | stops |
+| `(<<>> \o x) = 5` | `{[i \in 1..n \|-> 1] : n \in {0, 1}}` | 1 / 1 | 1 / 1 | stops |
+| `LET F(s, n) == [s EXCEPT ![n] = 7] IN F(x, 5) # <<9, 9>> /\ F(x, 1) = 5` | `{<<k, k>> : k \in 1..3}` | 1 / 1 | 1 / 1 | stops |
+| `[x EXCEPT !.a[1] = 1].a = 5` | `{[a \|-> <<k>>] : k \in 1..3}` | 1 / 1 | 1 / 1 | stops |
+| `[x EXCEPT !.a[1] = 1, !.a["b"] = 3] = 5` | `{[a \|-> <<k>>] : k \in 1..3}` | 1 / 1 | 1 / 1 | stops |
+| `\E s \in {x.a, x.b} : s = 5` | `[a : {{1}, {2}}, b : SUBSET {1}]` | 1 / 1 | 1 / 1 | stops |
+| `Len({i \in x : i = 1}) = 1` | `1..3`, also functions on `{5}` | 1 / 1 | 1 / 1 | stops |
+| `Len([i \in x \|-> i]) = 1` | `1..3` | 1 / 1 | 1 / 1 | stops |
+| `ToString({i \in x : i = 1}) = "a"` | `1..3` | 1 / 1 | 1 / 1 | stops |
+| `[{i \in x : i = 1} EXCEPT ![1] = 2] = 1` | `1..3` | 1 / 1 | 1 / 1 | stops |
+| `x \in x` | `{s \in SUBSET {<<1>>, <<2>>} : s # {}}` | 1 / 1 | 1 / 1 | stops |
+| `x[1] = x` | `{[i \in K \|-> k] : k \in 1..3}`, `K == {<<1>>, <<2>>}` | 1 / 1 | 1 / 1 | stops |
+| `x = ({[a \|-> 1]} \o x).a` | `SUBSET {1, 2}` | 1 / 1 | 1 / 1 | stops |
+
+The last three are from random runs on an earlier build of this branch, which I did not repeat on the tip. Random cases can hold more of this kind.
+
+**3. Printed lines of TLC's second pass over Init.** I did not fix this. The base has it too.
+
+| Case | TLC | v0.4.0 | Base | This tip |
+| --- | --- | --- | --- | --- |
+| `g[0] = <<1>> /\ <<1>> = 5`, where `g[0]` runs `PrintT("hit")`, two initial states | 3 lines | 3 lines | 2 lines | 2 lines |
+| The same through `[g EXCEPT ![0] = <<3>>]` | 3 lines | 3 lines | 2 lines | 2 lines |
+
+**4. Counts that move when Init's set is named, where the check stops.** v0.4.0 gave the named form's count for both forms, so it was wrong in place.
+
+| Config or expression | TLC in place | TLC named | v0.4.0 | This tip |
+| --- | --- | --- | --- | --- |
+| `MapClashTupleKeys` | 4 / 2 | 2 / 2 | 2 / 2 | stops (base answered 2 / 2) |
+| `MapNestedClashClash` | 4 / 1 | not measured | 1 / 1 | stops (base answered 1 / 1) |
+| `x = [i \in SUBSET {1} \|-> 5]`, `x` a function giving tuples | 2 / 1 | 1 / 1 | 1 / 1 named | stops |
+| `[x EXCEPT ![{}].a = 5] = 5`, same `x` | moves | 1 / 1 | 1 / 1 named | stops |
+| `[i \in {1} \X {1} \|-> x] = [i \in {1} \X {1} \|-> 5]`, `x` from `{{1}, {2}}` | moves | 1 / 1 | 1 / 1 named | stops |
+
+**5. Other stops where TLC answers and v0.4.0 did not give the right totals.**
+
+| Expression | TLC | v0.4.0 | This tip |
+| --- | --- | --- | --- |
+| `<<[i \in {1} \|-> Tail(<<1, 1>>)]>>[1] = [i \in {1} \|-> 5]` | 1 / 1 | 75, no totals | stops (base and `2ccbf01` answered) |
+| `[i \in SUBSET {1} \|-> i] = [i \in {{1}, {}} \|-> 5]` | 1 / 1 | 75, no totals | stops (base and `2ccbf01` answered) |
+| `[[<<<<[i \in {1, 2} \|-> <<2, 1>>]>>[1]>> EXCEPT ![1] = @] EXCEPT ![1][1] = 1] = 5` | 1 / 1 | 75, no totals | stops (`2ccbf01` answered, base stops) |
+| `[i \in {1} \|-> 1] \in BOOLEAN` | 1 / 1 | 75, no totals | stops |
+| `UNION x = {}`, `x` a number | 2 / 1 | stops | stops |
+| `SUBSET x = {}`, `x` a number | 2 / 1 | 1 / 1, wrong | stops |
+| The last three cases of "The fix since the first READY" | 2 / 1 | 75, no totals | stops |
+
+**6. A constant recursive function on a domain mixing a record and a tuple**, `F[k \in {[a |-> 0], <<1, 2>>}] == IF k is the tuple THEN 0 ELSE F[<<1, 2>>]`. TLC sorts that domain at startup and searches it in halves. This belongs to startup and domain membership.
+
+**This is a wrong answer that remains.** The base and v0.4.0 give it too.
+
+| Invariant | Initial states | TLC | v0.4.0 | Base | This tip, `interp` and `auto` |
+| --- | --- | --- | --- | --- | --- |
+| `F[<<1, 2>>] = 0` | 1 | exit 0, 2 / 1 | exit 75, no totals, wrong | exit 75, wrong | **exit 75, wrong** |
+| `F[<<1, 2>>] = 0` | 2 | exit 0, 4 / 2 | exit 75, no totals, wrong | stops | stops |
+| `F[[a \|-> 0]] = 0`, `k` tested by `DOMAIN k` | 2 | 2 / 1 | exit 75, no totals | stops | stops, or 2 / 1 for one way to test `k` |
+
+Forced `jit` stops on all with one initial state. The earlier session also saw `F[[a |-> 0]] = 0` pass where TLC exits 75. I did not see that again.
+
+**7. Compiled engines.** `crates/gen/src` is unchanged.
+
+| Case | TLC | v0.4.0 | This tip |
+| --- | --- | --- | --- |
+| `MapStopExceptEmpty` | 3 / 1, moves when named | compiled it, then stopped | declined with `Decline::Identity`, `interp` stops |
+| The four other specs of `errors_follow_the_part_tested_first` | answered | compiled | `interp` answers, compiled engines decline |
+| `{} \cap {i \in x : i = 1} = {}`, `x` a number | exit 0 | exit 75, wrong | `interp` exit 0; forced `jit`, `--compact`, `--spill`, `WARPSPEC_TIER0=off`, and `auto` when the compiled model finishes first, stop with "compiled evidence differs" |
+
+I took the last shape, `part_filter_unused`, out of the `init-order` fuzz template, because it fails there on forced `jit` until `crates/gen` keeps such a filter unevaluated. `crates/interp/tests/init_error_totals.rs::a_filter_over_no_set_fails_only_where_it_is_listed` covers it on `interp`.
+
+**8. For others.** `results/release-inventory.json` needs a refresh: `soundness_audit::init_error_totals` is new, with 11 tests, so the `passed` counts per shard and `tests_sha256` under `audits` change for every platform. Merge conflicts are likely in `crates/interp/src/builtins.rs`, `builtins/{arithmetic,sets}.rs`, `eval/{call,filter,function,lazy,member_of,members,node}.rs` and `action.rs`.
 
 # The two v0.4.0 tests listed for this branch
 
-- `errors_whose_order_the_run_cannot_follow_stop_it`: now `errors_follow_the_part_tested_first` in `crates/gen/tests/maps.rs`. The interpreter answers four of the five specs. `MapStopExceptEmpty` still stops, as in v0.4.0: TLC gives 3 generated and 1 distinct, and the count moves when the set is named. The compiled engines decline all five; v0.4.0 compiled them. **That part is still missing.**
+- `errors_whose_order_the_run_cannot_follow_stop_it`: now `errors_follow_the_part_tested_first` in `crates/gen/tests/maps.rs`. The interpreter answers four of the five specs. `MapStopExceptEmpty` still stops, as in v0.4.0. The compiled engines decline all five; v0.4.0 compiled them. **That part is still missing.**
 - `comparisons_whose_order_tlc_keeps_apart_stop_the_run`: now `comparisons_of_unlike_keys` in the same file, with `MapSortShapesMixed` (2 / 2), `MapTupleModelConst` (exit 75, 1 / 1) and `MapSortIntervalInt` (compiled, 3 distinct, 5 generated, depth 2). Nothing is missing.
