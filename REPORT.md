@@ -30,7 +30,7 @@ Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a
   - `property_instances::a_parameterized_call_under_substitution_stays_temporal`
   - `level_bounds::higher_order_let_properties_preserve_the_operators_level` (`Prop3`)
   - `temporal_shape`: `OpParamBoxAction`, `BoxedParamName`, `RecTempTerm`
-  - `tests/tier0.rs` (`SkipParam`) and `tests/check.rs` (`FairScopeArgs`)
+  - `tests/tier0.rs` (`SkipParam`) and `tests/check.rs` (`FairScopeArgs`, `PropIgnoreArg`)
 - `operator_scope::unchanged_enabled_tuple_order_and_indirections_match_tlc` already failed on the parent: its helper panicked on an `ErrorTrace` before checking the interpreter. The helper now checks it.
 - The two TLC soundness bugs are also registered in `xtask/src/verify/expected.rs`, which a test holds equal to the documentation.
 - `xtask/src/sentinel.rs` needed a closure type to compile its tests on this toolchain.
@@ -48,9 +48,11 @@ The directed folders (about 1,400 models: every form of the brief, nested instan
 
 ## Losses against v0.4.0, for the owner to approve by name
 
-All are forced `--cpu-backend jit` stops (exit 1, no answer) that the parent `7e32ce3` already has. `auto` and `interp` answer every one.
+The parent `7e32ce3` already has every one of these stops (exit 1, no answer). They are forced `--cpu-backend jit` stops, which `auto` and `interp` answer, except the two marked as stopping on `auto`. Those two have nothing to do with `ENABLED`; the root suites showed them.
 
 - **`ENABLED` in a `CONSTRAINT`, `ACTION_CONSTRAINT` or `Init`**, with or without an instance: "an ENABLED outside a predicate over a stored state", or "unsupported construct in compiled model" for an `ACTION_CONSTRAINT`. It is the only reason any of the random models v0.4.0's JIT answered stops now (29 of 1,348). `master` refuses it on purpose (`EnabledState::NotStored`), so I did not rework it here.
 - **`PrintT` in an action**, with or without an operator argument: "the compilation is granted no effects". It belongs to the branch that changes the compiler's effects.
 - **An `ENABLED` of a composition `A \cdot B` outside an instance**: "composition outside a successor walk".
+- **An `EXCEPT` at a model-value key of a tuple `Init` builds** (`specs/regress/RuntimeTupleModelKey.tla`): `auto` stops too. v0.4.0 gave TLC's exit 75. The parent fails `a_model_value_key_on_an_initial_tuple_is_tlcs_error` in `tests/check.rs` the same way.
+- **Several temporal properties under `--simulate` or `--generate`** (`specs/regress/LiveCounter.tla`): `auto` stops too, where v0.4.0 answered. The parent fails `random_walks_check_several_temporal_properties` the same way.
 - **A non-boolean invariant**, such as `T == []c` with `c` an integer: v0.4.0's JIT gave TLC's error.
