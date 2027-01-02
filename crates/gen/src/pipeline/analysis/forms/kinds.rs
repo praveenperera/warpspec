@@ -487,13 +487,37 @@ impl<'a, 'v> Forms<'a, 'v> {
 
     /// The class of a set taken out of another value
     pub(super) fn held<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> SetClass {
-        if self.settled_as(Asked::EnumSets, e, frames, depth) {
+        if self.subset_member(e, frames, depth)
+            || self.settled_as(Asked::EnumSets, e, frames, depth)
+        {
             SetClass::Enumerated
         } else if self.settled_as(Asked::Computed, e, frames, depth) {
             SetClass::Reduced
         } else {
             SetClass::Unknown
         }
+    }
+
+    /// Whether `e` is a member TLC takes from a `SUBSET`. It builds each one as a new
+    /// enumeration of the base's normalized members, however it holds those members
+    fn subset_member<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        let class = match &e.kind {
+            ExprKind::Choose(b, _) => self.class(&b.set, frames, next),
+            ExprKind::Local(slot) => match frames.origin(*slot) {
+                Origin::MemberOf(set, at) => self.class(set, &at, next),
+                Origin::Unknown
+                | Origin::Settled
+                | Origin::Functionless
+                | Origin::Constant(_)
+                | Origin::PartOf(..)
+                | Origin::Parameter(..) => return false,
+            },
+            _ => return false,
+        };
+        class == SetClass::Lazy(LazyForm::Subset)
     }
 
     /// The value of a literal or a name for a constant
