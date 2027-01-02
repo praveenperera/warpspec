@@ -1,5 +1,53 @@
+diff --git a/crates/interp/src/check/expand.rs b/crates/interp/src/check/expand.rs
+index e841b920e..bca75e2c4 100644
+--- a/crates/interp/src/check/expand.rs
++++ b/crates/interp/src/check/expand.rs
+@@ -71,6 +71,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+         while !level.is_empty() && m.search.queue.get() == crate::eval::Queue::Running {
+             depth += 1;
+             self.stats.expanded(level.len());
++            if std::env::var_os("PROTO_SAVE").is_some() {
++                let mut n = [0u32; 3];
++                for node in self.nodes.iter() {
++                    for v in node.state.iter() {
++                        n[0] += u32::from(v.has_opaque_lazy());
++                        n[1] += u32::from(crate::par::wire::value_holds_filter(v));
++                        n[2] += u32::from(v.needs_fingerprint_norm());
++                    }
++                }
++                eprintln!("SAVE depth={depth} states={} opaque={} filter={} unnormalized={}", self.nodes.len(), n[0], n[1], n[2]);
++            }
+             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
+ 
+             let use_par = par_eligible && level.len() >= par::PAR_THRESHOLD;
+diff --git a/crates/interp/src/config.rs b/crates/interp/src/config.rs
+index 98398129f..b6c6216ae 100644
+--- a/crates/interp/src/config.rs
++++ b/crates/interp/src/config.rs
+@@ -46,7 +46,7 @@ impl AdmittedStack {
+     /// The stack a run under `limit` gets, once the gate admits it
+     pub(crate) fn admit(limit: MemoryLimit) -> Result<Self, Stop> {
+         let bytes = crate::eval::stack_for(limit.address_space);
+-        let gate = Gate::new(limit);
++        let gate = Gate::new(MemoryLimit { resident_growth: limit.resident_growth.map(|r| r.max(1 << 30)), ..limit });
+         match gate.admit(bytes as u64, || {
+             format!("no room for the interpreter's {} MiB stack", bytes >> 20)
+         }) {
+diff --git a/crates/interp/src/par.rs b/crates/interp/src/par.rs
+index 826d670a1..978aaffe6 100644
+--- a/crates/interp/src/par.rs
++++ b/crates/interp/src/par.rs
+@@ -21,7 +21,7 @@ mod board;
+ mod crew;
+ mod pool;
+ mod results;
+-mod wire;
++pub(crate) mod wire;
+ mod worker;
+ 
+ use std::time::Duration;
 diff --git a/src/tier0.rs b/src/tier0.rs
-index 030e17a..e5cb42d 100644
+index 030e17a89..e5cb42d24 100644
 --- a/src/tier0.rs
 +++ b/src/tier0.rs
 @@ -168,7 +168,10 @@ fn memory_limit(share: (u64, u64)) -> MemoryLimit {
