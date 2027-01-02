@@ -260,13 +260,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let initial = if batch {
             let mut all = dfid::Batch::default();
             m.enter_stage(crate::eval::Stage::Ordered);
-            let built = enumerate_init(
-                m,
-                init,
-                &mut next,
-                &mut Sink::Batch(&mut |vars, act| all.collect(m, vars, act)),
-                None,
-            );
+            let mut collect = |vars: &[Option<Value>], act: &_| all.collect(m, vars, act);
+            let mut sink = Sink::Batch(&mut collect);
+            let built = m.output.regenerated.of_init(self.graph.is_some(), || {
+                enumerate_init(m, init, &mut next, &mut sink, None)
+            });
             m.enter_stage(crate::eval::Stage::Search);
             if let Err(f) = generation_result(built)? {
                 return self.failed_generation(f.fault, &mut level).map(T::from);
@@ -277,6 +275,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         } else {
             None
         };
+        let reports = self.graph.is_some();
         let res = {
             let this = &mut *self;
             let (found, level, unprintable, live_init_err) =
@@ -376,7 +375,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     .as_mut()
                     .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
                 m.enter_stage(crate::eval::Stage::Ordered);
-                let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+                let out = m.output.regenerated.of_init(reports, || {
+                    enumerate_init(m, init, &mut next, &mut sink, fork)
+                });
                 m.enter_stage(crate::eval::Stage::Search);
                 out
             }

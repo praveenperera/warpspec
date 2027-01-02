@@ -8,6 +8,7 @@ use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::claim;
 use warpspec_abi::wire::graph::GraphLog;
 
+use crate::action::init_may_reject;
 use crate::diag::LiveSteps;
 use crate::error::{Fault, R};
 use crate::eval::{Deferral, Machine, St};
@@ -298,6 +299,9 @@ impl GraphEvidence {
         check(logged.matches(totals, stopped), || {
             WitnessMismatch::GraphTotalsMismatch { logged, totals }
         })?;
+        if m.prog.coverage && init_may_reject(m.prog, started.init) {
+            steps::rejected(m, started.init)?;
+        }
         if let Some(plan) = plan.filter(|_| m.prog.coverage) {
             let decode = &decode;
             steps::count(
@@ -308,7 +312,7 @@ impl GraphEvidence {
                 last,
             )?;
         }
-        *self = Self::Written(graph.finish(m.prog, (initial, logged.roots))?);
+        *self = Self::Written(graph.finish(m.prog, initial)?);
         Ok(())
     }
 

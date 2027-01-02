@@ -3,7 +3,8 @@
 //! counterexample from fingerprints and replaying an error to place it
 //!
 //! TLC counts in `Tool.getInitStates` and `Tool.getNextStates`, so every call counts whoever
-//! makes it. Init counts each state as it gives it. An action counts its successors once it has
+//! makes it. Init counts each state as it gives it, and beside them each candidate it rejects:
+//! one whose variables all have a value where a conjunct left to take is false. An action counts its successors once it has
 //! built them all, those a CONSTRAINT would prune included, and none where building them raises
 
 use std::cell::{Cell, RefCell};
@@ -19,6 +20,9 @@ use crate::memory::BudgetedVec;
 #[derive(Default)]
 pub(crate) struct Regenerated {
     init: Cell<u64>,
+    rejected: Cell<u64>,
+    /// A walk of Init under way is one TLC makes too, for a run that reports its coverage
+    counts_rejected: Cell<bool>,
     actions: RefCell<HashMap<Rc<str>, Again>>,
 }
 
@@ -34,6 +38,22 @@ impl Regenerated {
     /// Init gave one more state again
     pub(crate) fn initial(&self) {
         self.init.set(self.init.get().saturating_add(1));
+    }
+
+    /// Makes a walk of Init TLC makes too, its first one included, counting what it rejects
+    /// where the run `reports` its coverage
+    pub(crate) fn of_init<T>(&self, reports: bool, walk: impl FnOnce() -> T) -> T {
+        let was = self.counts_rejected.replace(reports);
+        let out = walk();
+        self.counts_rejected.set(was);
+        out
+    }
+
+    /// Init rejected a candidate whose variables all have a value
+    pub(crate) fn reject(&self) {
+        if self.counts_rejected.get() {
+            self.rejected.set(self.rejected.get().saturating_add(1));
+        }
     }
 
     /// The action `name` gave `n` successors again
@@ -59,6 +79,11 @@ impl Regenerated {
     /// How many states Init gave again
     pub(crate) fn init(&self) -> u64 {
         self.init.get()
+    }
+
+    /// How many candidates every walk of Init rejected, the search's own among them
+    pub(crate) fn rejected(&self) -> u64 {
+        self.rejected.get()
     }
 
     pub(crate) fn take_actions(&self) -> HashMap<Rc<str>, Again> {

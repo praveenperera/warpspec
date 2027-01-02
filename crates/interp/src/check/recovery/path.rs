@@ -141,7 +141,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Ok(true)
                 };
                 let mut sink = Sink::new(&mut emit);
-                enumerate_init(m, self.init, &mut buf, &mut sink, None)
+                m.output.regenerated.of_init(true, || {
+                    enumerate_init(m, self.init, &mut buf, &mut sink, None)
+                })
             };
             if let Err(f) = res {
                 return Err(recovered_fault(f.fault));

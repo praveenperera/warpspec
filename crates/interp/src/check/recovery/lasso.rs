@@ -80,7 +80,10 @@ fn walk<'p>(
         m.output.regenerated.initial();
         Ok(true)
     };
-    enumerate_init(m, init, &mut buf, &mut Sink::new(&mut emit), None)
+    let mut sink = Sink::new(&mut emit);
+    m.output
+        .regenerated
+        .of_init(true, || enumerate_init(m, init, &mut buf, &mut sink, None))
         .map_err(|f| recovered_fault(f.fault))?;
     let actions = m
         .next_actions()

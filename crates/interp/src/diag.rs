@@ -139,7 +139,11 @@ pub struct ActionCoverage {
     pub name: String,
     /// Where the spec writes that definition, when its text shows it
     pub location: Option<String>,
+    /// The distinct states an action found. For Init, every state it gave, one met before or
+    /// pruned by a CONSTRAINT included
     pub distinct: u64,
+    /// The states an action generated. For Init, `distinct` with the candidates it rejected once
+    /// every variable had its value
     pub generated: u64,
 }
 
@@ -165,13 +169,12 @@ pub struct CoverageReport {
 impl CoverageReport {
     /// Adds the states TLC generates again outside its search
     pub(crate) fn add(&mut self, again: &Regenerated) {
-        let init = again.init();
+        let (init, rejected) = (again.init(), again.rejected());
         let again = again.take_actions();
         for (i, row) in self.actions.iter_mut().enumerate() {
             if i == 0 {
-                // TLC counts a state of Init alike whether it has met it or not
-                row.generated = row.generated.saturating_add(init);
                 row.distinct = row.distinct.saturating_add(init);
+                row.generated = row.distinct.saturating_add(rejected);
             } else if let Some(more) = again.get(row.action.as_str()) {
                 row.generated = row.generated.saturating_add(more.generated);
                 row.distinct = row.distinct.saturating_add(more.distinct);
@@ -182,7 +185,8 @@ impl CoverageReport {
 
 /// Tracks `--coverage` counts during tier-0 BFS.
 struct CoverageTracker {
-    init: Option<(u64, u64)>,
+    /// How many states Init gave, where it ended
+    init: Option<u64>,
     /// Each action's name with the states it generated and those that were new
     actions: Vec<(String, u64, u64)>,
     /// What each state's own expansion generated, where TLC may expand it again
@@ -234,18 +238,18 @@ impl CoverageTracker {
         self.pruned += u64::from(to == Target::Pruned);
     }
 
-    /// `init` are the states Init generated and the distinct ones, for a search it stopped
-    fn finish(self, prog: &Program, init: (u64, u64)) -> CoverageReport {
+    /// `init` is how many states Init gave, for a search it stopped
+    fn finish(self, prog: &Program, init: u64) -> CoverageReport {
         let site = |name: &str| prog.sites.as_ref()?.action(name);
-        let (generated, distinct) = self.init.unwrap_or(init);
+        let given = self.init.unwrap_or(init);
         let init = prog.sites.as_ref().and_then(|s| s.init.as_deref());
         let name = init.unwrap_or("Init");
         let mut rows = vec![ActionCoverage {
             action: "Init".into(),
             name: name.into(),
             location: site(name).map(|s| s.head.location()),
-            generated,
-            distinct,
+            generated: given,
+            distinct: given,
         }];
         let mut actions: Vec<_> = self
             .actions
@@ -428,16 +432,16 @@ impl Graph {
         states: impl ExactSizeIterator<Item = &'s [Value]>,
     ) -> R<()> {
         if let Some(c) = &mut self.cov {
-            c.init = Some((generated, states.len() as u64));
+            c.init = Some(generated);
         }
         self.roots(m, states)
     }
 
-    /// An error stopped Init once it had `generated` as many states and kept `distinct`, before
-    /// TLC runs it again, whose totals the search closes with
-    pub(crate) fn init_stopped(&mut self, generated: u64, distinct: u64) {
+    /// An error stopped Init once it had `generated` as many states, before TLC runs it again,
+    /// whose totals the search closes with
+    pub(crate) fn init_stopped(&mut self, generated: u64) {
         if let Some(c) = &mut self.cov {
-            c.init = Some((generated, distinct));
+            c.init = Some(generated);
         }
     }
 
@@ -592,7 +596,7 @@ impl Graph {
     pub(crate) fn finish(
         self,
         prog: &Program,
-        init: (u64, u64),
+        init: u64,
     ) -> R<(Option<CoverageReport>, Option<DumpReport>)> {
         let dump = self.dump.map(DumpWriter::finish).transpose()?;
         Ok((self.cov.map(|c| c.finish(prog, init)), dump))
@@ -641,7 +645,7 @@ impl Graph {
                 Unread::Reader(fault) => fault,
             })?;
         if let Some(c) = &mut self.cov {
-            c.init = Some((initial, totals.roots));
+            c.init = Some(initial);
             for ([new, seen, pruned], action) in counts.into_iter().zip(actions) {
                 let row = c.row(&action.act.name);
                 row.1 += new + seen + pruned;

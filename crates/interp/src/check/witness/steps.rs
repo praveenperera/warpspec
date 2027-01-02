@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::wire::graph::{Entry, GraphLog, InvalidGraph, Unread};
 
-use crate::action::{Sink, Succ, action_states};
+use crate::action::{Sink, Succ, action_states, enumerate_init};
 use crate::check::Permutations;
 use crate::check::judge::{Checks, InModel};
 use crate::early::Known;
@@ -16,6 +16,7 @@ use crate::list::List;
 use crate::live::{NumberedWalk, Plan, Regenerated, RowEnd};
 use crate::regenerated::ActionRows;
 use crate::value::Value;
+use warpspec_sema::hir::Expr;
 
 /// What TLC's liveness step met on the last state a claimed search expanded
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +115,23 @@ pub(super) fn count<'p>(
             steps.close(perms, logged, last)
         })
     })
+}
+
+/// Counts the candidates Init rejects, which a claimed search leaves out of its totals
+pub(super) fn rejected<'p>(m: &Machine<'p>, init: &'p Expr) -> R<()> {
+    let mut next = vec![None; m.prog.hir.vars.len()];
+    let mut emit = |_: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+        m.budget().tick()?;
+        Ok(true)
+    };
+    let mut sink = Sink::new(&mut emit);
+    let walk = || enumerate_init(m, init, &mut next, &mut sink, None);
+    m.unobserved(|| {
+        m.in_stage(Stage::Init, || {
+            m.with_levels(0, None, || m.output.regenerated.of_init(true, walk))
+        })
+    })
+    .map_err(|f| f.fault)
 }
 
 /// Where the reader stands in a state's expansion

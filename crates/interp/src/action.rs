@@ -10,6 +10,7 @@
 pub(crate) mod split;
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -607,6 +608,51 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
     }
 }
 
+/// Whether Init may reject a candidate whose variables all have a value, or cannot be told not
+/// to without walking it: it takes a conjunct after the last variable got its value
+pub(crate) fn init_may_reject(prog: &crate::load::Program, init: &Expr) -> bool {
+    let mut bound = BTreeSet::new();
+    binds(prog, init, &mut bound, 64).is_none()
+}
+
+/// Adds the variables `e` gives a value to `bound`, or None where it may be taken with all of
+/// them bound already or is of a form that is not followed
+fn binds(
+    prog: &crate::load::Program,
+    e: &Expr,
+    bound: &mut BTreeSet<u32>,
+    depth: u32,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    if bound.len() >= prog.hir.vars.len() {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::And(xs) => xs.iter().try_for_each(|x| binds(prog, x, bound, depth)),
+        ExprKind::Or(xs) => {
+            let (first, rest) = xs.split_first()?;
+            let before = bound.clone();
+            binds(prog, first, bound, depth)?;
+            rest.iter().try_for_each(|x| {
+                let mut other = before.clone();
+                binds(prog, x, &mut other, depth)?;
+                (other == *bound).then_some(())
+            })
+        }
+        ExprKind::Quant(false, _, body) | ExprKind::Label(body) => binds(prog, body, bound, depth),
+        ExprKind::Call(id, _) => binds(prog, &prog.hir.ops[*id].body, bound, depth),
+        ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) => match &lhs.kind {
+            ExprKind::Var(v) => {
+                bound.insert(v.slot());
+                Some(())
+            }
+            _ => None,
+        },
+        ExprKind::Neq(..) | ExprKind::NotIn(..) | ExprKind::Not(..) => Some(()),
+        _ => None,
+    }
+}
+
 /// The witnesses of ENABLED `a` in state `s`, in TLC's order: each way the action completes,
 /// given to `found` as far as it assigned the successor, until `found` returns false. In Init
 /// `s` is the initial state as far as Init has assigned it, which TLC's `enabled` reads as
@@ -1013,10 +1059,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return Err(Fault::eval(message));
         }
         if value.as_bool()? {
-            self.proceed(k, act)
-        } else {
-            Ok(true)
+            return self.proceed(k, act);
         }
+        if self.walk == Walk::Init
+            && self.walk.entry(self.next, Option::is_some) == Entry::BoundInit
+        {
+            self.m.output.regenerated.reject();
+        }
+        Ok(true)
     }
 
     /// Decides the instance `x` of a `\A` where that takes a guard alone, so a quantifier over

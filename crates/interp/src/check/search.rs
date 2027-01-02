@@ -344,9 +344,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         ));
     }
     let (cov_report, dump_report) = match s.graph.take() {
-        Some(graph) => graph
-            .finish(prog, (s.stats.generated, s.stats.distinct))
-            .map_err(stop)?,
+        Some(graph) => graph.finish(prog, s.stats.generated).map_err(stop)?,
         None => (None, None),
     };
     // the temporal properties are checked once the search found every state, and nothing
