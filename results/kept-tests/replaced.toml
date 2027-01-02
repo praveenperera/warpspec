@@ -4158,9 +4158,15 @@ reason = "Each case named here stopped every forced compiled search before, whic
 
 [[replaced]]
 test = "warpspec/soundness_audit::lazy_apply::conversion_belongs_to_the_run_not_the_worker"
-change = { weakened = "4189ebeae304a386e498746b2ff02b736ee8684aded4002c1de9ead3e9f9e81a" }
+change = { weakened = "218eb692f91b7d98cd6549d5bbf4ff688427949073697889370ba4ee417e3fbe" }
 protected_by = ["warpspec/soundness_audit::lazy_apply::conversion_belongs_to_the_run_not_the_worker"]
 reason = "Each case named here stopped every forced compiled search before, which a shared helper asserted. The case now names the reason itself, and the interpreter and the default check must give the same answer as before"
+
+[[replaced]]
+test = "warpspec/soundness_audit::lazy_apply::print_copies_functions_in_tuples_and_records_but_shares_set_members"
+change = { weakened = "a82cbbca527fa6f76d251b22b8927b3e391669639da74eb3ed6e96e4eb7682e2" }
+protected_by = ["warpspec/soundness_audit::lazy_apply::print_copies_functions_in_tuples_and_records_but_shares_set_members"]
+reason = "Every forced compiled search stopped in this test before, which a shared helper asserted. Now the printed functions must be answered by all of them, and only the two cases whose key test fails stop, with the reason and startup's prints named"
 
 [[replaced]]
 test = "warpspec/soundness_audit::lazy_apply::conversion_changes_the_domain_test_and_lookup_key"

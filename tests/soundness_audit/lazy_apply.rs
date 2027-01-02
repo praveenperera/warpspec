@@ -15,8 +15,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Answer, Decline, Refusals, assert_answer, assert_declined, check_all_modes_declined,
-    forces_compiled,
+    Answer, Decline, Refusals, assert_answer, assert_declined, assert_declined_after,
+    check_all_modes_declined, forces_compiled,
 };
 use crate::harness::{counts, json, run};
 use crate::support::{
@@ -41,6 +41,25 @@ fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, 
             assert_declined(at, code, v, why);
         } else {
             assert_answer(at, code, v, &want);
+        }
+    });
+}
+
+/// Checks the interpreter and the default engine give `want`, and hands each run of a compiled
+/// search to `compiled`
+fn check_compiled_to(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    want: &Answer,
+    compiled: impl Fn(&str, Option<i32>, &Value),
+) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
+        if crate::gen_error_class::forced_run(at) {
+            compiled(at, code, v);
+        } else {
+            assert_answer(at, code, v, want);
         }
     });
 }
@@ -881,7 +900,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 5 /\ x' = x + 1",
             1,
             (6, 6, 6),
-            UNBUILT,
+            Some(UNBUILT),
         ),
         (
             "Parallel",
@@ -891,7 +910,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 400 /\ x' = x + 100",
             101,
             (499, 499, 5),
-            UNBUILT,
+            Some(UNBUILT),
         ),
         (
             "Long",
@@ -901,7 +920,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 20000 /\ x' = x + 5000",
             5001,
             (24999, 24999, 5),
-            Decline::Generation("an interval of 5000 is too large"),
+            None,
         ),
         (
             "Boxed",
@@ -911,7 +930,7 @@ fn conversion_belongs_to_the_run_not_the_worker() {
             r"x < 400 /\ x' = x + 100",
             101,
             (499, 499, 5),
-            OPAQUE,
+            Some(OPAQUE),
         ),
     ] {
         let inv = format!(
@@ -919,7 +938,23 @@ fn conversion_belongs_to_the_run_not_the_worker() {
         );
         let tla = shared_model(name, defs, init, next, &inv);
         let want = Answer::passed(totals);
-        check_conversion(dir.path(), name, &tla, SHARED_CFG, why, want);
+        check_compiled_to(
+            dir.path(),
+            name,
+            &tla,
+            SHARED_CFG,
+            &want,
+            |at, code, v| match why {
+                Some(why) => assert_declined(at, code, v, why),
+                // the compiled search stops at the initial states before it meets the function
+                None => {
+                    let message = "an interval of 5000 is too large";
+                    let limit = json!({"kind": "capacity", "message": message, "hint": null});
+                    assert_eq!((code, &v["error"]), (Some(1), &limit), "{at}: {v}");
+                    assert!(v["stats"].is_null(), "{at}: {v}");
+                }
+            },
+        );
         let (spec, cfg) = write_spec(dir.path(), name, &tla, SHARED_CFG);
         for workers in ["1", "2", "4"] {
             let flags = ["--threads".into(), workers.into()];
@@ -1180,7 +1215,17 @@ fn print_copies_functions_in_tuples_and_records_but_shares_set_members() {
         let tla = shared_model(name, &format!("{POWER}\n{assume}"), "x = 0", "x' = 1", inv);
         let prints = [text];
         let want = want.printing(&prints);
-        check_compiled(dir.path(), name, &tla, SHARED_CFG, why, want);
+        check_compiled_to(
+            dir.path(),
+            name,
+            &tla,
+            SHARED_CFG,
+            &want,
+            |at, code, v| match why {
+                Some(why) => assert_declined_after(at, code, v, why, &prints),
+                None => assert_answer(at, code, v, &want),
+            },
+        );
     }
 }
 
