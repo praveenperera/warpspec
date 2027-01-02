@@ -285,6 +285,10 @@ impl<'a> Paths<'_, 'a> {
             return false;
         }
         match &e.kind {
+            // TLC builds no function of the state a composition's first action leads to
+            ExprKind::Var(v) if self.st.mode.action() && self.spec.intermediate.is_some() => {
+                self.spec.facts.forms.built_functions(*v)
+            }
             // permutation comparisons can stop before reaching a field omitted by VIEW
             ExprKind::Var(v) if self.st.mode.action() => {
                 if let Some(view) = &self.spec.input.plan.view

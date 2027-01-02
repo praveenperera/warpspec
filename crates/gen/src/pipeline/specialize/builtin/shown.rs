@@ -390,6 +390,8 @@ impl<'a> Spec<'a> {
     /// a value startup computed
     fn normalized(&self, e: &Expr, st: &St<'a>) -> bool {
         match &e.kind {
+            // the state a composition's first action leads to is never stored
+            ExprKind::Var(_) if self.intermediate.is_some() => false,
             ExprKind::Var(_) => match st.mode {
                 Mode::Next | Mode::State | Mode::View | Mode::Atom | Mode::Edge => true,
                 Mode::Init

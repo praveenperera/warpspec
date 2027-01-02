@@ -64,20 +64,18 @@ fn choose(mut alts: Vec<Action>) -> Action {
     }
 }
 
-/// A replay must have a finite, statically bounded number of intermediate
-/// paths. Count alternatives even when they yield the same assignment.
-fn intermediate_bound(action: &Action) -> Option<usize> {
+/// How many copies of the right action a composition writes: one for each path of the left one,
+/// even where two give the same assignment. The body of a loop is written once
+fn written_paths(action: &Action) -> Option<usize> {
     match action {
         Action::Disabled | Action::Found | Action::Generate(_) => Some(1),
         Action::Raise(_) => Some(0),
-        Action::Do(_, next) => intermediate_bound(next),
-        Action::If { then, els, .. } => {
-            Some(intermediate_bound(then)?.max(intermediate_bound(els)?))
-        }
+        Action::Do(_, next) => written_paths(next),
+        Action::If { then, els, .. } => Some(written_paths(then)?.max(written_paths(els)?)),
         Action::Choose(alts) => alts
             .iter()
-            .try_fold(0usize, |n, a| n.checked_add(intermediate_bound(a)?)),
-        Action::ForEach { .. } => None,
+            .try_fold(0usize, |n, a| n.checked_add(written_paths(a)?)),
+        Action::ForEach { body, .. } => written_paths(body),
     }
 }
 
@@ -561,9 +559,6 @@ impl<'a> Spec<'a> {
                 key,
                 body,
             } => {
-                if self.intermediate.is_some() {
-                    return unsupported("a kept function action on an intermediate state");
-                }
                 self.kept_once(body, &st)?;
                 let entry = self.kept_entry((op, owner), key, body, env, &st, id)?;
                 let at = st.clone();
@@ -711,9 +706,6 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         let id = Some(e.id());
-        if self.intermediate.is_some() {
-            return unsupported("a function action on an intermediate state");
-        }
         let built = self.constructor(f, env);
         let target = entry.function_target();
         let whole = match &built {
@@ -1031,9 +1023,13 @@ impl<'a> Spec<'a> {
         let mut paths = Vec::new();
         let preflight = self.trial(|s| {
             let collect = left(s, Cont::Collect)?;
-            let bound = intermediate_bound(&collect);
+            let bound = written_paths(&collect);
             if bound.is_none_or(|n| n > MAX_UNROLL) {
-                return too_large("an action's intermediate states", bound, Some(a.id()));
+                return too_large(
+                    "the paths of a composition's first action",
+                    bound,
+                    Some(a.id()),
+                );
             }
             let ordered = action_raises(&collect) || s.b.last_effect() != from;
             Ok(ordered && !one_path(&collect))
@@ -1390,9 +1386,6 @@ impl<'a> Spec<'a> {
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
-            if self.intermediate.is_some() {
-                return unsupported("a dynamic universal on an intermediate state");
-            }
             if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
                 && !bind.tuple
                 && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
