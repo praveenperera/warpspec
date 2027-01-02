@@ -27,6 +27,8 @@ Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a
 - An `ENABLED` read in a state where an instance variable is already assigned (between composed actions, or under a prime) is refused with a typed reason, as in v0.4.0. It has a test, supported neighbors and documentation.
 - `crates/gen/tests/pipeline_actions.rs` asserted that a captured operator is declined. It now asserts that it compiles, and the decline is asserted for a scope past the capture limit.
 - `property_instances::a_parameterized_call_under_substitution_stays_temporal` expected `jit` and `rustc` to refuse. Both now give TLC's violation (exit 12, 7/7/7, same trace), and the test requires it.
+- `tests/tier0.rs` expected forced `jit` to refuse `SkipParam` (`Check(0)` with `Check(k) == [](x # k)`), which v0.4.0's JIT answered. It now gives TLC's violation, and the test requires it.
+- `operator_scope::unchanged_enabled_tuple_order_and_indirections_match_tlc` already failed on the parent: its helper panicked on an `ErrorTrace` before checking the interpreter. The helper now checks it.
 - The two TLC soundness bugs are also registered in `xtask/src/verify/expected.rs`, which a test holds equal to the documentation.
 - `xtask/src/sentinel.rs` needed a closure type to compile its tests on this toolchain.
 - `corpus/examples` was fetched at the commit the brief names, into the ignored folder.
