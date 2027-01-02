@@ -13821,6 +13821,10 @@ fn zero_rustc_backends_cache_their_model() {
     let text = stdout(&human);
     assert_eq!(human.status.code(), Some(0), "{text}");
     assert!(
+        text.contains("on the CPU (2 threads) with the Cranelift JIT"),
+        "{text}"
+    );
+    assert!(
         text.contains("No error has been found.\n6 states generated, 6 distinct states found"),
         "{text}"
     );

@@ -2,7 +2,7 @@
 //!
 //! A [`StopCause`] holds the evidence its reason allows and no other, so a stop has nowhere to put
 //! a verdict, totals or an answer's trace
-use super::render::Unread;
+use super::render::{Unread, text::heading};
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
 use crate::runner::rustc::NoCargo;
@@ -96,6 +96,7 @@ impl Output {
                 Some(_) => "",
                 None => " and nothing was cached",
             };
+            heading(&self, None);
             println!("Compiled the model; no search ran{kept} (--build-only).");
         }
         ExitCode::SUCCESS

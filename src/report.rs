@@ -14,6 +14,7 @@ pub(crate) use fallback::{
     CompiledCompareSide, Decline, Fallback, FallbackKind, Route, Tier0CompareOutcome,
     Tier0CompareSide,
 };
+mod ran;
 mod render;
 mod simulate;
 mod stop;
@@ -120,10 +121,37 @@ pub(crate) enum CompileDeadline {
     Retry,
 }
 
+/// How a check goes through the states
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchMode {
+    Exhaustive,
+    Dfid,
+    Simulate,
+}
+
+impl SearchMode {
+    /// A JSON report's `mode`
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exhaustive => "exhaustive",
+            Self::Dfid => "dfid",
+            Self::Simulate => "simulate",
+        }
+    }
+
+    /// What a text report says the check was doing
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Exhaustive | Self::Dfid => "checking",
+            Self::Simulate => "simulating",
+        }
+    }
+}
+
 struct Invocation {
     spec: String,
     cfg: String,
-    mode: &'static str,
+    mode: SearchMode,
     workers: u32,
     requested: String,
     started: Instant,
@@ -530,9 +558,9 @@ impl Output {
             crate::request::Output::Text { quiet } => (false, quiet),
         };
         let mode = match r.mode {
-            Mode::Bfs | Mode::Continue => "exhaustive",
-            Mode::Dfid(_) => "dfid",
-            Mode::Walk(_) => "simulate",
+            Mode::Bfs | Mode::Continue => SearchMode::Exhaustive,
+            Mode::Dfid(_) => SearchMode::Dfid,
+            Mode::Walk(_) => SearchMode::Simulate,
         };
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",

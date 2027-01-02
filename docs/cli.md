@@ -219,6 +219,8 @@ For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one beha
 
 When `cache` is present and not null, `cache.hit` tells you whether the check reused compiled code. `cache.inputs_hit` is always false, even when the check skipped startup.
 
+The text report's first line names the spec, the cfg and where the check ran, such as `warpspec 0.5.0: checking Spec.tla with Spec.cfg on the CPU (8 threads) with the Cranelift JIT`. A check that stops without an answer has no such line.
+
 A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue, the rate and the engine that searches: `[interpreter]`, `[Cranelift JIT]` or `[rustc runner]`. The clock starts at the search's first count, so it leaves out compiling the model. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports. A GPU search reports its counts only when it ends.
 
 With `--simulate` or `--generate`, a compiled CPU run reports the behaviors walked and states generated instead. GPU and interpreter walks report counts only when they end.
