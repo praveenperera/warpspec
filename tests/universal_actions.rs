@@ -123,3 +123,48 @@ fn errors_come_in_the_order_of_the_walk() {
     let none = r"y' = y /\ \A i \in S : IF i = 2 THEN x' = 1 ELSE x' > 0";
     answers("Unassigned", none, 75, (3, 3, 1));
 }
+
+/// A variable that only some paths to an equation assigned is tested on those and assigned on
+/// the others
+#[test]
+fn an_equation_assigns_where_no_path_has() {
+    for (name, next, want) in [
+        (
+            "NoMember",
+            r"(\A i \in S \ S : x' = 1) /\ x' = 2 /\ y' = y",
+            (6, 9, 2),
+        ),
+        (
+            "NoInterval",
+            r"(\A i \in 3..x : x' = 1) /\ x' = 2 /\ y' = y",
+            (6, 9, 2),
+        ),
+        (
+            "OneArm",
+            r"(IF 3 \in S THEN x' = 1 ELSE TRUE) /\ x' = 2 /\ y' = y",
+            (5, 7, 2),
+        ),
+        (
+            "Implied",
+            r"(3 \in S => x' = 1) /\ x' \in {1, 7} /\ y' = y",
+            (8, 17, 2),
+        ),
+        (
+            "OneBranch",
+            r"(x' = 1 \/ 2 \notin S) /\ x' = 5 - y /\ y' = y",
+            (4, 5, 2),
+        ),
+        (
+            "ReadOnce",
+            r"(x' = 1 \/ 2 \notin S) /\ x' = 5 /\ y' = x'",
+            (4, 5, 2),
+        ),
+        (
+            "Kept",
+            r"(x' = 1 \/ 2 \notin S) /\ y' = y /\ UNCHANGED x",
+            (3, 4, 1),
+        ),
+    ] {
+        answers(name, next, 0, want);
+    }
+}

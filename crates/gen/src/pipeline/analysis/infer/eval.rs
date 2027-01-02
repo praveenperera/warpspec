@@ -71,8 +71,14 @@ impl<'a> Infer<'a, '_> {
                 }
             }
             ExprKind::Var(v) => self.read(*v, cx),
-            ExprKind::Primed(v) => self.var(cx.next, *v),
-            ExprKind::Prime(x) => self.eval(x, Cx { now: cx.next, ..cx }),
+            ExprKind::Primed(v) => self.var(cx.next.vars, *v),
+            ExprKind::Prime(x) => self.eval(
+                x,
+                Cx {
+                    now: cx.next.vars,
+                    ..cx
+                },
+            ),
             ExprKind::Call(op, args) => {
                 if kept(self.input, *op)
                     && let Some(Some(Ok(v))) = self.input.startup.memos.get(op.index())

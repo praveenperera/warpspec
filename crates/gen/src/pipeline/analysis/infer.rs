@@ -58,9 +58,35 @@ struct EnvId(u32);
 struct Cx {
     env: EnvId,
     now: ShapeId,
-    next: ShapeId,
+    next: Next,
     init: bool,
 }
+
+/// What the conjuncts walked so far assigned
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Next {
+    /// The shape of each variable, [`Shapes::BOTTOM`] where no path assigned it
+    vars: ShapeId,
+    /// The variables that some of the paths joined here assigned and others did not. The next
+    /// equation on one tests it on the former and assigns it on the latter
+    open: OpenId,
+}
+
+impl Next {
+    /// The state `vars`, which every path assigned alike
+    fn settled(vars: ShapeId) -> Self {
+        Self {
+            vars,
+            open: NONE_OPEN,
+        }
+    }
+}
+
+/// A set of variables in [`Infer::opens`]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct OpenId(usize);
+
+const NONE_OPEN: OpenId = OpenId(0);
 
 pub(super) struct Infer<'a, 'c> {
     input: &'a CompilerInput<'a>,
@@ -71,7 +97,9 @@ pub(super) struct Infer<'a, 'c> {
     frames: Vec<Frame<'a>>,
     env_ids: HashMap<(EnvId, BinderSite, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
-    acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
+    acted: HashMap<(ExprId, Cx), Option<Next>>,
+    /// Each distinct set of variables left open, in order, with the empty one first
+    opens: Vec<Rc<[VarId]>>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
@@ -105,6 +133,7 @@ pub(super) fn infer<'a>(
         env_ids: HashMap::new(),
         memo: HashMap::new(),
         acted: HashMap::new(),
+        opens: vec![Rc::new([])],
         log: Vec::new(),
         active: HashMap::new(),
         univ: Vec::new(),
@@ -132,7 +161,7 @@ pub(super) fn infer<'a>(
             let read = Cx {
                 env: ROOT,
                 now: states,
-                next: states,
+                next: Next::settled(states),
                 init: false,
             };
             run.eval(view, read)
@@ -180,9 +209,54 @@ impl<'a> Infer<'a, '_> {
         self.state(parts)
     }
 
+    fn is_open(&self, next: Next, v: VarId) -> bool {
+        self.opens[next.open.0].contains(&v)
+    }
+
+    fn open(&mut self, mut vars: Vec<VarId>) -> OpenId {
+        vars.sort_unstable();
+        vars.dedup();
+        let known = self.opens.iter().position(|open| **open == *vars);
+        OpenId(known.unwrap_or_else(|| {
+            self.opens.push(vars.into());
+            self.opens.len() - 1
+        }))
+    }
+
+    /// `next` after every path of it has assigned `v` a value of `shape`
+    fn assigned(&mut self, next: Next, v: VarId, shape: ShapeId) -> Next {
+        let vars = self.set_var(next.vars, v, shape);
+        let open = (self.opens[next.open.0].iter().copied())
+            .filter(|open| *open != v)
+            .collect();
+        Next {
+            vars,
+            open: self.open(open),
+        }
+    }
+
+    /// What the paths of `a` and `b` leave together
+    fn either_next(&mut self, a: Next, b: Next) -> Next {
+        if a == b {
+            return a;
+        }
+        let (xs, ys) = (self.parts(a.vars), self.parts(b.vars));
+        let some = (xs.iter().zip(&ys).enumerate())
+            .filter(|(_, (x, y))| (**x == Shapes::BOTTOM) != (**y == Shapes::BOTTOM))
+            .map(|(at, _)| VarId::from_index(at));
+        let open = (some)
+            .chain(self.opens[a.open.0].iter().copied())
+            .chain(self.opens[b.open.0].iter().copied())
+            .collect();
+        Next {
+            vars: self.join_states(a.vars, b.vars),
+            open: self.open(open),
+        }
+    }
+
     /// The state an assignment writes
     fn read(&self, v: VarId, cx: Cx) -> ShapeId {
-        self.var(if cx.init { cx.next } else { cx.now }, v)
+        self.var(if cx.init { cx.next.vars } else { cx.now }, v)
     }
 }
 

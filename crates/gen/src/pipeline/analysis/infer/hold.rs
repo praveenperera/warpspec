@@ -6,7 +6,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::callgraph::kept;
 use super::super::shape::{Shape, ShapeId, Shapes, Span};
 use super::frames::{BinderSite, Callee, Scoped, Slot};
-use super::{Cx, EnvId, Infer, strip_label};
+use super::{Cx, EnvId, Infer, Next, strip_label};
 
 /// Domain a universally quantified bound ranges over while `assume` walks its body
 #[derive(Clone)]
@@ -259,7 +259,10 @@ impl<'a> Infer<'a, '_> {
                     return Some(cx);
                 }
                 Cx {
-                    next: self.set_var(cx.next, *v, new),
+                    next: Next {
+                        vars: self.set_var(cx.next.vars, *v, new),
+                        ..cx.next
+                    },
                     ..cx
                 }
             }
@@ -330,7 +333,7 @@ impl<'a> Infer<'a, '_> {
         })
     }
 
-    fn is_non_empty(&mut self, set: ShapeId, set_expr: Scoped<'a>, cx: Cx) -> bool {
+    pub(super) fn is_non_empty(&mut self, set: ShapeId, set_expr: Scoped<'a>, cx: Cx) -> bool {
         if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node) {
             return !xs.is_empty();
         }
