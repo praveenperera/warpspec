@@ -84,7 +84,8 @@ AUDIT = (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "audit")),
 ARCHIVES = tuple(Job("release.yml", job) for job in ("build-linux", "upload-assets", "crates-smoke"))
 PROOFS = (Job("kani.yml", "verify"), Job("miri.yml", "miri-core"), Job("miri.yml", "miri-tableau"),
           Job("lean.yml", "verify"))
-FUZZ = Job("fuzztla-nightly.yml", "diff", "fuzz_diff")
+FUZZ_TESTS = Job("fuzztla-nightly.yml", "tlc-tests", "fuzz_diff")
+FUZZ = (FUZZ_TESTS, *(Job("fuzztla-nightly.yml", job) for job in ("random", "random-cases", "adversarial")))
 
 
 def linux(job: Job) -> bool:
@@ -128,7 +129,7 @@ SKIPS = (
     Skip("Kani, Miri and Lean", PROOFS.__contains__,
          "the change touches a path the workflow lists",
          "each proves named crates or models", (Run(Trigger.MASTER_PATHS), Run(Trigger.HAND))),
-    Skip("Generated specs against TLC", FUZZ.__eq__, "never",
+    Skip("Generated specs against TLC", FUZZ.__contains__, "never",
          "it needs Java and TLC, and new specs each night find more than the same ones per change",
          (Run(Trigger.NIGHTLY, Job("nightly-soundness.yml", "fuzz")), Run(Trigger.HAND))),
 )
@@ -166,7 +167,7 @@ def left_out() -> set[Job]:
     audit = {Job("soundness-audit.yml", "shards", j["name"])
              for j in linux_matrix(soundness_only=True)}
     return (ci_jobs(pr_plan(set(), full_batch=True)) - ci_jobs(least) | audit
-            | {*ARCHIVES, *PROOFS, FUZZ})
+            | {*ARCHIVES, *PROOFS, *FUZZ})
 
 
 def read_workflows() -> dict[str, str]:
@@ -202,7 +203,7 @@ def problems(skips: Iterable[Skip], holes: Iterable[Hole], jobs: set[Job],
                 if run.caller and f"uses: ./.github/workflows/{called}\n" not in (
                         job_text(workflows[home], run.caller.job) or ""):
                     yield f"{skip.check}: {home} {run.caller.job} does not call {called}"
-    placed = {Target(CLI, suite) for suite in RELEASE_ONLY_SHARDED} | {Target(XTASK, FUZZ.name)}
+    placed = {Target(CLI, suite) for suite in RELEASE_ONLY_SHARDED} | {Target(XTASK, FUZZ_TESTS.name)}
     placed = placed.union(*(hole.targets for hole in holes))
     for target in sorted(unplanned_targets() ^ placed, key=str):
         yield f"{target.package}/{target.suite}: in no job, row or hole, or in two"
