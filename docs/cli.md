@@ -106,7 +106,7 @@ The automatic CPU backend tries the JIT and can use the interpreter when the mod
 
 When the initial check finds an error or violation before a search backend runs, the JSON report leaves `cpu_backend` null. If the interpreter made that check because the compiler refused the spec, `notes` says `The interpreter checked the initial states alone` and gives the compiler's reason.
 
-When a compiled search stops on a value or construct it cannot handle, the message names the check in the compiled model that stopped it, such as `a sequence longer than its register`. If the model has several that stop the same way, the message lists them as possible causes.
+When a compiled search stops on a value or construct it cannot handle, the message names the check in the compiled model that stopped it, such as `a sequence longer than its register`. If the model has several that stop the same way, the message lists them as possible causes. For a value too large for the state encoding, `error.cause` gives the variable, or the operator that made the value, and the limit, and is null where the model cannot tell which value it was.
 
 TLC orders strings by first use. A compiled search can compare a new string with a string known at startup. If it needs the order of two different strings created after startup, automatic selection uses the interpreter. A forced compiler stops without an answer. This rule also applies to record field names, traces and final checks.
 
