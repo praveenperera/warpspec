@@ -56,7 +56,7 @@ pub(crate) use symmetry::{
 pub(crate) use verdict::CheckRaised;
 pub(crate) use witness::claim::{
     BoundEvidence, ClaimedRow, ClaimedRows, Lookups, MatchedClaim, SearchedEffects, SeenInput,
-    WireReplay,
+    WireReplay, expands_again,
 };
 pub(crate) use witness::cursor::Cursor;
 pub(crate) use witness::words::{StateWords, replay_matches};

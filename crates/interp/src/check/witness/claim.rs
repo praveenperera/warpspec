@@ -276,7 +276,7 @@ pub(crate) fn expands_again(exit: &claim::SearchExit) -> bool {
             | SuccessorCheck::Unclassified { .. } => true,
             SuccessorCheck::Invariant { predicate, .. }
             | SuccessorCheck::ActionProperty { predicate, .. } => match predicate {
-                Predicate::Raised { .. } => true,
+                Predicate::Raised { .. } | Predicate::Unclassified {} => true,
                 Predicate::Violated {} | Predicate::EncodingOverflow { .. } => false,
             },
         },
