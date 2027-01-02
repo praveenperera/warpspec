@@ -106,12 +106,12 @@ use warpspec_syntax::ReadPolicy;
 use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
-use crate::check::Room;
 use crate::check::{
     BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
     StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
     settle_result, stop,
 };
+use crate::check::{Checkpoints, Room};
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
@@ -717,6 +717,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.hir.vars.is_empty()
     }
 
+    /// Whether the search can read the run's settings, as `TLCGet("config")` does, so that it may
+    /// differ with another number of workers
+    pub fn reads_settings(&self) -> bool {
+        self.prog.reads_settings
+    }
+
     /// Whether startup split Next into at least one action
     pub fn has_actions(&self) -> bool {
         !self.m.actions.get().expect("startup split").is_empty()
@@ -823,19 +829,29 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.search_with(|_| {})
     }
 
-    /// [`Self::search`] within `room`, for a search the options bound
+    /// [`Self::search`] within `room`, for a search the options bound, saved by `saves`
+    /// between its levels
     pub fn search_within(
         mut self,
         room: Room,
+        saves: Option<&mut dyn Checkpoints>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         self.limits.room = room;
-        self.search_with(progress)
+        self.searched(saves, progress)
     }
 
     /// [`Self::search`], giving `progress` the counts it has accepted as it goes on
     pub fn search_with(
+        self,
+        progress: impl FnMut(crate::Progress),
+    ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
+        self.searched(None, progress)
+    }
+
+    fn searched(
         mut self,
+        saves: Option<&mut dyn Checkpoints>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
         if let Some(most) = self.limits.room.growth {
@@ -846,9 +862,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         match self.prog.dfid {
             Some(depth) => {
                 self.admit_dfid()?;
-                self.complete(SearchInput::Dfid(depth), progress)
+                self.complete(SearchInput::Dfid(depth), None, progress)
             }
-            None => self.complete(SearchInput::Full, progress),
+            None => self.complete(SearchInput::Full, saves, progress),
         }
     }
 
@@ -875,7 +891,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     pub fn initial_only(
         self,
     ) -> Result<Option<(SearchedRun<'run, C>, VerifiedSearchExit<'run>)>, Stop> {
-        self.until_boundary(SearchInput::InitialOnly, |_| {})
+        self.until_boundary(SearchInput::InitialOnly, None, |_| {})
     }
 
     /// Whether initial invariants can read registers written by startup or Init
@@ -895,15 +911,17 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     fn complete(
         self,
         evidence: SearchInput<BoundEvidence>,
+        saves: Option<&mut dyn Checkpoints>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<(SearchedRun<'run, C>, VerifiedSearchExit<'run>), Stop> {
-        self.until_boundary(evidence, progress)?
+        self.until_boundary(evidence, saves, progress)?
             .ok_or_else(|| Stop::Fault("unexpected Init boundary".into()))
     }
 
     fn until_boundary(
         self,
         evidence: SearchInput<BoundEvidence>,
+        saves: Option<&mut dyn Checkpoints>,
         progress: impl FnMut(crate::Progress),
     ) -> Result<Option<(SearchedRun<'run, C>, VerifiedSearchExit<'run>)>, Stop> {
         let prog = self.prog;
@@ -911,7 +929,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let unused_seen = self.prove_unused::<SeenStates>();
         let finalizing = Finalizers::of(prog).map(Finalizing::new);
         let run = |started, finalizing, input| {
-            TraceRequest { finalizing, input }.run(
+            TraceRequest {
+                finalizing,
+                saves,
+                input,
+            }
+            .run(
                 &self.m,
                 prog,
                 started,
@@ -1215,7 +1238,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         if exit.made_strings == MadeStrings::Some {
             self.prog.check_order().map_err(Stop::Unsupported)?;
         }
-        self.complete(SearchInput::Compiled(exit.evidence), |_| {})
+        self.complete(SearchInput::Compiled(exit.evidence), None, |_| {})
     }
 
     fn decoder(

@@ -3,6 +3,7 @@
 //! CONSTRAINT prunes included, and a level's failures reported once the level is expanded,
 //! a deadlock before a failed invariant before an error computing a successor
 
+mod checkpoint;
 mod dfid;
 mod expand;
 mod failure;
@@ -31,6 +32,7 @@ use crate::value::Cutoff;
 
 pub use crate::memory::{Growth, MemoryLimit};
 pub use crate::value::Cancel;
+pub use checkpoint::{Boundary, Checkpoints, SaveError, Unsaved};
 pub use limits::{Limits, Progress, Room, Slots};
 pub use report::{
     CheckMessages, InitCount, InitialAction, Outdegree, POSSIBLE_REGISTER, PossibleRegisters,
@@ -191,6 +193,7 @@ fn run_with<'a, F: FnMut(Progress)>(
         progress,
         TraceRequest {
             finalizing,
+            saves: None,
             input: SearchInput::Full,
         },
     )?;

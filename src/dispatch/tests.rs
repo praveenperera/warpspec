@@ -877,10 +877,14 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
     let config = spec.with_extension("cfg");
     fs::write(
         &spec,
-        "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nLive == <>(x = 0)\n====\n",
     )
     .unwrap();
-    fs::write(&config, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+    fs::write(
+        &config,
+        "INIT Init\nNEXT Next\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
 
     let cli = crate::request::Cli::try_parse_from([
         "warpspec",

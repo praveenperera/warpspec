@@ -92,6 +92,9 @@ pub enum Stop {
     /// The search found more distinct states than this bound of its [`crate::Room`] admits,
     /// with what it printed before then
     Full(CapacityKind, PrintLog),
+    /// The search stopped between two levels once its [`crate::Checkpoints`] had saved it, with
+    /// what it printed before then
+    Paused(PrintLog),
     /// The search, or a value evaluation builds, would pass the memory its [`MemoryLimit`]
     /// lets it hold, or an allocation for either failed, or the interpreter's thread could not
     /// get its stack
@@ -119,6 +122,7 @@ impl Stop {
                 "Temporal formula is a tautology (its negation is unsatisfiable).".into()
             }
             Stop::Full(bound, _) => bound.as_wire().replace('_', " ").into(),
+            Stop::Paused(_) => "the search is paused".into(),
             Stop::MissingNext => {
                 "The configuration file did not specify the next state predicate.".into()
             }
@@ -135,6 +139,7 @@ impl Stop {
                 warned,
             },
             Stop::Full(bound, _) => Stop::Full(bound, PrintLog::default()),
+            Stop::Paused(_) => Stop::Paused(PrintLog::default()),
             Stop::Limit(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
@@ -158,7 +163,7 @@ pub(crate) fn after_startup(m: &Machine<'_>, e: Stop) -> Stop {
     let prints: Vec<_> = m.output.prints.log().startup().cloned().collect();
     let messages = m.output.messages.borrow();
     if (prints.is_empty() && messages.constant_invariants.is_empty())
-        || matches!(e, Stop::Full(..) | Stop::Startup { .. })
+        || matches!(e, Stop::Full(..) | Stop::Paused(_) | Stop::Startup { .. })
         || matches!(m.authority, crate::capability::Authority::NoEffects(_))
     {
         return e;

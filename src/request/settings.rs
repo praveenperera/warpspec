@@ -143,6 +143,17 @@ pub(crate) enum Note {
     GraphInMemory,
     /// The spec has no variables, so no search saves a checkpoint
     NothingToSave,
+    /// The compiled search could not go on from its checkpoint, so the interpreter starts again
+    Restarted {
+        from: std::path::PathBuf,
+        why: String,
+        /// Whether its first save replaces that checkpoint
+        replaces: bool,
+        /// Whether it saves at all
+        saves: bool,
+    },
+    /// The interpreter's search could not be saved, for this reason
+    Unsaved(warpspec_interp::Unsaved),
 }
 
 impl fmt::Display for Note {
@@ -165,6 +176,31 @@ impl fmt::Display for Note {
             Self::NothingToSave => write!(
                 f,
                 "--checkpoint saved nothing: the spec has no variables, so there is no search"
+            ),
+            Self::Restarted {
+                from,
+                why,
+                replaces,
+                saves,
+            } => {
+                let from = from.display();
+                write!(
+                    f,
+                    "the compiled search cannot go on from the checkpoint in {from}: {why}. The \
+                     interpreter starts again from Init, so what the earlier run printed is \
+                     printed again. "
+                )?;
+                match (replaces, saves) {
+                    (true, _) => write!(f, "Its first save replaces that checkpoint"),
+                    (false, true) => write!(f, "That checkpoint stays as it is"),
+                    (false, false) => {
+                        write!(f, "That checkpoint stays as it is, and this run saves none")
+                    }
+                }
+            }
+            Self::Unsaved(why) => write!(
+                f,
+                "--checkpoint saves this search no further, which goes on: {why}"
             ),
             Self::GraphInMemory => write!(
                 f,

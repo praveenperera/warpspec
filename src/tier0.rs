@@ -333,7 +333,11 @@ impl Found {
             // past a limit of its own, or short of what the interpreter evaluates, the probe
             // knows nothing of TLC's answer, which the compiled pipeline or the check's own
             // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::Full(..) => None,
+            Stop::Limit(_)
+            | Stop::Memory(_)
+            | Stop::Unsupported(_)
+            | Stop::Full(..)
+            | Stop::Paused(_) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
             Stop::Fault(_) => None,
@@ -355,7 +359,7 @@ impl Found {
 fn outrun(why: &ProbeFailure) -> Outrun {
     fn limit(stop: &Stop) -> bool {
         match stop {
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) => true,
+            Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) | Stop::Paused(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
             | Stop::MaybeEval(_)
@@ -935,6 +939,7 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         | Stop::Memory(_)
         | Stop::Unsupported(_)
         | Stop::Full(..)
+        | Stop::Paused(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
         | Stop::Tautology
@@ -952,7 +957,9 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
     match stop {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
-        Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) => Tier0CompareOutcome::Limit,
+        Stop::Limit(_) | Stop::Memory(_) | Stop::Full(..) | Stop::Paused(_) => {
+            Tier0CompareOutcome::Limit
+        }
         Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
@@ -1140,7 +1147,7 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some("cargo is unavailable to build the compiled runner".into()),
             },
-            Ok(Completion::Paused(_)) => Self {
+            Ok(Completion::Paused(..)) => Self {
                 outcome: CompiledCompareOutcome::Paused,
                 answer: None,
                 detail: Some("compiled search paused at a checkpoint".into()),

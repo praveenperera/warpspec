@@ -17,6 +17,7 @@ use crate::memory::BudgetedVec;
 use crate::par::{self, Handoff, Judging, ParPool};
 use crate::value::Value;
 
+use crate::check::checkpoint::Boundary;
 use crate::check::failure::{At, Broken, FailedPart, Failure};
 use crate::check::judge::{Breach, Checks, InModel};
 use crate::check::limits::Progress;
@@ -35,7 +36,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         &mut self,
         progress: &mut dyn FnMut(Progress),
     ) -> R<(Verdict, Option<Trace>)> {
-        self.initial_then(progress, Self::expand_levels)
+        match self.restored()? {
+            Some(level) => self.expand_levels(progress, level, None),
+            None => self.initial_then(progress, Self::expand_levels),
+        }
     }
 
     fn expand_levels(
@@ -50,7 +54,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             return Ok((Verdict::NoNextAction, None));
         }
         let mut buf = vec![None; self.prog.hir.vars.len()];
-        let mut depth = 0;
+        // a search that goes on from a saved one starts past its first level
+        let first = level.first().map_or(1, |&i| self.nodes[i as usize].level);
+        let mut depth = first - 1;
         let mut par_eligible = self.parallel();
         let judging = match self.checks {
             Checks::Temporal => Judging::Temporal,
@@ -70,6 +76,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut closures = SearchClosures::of(m);
         while !level.is_empty() && m.search.queue.get() == crate::eval::Queue::Running {
             depth += 1;
+            if self.boundary(depth, &level)? == Boundary::Pause {
+                self.paused = true;
+                return Err(Fault::unsupported("the search paused"));
+            }
             self.stats.expanded(level.len());
             let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
 

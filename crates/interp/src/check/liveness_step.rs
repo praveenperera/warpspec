@@ -87,6 +87,8 @@ pub(super) fn unreduced_liveness<'p>(
         evidence: Live,
         dfid: None,
         row: None,
+        saving: None,
+        paused: false,
     };
     let deferred = m.defer_as(crate::eval::Deferral::Unreduced);
     let was_distinct = m.search.distinct.replace(None);

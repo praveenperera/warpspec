@@ -107,6 +107,14 @@ impl Outdegree {
         *bucket = bucket.saturating_add(1);
     }
 
+    pub(super) fn of(counts: [u64; 32]) -> Self {
+        Self(counts)
+    }
+
+    pub(super) fn counts(&self) -> &[u64; 32] {
+        &self.0
+    }
+
     /// Rounded mean, minimum, maximum and the bucket at zero-based rank floor(0.95 n)
     pub fn summary(&self) -> Option<(u128, usize, usize, usize)> {
         let min = self.0.iter().position(|&n| n != 0)?;

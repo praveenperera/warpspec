@@ -103,9 +103,9 @@ pub(super) fn paused(
     output: &Output,
     saved: &CheckpointReport,
     code: u8,
-    startup: &[Vec<String>],
+    prints: &[Vec<String>],
 ) -> Value {
-    envelope(output, Kind::Paused(saved), code, startup)
+    envelope(output, Kind::Paused(saved), code, prints)
 }
 
 /// A model compiled into the cache with no search run

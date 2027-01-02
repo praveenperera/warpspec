@@ -20,7 +20,7 @@ use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
-use warpspec_host::{HostExit, Registers, SeenStates};
+use warpspec_host::{HostExit, Registers, SavedBy, SeenStates};
 use warpspec_interp::{
     self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };
@@ -59,6 +59,14 @@ pub(super) fn execute<'a>(
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         return interpret_only(ready, plan.interpreter(), output);
     };
+    // no compiled search goes on from a search the interpreter saved
+    if let Some(from) = &plan.options.storage.checkpoint.recover
+        && SavedBy::read(from) == Some(SavedBy::Interpreter)
+        && policy.may_interpret().is_some()
+    {
+        output.record_fallback(FallbackKind::Routed(Route::Interpreter));
+        return interpret_only(ready, plan.interpreter(), output);
+    }
     // a compiled search hands its whole graph over once it ends, which costs memory for every
     // step, where the interpreter writes each step as it takes it. An option on that memory is
     // for the compiled search, which then goes first
@@ -335,7 +343,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return match exit.checkpoint() {
                 Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
+                    Ok(report::Completion::Paused(saved.clone(), None))
                 }
                 Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
             };

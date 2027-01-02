@@ -317,6 +317,8 @@ pub struct FrozenProgram {
     pub(crate) model_order: Vec<String>,
     /// Whether any search-phase expression reaches `TLCExt!Trace`
     pub(crate) uses_trace: bool,
+    /// Whether any search-phase expression reads the run's settings, its workers among them
+    pub(crate) reads_settings: bool,
     /// Whether `Next` reaches any `Randomization` operator, so each state seeds its RNG from
     /// `(run_seed, state_hash)` for deterministic trace recovery
     pub(crate) uses_random_search: bool,

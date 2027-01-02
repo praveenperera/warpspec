@@ -223,6 +223,26 @@ pub(super) fn checks(
     publish(output, tag, &message, hint, startup, cause)
 }
 
+/// What to do about a search that ran out of room: `hint`, and how to go on from the checkpoint
+/// it leaves as it was
+fn short_of_room(output: &Output) -> Option<String> {
+    let hint = output.hint.as_deref();
+    let kept = (output.saving.as_ref()).and_then(|saving| saving.kept(output.answered_path()));
+    let kept = kept.map(|dir| {
+        let dir = dir.display();
+        format!(
+            "The checkpoint in {dir} stays. Use --recover {dir} with more room to go on from it."
+        )
+    });
+    match (hint, kept) {
+        (Some(hint), Some(kept)) => {
+            let end = if hint.ends_with('.') { "" } else { "." };
+            Some(format!("{hint}{end} {kept}"))
+        }
+        (hint, kept) => kept.or_else(|| hint.map(Into::into)),
+    }
+}
+
 /// How a refusal is tagged and hinted at, by how far the check got and whether the GPU it was
 /// asked to run on refused it
 fn unsupported(output: &Output) -> (StopTag, Option<&str>) {
@@ -251,6 +271,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopCause::Config { fault, warned },
         )
     };
+    let room;
     let mut hint = output.hint.as_deref();
     let (tag, cause) = match stop {
         Stop::Startup {
@@ -297,11 +318,20 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
         Stop::MissingNext => config(ConfigFault::MissingNext),
         Stop::ConfigFile(kind, _) => config(ConfigFault::File(*kind)),
         Stop::Config(e) => config(ConfigFault::Spec(e.fault)),
-        Stop::Full(_, printed) => (
-            StopTag::Kind(StopKind::Capacity),
-            StopCause::FullTable(printed),
-        ),
-        Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), StopCause::Other),
+        Stop::Full(_, printed) => {
+            room = short_of_room(output);
+            hint = room.as_deref();
+            (
+                StopTag::Kind(StopKind::Capacity),
+                StopCause::FullTable(printed),
+            )
+        }
+        // the check that asked for the pause reports the checkpoint in its place
+        Stop::Memory(_) | Stop::Limit(_) | Stop::Paused(_) => {
+            room = short_of_room(output);
+            hint = room.as_deref();
+            (StopTag::Kind(StopKind::Capacity), StopCause::Other)
+        }
     };
     publish(output, tag, &message, hint, startup, cause)
 }

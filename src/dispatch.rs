@@ -54,12 +54,14 @@ mod overflow;
 mod plan;
 pub(crate) mod policy;
 pub(crate) mod room;
+pub(crate) mod saving;
 use attempt::execute;
 use overflow::{InvariantOverflow, invariant_overflow, stats_at};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
 use report::{Fallback, FallbackKind, Route};
+use saving::Saving;
 use warpspec_abi::wire::claim::TrapStage;
 
 pub(crate) fn check(r: Request) -> ExitCode {
@@ -129,6 +131,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         }
     }
     r.options.dfid = plan.depth;
+    output.saving = Saving::of(&plan.storage.checkpoint, &r.options);
     r.options.continue_search = matches!(r.mode, Mode::Continue);
     if r.options.continue_search
         && let Backend::Gpu { cuda } = r.backend

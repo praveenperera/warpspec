@@ -303,6 +303,8 @@ impl Scheduled<'_> {
                 .chain(&fairness)
         };
         let uses_trace = search_roots().any(|e| uses.expr(e).any_of(crate::uses::Uses::TRACE));
+        let reads_settings =
+            search_roots().any(|e| uses.expr(e).any_of(crate::uses::Uses::CONTEXT));
         let reaches = |roots: &mut dyn Iterator<Item = &Expr>, leaf: fn(&BuiltinId) -> bool| {
             roots_reach(
                 &ops,
@@ -341,6 +343,7 @@ impl Scheduled<'_> {
             model_values,
             model_order,
             uses_trace,
+            reads_settings,
             uses_random_search,
             spec_info,
             view_projection,

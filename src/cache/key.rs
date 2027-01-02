@@ -87,6 +87,34 @@ impl Sources {
     }
 }
 
+/// What names the search of the spec `deps` holds under `opts`, which a saved one must share with
+/// the run that goes on from it. The files go by name, so a spec may move. `workers` is how many
+/// the search can see
+pub(crate) fn search_key(deps: &SourceDeps, opts: &Options, workers: Option<u32>) -> Key {
+    let mut hash = Sha256::new();
+    field(&mut hash, b"warpspec-saved-search-v1");
+    field(&mut hash, &deps.root_bytes);
+    field(&mut hash, &deps.cfg_bytes);
+    field(&mut hash, (deps.files.len() as u64).to_le_bytes());
+    for (path, bytes) in &deps.files {
+        let name = path.file_name().unwrap_or_default();
+        field(&mut hash, name.as_encoded_bytes());
+        field(&mut hash, bytes);
+    }
+    field(&mut hash, workers.unwrap_or_default().to_le_bytes());
+    let searched = Options {
+        // `files` holds what these find
+        lib_first: Vec::new(),
+        libs: Vec::new(),
+        // what the run that goes on does once its search ends
+        command_checks: Vec::new(),
+        view_trace: None,
+        ..opts.clone()
+    };
+    feed_source_options(&mut hash, &searched);
+    finish(hash, CODE_BUILD)
+}
+
 /// Lightweight pre-startup cache key hashed from already-read `spec` and `cfg` bytes and
 /// normalized options without invoking `warpspec-syntax` or `warpspec-interp`
 pub(crate) fn pre_startup_key_from_bytes(

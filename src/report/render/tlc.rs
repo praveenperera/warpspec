@@ -1,7 +1,9 @@
 //! TLC's messages, framed under `-tool` and plain otherwise
 //!
 //! This module alone knows TLC's message numbers, classes and frames
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, print, totals};
+use super::{
+    Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, print, saved_in, totals,
+};
 use crate::progress::{Deepening, grouped};
 use crate::report::answer::{ResolutionRaised, Rows, Unresolved};
 use crate::report::stop::{ConfigFault, StopCause, StopNotice};
@@ -17,7 +19,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::stop::StopKind;
-use warpspec_abi::wire::{StopDisposition, StopTag};
+use warpspec_abi::wire::{CheckpointReport, StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
     EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
@@ -706,7 +708,7 @@ impl Render for Tlc<'_> {
     }
 
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
-        let prints = self.0.live().rest_of_stop(transcript);
+        let prints = self.0.live().rest_of(transcript.prints());
         let stop = &transcript.stop;
         match &stop.cause {
             StopCause::Config {
@@ -733,6 +735,22 @@ impl Render for Tlc<'_> {
             | StopCause::Overflow(_)
             | StopCause::FullTable(_) => self.stopped(stop, &prints),
         }
+    }
+
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        let live = self.0.live();
+        let started = live.started();
+        let prints = live.rest_of(prints.iter());
+        if !started {
+            self.preamble();
+            self.start(&[], None);
+        }
+        if let Err(e) = self.0.write_user(&prints) {
+            return self.write_fault(e);
+        }
+        prints.iter().for_each(|p| self.print(p));
+        self.stream().emit(1000, 0, saved_in(saved));
+        self.finish(PAUSED)
     }
 
     fn unread(&self, what: Unread<'_>, message: &str, _startup: &[Vec<String>]) -> ExitCode {

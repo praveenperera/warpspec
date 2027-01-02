@@ -53,6 +53,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use std::hash::{Hash, Hasher};
+
 use warpspec_abi::effect_gate::EffectCount;
 use warpspec_sema::hir::OpId;
 use warpspec_sema::jvm::EnumerableRandom;
@@ -148,7 +150,7 @@ impl std::fmt::Display for CompileDecline {
 
 /// Where a shared unbuilt union sits in the store: a kept value, a root table entry of its own,
 /// or one bound of a kept recursive function's domain
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum CupRoot {
     Memo(usize),
     Entry(usize),
@@ -204,6 +206,100 @@ pub(crate) struct FrozenSemanticStore {
     /// IOUtils' environment or drew a random value, which a fresh evaluator cannot repeat
     /// silently
     had_effects: bool,
+}
+
+impl CupRoot {
+    /// The index of the definition whose value holds the union
+    fn op(self) -> usize {
+        match self {
+            Self::Memo(op) | Self::Entry(op) | Self::RecDom { op, .. } => op,
+        }
+    }
+}
+
+/// A root table entry of a [`Redefined`], a value's bytes in its place
+pub(crate) enum KeptRoot {
+    Definition,
+    Declared,
+    Value(Vec<u8>),
+    Function,
+}
+
+/// What a search left of one definition, by its id's index: each value's bytes, encoded against
+/// every string interned by then
+pub(crate) struct Redefined {
+    pub(crate) op: usize,
+    pub(crate) memo: Option<Vec<u8>>,
+    /// Whether computing the value failed
+    pub(crate) unfolded: bool,
+    pub(crate) root: KeptRoot,
+    pub(crate) rec_dom: Option<Vec<Vec<u8>>>,
+    pub(crate) rec_dom_unfolded: bool,
+}
+
+/// What a search left of definitions otherwise than startup did: most are constants computed
+/// at their first use, which also interned strings and normalized sets
+pub(crate) struct Refolded {
+    pub(crate) definitions: Vec<Redefined>,
+    pub(crate) built_early: bool,
+}
+
+impl Refolded {
+    /// Gives the definitions to `m`, whose startup left them as the search found them
+    pub(crate) fn restore(&self, m: &Machine<'_>, atoms: &[Atom]) -> R<()> {
+        fn fold<T>(value: Option<T>, unfolded: bool) -> Fold<T> {
+            match value {
+                Some(value) => Fold::Folded(value),
+                None if unfolded => Fold::Unfolded,
+                None => Fold::Pending,
+            }
+        }
+        let missing =
+            || Fault::Internal("reading the saved search: a definition is missing".into());
+        let decode = |bytes: &Vec<u8>| -> R<Value> {
+            let v = decode_value(bytes, atoms, &m.prog.interner, m.budget())?;
+            value::clear_inline_sources(&v);
+            Ok(v)
+        };
+        for kept in &self.definitions {
+            let op = m.prog.caches.get(kept.op).ok_or_else(missing)?;
+            let memo = kept.memo.as_ref().map(decode).transpose()?;
+            *op.root.borrow_mut() = match &kept.root {
+                KeptRoot::Definition => RootEntry::Definition,
+                KeptRoot::Function => RootEntry::Function,
+                KeptRoot::Value(bytes) => RootEntry::Value(decode(bytes)?),
+                KeptRoot::Declared => RootEntry::Value(memo.clone().ok_or_else(missing)?),
+            };
+            *op.memo.borrow_mut() = fold(memo, kept.unfolded);
+            let sets = (kept.rec_dom.as_ref())
+                .map(|sets| sets.iter().map(decode).collect::<R<Vec<_>>>())
+                .transpose()?;
+            *op.rec_dom.borrow_mut() = fold(sets, kept.rec_dom_unfolded);
+        }
+        m.lazy.built_early.set(self.built_early);
+        Ok(())
+    }
+}
+
+/// FNV-1a, which hashes the same bytes alike in every process
+struct Digest(u64);
+
+impl Default for Digest {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Digest {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// The form of a cfg value, whose repeated entries the loader keeps apart from a listed set
@@ -459,6 +555,145 @@ impl FrozenSemanticStore {
             built_early: m.lazy.built_early.get(),
             had_effects,
         })
+    }
+
+    /// What tells this store from that of a startup that left anything else, its random
+    /// generators apart
+    pub(crate) fn digest(&self) -> u64 {
+        let mut hash = Digest::default();
+        self.hash_definitions(&mut hash);
+        self.names.hash(&mut hash);
+        for (register, range) in &self.registers {
+            register.hash(&mut hash);
+            self.buf[range.clone()].hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    /// The definitions this store holds otherwise than `start` did, for a machine whose startup
+    /// left `start`. None where the search changed what such a machine cannot be given
+    pub(crate) fn since(&self, start: &Self) -> Option<Refolded> {
+        fn same(a: (&[u8], &[Range<usize>]), b: (&[u8], &[Range<usize>])) -> bool {
+            a.1.len() == b.1.len()
+                && a.1
+                    .iter()
+                    .zip(b.1)
+                    .all(|(x, y)| a.0[x.clone()] == b.0[y.clone()])
+        }
+        let ((buf, was), cups) = ((&self.buf[..], &start.buf[..]), &self.shared_cups);
+        let given = same((buf, &self.cfg), (was, &start.cfg))
+            && self.declared == start.declared
+            && self.made_models == start.made_models
+            && self.rereads_written == start.rereads_written
+            && self.environment_loaded == start.environment_loaded
+            && self.exec_names_sorted == start.exec_names_sorted
+            && cups.len() == start.shared_cups.len()
+            && (cups.iter().zip(&start.shared_cups))
+                .all(|(a, b)| (a.root, &a.hits) == (b.root, &b.hits));
+        if !given {
+            return None;
+        }
+        let copy = |range: &Range<usize>| buf[range.clone()].to_vec();
+        let one = std::slice::from_ref;
+        let mut definitions = Vec::new();
+        for op in 0..self.memos.len() {
+            let memo = match (&self.memos[op], &start.memos[op]) {
+                (Fold::Pending, Fold::Pending)
+                | (Fold::Unfolded, Fold::Unfolded)
+                | (Fold::Withheld, Fold::Withheld) => true,
+                (Fold::Folded(a), Fold::Folded(b)) => same((buf, one(a)), (was, one(b))),
+                (Fold::Pending | Fold::Unfolded | Fold::Withheld | Fold::Folded(_), _) => false,
+            };
+            let root = match (&self.roots[op], &start.roots[op]) {
+                (FrozenRoot::Withheld, FrozenRoot::Withheld)
+                | (FrozenRoot::Definition, FrozenRoot::Definition)
+                | (FrozenRoot::Function, FrozenRoot::Function)
+                | (FrozenRoot::Declared, FrozenRoot::Declared) => true,
+                (FrozenRoot::Value(a), FrozenRoot::Value(b)) => same((buf, one(a)), (was, one(b))),
+                (
+                    FrozenRoot::Withheld
+                    | FrozenRoot::Definition
+                    | FrozenRoot::Function
+                    | FrozenRoot::Declared
+                    | FrozenRoot::Value(_),
+                    _,
+                ) => false,
+            };
+            let rec_dom = match (&self.rec_doms[op], &start.rec_doms[op]) {
+                (Fold::Pending, Fold::Pending)
+                | (Fold::Unfolded, Fold::Unfolded)
+                | (Fold::Withheld, Fold::Withheld) => true,
+                (Fold::Folded(a), Fold::Folded(b)) => same((buf, a), (was, b)),
+                (Fold::Pending | Fold::Unfolded | Fold::Withheld | Fold::Folded(_), _) => false,
+            };
+            if memo && root && rec_dom {
+                continue;
+            }
+            let withheld = matches!(self.memos[op], Fold::Withheld)
+                || matches!(self.roots[op], FrozenRoot::Withheld)
+                || matches!(self.rec_doms[op], Fold::Withheld);
+            if withheld || cups.iter().any(|cup| cup.root.op() == op) {
+                return None;
+            }
+            definitions.push(Redefined {
+                op,
+                memo: self.memos[op].value().map(copy),
+                unfolded: matches!(self.memos[op], Fold::Unfolded),
+                root: match &self.roots[op] {
+                    FrozenRoot::Withheld | FrozenRoot::Definition => KeptRoot::Definition,
+                    FrozenRoot::Declared => KeptRoot::Declared,
+                    FrozenRoot::Value(range) => KeptRoot::Value(copy(range)),
+                    FrozenRoot::Function => KeptRoot::Function,
+                },
+                rec_dom: (self.rec_doms[op].value()).map(|sets| sets.iter().map(copy).collect()),
+                rec_dom_unfolded: matches!(self.rec_doms[op], Fold::Unfolded),
+            });
+        }
+        Some(Refolded {
+            definitions,
+            built_early: self.built_early,
+        })
+    }
+
+    fn hash_definitions(&self, hash: &mut Digest) {
+        let value = |range: &Range<usize>, hash: &mut Digest| self.buf[range.clone()].hash(hash);
+        for range in &self.cfg {
+            value(range, hash);
+        }
+        for memo in &self.memos {
+            std::mem::discriminant(memo).hash(hash);
+            if let Some(range) = memo.value() {
+                value(range, hash);
+            }
+        }
+        for root in &self.roots {
+            std::mem::discriminant(root).hash(hash);
+            match root {
+                FrozenRoot::Value(range) => value(range, hash),
+                FrozenRoot::Withheld
+                | FrozenRoot::Definition
+                | FrozenRoot::Declared
+                | FrozenRoot::Function => {}
+            }
+        }
+        for sets in &self.rec_doms {
+            std::mem::discriminant(sets).hash(hash);
+            for range in sets.value().into_iter().flatten() {
+                value(range, hash);
+            }
+        }
+        for SharedCups { root, hits } in &self.shared_cups {
+            (root, hits).hash(hash);
+        }
+        self.declared.hash(hash);
+        self.made_models.hash(hash);
+        [
+            self.rereads_written,
+            self.environment_loaded,
+            self.exec_names_sorted,
+            self.built_early,
+        ]
+        .hash(hash);
     }
 
     /// Every string startup left interned, by rank, which a thawed machine's interner starts

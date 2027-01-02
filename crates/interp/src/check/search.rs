@@ -21,6 +21,7 @@ use crate::value::Cancel;
 
 use crate::check::Found;
 use crate::check::PrintLog;
+use crate::check::checkpoint::{Checkpoints, Saving};
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
 use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
@@ -82,6 +83,10 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
     /// The counts at the state being checked, until its row settles into `stats`
     pub(super) row: Option<RowCounts>,
+    /// What saves the search between two levels, where its caller asked for that
+    pub(super) saving: Option<Saving<'m>>,
+    /// Whether the search stopped between two levels once it was saved
+    pub(super) paused: bool,
 }
 
 /// What TLC counted when it checks a state a search may go on from, before the whole row that
@@ -103,8 +108,10 @@ pub(crate) enum SearchInput<T> {
 }
 
 /// Trace finalization and raw rows to verify before ALIAS
-pub(crate) struct TraceRequest {
+pub(crate) struct TraceRequest<'s> {
     pub finalizing: Option<Finalizing>,
+    /// What saves a full search, or gives the one it goes on from
+    pub saves: Option<&'s mut dyn Checkpoints>,
     pub input: SearchInput<Box<WireReplay>>,
 }
 
@@ -117,14 +124,14 @@ pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     limits: Limits,
     start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
-    request: TraceRequest,
+    request: TraceRequest<'_>,
 ) -> Result<(Found, Option<Ending>), Stop> {
     request
         .run(m, prog, started, limits, start, progress)?
         .ok_or_else(|| Stop::Fault("full search stopped at Init".into()))
 }
 
-impl TraceRequest {
+impl TraceRequest<'_> {
     pub(crate) fn run<'a, F: FnMut(Progress)>(
         self,
         m: &Machine<'a>,
@@ -134,8 +141,12 @@ impl TraceRequest {
         start: Instant,
         progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     ) -> Result<Option<(Found, Option<Ending>)>, Stop> {
-        let finalizing = self.finalizing;
-        let (dfid, boundary) = match self.input {
+        let TraceRequest {
+            finalizing,
+            saves,
+            input,
+        } = self;
+        let (dfid, boundary) = match input {
             SearchInput::Full => (None, false),
             SearchInput::Dfid(n) => (
                 Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
@@ -148,6 +159,7 @@ impl TraceRequest {
                     evidence: Claimed::new(claim),
                     dfid: None,
                     finalizing,
+                    saves: None,
                     explore: |s: &mut Search<'_, '_, Claimed>,
                               publish: &mut dyn FnMut(Progress)| {
                         s.verify(publish).map(Some)
@@ -174,6 +186,7 @@ impl TraceRequest {
             evidence: Live,
             dfid,
             finalizing,
+            saves,
             explore: |s: &mut Search<'_, '_, Live>, publish: &mut dyn FnMut(Progress)| {
                 if boundary {
                     s.initial_only(publish)
@@ -188,10 +201,11 @@ impl TraceRequest {
 }
 
 /// What one run of the search confirms and how it goes about it
-struct Run<E, X> {
+struct Run<'s, E, X> {
     evidence: E,
     dfid: Option<warpspec_abi::dfid::Traversal<()>>,
     finalizing: Option<Finalizing>,
+    saves: Option<&'s mut dyn Checkpoints>,
     explore: X,
 }
 
@@ -218,6 +232,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     run: Run<
+        '_,
         E,
         impl FnOnce(&mut Search<'_, 'a, E>, &mut dyn FnMut(Progress)) -> R<Option<Explored>>,
     >,
@@ -226,6 +241,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         evidence,
         dfid,
         finalizing,
+        saves,
         explore,
     } = run;
     let Started {
@@ -292,6 +308,8 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         evidence,
         dfid,
         row: None,
+        saving: saves.map(|to| Saving::begin(to, m)),
+        paused: false,
     };
     let workers = if s.parallel() { prog.workers } else { 1 };
     if !E::LIVE {
@@ -310,6 +328,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             return Err(stop(mismatch()));
         }
         return Err(Stop::Full(bound, m.output.prints.take()));
+    }
+    if s.paused {
+        return Err(Stop::Paused(m.output.prints.take()));
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {

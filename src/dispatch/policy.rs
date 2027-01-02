@@ -3,6 +3,7 @@
 //! A [`Policy`] joins the CPU engine asked for with what the options admit. Once an attempt
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
+use super::saving::Opening;
 use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
 use crate::{progress, report, request::Cpu};
 use report::{Completion, Decline, Fallback, FallbackKind};
@@ -13,7 +14,7 @@ use warpspec_gen::pipeline::{
     lower::LowerError,
     types::{GenerationLimit, LimitSource},
 };
-use warpspec_interp::{LiveEffects, ReadyRun, Stop};
+use warpspec_interp::{Checkpoints, LiveEffects, ReadyRun, Stop};
 
 type Outcome = Result<Completion, Stop>;
 
@@ -25,14 +26,26 @@ pub(super) fn interpret(
     fallback: Option<Fallback>,
     output: &mut report::Output,
 ) -> Outcome {
+    let opening = Opening::of(&ready, fallback.as_ref(), output);
     output.start(fallback.map_or(Path::Interpreter, Path::Fallback));
     let mut counts = progress::Interpreter::start(
         output.tlc.as_ref().map(|t| t.framed()),
         output.dfid.is_some(),
     );
     let room = may.room();
-    let searched = ready.search_within(room.limits(), |c| counts.record(&c));
+    let saves = opening.map(|opening| opening.open(&ready, output));
+    let mut saves = saves.transpose()?.flatten();
+    let saving = saves.as_mut().map(|saves| saves as &mut dyn Checkpoints);
+    let searched = ready.search_within(room.limits(), saving, |c| counts.record(&c));
+    // in the reverse of the order they took SIGTERM in
+    let checkpoint = saves.map(|saves| saves.close(output));
     drop(counts);
+    let searched = match (searched, checkpoint.clone()) {
+        (Err(Stop::Paused(prints)), Some(saved)) => {
+            return Ok(Completion::Paused(saved, Some(prints)));
+        }
+        (searched, _) => searched,
+    };
     if let Err(stop) = &searched
         && let Some(hint) = room.hint(stop)
     {
@@ -41,6 +54,7 @@ pub(super) fn interpret(
     let (run, exit) = searched?;
     let evidence = report::SearchEvidence {
         peak_growth: run.peak_growth(),
+        checkpoint,
         ..Default::default()
     };
     Ok(Completion::searched(run.finish(exit)?, evidence))
@@ -127,6 +141,7 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         | Stop::MissingNext
         | Stop::ConstantCheck { .. }
         | Stop::Full(..)
+        | Stop::Paused(_)
         | Stop::Memory(_) => Err(stop),
     }
 }

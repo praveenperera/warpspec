@@ -223,6 +223,7 @@ impl Room {
             Stop::Memory(_) => self.spills_for()?,
             Stop::Full(CapacityKind::FrontierOverflow | CapacityKind::CandidateOverflow, _)
             | Stop::Limit(_)
+            | Stop::Paused(_)
             | Stop::MaybeEval(_)
             | Stop::Unsupported(_)
             | Stop::Fault(_)

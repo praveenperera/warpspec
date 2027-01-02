@@ -408,10 +408,14 @@ impl LiveTranscript {
         printed(self.rest(transcript))
     }
 
-    /// The prints of a stop still to show, whose first are the ones startup made
-    pub(crate) fn rest_of_stop<'a>(self, stop: &StopTranscript<'a>) -> Vec<&'a Vec<String>> {
+    /// Which of the `prints` of a check without an answer are still to show. The first are the
+    /// ones startup made
+    pub(crate) fn rest_of<'a>(
+        self,
+        prints: impl Iterator<Item = &'a Vec<String>>,
+    ) -> Vec<&'a Vec<String>> {
         let shown = self.shown.map_or(0, |(_, prints)| prints);
-        stop.prints().skip(shown).collect()
+        prints.skip(shown).collect()
     }
 }
 

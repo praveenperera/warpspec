@@ -39,9 +39,9 @@ pub(crate) use results::{
     ActionId, Encoded, InvResult, ParentResult, SendFault, SuccEntry, Successors, WalkEnd,
 };
 pub(crate) use wire::{
-    decode_key_pooled, decode_state, decode_state_pooled, decode_unlike, decode_value,
-    encode_state, encode_value, materialize_wire_state, value_holds_filter, wire_eq_key,
-    wire_eq_state,
+    decode_key_pooled, decode_state, decode_state_pooled, decode_unlike, decode_value, encodable,
+    encode_kept, encode_state, encode_value, materialize_wire_state, value_holds_filter,
+    wire_eq_key, wire_eq_state,
 };
 
 /// Minimum number of parents on a BFS level before spawning the parallel worker pool.

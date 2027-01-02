@@ -53,6 +53,11 @@ impl SearchTotals {
         Ok(())
     }
 
+    /// Goes on counting from `saved`
+    pub(in crate::check) fn restore(&mut self, saved: Stats) {
+        self.0 = saved;
+    }
+
     pub(in crate::check) fn finish_init(&mut self) {
         self.0.init = Some(InitCount {
             generated: self.generated,

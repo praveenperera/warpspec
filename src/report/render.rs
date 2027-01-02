@@ -6,6 +6,7 @@ use super::transcript::{OrderedTranscript, StopTranscript};
 use super::{SearchEvidence, TraceDisplay, answer::Resolved};
 use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{NumeralSite, PostconditionOutcome, Stats, print_text};
 
 pub(super) mod json;
@@ -28,6 +29,9 @@ pub(super) trait Render {
 
     fn stop(&self, stop: &StopTranscript<'_>) -> ExitCode;
 
+    /// A search saved in the checkpoint `saved`, and what the spec `prints` up to there
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode;
+
     /// A part of the spec or cfg past one of TLC's bounds on what it reads
     fn unread(&self, what: Unread<'_>, message: &str, startup: &[Vec<String>]) -> ExitCode;
 }
@@ -39,6 +43,13 @@ pub(super) enum Unread<'a> {
     Numeral { site: NumeralSite, numeral: &'a str },
     /// A set in the cfg with more entries than `-maxSetSize` admits
     CfgSet,
+}
+
+/// The exit code of a search that paused on a checkpoint
+const PAUSED: u8 = 3;
+
+fn saved_in(saved: &CheckpointReport) -> String {
+    format!("Search paused. Checkpoint saved in {}", saved.dir.as_str())
 }
 
 /// TLC's exit code for what it cannot read

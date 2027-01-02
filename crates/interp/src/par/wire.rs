@@ -352,6 +352,22 @@ pub(crate) fn encode_state(
     start..buf.len()
 }
 
+/// Encodes kept state `s`, a variable built alike in its `parent` as that one's
+pub(crate) fn encode_kept(
+    buf: &mut Vec<u8>,
+    parent: Option<&[Value]>,
+    s: &[Value],
+    base_ranked: usize,
+    fresh: &mut bool,
+) {
+    for (at, v) in s.iter().enumerate() {
+        match parent.and_then(|p| p.get(at)) {
+            Some(p) if v.identical(p) => buf.push(TAG_SAME_AS_PARENT),
+            Some(_) | None => encode_value(buf, v, base_ranked, fresh),
+        }
+    }
+}
+
 pub(super) fn encode_key_with_refs(
     buf: &mut Vec<u8>,
     k: &Value,
@@ -1275,7 +1291,7 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
 
 /// Whether a worker can hold `v` exactly as this thread does: it has no filter fingerprinting
 /// marks, no handle bound to one machine, and nothing fingerprinting normalizes
-pub(super) fn encodable(v: &Value) -> bool {
+pub(crate) fn encodable(v: &Value) -> bool {
     !value_holds_filter(v) && !v.has_opaque_lazy() && !v.needs_fingerprint_norm()
 }
 

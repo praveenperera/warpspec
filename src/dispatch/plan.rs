@@ -60,10 +60,8 @@ impl MayInterpret {
 /// Why only a compiled search may answer, which bars the interpreter from the check
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NeedsCompiled {
-    /// A search that saves checkpoints
+    /// A temporal check that saves checkpoints or goes on from one, whose state graph none holds
     Checkpoint,
-    /// A search that goes on from one
-    Recover,
     /// A compact table, a spill budget or a fixed frontier for the interpreter the command names
     Named,
     /// A compact table for a temporal check, whose graph needs the states it drops
@@ -73,8 +71,9 @@ pub(crate) enum NeedsCompiled {
 impl NeedsCompiled {
     pub(super) fn why(self) -> &'static str {
         match self {
-            Self::Checkpoint | Self::Recover => {
-                "checkpoint recovery requires a compiled CPU search"
+            Self::Checkpoint => {
+                "checkpoints save the safety search and no temporal check's state graph; \
+                 --checkpoint and --recover need --skip-liveness"
             }
             Self::Named => {
                 "compact tables, spill budgets and fixed frontiers require a compiled CPU search"
@@ -106,22 +105,11 @@ fn stores(asked: &Asked<'_>) -> Option<StorageOption> {
 
 /// The option that keeps the interpreter from searching whatever the spec
 fn needs_compiled(asked: &Asked<'_>) -> Option<NeedsCompiled> {
-    let Features {
-        checkpoint,
-        recover,
-        ..
-    } = asked.features;
     let named = match asked.backend {
         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu == Cpu::Interp,
         Backend::Gpu { .. } => false,
     };
-    if recover.is_some() {
-        Some(NeedsCompiled::Recover)
-    } else if checkpoint.is_some() {
-        Some(NeedsCompiled::Checkpoint)
-    } else {
-        (named && stores(asked).is_some()).then_some(NeedsCompiled::Named)
-    }
+    (named && stores(asked).is_some()).then_some(NeedsCompiled::Named)
 }
 
 /// Why no effect-free run of the interpreter beside a check can answer in its place
@@ -139,6 +127,8 @@ pub(crate) enum Unprobed {
     /// The command compiles or reports, and searches nothing
     NoSearch,
     Barred(NeedsCompiled),
+    /// A checkpoint to save or to go on from
+    Saved,
     /// An option that would seldom take effect beside a probe that answers first
     Stored,
 }
@@ -161,6 +151,8 @@ impl Unprobed {
             Some(Self::TraceFile)
         } else if let Some(barred) = needs_compiled(asked) {
             Some(Self::Barred(barred))
+        } else if asked.features.checkpoint.is_some() || asked.features.recover.is_some() {
+            Some(Self::Saved)
         } else if stores(asked).is_some() {
             Some(Self::Stored)
         } else if matches!(compile.max_temps, Some(GenerationLimit::Requested(_)))
@@ -185,6 +177,7 @@ impl Unprobed {
             }
             Self::NoSearch => "this command searches nothing",
             Self::Barred(barred) => barred.why(),
+            Self::Saved => "a checkpoint holds one engine's search",
             Self::Stored => "a storage option is for the compiled search",
         }
     }
@@ -340,9 +333,8 @@ impl Plan {
         let graph_budget = self.graph_budget(ready.has_liveness());
         let room = self.room(ready.bounded_by_slots());
         let interpreter = match self.storage.table {
-            // without variables there is no search, so there is nothing to save
-            _ if ready.is_stateless() && self.barred == Some(NeedsCompiled::Checkpoint) => {
-                Ok(MayInterpret { room })
+            _ if self.storage.checkpoint.active() && ready.has_liveness() => {
+                Err(NeedsCompiled::Checkpoint)
             }
             Keys::Compact(_) if ready.has_liveness() => {
                 Err(self.barred.unwrap_or(NeedsCompiled::CompactLiveness))

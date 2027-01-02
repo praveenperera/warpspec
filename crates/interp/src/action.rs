@@ -85,6 +85,11 @@ impl Label {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
+    /// What tells the labels of two actions' steps apart
+    pub fn address(&self) -> *const Called {
+        Rc::as_ptr(&self.0)
+    }
+
     /// The application, `Send(p1, <<0, 1>>)`, when the operator has parameters
     pub fn call(&self) -> Option<String> {
         let args = match self.args.as_ref()? {

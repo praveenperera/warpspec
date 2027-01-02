@@ -304,6 +304,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             action: action(),
             level,
         })?;
+        self.index(id, key, hash)?;
+        Ok(Admitted::New(id))
+    }
+
+    /// Makes kept state `id` findable by its `key`, or by itself where it has none, which
+    /// hashes to `hash`
+    pub(super) fn index(&mut self, id: u32, key: Option<Value>, hash: u64) -> R<()> {
         if let Some(k) = key {
             self.seen.keys.push_within_capacity(k);
         }
@@ -326,7 +333,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             self.m.seen_states.borrow_mut().insert(vals);
             self.m.limits.memory.record_growth(bytes);
         }
-        Ok(Admitted::New(id))
+        Ok(())
     }
 
     /// The bound of the search's [`Room`] that has no place left for `node`, if one has none

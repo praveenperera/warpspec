@@ -19,7 +19,7 @@ mod simulate;
 mod stop;
 mod totals;
 pub(crate) mod transcript;
-use crate::dispatch::{CheckEffects, Path, room::Room};
+use crate::dispatch::{CheckEffects, Path, room::Room, saving::Saving};
 
 use crate::progress::{self, Deepening, Human, Reporter};
 use crate::request::settings::{GraphBudget, Note};
@@ -43,7 +43,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PostconditionHeld, PrintLog, ReadyRun, Stop};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -60,8 +60,9 @@ pub(crate) struct SearchEvidence {
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
-    /// The search was saved here before it ended
-    Paused(CheckpointReport),
+    /// The search was saved here before it ended, once it had printed what the log holds where
+    /// the interpreter searched, startup's prints first
+    Paused(CheckpointReport, Option<PrintLog>),
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
@@ -210,6 +211,8 @@ pub(crate) struct Output {
     pub(crate) graph_budget: Option<GraphBudget>,
     /// How much the storage options let the search keep
     pub(crate) room: Room,
+    /// What the options ask of checkpoints, none where they ask for none
+    pub(crate) saving: Option<Saving>,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -526,6 +529,17 @@ impl Output {
         self.settings.push(note);
     }
 
+    /// Adds `note`, which the user is told at once however the check reports
+    pub(crate) fn announce(&mut self, note: Note) {
+        eprintln!("note: {note}");
+        self.settings.push(note);
+    }
+
+    /// Adds `note`, which the user was told as it came
+    pub(crate) fn noted(&mut self, note: Note) {
+        self.settings.push(note);
+    }
+
     /// Whether the spec has no variables, so the check searches nothing
     fn searches_nothing(&self) -> bool {
         matches!(
@@ -534,7 +548,7 @@ impl Output {
         )
     }
 
-    fn notes_on_stderr(&self) -> bool {
+    pub(crate) fn notes_on_stderr(&self) -> bool {
         // `warpspec tlc` keeps stdout for TLC's messages and is quiet about its own
         !self.json && (!self.quiet || self.tlc.is_some())
     }
@@ -653,6 +667,7 @@ impl Output {
             settings: r.settings.notes.clone(),
             graph_budget: None,
             room: Room::default(),
+            saving: None,
         }
     }
 
@@ -672,13 +687,10 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
+            Ok(Completion::Paused(saved, printed)) => {
+                // the run that goes on prints none of these again
+                let prints = printed.map_or(startup, PrintLog::into_values);
+                self.renderer().paused(&saved, &prints)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
