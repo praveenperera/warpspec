@@ -7,12 +7,17 @@ use super::{
 };
 use warpspec_value::canon::CanonValue;
 
-/// How an operand participates in a lookup. Only keys add bare integers to a universe.
+/// How an operand is used. Only keys add bare integers to a universe, and a string the arena
+/// holds or a constant a print writes needs no place in one
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Use {
     Value,
     Key,
     MembershipSet,
+    /// By an arena operation, which takes a handle
+    Handle,
+    /// By a print, which writes a constant as text
+    Printed,
 }
 
 /// Binding and operand events, in evaluation order.
@@ -93,7 +98,7 @@ pub(crate) trait Visit<'a> {
             CoreExpr::MakeSeq(xs) => xs.iter().for_each(|v| self.read(v)),
             CoreExpr::Arena { args: xs, .. } => {
                 self.fault();
-                xs.iter().for_each(|v| self.read(v))
+                (xs.iter()).for_each(|v| self.seen(Seen::Val(v, Use::Handle)))
             }
             CoreExpr::MakeRecord(fs) => fs.iter().for_each(|(_, v)| self.read(v)),
             CoreExpr::Except { base, key, value } => {
@@ -147,10 +152,15 @@ pub(crate) trait Visit<'a> {
             }
             Stmt::Effect { effect, .. } => match effect {
                 Effect::Print { value, label } => {
-                    value.values().for_each(|v| self.read(v));
-                    label.values().for_each(|v| self.read(v));
+                    for v in value.values().chain(label.values()) {
+                        self.seen(Seen::Val(v, Use::Printed));
+                    }
                 }
-                Effect::PrintT { value } => value.values().for_each(|v| self.read(v)),
+                Effect::PrintT { value } => {
+                    for v in value.values() {
+                        self.seen(Seen::Val(v, Use::Printed));
+                    }
+                }
                 Effect::WriteRegister { value, .. } => self.read(value),
             },
             Stmt::If {

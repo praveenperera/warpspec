@@ -72,7 +72,8 @@ impl Universes {
         let mut constant_functions = Vec::new();
         let mut constants = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
-            Seen::Val(v, keyish) => {
+            Seen::Val(CoreVal::Static(_), Use::Printed) => {}
+            Seen::Val(v, usage) => {
                 if let CoreVal::Static(c) = v {
                     let sort = sorts::of_value(c);
                     if !variant_names(&sort).is_empty() {
@@ -83,7 +84,17 @@ impl Universes {
                     rooms.constant(c);
                     function_keys(c, &mut fun_keys);
                     // a bare integer elsewhere (a bound, an addend) is no member of any set
-                    if keyish == Use::Key || !matches!(c.node(), Node::Int(_)) {
+                    let held = match c.node() {
+                        Node::Int(_) => usage == Use::Key,
+                        Node::Str(_) => usage != Use::Handle,
+                        Node::Bool(_)
+                        | Node::Model(_)
+                        | Node::Set(_)
+                        | Node::Seq(_)
+                        | Node::Rec(_)
+                        | Node::Fun(_) => true,
+                    };
+                    if held {
                         scalars(c, &mut seen, &mut fields);
                     }
                 }
@@ -753,7 +764,7 @@ pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
         if let Seen::Val(CoreVal::Dynamic(t, _), role) = seen {
             match role {
                 Use::MembershipSet => tests.insert(*t),
-                Use::Key | Use::Value => other.insert(*t),
+                Use::Key | Use::Value | Use::Handle | Use::Printed => other.insert(*t),
             };
         }
     });

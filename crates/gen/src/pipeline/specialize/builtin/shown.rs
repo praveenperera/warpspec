@@ -21,7 +21,8 @@ const DEPTH: u32 = 8;
 
 /// An operand that holds a described set, by what TLC writes around its parts
 enum Described<'a> {
-    Interval(&'a Expr),
+    /// A set TLC holds as an interval, or lists though it may not hold it listed
+    Set(&'a Expr),
     Name(&'static str),
     Sequences(&'a Expr),
     Tuple(&'a [Expr]),
@@ -32,16 +33,16 @@ enum Described<'a> {
 impl<'a> Spec<'a> {
     /// What TLC writes `e` as
     pub(super) fn shown(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Shown> {
+        if self.never_lists(e, env, st, DEPTH) {
+            let label = "Attempted to enumerate an infinite set to write it".into();
+            return self.fail(FaultCause::EvalError, label, Some(e.id()));
+        }
         let Some((described, env)) = self.described(e, env, st, DEPTH) else {
-            if self.never_lists(e, env, st, DEPTH) {
-                let label = "Attempted to enumerate an infinite set to write it".into();
-                return self.fail(FaultCause::EvalError, label, Some(e.id()));
-            }
             let v = self.value(e, env, st)?;
             return self.shown_value(v, (e, env, st));
         };
         Ok(match described {
-            Described::Interval(x) => {
+            Described::Set(x) => {
                 let v = self.value(x, &env, st)?;
                 self.shown_value(v, (x, &env, st))?
             }
@@ -470,8 +471,8 @@ impl<'a> Spec<'a> {
     ) -> Option<(Described<'a>, Env<'a>)> {
         let depth = depth.checked_sub(1)?;
         let (e, env) = self.unwrap_set_tracked(st, e, env)?;
-        if self.holds_interval(e) {
-            return Some((Described::Interval(e), env));
+        if self.holds_interval(e) || self.lists_members(e, &env, st) {
+            return Some((Described::Set(e), env));
         }
         let mut holds = |x: &'a Expr| self.described(x, &env, st, depth).is_some();
         let described = match &e.kind {
