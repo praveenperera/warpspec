@@ -1,4 +1,4 @@
-READY: cc3cd33d33c024168f117466294e64b2d298c466
+READY: 0d85df022fd008bdf8bee8321744968f897016f0
 Mode:       1 "permissionMode":"auto"
 
 # Graph options (`--coverage`, `--dump-states`, `--dump-dot`), third session
@@ -39,17 +39,25 @@ Mode:       1 "permissionMode":"auto"
 | `cli_surface` | 43 passed; 3 failed on old expectations, corrected and passing alone |
 | `claim_decode_and_view_replay` | 16 passed; 1 failed, showed a real gap, fixed and passing alone |
 | `tier0` | 40 passed; 1 depends on the size of an unoptimized binary, failed on my optimized build and passes on the normal one |
-| `check`, the graph and coverage tests | 7 pass, 2 on the rustc runner still running |
+| `check`, the graph and coverage tests | 9 pass, the rustc runner included |
+| `tool_frames` | 71 passed; 1 failed because the check it expected to be refused is now answered; it now uses one that is still refused, and passes alone |
+| `tlc`, 64 of 126 so far | 1 failed on the old count of a parameterized action; corrected to TLC's `5:16`, now compared in full with TLC, and passes alone |
 
 **Still missing**
 
-- `tests/tlc.rs`, `tests/tool_frames.rs` and the rest of `tests/check.rs` are running or queued.
+- The rest of `tests/tlc.rs` is running; the rest of `tests/check.rs` is queued.
+- An independent review of the whole diff is running.
 - The integration tests of `abi`, `host`, `interp`, `tlc-value`, `trace`, `value` and `gen`, and the
   filtered `soundness_audit` modules.
 - The sweep of the regression configurations against `7e32ce302`.
 - Speed and memory of the final code. Not measured: what the extra walk of a filtered Init
   and the fuller log cost under `--coverage`.
-- What `results/release-inventory.json` needs.
+
+**`results/release-inventory.json`** needs its `audits` refreshed on macOS and Linux
+(`cargo xtask release-evidence . --inventory`): an earlier commit of this work renamed the audit test
+`listed_history_flags_refuse_compiled_symmetry_liveness_cleanly` to
+`graph_options_keep_the_answer_of_symmetry_liveness`. No test was added to or removed from the audit
+or `cross_product`. I did not edit the file.
 
 ## Compared with TLC (exit, totals, every row, state list)
 
