@@ -151,7 +151,6 @@ impl<'p> Machine<'p> {
         let single = binds.len() == 1;
         let speculative =
             matches!(build, FunctionBuild::Construct(_)) && !sets.iter().all(value::is_reducible);
-        let mut keys: Vec<Value> = Vec::new();
         let _domain = self.early_domain(body, sets);
         let unbuilt = || {
             self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
@@ -182,7 +181,7 @@ impl<'p> Machine<'p> {
                 false => f.wrapped().sourced(),
             })
         };
-        let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |entry_env, keys| {
+        let walked = self.each_entry_key(binds, sets, env, &mut |entry_env, keys| {
             let k = if single {
                 keys[0].clone()
             } else {
