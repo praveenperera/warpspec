@@ -10,7 +10,7 @@ use std::thread;
 
 use values::*;
 use warpspec_intern::{
-    ArenaConfig, ArenaVal, DynVal, Handle, InternArena, NameOrder, OpFault, Perm, Permuter,
+    ArenaConfig, ArenaVal, DynVal, Handle, Held, InternArena, NameOrder, OpFault, Perm, Permuter,
     ResourceStop, RtError, Snapshot,
 };
 
@@ -268,6 +268,42 @@ fn sets_whose_neighbours_do_not_compare_survive_a_checkpoint() {
         shard[at] = members;
         assert!(InternArena::import_arena(&bad, NameOrder::default()).is_err());
     }
+}
+
+/// A compiled program knows which classes its functions have, and so that TLC fails to sort a
+/// record after a shorter tuple. The snapshot does not say what it knew
+#[test]
+fn a_set_unsorted_for_its_program_survives_a_checkpoint() {
+    let a = InternArena::new();
+    let tuple = a.intern(&seq(vec![int(0)])).unwrap();
+    let record = a.intern(&rec(vec![("a", int(0)), ("b", int(0))])).unwrap();
+    let records_only = Held {
+        functions_on_strings: false,
+        ..Held::ANY
+    };
+    let set = a.holding(records_only).set(vec![tuple, record]).unwrap();
+    assert!(matches!(a.get(set), ArenaVal::Unsorted(_)));
+    let snap = a.export_arena();
+    let b = InternArena::import_arena(
+        &Snapshot::from_bytes(&snap.to_bytes()).unwrap(),
+        NameOrder::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b.get(set), a.get(set));
+    assert_eq!(b.rt_mem(tuple, set), Ok(true));
+    // a set TLC sorts is still refused in that form
+    let sorted = a.intern(&DynVal::Set(vec![int(1), int(2)])).unwrap();
+    let ArenaVal::Set(members) = a.get(sorted) else {
+        panic!("a set of integers sorts");
+    };
+    let mut bad = a.export_arena();
+    let shard = (bad.vals.iter_mut())
+        .find(|s| s.iter().any(|v| v == a.get(sorted)))
+        .unwrap();
+    let at = shard.iter().position(|v| v == a.get(sorted)).unwrap();
+    shard[at] = ArenaVal::Unsorted(members.clone());
+    let refused = InternArena::import_arena(&bad, NameOrder::default());
+    assert!(format!("{}", refused.err().unwrap()).contains("held unsorted"));
 }
 
 #[test]

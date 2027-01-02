@@ -124,13 +124,20 @@ impl<'s, S: Store + ?Sized> CheckedSet<'s, S> {
         Self::part(store, members)
     }
 
-    /// The set of `members` as a store holds one TLC fails to sort: declined otherwise, as when
-    /// a snapshot is restored
+    /// The set of `members` as a store holds one TLC fails to sort: declined where TLC sorts them
+    /// in any order, as when a snapshot is restored. The store held it knowing which classes its
+    /// program builds ([`super::Held`]) and the order the members were written in, which a
+    /// restored value does not tell, so a sort that depends on those may have failed
     pub fn unsorted(store: &'s S, members: Vec<S::Child>) -> Result<Self, Decline> {
-        let set = Self::new(store, members)?;
-        match set.is_sorted() {
+        let sorts = one_sort(store, members.iter().map(|x| store.child(x)))?.is_some()
+            || matches!(every_two(store, &members), Sorting::Sorted(_));
+        match sorts {
             true => Err(Decline::Layout("a set TLC sorts is held unsorted".into())),
-            false => Ok(set),
+            false => Ok(CheckedSet {
+                store,
+                members,
+                sort: SortId::UNSORTED_SET,
+            }),
         }
     }
 
