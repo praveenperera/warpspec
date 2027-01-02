@@ -125,6 +125,12 @@ fn execute(
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);
     };
+    // without an action each walk ends on its initial state, with nothing to compile
+    if MayInterpret::initial_states(&ready).is_some() {
+        output.record_fallback(FallbackKind::Routed(Route::InitialStates));
+        output.start(Path::Interpreter);
+        return ready.walk().map(report::Completion::finished);
+    }
     let engine = policy.engine();
     let retry =
         |ready: ReadyRun<'_, LiveEffects>, fallback: Fallback, output: &mut report::Output| {

@@ -46,6 +46,12 @@ impl MayInterpret {
     pub(super) fn walks() -> Self {
         Self(())
     }
+
+    /// The search of a spec whose Next has no action is over its initial states, whatever the
+    /// storage
+    pub(super) fn initial_states(ready: &ReadyRun<'_, LiveEffects>) -> Option<Self> {
+        (!ready.is_stateless() && !ready.has_actions()).then_some(Self(()))
+    }
 }
 
 /// The option that only a compiled search has, which bars the interpreter from the check
@@ -196,21 +202,29 @@ impl DispatchPlan<'_> {
         self.interpreter
     }
 
-    /// Why the interpreter searches for the check with no compiled attempt, if it does. `streams`
-    /// says TLC's message stream follows the search
+    /// Why the interpreter searches for the check with no compiled attempt, if it does, and
+    /// whether the options let it. `streams` says TLC's message stream follows the search
     pub(super) fn interpreter_route(
         &self,
         ready: &ReadyRun<'_, LiveEffects>,
         streams: bool,
-    ) -> Option<Route> {
+    ) -> Option<(Route, Result<MayInterpret, NeedsCompiled>)> {
         // the startup machine owns checks with no state variables, including Init errors and
         // finalizers. A CPU compiler choice only selects a state-space engine
         if ready.is_stateless() && self.options.admits_cpu && self.interpreter.is_ok() {
-            return Some(Route::Stateless);
+            return Some((Route::Stateless, self.interpreter));
+        }
+        // no successor is generated, so the startup machine finishes the check on any storage
+        // and for any CPU engine. Only a checkpoint to resume could hold more states
+        if self.options.admits_cpu
+            && self.options.storage.checkpoint.recover.is_none()
+            && let Some(may) = MayInterpret::initial_states(ready)
+        {
+            return Some((Route::InitialStates, Ok(may)));
         }
         // the TLC protocol needs the run's own events, not just a compiled verdict
         (streams && self.options.streams_from_interpreter && ready.needs_tlc_runtime())
-            .then_some(Route::TlcRuntime)
+            .then_some((Route::TlcRuntime, self.interpreter))
     }
 }
 

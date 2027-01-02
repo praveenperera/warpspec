@@ -32,6 +32,9 @@ pub struct ConfigSteps {
     pub view: Vec<StartupStep>,
     /// Permutation group
     pub symmetry: Vec<StartupStep>,
+    /// Whether `--skip-liveness` left out a PROPERTY conjunct TLC checks over steps, for which
+    /// it requires a Next
+    pub skipped_steps: bool,
     /// A search mode the valid configuration cannot start
     pub mode_error: Option<StartupError>,
     /// The cfg entry behind a step, by its group and its place in it
@@ -177,11 +180,12 @@ impl ConfigSteps {
         finalizers: impl Iterator<Item = &'a CfgOp>,
     ) -> ModuleWalk {
         let sources = std::mem::take(&mut self.sources);
+        let skipped_steps = self.skipped_steps;
         let mut steps = Vec::new();
         let mut placed = Vec::new();
         for group in Group::ORDER {
             if group == Group::Constraints {
-                steps.push(StartupStep::RequireBehavior);
+                steps.push(StartupStep::RequireBehavior { skipped_steps });
             }
             let start = steps.len();
             steps.append(self.group(group));
@@ -218,7 +222,7 @@ impl ConfigSteps {
                 | StartupStep::ConstantInvariant(_)
                 | StartupStep::Substitute(_)
                 | StartupStep::Define(..)
-                | StartupStep::RequireBehavior
+                | StartupStep::RequireBehavior { .. }
                 | StartupStep::Reward(_)
                 | StartupStep::Periodic(_)
                 | StartupStep::InstallPossible(_)

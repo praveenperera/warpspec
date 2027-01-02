@@ -177,7 +177,10 @@ pub enum StartupStep {
     /// Resolve the parts of one property in order
     Property(ConfigReference, Range<usize>),
     /// Check only the requirements of the remaining predicates
-    RequireBehavior,
+    RequireBehavior {
+        /// Whether `--skip-liveness` left out a PROPERTY conjunct that needs a Next
+        skipped_steps: bool,
+    },
     /// Read a state constraint. It reaches the search only if the root entry is still the
     /// definition, and only then does the second field apply: the place of its lowered body,
     /// or why no search can ask it

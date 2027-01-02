@@ -88,20 +88,6 @@ fn a_constant_false_constraint_is_refused_at_startup() {
                         assert_eq!(out.status.code(), Some(151), "{at}");
                         assert_eq!(v["error"]["message"], m, "{at}");
                     }
-                    None if matches!(b, "jit" | "rustc") => {
-                        assert_unsupported(out.status.code(), &v, NO_ACTIONS, &[]);
-                    }
-                    None if !extra.is_empty() => {
-                        assert_unsupported(
-                            out.status.code(),
-                            &v,
-                            &format!(
-                                "compact tables, spill budgets and fixed frontiers require a \
-                                 compiled CPU search. Compilation stopped because {NO_ACTIONS}"
-                            ),
-                            &[],
-                        );
-                    }
                     None => {
                         assert_eq!(out.status.code(), Some(0), "{at}");
                         assert_eq!((counts(&v).0, counts(&v).1), (0, 2), "{at}");
@@ -221,10 +207,6 @@ fn missing_next_drops_constant_true_invariants_as_tlc_does() {
     }
 
     for (run, code, v) in startup_runs(tla, "SPECIFICATION Init\nINVARIANT T\n") {
-        if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
-            assert_unsupported(code, &v, NO_ACTIONS, &[]);
-            continue;
-        }
         let at = format!("T {run:?}: {v}");
         assert_eq!(code, Some(75), "{at}");
         assert_eq!(v["result"], "error", "{at}");
@@ -232,10 +214,6 @@ fn missing_next_drops_constant_true_invariants_as_tlc_does() {
     }
 
     for (run, code, v) in startup_runs(tla, "INIT Init\nINVARIANT T\nPROPERTY F\n") {
-        if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
-            assert_unsupported(code, &v, NO_ACTIONS, &[]);
-            continue;
-        }
         let at = format!("F {run:?}: {v}");
         assert_eq!(code, Some(13), "{at}");
         assert_eq!(v["result"], "violation", "{at}");
@@ -243,7 +221,71 @@ fn missing_next_drops_constant_true_invariants_as_tlc_does() {
     }
 }
 
-const NO_ACTIONS: &str = "startup could not split Next into its actions";
+/// Without a next-state action TLC computes the initial states and then fails (exit 75), or
+/// passes under `-dfid`. A random walk deadlocks on its first state. `--skip-liveness` still
+/// requires Next for the properties it leaves out (TLC 2026.12.01)
+#[test]
+fn a_spec_without_actions_is_answered_from_its_initial_states() {
+    let tla = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x \\in 0..2\nA == x' = 1\nSpec == Init /\\ ENABLED A\nSmall == x < 2\nLive == <>(x = 1)\nStart == x < 5\n====\n";
+    let spec = "SPECIFICATION Spec\n";
+    let live = "SPECIFICATION Spec\nPROPERTY Live\n";
+    let no_deadlock = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
+    let walk = &["--simulate", "--num-traces", "3"][..];
+    for (cfg, args, exit, kind) in [
+        (spec, &[][..], 75, Some("no_next_action")),
+        (
+            "SPECIFICATION Spec\nCONSTRAINT Small\n",
+            &[],
+            75,
+            Some("no_next_action"),
+        ),
+        (
+            "SPECIFICATION Spec\nPROPERTY Start\n",
+            &[],
+            75,
+            Some("no_next_action"),
+        ),
+        ("SPECIFICATION Spec\nPROPERTY Small\n", &[], 13, None),
+        (spec, &["--skip-liveness"], 75, Some("no_next_action")),
+        (live, &[], 151, Some("config")),
+        (live, &["--skip-liveness"], 151, Some("config")),
+    ] {
+        for (run, code, v) in check_every_run(tla, cfg, &[], args) {
+            let at = format!("{cfg:?} {args:?} {run:?}: {v}");
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["error"]["kind"], value!(kind), "{at}");
+        }
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (cfg, args, exit) in [
+        (spec, &["--dfid", "3"][..], 0),
+        (spec, walk, 11),
+        (no_deadlock, walk, 0),
+    ] {
+        for backend in BACKENDS {
+            let (path, conf) = write_spec(dir.path(), "M", tla, cfg);
+            let base = [
+                "check",
+                arg(&path),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            let out = run(&[&base[..], args].concat());
+            let v = json(&out);
+            let at = format!("{cfg:?} {args:?} {backend}: {v}");
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            if args != walk {
+                assert_eq!((counts(&v).0, counts(&v).1), (3, 3), "{at}");
+            } else {
+                assert_eq!(v["simulation"]["states_generated"], 3, "{at}");
+            }
+        }
+    }
+}
+
 pub(crate) const DEFERRED_ERROR: Answer<'static> = Answer::Error {
     exit: 75,
     trace: &["0"],

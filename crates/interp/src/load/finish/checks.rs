@@ -176,12 +176,10 @@ impl<'a> Resolved<'a> {
             finalizer_roots,
         } = self.finalizers(cfg, opts, possible_checks.as_ref())?;
         let assumes = self.assumptions()?;
-        if next.is_none()
-            && (opts.skip_liveness || matches!(mode, LoadMode::Simulate { .. } | LoadMode::Conform))
-            && !self.loader.var_names.is_empty()
+        if next.is_none() && matches!(mode, LoadMode::Conform) && !self.loader.var_names.is_empty()
         {
             fields.mode_error = Some(StartupError::Unsupported(
-                "a missing Next outside full breadth-first checking".into(),
+                "a missing Next in a conformance check".into(),
             ));
         }
         let Resolved {
@@ -592,6 +590,8 @@ impl<'a> Resolved<'a> {
                     if parts.iter().any(|p| !matches!(p, Part::Always(..))) {
                         unchecked.push(n.name.clone());
                     }
+                    fields.skipped_steps |=
+                        (parts.iter()).any(|p| !matches!(p, Part::Always(..) | Part::Init(..)));
                     parts.retain(|p| matches!(p, Part::Always(..)));
                     if parts.is_empty() {
                         return Ok(());

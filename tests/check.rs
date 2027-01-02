@@ -4129,8 +4129,6 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     let stored = ["AliasLevelNext", "CdotAssignedOr"];
     // cfgs only the interpreter answers: each compiled backend stops with no answer
     let interpreted = [
-        "SpecPartsInitOnly",
-        "SpecPartsInitOnlyStarts",
         "CdotStateEnabled",
         "CdotStateLevel",
         "CdotAFailProp",
@@ -4145,7 +4143,6 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         "LiveChunkShared",
         "LiveActionStops",
         "CdotConstraintLevel",
-        "SpecLevelsEnabled",
         "PropIgnoreArg",
         "CdotPrimeLateEnabled",
         "LevelLive",

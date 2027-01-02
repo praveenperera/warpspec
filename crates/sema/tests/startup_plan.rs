@@ -122,7 +122,7 @@ fn an_invariant_step_keeps_its_expression_among_steps_without_one() {
         assert_eq!(a.invariant.map(|(n, e)| (n, e.id())), Some(("A", ids[0])));
         assert_eq!(b.invariant.map(|(n, e)| (n, e.id())), Some(("B", ids[1])));
         assert!(matches!(always.step, StartupStep::ConstantInvariant(n) if n == "True"));
-        assert!(matches!(behavior.step, StartupStep::RequireBehavior));
+        assert!(matches!(behavior.step, StartupStep::RequireBehavior { .. }));
         assert!(behavior.source.is_none());
         assert!(matches!(v.step, StartupStep::View(r) if r.op == op(3)));
         let StartupStep::Fail(StartupError::Config(error)) = missing.step else {
@@ -205,7 +205,9 @@ fn an_absent_init_is_asked_for_between_the_properties_and_the_constraints() {
                 StartupStep::Invariant(_),
                 StartupStep::Behavior(BehaviorSelection::Next(_)),
                 StartupStep::Property(..),
-                StartupStep::RequireBehavior,
+                StartupStep::RequireBehavior {
+                    skipped_steps: false
+                },
                 StartupStep::Constraint(..),
             ]
         ),
@@ -266,7 +268,7 @@ fn each_field_has_its_own_answer_for_an_entry_it_cannot_take() {
             StartupStep::Fail(StartupError::ConstantCheck(m) | StartupError::Unsupported(m)) => {
                 Some((None, m))
             }
-            StartupStep::RequireBehavior => None,
+            StartupStep::RequireBehavior { .. } => None,
             other => panic!("{other:?}"),
         });
         let failure = failures.next();

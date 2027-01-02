@@ -5561,14 +5561,8 @@ fn tool_frames_2191_for_no_next_action_when_init_generates_more_than_distinct() 
                 "--json",
             ]);
             let v = json(&out);
-            if backend == "jit" {
-                // a missing action split cannot supply a compiled search claim
-                assert_eq!(out.status.code(), Some(1), "{name}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{name}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(75), "{name}: {v}");
-                assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
-            }
+            assert_eq!(out.status.code(), Some(75), "{name}: {v}");
+            assert_eq!(v["error"]["kind"], "no_next_action", "{name}: {v}");
             assert!(v["runner"].is_null() && v["stats"].is_null(), "{name}: {v}");
         }
     }

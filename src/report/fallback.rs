@@ -13,6 +13,8 @@ pub(crate) enum Route {
     TlcRuntime,
     BehaviorFiles,
     Stateless,
+    /// Next has no action, so the initial states are the whole search
+    InitialStates,
     Interpreter,
 }
 

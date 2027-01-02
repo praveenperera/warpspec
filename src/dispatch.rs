@@ -212,10 +212,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     }
                     ready.admit_dfid()?;
                 }
-                if let Some(route) = plan.interpreter_route(&ready, output.tlc.is_some()) {
+                if let Some((route, may)) = plan.interpreter_route(&ready, output.tlc.is_some()) {
                     race.give_up();
                     output.record_fallback(FallbackKind::Routed(route));
-                    return interpret_only(ready, plan.interpreter(), &mut output);
+                    return interpret_only(ready, may, &mut output);
                 }
                 let engines = Engines {
                     cache: cache.as_ref(),

@@ -205,6 +205,9 @@ pub(crate) struct ResolvedChecks<'p> {
     /// How each PROPERTY only startup could split is checked
     pub(crate) notes: Vec<String>,
     pub(super) schedule: Vec<Entry>,
+    /// Whether `--skip-liveness` left out a conjunct that TLC checks over steps, for which it
+    /// requires a Next
+    pub(super) skipped_steps: bool,
 }
 
 impl<'p> ResolvedChecks<'p> {
@@ -785,7 +788,10 @@ impl<'p> Split<'_, '_, 'p> {
             Property::Invariant(p) => {
                 active(p, ActiveId::Invariant(out.invariants.push(scoped(p))))
             }
-            _ if self.m.prog.skip_liveness => Decision::Disabled,
+            _ if self.m.prog.skip_liveness => {
+                out.skipped_steps |= !matches!(target, Property::Initial(_));
+                Decision::Disabled
+            }
             Property::Initial(p) => active(p, ActiveId::Initial(out.init_props.push(scoped(p)))),
             Property::Step(p) => active(p, ActiveId::Action(out.action_props.push(scoped(p)))),
             Property::Temporal(expr) => {

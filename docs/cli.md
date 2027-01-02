@@ -102,7 +102,7 @@ Automatic selection can use a GPU for simulation or generation. On the CPU it tr
 
 On Linux, the generator checks the process address-space limit before it expands a set into action branches. If there is not enough space, it stops generation rather than return a partial set of successors.
 
-The automatic CPU backend tries the JIT and can use the interpreter when the model cannot be compiled. `--cpu-backend jit` and `--cpu-backend rustc` require the selected compiler. The interpreter compares whole states. It accepts `--slots`, `--fp128` and `--no-dense-bitmap`. A compact index, a fixed frontier or a spill budget needs a compiled CPU search. If a register read prevents compilation, the interpreter can still report an initial invariant failure before any successor search. Otherwise, if no compatible engine can run, the check stops without an answer.
+The automatic CPU backend tries the JIT and can use the interpreter when the model cannot be compiled. `--cpu-backend jit` and `--cpu-backend rustc` require the selected compiler. A spec whose next-state relation has no action leaves nothing to compile: whatever the CPU backend and storage options, startup checks the initial states, and the check then ends with TLC's error and exit 75. The interpreter compares whole states. It accepts `--slots`, `--fp128` and `--no-dense-bitmap`. A compact index, a fixed frontier or a spill budget needs a compiled CPU search. If a register read prevents compilation, the interpreter can still report an initial invariant failure before any successor search. Otherwise, if no compatible engine can run, the check stops without an answer.
 
 When the initial check finds an error or violation before a search backend runs, the JSON report leaves `cpu_backend` null.
 
