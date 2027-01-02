@@ -5,6 +5,8 @@
 
 #[path = "lazy_apply/built.rs"]
 mod built;
+#[path = "lazy_apply/mixed.rs"]
+mod mixed;
 #[path = "lazy_apply/stored.rs"]
 mod stored;
 

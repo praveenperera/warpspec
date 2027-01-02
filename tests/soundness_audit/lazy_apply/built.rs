@@ -8,11 +8,11 @@ use crate::evaluation_order::{Answer, Decline, assert_answer};
 use crate::support::write_spec;
 
 const POWER: &str = r"F == [s \in SUBSET {1} |-> 0]";
-const STEP: &str = "x' = 1";
+pub(super) const STEP: &str = "x' = 1";
 const WALK: &str = r"x < 3 /\ x' = x + 1";
 
 /// How TLC ends a check of `x` from 0, and what the compiled searches make of it
-enum End {
+pub(super) enum End {
     /// No error after this many states in one path
     Passes(u64),
     /// An error checking the last of this many states in one path, exit 75 on the initial one and
@@ -24,7 +24,7 @@ enum End {
     FailsOr(Decline, usize),
 }
 
-fn check(cases: &[(&str, &str, &str, &str, End)]) {
+pub(super) fn check(cases: &[(&str, &str, &str, &str, End)]) {
     let dir = tempfile::tempdir().unwrap();
     let trace: Vec<_> = (0..4).map(|x| json!({"x":x.to_string()})).collect();
     let fails = |n: usize| {
