@@ -112,6 +112,14 @@ fn a_domain_lists_its_keys_only_once_the_function_is_built() {
             r"F # m /\ F[{}] = 0",
             Passes(2),
         ),
+        // a filter over the domain of an unbuilt function tests only the key
+        (
+            "DomainFiltered",
+            POWER,
+            WALK,
+            r"{} \in {s \in DOMAIN F : IF s = {} THEN TRUE ELSE 1 \div 0 = 0}",
+            Passes(4),
+        ),
         // a test that no key fails has one result for both functions
         (
             "DomainHolds",
@@ -209,7 +217,7 @@ fn a_longer_key_asks_how_startup_constructs_the_function() {
 #[test]
 fn an_update_tests_its_key_in_every_part_of_the_domain() {
     use End::{Fails, FailsOr, Passes};
-    let differs = DIFFERS;
+
     let empty_powers = r"F == [s \in {3} \cup ((SUBSET {1}) \ (SUBSET {1})) |-> 0]";
     let empty_deeper = r"F == [s \in (SUBSET {1}) \cup ((SUBSET {{1}}) \ (SUBSET {{1}})) |-> 0]";
     let reduced = r"F == [s \in ((SUBSET {1}) \cap {}) \cup {3} |-> 0]";
@@ -221,7 +229,7 @@ fn an_update_tests_its_key_in_every_part_of_the_domain() {
             empty_powers,
             STEP,
             "[F EXCEPT ![4] = 1] = F",
-            FailsOr(differs, 1),
+            FailsOr(DIFFERS, 1),
         ),
         (
             "UpdateEmptyPartBuilt",
@@ -235,7 +243,7 @@ fn an_update_tests_its_key_in_every_part_of_the_domain() {
             &format!("{empty_powers}\nG == [a |-> F, b |-> 1]"),
             STEP,
             "[G.a EXCEPT ![4] = 1] = G.a",
-            FailsOr(differs, 1),
+            FailsOr(DIFFERS, 1),
         ),
         (
             "UpdateEmptyPartChosen",
@@ -252,7 +260,7 @@ fn an_update_tests_its_key_in_every_part_of_the_domain() {
             empty_deeper,
             STEP,
             "[F EXCEPT ![{5}] = 1] = F",
-            FailsOr(differs, 1),
+            FailsOr(DIFFERS, 1),
         ),
         (
             "UpdateEmptyDeeperPartChosen",
@@ -292,7 +300,7 @@ fn an_update_tests_its_key_in_every_part_of_the_domain() {
             functions,
             STEP,
             r"<<>> = F /\ [F EXCEPT ![1] = 2] = <<>>",
-            FailsOr(differs, 1),
+            FailsOr(DIFFERS, 1),
         ),
         (
             "UpdateMemberKey",

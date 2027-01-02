@@ -779,6 +779,39 @@ Next == y < 2 /\ y' = y + 1 /\ x' = IF DOMAIN x = {} THEN x ELSE [x EXCEPT ![m] 
     );
 }
 
+/// The VIEW leaves `x` out, so TLC never builds the function and tests the key against each part of
+/// its domain. A part without a member shows no key and still tests one
+#[test]
+fn an_update_of_a_stored_function_tests_every_part_of_its_domain() {
+    let body = |domain: &str, key: &str| {
+        format!(
+            r#"VARIABLES x, y
+W == y
+Init == y = 0 /\ x = [s \in {domain} |-> 0]
+Next == y < 2 /\ y' = y + 1 /\ x' = IF y = 0 THEN [s \in {domain} |-> y] ELSE [x EXCEPT ![{key}] = y]"#
+        )
+    };
+    for (domain, key) in [
+        ("SUBSET {1}", "{2}"),
+        (r"(SUBSET {1}) \cup (SUBSET {2})", "{3}"),
+        (r"{{1}} \cup (SUBSET {2})", "{2}"),
+        (r"{s \in SUBSET {1, 2} : s # {}}", "{}"),
+        (r"(SUBSET {1, 2}) \ (SUBSET {1})", "{2}"),
+        (r"(SUBSET {1, 2}) \cap (SUBSET {1})", "{1}"),
+    ] {
+        exercise(&body(domain, key), "VIEW W", &[], All(holds(3, 3, 3)));
+    }
+    for (domain, key) in [
+        ("SUBSET {1}", "m"),
+        (r"(SUBSET {1}) \cup ([{1} -> {0}] \ [{1} -> {0}])", "{2}"),
+        (r"(SUBSET {1}) \cup [{1} -> {}]", "{2}"),
+        (r"(SUBSET {1}) \cup (SUBSET ({1} \X {}))", "{2}"),
+    ] {
+        let want = Search(75, (2, 2, 2), path(&[ZERO, ZERO]));
+        exercise(&body(domain, key), "VIEW W", &[], Interpreted(want));
+    }
+}
+
 #[test]
 fn initial_action_arguments_do_not_reuse_partial_bindings() {
     exercise(
