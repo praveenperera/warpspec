@@ -44,6 +44,50 @@ jobs:
     if: inputs.ref == '' && inputs.shards == ''
     uses: ./.github/workflows/fuzztla-nightly.yml
 
+  # every model of results/kept-answers against TLC's answer and the previous release's
+  kept-answers:
+    if: inputs.ref == '' && inputs.shards == ''
+    uses: ./.github/workflows/kept-answers.yml
+    with:
+      scope: full
+
+  # the rows at each commit that changed them. The previous release had none to compare with
+  kept-answers-history:
+    if: inputs.ref == '' && inputs.shards == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Check that no recorded answer changed without an entry
+        run: |
+          cargo build --locked --profile ci-test --manifest-path xtask/Cargo.toml
+          bases=$(git rev-list --first-parent HEAD -- results/kept-answers)
+          test -n "$bases"
+          for base in $bases; do
+            xtask/target/ci-test/xtask verify kept-answers history --base "$base"
+          done
+
+  kept-tests:
+    if: inputs.ref == '' && inputs.shards == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Check that every test of the previous release is kept
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify kept-tests check --release
+
   windows-tlc:
     if: inputs.ref == '' && inputs.shards == ''
     runs-on: windows-latest

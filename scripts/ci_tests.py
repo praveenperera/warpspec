@@ -189,6 +189,13 @@ KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "spe
 # what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
 INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
 
+# the jobs that hold a build to the previous release, and the line each has
+KEPT_JOBS = {
+    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: full$",
+    "kept-answers-history": r'^ +xtask/target/ci-test/xtask verify kept-answers history --base "\$base"$',
+    "kept-tests": r"^ +run: cargo run .*-- verify kept-tests check --release$",
+}
+
 # libtest options a shard may pass on, none of which changes which tests run; a filter,
 # `--skip`, `--exact` or `--ignored` could swap a shard's tests for others of the same count
 SHARD_FLAGS = {"--nocapture", "--show-output", "-q", "--quiet", "--report-time", "--shuffle"}
@@ -475,8 +482,10 @@ def validate():
     ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
     validate_workflow(ci_workflow)
     validate_test_coverage(ROOT, ci_workflow)
-    validate_rustc(workspace_at(ROOT), {p.name: p.read_text() for p in sorted(
-        (ROOT / ".github/workflows").glob("*.yml"))})
+    workflows = {p.name: p.read_text() for p in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+    validate_rustc(workspace_at(ROOT), workflows)
+    validate_callers(workflows)
+    validate_kept(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
     validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
@@ -698,6 +707,29 @@ def workflow_job(workflow: str, name: str) -> str:
     """The text of a job, empty when the workflow has none of that name"""
     found = re.search(rf"^  {re.escape(name)}:\n((?:(?:    .*)?\n| *#.*\n)*)", workflow.partition("\njobs:\n")[2], re.M)
     return found[1] if found else ""
+
+
+def validate_callers(workflows: dict[str, str]) -> None:
+    """A reusable workflow that no job calls runs nothing, whatever the documents say of it"""
+    called = {name for text in workflows.values()
+              for name in re.findall(r"^    uses: \./\.github/workflows/(\S+)$", text, re.M)}
+    reusable = {name for name, text in workflows.items() if re.search(r"^  workflow_call:", text, re.M)}
+    if idle := reusable - called:
+        fail(f"no workflow calls {', '.join(sorted(idle))}")
+
+
+def validate_kept(workflows: dict[str, str]) -> None:
+    """The checks against the previous release run nightly, and a release needs each to succeed"""
+    for name in ("nightly-soundness.yml", "release.yml"):
+        for job, command in KEPT_JOBS.items():
+            text = workflow_job(workflows[name], job)
+            if not re.search(command, text, re.M) or "continue-on-error" in text:
+                fail(f"{name} needs a job {job} that can fail and has {command}")
+    gate = workflow_job(workflows["release.yml"], "release-record").partition("    runs-on:")[0]
+    needs, _, condition = gate.partition("    if:")
+    for job in ("soundness-audit", *KEPT_JOBS):
+        if not re.search(rf"[\[ ]{job}[,\]]", needs) or f"needs.{job}.result == 'success'" not in condition:
+            fail(f"release-record must need the success of {job}")
 
 
 def platform_targets(workspace: Workspace, system: str) -> set[Target]:
