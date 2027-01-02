@@ -94,6 +94,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** `src/tier0.rs`, `src/dispatch/effects.rs`, `src/dispatch/policy.rs` and every report.
 - **Tests:** `tests/effect_grants.rs`, `tests/schema.rs`, `tests/soundness_audit/speculative.rs`, `tests/soundness_audit/same_level.rs` and the models in `formal/tla/speculation-adoption/`.
 
+### Run times
+
+- **Must hold:** `stats.seconds`, `simulation.seconds`, `timings.search_s` and the rates measure the search alone, whether the model was compiled for this check, came from the cache or was never compiled. Startup, compilation, table allocation and the replay of a witness are not in it.
+- **Owners:** the engine that searches measures itself once: `SearchClock` in `crates/host/src/search.rs` for the CPU runners, `crates/interp/src/check/search.rs` and `crates/interp/src/simulate/walk.rs` for the interpreter, and `src/device/result.rs` and `src/device/sim.rs` for the GPU. A compiled search stamps its time on its claim (`ExitClaim::with_elapsed` in `crates/abi/src/wire/claim.rs`), and every report, checkpoint and recovery reads it there.
+- **On failure:** a stopped check has no totals, and its `search_s` is 0. It keeps its compile times.
+- **Affects:** `src/report/draft.rs`, `src/dispatch/warm.rs` and `crates/host/src/checkpoint.rs`. Code the JIT compiles only once the search calls for it counts in `timings.build_s`. `TLCGet("duration")` and time limits count from the start of the run instead.
+- **Tests:** `tests/search_time.rs`.
+
 ## Checking your own spec
 
 `warpspec check Spec.tla [Spec.cfg]` runs startup and compilation in process. The interpreter can answer directly. For a compiled CPU check, the default compiler is Cranelift ([Zero-rustc CPU checks](#zero-rustc-cpu-checks)). With `--cpu-backend rustc`, the CLI emits Rust from the verified model and builds a standalone runner with Cargo and the embedded host sources. Both CPU runners use the same search and return a typed result. The standalone runner sends it over the host protocol.

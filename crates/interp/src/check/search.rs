@@ -93,7 +93,8 @@ pub(crate) struct TraceRequest {
     pub input: SearchInput<Box<WireReplay>>,
 }
 
-/// The search that follows a startup that left it `started`, with the trace `finalizing` asks it to keep
+/// The search that follows a startup that left it `started`, with the trace `finalizing` asks it
+/// to keep
 pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     m: &Machine<'a>,
     prog: &'a Program,

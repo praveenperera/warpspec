@@ -347,7 +347,7 @@ impl JitRun {
     }
 
     /// How long this run has compiled code its search called for
-    pub(crate) fn compiled_on_demand(&self) -> Duration {
+    pub fn compiled_on_demand(&self) -> Duration {
         self.model.on_demand.total()
     }
 }
