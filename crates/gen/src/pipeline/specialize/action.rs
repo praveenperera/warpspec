@@ -39,8 +39,9 @@ use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_fra
 use super::sets::Stream;
 use super::value::{Demand, static_domains};
 use super::{
-    Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
-    WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
+    Before, Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder,
+    WitnessUnion, WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large,
+    unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
@@ -88,10 +89,12 @@ pub(super) enum Cont<'a> {
     Collect,
     /// One entry of the outer worker's intermediate vector.
     Count,
-    /// Start the right action with the original partial successor.
+    /// Walks the right action of a composition from the state the path reached, towards the
+    /// successor the composition began with, then the conjuncts after it
     Compose(&'a Expr, Env<'a>, St<'a>, Rc<Cont<'a>>),
-    /// Unprimed reads in this walk come from a completed left path.
-    From(Rc<Cont<'a>>),
+    /// Tests the right action of a composition on the step from the state the path reached
+    /// to the successor of the step tested
+    Test(&'a Expr, Env<'a>, St<'a>),
     /// The path is a witness of the ENABLED it searches
     Found,
     /// The end of the body of a universal action, which found this many variables assigned
@@ -115,30 +118,60 @@ pub(super) enum Cont<'a> {
 }
 
 impl<'a> Cont<'a> {
-    fn terminal(self: &Rc<Self>) -> Rc<Self> {
+    /// Where the path goes once no conjunct is left
+    fn terminal(&self) -> &Self {
         let mut at = self;
-        while let Self::Then(_, _, tail) = at.as_ref() {
-            at = tail;
+        loop {
+            match at {
+                Self::Then(_, _, rest)
+                | Self::ForallTail { next: rest, .. }
+                | Self::Changed(_, _, rest)
+                | Self::Unchanged(_, _, _, rest) => at = rest,
+                Self::Done
+                | Self::Collect
+                | Self::Count
+                | Self::Compose(..)
+                | Self::Test(..)
+                | Self::Found
+                | Self::Passed(_) => return at,
+            }
         }
-        at.clone()
     }
 
-    /// Tool.getNextStates passes the remaining conjuncts to both walks.
-    /// Replace only their final destination.
+    /// The same conjuncts on the way to `end`. Tool.getNextStates passes those after a
+    /// composition to the walks of both its actions
     fn ending(&self, end: Rc<Self>) -> R<Rc<Self>> {
-        match self {
-            Self::Then(e, env, tail) => Ok(Rc::new(Self::Then(e, env.clone(), tail.ending(end)?))),
-            Self::Done | Self::From(..) | Self::Compose(..) | Self::Count | Self::Collect => {
-                Ok(end)
+        Ok(Rc::new(match self {
+            Self::Then(e, env, rest) => Self::Then(e, env.clone(), rest.ending(end)?),
+            Self::ForallTail {
+                binds,
+                body,
+                env,
+                first,
+                last,
+                site,
+                next,
+            } => Self::ForallTail {
+                binds,
+                body,
+                env: env.clone(),
+                first: *first,
+                last: *last,
+                site: *site,
+                next: next.ending(end)?,
+            },
+            Self::Changed(v, env, rest) => Self::Changed(v, env.clone(), rest.ending(end)?),
+            Self::Unchanged(parts, at, e, rest) => {
+                Self::Unchanged(parts.clone(), *at, e, rest.ending(end)?)
             }
-            Self::Changed(..)
-            | Self::Unchanged(..)
-            | Self::Found
-            | Self::Passed(_)
-            | Self::ForallTail { .. } => {
-                unsupported("action composition in a witness or subscript")
+            Self::Done | Self::Collect | Self::Count | Self::Compose(..) | Self::Test(..) => {
+                return Ok(end);
             }
-        }
+            // the conjuncts after a universal action are no part of the test of one member
+            Self::Found | Self::Passed(_) => {
+                return unsupported("action composition in a universal action loop");
+            }
+        }))
     }
 
     /// A constraint runs at the end of the same continuation. Keep its inputs
@@ -174,19 +207,7 @@ impl<'a> Cont<'a> {
 
     /// Guard trials and quantified tests end in Found even within Next
     fn generates(&self) -> bool {
-        let mut at = self;
-        loop {
-            match at {
-                Self::Done | Self::Count | Self::Collect | Self::Compose(..) | Self::From(..) => {
-                    return true;
-                }
-                Self::Found | Self::Passed(_) => return false,
-                Self::Then(_, _, rest)
-                | Self::ForallTail { next: rest, .. }
-                | Self::Changed(_, _, rest)
-                | Self::Unchanged(_, _, _, rest) => at = rest,
-            }
-        }
+        !matches!(self.terminal(), Self::Found | Self::Passed(_))
     }
 }
 
@@ -280,18 +301,27 @@ impl<'a> Spec<'a> {
         self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
     }
 
-    /// The search for a witness of `ENABLED act`, or `ENABLED <<act>>_sub`, from the current
-    /// state, as `Tool.enabled` walks it: the alternatives in order, still enumerated after
+    /// The search for a witness of `ENABLED act`, or `ENABLED <<act>>_sub`, from the state
+    /// `before`, as `Tool.enabled` walks it: the alternatives in order, still enumerated after
     /// the last assignment
-    pub(super) fn witnesses(&mut self, act: &'a Expr, sub: Option<&'a Expr>, env: &Env<'a>) -> A {
+    pub(super) fn witnesses(
+        &mut self,
+        act: &'a Expr,
+        sub: Option<&'a Expr>,
+        env: &Env<'a>,
+        before: Before<'a>,
+    ) -> A {
         let found = Rc::new(Cont::Found);
         let k = match sub {
             Some(v) => Rc::new(Cont::Changed(v, env.clone(), found)),
             None => found,
         };
         let st = St {
-            mode: Mode::Witness,
-            primed: vec![None; self.vars() + self.input.program.fresh.len()],
+            before,
+            ..St::new(
+                Mode::Witness,
+                vec![None; self.vars() + self.input.program.fresh.len()],
+            )
         };
         let changing = std::mem::replace(&mut self.changing, false);
         let primed_reads = std::mem::take(&mut self.primed_reads);
@@ -324,34 +354,33 @@ impl<'a> Spec<'a> {
             Cont::Collect => Ok(Action::Disabled),
             Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
             Cont::Compose(right, env, output, rest) => {
-                if st.primed.iter().any(Option::is_none) {
-                    return unsupported("a partially assigned intermediate state");
-                }
-                // Keep primed reads on the output and isolate cached local values
-                // from the previous unprimed state.
-                let k = rest.ending(Rc::new(Cont::From(rest.terminal())))?;
-                let previous = self.intermediate.replace(st);
-                let names = std::mem::take(&mut self.names);
-                let action = self.scoped(right, env, k, output.clone());
-                self.names = names;
-                self.intermediate = previous;
-                action
+                let st = self.from_walked(st, output);
+                self.scoped(right, env, rest.clone(), st)
             }
-            Cont::From(rest) => self.next_conj(rest.clone(), st),
+            Cont::Test(right, env, output) => {
+                let st = self.from_walked(st, output);
+                self.region(|s| {
+                    let holds = s.truth(right, env, &st, "an action")?;
+                    s.guarded(holds, Rc::new(Cont::Found), st)
+                })
+            }
             Cont::Found => Ok(Action::Found),
             Cont::Passed(n) => match st.primed.iter().flatten().count() == *n {
                 true => Ok(Action::Found),
                 false => unsupported("a new assignment inside a universal action loop"),
             },
             Cont::Changed(v, env, rest) => {
-                if self.intermediate.is_some() {
-                    return unsupported("an action subscript evaluated on an intermediate state");
-                }
                 let same = self.action_comparison(v, env, &st)?;
                 let changed = self.not(same);
                 self.guarded(changed, rest.clone(), st)
             }
-            Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
+            Cont::Then(e, env, rest) => {
+                let st = St {
+                    entered: false,
+                    ..st
+                };
+                self.act(e, env, rest.clone(), st)
+            }
             Cont::ForallTail {
                 binds,
                 body,
@@ -386,7 +415,8 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         let walk = match st.mode {
             Mode::Init => Walk::Init,
-            Mode::Next => Walk::Next(self.input.config.after_assigned),
+            Mode::Collect if st.entered => Walk::Next(AfterAssigned::Walk),
+            Mode::Next | Mode::Collect => Walk::Next(self.input.config.after_assigned),
             Mode::Witness => Walk::Next(AfterAssigned::Walk),
             Mode::State
             | Mode::View
@@ -415,9 +445,6 @@ impl<'a> Spec<'a> {
                 key,
                 body,
             } => {
-                if self.intermediate.is_some() {
-                    return unsupported("a kept function action on an intermediate state");
-                }
                 self.kept_once(body, &st)?;
                 let entry = self.kept_entry((op, owner), key, body, env, &st, id)?;
                 let at = st.clone();
@@ -433,9 +460,7 @@ impl<'a> Spec<'a> {
                 return unsupported("a value without an action entry");
             }
         }
-        if self.intermediate.is_none()
-            && let Some(holds) = self.guard_test(e, env, &k, &st)?
-        {
+        if let Some(holds) = self.guard_test(e, env, &k, &st)? {
             return self.guarded(holds, k, st);
         }
         self.act_form(e, env, k, st)
@@ -446,11 +471,14 @@ impl<'a> Spec<'a> {
         let id = Some(e.id());
         match &e.kind {
             ExprKind::And(xs) => {
-                let k = xs
-                    .iter()
-                    .rev()
-                    .fold(k, |k, x| Rc::new(Cont::Then(x, env.clone(), k)));
-                self.next_conj(k, st)
+                let later = |xs: &'a [Expr], k| {
+                    let conjuncts = xs.iter().rev();
+                    conjuncts.fold(k, |k, x| Rc::new(Cont::Then(x, env.clone(), k)))
+                };
+                match xs.split_first() {
+                    Some((first, rest)) if st.entered => self.act(first, env, later(rest, k), st),
+                    _ => self.next_conj(later(xs, k), st),
+                }
             }
             ExprKind::Or(xs) => {
                 let mut alts = Vec::with_capacity(xs.len());
@@ -515,11 +543,9 @@ impl<'a> Spec<'a> {
                 self.act(a, env, Rc::new(Cont::Changed(v, env.clone(), k)), st)
             }
             ExprKind::Compose(a, b) => {
-                if let Some(why) = self.input.jvm.cdot_disabled() {
-                    return Ok(Action::Raise(self.site(FaultCause::EvalError, why, id)));
-                }
+                self.cdot_enabled(id)?;
                 let first = self.b.sites().len();
-                let action = self.compose(a, b, env, k, st)?;
+                let action = self.compose([a, b], env, k, st)?;
                 self.b.composed_since(first);
                 Ok(action)
             }
@@ -566,9 +592,6 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         let id = Some(e.id());
-        if self.intermediate.is_some() {
-            return unsupported("a function action on an intermediate state");
-        }
         let built = self.constructor(f, env);
         let target = entry.function_target();
         let whole = match &built {
@@ -721,7 +744,7 @@ impl<'a> Spec<'a> {
     pub(super) fn target(&self, lhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Option<VarId>> {
         let assignment = match st.mode {
             Mode::Init => Assignment::Init,
-            Mode::Next | Mode::Witness => Assignment::Next {
+            Mode::Next | Mode::Collect | Mode::Witness => Assignment::Next {
                 slots: st.primed.len(),
             },
             Mode::State
@@ -747,41 +770,92 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Replay the pure left walk in enumeration order instead of materializing
-    /// its vector. A failing branch must precede all counts and right walks.
-    fn compose(
+    /// `A \cdot B` walked as an action from `st`, then the conjuncts of `k`, as
+    /// `Tool.getNextStates` and `Tool.enabled` do. A starts towards a copy of the state the step
+    /// starts from in which the variables the path has assigned hold their values there. B goes
+    /// from each state A reaches towards the successor of `st`
+    fn compose(&mut self, [a, b]: [&'a Expr; 2], env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
+        let primed = (0..self.vars())
+            .map(|i| match &st.primed[i] {
+                Some(_) => self.carried(VarId::from_index(i), &st),
+                None => None,
+            })
+            .collect::<Vec<_>>();
+        let mode = match st.mode {
+            Mode::Next => Mode::Next,
+            Mode::Collect | Mode::Witness => Mode::Collect,
+            Mode::Init
+            | Mode::State
+            | Mode::View
+            | Mode::Candidate
+            | Mode::Step
+            | Mode::Primed
+            | Mode::WitnessPrime
+            | Mode::Atom
+            | Mode::Edge
+            | Mode::Post => return unsupported("composition outside a successor walk"),
+        };
+        let seed = St {
+            entered: mode == Mode::Collect && primed.iter().all(Option::is_some),
+            before: st.before.clone(),
+            ..St::new(mode, primed)
+        };
+        // TLC counts the states of a composition the worker meets, and hands the one inside it
+        // another functor
+        let counted = matches!(k.terminal(), Cont::Done) && matches!(st.before, Before::Stored);
+        let searching = st.mode == Mode::Witness;
+        let second = Cont::Compose(b, env.clone(), st, k.clone());
+        self.composed(a, env, seed, counted, second, |end| match searching {
+            // Tool.enabled leaves the conjuncts after the composition to B
+            true => Ok(end),
+            false => k.ending(end),
+        })
+    }
+
+    /// TLC's error for a composition it was not started to evaluate
+    fn cdot_enabled(&mut self, id: Option<ExprId>) -> R<()> {
+        match self.input.jvm.cdot_disabled() {
+            Some(why) => self.fail(FaultCause::EvalError, why, id),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `A \cdot B` holds of the step `st`, as `Tool.eval` tests it: A is walked towards
+    /// a state with no variable assigned, and B is a Boolean on each step it leaves
+    pub(super) fn composed_value(
+        &mut self,
+        [a, b]: [&'a Expr; 2],
+        env: &Env<'a>,
+        st: &St<'_>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.cdot_enabled(id)?;
+        let seed = St {
+            before: st.before.detached(),
+            ..St::new(Mode::Collect, vec![None; self.vars()])
+        };
+        let second = Cont::Test(b, env.clone(), st.detached());
+        let search = self.region(|s| s.composed(a, env, seed, false, second, Ok))?;
+        Ok(self.witness(Seek::Any, search))
+    }
+
+    /// The first action of a composition walked from `seed`, going on from each state it
+    /// reaches with `second`. TLC keeps those states in a vector before it looks at the first,
+    /// so an error in any path of `a` comes before all that `second` does. The walk is repeated
+    /// in the same order instead
+    fn composed(
         &mut self,
         a: &'a Expr,
-        b: &'a Expr,
         env: &Env<'a>,
-        k: Rc<Cont<'a>>,
-        st: St<'a>,
+        seed: St<'a>,
+        counted: bool,
+        second: Cont<'a>,
+        ending: impl Fn(Rc<Cont<'a>>) -> R<Rc<Cont<'a>>>,
     ) -> A {
-        if st.mode != Mode::Next {
-            return unsupported("composition outside a successor walk");
-        }
-        // s0.copyWith(s1) copies the source value for each already assigned slot.
-        // B starts instead with s1, including its original assignments.
-        let mut seed = st.clone();
-        for (i, slot) in seed.primed.iter_mut().enumerate() {
-            if slot.is_some() {
-                let v = VarId::from_index(i);
-                *slot = match &self.intermediate {
-                    Some(mid) => mid.primed[i].clone(),
-                    None => Some(
-                        Binding::Stored.bind(self.bind(CoreExpr::ReadVar(v), self.var_sort(v))),
-                    ),
-                };
-            }
-        }
-        let outer = matches!(*k.terminal(), Cont::Done);
-        let left = |s: &mut Self, end| {
-            let end = Rc::new(end);
-            s.scoped(a, env, k.ending(end)?, seed.clone())
-        };
-        let mut paths = Vec::new();
+        let first = |s: &mut Self, end| s.scoped(a, env, ending(Rc::new(end))?, seed.clone());
+        let mut walks = Vec::new();
         let preflight = self.trial(|s| {
-            let collect = left(s, Cont::Collect)?;
+            let collect = first(s, Cont::Collect)?;
             let bound = intermediate_bound(&collect);
             if bound.is_none_or(|n| n > MAX_UNROLL) {
                 return too_large("an action's intermediate states", bound, Some(a.id()));
@@ -789,16 +863,44 @@ impl<'a> Spec<'a> {
             Ok(action_raises(&collect) && !one_path(&collect))
         })?;
         if preflight {
-            paths.push(left(self, Cont::Collect)?);
+            walks.push(first(self, Cont::Collect)?);
         }
-        if outer {
-            paths.push(left(self, Cont::Count)?);
+        if counted {
+            walks.push(first(self, Cont::Count)?);
         }
-        paths.push(left(
-            self,
-            Cont::Compose(b, env.clone(), st.clone(), k.clone()),
-        )?);
-        Ok(choose(paths))
+        walks.push(first(self, second)?);
+        Ok(choose(walks))
+    }
+
+    /// The step `output` starting instead from the state the path `walked` assigned
+    fn from_walked(&mut self, walked: St<'a>, output: &St<'a>) -> St<'a> {
+        St {
+            before: Before::Walked {
+                id: self.frames.next(),
+                state: walked.primed.into(),
+            },
+            ..output.clone()
+        }
+    }
+
+    /// The value `v` has in the state `st` starts from, as an assignment of its successor.
+    /// None where the first action of a composition left it unassigned
+    fn carried(&mut self, v: VarId, st: &St<'a>) -> Option<super::Assignment<'a>> {
+        if let Before::Walked { state, .. } = &st.before {
+            return state[v.index()].clone();
+        }
+        let now = match self.fixed.get(&v) {
+            Some(x) => CoreVal::Static(x.clone()),
+            None => {
+                let sort = self.var_sort(v);
+                self.bind(CoreExpr::ReadVar(v), sort)
+            }
+        };
+        let binding = match st.mode.keeps_forms() {
+            true => Binding::witness(self.facts.forms.current(v)),
+            false => Binding::Stored,
+        };
+        Some(binding.bind(now))
     }
 
     fn act_case(
@@ -899,7 +1001,7 @@ impl<'a> Spec<'a> {
     }
 
     fn binding(&self, given: Given, rhs: &'a Expr, env: &Env<'a>, st: &St<'a>) -> Binding<'a> {
-        if st.mode != Mode::Witness {
+        if !st.mode.keeps_forms() {
             return Binding::Stored;
         }
         let form =
@@ -1068,7 +1170,9 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
-            None if let ([bind], [Domain::Set(set)]) = (binds, domains.as_slice())
+            // the test of each member would come before the action TLC enters
+            None if !st.entered
+                && let ([bind], [Domain::Set(set)]) = (binds, domains.as_slice())
                 && !bind.tuple
                 && let Some(members) = self.narrowed_members(set) =>
             {
@@ -1120,9 +1224,6 @@ impl<'a> Spec<'a> {
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
-            if self.intermediate.is_some() {
-                return unsupported("a dynamic universal on an intermediate state");
-            }
             if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
                 && !bind.tuple
                 && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
@@ -1159,9 +1260,7 @@ impl<'a> Spec<'a> {
         let Some((first, rest)) = envs.split_first() else {
             return self.next_conj(k, st);
         };
-        if self.intermediate.is_none()
-            && let Some(factors) = self.guard_factors(body, first, rest, &st)?
-        {
+        if let Some(factors) = self.guard_factors(body, first, rest, &st)? {
             if !k.generates() {
                 return unsupported("a guard product in a path-counting test");
             }
@@ -1183,8 +1282,7 @@ impl<'a> Spec<'a> {
         let k = rest
             .iter()
             .fold(k, |k, benv| Rc::new(Cont::Then(body, benv.clone(), k)));
-        let k = Rc::new(Cont::Then(body, first.clone(), k));
-        self.next_conj(k, st)
+        self.act(body, first, k, st)
     }
 
     /// A universal action loop tests members with the assignments already made. A single
@@ -1332,54 +1430,32 @@ impl<'a> Spec<'a> {
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
-                Part::Variable(v) if let Some(mid) = &self.intermediate => (
-                    *v,
-                    mid.primed[v.index()]
-                        .as_ref()
-                        .expect("complete intermediate")
-                        .value
-                        .clone(),
-                ),
-                Part::Variable(v) => {
-                    let sort = self.var_sort(*v);
-                    let now = match self.fixed.get(v) {
-                        Some(x) => CoreVal::Static(x.clone()),
-                        None => self.bind(CoreExpr::ReadVar(*v), sort),
-                    };
-                    (*v, now)
+                Part::Variable(v) => (*v, self.carried(*v, &st)),
+                Part::Apart(f, env) => {
+                    let now = self.value(f.sub, env, &st)?;
+                    let now = self.binding(Given::Value, f.sub, env, &st).bind(now);
+                    (VarId::from_index(f.slot as usize), Some(now))
                 }
-                Part::Apart(f, env) => (
-                    VarId::from_index(f.slot as usize),
-                    self.value(f.sub, env, &st)?,
-                ),
                 Part::Whole(x, env) => {
-                    if self.intermediate.is_some() {
-                        return unsupported("UNCHANGED of an expression on an intermediate state");
-                    }
                     let same = self.action_comparison(x, env, &st)?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);
                 }
             };
-            match st.primed[slot.index()].clone() {
-                None => {
-                    let binding = match part {
-                        Part::Variable(v) if st.mode == Mode::Witness => {
-                            Binding::Witness(Rc::new(WitnessValue {
-                                form: self.facts.forms.current(*v),
-                                union: None,
-                            }))
-                        }
-                        Part::Variable(_) => Binding::Stored,
-                        Part::Apart(f, env) => self.binding(Given::Value, f.sub, env, &st),
-                        Part::Whole(..) => unreachable!(),
-                    };
-                    st.primed[slot.index()] = Some(binding.bind(now));
+            match (st.primed[slot.index()].clone(), now) {
+                (None, now) => st.primed[slot.index()] = now,
+                // TLC compares with no value at all
+                (Some(_), None) => {
+                    return unsupported(
+                        "UNCHANGED of a variable the first action of a composition leaves \
+                         unassigned",
+                    );
                 }
                 // a variable assigned earlier on the path compares its value with the
                 // current one
-                Some(x) => {
-                    let same = self.eq(x.observe().clone(), now, Some(e.id()))?;
+                (Some(x), Some(now)) => {
+                    let (x, now) = (x.observe().clone(), now.observe().clone());
+                    let same = self.eq(x, now, Some(e.id()))?;
                     let k = Rc::new(Cont::Unchanged(parts.clone(), i + 1, e, k));
                     return self.guarded(same, k, st);
                 }
@@ -1403,6 +1479,7 @@ impl<'a> Spec<'a> {
                     None,
                 ),
                 Mode::Next
+                | Mode::Collect
                 | Mode::Witness
                 | Mode::State
                 | Mode::View
@@ -1448,6 +1525,7 @@ impl<'a> Spec<'a> {
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
             Mode::Next
+            | Mode::Collect
             | Mode::Witness
             | Mode::State
             | Mode::View
@@ -1483,14 +1561,11 @@ impl<'a> Spec<'a> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return Ok(Judge::Keep);
         };
-        let st = St {
-            mode: *mode,
-            primed: state
-                .iter()
-                .cloned()
-                .map(|v| Some(Binding::Stored.bind(v)))
-                .collect(),
-        };
+        let values = state.iter().cloned();
+        let st = St::new(
+            *mode,
+            values.map(|v| Some(Binding::Stored.bind(v))).collect(),
+        );
         let entries = self.entries;
         self.open();
         let before = std::mem::replace(&mut self.stage, *stage);

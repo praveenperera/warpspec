@@ -10,7 +10,7 @@ use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::env::Env;
 use super::super::folds::Values;
-use super::super::{Halt, MAX_NARROWED, R, Spec, St, sorts, static_bool};
+use super::super::{Before, Halt, MAX_NARROWED, R, Spec, St, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
 use crate::pipeline::analysis::{FuncKind, Shape, ShapeId};
@@ -77,14 +77,14 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Values> {
-        // an intermediate state gives unprimed reads values of its own
-        let probe = match self.intermediate {
-            None => {
+        // the states a composition walks through give unprimed reads values of their own
+        let probe = match st.before {
+            Before::Stored => {
                 let (stage, raising) = (self.stage, self.raising);
                 self.probes
                     .probe((kind, width, body), env, st, stage, raising)
             }
-            Some(_) => None,
+            Before::Walked { .. } => None,
         };
         if let Some(probe) = &probe
             && let Some(values) = self.answered(probe, universe, st)?

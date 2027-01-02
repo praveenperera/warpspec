@@ -387,14 +387,14 @@ pub(crate) fn application<'p>(
                 Ok(Application::Walk)
             }
         }
-        // TLC walks `<<A>>_v` as A followed by the test that v changed, in Next as in ENABLED
-        ExprKind::AngleAct(..) => match entry {
+        // TLC walks `<<A>>_v` as A followed by the test that v changed, and `A \cdot B` as B
+        // from each state A reaches, in Next as in ENABLED
+        ExprKind::AngleAct(..) | ExprKind::Compose(..) => match entry {
             Entry::PartialNext | Entry::EnumerateNext => Ok(Application::Walk),
             Entry::Value | Entry::BoundInit | Entry::BoundNext => Ok(Application::Value),
             Entry::Init => gap("an unsupported action entry"),
         },
-        ExprKind::Compose(..) if entry == Entry::PartialNext => Ok(Application::Walk),
-        ExprKind::Compose(..) | ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
+        ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
             if entry.evaluates_value() {
                 Ok(Application::Value)
             } else {
@@ -488,7 +488,6 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
         let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
         if composition {
             // A pure operand can be replayed to visit its paths in order. Include
@@ -497,13 +496,6 @@ impl<'i, 's> ProgramFacts<'i, 's> {
                 return Err(DeclineReason::UnsupportedEffect {
                     op: None,
                     why: "effects during action composition".into(),
-                });
-            }
-            let checked =
-                !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
-            if stepped && checked {
-                return Err(DeclineReason::UnsupportedFeature {
-                    why: "action composition with checks on the outer step".into(),
                 });
             }
         }

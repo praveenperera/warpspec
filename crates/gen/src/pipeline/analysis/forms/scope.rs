@@ -25,6 +25,9 @@ pub(crate) struct FormScope<'v> {
     pub(super) recursion: &'v RecursionPlans,
     pub(super) target: FunctionTarget,
     pub(super) slots: Slots<'v>,
+    /// Unprimed variables are read from a state a composition's first action left, in the
+    /// form it assigned each
+    pub(super) walked: Option<&'v dyn WitnessForms>,
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
     /// every function and normalizes every enumeration it stores
     pub(super) fingerprinted: bool,
@@ -48,6 +51,7 @@ impl<'v> FormScope<'v> {
             recursion,
             target,
             slots: Slots::Stored,
+            walked: None,
             fingerprinted: false,
         }
     }
@@ -55,6 +59,13 @@ impl<'v> FormScope<'v> {
     pub(crate) fn fingerprinted(self, fingerprinted: bool) -> Self {
         Self {
             fingerprinted,
+            ..self
+        }
+    }
+
+    pub(crate) fn walked(self, walked: &'v dyn WitnessForms) -> Self {
+        Self {
+            walked: Some(walked),
             ..self
         }
     }
@@ -83,6 +94,12 @@ impl<'v> FormScope<'v> {
             )
         {
             return true;
+        }
+        if !primed
+            && !matches!(self.slots, Slots::Primed(_))
+            && let Some(form) = self.walked.and_then(|walked| walked.assigned_form(v))
+        {
+            return *form.of(asked);
         }
         match self.slots {
             Slots::Witness(_) if !primed => self.stored.holds(v, asked),

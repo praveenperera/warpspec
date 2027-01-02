@@ -233,10 +233,7 @@ Inv == x = 1
             let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
             s.regs = Some(input.startup.registers.iter().cloned().collect());
             let before = s.regs.clone();
-            let st = St {
-                mode: Mode::Init,
-                primed: vec![None],
-            };
+            let st = St::new(Mode::Init, vec![None]);
             if grant == EffectGrant::Denied {
                 assert!(matches!(
                     s.action_root(facts.search.init, &None, st),

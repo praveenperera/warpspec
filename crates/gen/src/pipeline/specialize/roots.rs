@@ -79,10 +79,7 @@ impl<'a> Spec<'a> {
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
         self.phase = EffectPhase::Init;
-        let st = St {
-            mode: Mode::Init,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(Mode::Init, vec![None; self.vars()]);
         let r = self.action_root(init, &None, st).map_err(refused);
         let left = self.regs.take().unwrap_or_default();
         self.int_registers = left
@@ -107,10 +104,7 @@ impl<'a> Spec<'a> {
                 var: None,
                 why: "a TLC action index past the ABI's range".into(),
             })?;
-            let st = St {
-                mode: Mode::Next,
-                primed: vec![None; self.vars()],
-            };
+            let st = St::new(Mode::Next, vec![None; self.vars()]);
             let env = self.captured(&action.frames, env::Evaluation::ActionLet);
             let body = if !can_expand {
                 Action::Disabled
@@ -254,7 +248,7 @@ impl<'a> Spec<'a> {
                     act: act.id(),
                     sub: sub.id(),
                 },
-                self.atom(mode, |s, _| s.enabled(act, Some(sub), &env))?,
+                self.atom(mode, |s, st| s.enabled(act, Some(sub), &env, st))?,
             ),
             TemporalTest::Angle { act, sub, enabled } => (
                 TemporalTest::Angle {
@@ -299,10 +293,7 @@ impl<'a> Spec<'a> {
         mode: Mode,
         f: impl FnOnce(&mut Self, &St<'a>) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
-        let st = St {
-            mode,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(mode, vec![None; self.vars()]);
         let block = self.block(|s| {
             let outer = s.b.lift_block();
             let v = f(s, &st);
@@ -319,10 +310,7 @@ impl<'a> Spec<'a> {
             return Ok(None);
         };
         self.phase = EffectPhase::State;
-        let st = St {
-            mode: Mode::View,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(Mode::View, vec![None; self.vars()]);
         let block = self
             .raising(Raising::Fingerprint, |s| {
                 s.block(|s| s.value(e, &None, &st))

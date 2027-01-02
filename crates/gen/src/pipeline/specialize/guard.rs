@@ -124,7 +124,7 @@ impl<'a> Spec<'a> {
         // failed after it, so an error in one shows only then
         ends(search) > 1
             && !action_needs_runtime(search)
-            && (one_path(search) || mode == Mode::Witness && !action_raises(search))
+            && (one_path(search) || mode.keeps_forms() && !action_raises(search))
     }
 
     /// Whether `e` reads no part of a successor, so it assigns no variable: false also where
@@ -141,7 +141,7 @@ impl<'a> Spec<'a> {
             check: Check::Single,
             ..Seen::default()
         };
-        if st.mode != Mode::Next
+        if !matches!(st.mode, Mode::Next | Mode::Collect)
             || !self.unprimed(e, &mut seen)
             || !self.unprimed_names(env, &mut seen)
         {
@@ -151,8 +151,8 @@ impl<'a> Spec<'a> {
             // a universal action visits the tail in reverse order. A fault can
             // then precede a false test that would have hidden it as a value
             let current = St {
-                mode: Mode::Next,
-                primed: vec![None; st.primed.len()],
+                before: st.before.detached(),
+                ..St::new(st.mode, vec![None; st.primed.len()])
             };
             let walk = self.trial(|s| s.scoped(e, env, Rc::new(Cont::Passed(0)), current))?;
             let value = self

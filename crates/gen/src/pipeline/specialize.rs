@@ -161,6 +161,9 @@ pub(crate) enum Mode {
     Init,
     /// Next: an unprimed variable is the current state's, a primed one the successor's
     Next,
+    /// The first action of a composition an ENABLED searches or a predicate tests. TLC builds
+    /// its states with the walk Next takes, and keeps them only to start the second action
+    Collect,
     /// A search for an ENABLED or fairness witness, with its own primed slots
     Witness,
     /// Inside a prime in a witness, ordinary variables name witness slots
@@ -187,7 +190,13 @@ pub(crate) enum Mode {
 
 impl Mode {
     fn action(self) -> bool {
-        matches!(self, Self::Next | Self::Witness)
+        matches!(self, Self::Next | Self::Collect | Self::Witness)
+    }
+
+    /// Whether each assigned value keeps the form TLC holds it in. Next's own assignments are
+    /// facts of the variable
+    fn keeps_forms(self) -> bool {
+        matches!(self, Self::Collect | Self::Witness)
     }
 }
 
@@ -196,7 +205,55 @@ impl Mode {
 #[derive(Clone)]
 pub(crate) struct St<'a> {
     mode: Mode,
+    before: Before<'a>,
+    /// The walk enters an action that TLC reached by no conjunct, so it is walked even where
+    /// every variable is assigned
+    entered: bool,
     primed: Vec<Option<Assignment<'a>>>,
+}
+
+/// The state a step starts from, which its unprimed variables name
+#[derive(Clone)]
+enum Before<'a> {
+    /// The one the mode names
+    Stored,
+    /// What one path of a composition's first action assigned. TLC keeps the state as the path
+    /// left it, neither complete nor normalized
+    Walked {
+        /// Tells the values names have here from those they have elsewhere
+        id: env::FrameId,
+        state: Rc<[Option<Assignment<'a>>]>,
+    },
+}
+
+impl Before<'_> {
+    fn id(&self) -> Option<env::FrameId> {
+        match self {
+            Self::Stored => None,
+            Self::Walked { id, .. } => Some(*id),
+        }
+    }
+
+    /// The same state for a search of its own, which enumerates no union assigned before it
+    fn detached<'b>(&self) -> Before<'b> {
+        match self {
+            Self::Stored => Before::Stored,
+            Self::Walked { id, state } => Before::Walked {
+                id: *id,
+                state: state.iter().map(detached).collect(),
+            },
+        }
+    }
+}
+
+fn detached<'b>(slot: &Option<Assignment<'_>>) -> Option<Assignment<'b>> {
+    slot.as_ref().map(|x| Assignment {
+        value: x.observe().clone(),
+        facts: match &x.facts {
+            Binding::Stored => Binding::Stored,
+            Binding::Witness(w) => Binding::witness(w.form),
+        },
+    })
 }
 
 #[derive(Clone)]
@@ -212,6 +269,10 @@ enum Binding<'a> {
 }
 
 impl<'a> Binding<'a> {
+    fn witness(form: analysis::ValueForm) -> Self {
+        Self::Witness(Rc::new(WitnessValue { form, union: None }))
+    }
+
     fn bind(&self, value: CoreVal) -> Assignment<'a> {
         Assignment {
             value,
@@ -221,11 +282,31 @@ impl<'a> Binding<'a> {
 }
 
 impl<'a> St<'a> {
+    /// `primed` built from the state `mode` names
+    fn new(mode: Mode, primed: Vec<Option<Assignment<'a>>>) -> Self {
+        Self {
+            mode,
+            before: Before::Stored,
+            entered: false,
+            primed,
+        }
+    }
+
+    /// The same states for a search of its own, which enumerates no union assigned before it
+    fn detached<'b>(&self) -> St<'b> {
+        St {
+            mode: self.mode,
+            before: self.before.detached(),
+            entered: self.entered,
+            primed: self.primed.iter().map(detached).collect(),
+        }
+    }
+
     /// Where `e'` is evaluated from here
     fn successor(&self) -> R<Self> {
         let mode = match self.mode {
             Mode::Next | Mode::Step => Mode::Primed,
-            Mode::Witness => Mode::WitnessPrime,
+            Mode::Collect | Mode::Witness => Mode::WitnessPrime,
             Mode::Edge => Mode::Post,
             Mode::Primed | Mode::WitnessPrime | Mode::Post => {
                 return unsupported("a doubly primed expression");
@@ -237,6 +318,8 @@ impl<'a> St<'a> {
         };
         Ok(St {
             mode,
+            before: self.before.clone(),
+            entered: self.entered,
             primed: self.primed.clone(),
         })
     }
@@ -249,9 +332,15 @@ struct WitnessValue<'a> {
 
 impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
-        match &self.primed.get(v.index())?.as_ref()?.facts {
-            Binding::Witness(w) => Some(w.form),
-            Binding::Stored => None,
+        self.primed.get(v.index())?.as_ref()?.form()
+    }
+}
+
+impl analysis::WitnessForms for Before<'_> {
+    fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
+        match self {
+            Self::Stored => None,
+            Self::Walked { state, .. } => state.get(v.index())?.as_ref()?.form(),
         }
     }
 }
@@ -269,6 +358,14 @@ enum UnionOrder {
 }
 
 impl Assignment<'_> {
+    /// The form of this value alone, none where the facts of the variable tell of it
+    fn form(&self) -> Option<analysis::ValueForm> {
+        match &self.facts {
+            Binding::Witness(w) => Some(w.form),
+            Binding::Stored => None,
+        }
+    }
+
     fn observe(&self) -> &CoreVal {
         if let Binding::Witness(w) = &self.facts
             && let Some(union) = &w.union
@@ -313,8 +410,6 @@ pub(crate) struct Spec<'a> {
     narrowed: HashMap<TempId, Rc<[CanonValue]>>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
-    /// Unprimed source while specializing a right operand.
-    intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -412,7 +507,6 @@ impl<'a> Spec<'a> {
             held: HashMap::new(),
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
-            intermediate: None,
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
@@ -465,21 +559,22 @@ impl<'a> Spec<'a> {
             .map_err(|e| DeclineReason::from(e).into())
     }
 
-    /// Whether an unprimed variable of `mode` is read from a state TLC fingerprinted whole. A
+    /// Whether an unprimed variable of `st` is read from a state TLC fingerprinted whole. A
     /// VIEW fingerprints only its own value, a random walk fingerprints nothing, and an
     /// invariant also runs on the successors a constraint prunes before their fingerprint
-    fn reads_fingerprinted(&self, mode: Mode) -> bool {
+    fn reads_fingerprinted(&self, st: &St<'_>) -> bool {
         let plan = &self.input.plan;
-        if plan.view.is_some()
+        if matches!(st.before, Before::Walked { .. })
+            || plan.view.is_some()
             || self.input.config.admission == warpspec_sema::startup::StateAdmission::RandomWalk
         {
             return false;
         }
-        match mode {
+        match st.mode {
             Mode::Next | Mode::Step | Mode::Edge => true,
-            Mode::Witness if self.phase == EffectPhase::Successor => true,
-            Mode::Witness if self.phase != EffectPhase::State => false,
-            Mode::State | Mode::Witness | Mode::Atom => {
+            Mode::Collect | Mode::Witness if self.phase == EffectPhase::Successor => true,
+            Mode::Collect | Mode::Witness if self.phase != EffectPhase::State => false,
+            Mode::State | Mode::Collect | Mode::Witness | Mode::Atom => {
                 let checks = &self.input.checks;
                 self.raising == Raising::Liveness
                     || (checks.constraints.is_empty() && checks.action_constraints.is_empty())
@@ -496,10 +591,14 @@ impl<'a> Spec<'a> {
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
         let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
-            .fingerprinted(self.reads_fingerprinted(st.mode));
+            .fingerprinted(self.reads_fingerprinted(st));
+        let scope = match st.before {
+            Before::Stored => scope,
+            Before::Walked { .. } => scope.walked(&st.before),
+        };
         match st.mode {
             Mode::WitnessPrime => scope.primed(st),
-            Mode::Witness => scope.witness(st),
+            Mode::Collect | Mode::Witness => scope.witness(st),
             _ => scope,
         }
     }

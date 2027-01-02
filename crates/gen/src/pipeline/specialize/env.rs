@@ -21,7 +21,8 @@ use super::{Mode, Raising, Spec, St};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameId(u64);
 
-/// Monotonic per-specialization allocator of [`FrameId`] values
+/// Monotonic per-specialization allocator of [`FrameId`] values, which also tell apart the
+/// states a composition walks through
 #[derive(Default)]
 pub(super) struct FrameAlloc(u64);
 
@@ -449,6 +450,8 @@ pub(super) struct NamedKey {
     pub raising: Raising,
     pub stage: FaultStage,
     pub phase: EffectPhase,
+    /// The composition state unprimed variables named, if any
+    pub before: Option<FrameId>,
     pub primed: PrimedDeps,
 }
 
@@ -483,6 +486,7 @@ impl Named {
             raising,
             stage,
             phase,
+            before,
             primed,
         } = &self.key;
         let LookupCtx {
@@ -501,6 +505,7 @@ impl Named {
             && *mode == want_mode
             && *stage == want_stage
             && *phase == want_phase
+            && *before == st.before.id()
             && raising.satisfies(want_raising)
             && demand.satisfies(&self.result.value, want_demand)
             && primed.matches(st, changing)
@@ -554,25 +559,25 @@ mod tests {
         let two = CoreVal::Static(tree.int(2));
         let dyn_val = CoreVal::Dynamic(TempId(0), Sort::Dynamic);
 
-        let st_assigned_and_missing = St {
-            mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
-        };
-        let st_primed_mode = St {
-            mode: Mode::Primed,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
-        };
-        let st_slot0_changed = St {
-            mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(two.clone())), None],
-        };
-        let st_slot1_assigned = St {
-            mode: Mode::Next,
-            primed: vec![
+        let st_assigned_and_missing = St::new(
+            Mode::Next,
+            vec![Some(Binding::Stored.bind(one.clone())), None],
+        );
+        let st_primed_mode = St::new(
+            Mode::Primed,
+            vec![Some(Binding::Stored.bind(one.clone())), None],
+        );
+        let st_slot0_changed = St::new(
+            Mode::Next,
+            vec![Some(Binding::Stored.bind(two.clone())), None],
+        );
+        let st_slot1_assigned = St::new(
+            Mode::Next,
+            vec![
                 Some(Binding::Stored.bind(one.clone())),
                 Some(Binding::Stored.bind(two)),
             ],
-        };
+        );
 
         let entry = Named {
             key: NamedKey {
@@ -583,6 +588,7 @@ mod tests {
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                before: None,
                 primed: PrimedDeps::Slots {
                     slots: vec![(0, Some(one)), (1, None)],
                     changing: Some(false),
@@ -656,10 +662,10 @@ mod tests {
     fn primed_reads_records_dedups_and_propagates_changing() {
         let tree = Tree::new(NameTable::new([]));
         let one = CoreVal::Static(tree.int(1));
-        let st = St {
-            mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
-        };
+        let st = St::new(
+            Mode::Next,
+            vec![Some(Binding::Stored.bind(one.clone())), None],
+        );
 
         // empty reads become PrimedDeps::None
         assert_eq!(
@@ -716,21 +722,18 @@ mod tests {
         let truth_val = CoreVal::Static(tree.bool(true));
         let dynamic_val = CoreVal::Dynamic(TempId(0), Sort::Dynamic);
 
-        let st_initial = St {
-            mode: Mode::Next,
-            primed: vec![None, None],
-        };
-        let st_v0_set = St {
-            mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
-        };
-        let st_both_set = St {
-            mode: Mode::Next,
-            primed: vec![
+        let st_initial = St::new(Mode::Next, vec![None, None]);
+        let st_v0_set = St::new(
+            Mode::Next,
+            vec![Some(Binding::Stored.bind(one.clone())), None],
+        );
+        let st_both_set = St::new(
+            Mode::Next,
+            vec![
                 Some(Binding::Stored.bind(one.clone())),
                 Some(Binding::Stored.bind(two.clone())),
             ],
-        };
+        );
 
         fn make_ctx<'a>(
             frame: FrameId,
@@ -763,6 +766,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                before: None,
                 primed: PrimedDeps::None,
             },
             result: truth_val.clone().into(),
@@ -806,6 +810,7 @@ mod tests {
                 raising: Raising::Entry,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                before: None,
                 primed: PrimedDeps::None,
             },
             result: one.clone().into(),
@@ -842,6 +847,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                before: None,
                 primed: PrimedDeps::None,
             },
             result: dynamic_val.into(),
@@ -879,6 +885,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                before: None,
                 primed: PrimedDeps::Slots {
                     slots: vec![(0, Some(one))],
                     changing: None,
@@ -919,6 +926,7 @@ mod tests {
                 raising: Raising::Own,
                 stage: FaultStage::Next,
                 phase: EffectPhase::Successor,
+                before: None,
                 primed: PrimedDeps::Slots {
                     slots: vec![(1, None)],
                     changing: Some(false),

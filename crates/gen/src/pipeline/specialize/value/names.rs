@@ -9,7 +9,7 @@ use super::super::entries::Evaluated;
 use super::super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
 };
-use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
+use super::super::{Before, Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use super::Demand;
 use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
 use crate::pipeline::types::{DeclineReason, TrapReason};
@@ -90,8 +90,8 @@ impl<'a> Entered<'a> {
 enum EnabledState {
     /// The one stored state the unprimed variables are read from
     Stored,
-    /// The state an action starts from. Its successors are searched from no assigned variable,
-    /// which an intermediate state of the action would assign, and its effects not repeated
+    /// The state an action starts from, whose successors are searched with no effects, as the
+    /// walk may evaluate the ENABLED again
     ActionSource,
     /// The least image of a stored state under SYMMETRY, which is not the state itself
     LeastImage,
@@ -105,7 +105,7 @@ impl EnabledState {
         match mode {
             Mode::View if symmetry => Self::LeastImage,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
-            Mode::Next | Mode::Witness => Self::ActionSource,
+            Mode::Next | Mode::Collect | Mode::Witness => Self::ActionSource,
             Mode::Init
             | Mode::Candidate
             | Mode::Step
@@ -148,10 +148,10 @@ impl<'a> Spec<'a> {
 
     pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
         let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
-            EnabledState::Stored => return self.enabled(a, None, env),
+            EnabledState::Stored => return self.enabled(a, None, env, st),
             EnabledState::ActionSource => {
-                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() {
-                    return self.enabled(a, None, env);
+                if !self.facts.effects.at(a.id()).any() {
+                    return self.enabled(a, None, env, st);
                 }
                 "an ENABLED outside a predicate over a stored state"
             }
@@ -211,7 +211,7 @@ impl<'a> Spec<'a> {
             };
         }
         if let Bound::Lazy(arg) = &b
-            && matches!(st.mode, Mode::Init | Mode::Next)
+            && matches!(st.mode, Mode::Init | Mode::Next | Mode::Collect)
         {
             arg.read(self, st)?;
         }
@@ -252,6 +252,7 @@ impl<'a> Spec<'a> {
             raising: self.raising,
             stage: self.stage,
             phase: self.phase,
+            before: st.before.id(),
             primed,
         };
         if let Some(scope) = self.names.last_mut() {
@@ -320,11 +321,21 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
-                .as_ref()
-                .expect("complete intermediate")
-                .observe()
-                .clone()),
+            Mode::Next
+            | Mode::Collect
+            | Mode::Witness
+            | Mode::State
+            | Mode::View
+            | Mode::Step
+            | Mode::Atom
+            | Mode::Edge
+                if let Before::Walked { state, .. } = &st.before =>
+            {
+                match &state[v.index()] {
+                    Some(x) => Ok(x.observe().clone()),
+                    None => self.unassigned(v, e),
+                }
+            }
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -334,6 +345,7 @@ impl<'a> Spec<'a> {
                 Ok(self.bind(CoreExpr::ReadVar(v), sort))
             }
             Mode::Next
+            | Mode::Collect
             | Mode::Witness
             | Mode::State
             | Mode::View
@@ -348,7 +360,7 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_primed(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
+            Mode::Next | Mode::Collect | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
             Mode::Candidate => self.fail(
                 FaultCause::UndefinedIdent,
@@ -376,27 +388,31 @@ impl<'a> Spec<'a> {
                 reads.record_changing();
             }
         }
-        let program = &self.input.program;
-        let name = match v.index().checked_sub(self.vars()) {
-            None => program.var_name(v),
-            Some(apart) => &program.fresh[apart],
-        };
         match st.primed.get(v.index()) {
             Some(Some(x)) => Ok(x.observe().clone()),
-            Some(None) | None if self.changing => self.fail(
-                FaultCause::EvalError,
-                warpspec_sema::messages::subscript_unassigned(name),
-                Some(e.id()),
-            ),
-            Some(None) | None => self.fail(
-                FaultCause::UndefinedIdent,
-                format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    name
-                ),
-                Some(e.id()),
-            ),
+            Some(None) | None if self.changing => {
+                let label = warpspec_sema::messages::subscript_unassigned(self.slot_name(v));
+                self.fail(FaultCause::EvalError, label, Some(e.id()))
+            }
+            Some(None) | None => self.unassigned(v, e),
         }
+    }
+
+    fn slot_name(&self, v: VarId) -> &str {
+        let program = &self.input.program;
+        match v.index().checked_sub(self.vars()) {
+            None => program.var_name(v),
+            Some(apart) => &program.fresh[apart],
+        }
+    }
+
+    /// TLC's error for a variable the state it is read from leaves unassigned
+    fn unassigned(&mut self, v: VarId, e: &Expr) -> R<CoreVal> {
+        let label = format!(
+            "In evaluation, the identifier {} is either undefined or not an operator",
+            self.slot_name(v)
+        );
+        self.fail(FaultCause::UndefinedIdent, label, Some(e.id()))
     }
 
     /// Runs `f` one operator call deeper, declining recursion no static argument bounds
@@ -547,15 +563,16 @@ impl<'a> Spec<'a> {
         Ok(same)
     }
 
-    /// Whether `ENABLED act`, or `ENABLED <<act>>_sub`, holds in the state unprimed variables
-    /// read
+    /// Whether `ENABLED act`, or `ENABLED <<act>>_sub`, holds in the state the unprimed
+    /// variables of `st` read
     pub(in crate::pipeline::specialize) fn enabled(
         &mut self,
         act: &'a Expr,
         sub: Option<&'a Expr>,
         env: &Env<'a>,
+        st: &St,
     ) -> R<CoreVal> {
-        let search = self.witnesses(act, sub, env)?;
+        let search = self.witnesses(act, sub, env, st.before.detached())?;
         Ok(self.witness(Seek::Any, search))
     }
 

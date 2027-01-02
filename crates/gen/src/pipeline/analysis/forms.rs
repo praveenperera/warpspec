@@ -599,7 +599,8 @@ impl<'a, 'v> Forms<'a, 'v> {
         Forms {
             input,
             vars,
-            frozen: if matches!(vars.slots, Slots::Primed(..)) {
+            // an assignment to a frozen variable can give it another value
+            frozen: if matches!(vars.slots, Slots::Primed(..)) || vars.walked.is_some() {
                 None
             } else {
                 frozen

@@ -37,6 +37,7 @@ impl MemberTests {
             Mode::Init if members > MAX_UNROLL => Self::Decided,
             Mode::Init
             | Mode::Next
+            | Mode::Collect
             | Mode::Witness
             | Mode::WitnessPrime
             | Mode::State

@@ -47,7 +47,7 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
     ) -> R<Stream> {
         self.charge(1)?;
-        if st.mode == super::super::Mode::Witness
+        if st.mode.keeps_forms()
             && let Some(v) = self.target(e, env, st)?
             && let Some(assignment) = &st.primed[v.index()]
             && let super::super::Binding::Witness(w) = &assignment.facts
