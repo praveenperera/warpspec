@@ -363,25 +363,24 @@ impl<'a> Spec<'a> {
         };
         let want = self.int(width)?;
         let extra = match usage {
-            TupleUse::Unsettled => Some(
+            TupleUse::Unsettled => Some((
+                self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?,
                 "a key longer than the bounds of a function that another operation may have built",
-            ),
-            TupleUse::Clause => {
-                Some("an EXCEPT at a tuple of another width than the function's bounds")
-            }
-            TupleUse::Binding(TupleWidth::Unsettled) => {
-                Some("a tuple of names bound to more parts, which TLC reads or refuses by its form")
-            }
+            )),
+            TupleUse::Clause => Some((
+                self.eq(len.clone(), want.clone(), id)?,
+                "an EXCEPT at a tuple of another width than the function's bounds",
+            )),
+            TupleUse::Binding(TupleWidth::Unsettled) => Some((
+                self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?,
+                "a tuple of names bound to more parts, which TLC reads or refuses by its form",
+            )),
             TupleUse::SingleFormal
             | TupleUse::FirstParts
             | TupleUse::WholeKey
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => None,
         };
-        if let Some(why) = extra {
-            let fits = match usage {
-                TupleUse::Clause => self.eq(len.clone(), want.clone(), id)?,
-                _ => self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?,
-            };
+        if let Some((fits, why)) = extra {
             if static_bool(&fits) == Some(false)
                 && matches!(usage, TupleUse::Unsettled | TupleUse::Clause)
             {

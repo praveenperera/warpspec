@@ -189,19 +189,17 @@ impl<'a> Spec<'a> {
         if let Some(c) = self.constructor(f, env) {
             return Some(c);
         }
-        let (whole, part) = match &f.kind {
-            ExprKind::Label(x) => return self.updated_constructor(x, env, st),
-            ExprKind::Field(whole, name) => (whole, Part::Field(name)),
-            ExprKind::App(whole, args) => match args.as_slice() {
-                [
-                    Expr {
-                        kind: ExprKind::Lit(Literal::Int(i)),
-                        ..
-                    },
-                ] => (whole, Part::At(usize::try_from(*i).ok()?.checked_sub(1)?)),
-                _ => return None,
-            },
-            _ => return None,
+        let (whole, part) = if let ExprKind::Label(x) = &f.kind {
+            return self.updated_constructor(x, env, st);
+        } else if let ExprKind::Field(whole, name) = &f.kind {
+            (whole, Part::Field(name))
+        } else if let ExprKind::App(whole, args) = &f.kind
+            && let [x] = args.as_slice()
+            && let ExprKind::Lit(Literal::Int(i)) = &x.kind
+        {
+            (whole, Part::At(usize::try_from(*i).ok()?.checked_sub(1)?))
+        } else {
+            return None;
         };
         let (whole, inner) = self.unwrap_set_tracked(st, whole, env)?;
         let value = match (&whole.kind, part) {
