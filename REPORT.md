@@ -2,7 +2,48 @@ WORKING
 
 # Second round: GPU report, search time, cache warning
 
-On top of the accepted `4f22e5a1`. All three tasks are written and pushed; the final checks are running.
+On top of the accepted `4f22e5a1`, in these commits: `dfb6793c` (report), `412c089e`, `931020c0`, `cadf3166`, `e845bfc3`, `03ded9ea` (times), `5cc320b4` (cache). The sections after this one are the first round's, with the accepted differences marked.
+
+## What changed
+
+1. **`--gpu-report` on a spec with no behavior.** Such a spec passes at startup, and the report took that answer for its own. It now gives the report, in text and as `"kind":"gpu_report"`, exit 0. With `--simulate`, where a check stops because there is no state to start from, it gives the report too. That stop has its own type, `Stop::NoBehavior`, so the report does not read its text. Nothing is printed, written or run; a spec whose `ASSUME` runs a process is still refused, as `docs/cli.md` says.
+2. **`stats.seconds` is the search alone.** So are `simulation.seconds`, `timings.search_s` and the rates. The engine that searches measures itself once, and a compiled search puts its time on its claim; reports, checkpoints and recovery read it there. `docs/architecture.md` ("Run times") names the owners.
+   - Compile time uses the fields that were already there: `timings.generate_s` (spec to model) and `timings.build_s` (model to machine code or kernels). They now have descriptions in the schema and a table in `docs/cli.md`.
+   - The JIT compiles some code only once the search calls for it. MCWriteThroughCache spent 2.6 s there in the middle of its search. That time moved to `build_s`.
+   - The lines of `src/report/render/tlc.rs` that print run times are not edited.
+3. **A cache that cannot be used** gives one `warning:` line with the reason on stderr, for `check` and `tlc`. Answer, exit code and stdout are those of a good cache. `--json`, `--quiet` and `--no-cache` print none. `src/cache/health.rs` decides, for `doctor` and the checks alike.
+   - Found on the way: **a user with no home directory got `fault: no cache directory` and no answer from every check, where v0.4.0 answered.** The check now goes on and warns.
+
+## Decisions
+
+- **Startup is not search time.** v0.4.0's interpreter and its compiled runs differed there. Now `ASSUME`s are outside `seconds` in every engine. `TLCGet("duration")` and time limits still count from the start of the run.
+- A stopped check has no totals, so `search_s` is 0, as in v0.4.0. Its compile times stay.
+- v0.4.0 in fact stopped a `--cpu-backend jit` check whose cache could not be used (exit 1, usage error). The automatic choice and `tlc` said nothing. My first report had this wrong. I followed your description: name the problem and go on.
+- The warning also comes when the interpreter answers, which needs no cache. One rule for every check is easier to rely on than one that depends on which engine won.
+- No warning when the compiled model came from the cache, so a read-only shared cache that serves the check stays silent.
+- A forced `--cpu-backend rustc` still stops when its cache cannot be used, as in v0.4.0, after the warning. That backend is leaving, so I did not change it. `--no-cache` works.
+- The claim's wire version and `HOST_VERSION` went up by one, because the claim carries the time. Cached models are compiled once more after the upgrade.
+
+## Comparison with v0.4.0
+
+Times are in seconds. v0.4.0 is its release build, this branch a debug build, so compare cold with warm in one row and not the two versions. TLC has no counterpart to these fields.
+
+| Case | v0.4.0 cold | v0.4.0 warm | `5cc320b4`, before the last fix, cold | Now cold | Now warm |
+|---|---|---|---|---|---|
+| MCWriteThroughCache, `seconds` (5,196 distinct, 28,170 generated in all) | 0.0171 | 0.0183 | 2.73 | 0.0882 | 0.0880 |
+| the same, `build_s` | 0.348 | 0.017 | 4.75 | 6.65 | 0 |
+| InternShapes, JIT, `seconds` (107 distinct, 152 generated) | 0.00027 | 0.00030 | 0.00045 | 0.00045 | 0.00039 |
+| InternShapes, 50 walks on the JIT, `seconds` | 0.00075 | 0.00097 | 0.00106 | 0.00106 | 0.00109 |
+
+| Case | v0.4.0 | `4f22e5a1` | Now |
+|---|---|---|---|
+| `--gpu-report` on PrintValues and SimpleMath | The report, exit 0 | "No error has been found.", no `kind` | The report, exit 0 |
+| `--gpu-report --json` on the 206 corpus configs | | | None that had the report lost it |
+| Cache path is a file, automatic choice | Answer, silent | Answer, silent | Answer and one warning |
+| the same, forced JIT | Exit 1, usage error | Answer, silent | Answer and one warning |
+| No home directory, automatic choice | Answer | `fault`, exit 1 | Answer and one warning |
+
+In the corpus sweep, 21 configs that v0.4.0 called eligible are now reported as not eligible, each with its blocker, and one (`SlidingPuzzles`) the other way. That is what the new compiler admits, not the report, and I did not change it. Examples: `GameOfLife`, `MCWriteThroughCache`, `MCFlashWithMutex`, `MCbtree`.
 
 # Output safety, `doctor`, `cache status` and cache ownership
 
