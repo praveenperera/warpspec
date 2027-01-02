@@ -1,0 +1,1201 @@
+cfg	option	compiler_outcome	compiler_reason	base_plain_answers	plain_equals_v040
+specs/regress/AcCdot.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/AcCdotMemo.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/AnyToString.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/CdotAFailEnabled.cfg	compact64	declined	unsupported_feature	True	False
+specs/regress/CdotAssigned.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/CdotConstraint.cfg	compact64	declined	unsupported_effect	True	True
+specs/regress/CdotConstraintLevel.cfg	compact64	declined	unsupported_effect	True	True
+specs/regress/CdotNestedConstraint.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/CdotPrimeLateEnabled.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/CdotStateEnabled.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/CdotStateLevel.cfg	compact64	declined	unsupported_effect	True	True
+specs/regress/ChooseOrderMixed.cfg	compact64	declined	identity_sensitive	True	False
+specs/regress/ChooseOrderSets.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/ChooseOrderVar.cfg	compact64	encoding		True	True
+specs/regress/CrossTypeShortCircuit.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/DeepRecursion.cfg	compact64	declined	unbounded_recursion	True	True
+specs/regress/DyadicMsgs.cfg	compact64	trapped	unsupported_builtin	True	True
+specs/regress/EmptyDomainOrderCycle.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/EmptyExcept.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/EmptySelect.cfg	compact64	trapped	unsupported	True	True
+specs/regress/EnumExceptKinds.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/ExceptNullableNestedKey.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/FieldImport.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/FieldOrderReverse.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/FoldMixedNested.cfg	compact64	trapped	set_order	True	True
+specs/regress/FoldMixedSet.cfg	compact64	trapped	set_order	True	True
+specs/regress/FunKeyLater.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/FunctionDomainsPass.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/GuardedCase.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/IntOverflow.cfg	compact64	trapped	capacity	True	False
+specs/regress/InternFunDomain.cfg	compact64	trapped	unsupported	True	True
+specs/regress/InternLazyDomain.cfg	compact64	trapped	unsupported	True	True
+specs/regress/InternNewNames.cfg	compact64	trapped	unsupported	True	True
+specs/regress/InternSkippedNames.cfg	compact64	trapped	unsupported	True	True
+specs/regress/InternSym.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/InternSymTrace.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/InvKindClashTyped.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/InvNotBoolean.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/InvRuntimeNotBoolean.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/JavaEffects.cfg	compact64	trapped	unsupported	True	True
+specs/regress/LargeConst.cfg	compact64	limit	resource_limit	True	True
+specs/regress/LazyAlias.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/LazyApply.cfg	compact64	trapped	unsupported	True	True
+specs/regress/LcpSeq.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/MapClashCmpKeys.cfg	compact64	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	compact64	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	compact64	trapped	mixed_kinds	False	False
+specs/regress/MapClashSortValues.cfg	compact64	unsettled		True	True
+specs/regress/MapCmpErrInSeq.cfg	compact64	declined	unsupported_feature	True	False
+specs/regress/MapDomainEqHolds.cfg	compact64	unsettled		True	True
+specs/regress/MapEnumStore.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentHolds.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentPresent.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapExceptKeyHolds.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/MapExceptKeyInner.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/MapLazyHolds.cfg	compact64	trapped	unsupported	True	True
+specs/regress/MapNestedClashHolds.cfg	compact64	unsettled		True	True
+specs/regress/MapOrderHolds.cfg	compact64	unsettled		True	True
+specs/regress/MapProductKeyInt.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/MapProductKeyStr.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/MapReachMixed.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapReachReached.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapSeqConstraint.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/MapSmallTypeOK.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapStopKeyOrder.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapStopUnion.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MapStopUnionStop.cfg	compact64	declined	identity_sensitive	True	False
+specs/regress/MapToSeq.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/MapTupleKey.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/MapTypedSure.cfg	compact64	unsettled		True	True
+specs/regress/MapZSeqTrace.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/MemFilter.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/ModelKeyTuple.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/NonSetDomainExists.cfg	compact64	encoding		True	True
+specs/regress/NonSetDomainIn.cfg	compact64	encoding		True	True
+specs/regress/PermsOfRuntime.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/RecCacheGuard.cfg	compact64	trapped	recursion_depth	False	False
+specs/regress/RecDataWalk.cfg	compact64	trapped	recursion_depth	True	True
+specs/regress/RecRunaway.cfg	compact64	trapped	recursion_depth	False	False
+specs/regress/RecTreeSplit.cfg	compact64	trapped	recursion_depth	True	True
+specs/regress/RuntimeErrorLevel.cfg	compact64	trapped	unsupported	True	True
+specs/regress/RuntimeLevelBound.cfg	compact64	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBoundCon.cfg	compact64	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterNegative.cfg	compact64	trapped	unsupported	True	True
+specs/regress/RuntimeTupleModelKey.cfg	compact64	declined	identity_sensitive	False	False
+specs/regress/SeqMember.cfg	compact64	unsettled		True	True
+specs/regress/SeqRecordEq.cfg	compact64	unsettled		True	True
+specs/regress/SeqRecordLeft.cfg	compact64	unsettled		True	True
+specs/regress/SetEqModelsHolds.cfg	compact64	unsettled		True	True
+specs/regress/SetInternOrder.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetInternOrderReverse.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetMapCard.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/SetOrderPass.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetSortSizes.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetSortStop.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetSortSymbolic.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetSortTupleRecord.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrder.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrderStop.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SetToSeqStrings.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/SparseBitsetUnion.cfg	compact64	encoding		True	True
+specs/regress/SparseClashMiss.cfg	compact64	unsettled		True	True
+specs/regress/SparseEmptyEq.cfg	compact64	unsettled		True	True
+specs/regress/SparseEqClass.cfg	compact64	unsettled		True	True
+specs/regress/SparseEqMay.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SparseEqSize.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SparseEqSizeKind.cfg	compact64	unsettled		True	True
+specs/regress/SparseFnKeyClash.cfg	compact64	unsettled		True	True
+specs/regress/SparseJoinMiss.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SparseNestedCap.cfg	compact64	unsettled		True	True
+specs/regress/SparseNestedElems.cfg	compact64	unsettled		True	True
+specs/regress/SparseNestedElemsMiss.cfg	compact64	unsettled		True	True
+specs/regress/SparseNestedMiss.cfg	compact64	unsettled		True	True
+specs/regress/SparseNestedSet.cfg	compact64	unsettled		True	True
+specs/regress/SparseRecClash.cfg	compact64	unsettled		True	True
+specs/regress/SparseSetField.cfg	compact64	unsettled		True	True
+specs/regress/SparseSetFieldMiss.cfg	compact64	unsettled		True	True
+specs/regress/SparseSubsetCap.cfg	compact64	unsettled		True	True
+specs/regress/SparseSubsetStop.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/SparseTupClash.cfg	compact64	unsettled		True	True
+specs/regress/SparseVarClash.cfg	compact64	unsettled		True	True
+specs/regress/SparseVarMiss.cfg	compact64	unsettled		True	True
+specs/regress/SpecLevelsEnabled.cfg	compact64	declined	action_split	True	True
+specs/regress/SpecPartsInitOnly.cfg	compact64	declined	action_split	True	True
+specs/regress/StaticMemo.cfg	compact64	limit	resource_limit	True	True
+specs/regress/SubsetBaseCheck.cfg	compact64	declined	unsupported_feature	True	False
+specs/regress/SubsetFilter.cfg	compact64	limit	resource_limit	True	True
+specs/regress/SubsetFilterEqual.cfg	compact64	limit	resource_limit	True	True
+specs/regress/SubsetFilterForms.cfg	compact64	declined	startup_admission	True	True
+specs/regress/SubstScope.cfg	compact64	declined	startup_admission	True	True
+specs/regress/SymShapeSet.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/SymShapes.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/TupleRecordEq.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/TupleRecordSizes.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/VarExceptDynamicKey.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/VarMapCoerce.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/VarModelSelect.cfg	compact64	unsettled		True	True
+specs/regress/VarNullFunEq.cfg	compact64	declined	identity_sensitive	True	True
+specs/regress/VarPackedTuple.cfg	compact64	unsettled		True	True
+specs/regress/VarPackedTupleLeftStop.cfg	compact64	unsettled		True	True
+specs/regress/VarPackedTupleRight.cfg	compact64	unsettled		True	True
+specs/regress/VarPackedTupleStop.cfg	compact64	unsettled		True	True
+specs/regress/VarRecordDomain.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/VarRecordTuple.cfg	compact64	unsettled		True	True
+specs/regress/VarRuntimeTuple.cfg	compact64	unsettled		True	True
+specs/regress/VarRuntimeTupleEq.cfg	compact64	unsettled		True	True
+specs/regress/VarRuntimeTupleEqRight.cfg	compact64	unsettled		True	True
+specs/regress/VarRuntimeTupleRight.cfg	compact64	unsettled		True	True
+specs/regress/VarSelectProduct.cfg	compact64	unsettled		True	True
+specs/regress/VarTupleEq.cfg	compact64	unsettled		True	True
+specs/regress/VariantMsgs.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/VariantMsgsTrace.cfg	compact64	trapped	mixed_kinds	True	True
+specs/regress/VariantRecordEqStop.cfg	compact64	declined	identity_sensitive	True	True
+tests/specs/CompactFull.cfg	compact64	limit	resource_limit	True	True
+tests/specs/InternActionBadDom.cfg	compact64	encoding		True	True
+tests/specs/ListedSubSeqAlwaysError.cfg	compact64	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqEdgeCases.cfg	compact64	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqError.cfg	compact64	declined	identity_sensitive	True	True
+tests/specs/UnionGuardedBesideBitset.cfg	compact64	trapped	unsupported	True	True
+tests/specs/WideMax.cfg	compact64	declined	unsupported_feature	True	True
+tests/specs/WideMaxOk.cfg	compact64	declined	unsupported_feature	True	True
+tests/specs/WideTrace.cfg	compact64	declined	unsupported_feature	True	True
+tests/specs/WideTraceOk.cfg	compact64	declined	unsupported_feature	True	True
+tests/specs/Width.cfg	compact64	declined	unsupported_feature	True	True
+specs/regress/AcCdot.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/AcCdotMemo.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/AnyToString.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/CdotAFailEnabled.cfg	compact	declined	unsupported_feature	True	False
+specs/regress/CdotAssigned.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/CdotConstraint.cfg	compact	declined	unsupported_effect	True	True
+specs/regress/CdotConstraintLevel.cfg	compact	declined	unsupported_effect	True	True
+specs/regress/CdotNestedConstraint.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/CdotPrimeLateEnabled.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/CdotStateEnabled.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/CdotStateLevel.cfg	compact	declined	unsupported_effect	True	True
+specs/regress/ChooseOrderMixed.cfg	compact	declined	identity_sensitive	True	False
+specs/regress/ChooseOrderSets.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/ChooseOrderVar.cfg	compact	encoding		True	True
+specs/regress/CrossTypeShortCircuit.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/DeepRecursion.cfg	compact	declined	unbounded_recursion	True	True
+specs/regress/DyadicMsgs.cfg	compact	trapped	unsupported_builtin	True	True
+specs/regress/EmptyDomainOrderCycle.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/EmptyExcept.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/EmptySelect.cfg	compact	trapped	unsupported	True	True
+specs/regress/EnumExceptKinds.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/ExceptNullableNestedKey.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/FieldImport.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/FieldOrderReverse.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/FoldMixedNested.cfg	compact	trapped	set_order	True	True
+specs/regress/FoldMixedSet.cfg	compact	trapped	set_order	True	True
+specs/regress/FunKeyLater.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/FunctionDomainsPass.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/GuardedCase.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/IntOverflow.cfg	compact	trapped	capacity	True	False
+specs/regress/InternFunDomain.cfg	compact	trapped	unsupported	True	True
+specs/regress/InternLazyDomain.cfg	compact	trapped	unsupported	True	True
+specs/regress/InternNewNames.cfg	compact	trapped	unsupported	True	True
+specs/regress/InternSkippedNames.cfg	compact	trapped	unsupported	True	True
+specs/regress/InternSym.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/InternSymTrace.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/InvKindClashTyped.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/InvNotBoolean.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/InvRuntimeNotBoolean.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/JavaEffects.cfg	compact	trapped	unsupported	True	True
+specs/regress/LargeConst.cfg	compact	limit	resource_limit	True	True
+specs/regress/LazyAlias.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/LazyApply.cfg	compact	trapped	unsupported	True	True
+specs/regress/LcpSeq.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/MapClashCmpKeys.cfg	compact	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	compact	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	compact	trapped	mixed_kinds	False	False
+specs/regress/MapClashSortValues.cfg	compact	unsettled		True	True
+specs/regress/MapCmpErrInSeq.cfg	compact	declined	unsupported_feature	True	False
+specs/regress/MapDomainEqHolds.cfg	compact	unsettled		True	True
+specs/regress/MapEnumStore.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentHolds.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentPresent.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapExceptKeyHolds.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/MapExceptKeyInner.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/MapLazyHolds.cfg	compact	trapped	unsupported	True	True
+specs/regress/MapNestedClashHolds.cfg	compact	unsettled		True	True
+specs/regress/MapOrderHolds.cfg	compact	unsettled		True	True
+specs/regress/MapProductKeyInt.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/MapProductKeyStr.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/MapReachMixed.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapReachReached.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapSeqConstraint.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/MapSmallTypeOK.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapStopKeyOrder.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapStopUnion.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapStopUnionStop.cfg	compact	declined	identity_sensitive	True	False
+specs/regress/MapToSeq.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/MapTupleKey.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/MapTypedSure.cfg	compact	unsettled		True	True
+specs/regress/MapZSeq.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MapZSeqTrace.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/MemFilter.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/ModelKeyTuple.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/NonSetDomainExists.cfg	compact	encoding		True	True
+specs/regress/NonSetDomainIn.cfg	compact	encoding		True	True
+specs/regress/PermsOfRuntime.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/RecAccumLoop.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/RecCacheGuard.cfg	compact	trapped	recursion_depth	False	False
+specs/regress/RecDataWalk.cfg	compact	trapped	recursion_depth	True	True
+specs/regress/RecRunaway.cfg	compact	trapped	recursion_depth	False	False
+specs/regress/RecTreeSplit.cfg	compact	trapped	recursion_depth	True	True
+specs/regress/RuntimeErrorLevel.cfg	compact	trapped	unsupported	True	True
+specs/regress/RuntimeLevelBound.cfg	compact	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBoundCon.cfg	compact	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterNegative.cfg	compact	trapped	unsupported	True	True
+specs/regress/RuntimeTupleModelKey.cfg	compact	declined	identity_sensitive	False	False
+specs/regress/SeqMember.cfg	compact	unsettled		True	True
+specs/regress/SeqRecordEq.cfg	compact	unsettled		True	True
+specs/regress/SeqRecordLeft.cfg	compact	unsettled		True	True
+specs/regress/SetEqModelsHolds.cfg	compact	unsettled		True	True
+specs/regress/SetInternOrder.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetInternOrderReverse.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetMapCard.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/SetOrderPass.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetSortSizes.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetSortStop.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetSortSymbolic.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetSortTupleRecord.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrder.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrderStop.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SetToSeqStrings.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/SparseBitsetUnion.cfg	compact	encoding		True	True
+specs/regress/SparseClashMiss.cfg	compact	unsettled		True	True
+specs/regress/SparseEmptyEq.cfg	compact	unsettled		True	True
+specs/regress/SparseEqClass.cfg	compact	unsettled		True	True
+specs/regress/SparseEqMay.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SparseEqSize.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SparseEqSizeKind.cfg	compact	unsettled		True	True
+specs/regress/SparseFnKeyClash.cfg	compact	unsettled		True	True
+specs/regress/SparseJoinMiss.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SparseNestedCap.cfg	compact	unsettled		True	True
+specs/regress/SparseNestedElems.cfg	compact	unsettled		True	True
+specs/regress/SparseNestedElemsMiss.cfg	compact	unsettled		True	True
+specs/regress/SparseNestedMiss.cfg	compact	unsettled		True	True
+specs/regress/SparseNestedSet.cfg	compact	unsettled		True	True
+specs/regress/SparseRecClash.cfg	compact	unsettled		True	True
+specs/regress/SparseSetField.cfg	compact	unsettled		True	True
+specs/regress/SparseSetFieldMiss.cfg	compact	unsettled		True	True
+specs/regress/SparseSubsetCap.cfg	compact	unsettled		True	True
+specs/regress/SparseSubsetStop.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/SparseTupClash.cfg	compact	unsettled		True	True
+specs/regress/SparseVarClash.cfg	compact	unsettled		True	True
+specs/regress/SparseVarMiss.cfg	compact	unsettled		True	True
+specs/regress/SpecLevelsEnabled.cfg	compact	declined	action_split	True	True
+specs/regress/SpecPartsInitOnly.cfg	compact	declined	action_split	True	True
+specs/regress/StaticMemo.cfg	compact	limit	resource_limit	True	True
+specs/regress/SubsetBaseCheck.cfg	compact	declined	unsupported_feature	True	False
+specs/regress/SubsetFilter.cfg	compact	limit	resource_limit	True	True
+specs/regress/SubsetFilterEqual.cfg	compact	limit	resource_limit	True	True
+specs/regress/SubsetFilterForms.cfg	compact	declined	startup_admission	True	True
+specs/regress/SubstScope.cfg	compact	declined	startup_admission	True	True
+specs/regress/SymShapeSet.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/SymShapes.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/TupleRecordEq.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/TupleRecordSizes.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/VarExceptDynamicKey.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/VarMapCoerce.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/VarModelSelect.cfg	compact	unsettled		True	True
+specs/regress/VarNullFunEq.cfg	compact	declined	identity_sensitive	True	True
+specs/regress/VarPackedTuple.cfg	compact	unsettled		True	True
+specs/regress/VarPackedTupleLeftStop.cfg	compact	unsettled		True	True
+specs/regress/VarPackedTupleRight.cfg	compact	unsettled		True	True
+specs/regress/VarPackedTupleStop.cfg	compact	unsettled		True	True
+specs/regress/VarRecordDomain.cfg	compact	declined	unsupported_feature	True	True
+specs/regress/VarRecordTuple.cfg	compact	unsettled		True	True
+specs/regress/VarRuntimeTuple.cfg	compact	unsettled		True	True
+specs/regress/VarRuntimeTupleEq.cfg	compact	unsettled		True	True
+specs/regress/VarRuntimeTupleEqRight.cfg	compact	unsettled		True	True
+specs/regress/VarRuntimeTupleRight.cfg	compact	unsettled		True	True
+specs/regress/VarSelectProduct.cfg	compact	unsettled		True	True
+specs/regress/VarTupleEq.cfg	compact	unsettled		True	True
+specs/regress/VariantMsgs.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/VariantMsgsTrace.cfg	compact	trapped	mixed_kinds	True	True
+specs/regress/VariantRecordEqStop.cfg	compact	declined	identity_sensitive	True	True
+tests/specs/CompactFull.cfg	compact	limit	resource_limit	True	True
+tests/specs/InternActionBadDom.cfg	compact	encoding		True	True
+tests/specs/ListedSeqOps.cfg	compact	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqAlwaysError.cfg	compact	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqEdgeCases.cfg	compact	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqError.cfg	compact	declined	identity_sensitive	True	True
+tests/specs/UnionGuardedBesideBitset.cfg	compact	trapped	unsupported	True	True
+tests/specs/WideFan.cfg	compact	declined	unsupported_feature	True	True
+tests/specs/WideMax.cfg	compact	declined	unsupported_feature	True	True
+tests/specs/WideMaxOk.cfg	compact	declined	unsupported_feature	True	True
+tests/specs/WideTrace.cfg	compact	declined	unsupported_feature	True	True
+tests/specs/WideTraceOk.cfg	compact	declined	unsupported_feature	True	True
+tests/specs/Width.cfg	compact	declined	unsupported_feature	True	True
+tests/specs/WorkerFailures.cfg	compact	limit	resource_limit	True	True
+specs/regress/CdotAFailProp.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/CdotNested.cfg	spill	declined	unsupported_feature	True	False
+specs/regress/CdotPruned.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/CdotPrunedBad.cfg	spill	declined	unsupported_feature	True	False
+specs/regress/FairScopeArgs.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/LevelLive.cfg	spill	declined	unsupported_effect	True	True
+specs/regress/LevelLiveViolated.cfg	spill	declined	unsupported_effect	True	True
+specs/regress/LiveActionStops.cfg	spill	trapped	unsupported	True	False
+specs/regress/LiveCdotFair.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/LiveCdotFairOn.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/LiveCdotFairOnBad.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/LiveChunkShared.cfg	spill	declined	unsupported_effect	True	False
+specs/regress/LiveFirst.cfg	spill	declined	unsupported_effect	True	True
+specs/regress/LiveInitPrint.cfg	spill	declined	unsupported_effect	True	False
+specs/regress/LiveInitProp.cfg	spill	declined	unsupported_effect	True	False
+specs/regress/LiveInitPropOrder.cfg	spill	declined	unsupported_effect	True	False
+specs/regress/LivePrunedOrder.cfg	spill	declined	unsupported_effect	True	False
+specs/regress/LivePureOrderCdot.cfg	spill	declined	unsupported_feature	True	False
+specs/regress/LiveRuntimeInit.cfg	spill	declined	unsupported_effect	True	True
+specs/regress/LiveRuntimeReturn.cfg	spill	trapped	unsupported	True	True
+specs/regress/PropIgnoreArg.cfg	spill	declined	unsupported_feature	True	True
+specs/regress/SearchOrder.cfg	spill	trapped	unsupported	True	True
+specs/regress/SnapshotFold.cfg	spill	trapped	mixed_kinds	True	True
+specs/regress/SnapshotFoldUnfair.cfg	spill	trapped	mixed_kinds	True	False
+specs/regress/SpecPartsInitOnlyStarts.cfg	spill	declined	action_split	True	True
+specs/regress/ViewLiveFail.cfg	spill	unsupported		True	False
+specs/regress/ViewMixedAtoms.cfg	spill	unsupported		False	False
+specs/regress/ViewMixedAtomsRecurring.cfg	spill	unsupported		False	False
+specs/regress/ViewPass.cfg	spill	unsupported		False	False
+specs/regress/ViewPrunedInitAct.cfg	spill	unsupported		True	False
+specs/regress/AcCdot.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/AcCdotMemo.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/AnyToString.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/CdotAFailEnabled.cfg	cspill	declined	unsupported_feature	True	False
+specs/regress/CdotAssigned.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/CdotConstraint.cfg	cspill	declined	unsupported_effect	True	True
+specs/regress/CdotConstraintLevel.cfg	cspill	declined	unsupported_effect	True	True
+specs/regress/CdotNestedConstraint.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/CdotPrimeLateEnabled.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/CdotStateEnabled.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/CdotStateLevel.cfg	cspill	declined	unsupported_effect	True	True
+specs/regress/ChooseOrderMixed.cfg	cspill	declined	identity_sensitive	True	False
+specs/regress/ChooseOrderSets.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/ChooseOrderVar.cfg	cspill	encoding		True	True
+specs/regress/CrossTypeShortCircuit.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/DeepRecursion.cfg	cspill	declined	unbounded_recursion	True	True
+specs/regress/DyadicMsgs.cfg	cspill	trapped	unsupported_builtin	True	True
+specs/regress/EmptyDomainOrderCycle.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/EmptyExcept.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/EmptySelect.cfg	cspill	trapped	unsupported	True	True
+specs/regress/EnumExceptKinds.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/ExceptNullableNestedKey.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/FieldImport.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/FieldOrderReverse.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/FoldMixedNested.cfg	cspill	trapped	set_order	True	True
+specs/regress/FoldMixedSet.cfg	cspill	trapped	set_order	True	True
+specs/regress/FunKeyLater.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/FunctionDomainsPass.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/GuardedCase.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/IntOverflow.cfg	cspill	trapped	capacity	True	False
+specs/regress/InternFunDomain.cfg	cspill	trapped	unsupported	True	True
+specs/regress/InternLazyDomain.cfg	cspill	trapped	unsupported	True	True
+specs/regress/InternNewNames.cfg	cspill	trapped	unsupported	True	True
+specs/regress/InternSkippedNames.cfg	cspill	trapped	unsupported	True	True
+specs/regress/InternSym.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/InternSymTrace.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/InvKindClashTyped.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/InvNotBoolean.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/InvRuntimeNotBoolean.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/JavaEffects.cfg	cspill	trapped	unsupported	True	True
+specs/regress/LargeConst.cfg	cspill	limit	resource_limit	True	True
+specs/regress/LazyAlias.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/LazyApply.cfg	cspill	trapped	unsupported	True	True
+specs/regress/LcpSeq.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/MapClashCmpKeys.cfg	cspill	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	cspill	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	cspill	trapped	mixed_kinds	False	False
+specs/regress/MapClashSortValues.cfg	cspill	unsettled		True	True
+specs/regress/MapCmpErrInSeq.cfg	cspill	declined	unsupported_feature	True	False
+specs/regress/MapDomainEqHolds.cfg	cspill	unsettled		True	True
+specs/regress/MapEnumStore.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentHolds.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentPresent.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapExceptKeyHolds.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/MapExceptKeyInner.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/MapLazyHolds.cfg	cspill	trapped	unsupported	True	True
+specs/regress/MapNestedClashHolds.cfg	cspill	unsettled		True	True
+specs/regress/MapOrderHolds.cfg	cspill	unsettled		True	True
+specs/regress/MapProductKeyInt.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/MapProductKeyStr.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/MapReachMixed.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapReachReached.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapSeqConstraint.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/MapSmallTypeOK.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapStopKeyOrder.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapStopUnion.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapStopUnionStop.cfg	cspill	declined	identity_sensitive	True	False
+specs/regress/MapToSeq.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/MapTupleKey.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/MapTypedSure.cfg	cspill	unsettled		True	True
+specs/regress/MapZSeq.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MapZSeqTrace.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/MemFilter.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/ModelKeyTuple.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/NonSetDomainExists.cfg	cspill	encoding		True	True
+specs/regress/NonSetDomainIn.cfg	cspill	encoding		True	True
+specs/regress/PermsOfRuntime.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/RecAccumLoop.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/RecCacheGuard.cfg	cspill	trapped	recursion_depth	False	False
+specs/regress/RecDataWalk.cfg	cspill	trapped	recursion_depth	True	True
+specs/regress/RecRunaway.cfg	cspill	trapped	recursion_depth	False	False
+specs/regress/RecTreeSplit.cfg	cspill	trapped	recursion_depth	True	True
+specs/regress/RuntimeErrorLevel.cfg	cspill	trapped	unsupported	True	True
+specs/regress/RuntimeLevelBound.cfg	cspill	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBoundCon.cfg	cspill	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterNegative.cfg	cspill	trapped	unsupported	True	True
+specs/regress/RuntimeTupleModelKey.cfg	cspill	declined	identity_sensitive	False	False
+specs/regress/SeqMember.cfg	cspill	unsettled		True	True
+specs/regress/SeqRecordEq.cfg	cspill	unsettled		True	True
+specs/regress/SeqRecordLeft.cfg	cspill	unsettled		True	True
+specs/regress/SetEqModelsHolds.cfg	cspill	unsettled		True	True
+specs/regress/SetInternOrder.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetInternOrderReverse.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetMapCard.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/SetOrderPass.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetSortSizes.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetSortStop.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetSortSymbolic.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetSortTupleRecord.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrder.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrderStop.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SetToSeqStrings.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/SparseBitsetUnion.cfg	cspill	encoding		True	True
+specs/regress/SparseClashMiss.cfg	cspill	unsettled		True	True
+specs/regress/SparseEmptyEq.cfg	cspill	unsettled		True	True
+specs/regress/SparseEqClass.cfg	cspill	unsettled		True	True
+specs/regress/SparseEqMay.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SparseEqSize.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SparseEqSizeKind.cfg	cspill	unsettled		True	True
+specs/regress/SparseFnKeyClash.cfg	cspill	unsettled		True	True
+specs/regress/SparseJoinMiss.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SparseNestedCap.cfg	cspill	unsettled		True	True
+specs/regress/SparseNestedElems.cfg	cspill	unsettled		True	True
+specs/regress/SparseNestedElemsMiss.cfg	cspill	unsettled		True	True
+specs/regress/SparseNestedMiss.cfg	cspill	unsettled		True	True
+specs/regress/SparseNestedSet.cfg	cspill	unsettled		True	True
+specs/regress/SparseRecClash.cfg	cspill	unsettled		True	True
+specs/regress/SparseSetField.cfg	cspill	unsettled		True	True
+specs/regress/SparseSetFieldMiss.cfg	cspill	unsettled		True	True
+specs/regress/SparseSubsetCap.cfg	cspill	unsettled		True	True
+specs/regress/SparseSubsetStop.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/SparseTupClash.cfg	cspill	unsettled		True	True
+specs/regress/SparseVarClash.cfg	cspill	unsettled		True	True
+specs/regress/SparseVarMiss.cfg	cspill	unsettled		True	True
+specs/regress/SpecLevelsEnabled.cfg	cspill	declined	action_split	True	True
+specs/regress/SpecPartsInitOnly.cfg	cspill	declined	action_split	True	True
+specs/regress/StaticMemo.cfg	cspill	limit	resource_limit	True	True
+specs/regress/SubsetBaseCheck.cfg	cspill	declined	unsupported_feature	True	False
+specs/regress/SubsetFilter.cfg	cspill	limit	resource_limit	True	True
+specs/regress/SubsetFilterEqual.cfg	cspill	limit	resource_limit	True	True
+specs/regress/SubsetFilterForms.cfg	cspill	declined	startup_admission	True	True
+specs/regress/SubstScope.cfg	cspill	declined	startup_admission	True	True
+specs/regress/SymShapeSet.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/SymShapes.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/TupleRecordEq.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/TupleRecordSizes.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/VarExceptDynamicKey.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/VarMapCoerce.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/VarModelSelect.cfg	cspill	unsettled		True	True
+specs/regress/VarNullFunEq.cfg	cspill	declined	identity_sensitive	True	True
+specs/regress/VarPackedTuple.cfg	cspill	unsettled		True	True
+specs/regress/VarPackedTupleLeftStop.cfg	cspill	unsettled		True	True
+specs/regress/VarPackedTupleRight.cfg	cspill	unsettled		True	True
+specs/regress/VarPackedTupleStop.cfg	cspill	unsettled		True	True
+specs/regress/VarRecordDomain.cfg	cspill	declined	unsupported_feature	True	True
+specs/regress/VarRecordTuple.cfg	cspill	unsettled		True	True
+specs/regress/VarRuntimeTuple.cfg	cspill	unsettled		True	True
+specs/regress/VarRuntimeTupleEq.cfg	cspill	unsettled		True	True
+specs/regress/VarRuntimeTupleEqRight.cfg	cspill	unsettled		True	True
+specs/regress/VarRuntimeTupleRight.cfg	cspill	unsettled		True	True
+specs/regress/VarSelectProduct.cfg	cspill	unsettled		True	True
+specs/regress/VarTupleEq.cfg	cspill	unsettled		True	True
+specs/regress/VariantMsgs.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/VariantMsgsTrace.cfg	cspill	trapped	mixed_kinds	True	True
+specs/regress/VariantRecordEqStop.cfg	cspill	declined	identity_sensitive	True	True
+tests/specs/CompactFull.cfg	cspill	limit	resource_limit	True	True
+tests/specs/CompactFullNoInv.cfg	cspill	limit	resource_limit	True	True
+tests/specs/InternActionBadDom.cfg	cspill	encoding		True	True
+tests/specs/ListedSeqOps.cfg	cspill	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqAlwaysError.cfg	cspill	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqEdgeCases.cfg	cspill	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqError.cfg	cspill	declined	identity_sensitive	True	True
+tests/specs/SparseOverflow.cfg	cspill	encoding		True	True
+tests/specs/UnionGuardedBesideBitset.cfg	cspill	trapped	unsupported	True	True
+tests/specs/WideFan.cfg	cspill	declined	unsupported_feature	True	True
+tests/specs/WideMax.cfg	cspill	declined	unsupported_feature	True	True
+tests/specs/WideMaxOk.cfg	cspill	declined	unsupported_feature	True	True
+tests/specs/WideTrace.cfg	cspill	declined	unsupported_feature	True	True
+tests/specs/WideTraceOk.cfg	cspill	declined	unsupported_feature	True	True
+tests/specs/Width.cfg	cspill	declined	unsupported_feature	True	True
+tests/specs/WorkerFailures.cfg	cspill	limit	resource_limit	True	True
+specs/regress/AcCdot.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/AcCdotMemo.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/ActionFnOrder.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/AnyToString.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/BundledExt.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/CdotAFailEnabled.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/CdotAFailProp.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/CdotAssigned.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/CdotConstraint.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/CdotConstraintLevel.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/CdotNested.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/CdotNestedConstraint.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/CdotPrimeLateEnabled.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/CdotPruned.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/CdotPrunedBad.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/CdotStateEnabled.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/CdotStateLevel.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/ChooseOrderMixed.cfg	autoram	declined	identity_sensitive	True	False
+specs/regress/ChooseOrderSets.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/ChooseOrderVar.cfg	autoram	encoding		True	True
+specs/regress/CrossTypeShortCircuit.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/DeepRecursion.cfg	autoram	declined	unbounded_recursion	True	True
+specs/regress/DyadicMsgs.cfg	autoram	trapped	unsupported_builtin	True	True
+specs/regress/EmptyDomainOrderCycle.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/EmptyExcept.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/EmptySelect.cfg	autoram	trapped	unsupported	True	True
+specs/regress/EnumExceptIndexEffect.cfg	autoram	trapped	unsupported	True	True
+specs/regress/EnumExceptKinds.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/ExceptNullableNestedKey.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/FairScopeArgs.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/FieldImport.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/FieldOrderReverse.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/FoldMixedNested.cfg	autoram	trapped	set_order	True	True
+specs/regress/FoldMixedSet.cfg	autoram	trapped	set_order	True	True
+specs/regress/FoldOverrideEffects.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/FoldRegisterOrder.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/ForallRegister.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/ForallRegisterBefore.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/FunKeyLater.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/FunctionDomainsPass.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/GuardedCase.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/IntOverflow.cfg	autoram	trapped	capacity	True	False
+specs/regress/InternForallWalk.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/InternFunDomain.cfg	autoram	trapped	unsupported	True	True
+specs/regress/InternLazyDomain.cfg	autoram	trapped	unsupported	True	True
+specs/regress/InternLoopEffects.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/InternNewNames.cfg	autoram	trapped	unsupported	True	True
+specs/regress/InternSkippedNames.cfg	autoram	trapped	unsupported	True	True
+specs/regress/InternSym.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/InternSymTrace.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/InvKindClashTyped.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/InvNotBoolean.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/InvRuntimeNotBoolean.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/JavaEffects.cfg	autoram	trapped	unsupported	True	True
+specs/regress/LargeConst.cfg	autoram	limit	resource_limit	True	True
+specs/regress/LazyAlias.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/LazyApply.cfg	autoram	trapped	unsupported	True	True
+specs/regress/LcpSeq.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/LevelLive.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/LevelLiveViolated.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/LiveActionStops.cfg	autoram	trapped	unsupported	True	False
+specs/regress/LiveCdotFair.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/LiveCdotFairOn.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/LiveCdotFairOnBad.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/LiveChunkShared.cfg	autoram	declined	unsupported_effect	True	False
+specs/regress/LiveFirst.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/LiveInitPrint.cfg	autoram	declined	unsupported_effect	True	False
+specs/regress/LiveInitProp.cfg	autoram	declined	unsupported_effect	True	False
+specs/regress/LiveInitPropOrder.cfg	autoram	declined	unsupported_effect	True	False
+specs/regress/LivePrunedOrder.cfg	autoram	declined	unsupported_effect	True	False
+specs/regress/LivePureOrderCdot.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/LiveRuntimeInit.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/LiveRuntimeReturn.cfg	autoram	trapped	unsupported	True	True
+specs/regress/MapClashCmpKeys.cfg	autoram	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	autoram	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	autoram	trapped	mixed_kinds	False	False
+specs/regress/MapClashSortValues.cfg	autoram	unsettled		True	True
+specs/regress/MapCmpErrInSeq.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/MapDomainEqHolds.cfg	autoram	unsettled		True	True
+specs/regress/MapEnumStore.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentHolds.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentPresent.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapExceptKeyHolds.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/MapExceptKeyInner.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/MapLazyHolds.cfg	autoram	trapped	unsupported	True	True
+specs/regress/MapNestedClashHolds.cfg	autoram	unsettled		True	True
+specs/regress/MapOrderHolds.cfg	autoram	unsettled		True	True
+specs/regress/MapProductKeyInt.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/MapProductKeyStr.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/MapReachMixed.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapReachReached.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapSeqConstraint.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/MapSmallTypeOK.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapStopKeyOrder.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapStopUnion.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapStopUnionStop.cfg	autoram	declined	identity_sensitive	True	False
+specs/regress/MapToSeq.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/MapTupleKey.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/MapTypedSure.cfg	autoram	unsettled		True	True
+specs/regress/MapZSeq.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MapZSeqTrace.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/MemFilter.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/ModelKeyTuple.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/NonSetDomainExists.cfg	autoram	encoding		True	True
+specs/regress/NonSetDomainIn.cfg	autoram	encoding		True	True
+specs/regress/PermsOfRuntime.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/PowersetWalkOrder.cfg	autoram	trapped	set_order	True	True
+specs/regress/PropIgnoreArg.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/RecAccumLoop.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/RecCacheGuard.cfg	autoram	trapped	recursion_depth	False	False
+specs/regress/RecDataWalk.cfg	autoram	trapped	recursion_depth	True	True
+specs/regress/RecRunaway.cfg	autoram	trapped	recursion_depth	False	False
+specs/regress/RecTreeSplit.cfg	autoram	trapped	recursion_depth	True	True
+specs/regress/RuntimeAssertEq.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeAssumeRegister.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstPrint.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstraintGuard.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstraintOrder.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeEffectBeforeFalse.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeErrorLevel.cfg	autoram	trapped	unsupported	True	True
+specs/regress/RuntimeErrorPrint.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeFalseBranchWrite.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeFirstViolation.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitFalseWrite.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitRegister.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitSet.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeIntervalPrint.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevel.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBound.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBoundCon.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelPrimed.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimePrint.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintOrder.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintPruned.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintPrunedFamily.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterIf.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterNegative.cfg	autoram	trapped	unsupported	True	True
+specs/regress/RuntimeRegisterTrace.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisters.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeStopAtViolation.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeTraceSibling.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/RuntimeTupleModelKey.cfg	autoram	declined	identity_sensitive	False	False
+specs/regress/RuntimeViolationFirst.cfg	autoram	declined	unsupported_effect	True	True
+specs/regress/SearchOrder.cfg	autoram	trapped	unsupported	True	True
+specs/regress/SeqMember.cfg	autoram	unsettled		True	True
+specs/regress/SeqRecordEq.cfg	autoram	unsettled		True	True
+specs/regress/SeqRecordLeft.cfg	autoram	unsettled		True	True
+specs/regress/SetEqModelsHolds.cfg	autoram	unsettled		True	True
+specs/regress/SetInternOrder.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetInternOrderReverse.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetMapCard.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/SetOrderPass.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetSortSizes.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetSortStop.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetSortSymbolic.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetSortTupleRecord.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrder.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrderStop.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SetToSeqStrings.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/SnapshotFold.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/SnapshotFoldUnfair.cfg	autoram	trapped	mixed_kinds	True	False
+specs/regress/SparseBitsetUnion.cfg	autoram	encoding		True	True
+specs/regress/SparseClashMiss.cfg	autoram	unsettled		True	True
+specs/regress/SparseEmptyEq.cfg	autoram	unsettled		True	True
+specs/regress/SparseEqClass.cfg	autoram	unsettled		True	True
+specs/regress/SparseEqMay.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SparseEqSize.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SparseEqSizeKind.cfg	autoram	unsettled		True	True
+specs/regress/SparseFnKeyClash.cfg	autoram	unsettled		True	True
+specs/regress/SparseJoinMiss.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SparseNestedCap.cfg	autoram	unsettled		True	True
+specs/regress/SparseNestedElems.cfg	autoram	unsettled		True	True
+specs/regress/SparseNestedElemsMiss.cfg	autoram	unsettled		True	True
+specs/regress/SparseNestedMiss.cfg	autoram	unsettled		True	True
+specs/regress/SparseNestedSet.cfg	autoram	unsettled		True	True
+specs/regress/SparseRecClash.cfg	autoram	unsettled		True	True
+specs/regress/SparseSetField.cfg	autoram	unsettled		True	True
+specs/regress/SparseSetFieldMiss.cfg	autoram	unsettled		True	True
+specs/regress/SparseSubsetCap.cfg	autoram	unsettled		True	True
+specs/regress/SparseSubsetStop.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/SparseTupClash.cfg	autoram	unsettled		True	True
+specs/regress/SparseVarClash.cfg	autoram	unsettled		True	True
+specs/regress/SparseVarMiss.cfg	autoram	unsettled		True	True
+specs/regress/SpecLevelsEnabled.cfg	autoram	declined	action_split	True	True
+specs/regress/SpecPartsInitOnly.cfg	autoram	declined	action_split	True	True
+specs/regress/SpecPartsInitOnlyStarts.cfg	autoram	declined	action_split	True	True
+specs/regress/StaticMemo.cfg	autoram	limit	resource_limit	True	True
+specs/regress/SubsetBaseCheck.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/SubsetFilter.cfg	autoram	limit	resource_limit	True	True
+specs/regress/SubsetFilterEqual.cfg	autoram	limit	resource_limit	True	True
+specs/regress/SubsetFilterForms.cfg	autoram	declined	startup_admission	True	True
+specs/regress/SubstScope.cfg	autoram	declined	startup_admission	True	True
+specs/regress/SymShapeSet.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/SymShapes.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/TupleRecordEq.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/TupleRecordSizes.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/VarExceptDynamicKey.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/VarMapCoerce.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/VarModelSelect.cfg	autoram	unsettled		True	True
+specs/regress/VarNullFunEq.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/VarPackedTuple.cfg	autoram	unsettled		True	True
+specs/regress/VarPackedTupleLeftStop.cfg	autoram	unsettled		True	True
+specs/regress/VarPackedTupleRight.cfg	autoram	unsettled		True	True
+specs/regress/VarPackedTupleStop.cfg	autoram	unsettled		True	True
+specs/regress/VarRecordDomain.cfg	autoram	declined	unsupported_feature	True	True
+specs/regress/VarRecordTuple.cfg	autoram	unsettled		True	True
+specs/regress/VarRuntimeTuple.cfg	autoram	unsettled		True	True
+specs/regress/VarRuntimeTupleEq.cfg	autoram	unsettled		True	True
+specs/regress/VarRuntimeTupleEqRight.cfg	autoram	unsettled		True	True
+specs/regress/VarRuntimeTupleRight.cfg	autoram	unsettled		True	True
+specs/regress/VarSelectProduct.cfg	autoram	unsettled		True	True
+specs/regress/VarTupleEq.cfg	autoram	unsettled		True	True
+specs/regress/VariantMsgs.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/VariantMsgsTrace.cfg	autoram	trapped	mixed_kinds	True	True
+specs/regress/VariantRecordEqStop.cfg	autoram	declined	identity_sensitive	True	True
+specs/regress/ViewEvalErrorNat.cfg	autoram	declined	unsupported_feature	True	False
+specs/regress/ViewLiveFail.cfg	autoram	unsupported		True	False
+specs/regress/ViewMixedAtoms.cfg	autoram	unsupported		False	False
+specs/regress/ViewMixedAtomsRecurring.cfg	autoram	unsupported		False	False
+specs/regress/ViewPass.cfg	autoram	unsupported		False	False
+specs/regress/ViewPrunedInitAct.cfg	autoram	unsupported		True	False
+tests/specs/CompactFull.cfg	autoram	limit	resource_limit	True	True
+tests/specs/CompactFullNoInv.cfg	autoram	limit	resource_limit	True	True
+tests/specs/GpuReportBlocked.cfg	autoram	declined	unsupported_effect	True	True
+tests/specs/InternActionBadDom.cfg	autoram	encoding		True	True
+tests/specs/LevelEndFan.cfg	autoram	declined	unsupported_effect	True	True
+tests/specs/ListedSeqOps.cfg	autoram	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqAlwaysError.cfg	autoram	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqEdgeCases.cfg	autoram	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqError.cfg	autoram	declined	identity_sensitive	True	True
+tests/specs/RegisterFan.cfg	autoram	declined	unsupported_effect	True	True
+tests/specs/RuntimeChunks.cfg	autoram	declined	unsupported_effect	True	True
+tests/specs/RuntimeConstraintPrunedCheck.cfg	autoram	declined	unsupported_effect	True	True
+tests/specs/SparseOverflow.cfg	autoram	encoding		True	True
+tests/specs/SpillPrint.cfg	autoram	declined	unsupported_effect	True	True
+tests/specs/UnionGuardedBesideBitset.cfg	autoram	trapped	unsupported	True	True
+tests/specs/ViewPressure.cfg	autoram	limit	resource_limit	True	True
+tests/specs/WideFan.cfg	autoram	declined	unsupported_feature	True	True
+tests/specs/WideMax.cfg	autoram	declined	unsupported_feature	True	True
+tests/specs/WideMaxOk.cfg	autoram	declined	unsupported_feature	True	True
+tests/specs/WideTrace.cfg	autoram	declined	unsupported_feature	True	True
+tests/specs/WideTraceOk.cfg	autoram	declined	unsupported_feature	True	True
+tests/specs/Width.cfg	autoram	declined	unsupported_feature	True	True
+tests/specs/WorkerFailures.cfg	autoram	limit	resource_limit	True	True
+specs/regress/AcCdot.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/AcCdotMemo.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/ActionFnOrder.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/AnyToString.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/BundledExt.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/CdotAFailEnabled.cfg	ckpt	declined	unsupported_feature	True	False
+specs/regress/CdotAssigned.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/CdotConstraint.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/CdotConstraintLevel.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/CdotNestedConstraint.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/CdotPrimeLateEnabled.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/CdotStateEnabled.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/CdotStateLevel.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/ChooseOrderMixed.cfg	ckpt	declined	identity_sensitive	True	False
+specs/regress/ChooseOrderSets.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/ChooseOrderVar.cfg	ckpt	encoding		True	True
+specs/regress/CrossTypeShortCircuit.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/DeepRecursion.cfg	ckpt	declined	unbounded_recursion	True	True
+specs/regress/DyadicMsgs.cfg	ckpt	trapped	unsupported_builtin	True	True
+specs/regress/EmptyDomainOrderCycle.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/EmptyExcept.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/EmptySelect.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/EnumExceptIndexEffect.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/EnumExceptKinds.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/ExceptNullableNestedKey.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/FieldImport.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/FieldOrderReverse.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/FoldMixedNested.cfg	ckpt	trapped	set_order	True	True
+specs/regress/FoldMixedSet.cfg	ckpt	trapped	set_order	True	True
+specs/regress/FoldOverrideEffects.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/FoldRegisterOrder.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/ForallRegister.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/ForallRegisterBefore.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/FunKeyLater.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/FunctionDomainsPass.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/GuardedCase.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/InternForallWalk.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/InternFunDomain.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/InternLazyDomain.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/InternLoopEffects.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/InternNewNames.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/InternSkippedNames.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/InternSym.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/InternSymTrace.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/InvKindClashTyped.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/InvNotBoolean.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/InvRuntimeNotBoolean.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/JavaEffects.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/LargeConst.cfg	ckpt	limit	resource_limit	True	True
+specs/regress/LazyAlias.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/LazyApply.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/LcpSeq.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/MapClashCmpKeys.cfg	ckpt	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	ckpt	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	ckpt	trapped	mixed_kinds	False	False
+specs/regress/MapClashSortValues.cfg	ckpt	unsettled		True	True
+specs/regress/MapCmpErrInSeq.cfg	ckpt	declined	unsupported_feature	True	False
+specs/regress/MapDomainEqHolds.cfg	ckpt	unsettled		True	True
+specs/regress/MapEnumStore.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentHolds.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentPresent.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapExceptKeyHolds.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/MapExceptKeyInner.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/MapLazyHolds.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/MapNestedClashHolds.cfg	ckpt	unsettled		True	True
+specs/regress/MapOrderHolds.cfg	ckpt	unsettled		True	True
+specs/regress/MapProductKeyInt.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/MapProductKeyStr.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/MapReachMixed.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapReachReached.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapSeqConstraint.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/MapSmallTypeOK.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapStopKeyOrder.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapStopUnion.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapStopUnionStop.cfg	ckpt	declined	identity_sensitive	True	False
+specs/regress/MapToSeq.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/MapTupleKey.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/MapTypedSure.cfg	ckpt	unsettled		True	True
+specs/regress/MapZSeq.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MapZSeqTrace.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/MemFilter.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/ModelKeyTuple.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/NonSetDomainExists.cfg	ckpt	encoding		True	True
+specs/regress/NonSetDomainIn.cfg	ckpt	encoding		True	True
+specs/regress/PermsOfRuntime.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/PowersetWalkOrder.cfg	ckpt	trapped	set_order	True	True
+specs/regress/RecAccumLoop.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/RecCacheGuard.cfg	ckpt	trapped	recursion_depth	False	False
+specs/regress/RecDataWalk.cfg	ckpt	trapped	recursion_depth	True	True
+specs/regress/RecRunaway.cfg	ckpt	trapped	recursion_depth	False	False
+specs/regress/RecTreeSplit.cfg	ckpt	trapped	recursion_depth	True	True
+specs/regress/RuntimeAssertEq.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeAssumeRegister.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstPrint.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstraintGuard.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstraintOrder.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeEffectBeforeFalse.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeErrorLevel.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/RuntimeErrorPrint.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeFalseBranchWrite.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeFirstViolation.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitFalseWrite.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitRegister.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitSet.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeIntervalPrint.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevel.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBound.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBoundCon.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelPrimed.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimePrint.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintOrder.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintPruned.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintPrunedFamily.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterIf.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterNegative.cfg	ckpt	trapped	unsupported	True	True
+specs/regress/RuntimeRegisterTrace.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisters.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeStopAtViolation.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeTraceSibling.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/RuntimeTupleModelKey.cfg	ckpt	declined	identity_sensitive	False	False
+specs/regress/RuntimeViolationFirst.cfg	ckpt	declined	unsupported_effect	True	True
+specs/regress/SeqMember.cfg	ckpt	unsettled		True	True
+specs/regress/SeqRecordEq.cfg	ckpt	unsettled		True	True
+specs/regress/SeqRecordLeft.cfg	ckpt	unsettled		True	True
+specs/regress/SetEqModelsHolds.cfg	ckpt	unsettled		True	True
+specs/regress/SetInternOrder.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetInternOrderReverse.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetMapCard.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/SetOrderPass.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetSortSizes.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetSortStop.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetSortSymbolic.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetSortTupleRecord.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrder.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrderStop.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SetToSeqStrings.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/SparseBitsetUnion.cfg	ckpt	encoding		True	True
+specs/regress/SparseClashMiss.cfg	ckpt	unsettled		True	True
+specs/regress/SparseEmptyEq.cfg	ckpt	unsettled		True	True
+specs/regress/SparseEqClass.cfg	ckpt	unsettled		True	True
+specs/regress/SparseEqMay.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SparseEqSize.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SparseEqSizeKind.cfg	ckpt	unsettled		True	True
+specs/regress/SparseFnKeyClash.cfg	ckpt	unsettled		True	True
+specs/regress/SparseJoinMiss.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SparseNestedCap.cfg	ckpt	unsettled		True	True
+specs/regress/SparseNestedElems.cfg	ckpt	unsettled		True	True
+specs/regress/SparseNestedElemsMiss.cfg	ckpt	unsettled		True	True
+specs/regress/SparseNestedMiss.cfg	ckpt	unsettled		True	True
+specs/regress/SparseNestedSet.cfg	ckpt	unsettled		True	True
+specs/regress/SparseRecClash.cfg	ckpt	unsettled		True	True
+specs/regress/SparseSetField.cfg	ckpt	unsettled		True	True
+specs/regress/SparseSetFieldMiss.cfg	ckpt	unsettled		True	True
+specs/regress/SparseSubsetCap.cfg	ckpt	unsettled		True	True
+specs/regress/SparseSubsetStop.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/SparseTupClash.cfg	ckpt	unsettled		True	True
+specs/regress/SparseVarClash.cfg	ckpt	unsettled		True	True
+specs/regress/SparseVarMiss.cfg	ckpt	unsettled		True	True
+specs/regress/SpecLevelsEnabled.cfg	ckpt	declined	action_split	True	True
+specs/regress/SpecPartsInitOnly.cfg	ckpt	declined	action_split	True	True
+specs/regress/StaticMemo.cfg	ckpt	limit	resource_limit	True	True
+specs/regress/SubsetBaseCheck.cfg	ckpt	declined	unsupported_feature	True	False
+specs/regress/SubsetFilter.cfg	ckpt	limit	resource_limit	True	True
+specs/regress/SubsetFilterEqual.cfg	ckpt	limit	resource_limit	True	True
+specs/regress/SubsetFilterForms.cfg	ckpt	declined	startup_admission	True	True
+specs/regress/SubstScope.cfg	ckpt	declined	startup_admission	True	True
+specs/regress/SymShapeSet.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/SymShapes.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/TupleRecordEq.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/TupleRecordSizes.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/VarExceptDynamicKey.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/VarMapCoerce.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/VarModelSelect.cfg	ckpt	unsettled		True	True
+specs/regress/VarNullFunEq.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/VarPackedTuple.cfg	ckpt	unsettled		True	True
+specs/regress/VarPackedTupleLeftStop.cfg	ckpt	unsettled		True	True
+specs/regress/VarPackedTupleRight.cfg	ckpt	unsettled		True	True
+specs/regress/VarPackedTupleStop.cfg	ckpt	unsettled		True	True
+specs/regress/VarRecordDomain.cfg	ckpt	declined	unsupported_feature	True	True
+specs/regress/VarRecordTuple.cfg	ckpt	unsettled		True	True
+specs/regress/VarRuntimeTuple.cfg	ckpt	unsettled		True	True
+specs/regress/VarRuntimeTupleEq.cfg	ckpt	unsettled		True	True
+specs/regress/VarRuntimeTupleEqRight.cfg	ckpt	unsettled		True	True
+specs/regress/VarRuntimeTupleRight.cfg	ckpt	unsettled		True	True
+specs/regress/VarSelectProduct.cfg	ckpt	unsettled		True	True
+specs/regress/VarTupleEq.cfg	ckpt	unsettled		True	True
+specs/regress/VariantMsgs.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/VariantMsgsTrace.cfg	ckpt	trapped	mixed_kinds	True	True
+specs/regress/VariantRecordEqStop.cfg	ckpt	declined	identity_sensitive	True	True
+specs/regress/ViewEvalErrorNat.cfg	ckpt	declined	unsupported_feature	True	False
+tests/specs/CompactFull.cfg	ckpt	limit	resource_limit	True	True
+tests/specs/CompactFullNoInv.cfg	ckpt	limit	resource_limit	True	True
+tests/specs/GpuReportBlocked.cfg	ckpt	declined	unsupported_effect	True	True
+tests/specs/InternActionBadDom.cfg	ckpt	encoding		True	True
+tests/specs/LevelEndFan.cfg	ckpt	declined	unsupported_effect	True	True
+tests/specs/ListedSeqOps.cfg	ckpt	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqAlwaysError.cfg	ckpt	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqEdgeCases.cfg	ckpt	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqError.cfg	ckpt	declined	identity_sensitive	True	True
+tests/specs/RegisterFan.cfg	ckpt	declined	unsupported_effect	True	True
+tests/specs/RuntimeChunks.cfg	ckpt	declined	unsupported_effect	True	True
+tests/specs/RuntimeConstraintPrunedCheck.cfg	ckpt	declined	unsupported_effect	True	True
+tests/specs/SpillPrint.cfg	ckpt	declined	unsupported_effect	True	True
+tests/specs/UnionGuardedBesideBitset.cfg	ckpt	trapped	unsupported	True	True
+tests/specs/ViewPressure.cfg	ckpt	limit	resource_limit	True	True
+tests/specs/WideMax.cfg	ckpt	declined	unsupported_feature	True	True
+tests/specs/WideMaxOk.cfg	ckpt	declined	unsupported_feature	True	True
+tests/specs/WideTrace.cfg	ckpt	declined	unsupported_feature	True	True
+tests/specs/WideTraceOk.cfg	ckpt	declined	unsupported_feature	True	True
+tests/specs/Width.cfg	ckpt	declined	unsupported_feature	True	True
+tests/specs/WorkerFailures.cfg	ckpt	limit	resource_limit	True	True
+specs/regress/AcCdot.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/AcCdotMemo.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/ActionFnOrder.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/AnyToString.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/BundledExt.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/CdotAFailEnabled.cfg	pause	declined	unsupported_feature	True	False
+specs/regress/CdotAssigned.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/CdotConstraint.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/CdotConstraintLevel.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/CdotNestedConstraint.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/CdotPrimeLateEnabled.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/CdotStateEnabled.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/CdotStateLevel.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/ChooseOrderMixed.cfg	pause	declined	identity_sensitive	True	False
+specs/regress/ChooseOrderSets.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/ChooseOrderVar.cfg	pause	encoding		True	True
+specs/regress/CrossTypeShortCircuit.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/DeepRecursion.cfg	pause	declined	unbounded_recursion	True	True
+specs/regress/DyadicMsgs.cfg	pause	trapped	unsupported_builtin	True	True
+specs/regress/EmptyDomainOrderCycle.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/EmptyExcept.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/EmptySelect.cfg	pause	trapped	unsupported	True	True
+specs/regress/EnumExceptIndexEffect.cfg	pause	trapped	unsupported	True	True
+specs/regress/EnumExceptKinds.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/ExceptNullableNestedKey.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/FieldImport.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/FieldOrderReverse.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/FoldMixedNested.cfg	pause	trapped	set_order	True	True
+specs/regress/FoldMixedSet.cfg	pause	trapped	set_order	True	True
+specs/regress/FoldOverrideEffects.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/FoldRegisterOrder.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/ForallRegister.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/ForallRegisterBefore.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/FunKeyLater.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/FunctionDomainsPass.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/GuardedCase.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/InternFunDomain.cfg	pause	trapped	unsupported	True	True
+specs/regress/InternLazyDomain.cfg	pause	trapped	unsupported	True	True
+specs/regress/InternNewNames.cfg	pause	trapped	unsupported	True	True
+specs/regress/InternSkippedNames.cfg	pause	trapped	unsupported	True	True
+specs/regress/InternSym.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/InternSymTrace.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/InvKindClashTyped.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/InvNotBoolean.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/InvRuntimeNotBoolean.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/JavaEffects.cfg	pause	trapped	unsupported	True	True
+specs/regress/LargeConst.cfg	pause	limit	resource_limit	True	True
+specs/regress/LazyAlias.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/LazyApply.cfg	pause	trapped	unsupported	True	True
+specs/regress/LcpSeq.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/MapClashCmpKeys.cfg	pause	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	pause	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	pause	trapped	mixed_kinds	False	False
+specs/regress/MapClashSortValues.cfg	pause	unsettled		True	True
+specs/regress/MapCmpErrInSeq.cfg	pause	declined	unsupported_feature	True	False
+specs/regress/MapDomainEqHolds.cfg	pause	unsettled		True	True
+specs/regress/MapEnumStore.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentHolds.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapExceptAbsentPresent.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapExceptKeyHolds.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/MapExceptKeyInner.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/MapLazyHolds.cfg	pause	trapped	unsupported	True	True
+specs/regress/MapNestedClashHolds.cfg	pause	unsettled		True	True
+specs/regress/MapOrderHolds.cfg	pause	unsettled		True	True
+specs/regress/MapProductKeyInt.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/MapProductKeyStr.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/MapReachMixed.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapReachReached.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapSeqConstraint.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/MapSmallTypeOK.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapStopKeyOrder.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapStopUnion.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapStopUnionStop.cfg	pause	declined	identity_sensitive	True	False
+specs/regress/MapToSeq.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/MapTupleKey.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/MapTypedSure.cfg	pause	unsettled		True	True
+specs/regress/MapZSeq.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MapZSeqTrace.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/MemFilter.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/ModelKeyTuple.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/NonSetDomainExists.cfg	pause	encoding		True	True
+specs/regress/NonSetDomainIn.cfg	pause	encoding		True	True
+specs/regress/PermsOfRuntime.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/PowersetWalkOrder.cfg	pause	trapped	set_order	True	True
+specs/regress/RecAccumLoop.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/RecCacheGuard.cfg	pause	trapped	recursion_depth	False	False
+specs/regress/RecDataWalk.cfg	pause	trapped	recursion_depth	True	True
+specs/regress/RecRunaway.cfg	pause	trapped	recursion_depth	False	False
+specs/regress/RecTreeSplit.cfg	pause	trapped	recursion_depth	True	True
+specs/regress/RuntimeAssertEq.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeAssumeRegister.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeConstPrint.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeErrorLevel.cfg	pause	trapped	unsupported	True	True
+specs/regress/RuntimeErrorPrint.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeFalseBranchWrite.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeFirstViolation.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeInitRegister.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeIntervalPrint.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevel.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBound.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelBoundCon.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeLevelPrimed.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimePrint.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintOrder.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintPruned.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimePrintPrunedFamily.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeRegisterNegative.cfg	pause	trapped	unsupported	True	True
+specs/regress/RuntimeRegisterTrace.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeStopAtViolation.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/RuntimeTupleModelKey.cfg	pause	declined	identity_sensitive	False	False
+specs/regress/RuntimeViolationFirst.cfg	pause	declined	unsupported_effect	True	True
+specs/regress/SeqMember.cfg	pause	unsettled		True	True
+specs/regress/SeqRecordEq.cfg	pause	unsettled		True	True
+specs/regress/SeqRecordLeft.cfg	pause	unsettled		True	True
+specs/regress/SetEqModelsHolds.cfg	pause	unsettled		True	True
+specs/regress/SetInternOrder.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetInternOrderReverse.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetMapCard.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/SetOrderPass.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetSortSizes.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetSortStop.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetSortSymbolic.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetSortTupleRecord.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrder.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetSymbolOrderStop.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SetToSeqStrings.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/SparseBitsetUnion.cfg	pause	encoding		True	True
+specs/regress/SparseClashMiss.cfg	pause	unsettled		True	True
+specs/regress/SparseEmptyEq.cfg	pause	unsettled		True	True
+specs/regress/SparseEqClass.cfg	pause	unsettled		True	True
+specs/regress/SparseEqMay.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SparseEqSize.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SparseEqSizeKind.cfg	pause	unsettled		True	True
+specs/regress/SparseFnKeyClash.cfg	pause	unsettled		True	True
+specs/regress/SparseJoinMiss.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SparseNestedCap.cfg	pause	unsettled		True	True
+specs/regress/SparseNestedElems.cfg	pause	unsettled		True	True
+specs/regress/SparseNestedElemsMiss.cfg	pause	unsettled		True	True
+specs/regress/SparseNestedMiss.cfg	pause	unsettled		True	True
+specs/regress/SparseNestedSet.cfg	pause	unsettled		True	True
+specs/regress/SparseRecClash.cfg	pause	unsettled		True	True
+specs/regress/SparseSetField.cfg	pause	unsettled		True	True
+specs/regress/SparseSetFieldMiss.cfg	pause	unsettled		True	True
+specs/regress/SparseSubsetCap.cfg	pause	unsettled		True	True
+specs/regress/SparseSubsetStop.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/SparseTupClash.cfg	pause	unsettled		True	True
+specs/regress/SparseVarClash.cfg	pause	unsettled		True	True
+specs/regress/SparseVarMiss.cfg	pause	unsettled		True	True
+specs/regress/SpecLevelsEnabled.cfg	pause	declined	action_split	True	True
+specs/regress/SpecPartsInitOnly.cfg	pause	declined	action_split	True	True
+specs/regress/StaticMemo.cfg	pause	limit	resource_limit	True	True
+specs/regress/SubsetBaseCheck.cfg	pause	declined	unsupported_feature	True	False
+specs/regress/SubsetFilter.cfg	pause	limit	resource_limit	True	True
+specs/regress/SubsetFilterEqual.cfg	pause	limit	resource_limit	True	True
+specs/regress/SubsetFilterForms.cfg	pause	declined	startup_admission	True	True
+specs/regress/SubstScope.cfg	pause	declined	startup_admission	True	True
+specs/regress/SymShapeSet.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/SymShapes.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/TupleRecordEq.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/TupleRecordSizes.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/VarExceptDynamicKey.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/VarMapCoerce.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/VarModelSelect.cfg	pause	unsettled		True	True
+specs/regress/VarNullFunEq.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/VarPackedTuple.cfg	pause	unsettled		True	True
+specs/regress/VarPackedTupleLeftStop.cfg	pause	unsettled		True	True
+specs/regress/VarPackedTupleRight.cfg	pause	unsettled		True	True
+specs/regress/VarPackedTupleStop.cfg	pause	unsettled		True	True
+specs/regress/VarRecordDomain.cfg	pause	declined	unsupported_feature	True	True
+specs/regress/VarRecordTuple.cfg	pause	unsettled		True	True
+specs/regress/VarRuntimeTuple.cfg	pause	unsettled		True	True
+specs/regress/VarRuntimeTupleEq.cfg	pause	unsettled		True	True
+specs/regress/VarRuntimeTupleEqRight.cfg	pause	unsettled		True	True
+specs/regress/VarRuntimeTupleRight.cfg	pause	unsettled		True	True
+specs/regress/VarSelectProduct.cfg	pause	unsettled		True	True
+specs/regress/VarTupleEq.cfg	pause	unsettled		True	True
+specs/regress/VariantMsgs.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/VariantMsgsTrace.cfg	pause	trapped	mixed_kinds	True	True
+specs/regress/VariantRecordEqStop.cfg	pause	declined	identity_sensitive	True	True
+specs/regress/ViewEvalErrorNat.cfg	pause	declined	unsupported_feature	True	False
+tests/specs/CompactFull.cfg	pause	limit	resource_limit	True	True
+tests/specs/CompactFullNoInv.cfg	pause	limit	resource_limit	True	True
+tests/specs/GpuReportBlocked.cfg	pause	declined	unsupported_effect	True	True
+tests/specs/InternActionBadDom.cfg	pause	encoding		True	True
+tests/specs/ListedSeqOps.cfg	pause	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqAlwaysError.cfg	pause	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqEdgeCases.cfg	pause	declined	identity_sensitive	True	True
+tests/specs/ListedSubSeqError.cfg	pause	declined	identity_sensitive	True	True
+tests/specs/RegisterFan.cfg	pause	declined	unsupported_effect	True	True
+tests/specs/RuntimeChunks.cfg	pause	declined	unsupported_effect	True	True
+tests/specs/RuntimeConstraintPrunedCheck.cfg	pause	declined	unsupported_effect	True	True
+tests/specs/SpillPrint.cfg	pause	declined	unsupported_effect	True	True
+tests/specs/UnionGuardedBesideBitset.cfg	pause	trapped	unsupported	True	True
+tests/specs/ViewPressure.cfg	pause	limit	resource_limit	True	True
+tests/specs/WideMax.cfg	pause	declined	unsupported_feature	True	True
+tests/specs/WideMaxOk.cfg	pause	declined	unsupported_feature	True	True
+tests/specs/WideTrace.cfg	pause	declined	unsupported_feature	True	True
+tests/specs/WideTraceOk.cfg	pause	declined	unsupported_feature	True	True
+tests/specs/Width.cfg	pause	declined	unsupported_feature	True	True
+tests/specs/WorkerFailures.cfg	pause	limit	resource_limit	True	True
+specs/regress/MapClashCmpKeys.cfg	slots	unsettled		False	False
+specs/regress/MapClashCmpModel.cfg	slots	unsettled		False	False
+specs/regress/MapClashExceptKey.cfg	slots	trapped	mixed_kinds	False	False
+specs/regress/MapTupleModelConst.cfg	slots	unsettled		False	False
+specs/regress/MapTupleModelTuple.cfg	slots	unsettled		False	False
+specs/regress/RecCacheGuard.cfg	slots	trapped	recursion_depth	False	False
+specs/regress/RecRunaway.cfg	slots	trapped	recursion_depth	False	False
+specs/regress/RuntimeTupleModelKey.cfg	slots	declined	identity_sensitive	False	False
+specs/regress/ViewMixedAtoms.cfg	slots	unsupported		False	False
+specs/regress/ViewMixedAtomsRecurring.cfg	slots	unsupported		False	False
+specs/regress/ViewPass.cfg	slots	unsupported		False	False

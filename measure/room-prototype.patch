@@ -1,0 +1,16 @@
+diff --git a/src/tier0.rs b/src/tier0.rs
+index 030e17a..e5cb42d 100644
+--- a/src/tier0.rs
++++ b/src/tier0.rs
+@@ -168,7 +168,10 @@ fn memory_limit(share: (u64, u64)) -> MemoryLimit {
+ /// and wherever the compiled pipeline declines the spec
+ pub(crate) fn search_limits() -> Limits {
+     Limits {
+-        memory: memory_limit((3, 4)),
++        memory: MemoryLimit {
++            resident_growth: std::env::var("PROTO_RAM").ok().and_then(|v| v.parse().ok()).or(memory_limit((3, 4)).resident_growth),
++            ..memory_limit((3, 4))
++        },
+         ..Limits::default()
+     }
+ }
