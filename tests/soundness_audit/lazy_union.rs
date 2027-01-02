@@ -899,16 +899,16 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessMembership",
             r"s' = U /\ <<5,5>> \in s' /\ y' \in s'",
-            Some(Decline::Identity(
-                "membership in a set whose lazy TLC form the syntax does not tell",
+            Some(Decline::Generation(
+                "enumerating a lazy union after another use of the witness",
             )),
             error,
         ),
         (
             "WitnessMembershipPrimed",
             r"s' = U /\ (<<5,5>> \in s)' /\ y' \in s'",
-            Some(Decline::Identity(
-                "membership in a set whose lazy TLC form the syntax does not tell",
+            Some(Decline::Generation(
+                "enumerating a lazy union after another use of the witness",
             )),
             error,
         ),
