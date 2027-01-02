@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
+use super::words::Phrase;
 use crate::verify::release_record::Sha256Digest;
 
 /// A body as its statements and table rows. A nested block or table is its own rows, and `{..}`
@@ -91,6 +92,12 @@ impl Body {
         self.rows
             .iter()
             .any(|row| row.tokens.iter().any(|token| token == name))
+    }
+
+    /// Whether its strings, in order, have `phrase`. Each element of a list may be its own row
+    pub fn says(&self, phrase: &Phrase) -> bool {
+        let strings = (self.rows.iter().flat_map(|row| &row.tokens)).filter(|t| is_string(t));
+        phrase.is_in(strings.map(|token| token.trim_start_matches(['b', 'c', 'r', '#'])))
     }
 
     /// How `now` expects less than this body did, if it does
