@@ -627,7 +627,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [unit, suites]
+        part: [suites, unit]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 60
     steps:
@@ -661,6 +661,15 @@ jobs:
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --lib --no-run && echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --lib
 
+      # the sweep feature builds the one generated model the test compares with, not all of them
+      - name: Models loaded through the model ABI
+        if: matrix.part == 'unit' && !cancelled()
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: 0
+          TLA_SWEEP_MODELS: ${{ github.workspace }}/crates/host/tests/fixtures/model_abi_models.rs
+        run: |
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features dynamic,lean,sweep --test model_abi
+
       - name: Chaos sizing, worker liveness and the other suites
         if: matrix.part == 'suites'
         env:
@@ -668,8 +677,11 @@ jobs:
         run: |
           set +e
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops --no-run && echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
-          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
-          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
+          # spill and auto each spend 3 minutes in one search that leaves cores idle
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test spill > "$RUNNER_TEMP/spill.log" 2>&1 &
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test stops
+          wait $! || report_check "cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test spill"
+          cat "$RUNNER_TEMP/spill.log"
 
   # macOS and Windows jobs build for themselves and take the longest, so they do not wait for
   # quick-gate. A failure there wastes their runners, and waiting would end every batch later

@@ -250,6 +250,29 @@ class FastLocal(unittest.TestCase):
             self.assertEqual(step("set +e\ntrue\necho last").returncode, 0)
             self.assertNotIn("last", step("false\necho last").stdout)
 
+    def test_host_suites_that_run_side_by_side_both_report(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        report = workflow.split("  REPORT_CHECK: |\n")[1].split("\n\n")[0]
+        step = workflow.split("if: matrix.part == 'suites'\n")[1].split("run: |\n")[1].split("\n\n")[0]
+        for broken in ("", "spill", "auto"):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
+                cargo = Path(tmp) / "cargo"
+                cargo.write_text('#!/bin/sh\ncase "$*" in *--no-run*) exit 0;; esac\necho "ran $*"\n'
+                                 f'case "$*" in *"--test {broken or "none"}"*) exit 101;; esac\n')
+                cargo.chmod(0o755)
+                env = dict(os.environ, GITHUB_JOB="host", RUNNER_TEMP=tmp, GITHUB_ENV=f"{tmp}/env",
+                           GITHUB_STEP_SUMMARY=f"{tmp}/summary", PATH=f"{tmp}:{os.environ['PATH']}")
+                result = subprocess.run(["bash", "-ec", f"{report}\n{step}"], env=env,
+                                        capture_output=True, text=True)
+                ran = [line for line in result.stdout.splitlines() if line.startswith("ran ")]
+                self.assertEqual(sorted(suite for line in ran for suite in re.findall(r"--test (\w+)", line)),
+                                 sorted(p.stem for p in (ci.ROOT / "crates/host/tests").glob("*.rs")
+                                        if p.stem != "model_abi"))
+                self.assertEqual(result.returncode, 1 if broken else 0, result.stderr)
+                errors = [line for line in result.stdout.splitlines() if line.startswith("::error::")]
+                self.assertEqual(len(errors), 1 if broken else 0)
+                self.assertTrue(all(f"--test {broken}" in line for line in errors), errors)
+
     def test_a_step_that_hides_a_failure_is_refused(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         ci.validate_workflow(workflow)
@@ -614,10 +637,13 @@ class Preflight(unittest.TestCase):
     def test_validate_test_coverage_rejects_unrun_host_suite(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         ci.validate_test_coverage(ci.ROOT, workflow)
-        broken = workflow.replace("--test spill ", "")
-        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
-            ci.validate_test_coverage(ci.ROOT, broken)
-        self.assertIn("spill", err.getvalue())
+        for suite, ran in (("spill", "--test spill >"), ("model_abi", "dynamic,lean,sweep --test model_abi")):
+            # clippy and the build still name the suite
+            self.assertEqual(workflow.count(ran), 1)
+            broken = workflow.replace(ran, ran.replace(f"--test {suite}", ""))
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                ci.validate_test_coverage(ci.ROOT, broken)
+            self.assertIn(suite, err.getvalue())
 
     def test_audit_skip_policy_includes_nested_modules_and_conditional_attributes(self):
         with tempfile.TemporaryDirectory() as tmp:

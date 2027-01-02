@@ -423,7 +423,9 @@ def validate_test_coverage(root: Path, ci_workflow: str) -> None:
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
     host_block = jobs.get("host", "")
     host_suites = sorted(p.stem for p in (root / "crates/host/tests").glob("*.rs"))
-    unrun_host = [s for s in host_suites if not re.search(rf"--test\s+{re.escape(s)}\b", host_block)]
+    runs = [line for line in re.findall(r"^ +(cargo test .+)$", host_block, re.M) if "--no-run" not in line]
+    unrun_host = [s for s in host_suites
+                  if not any(re.search(rf"--test\s+{re.escape(s)}\b", run) for run in runs)]
     if unrun_host:
         fail(f"crates/host/tests suites not run by ci.yml host job: {', '.join(unrun_host)}")
 
