@@ -13,7 +13,18 @@ A new session continues from the handover below, which it has read. Everything i
 | 0.4.0 | release binary, checksum matches |
 | Free disk | 60 GB |
 
-**State at 14:46 UTC:** part 1 (the invariant that is no Boolean) is committed and pushed with its tests, `aa81e91` and `bc1d3ed`; its full test runs are still to come. Part 2 (message 6, the IOUtils records) builds locally and is in test. The records of the check from `FROM=400` also showed one WRONG answer on `interp` and `auto` (seed 708, where 0.4.0 stops): printing a set sorts its records for good in TLC, and here it did not. That is a fault for every record, not only those of IOUtils, and is being fixed with part 2.
+**State at 14:58 UTC:** both parts are written and pushed, up to `48c153e`. The IOUtils check gives no WRONG and no loss, from `FROM=0` and from `FROM=400` (400 specs each):
+
+| Engine | Seeds | same as TLC, where 0.4.0 was: same / WRONG / stop | WRONG | stop, where 0.4.0 was: same / WRONG / stop |
+| --- | --- | --- | --- | --- |
+| default | 0 to 399 | 105 / 91 / 53 | 0 | 0 / 54 / 97 |
+| `jit` | 0 to 399 | 105 / 91 / 2 | 0 | 0 / 54 / 148 |
+| `interp` | 0 to 399 | 174 / 0 / 75 | 0 | 0 / 0 / 151 |
+| default | 400 to 799 | 113 / 79 / 44 | 0 | 0 / 42 / 122 |
+| `jit` | 400 to 799 | 113 / 79 / 1 | 0 | 0 / 42 / 165 |
+| `interp` | 400 to 799 | 173 / 0 / 63 | 0 | 0 / 0 / 164 |
+
+Now running: the full test suites on `48c153e`.
 
 Message 6 of the owner has arrived (its text is at the end of "Messages received after the brief"). Order of work: the invariant that is no Boolean, then the four IOUtils record cases of message 6.
 
