@@ -55,6 +55,18 @@ There is also no row where rustc agrees with TLC in any single compared field th
 
 "No engine does" is not this task's loss: the same row fails on all three engines of the base. They are stops (temporal properties with checkpoints, `--dfid`, VIEW or compaction, and similar) and, in plain mode, 28 answers that differ from TLC on purpose or by a documented TLC bug: `\cdot`, which TLC cannot run (exit 75), the 64-bit integer policy, and liveness under SYMMETRY. In 12 `--continue` rows and 1 `--simulate` row TLC itself did not end within 60 s on an infinite model, so they prove nothing.
 
+### 4. Search speed, rustc against the JIT
+Base binary, 2 threads, median of three warm runs on a shared VM with other work running, so only the ratio means anything.
+
+| Model | Distinct states | rustc search | `jit` search | JIT / rustc | rustc build |
+|---|---|---|---|---|---|
+| `MCKVSSafetySmall` | 3,409,605 | 1.96 s | 2.20 s | 1.1 | 41 s |
+| `EWD998_N3_safety` | 1,520,618 | 0.48 s | 0.57 s | 1.2 | 8 s |
+| `PaxosCommit` | 1,321,761 | 0.72 s | 0.99 s | 1.4 | 12 s |
+| `Grid` | 1,874,161 | 0.05 s | 0.06 s | about 1.2 | 6 s |
+
+Totals agree on every run. A user loses 10 to 40 % of search speed on a model already built, and saves the build.
+
 ## Findings checked
 - The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
 - The unpacked runtime tree is only used by the rustc runners, so it and its lost repair leave the product together.
@@ -127,7 +139,7 @@ Each restored process test was shown to fail with its behavior removed (six muta
 Running now: the `check` suite, then `handles`, `cli_surface`, `single_binary`, `upgrade`, `schema`.
 
 ## Left
-Speed ratios, binary size after, filtered `soundness_audit` modules, `cross_product`, `xtask` integration tests, lib tests of the changed crates, final clippy and fmt.
+Binary size after, filtered `soundness_audit` modules, `cross_product`, `xtask` integration tests, lib tests of the changed crates, final clippy and fmt.
 
 ## Open points
 - `check --frontier N` with the JIT and no `--cpu`: v0.4.0 ignored a small `N` on the CPU and passed a 10,000-state model with `--frontier 4`; the base stops with `frontier_full`. Not caused by this task and not changed here.
