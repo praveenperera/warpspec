@@ -1,4 +1,13 @@
-HANDOVER: a7e7521cc365cc9c701142d07110c6a2f575c694
+WORKING
+Mode: 1 "permissionMode":"auto"
+
+**State of this session.** It continues at `a7e7521cc365cc9c701142d07110c6a2f575c694`. No `GREEN` commit yet.
+
+- The clone, the toolchain (rustc 1.100.1), TLC built from tlaplus `faafd1753ce5`, the CommunityModules jar, the v0.4.0 binary and the corpus at `286420be1` work. This push shows that pushing works. 60 GB of disk are free. `cargo check --locked -p warpspec --tests` took 80 s.
+- Later message (from the coordinator): `cloud/union-lazy-operands` merges before this branch. Once its report has a `GREEN: <sha>` line, I merge that commit here, express its comparisons through `Compared`, and rerun the 92 rows and its tests. My own green commit will stand here as `GREEN: <sha>`. Its report has no such line yet.
+- Order now: the 92 rows on the head, then the remaining steps below.
+
+Everything below is the earlier session's report, not yet checked again.
 
 # One rule for comparing any two values
 
