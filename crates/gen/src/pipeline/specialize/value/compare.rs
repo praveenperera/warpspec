@@ -198,7 +198,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether the values of `a` and `b` are equal
-    pub(super) fn equal(
+    pub(in crate::pipeline::specialize) fn equal(
         &mut self,
         [a, b]: [&'a Expr; 2],
         env: &Env<'a>,
@@ -878,7 +878,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether `x` and `y`, the values of `a` and `b`, are equal
-    fn equal_values(
+    pub(in crate::pipeline::specialize) fn equal_values(
         &mut self,
         [a, b]: [&'a Expr; 2],
         [x, y]: [CoreVal; 2],

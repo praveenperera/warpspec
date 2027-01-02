@@ -8,7 +8,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::callgraph::kept;
 use super::super::forms::is_closed_const_expr;
 use super::super::shape::{MAX_SET_BITS, Shape, ShapeId, Shapes, Span};
-use super::super::{BagCall, BagQuery, BagScan, FoldMethod};
+use super::super::{BagCall, BagQuery, BagScan, FoldMethod, SearchCall, SearchGives};
 use super::frames::{BinderSite, Callee, Scoped, Slot};
 use super::rounds::{EXACT_ROUNDS, STEP_ROUNDS};
 use super::{Cx, EnvId, Infer, NO_REST, ROOT, strip_label};
@@ -885,6 +885,17 @@ impl<'a> Infer<'a, '_> {
         }
         if let Some(method) = FoldMethod::of(b) {
             return self.fold(method, args, cx);
+        }
+        if let Some(call) = SearchCall::of(b, args) {
+            return match call.gives {
+                SearchGives::Found => self.s.booleans(),
+                SearchGives::Position => self.s.int(Span::new(0, i32::MAX.into())),
+                SearchGives::Rest => {
+                    let s = self.eval(call.sequence, cx);
+                    let (elem, len) = self.s.run(s);
+                    self.s.add(Shape::Seq { elem, len })
+                }
+            };
         }
         if let (B::SelectSeq, [s, _]) = (b, args) {
             let s = self.eval(s, cx);

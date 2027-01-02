@@ -1,5 +1,6 @@
 //! How TLC holds the function an expression gives
 
+use super::super::{SearchCall, SearchGives};
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::Constructor;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, PathEl, VarId};
@@ -343,6 +344,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Choose(b, _) => self.member_func_kind(&b.set, frames, next),
             ExprKind::Builtin(B::AtAt | B::ColonGt, _) => FuncKind::Listed,
             ExprKind::Builtin(B::Tail | B::Append | B::Concat | B::SubSeq | B::SelectSeq, _) => {
+                FuncKind::Tuple
+            }
+            ExprKind::Builtin(b, args)
+                if SearchCall::of(*b, args).is_some_and(|c| c.gives == SearchGives::Rest) =>
+            {
                 FuncKind::Tuple
             }
             ExprKind::Builtin(B::TlcEval, args) if args.len() == 1 => {

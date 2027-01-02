@@ -620,31 +620,7 @@ impl<'a> Spec<'a> {
             let x = s.apply(value.clone(), i, id)?;
             let inner = s.push_env(&outer, vec![Bound::value(x.clone())]);
             let keep = s.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
-            // the module checks the return type after the callback has returned
-            let error = (
-                FaultCause::ModuleError,
-                "SelectSeq expected a Boolean result".into(),
-            );
-            let keep = match sorts::of(&keep) {
-                Sort::Bool => keep,
-                Sort::Dynamic if s.has_arena() => s.of_kind(keep, Sort::Bool, error, id),
-                Sort::Dynamic | Sort::Bottom => {
-                    return unsupported(
-                        DeclineRule::RuntimeOperand,
-                        "an unknown SelectSeq predicate result",
-                    );
-                }
-                Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. } => return s.fail(error.0, error.1, id),
-            };
+            let keep = s.method_test(keep, "SelectSeq", id)?;
             s.cond(
                 keep,
                 |s| {

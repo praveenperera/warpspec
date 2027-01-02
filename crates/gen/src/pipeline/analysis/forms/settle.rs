@@ -10,7 +10,7 @@ use warpspec_sema::overrides::BagCheck;
 use warpspec_sema::startup::ConstantForm;
 
 use super::super::callgraph::kept;
-use super::super::{BagCall, BitCall};
+use super::super::{BagCall, BitCall, SearchCall, SearchGives};
 use super::calls::{Answer, Question};
 use super::class::{SetClass, bound};
 use super::scope::Slots;
@@ -425,6 +425,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 // every element it keeps is one of the sequence's, whatever its test gives
                 B::SelectSeq => !listed && !no_tuple && of(&args[0]),
+                _ if let Some(call) = SearchCall::of(*b, args) => match call.gives {
+                    SearchGives::Found | SearchGives::Position => true,
+                    SearchGives::Rest => !listed && !no_tuple && of(call.sequence),
+                },
                 B::ColonGt if let Some(class) = class => {
                     self.key_kept_out(class, &args[0], frames) && all(args)
                 }

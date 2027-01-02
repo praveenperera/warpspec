@@ -13,6 +13,7 @@ mod arithmetic;
 mod effects;
 mod fold;
 mod injective;
+mod search;
 mod sequence;
 mod union;
 
@@ -34,7 +35,9 @@ use super::{
     Halt, Mode, R, Spec, St, is_set, members, sorts, static_bool, static_int, unsupported,
 };
 use crate::pipeline::admission::Decline;
-use crate::pipeline::analysis::{BagCall, BitCall, FoldMethod, SetClass, unplanned_builtin};
+use crate::pipeline::analysis::{
+    BagCall, BitCall, FoldMethod, SearchCall, SetClass, unplanned_builtin,
+};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Effect, FoldSource, IterPlan,
     SetSource, Sort, Stmt,
@@ -80,6 +83,9 @@ impl<'a> Spec<'a> {
             return self
                 .fold(method, args, env, st, e.id())
                 .map(|folded| folded.value);
+        }
+        if let Some(call) = SearchCall::of(b, args) {
+            return self.search(call, env, st, id);
         }
         if let (B::SelectSeq, [seq, test]) = (b, args) {
             return self.select_sequence(seq, test, env, st, id);

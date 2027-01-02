@@ -259,6 +259,108 @@ impl FoldMethod {
     }
 }
 
+/// A Java method that tests the elements of a sequence in order up to the first that passes
+pub(super) struct SearchCall<'a> {
+    method: JavaOverride,
+    pub sequence: &'a Expr,
+    /// The first and the last position tested, where the method takes them
+    pub bounds: Option<[&'a Expr; 2]>,
+    pub test: SearchTest<'a>,
+    pub order: SearchOrder,
+    pub gives: SearchGives,
+}
+
+/// What an element has to pass
+#[derive(Clone, Copy)]
+pub(super) enum SearchTest<'a> {
+    /// The element's `equals` of this value
+    Equals(&'a Expr),
+    /// This operator gives `TRUE` of it
+    Holds(&'a Expr),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchOrder {
+    Forward,
+    Backward,
+}
+
+/// What the search gives
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchGives {
+    /// Whether an element passed
+    Found,
+    /// The position of the element that passed, 0 where none did
+    Position,
+    /// The sequence without the element that passed
+    Rest,
+}
+
+impl<'a> SearchCall<'a> {
+    pub(super) fn of(b: BuiltinId, args: &'a [Expr]) -> Option<Self> {
+        use BuiltinId as B;
+        use JavaNative as J;
+        use JavaOverride as O;
+        use SearchGives as G;
+        use SearchOrder::{Backward, Forward};
+        use SearchTest::{Equals, Holds};
+        let (method, sequence, bounds, test, order, gives) = match (b, args) {
+            (B::Java(J::Contains), [s, x]) => (O::Contains, s, None, Equals(x), Forward, G::Found),
+            (B::Java(J::RemoveFirst), [s, x]) => {
+                (O::RemoveFirst, s, None, Equals(x), Forward, G::Rest)
+            }
+            (B::RemoveFirstMatch, [s, t]) => {
+                (O::RemoveFirstMatch, s, None, Holds(t), Forward, G::Rest)
+            }
+            (B::SelectInSeq, [s, t]) => (O::SelectInSeq, s, None, Holds(t), Forward, G::Position),
+            (B::SelectLastInSeq, [s, t]) => {
+                (O::SelectLastInSeq, s, None, Holds(t), Backward, G::Position)
+            }
+            (B::SelectInSubSeq, [s, from, to, t]) => (
+                O::SelectInSubSeq,
+                s,
+                Some([from, to]),
+                Holds(t),
+                Forward,
+                G::Position,
+            ),
+            (B::SelectLastInSubSeq, [s, from, to, t]) => (
+                O::SelectLastInSubSeq,
+                s,
+                Some([from, to]),
+                Holds(t),
+                Backward,
+                G::Position,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            method,
+            sequence,
+            bounds,
+            test,
+            order,
+            gives,
+        })
+    }
+
+    pub(super) fn name(&self) -> &'static str {
+        self.method.operator().name
+    }
+
+    /// The value operands in evaluation order. Java casts the operator after all of them
+    pub(super) fn operands(&self) -> Vec<&'a Expr> {
+        let sought = match self.test {
+            SearchTest::Equals(x) => Some(x),
+            SearchTest::Holds(_) => None,
+        };
+        (std::iter::once(self.sequence))
+            .chain(self.bounds.into_iter().flatten())
+            .chain(sought)
+            .collect()
+    }
+}
+
 /// The operator of the Java method that makes `check` before its definition is evaluated
 fn bag_method(check: BagCheck) -> JavaOverride {
     match check {
@@ -290,14 +392,9 @@ pub(super) fn unplanned_builtin(b: BuiltinId) -> String {
         | BuiltinId::Real
         | BuiltinId::Strings
         | BuiltinId::Seq => "an infinite set as a value".into(),
-        BuiltinId::SortSeq
-        | BuiltinId::Quantify
-        | BuiltinId::SelectInSeq
-        | BuiltinId::SelectInSubSeq
-        | BuiltinId::SelectLastInSeq
-        | BuiltinId::SelectLastInSubSeq
-        | BuiltinId::RemoveFirstMatch
-        | BuiltinId::DotDiGraph => "a Java method without a proven operand plan".into(),
+        BuiltinId::SortSeq | BuiltinId::Quantify | BuiltinId::DotDiGraph => {
+            "a Java method without a proven operand plan".into()
+        }
         BuiltinId::Permutations => "the module operator Permutations".into(),
         b => format!("the operator {b:?}"),
     }
@@ -346,6 +443,7 @@ pub(crate) fn application<'p>(
                 && let ExprKind::Builtin(b, slots) = &op.body.kind
                 && (FoldMethod::of(*b).is_some()
                     || BagCall::of(*b, args).is_some()
+                    || SearchCall::of(*b, args).is_some()
                     || matches!(
                         b,
                         BuiltinId::Java(JavaNative::BagCup) | BuiltinId::AtAt | BuiltinId::ColonGt
