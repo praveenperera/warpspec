@@ -45,13 +45,16 @@ impl TrimScope {
 
 /// Directory and limits configured by `cache`, none when caching is bypassed
 pub(super) fn configured(cache: &Cache) -> Option<(Option<PathBuf>, Limits)> {
-    let (dir, limit) = match &cache.policy {
-        CachePolicy::Bypass => return None,
-        CachePolicy::Default => (None, None),
-        CachePolicy::Directory { dir, limit, .. } => (Some(dir.clone()), limit.map(|v| v.0)),
-        CachePolicy::Limit { limit, .. } => (None, Some(*limit)),
+    let limit = match &cache.policy {
+        CachePolicy::Bypass { .. } => return None,
+        CachePolicy::Default => None,
+        CachePolicy::Directory { limit, .. } => limit.map(|v| v.0),
+        CachePolicy::Limit { limit, .. } => Some(*limit),
     };
-    Some((dir, Limits::new(limit, cache.code_limit)))
+    Some((
+        cache.directory().cloned(),
+        Limits::new(limit, cache.code_limit),
+    ))
 }
 
 impl Limits {

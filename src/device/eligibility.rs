@@ -6,14 +6,14 @@ use super::{
     tier0,
 };
 use crate::{
-    cache::{CodeUse, Installs, KernelSession, Store, key::Key},
+    cache::{self, CodeUse, KernelSession, Store, key::Key},
     device::{
         Arch, Backend, BuildFor, Built, ConstraintNames, CudaCompiler, DeviceStop, Holds, Mismatch,
         SKIP_LIVENESS, SearchOptions, Sighting, Unsettled, WalkDecline, build_package, cpu_blocker,
         metal::Kept, run_package, toolchain::Toolchain,
     },
     nvrtc, report,
-    request::{Backend as Selection, Cpu, Cuda, CudaBackend},
+    request::{self, Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
 use std::{ops::ControlFlow, path::Path as FsPath, sync::Arc, time::Instant};
@@ -453,7 +453,7 @@ pub(super) fn dispatch_walks<'a>(
         Err(refusal) => return unanswered(refusal, ready, output),
     };
     let walked = compiled(&ready, &input, model, backend, output).and_then(|package| {
-        let walked = walks(&ready, cuda, &input, &package, cache, output)?;
+        let walked = walks(&ready, cuda, &input, &package, model, cache, output)?;
         Ok((package, walked))
     });
     let (package, walked) = match walked {
@@ -547,6 +547,7 @@ fn walks<'run, 's>(
     cuda: Cuda,
     input: &'s CompilerInput<'s>,
     package: &CompiledPackage,
+    model: &Modeled<'_>,
     cache: Option<&Store>,
     output: &mut report::Output,
 ) -> Result<Walked<'run, 's>, Refusal> {
@@ -559,7 +560,7 @@ fn walks<'run, 's>(
             constraints: ConstraintNames::default(),
             options: &SearchOptions::default(),
         },
-        cache,
+        (model, cache),
         |_| {},
         output,
     )?;
@@ -625,7 +626,7 @@ fn on_device(
         constraints,
         options,
     }: Asked<'_>,
-    cache: Option<&Store>,
+    caches: (&Modeled<'_>, Option<&Store>),
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Refusal> {
@@ -636,7 +637,7 @@ fn on_device(
     let holds = Holds::of(&request, lir(package)?.meta.view);
     let device = cuda.device.unwrap_or(0).into();
     let place = BuildFor::Device(device);
-    let (kernels, ran) = with_kernels(cuda, place, live, cache, |target, toolchain| {
+    let (kernels, ran) = with_kernels(cuda, place, live, caches, |target, toolchain| {
         run_package(
             (target, device),
             package,
@@ -682,12 +683,12 @@ fn with_kernels<T>(
     cuda: Cuda,
     place: BuildFor,
     live: bool,
-    cache: Option<&Store>,
+    (model, cache): (&Modeled<'_>, Option<&Store>),
     work: impl Fn(Backend, Toolchain<'_, KernelSession<'_>>) -> Result<T, DeviceStop>,
 ) -> Result<(Kernels, Result<T, DeviceStop>), Refusal> {
     let run = |target| {
         let toolchain = Toolchain {
-            nvrtc: &|arch| nvrtc::find(&nvrtc_installs(cache)?, arch, cuda.install),
+            nvrtc: &|arch| nvrtc::find(&model.nvrtc_installs()?, arch, cuda.install),
             cache: cache.and_then(|store| store.kernel_session(target)),
         };
         work(target, toolchain)
@@ -745,16 +746,6 @@ fn with_kernels<T>(
             Err(Refusal::Unbuilt(Box::new([ptx, skip])))
         }
         NvrtcRemedy::None => Err(Refusal::Declined(ptx)),
-    }
-}
-
-/// The cache's NVRTC installs, which `--no-cache` does not turn off
-fn nvrtc_installs(cache: Option<&Store>) -> Result<Installs, Box<Blocker>> {
-    match cache {
-        Some(store) => Ok(store.nvrtc_installs()),
-        None => crate::cache::root(None)
-            .map(Installs::under)
-            .map_err(|e| Box::new(cpu_blocker(Kind::Device, e))),
     }
 }
 
@@ -859,14 +850,21 @@ pub(crate) fn compile_deadline(backend: Platform) -> Decline {
     }
 }
 
-/// How a check's model compiles for a GPU, with the sources that hold what a refusal names
+/// How a check's model compiles for a GPU, with the sources that hold what a refusal names and the
+/// cache its compiler may be installed in
 pub(super) struct Modeled<'a> {
     pub(super) compile: CompileOptions,
     pub(super) spec: &'a FsPath,
     pub(super) libraries: interp::Options,
+    /// The cache the check configures, whose directory also holds the NVRTC installs
+    pub(super) cache: &'a request::Cache,
 }
 
 impl Modeled<'_> {
+    fn nvrtc_installs(&self) -> Result<cache::Installs, Box<Blocker>> {
+        cache::nvrtc_installs(self.cache).map_err(|e| Box::new(cpu_blocker(Kind::Device, e)))
+    }
+
     /// Each TLC runtime operator the search of `input` applies, which no kernel runs
     fn runtime_operators(
         &self,
@@ -1271,7 +1269,7 @@ fn claim<'a>(
             constraints,
             options: &plan.options.gpu,
         },
-        engines.cache,
+        (model, engines.cache),
         starts,
         output,
     )?;
@@ -1402,7 +1400,7 @@ fn build_on_device(
     };
     let live = request.liveness;
     let holds = Holds::of(&request, lir(&package)?.meta.view);
-    let (kernels, built) = with_kernels(cuda, place, live, cache, |target, toolchain| {
+    let (kernels, built) = with_kernels(cuda, place, live, (model, cache), |target, toolchain| {
         build_package(
             (target, place),
             &package,

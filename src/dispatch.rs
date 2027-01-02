@@ -179,6 +179,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         compile: r.compile,
         spec: &r.spec,
         libraries: r.options.clone(),
+        cache: &r.effects.cache,
     };
     let run = interp::startup(
         &r.spec,

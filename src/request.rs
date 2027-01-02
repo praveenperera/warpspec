@@ -671,7 +671,8 @@ pub(crate) struct Cache {
 pub(crate) enum CachePolicy {
     #[default]
     Default,
-    Bypass,
+    /// Nothing is kept, and `dir` still holds the NVRTC installs
+    Bypass { dir: Option<PathBuf> },
     Directory {
         dir: PathBuf,
         dir_origin: CacheOrigin,
@@ -699,7 +700,9 @@ impl Cache {
         };
         let code_limit = env_cache_limit(env, "WARPSPEC_CODE_CACHE_MAX")?;
         let policy = if bypass {
-            CachePolicy::Bypass
+            CachePolicy::Bypass {
+                dir: dir.map(|(dir, _)| dir),
+            }
         } else if let Some((dir, dir_origin)) = dir {
             CachePolicy::Directory {
                 dir,
@@ -713,6 +716,15 @@ impl Cache {
             }
         };
         Ok(Self { policy, code_limit })
+    }
+
+    /// The directory the command line or the environment names
+    pub(crate) fn directory(&self) -> Option<&PathBuf> {
+        match &self.policy {
+            CachePolicy::Bypass { dir } => dir.as_ref(),
+            CachePolicy::Directory { dir, .. } => Some(dir),
+            CachePolicy::Default | CachePolicy::Limit { .. } => None,
+        }
     }
 }
 
@@ -1124,6 +1136,20 @@ mod tests {
                 code_limit: None,
             }
         );
+    }
+
+    /// `--no-cache` keeps no entry, and NVRTC is still found and installed in `--cache-dir`
+    #[test]
+    fn nvrtc_stays_in_the_named_directory_without_a_cache() {
+        let r = request(&["--no-cache", "--cache-dir", "named"]);
+        assert!(
+            crate::cache::test_support::store_for_check(&r)
+                .unwrap()
+                .is_none()
+        );
+        let installs = crate::cache::nvrtc_installs(&r.effects.cache).unwrap();
+        let named = crate::cache::Installs::under("named".into());
+        assert_eq!(installs.path("copy"), named.path("copy"));
     }
 
     /// `--install-nvrtc` is for checks that may run on a GPU, and only a command line that talks

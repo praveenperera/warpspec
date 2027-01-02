@@ -87,6 +87,7 @@ pub(super) fn run(
         compile: r.compile,
         spec: &r.spec,
         libraries: r.options.clone(),
+        cache: &r.effects.cache,
     };
     let config = RunConfig {
         grant: LiveEffects::new(Arc::clone(&withheld) as Arc<dyn EffectObserver>),

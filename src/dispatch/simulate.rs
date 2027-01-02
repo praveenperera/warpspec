@@ -36,6 +36,7 @@ pub(super) fn check(
         compile: r.compile,
         spec: &r.spec,
         libraries: r.options.clone(),
+        cache: &r.effects.cache,
     };
     let config = RunConfig {
         grant: effects.grant(),

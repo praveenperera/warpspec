@@ -375,7 +375,7 @@ warpspec uses the first NVRTC it finds that compiles for the GPU: the library `W
 - `WARPSPEC_INSTALL_NVRTC` set to `1`, `true` or `yes`
 - a yes at the prompt, which appears only if stdin, stdout and stderr are a terminal. It names the URL, the size, the SHA-256 the download must match, the directory and NVIDIA's license. `--json`, `--quiet` and CI never prompt
 
-The download must match a SHA-256 built into warpspec before anything unpacks it. One that does not is deleted, and nothing is installed. Without consent an automatic check runs on the CPU and `--gpu` stops with exit 1, with a hint that says how to get NVRTC. A `WARPSPEC_NVRTC` that does not load stops `--gpu` too, and no download replaces it. `warpspec cache clean --nvrtc` removes the downloaded copies.
+The download must match a SHA-256 built into warpspec before anything unpacks it. One that does not is deleted, and nothing is installed. The copy goes into the [cache](#warpspec-cache) directory, which `--cache-dir` selects, also under `--no-cache`. Without consent an automatic check runs on the CPU and `--gpu` stops with exit 1, with a hint that says how to get NVRTC. A `WARPSPEC_NVRTC` that does not load stops `--gpu` too, and no download replaces it. `warpspec cache clean --nvrtc` removes the downloaded copies.
 
 ### Building without a search
 
