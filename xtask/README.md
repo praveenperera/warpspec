@@ -717,8 +717,9 @@ must exist and run in CI. If the code a deleted test named is gone too, name tha
 `code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
 the code is there. For a test of a removed command or file, write `words_gone = ["verify old-suite"]`
 with words its strings have in a row. The entry fails while a tracked source, test, workflow or
-document other than `CHANGELOG.md` and the recorded `results` has them, or while each word still names
-code. One word that is no path, and fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
+document other than `CHANGELOG.md` and the recorded `results` has them, or while the command lines
+still accept each word. One word that is neither a path nor an option such as `--old-option`, and
+fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads
