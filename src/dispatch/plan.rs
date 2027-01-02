@@ -459,3 +459,74 @@ pub(crate) mod test_support {
             .expect("the default options bar nothing")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::{Cli, Cmd};
+    use clap::Parser;
+
+    fn gpu(flags: &[&str]) -> SearchOptions {
+        let args = [&["warpspec", "check", "S.tla"], flags].concat();
+        let Cmd::Check(check) = Cli::try_parse_from(args).unwrap().cmd else {
+            panic!("a check")
+        };
+        let request = check.try_into_request().unwrap();
+        let Ok(plan) = preflight(&request) else {
+            panic!("{flags:?} is refused")
+        };
+        assert!(plan.cpu_only.is_empty(), "{flags:?}");
+        plan.gpu
+    }
+
+    #[test]
+    fn sizing_options_reach_the_gpu_search() {
+        let count = NonZeroU64::new;
+        let asked = gpu(&["--frontier", "2^20", "--slots", "1000"]);
+        assert_eq!(asked.frontier, count(1 << 20));
+        assert!(matches!(
+            asked.visited,
+            Visited::Table { slots, bitmap: true } if slots == count(1000)
+        ));
+        assert!(matches!(
+            gpu(&["--no-dense-bitmap"]).visited,
+            Visited::Table {
+                slots: None,
+                bitmap: false
+            }
+        ));
+
+        let asked = gpu(&[
+            "--compact",
+            "4096",
+            "--slots",
+            "2000",
+            "--spill",
+            "runs",
+            "--spill-ram",
+            "64K",
+            "--threads",
+            "3",
+        ]);
+        assert_eq!(asked.threads.get(), 3);
+        let Visited::Compact {
+            buckets,
+            level_slots,
+            spill: Some(Spill { dir, ram }),
+        } = asked.visited
+        else {
+            panic!("a spilled compact search")
+        };
+        assert_eq!((buckets.get(), level_slots), (4096, count(2000)));
+        assert_eq!((dir.to_str(), ram), (Some("runs"), Some(64 << 10)));
+    }
+
+    #[test]
+    fn a_trace_limit_only_raises_how_far_the_gpu_trace_walk_goes() {
+        let states = |flags: &[&str]| gpu(flags).trace_limit.states().get();
+        let default = states(&[]);
+        assert_eq!(default, 1 << 26);
+        assert_eq!(states(&["--trace-limit", "1"]), default);
+        assert_eq!(states(&["--trace-limit", "2^27"]), 1 << 27);
+    }
+}
