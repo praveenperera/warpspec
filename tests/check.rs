@@ -1476,7 +1476,6 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runne
     .expect("write the cfg");
     let dump = dir.path().join("states.dump");
     let (spec, dump_arg) = (spec.to_str().expect("utf-8"), dump.to_str().expect("utf-8"));
-    let mut got = Vec::new();
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let check = ["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
         // the model and its code are cached first, so the limited run writes only the dump
@@ -1499,9 +1498,8 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runne
         let v = json(&out);
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
-        got.push((out.status.code(), v["result"].clone()));
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
     }
-    assert_eq!(got[0], got[1]);
 }
 
 /// The drivers running in `warpspec` see the `RUST_LIB_BACKTRACE=0` a runner child gets, so
