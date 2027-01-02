@@ -2,6 +2,7 @@
 
 use warpspec_sema::alias;
 use warpspec_sema::alias::{Order, Part, Target as AliasTarget};
+use warpspec_sema::evaluation::{Entry, Walk};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, VarId};
 
 use super::super::callgraph::kept;
@@ -11,6 +12,12 @@ use super::{Cx, Infer, MAX_DEPTH};
 
 impl<'a> Infer<'a, '_> {
     // actions
+
+    /// How Next reaches an action from the states of `cx`
+    fn entry(&self, cx: Cx) -> Entry {
+        Walk::Next(self.input.config.after_assigned)
+            .entry(&self.parts(cx.next), |slot| *slot != Shapes::BOTTOM)
+    }
 
     /// The next state after the action `e`, none where it takes no step
     pub(super) fn act(&mut self, e: &'a Expr, cx: Cx) -> Option<ShapeId> {
@@ -24,6 +31,9 @@ impl<'a> Infer<'a, '_> {
         }
         let next = |next: ShapeId| Cx { next, ..cx };
         match &e.kind {
+            // once every variable is assigned the composition is a Boolean, whose own walk
+            // starts from no assignment
+            ExprKind::Compose(..) if self.entry(cx).evaluates_value() => self.guard(e, cx),
             ExprKind::Compose(left, right) => {
                 // copyWith starts assigned slots at the corresponding source values.
                 // The right operand reads the left result but writes the original slots.
