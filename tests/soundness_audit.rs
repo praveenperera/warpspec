@@ -447,5 +447,11 @@ mod layout_register_forms;
 #[path = "soundness_audit/lazy_state_text.rs"]
 mod lazy_state_text;
 
+#[path = "soundness_audit/stored_functions.rs"]
+mod stored_functions;
+
+#[path = "soundness_audit/value_sources.rs"]
+mod value_sources;
+
 #[path = "soundness_audit/warm_cache.rs"]
 mod warm_cache;

@@ -42,7 +42,11 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order where `T` may fail on a member.
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
-- `SYMMETRY` with a `VIEW` that leaves out a stored function is refused where the answer depends on the order TLC compares variables in.
+- An action that applies a stored function takes a step for each way the function's body holds, as TLC does where a `VIEW` leaves the variable out. Checks of recursive functions, and of functions first read through a `LET` name or an operator argument, could miss steps or report success where TLC stops with an error.
+- `SYMMETRY` with a `VIEW` that leaves out a stored function gives TLC's counts, which depend on the order TLC compares variables in.
+- A step that fails in a function TLC has not built yet exits 255, as in TLC, if running the step again to report the error succeeds.
+- `--continue` past a violation builds the same stored functions TLC builds as it prints the trace, so later actions take the same steps.
+- An invariant that fails to evaluate on an initial state reports TLC's exit code and counts, whether the value it failed on was built by `Init`, taken from a constant or nested in another value. Some comparisons of functions holding tuples missed the later initial states TLC counts.
 
 ### Checks and TLC parity
 

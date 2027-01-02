@@ -203,6 +203,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `set-quantifier` | tuple bounds over functions in filters, maps, function graphs, `CHOOSE` and quantifiers; packed and sparse sets whose first witness or counterexample can precede or follow an evaluation error. Within `ENABLED`, assigning a union to `s'` and then choosing from it tests whether the first operand gives a witness or raises an error in exact, compact and spill searches |
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants; after `EXCEPT` updates a function over `P \cup P`, walking its `DOMAIN` must still generate each key twice |
 | `stored-function` | A variable holds `[s \in SUBSET {k} \|-> n]`. Invariants look up an entry, test its `DOMAIN` or apply `EXCEPT` at a model value, with and without a `CONSTRAINT`, an `ACTION_CONSTRAINT` or a `VIEW` that leaves the function out |
+| `stored-guard` | An action applies a function that `Init` stores: a recursive one, one of a `LET` or operator argument, one with a pending `EXCEPT` at another key, alone or inside a tuple or record. Its body can hold in two ways or fail on one. A `VIEW`, a `SYMMETRY`, a comparison in `Init` or an invariant decides whether TLC has built the function by then. The variables take names that SANY's symbol table orders differently |
 | `made-strings` | Strings built with `\o` during the search, from a constant or a state variable, put in a set and picked with `CHOOSE`. The answer depends on the order TLC first made each string. Checks that require a compiler skip this family. The default checks that run are `interp`, `threads-interp` and `cold-auto` |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
@@ -288,6 +289,7 @@ The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these de
 | `init-order` | Four backend checks plus `threads` |
 | `pruned-action` | Four backend checks plus `threads,compact,spill` |
 | `stored-function` | Four backend checks plus `compact,spill,continue,continue-tlc,simulate,dfid` |
+| `stored-guard` | Four backend checks plus `threads-interp` |
 | `random` | Four backend checks plus `default-ints,threads,compact,spill,continue,dfid` |
 | All others, including `bitwise`, `bag-queries`, `filter-fault` and `model-or-set` | Four backend checks plus `threads,compact,spill,continue,dfid` |
 
@@ -315,7 +317,7 @@ These defaults account for models a backend cannot check. An explicit `--min-cov
 
 | Template | Check | Minimum coverage |
 |---|---|---|
-| `lazy-function` | All checks requiring JIT or rustc | 15% |
+| `lazy-function`, `stored-guard` | All checks requiring JIT or rustc | 15% |
 | `module-overrides` | All checks requiring JIT or rustc | 20% |
 | `runtime-class-set`, `mixed-failures` | All checks requiring JIT or rustc | 25% |
 | `mixed-failures` | `continue-tlc` | 25% |

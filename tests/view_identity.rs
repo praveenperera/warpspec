@@ -409,26 +409,19 @@ V == [i \in 1..2 |-> {error}]"#
         assert_eq!(closing(&report)["queue"], 1);
         assert_eq!(report["trace"], trace, "{backend}: {init}: {error}");
     }
-    // a value Init built keeps its source in the VIEW, so TLC counts every state after it, and
-    // one inside it has a source the interpreter does not track
+    // a value Init built keeps its source in the VIEW, and so does one inside it, so TLC counts
+    // every state after it
     let module = |y: &str, view: &str| {
         format!(
             "EXTENDS Integers\nVARIABLES x, y\nInit == y = {y} /\\ x \\in 0..1\n\
              Next == UNCHANGED <<x,y>>\nV == {view}"
         )
     };
-    let report = check_module(backend, &module("<<1>>", "y[2]"), "VIEW V", 75, &[]);
-    assert_eq!(report["error"]["kind"], "init_evaluation");
-    assert_eq!(counts(&report), (0, 2, 1), "{backend}");
-    let report = check_module(
-        backend,
-        &module("[a |-> <<1>>]", "y.a[2]"),
-        "VIEW V",
-        1,
-        &[],
-    );
-    assert_eq!(report["error"]["reason"], "unsupported", "{backend}");
-    assert!(report["stats"].is_null(), "{backend}: {report}");
+    for (y, view) in [("<<1>>", "y[2]"), ("[a |-> <<1>>]", "y.a[2]")] {
+        let report = check_module(backend, &module(y, view), "VIEW V", 75, &[]);
+        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(counts(&report), (0, 2, 1), "{backend}: {view}");
+    }
 }
 
 /// TLC's random depth-first order picks the state that stands for a merged class, which can

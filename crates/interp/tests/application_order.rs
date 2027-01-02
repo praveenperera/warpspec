@@ -361,27 +361,48 @@ Next == UNCHANGED x",
 }
 
 #[test]
-fn stored_unbuilt_functions_refuse_in_actions_instead_of_dropping_forks() {
-    for body in [
-        r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
+fn stored_unbuilt_functions_give_actions_every_path() {
+    for (body, generated) in [
+        (
+            r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
 Init == F[{}] /\ x = 0
 Next == UNCHANGED x",
-        r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
+            3,
+        ),
+        (
+            r"F == [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]
 Init == x = 0
 Next == F[{}] /\ x' = 0",
-        r"F == [i \in [a : {0, 1}] |-> TRUE \/ TRUE]
+            3,
+        ),
+        (
+            r"F == [i \in [a : {0, 1}] |-> TRUE \/ TRUE]
 Init == x = 0
 Next == F[[a |-> 0]] /\ x' = 0",
-        r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
+            3,
+        ),
+        (
+            r"Init == TLCSet(0, [i \in SUBSET {0, 1} |-> TRUE \/ TRUE]) /\ x = 0
 Next == TLCGet(0)[{}] /\ x' = 0",
-        r"G == [s \in 1..2 |-> [t \in SUBSET {1} |-> TRUE \/ TRUE]]
+            3,
+        ),
+        (
+            r"G == [s \in 1..2 |-> [t \in SUBSET {1} |-> TRUE \/ TRUE]]
 Init == x = 0
 Next == G[1][{}] /\ x' = x",
-        r"F == [s \in SUBSET {1} |-> TRUE \/ TRUE]
+            3,
+        ),
+        (
+            r"F == [s \in SUBSET {1} |-> TRUE \/ TRUE]
 Init == x = 0 /\ F = F
 Next == F[{}] /\ x' = x",
+            2,
+        ),
     ] {
-        refuses(body, "");
+        let report = run(body, AfterAssigned::Test);
+        assert_eq!(report.verdict, Verdict::Passed, "{body}");
+        let counts = (report.stats.generated, report.stats.distinct);
+        assert_eq!(counts, (generated, 1), "{body}");
     }
 }
 
@@ -513,7 +534,7 @@ Next == F = F /\ [F EXCEPT ![<<{}>>] = 1] = F /\ x' = x",
 }
 
 #[test]
-fn conversion_allows_whole_function_reuse_but_not_lazy_lookup_or_tuple_conversion() {
+fn conversion_allows_reuse_and_lookup_but_not_tuple_conversion() {
     passed(
         r"P == SUBSET {1, 2}
 F == [s \in P \cup P |-> 0]
@@ -526,17 +547,19 @@ F == [s \in P \cup P |-> 0]
 Init == x = 0
 Next == F = F /\ F = F /\ x' = x",
     );
-    for step in [r"F[{}] = 0 /\ x' = x", "x' = Len(F)"] {
-        refuses(
-            &format!(
-                r"P == SUBSET {{1}}
+    passed(
+        r"P == SUBSET {1}
 F == [s \in P \cup P |-> 0]
 Init == x = 0
-Next == F = F /\ {step}"
-            ),
-            "",
-        );
-    }
+Next == F = F /\ F[{}] = 0 /\ x' = x",
+    );
+    refuses(
+        r"P == SUBSET {1}
+F == [s \in P \cup P |-> 0]
+Init == x = 0
+Next == F = F /\ x' = Len(F)",
+        "",
+    );
 }
 
 #[test]

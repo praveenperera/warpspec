@@ -1,0 +1,110 @@
+# TLC's answers (tla2tools.jar, one worker) for actions that apply a function it may hold unbuilt.
+# name ; mode ; definitions, separated by && ; Init ; Next ; cfg ; VIEW ; answers
+# @B is the body of the entry at 0: TRUE \/ TRUE, or TRUE \/ (1 \div 0 = 1).
+# The answers are for the first body with the VIEW and without it, then for the second body.
+# Each is generated/distinct, after ! where the search stops with an error.
+# mode: plain compares with TLC. symmetry adds SYMMETRY over a variable p to every check.
+# updated holds the sound answer where TLC drops a pending EXCEPT and answers 5/3 or an error.
+rec ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+letrec ; plain ; - ; x = 0 /\ f = LET g[i \in 0..2] == IF i = 0 THEN @B ELSE g[i-1] IN g ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+letshared ; plain ; - ; x = 0 /\ LET g == [i \in 0..2 |-> @B] IN g[0] = TRUE /\ f = g ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+letvalfirst ; plain ; - ; x = 0 /\ LET g == [i \in 0..2 |-> @B] IN f = g /\ g[0] = TRUE ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+oparg ; plain ; Op(g) == g[0] = TRUE /\ f = g ; x = 0 /\ Op([i \in 0..2 |-> @B]) ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+opargval ; plain ; Op(g) == f = g /\ g[0] = TRUE ; x = 0 /\ Op([i \in 0..2 |-> @B]) ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+plain ; plain ; - ; x = 0 /\ f = [i \in 0..2 |-> @B] ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+subset ; plain ; - ; x = 0 /\ f = [i \in SUBSET {1} |-> @B] ; f[{}] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+exceptsame ; updated ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![1] = FALSE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 1/1 1/1 1/1 1/1
+exceptother ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![2] = FALSE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+excepttrue ; updated ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![1] = TRUE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+exceptnext ; updated ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = [f EXCEPT ![1] = FALSE] ; - ; x ; 3/2 2/2 !2/2 2/2
+primed ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; x < 2 /\ f' = f /\ f'[1] /\ x' = x + 1 ; - ; x ; 5/3 3/3 !2/2 3/3
+primednew ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; x < 2 /\ f' = R /\ f'[1] /\ x' = x + 1 ; - ; x ; 5/3 3/3 !2/2 3/3
+direct ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = 0 /\ x = 0 ; R[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 5/3 !2/2 !2/2
+directstored ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; R[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+compared ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ f = f ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+comparedshared ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ R = R ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+assumed ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && ASSUME R = R ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+initapp ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ f[1] /\ x = 0 ; x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 !1/1 !1/1
+tuple ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = <<R>> /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+record ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [a |-> R] /\ x = 0 ; f.a[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+refold ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = R ; - ; x ; 5/3 3/3 !2/2 3/3
+asvalue ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; (f[1] = TRUE) /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+inv ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Inv == f = f ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; INVARIANT Inv ; x ; 3/3 3/3 3/3 3/3
+invapp ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Inv == f[1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; INVARIANT Inv ; x ; 5/3 3/3 !2/2 3/3
+rebuild ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = [i \in 0..2 |-> f[i]] ; - ; x ; 4/3 3/3 !2/2 3/3
+enabled ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Inv == ENABLED (f[1] /\ x' = x /\ f' = f) ; f = R /\ x = 0 ; x < 2 /\ x' = x + 1 /\ f' = f ; INVARIANT Inv ; x ; 3/3 3/3 3/3 3/3
+argnext ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Op(g) == g[1] /\ f' = g ; f = R /\ x = 0 ; x < 2 /\ Op(f) /\ x' = x + 1 ; - ; x ; 5/3 3/3 !2/2 3/3
+argbuild ; plain ; Op(g) == g[1] = TRUE /\ f' = g ; f = [i \in 0..2 |-> TRUE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ Op([i \in 0..2 |-> @B]) ; - ; x ; 4/3 3/3 !3/3 3/3
+twobound ; plain ; R[i, j \in 0..2] == IF i = 0 THEN @B ELSE R[i-1, j] ; f = R /\ x = 0 ; f[1, 2] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+print ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ PrintT(f) ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+printshared ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ PrintT(R) ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+domain ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ DOMAIN f = 0..2 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+member ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ f \in [0..2 -> BOOLEAN] ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+unchanged ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ UNCHANGED f ; - ; x ; 5/3 3/3 !2/2 3/3
+eqprime ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f /\ f' = f ; - ; x ; 4/3 3/3 !2/2 3/3
+sharedglobal ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && g0 == R ; f = g0 /\ x = 0 /\ R = R ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+constval ; plain ; g0 == LET w[i \in 0..2] == IF i = 0 THEN @B ELSE w[i-1] IN w ; f = 0 /\ x = 0 ; g0[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 5/3 !2/2 !2/2
+conststored ; plain ; g0 == LET w[i \in 0..2] == IF i = 0 THEN @B ELSE w[i-1] IN w ; f = g0 /\ x = 0 ; g0[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+constlate ; plain ; g0 == LET w[i \in 0..2] == IF i = 0 THEN @B ELSE w[i-1] IN w ; f = 0 /\ x = 0 ; g0[1] /\ x < 3 /\ x' = x + 1 /\ f' = IF x = 1 THEN g0 ELSE 0 ; - ; x ; 7/4 6/4 !2/2 !2/2
+letwalk ; plain ; - ; f = 0 /\ x = 0 ; LET g == [i \in 0..2 |-> @B] IN f' = g /\ g[1] /\ x < 2 /\ x' = x + 1 ; - ; x ; 5/3 5/3 !2/2 !2/2
+letwalkfirst ; plain ; - ; f = 0 /\ x = 0 ; LET g == [i \in 0..2 |-> @B] IN g[1] /\ f' = g /\ x < 2 /\ x' = x + 1 ; - ; x ; 5/3 5/3 !2/2 !2/2
+letwalkrec ; plain ; - ; f = 0 /\ x = 0 ; LET g[i \in 0..2] == IF i = 0 THEN @B ELSE g[i-1] IN f' = g /\ g[1] /\ x < 2 /\ x' = x + 1 ; - ; x ; 5/3 5/3 !2/2 !2/2
+letwalkeq ; plain ; - ; f = 0 /\ x = 0 ; LET g == [i \in 0..2 |-> @B] IN (g = g) /\ f' = g /\ g[1] /\ x < 2 /\ x' = x + 1 ; - ; x ; 5/3 5/3 !2/2 !2/2
+letexpr ; plain ; - ; f = (LET g == [i \in 0..2 |-> @B] IN <<g[0], g>>) /\ x = 0 ; f[2][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+letexpr2 ; plain ; - ; f = (LET g == [i \in 0..2 |-> @B] IN <<g, g[0]>>) /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+letif ; plain ; - ; x = 0 /\ f = (LET g == [i \in 0..2 |-> @B] IN IF g[0] THEN g ELSE g) ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+nested ; plain ; G == [s \in 0..1 |-> [t \in SUBSET {1} |-> @B]] ; f = G /\ x = 0 ; f[1][{}] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+nestedconst ; plain ; G == [s \in 0..1 |-> [t \in SUBSET {1} |-> @B]] ; f = 0 /\ x = 0 ; G[1][{}] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 5/3 !2/2 !2/2
+nestedrec ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [s \in 0..1 |-> R] /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+nestedexcept ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [[s \in 0..1 |-> R] EXCEPT ![0][1] = FALSE] /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+nestedhit ; updated ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [[s \in 0..1 |-> R] EXCEPT ![0][1] = FALSE] /\ x = 0 ; f[0][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 1/1 1/1 1/1 1/1
+nestedhittrue ; updated ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [[s \in 0..1 |-> R] EXCEPT ![0][1] = TRUE] /\ x = 0 ; f[0][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/3 3/3 3/3 3/3
+recfun ; plain ; Q[i \in 0..2] == IF i = 0 THEN [j \in 0..1 |-> @B] ELSE Q[i-1] ; f = Q /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+recfunexcept ; plain ; Q[i \in 0..2] == IF i = 0 THEN [j \in 0..1 |-> @B] ELSE Q[i-1] ; f = [Q EXCEPT ![1][0] = FALSE] /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+recfunother ; plain ; Q[i \in 0..2] == IF i = 0 THEN [j \in 0..1 |-> @B] ELSE Q[i-1] ; f = [Q EXCEPT ![2][0] = FALSE] /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+reg ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; TLCSet(0, R) /\ f = 0 /\ x = 0 ; TLCGet(0)[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 5/3 !2/2 !2/2
+regstored ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; TLCSet(0, R) /\ f = R /\ x = 0 ; TLCGet(0)[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+regsubset ; plain ; - ; TLCSet(0, [i \in SUBSET {0} |-> @B]) /\ f = 0 /\ x = 0 ; TLCGet(0)[{}] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 5/3 !2/2 !2/2
+setone ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f \in {R} /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+settwo ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f \in {R, [i \in 0..2 |-> FALSE]} /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 2/1 4/4 2/1 4/4
+choose ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = (CHOOSE g \in {R} : TRUE) /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+ifval ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; x = 0 /\ f = IF x = 0 THEN R ELSE 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+statedep ; plain ; R[i \in 0..2] == IF i = 0 THEN (@B) /\ x >= 0 ELSE R[i-1] ; x = 0 /\ f = R ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+statelate ; plain ; R[i \in 0..2] == IF i = 0 THEN (@B) /\ x = 0 ELSE R[i-1] ; x = 0 /\ f = R ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 3/2 3/3 !2/2 3/3
+capprime ; plain ; R[i \in 0..2] == IF i = 0 THEN x' = x + 1 \/ x' = x + 1 ELSE R[i-1] ; x = 0 /\ f = 0 ; x < 2 /\ f' = R /\ f'[1] ; - ; x ; 5/3 !2/1 5/3 !2/1
+viewall ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; <<x, f>> ; 3/3 3/3 3/3 3/3
+viewapp ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; <<x, f[1]>> ; 5/3 3/3 !2/2 3/3
+viewdom ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; <<x, DOMAIN f>> ; 5/3 3/3 !2/2 3/3
+vieweq ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; <<x, f = f>> ; 3/3 3/3 3/3 3/3
+constraint ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Con == f[1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; CONSTRAINT Con ; x ; 5/3 3/3 !2/2 3/3
+constrainteq ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Con == f = f ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; CONSTRAINT Con ; x ; 3/3 3/3 3/3 3/3
+actconstr ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Con == f' = f ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; ACTION_CONSTRAINT Con ; x ; 4/3 3/3 !2/2 3/3
+property ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Con == [][x' = x + 1]_x ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; PROPERTY Con ; x ; 5/3 3/3 !2/2 3/3
+propertyf ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Con == [][x' = x + 1]_f ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; PROPERTY Con ; x ; 5/3 3/3 !2/2 3/3
+printnext ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ PrintT(f) /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+opwalk ; plain ; Op(g) == g[1] /\ g[2] /\ f' = g ; f = 0 /\ x = 0 ; x < 2 /\ x' = x + 1 /\ Op([i \in 0..2 |-> @B]) ; - ; x ; 9/3 7/3 !2/2 !2/2
+opval ; plain ; Op(g) == f' = g /\ g[1] ; f = 0 /\ x = 0 ; x < 2 /\ x' = x + 1 /\ Op([i \in 0..2 |-> @B]) ; - ; x ; 3/3 3/3 3/3 3/3
+opvalrec ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Op(g) == f' = g /\ g[1] ; f = 0 /\ x = 0 ; x < 2 /\ x' = x + 1 /\ Op(R) ; - ; x ; 3/3 3/3 3/3 3/3
+enabledargs ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Inv == ENABLED (R[1] /\ x' = x /\ f' = f) ; f = R /\ x = 0 ; x < 2 /\ x' = x + 1 /\ f' = f ; INVARIANT Inv ; x ; 3/3 3/3 3/3 3/3
+tupledom ; plain ; R[i \in {<<0,1>>, <<1,2>>}] == IF i[1] = 0 THEN @B ELSE R[<<0,1>>] ; f = R /\ x = 0 ; f[1, 2] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+outdomain ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[5] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; !1/1 !1/1 !1/1 !1/1
+exceptout ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![5] = FALSE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+exceptkind ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT !["a"] = FALSE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; !0/0 !0/0 !0/0 !0/0
+exceptat ; updated ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![1] = ~@] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 1/1 1/1 1/1 1/1
+quant ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; \E i \in 1..2 : f[i] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 9/3 5/3 !2/2 5/3
+forall ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; (\A i \in 1..2 : f[i]) /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 9/3 3/3 !2/2 3/3
+instances ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] && Op(a) == a ; f = R /\ x = 0 ; Op(f[1]) /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 5/3 3/3 !2/2 3/3
+compose ; plain ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; (f[1] \/ f[1]) /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 9/3 5/3 !2/2 5/3
+nonbool ; plain ; R[i \in 0..2] == IF i = 0 THEN 7 ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; !1/1 !1/1 !1/1 !1/1
+rec ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+letrec ; symmetry ; - ; x = 0 /\ f = LET g[i \in 0..2] == IF i = 0 THEN @B ELSE g[i-1] IN g ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+oparg ; symmetry ; Op(g) == g[0] = TRUE /\ f = g ; x = 0 /\ Op([i \in 0..2 |-> @B]) ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+exceptother ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![2] = FALSE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+exceptsame ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = [R EXCEPT ![1] = FALSE] /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 2/1 2/1 2/1 2/1
+direct ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = 0 /\ x = 0 ; R[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 6/3 6/3 !3/2 !3/2
+directstored ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; R[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+tuple ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = <<R>> /\ x = 0 ; f[1][1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+compared ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 /\ f = f ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; x ; 4/3 4/3 4/3 4/3
+late ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = 0 /\ x = 0 ; (IF x = 1 THEN f[1] ELSE TRUE) /\ x < 3 /\ x' = x + 1 /\ f' = IF x = 0 THEN R ELSE 0 ; - ; x ; 5/4 5/4 5/4 5/4
+viewp ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; <<x, p>> ; 4/3 4/3 4/3 4/3
+viewpf ; symmetry ; R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i-1] ; f = R /\ x = 0 ; f[1] /\ x < 2 /\ x' = x + 1 /\ f' = f ; - ; <<x, p, f>> ; 4/3 4/3 4/3 4/3

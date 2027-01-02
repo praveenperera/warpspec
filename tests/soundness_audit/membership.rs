@@ -608,15 +608,6 @@ fn initial_membership_preserves_the_failing_state_and_counts() {
             Stop::Identity("an EXCEPT whose key's kind depends on the function's form"),
             (1, 1, 1),
         ),
-        (
-            "ExceptEmptyTuple",
-            "",
-            "v = 1",
-            r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
-            "1",
-            Stop::Identity("an EXCEPT at a non-integer key of a tuple"),
-            (1, 1, 1),
-        ),
     ] {
         let (tla, cfg) = spec(name, defs, init, inv);
         declined(
@@ -783,7 +774,7 @@ fn subset_sorts_its_left_side_first() {
 
 /// An EXCEPT sees how its function's domain was built through definitions of no
 /// arguments, a module's or a LET's: a key `M` stops TLC (exit 75) in a function built on
-/// an interval, empty or not, and is merely outside one built on a listed set. The
+/// an interval, empty or not, or in a tuple, and is merely outside one built on a listed set. The
 /// generator once lost the domain behind `D` and passed the first and stopped the last as
 /// an encoding overflow (exit 76)
 #[test]
@@ -792,6 +783,20 @@ fn except_sees_domains_through_definitions() {
     stops_everywhere(
         dir.path(),
         &[
+            (
+                "ExceptEmptyTuple",
+                "",
+                "v = 1",
+                r"[<<>> EXCEPT ![M] = 3] = <<>> /\ v = 1",
+                "1",
+            ),
+            (
+                "ExceptTupleVariable",
+                "",
+                r"v \in {<<0>>, <<1>>}",
+                "[v EXCEPT ![M] = @] = v",
+                "<<0>>",
+            ),
             (
                 "ExceptEmptyAlias",
                 "D == 1..0",

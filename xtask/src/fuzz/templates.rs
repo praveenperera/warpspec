@@ -1147,6 +1147,8 @@ pub enum Template {
     LazyFunction,
     /// Stored functions observed before or after state admission
     StoredFunction,
+    /// Actions that apply a function TLC may hold unbuilt, after uses that may build it
+    StoredGuard,
     MadeStrings,
     InfiniteCompare,
     Subseq,
@@ -1190,7 +1192,7 @@ const FUNCTION_ONLY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 27] = [
+    pub const ADVERSARIAL: [Template; 28] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1199,6 +1201,7 @@ impl Template {
         Template::RuntimeSetTuple,
         Template::LazyFunction,
         Template::StoredFunction,
+        Template::StoredGuard,
         Template::MadeStrings,
         Template::InfiniteCompare,
         Template::Subseq,
@@ -1236,6 +1239,7 @@ impl Template {
             Template::RuntimeSetTuple => "runtime-set-tuple",
             Template::LazyFunction => "lazy-function",
             Template::StoredFunction => "stored-function",
+            Template::StoredGuard => "stored-guard",
             Template::MadeStrings => "made-strings",
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
@@ -1270,6 +1274,7 @@ impl Template {
             | Template::RuntimeSetTuple
             | Template::LazyFunction
             | Template::StoredFunction
+            | Template::StoredGuard
             | Template::MadeStrings
             | Template::InfiniteCompare
             | Template::Subseq
@@ -1340,6 +1345,7 @@ impl Template {
                 Simulate,
                 Dfid,
             ],
+            Self::StoredGuard => vec![Bfs, Jit, Interp, ColdAuto, ThreadsInterp],
             Self::SimulationOrder => vec![Simulate, Generate],
             // check the compatibility CLI's exit code after a continued overflow
             Self::QueryOverflow => vec![ContinueTlc],
@@ -1434,6 +1440,7 @@ impl Template {
             Template::RuntimeSetTuple => runtime_set_tuple_spec(&mut rng),
             Template::LazyFunction => lazy_function_spec(&mut rng),
             Template::StoredFunction => stored_function(&mut rng, seed & 15),
+            Template::StoredGuard => stored_guard(&mut rng),
             Template::MadeStrings => made_strings(&mut rng),
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
@@ -3843,6 +3850,107 @@ Inv == {observation}
         module: wrap("", &body),
         cfg: cfg(&["m = m".into()], &["Inv".into()], extra, false),
         features: BTreeSet::from([feature]),
+    }
+}
+
+/// An action takes a step for each way the body of an unbuilt function holds. The VIEW, the
+/// SYMMETRY and every earlier comparison decide whether the function is still unbuilt there
+fn stored_guard(rng: &mut Rng) -> TextSpec {
+    // SANY's symbol table decides which variable a SYMMETRY compares first
+    const NAMES: [&str; 10] = [
+        "a", "b", "f", "z", "pc", "msgs", "queue", "alpha", "n", "zz",
+    ];
+    let [stored, step, other] = sample(rng, &NAMES, 3)[..] else {
+        unreachable!("three distinct names");
+    };
+    let body = *rng.pick(&[
+        r"TRUE \/ TRUE",
+        r"TRUE \/ (1 \div 0 = 1)",
+        r"(1 \div 0 = 1) \/ TRUE",
+        r"\E k \in 1..2 : k > 0",
+        "TRUE",
+        "i = 0",
+    ]);
+    let (maker, feature) = *rng.pick(&[
+        ("R", "recursive_function"),
+        (
+            r"LET g[i \in 0..2] == IF i = 0 THEN @B ELSE g[i - 1] IN g",
+            "let_recursive",
+        ),
+        (
+            r"LET g == [i \in 0..2 |-> @B] IN IF g[0] THEN g ELSE R",
+            "shared_let",
+        ),
+        (r"[i \in 0..2 |-> @B]", "listed_function"),
+        ("[R EXCEPT ![2] = FALSE]", "pending_except"),
+        ("R0", "constant_function"),
+    ]);
+    let (value, entry) = match rng.below(4) {
+        0 => (format!("<<{maker}>>"), format!("{stored}[1]")),
+        1 => (format!("[g |-> {maker}]"), format!("{stored}.g")),
+        _ => (maker.to_string(), stored.to_string()),
+    };
+    let store = match rng.below(3) {
+        0 => format!("Keep({value})"),
+        _ => format!("{stored} = {value}"),
+    };
+    let compared = match rng.below(8) {
+        0 => format!(r" /\ {stored} = {stored}"),
+        1 => r" /\ R = R".to_string(),
+        2 => format!(r" /\ DOMAIN {stored} # {{}}"),
+        _ => String::new(),
+    };
+    let guard = match rng.below(5) {
+        0 => format!("({entry}[1] = TRUE)"),
+        1 => format!("Apply({entry})"),
+        2 => format!("(IF {step} = 1 THEN {entry}[1] ELSE TRUE)"),
+        _ => format!("{entry}[1]"),
+    };
+    let limit = rng.range(2, 4);
+    let (constants, symmetry, other_init) = match rng.below(3) {
+        0 => (
+            vec!["p1 = p1".into(), "p2 = p2".into()],
+            "SYMMETRY Perms\n",
+            r"\in {p1, p2}",
+        ),
+        _ => (vec!["p1 = p1".into(), "p2 = p2".into()], "", "= p1"),
+    };
+    let view = *rng.pick(&["VIEW Shown\n", "VIEW Shown\n", "VIEW Whole\n", ""]);
+    let invariant = match rng.below(4) {
+        0 => format!("{stored} = {stored}"),
+        1 => format!("{step} < {limit}"),
+        2 => format!("{entry}[0]"),
+        _ => "TRUE".to_string(),
+    };
+    let body = format!(
+        r"CONSTANTS p1, p2
+VARIABLES {stored}, {step}, {other}
+R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i - 1]
+R0 == LET w[i \in 0..2] == IF i = 0 THEN @B ELSE w[i - 1] IN w
+Keep(v) == {stored} = v
+Apply(v) == v[1]
+Perms == Permutations({{p1, p2}})
+Init == {other} {other_init} /\ {step} = 0 /\ {store}{compared}
+Next == {step} < {limit} /\ {guard} /\ {step}' = {step} + 1 /\ UNCHANGED <<{stored}, {other}>>
+Shown == {step}
+Whole == <<{other}, {step}, {stored}>>
+Inv == {invariant}
+"
+    )
+    .replace("@B", body);
+    let mut features = BTreeSet::from([feature]);
+    if !view.is_empty() && !symmetry.is_empty() {
+        features.insert("view_symmetry");
+    }
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(
+            &constants,
+            &["Inv".into()],
+            &format!("{symmetry}{view}"),
+            false,
+        ),
+        features,
     }
 }
 
@@ -6957,6 +7065,18 @@ mod tests {
                     "pruned_lookup",
                     "pruned_action_lookup",
                     "stored_entry",
+                ][..],
+            ),
+            (
+                Template::StoredGuard,
+                &[
+                    "recursive_function",
+                    "let_recursive",
+                    "shared_let",
+                    "listed_function",
+                    "pending_except",
+                    "constant_function",
+                    "view_symmetry",
                 ][..],
             ),
             (

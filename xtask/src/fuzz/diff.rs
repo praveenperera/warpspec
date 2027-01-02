@@ -1086,7 +1086,11 @@ impl Thresholds {
     fn for_check(&self, check: Check) -> Threshold {
         let defaults_for = self.min_coverage.is_none().then_some(self.template);
         let min_coverage_pct = match (defaults_for, check) {
-            (Some(Template::LazyFunction), _) if check.requires_compiler() => 15,
+            (Some(Template::LazyFunction | Template::StoredGuard), _)
+                if check.requires_compiler() =>
+            {
+                15
+            }
             (Some(Template::ModuleOverrides), _) if check.requires_compiler() => 20,
             (Some(Template::RuntimeClassSet | Template::MixedFailures), _)
                 if check.requires_compiler() =>
@@ -3190,6 +3194,7 @@ mod tests {
     fn coverage_exceptions_apply_only_to_the_named_pair_and_default() {
         for (template, compiled, exception) in [
             (Template::LazyFunction, 15, None),
+            (Template::StoredGuard, 15, None),
             (Template::ModuleOverrides, 20, None),
             (Template::RuntimeClassSet, 25, None),
             (Template::MixedFailures, 25, Some((Check::ContinueTlc, 25))),

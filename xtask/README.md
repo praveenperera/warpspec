@@ -344,7 +344,7 @@ FuzzTLA: it generates its own specs (records, variant records, sequences, functi
 `EXCEPT`, `CHOOSE`, `LOCAL` definitions, quantifiers, `\div` and `%` on negative values,
 CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
 (`override`, `module-overrides`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`,
-`lazy-function`, `stored-function`, `made-strings`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
+`lazy-function`, `stored-function`, `stored-guard`, `made-strings`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
 `runtime-class-set`, `continued-deadlock`, `community-io`, `statement-cache`, `mixed-failures`,
 `simulation-order`, `set-quantifier`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
 `filter-fault`, and `community` for sequence folds and nested SVG traces using
@@ -584,7 +584,7 @@ inputs=_scratch/release-inputs
 mkdir -p "$inputs/fuzz"
 cargo xtask release-evidence "$inputs" --run tlc-suite
 for family in random override module-overrides symmetry hostile-text multiplicity runtime-set-tuple \
-  lazy-function stored-function made-strings infinite-compare subseq temporal tlcget-key \
+  lazy-function stored-function stored-guard made-strings infinite-compare subseq temporal tlcget-key \
   runtime-class-set continued-deadlock community-io statement-cache mixed-failures \
   simulation-order set-quantifier bitwise bag-queries query-overflow init-order pruned-action filter-fault \
   model-or-set

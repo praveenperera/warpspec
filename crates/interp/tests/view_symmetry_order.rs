@@ -7,11 +7,18 @@ use std::path::PathBuf;
 
 use warpspec_interp::{Limits, Options, Report, Stop, Verdict, check};
 
+/// The names of the variable the SYMMETRY permutes and of the one that holds the function.
+/// SANY's table lists the permuted one first
+const PERMUTED_FIRST: [&str; 2] = ["a", "f"];
+/// SANY's table lists the function first
+const FUNCTION_FIRST: [&str; 2] = ["z", "b"];
+
 const TWO_PATHS: &str = r"TRUE \/ TRUE";
 const FAILING: &str = r"IF S = {} THEN TRUE ELSE Head(<<>>)";
 
 struct Model<'a> {
     name: &'a str,
+    variables: [&'a str; 2],
     /// What `a`, the variable the SYMMETRY permutes, starts as
     a: &'a str,
     body: &'a str,
@@ -22,9 +29,10 @@ struct Model<'a> {
 impl Model<'_> {
     fn run(&self) -> Result<Report, Stop> {
         let dir: PathBuf = std::env::temp_dir().join(format!(
-            "warpspec_view_symmetry_{}_{}",
+            "warpspec_view_symmetry_{}_{}_{}",
             std::process::id(),
-            self.name
+            self.name,
+            self.variables[0]
         ));
         std::fs::create_dir_all(&dir).expect("a spec directory");
         let Self {
@@ -32,15 +40,23 @@ impl Model<'_> {
             body,
             guard,
             view,
+            variables: [permuted, function],
             ..
         } = self;
+        let named = |text: &str| text.replace("f[", &format!("{function}["));
+        let (guard, view) = (
+            named(guard),
+            view.replace('a', permuted).replace('f', function),
+        );
         std::fs::write(
             dir.join("M.tla"),
             format!(
                 "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS p1, p2\n\
-                 VARIABLES a, f, x\nPerms == Permutations({{p1, p2}})\n\
-                 Init == a \\in {a} /\\ x = 0 /\\ f = [S \\in SUBSET {{1}} |-> {body}]\n\
-                 Next == x < 3 /\\ {guard} /\\ x' = x + 1 /\\ UNCHANGED <<a, f>>\n\
+                 VARIABLES {permuted}, {function}, x\nPerms == Permutations({{p1, p2}})\n\
+                 Init == {permuted} \\in {a} /\\ x = 0\n\
+                 \x20 /\\ {function} = [S \\in SUBSET {{1}} |-> {body}]\n\
+                 Next == x < 3 /\\ {guard} /\\ x' = x + 1\n\
+                 \x20 /\\ UNCHANGED <<{permuted}, {function}>>\n\
                  View == {view}\n====\n"
             ),
         )
@@ -84,17 +100,8 @@ impl Model<'_> {
         );
     }
 
-    #[track_caller]
-    fn refuses(&self) {
-        let stop = match self.run().expect_err("a refusal") {
-            Stop::Startup { stop, .. } => *stop,
-            stop => stop,
-        };
-        assert!(
-            matches!(&stop, Stop::Unsupported(why) if why.contains("internal variable order")),
-            "{}: {stop:?}",
-            self.name
-        );
+    fn over(self, variables: [&'static str; 2]) -> Self {
+        Self { variables, ..self }
     }
 }
 
@@ -107,6 +114,7 @@ const fn model<'a>(
 ) -> Model<'a> {
     Model {
         name,
+        variables: PERMUTED_FIRST,
         a,
         body,
         guard,
@@ -114,12 +122,17 @@ const fn model<'a>(
     }
 }
 
-/// TLC generates 8 states for these names and 5 once `a` and `f` are named `z` and `b`
 #[test]
-fn an_action_through_a_function_only_some_orders_build_is_refused() {
-    model("hidden", "{p1, p2}", TWO_PATHS, "f[{}]", "x").refuses();
-    model("partial", "{p1, p2}", TWO_PATHS, "f[{}]", "<<a, x>>").refuses();
-    model("least", "{p1}", TWO_PATHS, "f[{}]", "x").refuses();
+fn the_order_of_sanys_table_decides_whether_an_action_walks_the_function() {
+    let hidden = || model("hidden", "{p1, p2}", TWO_PATHS, "f[{}]", "x");
+    let partial = || model("partial", "{p1, p2}", TWO_PATHS, "f[{}]", "<<a, x>>");
+    let least = || model("least", "{p1}", TWO_PATHS, "f[{}]", "x");
+    hidden().finds(8, 4);
+    partial().finds(8, 4);
+    least().finds(7, 4);
+    hidden().over(FUNCTION_FIRST).finds(5, 4);
+    partial().over(FUNCTION_FIRST).finds(5, 4);
+    least().over(FUNCTION_FIRST).finds(4, 4);
 }
 
 #[test]
@@ -136,11 +149,14 @@ fn a_function_every_order_treats_alike_keeps_its_answer() {
     model("greatest", "{p2}", TWO_PATHS, "f[{}]", "x").finds(4, 4);
 }
 
-/// TLC never builds the failing entry of `least` for these names, and does once they change
 #[test]
-fn a_failing_entry_only_some_orders_build_is_refused() {
-    model("least_fails", "{p1}", FAILING, "TRUE", "x").refuses();
-    model("least_fails_guard", "{p1}", FAILING, "f[{}]", "x").refuses();
+fn a_failing_entry_stops_the_search_only_where_tlc_builds_it() {
+    let least = || model("least_fails", "{p1}", FAILING, "TRUE", "x");
+    let guard = || model("least_fails_guard", "{p1}", FAILING, "f[{}]", "x");
+    least().finds(4, 4);
+    guard().finds(4, 4);
+    least().over(FUNCTION_FIRST).fails();
+    guard().over(FUNCTION_FIRST).fails();
     model("greatest_fails", "{p2}", FAILING, "TRUE", "x").fails();
     model("fixed_fails", "{{p1, p2}}", FAILING, "TRUE", "x").fails();
     model("key_fails", "{p1}", FAILING, "TRUE", "<<x, f>>").fails();

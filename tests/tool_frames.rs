@@ -3054,11 +3054,8 @@ fn printable_operands_stop_at_the_first_initial_state() {
 }
 
 #[test]
-fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on_it() {
+fn an_initial_failure_counts_later_states_where_the_pass_built_the_value() {
     let dir = tempfile::tempdir().unwrap();
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new("tools/tla2tools.jar").into());
     let members = |init: &str| {
         format!(
             "VARIABLE x\nS == {{<<1>>, <<2>>}}\nInit == {init}\nNext == x' = x\nInv == x[2] = 1"
@@ -3071,43 +3068,20 @@ fn an_initial_failure_of_unknown_source_refuses_only_where_tlcs_count_depends_on
         "INIT Init NEXT Next INVARIANT Inv",
     );
     placed_failure(&spec, "2147:1", (2, 1, 1));
-    for (body, generated) in [
-        // it stops there on a tuple SpecProcessor computed at startup, whose source the
-        // interpreter does not track
-        (members(r"x \in S"), 1),
+    for (body, stack, generated) in [
+        // it stops there on a tuple SpecProcessor computed at startup
+        (members(r"x \in S"), "2103:1", 1),
         // SpecProcessor fails to compute the definition, so the pass builds the tuple whose
-        // EXCEPT fails, where the interpreter does not place the failure
+        // EXCEPT fails
         (
             "VARIABLE x\nS == [<<1>> EXCEPT ![\"a\"] = 2]\nInit == x \\in {0, 1}\nNext == x' = x\nInv == S = 1"
                 .to_owned(),
+            "2147:1",
             2,
         ),
     ] {
         let spec = fixture(dir.path(), &body, "INIT Init NEXT Next INVARIANT Inv");
-        let out = run(&["tlc", "-tool", "-workers", "1", "-fp", "0", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains(
-                "@!@!@STARTMSG 1000:1 @!@!@\nan error checking an initial state, on a value \
-                 whose source the interpreter does not track"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("2102:1"), "{text}");
-        assert!(!text.contains("states generated"), "{text}");
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        assert!(report["stats"].is_null(), "{report}");
-        if jar.is_file() {
-            let oracle = oracle_command(&jar, dir.path(), &["-tool", "-workers", "1", &spec])
-                .output()
-                .unwrap();
-            let expected = String::from_utf8(oracle.stdout).unwrap();
-            assert_eq!(oracle.status.code(), Some(75), "{expected}");
-            assert_totals(&expected, generated, 1, 1, 1);
-        }
+        placed_failure(&spec, stack, (generated, 1, 1));
     }
     // with no initial state after the failure, TLC's count is the same either way
     let spec = fixture(
@@ -3634,6 +3608,7 @@ fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
     let symmetry = "INIT Init NEXT Next VIEW V SYMMETRY S CONSTANTS a = a b = b";
     for (body, cfg, stack, generated) in [
         (body("<<1>>", "y[2]"), cfg, "2147:1", 2),
+        (body("[a |-> <<1>>]", "y.a[2]"), cfg, "2147:1", 2),
         // TLC compares through the left value, the tuple Init built
         (body("<<1>>", "y = 1"), cfg, "2147:1", 2),
         // the VIEW builds the tuple it applies, whatever it holds
@@ -3651,7 +3626,6 @@ fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
         placed_failure(&spec, stack, (generated, 0, 0));
     }
     for body in [
-        body("[a |-> <<1>>]", "y.a[2]"),
         body("<<1>>", "{y, 1}"),
         // a register keeps the source of the value Init wrote
         body(r"0 /\ TLCSet(1, <<1>>)", "TLCGet(1)[2]"),

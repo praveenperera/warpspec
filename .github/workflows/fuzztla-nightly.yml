@@ -164,6 +164,7 @@ jobs:
           - runtime-set-tuple
           - lazy-function
           - stored-function
+          - stored-guard
           - made-strings
           - infinite-compare
           - subseq

@@ -564,6 +564,7 @@ const RULES: &[(&str, &[&str])] = &[
             "dfid",
             "lazy_filter_errors",
             "lasso_recovery",
+            "stored_functions",
             "tool_answers",
         ],
     ),
@@ -589,6 +590,8 @@ const RULES: &[(&str, &[&str])] = &[
             "lazy_filter_errors",
             "lazy_set_ops",
             "let_effects",
+            "stored_functions",
+            "value_sources",
         ],
     ),
     (
@@ -597,7 +600,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/fingerprint",
-        &["record_order", "fingerprint", "value_fingerprints"],
+        &[
+            "record_order",
+            "fingerprint",
+            "value_fingerprints",
+            "stored_functions",
+        ],
     ),
     ("crates/tlc-value/src/formats", VALUES),
     (
@@ -1211,7 +1219,10 @@ mod tests {
                 "crates/interp/src/builtins.rs",
                 &["startup", "bag_dispatch"],
             ),
-            ("crates/interp/src/eval/function.rs", &["bag_dispatch"]),
+            (
+                "crates/interp/src/eval/function.rs",
+                &["bag_dispatch", "stored_functions"],
+            ),
             ("crates/interp/src/eval.rs", &["bag_dispatch"]),
             (
                 "crates/gen/src/pipeline/analysis/infer.rs",
