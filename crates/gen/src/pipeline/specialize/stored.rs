@@ -645,12 +645,6 @@ impl Spec<'_> {
         }
     }
 
-    /// How many values the stored form of `v` may have, none where nothing bounds them
-    pub(super) fn values(&mut self, v: &CoreVal) -> Option<u64> {
-        let shape = self.shape(v);
-        self.shapes.count(shape)
-    }
-
     /// The shape of what the arena computes, which follows its operands' as a register's does
     fn arena_shape(&mut self, op: ArenaOp, args: &[CoreVal]) -> ProvenShape {
         use BuiltinId as B;

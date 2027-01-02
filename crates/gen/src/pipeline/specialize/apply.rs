@@ -18,7 +18,7 @@ use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
-use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
+use crate::pipeline::analysis::{LoopShape, ProvenShape, RecursionPlan, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -87,12 +87,37 @@ pub(super) struct Level {
     body: ExprId,
     /// How many more calls the stored forms allow, none where its argument is known
     left: Option<u32>,
+    /// How many calls deep the values in `seen` are counted from
+    calls: u32,
+    /// The values each argument had in those calls, where they are what bounds them
+    seen: Vec<Option<ProvenShape>>,
+}
+
+impl Level {
+    /// The call that enters `body` and may make `left` more
+    fn entered(body: ExprId, left: Option<u32>) -> Self {
+        Self {
+            body,
+            left,
+            calls: 0,
+            seen: Vec::new(),
+        }
+    }
+}
+
+fn deep<T>(why: &str) -> R<T> {
+    Err(Halt::from(DeclineReason::UnboundedRecursion {
+        scc: Vec::new(),
+        why: why.into(),
+    }))
 }
 
 /// What is known of the argument a recursive call shrinks
 enum Argument {
     /// Its value
-    Known,
+    Known(ProvenShape),
+    /// One of these, which a definition that shrinks no argument takes once each
+    Among(ProvenShape),
     /// How many more calls its stored form allows
     Bounded(u32),
     /// Nothing that ends the calls
@@ -444,82 +469,111 @@ impl<'a> Spec<'a> {
 
     /// Counts the call that enters the body `id` with the arguments in `env`
     fn enter_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<()> {
-        let left = self.next_level(plan, id, env, st)?;
-        self.levels.push(Level { body: id, left });
+        let level = self.next_level(plan, id, env, st)?;
+        self.levels.push(level);
         Ok(())
     }
 
     /// How many more calls the body `id` may make, entered now with the arguments in `env`
-    fn next_level(
-        &mut self,
-        plan: RecursionPlan,
-        id: ExprId,
-        env: &Env<'a>,
-        st: &St,
-    ) -> R<Option<u32>> {
-        let deep = |why: &str| {
-            Err(Halt::from(DeclineReason::UnboundedRecursion {
-                scc: Vec::new(),
-                why: why.into(),
-            }))
-        };
-        let outer = (self.levels.iter().rev().find(|l| l.body == id)).map(|l| l.left);
-        if let Some(Some(left)) = outer {
-            return match left.checked_sub(1) {
-                Some(left) => Ok(Some(left)),
-                None => deep("a call past the levels its stored argument can need"),
-            };
-        }
+    fn next_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<Level> {
         let slots = env.as_ref().map(|f| f.slots.clone()).unwrap_or_default();
         let param = match plan {
             RecursionPlan::Shrinking { param, .. }
             | RecursionPlan::Loop(LoopShape { param, .. }) => param,
-            RecursionPlan::General { kept } => {
-                // arguments known at compile time may still end it
-                let mut known = false;
-                let mut levels = Some(1u64);
-                for (i, slot) in slots.into_iter().enumerate() {
-                    match self.argument(slot, plan, st)? {
-                        Argument::Known => known = true,
-                        Argument::Stops => {}
-                        // the same at every level
-                        _ if i < 64 && kept >> i & 1 == 1 => {}
-                        Argument::Bounded(n) => {
-                            levels = levels.and_then(|m| m.checked_mul(n.into()));
-                        }
-                        Argument::Open => levels = None,
-                    }
+            RecursionPlan::General { kept } => return self.repeated(plan, kept, id, slots, st),
+        };
+        let outer = self.levels.iter().rev().find(|l| l.body == id);
+        if let Some(Some(left)) = outer.map(|l| l.left) {
+            return match left.checked_sub(1) {
+                Some(left) => Ok(Level::entered(id, Some(left))),
+                None => deep("a call past the levels a stored form bounds"),
+            };
+        }
+        let left = match slots.into_iter().nth(param) {
+            None => None,
+            Some(slot) => match self.argument(slot, plan, st)? {
+                Argument::Known(_) | Argument::Stops => None,
+                Argument::Bounded(n) if n < MAX_UNFOLD => Some(n),
+                // the body may end or fail before it calls itself
+                Argument::Bounded(_) | Argument::Among(_) | Argument::Open => Some(0),
+            },
+        };
+        Ok(Level::entered(id, left))
+    }
+
+    /// [`Self::next_level`] where no argument shrinks. Each call of a path that ends has
+    /// arguments no call around it has, so there are no more than the values the arguments of
+    /// all of them may have. A value read from data, or one argument in the place of another,
+    /// shows in the first few calls. What still grows after them, such as `n + 1`, would have
+    /// no end and counts no further
+    fn repeated(
+        &mut self,
+        plan: RecursionPlan,
+        kept: u64,
+        id: ExprId,
+        slots: Vec<Bound<'a>>,
+        st: &St,
+    ) -> R<Level> {
+        let outer = (self.levels.iter().rev().find(|l| l.body == id))
+            .map(|l| (l.left.is_some(), l.calls, l.seen.clone()));
+        let counted = matches!(outer, Some((true, ..)));
+        let calls = match &outer {
+            Some((true, calls, _)) => calls.saturating_add(1),
+            Some((false, ..)) | None => 0,
+        };
+        let settled = usize::try_from(calls).is_ok_and(|calls| calls > slots.len());
+        // an argument known at compile time may still end it
+        let mut known = false;
+        let mut bounded = true;
+        let mut seen = Vec::with_capacity(slots.len());
+        for (i, slot) in slots.into_iter().enumerate() {
+            let before = (outer.iter()).find_map(|(_, _, seen)| seen.get(i).copied().flatten());
+            let now = match self.argument(slot, plan, st)? {
+                Argument::Known(x) => {
+                    known = true;
+                    Some(x)
                 }
-                return match levels {
-                    Some(n @ 2..) if n < u64::from(MAX_UNFOLD) => Ok(u32::try_from(n).ok()),
-                    _ if outer.is_none() || known => Ok(None),
-                    _ => deep("a call whose arguments are all known only at run time"),
-                };
-            }
-        };
-        let Some(slot) = slots.into_iter().nth(param) else {
-            return Ok(None);
-        };
-        match self.argument(slot, plan, st)? {
-            Argument::Known | Argument::Stops => Ok(None),
-            Argument::Bounded(n) if n < MAX_UNFOLD => Ok(Some(n)),
-            Argument::Bounded(_) | Argument::Open => {
-                deep("a call whose shrinking argument no stored form bounds")
-            }
+                Argument::Stops => None,
+                // the same at every level
+                _ if i < 64 && kept >> i & 1 == 1 => None,
+                Argument::Among(x) => Some(x),
+                Argument::Bounded(_) | Argument::Open => {
+                    bounded = false;
+                    None
+                }
+            };
+            seen.push(match (before, now) {
+                (before, _) if settled => before,
+                (Some(a), Some(b)) => Some(self.shapes.join(a, b)),
+                (a, b) => a.or(b),
+            });
+        }
+        let most = (seen.iter().flatten())
+            .try_fold(1u64, |n, x| n.checked_mul(self.shapes.count(*x)?))
+            .filter(|n| bounded && *n < u64::from(MAX_UNFOLD));
+        match most.and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if counted || n > 1 => match n.checked_sub(calls + 1) {
+                Some(left) => Ok(Level {
+                    body: id,
+                    left: Some(left),
+                    calls,
+                    seen,
+                }),
+                None => deep("a call past as many as its arguments have values"),
+            },
+            Some(_) | None if outer.is_none() || known => Ok(Level::entered(id, None)),
+            Some(_) | None => deep("a call whose arguments are all known only at run time"),
         }
     }
 
     /// What a trial walk, which leaves nothing behind, finds of the argument `slot`
     fn argument(&mut self, slot: Bound<'a>, plan: RecursionPlan, st: &St) -> R<Argument> {
-        let of = |s: &mut Self, v: &CoreVal| match v {
-            CoreVal::Static(_) => Argument::Known,
-            CoreVal::Dynamic(..) => match match plan {
-                RecursionPlan::General { .. } => s.values(v).and_then(|n| u32::try_from(n).ok()),
-                RecursionPlan::Shrinking { .. } | RecursionPlan::Loop(_) => s.levels(plan, v),
-            } {
-                Some(n) => Argument::Bounded(n),
-                None => Argument::Open,
-            },
+        let of = |s: &mut Self, v: &CoreVal| match (v, plan) {
+            (CoreVal::Static(_), _) => Argument::Known(s.shape(v)),
+            (CoreVal::Dynamic(..), RecursionPlan::General { .. }) => Argument::Among(s.shape(v)),
+            (CoreVal::Dynamic(..), RecursionPlan::Shrinking { .. } | RecursionPlan::Loop(_)) => {
+                s.levels(plan, v).map_or(Argument::Open, Argument::Bounded)
+            }
         };
         match slot {
             Bound::Val(v) => Ok(of(self, &v.value)),

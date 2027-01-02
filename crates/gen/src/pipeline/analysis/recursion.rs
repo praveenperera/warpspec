@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use warpspec_sema::hir::{
-    BuiltinId, Expr, ExprId, ExprKind, LetDef, LetGroup, Literal, LocalSlot, OpId,
+    self, BuiltinId, Expr, ExprId, ExprKind, LetDef, LetGroup, Literal, LocalSlot, OpId, Ops,
 };
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
@@ -203,13 +203,13 @@ impl RecursionPlans {
 
     pub fn of(input: &CompilerInput<'_>) -> Self {
         let mut plans = Self::default();
+        let mut cycles = Cycles::new(&input.program.ops);
         for (id, op) in input.program.ops.iter() {
             if op.rec_fn {
                 plans.functions.insert(op.body.id());
             }
             if op.recursive || op.rec_dom_owner.is_some() {
-                let plan = classify(Itself::Op(id), &op.body, op.params.len());
-                plans.ops.insert(id, plan);
+                plans.ops.insert(id, classify(&cycles.of(id)));
             }
             plans.lets_in(&op.body);
         }
@@ -243,9 +243,11 @@ impl RecursionPlans {
 
     fn lets_in(&mut self, e: &Expr) {
         if let ExprKind::Let(g, _) = &e.kind {
+            let calls = g.defs.iter().any(|d| d.recursive).then(|| siblings(g));
             for (idx, d) in g.defs.iter().enumerate() {
                 if d.recursive {
-                    self.lets.insert(d.body.id(), local(idx, d));
+                    let plan = local(g, calls.as_deref().unwrap_or_default(), idx);
+                    self.lets.insert(d.body.id(), plan);
                 }
                 // the lowered constructor calls a sibling helper which owns the recursion
                 if let ExprKind::FuncCons(binds, body) = &d.body.kind
@@ -313,7 +315,7 @@ pub(super) fn constant(input: &CompilerInput<'_>, e: &Expr) -> Option<CanonValue
     }
 }
 
-/// How a definition's body names the definition itself
+/// How the bodies of definitions that call each other name one of them
 #[derive(Clone, Copy)]
 enum Itself {
     Op(OpId),
@@ -324,26 +326,116 @@ enum Itself {
     },
 }
 
-fn local(idx: usize, d: &LetDef) -> RecursionPlan {
-    let Ok(idx) = u32::try_from(idx) else {
-        return RecursionPlan::UNKNOWN;
-    };
-    let function = d.params.is_empty();
-    let itself = Itself::Let { idx, function };
-    match &d.body.kind {
-        ExprKind::FuncCons(binds, body) if function => match binds.as_slice() {
-            [b] if !b.tuple => classify(itself, body, 1),
-            _ => RecursionPlan::UNKNOWN,
-        },
-        _ if function => RecursionPlan::UNKNOWN,
-        _ => classify(itself, &d.body, d.params.len()),
+/// One of the definitions whose calls lead back to the one being planned
+struct Member<'p> {
+    itself: Itself,
+    /// What its parameters are read in
+    body: &'p Expr,
+    params: usize,
+}
+
+/// The global operators that call each other
+struct Cycles<'p> {
+    ops: &'p Ops,
+    reached: HashMap<OpId, Vec<bool>>,
+}
+
+impl<'p> Cycles<'p> {
+    fn new(ops: &'p Ops) -> Self {
+        Self {
+            ops,
+            reached: HashMap::new(),
+        }
+    }
+
+    fn reaches(&mut self, from: OpId) -> &[bool] {
+        let ops = self.ops;
+        (self.reached.entry(from))
+            .or_insert_with(|| hir::reachable(ops.defs(), [&ops[from].body], |_| true))
+    }
+
+    /// `id` and every operator it calls that calls it back
+    fn of(&mut self, id: OpId) -> Vec<Member<'p>> {
+        let called = self.reaches(id).to_vec();
+        let back = |s: &mut Self, m: OpId| s.reaches(m).get(id.index()) == Some(&true);
+        let ops = self.ops;
+        (ops.iter())
+            .filter(|(m, _)| *m == id || called.get(m.index()) == Some(&true) && back(self, *m))
+            .map(|(m, op)| Member {
+                itself: Itself::Op(m),
+                body: &op.body,
+                params: op.params.len(),
+            })
+            .collect()
     }
 }
 
-/// The calls a body makes to its own definition
-struct Calls<'p> {
-    itself: Itself,
+/// Which definitions of the group `g` each one names
+fn siblings(g: &LetGroup) -> Vec<Vec<bool>> {
+    let names: Vec<Itself> = (g.defs.iter().enumerate())
+        .map(|(idx, d)| Itself::Let {
+            idx: u32::try_from(idx).unwrap_or(u32::MAX),
+            function: d.params.is_empty(),
+        })
+        .collect();
+    (g.defs.iter())
+        .map(|d| {
+            let mut calls = Calls::new(&names, 0, usize::from(!d.params.is_empty()));
+            calls.visit(&d.body, true);
+            calls.named
+        })
+        .collect()
+}
+
+/// The plan of the definition `idx` of the group `g`, whose definitions name each other as
+/// `calls` says
+fn local(g: &LetGroup, calls: &[Vec<bool>], idx: usize) -> RecursionPlan {
+    let reached = |from: usize| {
+        let mut seen = vec![false; calls.len()];
+        let mut work = vec![from];
+        while let Some(at) = work.pop() {
+            for (to, named) in calls[at].iter().enumerate() {
+                if *named && !std::mem::replace(&mut seen[to], true) {
+                    work.push(to);
+                }
+            }
+        }
+        seen
+    };
+    let called = reached(idx);
+    let cycle = (0..calls.len()).filter(|&m| m == idx || called[m] && reached(m)[idx]);
+    let members: Option<Vec<Member>> = cycle
+        .map(|m| {
+            let d = &g.defs[m];
+            let function = d.params.is_empty();
+            let (body, params) = match &d.body.kind {
+                ExprKind::FuncCons(binds, body) if function => match binds.as_slice() {
+                    [b] if !b.tuple => (&**body, 1),
+                    _ => return None,
+                },
+                _ if function => return None,
+                _ => (&d.body, d.params.len()),
+            };
+            let idx = u32::try_from(m).ok()?;
+            Some(Member {
+                itself: Itself::Let { idx, function },
+                body,
+                params,
+            })
+        })
+        .collect();
+    members.map_or(RecursionPlan::UNKNOWN, |members| classify(&members))
+}
+
+/// The calls a body makes to the definitions of a group
+struct Calls<'c, 'p> {
+    group: &'c [Itself],
+    /// The definitions of `group` it names
+    named: Vec<bool>,
+    /// How many parameters every one of them has
     params: usize,
+    /// The frames the body's own parameters open
+    own: usize,
     /// The frames opened inside the definition's own names, the LET groups among them
     frames: Vec<Option<&'p LetGroup>>,
     /// How each argument shrinks in every call so far, none before the first
@@ -354,47 +446,70 @@ struct Calls<'p> {
     tail: bool,
 }
 
-fn classify(itself: Itself, body: &Expr, params: usize) -> RecursionPlan {
-    let mut calls = Calls {
-        itself,
-        params,
-        frames: Vec::new(),
-        shrinks: None,
-        kept: u64::MAX,
-        tail: true,
+/// The plan of a definition that calls itself through the definitions `group`, itself among
+/// them. What every call among them does to an argument is what each round of calls does
+fn classify(group: &[Member]) -> RecursionPlan {
+    let names: Vec<Itself> = group.iter().map(|m| m.itself).collect();
+    let params = group.iter().map(|m| m.params).min().unwrap_or(0);
+    let mut calls = Calls::new(&names, params, 1);
+    for m in group {
+        calls.visit(m.body, true);
+    }
+    let Some(shrinks) = &calls.shrinks else {
+        return RecursionPlan::UNKNOWN;
     };
-    calls.visit(body, true);
-    let measure = calls.shrinks.iter().flatten().enumerate();
+    let measure = shrinks.iter().enumerate();
     match measure.filter_map(|(i, s)| Some((i, (*s)?))).next() {
-        Some((param, by)) if calls.tail => RecursionPlan::Loop(LoopShape { param, by }),
+        // a loop runs the one body again
+        Some((param, by)) if calls.tail && group.len() == 1 => {
+            RecursionPlan::Loop(LoopShape { param, by })
+        }
         Some((param, by)) => RecursionPlan::Shrinking { param, by },
         None => RecursionPlan::General { kept: calls.kept },
     }
 }
 
-impl<'p> Calls<'p> {
-    /// The arguments of `e`, where it applies the definition itself
-    fn call(&self, e: &'p Expr) -> Option<&'p [Expr]> {
-        let names = |slot: LocalSlot, applied: bool| {
-            matches!(self.itself, Itself::Let { idx, function }
-                if function == applied
-                    && slot.idx == idx
-                    && slot.depth as usize == self.frames.len() + 1)
+impl<'c, 'p> Calls<'c, 'p> {
+    fn new(group: &'c [Itself], params: usize, own: usize) -> Self {
+        Self {
+            group,
+            named: vec![false; group.len()],
+            params,
+            own,
+            frames: Vec::new(),
+            shrinks: None,
+            kept: u64::MAX,
+            tail: true,
+        }
+    }
+
+    /// The definition of the group `e` applies, and its arguments
+    fn call(&self, e: &'p Expr) -> Option<(usize, &'p [Expr])> {
+        let local = |slot: LocalSlot, applied: bool| {
+            (self.group.iter()).position(|d| {
+                matches!(*d, Itself::Let { idx, function }
+                    if function == applied
+                        && slot.idx == idx
+                        && slot.depth as usize == self.frames.len() + self.own)
+            })
         };
         match &e.kind {
             ExprKind::Call(op, args) => {
-                matches!(self.itself, Itself::Op(id) if id == *op).then_some(args)
+                let at = |d: &Itself| matches!(d, Itself::Op(id) if id == op);
+                Some((self.group.iter().position(at)?, args))
             }
-            ExprKind::CallLocal(slot, args) if names(*slot, false) => Some(args),
-            ExprKind::App(f, args) => {
-                matches!(f.kind, ExprKind::Local(slot) if names(slot, true)).then_some(args)
-            }
+            ExprKind::CallLocal(slot, args) => Some((local(*slot, false)?, args)),
+            ExprKind::App(f, args) => match f.kind {
+                ExprKind::Local(slot) => Some((local(slot, true)?, args)),
+                _ => None,
+            },
             _ => None,
         }
     }
 
     fn visit(&mut self, e: &'p Expr, tail: bool) {
-        if let Some(args) = self.call(e) {
+        if let Some((at, args)) = self.call(e) {
+            self.named[at] = true;
             self.tail &= tail;
             let here: Vec<Option<Shrink>> = (0..self.params)
                 .map(|i| args.get(i).and_then(|a| self.shrink(a, i)))
@@ -473,7 +588,7 @@ impl<'p> Calls<'p> {
         };
         let up = slot.depth as usize;
         if up >= depth {
-            return up == depth && slot.idx as usize == i;
+            return self.own == 1 && up == depth && slot.idx as usize == i;
         }
         let at = depth - up;
         match self.frames[at - 1].and_then(|g| g.defs.get(slot.idx as usize)) {

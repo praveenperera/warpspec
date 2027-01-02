@@ -6,6 +6,7 @@
 mod parity;
 
 use parity::{Case, End, on_checker_stack};
+use warpspec_gen::pipeline::TrapReason;
 
 const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
@@ -90,5 +91,104 @@ Next == n < 3 /\ n' = n + 1 /\ s' = s \cup {n} /\ (n < 2 \/ "a" \notin s)"#,
             CFG,
         )
         .compiles(End::NextError, (3, 3, 3));
+    });
+}
+
+/// The specifications that walk data and split a tree
+#[test]
+fn the_values_of_all_calls_bound_how_deep_they_go() {
+    on_checker_stack(|| {
+        Case::regress("RecDataWalk", "RecDataWalk").compiles(End::Pass, (36, 469, 3));
+        Case::regress("RecTreeSplit", "RecTreeSplit").compiles(End::Pass, (27, 38, 16));
+    });
+}
+
+/// A step that gives `y` what `value` computes from `x`, for the definitions `defs`
+fn stepped(name: &str, defs: &str, value: &str) -> Case {
+    Case::new(
+        name,
+        &format!(
+            r"EXTENDS Integers, Sequences, TLC
+VARIABLES x, y
+{defs}
+Init == x = 0 /\ y = 0
+Next == x < 6 /\ x' = x + 1 /\ y' = {value}"
+        ),
+        CFG,
+    )
+}
+
+/// An argument that one definition passes on and another changes is not the same at each call
+#[test]
+fn definitions_that_call_each_other_are_planned_together() {
+    on_checker_stack(|| {
+        stepped(
+            "InLet",
+            "",
+            r"LET RECURSIVE Even(_), Odd(_)
+      Even(n) == IF n = 0 THEN 1 ELSE Odd(n - 1)
+      Odd(n) == IF n = 0 THEN 0 ELSE Even(n - 1)
+  IN Even(x)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        stepped(
+            "ThroughHelper",
+            r"RECURSIVE Down(_, _)
+Helper(k, n) == k + Down(k, n)
+Down(k, n) == IF n <= 0 THEN 0 ELSE Helper(k, n - 2)",
+            "Down(3, x)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+        stepped(
+            "Swapped",
+            r"RECURSIVE A(_, _), B(_, _)
+A(m, n) == IF m <= 0 THEN n ELSE B(n, m - 1)
+B(m, n) == IF n <= 0 THEN m ELSE A(n - 1, m)",
+            "A(x, 2)",
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// Later calls may take values the first cannot
+#[test]
+fn calls_whose_argument_grows_are_counted_from_all_of_them() {
+    on_checker_stack(|| {
+        Case::new(
+            "Grows",
+            r"EXTENDS Integers
+VARIABLES x, y, f
+RECURSIVE Up(_, _)
+Up(g, n) == IF n >= 9 THEN n ELSE Up(g, g[n])
+Init == x = 0 /\ y = 0 /\ f = [i \in 0..8 |-> i + 1]
+Next == x < 6 /\ x' = x + 1 /\ f' = [f EXCEPT ![x] = x + 2] /\ y' = Up(f, x % 2)",
+            CFG,
+        )
+        .compiles(End::Pass, (7, 7, 7));
+    });
+}
+
+/// The first call needs no bound: its body may end before it calls itself
+#[test]
+fn a_call_no_form_bounds_is_entered_once() {
+    on_checker_stack(|| {
+        Case::new(
+            "EndsFirst",
+            r"EXTENDS Integers
+VARIABLE x
+RECURSIVE F(_)
+F(n) == IF n % 7 = 0 THEN n ELSE F(n - 1)
+Init == x = 7
+Next == x' = F(x * x) % 49",
+            CFG,
+        )
+        .compiles(End::Pass, (2, 3, 2));
+        stepped(
+            "GoesDeeper",
+            r"RECURSIVE G(_)
+G(n) == IF n = 12 THEN 0 ELSE G(n + 1)",
+            "(IF x = 3 THEN G(x) ELSE y)",
+        )
+        .stops(End::Pass, Some((7, 7, 7)), Some(TrapReason::RecursionDepth));
     });
 }

@@ -4372,21 +4372,26 @@ fn printt_with_fairness_is_refused() {
 }
 
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
-/// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
+/// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts.
+/// A call nothing bounds reports what fails in its own body before it calls itself
 #[test]
 fn recursion_walking_state_data_matches_tlc() {
-    let out = run(&[
-        "check",
-        "specs/regress/RecDataWalk.tla",
-        "specs/regress/RecDataWalk.cfg",
-        "--cpu",
-        "--json",
-    ]);
-    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(v["result"], "ok");
-    assert_eq!(counts(&v), (36, 469, 3));
+    for (dir, spec, code, totals) in [
+        ("specs/regress", "RecDataWalk", 0, (36, 469, 3)),
+        ("specs/regress", "RecTreeSplit", 0, (27, 38, 16)),
+        ("tests/specs/tlc", "RecFaultOrder", 14, (2, 2, 2)),
+    ] {
+        for backend in ["jit", AUTO_COLD] {
+            let (tla, cfg) = (format!("{dir}/{spec}.tla"), format!("{dir}/{spec}.cfg"));
+            let args = ["check", &tla, &cfg, "--cpu", "--cpu-backend", backend];
+            let out = run(&[&args[..], &["--json"]].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{spec} on {backend}: {v}");
+            assert_eq!(counts(&v), totals, "{spec} on {backend}: {v}");
+        }
+    }
 }
+
 #[test]
 fn initial_errors_show_only_the_state_attached_by_tlc() {
     for (spec, cfg, totals, vars) in [
