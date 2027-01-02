@@ -470,7 +470,7 @@ fn select_seq_takes_an_empty_sequence_and_no_empty_string() {
             r#"x = <<1>> \/ x = """#,
             "SelectSeq(x, LAMBDA v: v > 0) # <<0>>",
             fails(2, 3),
-            Some("encoding_overflow"),
+            None,
         ),
         (
             "a string beside a number",

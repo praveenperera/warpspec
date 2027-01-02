@@ -353,7 +353,7 @@ fn subbags_and_interleaved_bag_counts_match_tlc() {
     let inv = format!(r#"Cardinality(SubBag([a \in {{"S"}} |-> 2])) = 3 /\ {sum}"#);
     for (at, backend, code, v) in runs(imports, &inv, &[]) {
         if forces_compiled(backend) {
-            assert_declined(&at, code, &v, Decline::Incomparable);
+            assert_declined(&at, code, &v, Decline::Receiver("check equality of"));
         } else {
             assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
         }

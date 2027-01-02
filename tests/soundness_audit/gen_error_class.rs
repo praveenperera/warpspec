@@ -1331,7 +1331,7 @@ fn community_predicate_errors_keep_their_class() {
         (
             "Functions, TLC",
             r#"~IsInjective(1:>x @@ 2:>x @@ 3:>"a")"#,
-            1,
+            75,
             75,
         ),
         ("SequencesExt", "IsPrefix(0, <<1,2>>)", 255, 255),
