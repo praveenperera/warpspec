@@ -100,7 +100,7 @@ All 32 rows for small `--slots` (`LaterSpan`, `FullInitPruned`, `FullSpan`, `Lat
 
 # Checks
 
-@@CHECKS@@
+Running on `32a64d59`. Done so far: fmt, clippy (workspace, `xtask`, `crates/host`), `check-arch`, `check-internal-ids`, all suites of `abi`, `sema`, `tlc-value`, `tableau`, `interp`, `gen`, `host` and `xtask`. Still running: the root suites and the `soundness_audit` modules.
 
 # Open problems
 
