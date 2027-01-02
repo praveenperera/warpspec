@@ -682,6 +682,23 @@ pub(super) fn emit(
     }))
 }
 
+/// The scalar leaf holding a field when it packs into a single word slice whose raw code
+/// uniquely identifies its value, or `Some(None)` when the field has a single possible value
+fn single_scalar_leaf(field: &Field) -> Option<Option<Leaf>> {
+    match field {
+        Field::Bool(leaf) => Some(Some(*leaf)),
+        Field::Int { leaf, .. } | Field::Enum { leaf, .. } => Some(*leaf),
+        Field::Handle(_)
+        | Field::BitSet { .. }
+        | Field::Tuple(_)
+        | Field::Record(_)
+        | Field::Fun { .. }
+        | Field::Map { .. }
+        | Field::Seq { .. }
+        | Field::Sparse { .. } => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use warpspec_value::canon::{NameTable, Tree};
@@ -710,22 +727,5 @@ mod tests {
         assert!(totally_ordered(&[a1.clone(), a2.clone(), u.clone()], &tree));
         assert!(!totally_ordered(&[a1, u.clone(), b1], &tree));
         assert!(!totally_ordered(&[one, u, s], &tree));
-    }
-}
-
-/// The scalar leaf holding a field when it packs into a single word slice whose raw code
-/// uniquely identifies its value, or `Some(None)` when the field has a single possible value
-fn single_scalar_leaf(field: &Field) -> Option<Option<Leaf>> {
-    match field {
-        Field::Bool(leaf) => Some(Some(*leaf)),
-        Field::Int { leaf, .. } | Field::Enum { leaf, .. } => Some(*leaf),
-        Field::Handle(_)
-        | Field::BitSet { .. }
-        | Field::Tuple(_)
-        | Field::Record(_)
-        | Field::Fun { .. }
-        | Field::Map { .. }
-        | Field::Seq { .. }
-        | Field::Sparse { .. } => None,
     }
 }

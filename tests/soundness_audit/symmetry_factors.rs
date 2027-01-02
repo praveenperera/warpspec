@@ -259,15 +259,21 @@ Perms == Permutations(S1) \cup Permutations(S2) \cup Permutations(S3)",
 /// those of the four sets the states use
 #[test]
 fn a_state_that_keeps_seventy_factors_apart() {
-    let perms: Vec<_> = (1..=70).map(|n| format!("Permutations(S{n})")).collect();
+    let pairs: Vec<_> = (1..=70)
+        .map(|i| format!("{{a{}, a{}}}", 2 * i - 1, 2 * i))
+        .collect();
+    let perms: Vec<_> = (pairs.iter())
+        .map(|p| format!("Permutations({p})"))
+        .collect();
     let model = Model {
         name: "OwnMany",
-        sets: &[2; 70],
+        sets: &[140],
         body: format!(
             r"VARIABLE s
 Init == s = {{}}
-Next == Cardinality(s) < 2 /\ \E T \in {{S1, S2, S3, S4}} : \E x, y \in T : s' = s \cup {{{{x, y}}}}
+Next == Cardinality(s) < 2 /\ \E T \in {{{}}} : \E x, y \in T : s' = s \cup {{{{x, y}}}}
 Perms == {}",
+            pairs[..4].join(", "),
             perms.join(r" \cup ")
         )
         .leak(),
@@ -525,7 +531,7 @@ fn a_set_too_large_to_list() {
 
     // written in a way that leaves the set to its own evaluation, which counts its permutations
     for perms in [
-        "P(s) == Permutations(s)\nPerms == P(S)",
+        "Every(of) == Permutations(of)\nPerms == Every(S)",
         "Perms == UNION {Permutations(S)}",
     ] {
         for (at, code, v) in model("TwelveHidden", &[12], perms).reports(true) {
