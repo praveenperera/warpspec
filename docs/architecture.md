@@ -1337,6 +1337,15 @@ Every pull request to `master`, merge group and push to `master` runs `.github/w
 
 `scripts/ci_tests.py` plans parallel jobs for the crates, the CLI and `xtask/`. `warpspec-gen` has its own job, and `crates` runs every other library crate. The Linux `cache_eviction` + `upgrade` and `widen` + `cross_product` pairs each run in their own job. Linux splits `tests/check.rs` across eight timing-weighted jobs and `tests/tlc.rs` across three. Each test belongs to exactly one shard of its suite. A shard fails if libtest runs a different set of tests.
 
+Pull requests run a focused part of that matrix, and merge groups, pushes to `master` and manual runs the whole of it. `scripts/ci_impact.py` decides what a changed path reaches from the cargo manifests and from the files the Rust sources name:
+
+- A file in a crate selects the jobs that run that crate’s tests and the tests of every crate built against it. When the change reaches the `warpspec` command only through a dependency, the first shard of the `cli`, `check` and `tlc` suites stands for the rest.
+- A file under `tests/` selects each shard that holds its suite. A spec, TLC log or schema selects the suites that name it, and a file shared by all suites selects all of them.
+- A package that picks code by operating system also selects the macOS and Windows `core-fast` jobs.
+- A path that nothing claims runs the whole matrix. Paths that no pull request job can fail on, such as documentation, are listed with a reason in `UNTESTED`.
+
+`scripts/test_ci_tests.py` compares this model with the commands each job runs, then checks it for every tracked file.
+
 The syntax tests use pinned versions of tlaplus/Examples, CommunityModules and the TLAPS library. The `xtask` job skips the two suites that need TLC, `trace_validate` and `fuzz_diff`. The host runs its unit tests and chaos-sizing suite in a release build. Pull requests and merge groups plan affected audit workers in `audit-plan` and run fast soundness tests plus the affected audit modules across those workers. The nightly run checks all 18 soundness shards and runs differential fuzzing.
 
 On Windows, pull requests run `python3 scripts/ci_tests.py run windows-tlc-smoke` for exit codes, output frames, file access, views and compiled backends. Merge groups, pushes to `master`, manual CI runs and nightly runs use the full `tests/tlc.rs` suite.

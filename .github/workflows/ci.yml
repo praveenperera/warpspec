@@ -147,7 +147,7 @@ jobs:
   quick-gate:
     needs: [preflight, choose-runner]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -204,7 +204,7 @@ jobs:
           cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- check-test-ratchet \
             --base "$BASE_SHA" --head "$HEAD_REF"
 
-      - name: Affected unit tests and sub-second contract ratchets
+      - name: Unit tests of every changed crate and sub-second contract ratchets
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |

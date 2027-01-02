@@ -14,6 +14,7 @@ from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+import ci_impact
 import ci_tests as ci
 
 
@@ -411,8 +412,9 @@ class Preflight(unittest.TestCase):
         self.assertFalse(xtask_only["run_windows"])
 
         gen_only = ci.pr_plan({"crates/gen/src/pipeline/analysis.rs"})
-        self.assertEqual([j["part"] for j in gen_only["matrix"]["include"]],
-                         ["crates", "crates-gen", "cli"])
+        self.assertEqual([j["name"] for j in gen_only["matrix"]["include"]],
+                         ["crates", "crates-gen", f"cli 1/{ci.CLI_SHARDS}",
+                          f"check 1/{ci.SHARDED['check']}", f"tlc 1/{ci.SHARDED['tlc']}"])
         self.assertFalse(gen_only["run_host"])
         self.assertFalse(gen_only["run_macos"])
         self.assertFalse(gen_only["run_windows"])
@@ -432,10 +434,9 @@ class Preflight(unittest.TestCase):
 
         check_edit = ci.pr_plan({"tests/check.rs", "tests/widen.rs"})
         parts = [j["part"] for j in check_edit["matrix"]["include"]]
-        self.assertEqual(parts.count("check"), ci.SHARDED["check"])
-        self.assertIn("widen", parts)
-        self.assertEqual([j["part"] for j in check_edit["macos_matrix"]], ["core-fast"])
-        self.assertEqual([j["part"] for j in check_edit["windows_matrix"]], ["core-fast"])
+        self.assertEqual(parts, ["widen", *["check"] * ci.SHARDED["check"]])
+        # neither platform's core job runs these suites
+        self.assertFalse(check_edit["run_macos"] or check_edit["run_windows"])
 
     def test_validate_test_coverage_rejects_unrun_host_suite(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
@@ -461,6 +462,189 @@ class Preflight(unittest.TestCase):
                         self.assertRaises(SystemExit):
                     ci.validate_audit(root)
                 self.assertIn("case.rs", err.getvalue())
+
+
+def package_names():
+    """Each package's directory and name, read without the planner's model"""
+    manifests = [*ci.ROOT.glob("crates/*/Cargo.toml"), ci.ROOT / "xtask/Cargo.toml",
+                 ci.ROOT / "xtask/fetch-corpus/Cargo.toml"]
+    return {f"{m.parent.relative_to(ci.ROOT).as_posix()}/": tomllib.loads(m.read_text())
+            ["package"]["name"] for m in manifests}
+
+
+def executed(job):
+    """The (package, suite) pairs the commands of a Linux job test, with None for unit tests"""
+    homes = package_names()
+    suites = {name: sorted(p.stem for p in (ci.ROOT / home / "tests").glob("*.rs"))
+              for home, name in [*homes.items(), ("", "warpspec")]}
+    ran = set()
+
+    def cargo(command, *args, **_):
+        if command != "test":
+            return ""
+        args = args[:args.index("--")] if "--" in args else args
+        given = {flag: [args[i + 1] for i, arg in enumerate(args) if arg == flag]
+                 for flag in ("-p", "--exclude", "--test", "--manifest-path")}
+        packages = given["-p"]
+        if "--workspace" in args:
+            packages = {name for home, name in homes.items()
+                        if home.startswith("crates/") and name != "warpspec-host"} | {"warpspec"}
+            packages -= set(given["--exclude"])
+        elif given["--manifest-path"] == ["xtask/Cargo.toml"]:
+            packages = ["xtask"]
+        for package in packages:
+            narrowed = given["--test"] or "--bins" in args
+            ran.update((package, s) for s in (given["--test"] if narrowed else suites[package]))
+            if not narrowed or "--bins" in args:
+                ran.add((package, None))
+        return ""
+
+    def listed(suite):
+        ran.add(("warpspec", suite))
+        return binary(suite, [f"case_{i}" for i in range(100)])
+
+    def targets(package, manifest="Cargo.toml"):
+        return suites[package]
+
+    with patch.object(ci, "cargo", side_effect=cargo), patch.object(ci, "listed", listed), \
+            patch.object(ci, "test_targets", targets), patch.object(ci, "run_exact"), \
+            redirect_stderr(io.StringIO()):
+        ci.run(job["part"], job["shard"] or None, [], False)
+    return ran
+
+
+class Impact(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workspace = ci.workspace_at(ci.ROOT)
+        cls.ran = {job["name"]: executed(job) for job in ci.linux_matrix()}
+        cls.plans = {}
+
+    def planned(self, path):
+        """The targets the Linux jobs selected for `path` run, and the whole plan"""
+        claim = self.workspace.claim(path)
+        if not isinstance(claim, ci_impact.Claim):
+            plan = ci.pr_plan(set(), full_batch=True)
+        else:
+            if claim not in self.plans:
+                self.plans[claim] = ci.focused_plan(self.workspace, claim)
+            plan = self.plans[claim]
+        return set().union(*(self.ran[j["name"]] for j in plan["matrix"]["include"])), plan
+
+    def test_the_model_of_each_linux_job_is_what_it_runs(self):
+        for job in ci.linux_matrix():
+            modeled = {(t.package, t.suite)
+                       for t in ci.part_targets(self.workspace, job["part"], job["shard"])}
+            # every job builds the tool that fetches the corpus; xtask's stands for them
+            modeled = {t for t in modeled if t[0] != "fetch-corpus"}
+            self.assertEqual(modeled, self.ran[job["name"]], job["name"])
+
+    def test_every_tracked_file_selects_a_job_that_can_fail_or_has_a_reason(self):
+        homes = sorted(package_names().items(), key=lambda item: -len(item[0]))
+        elsewhere = {(t.package, t.suite) for t in ci.unplanned_targets()}
+        untested = {}
+        full = []
+        files = sorted(ci.git_paths("ls-files", "-z"))
+        self.assertGreater(len(files), 5000)
+        for path in files:
+            claim = self.workspace.claim(path)
+            if isinstance(claim, ci_impact.Untested):
+                untested.setdefault(claim.reason, []).append(path)
+                continue
+            if isinstance(claim, ci_impact.Everything):
+                full.append(path)
+                continue
+            ran, plan = self.planned(path)
+            package = next((name for home, name in homes if path.startswith(home)), None)
+            if path.endswith(".md"):
+                self.assertTrue(ran, path)
+            elif package == "warpspec-host":
+                self.assertTrue(plan["run_host"], path)
+            elif package == "fetch-corpus":
+                self.assertTrue(plan["run_tests_prebuilt"], path)
+            elif package:
+                home = next(home for home, _ in homes if path.startswith(home))
+                inner = Path(path.removeprefix(home)).parts
+                suite = inner[1].removesuffix(".rs") if inner[0] == "tests" else None
+                if (package, suite) not in elsewhere:
+                    self.assertIn(package, {owner for owner, _ in ran}, path)
+            elif path.startswith("src/") or path == "build.rs":
+                self.assertIn(("warpspec", None), ran, path)
+            elif path.startswith("tests/"):
+                suite = Path(path).parts[1].removesuffix(".rs")
+                if (ci.ROOT / f"tests/{suite}.rs").is_file():
+                    self.assertIn(("warpspec", suite), ran | elsewhere, path)
+                else:
+                    self.assertTrue(ran, path)
+            else:
+                self.assertTrue(ran or plan["run_host"] or plan["run_action"], path)
+        for path in (p for paths in untested.values() for p in paths):
+            self.assertFalse(path.endswith((".rs", "Cargo.toml", "Cargo.lock")), path)
+        self.assertLessEqual(len(untested), 16, sorted(untested))
+        self.assertLess(len(full), 30, full)
+
+    def test_runtime_crates_select_the_jobs_that_build_them(self):
+        for crate in ("store", "tableau", "gpu", "cuda"):
+            _, plan = self.planned(f"crates/{crate}/src/lib.rs")
+            names = [job["name"] for job in plan["matrix"]["include"]]
+            self.assertIn("crates", names, crate)
+            self.assertIn(f"cli 1/{ci.CLI_SHARDS}", names, crate)
+        # the host builds against these two and not the others
+        self.assertEqual([self.planned(f"crates/{crate}/src/lib.rs")[1]["run_host"]
+                          for crate in ("store", "tableau", "gpu", "cuda")],
+                         [True, True, False, False])
+
+    def test_a_changed_suite_runs_in_the_shard_that_holds_it(self):
+        for path in sorted((ci.ROOT / "tests").glob("*.rs")):
+            suite = path.stem
+            if suite in ci.GPU_ONLY_SUITES:
+                continue
+            ran, plan = self.planned(f"tests/{suite}.rs")
+            if suite == "soundness_audit":
+                # audit-plan reads the same diff and the soundness job always runs
+                self.assertEqual(plan["matrix"]["include"], [])
+                continue
+            self.assertIn(("warpspec", suite), ran)
+            self.assertLessEqual(len(plan["matrix"]["include"]),
+                                 ci.ALL_SHARDED.get(suite, 1), suite)
+
+    def test_an_unclaimed_path_runs_everything(self):
+        with redirect_stderr(io.StringIO()) as err:
+            plan = ci.pr_plan({"docs/cli.md", "new-tool/main.go"})
+            full = ci.pr_plan(set(), full_batch=True)
+        self.assertEqual(plan, full)
+        self.assertIn("nothing claims new-tool/main.go", err.getvalue())
+
+    def test_a_reader_outside_the_package_is_selected(self):
+        for path, reader in [
+            ("crates/metal/msl/prelude.metal", ("warpspec-lir", "trap_parity")),
+            ("specs/regress/LiveIdle.tla", ("warpspec-gen", "steps_regress")),
+            ("docs/schema/check-v1.json", ("warpspec", "schema")),
+            ("model/gen/live_idle.rs", ("warpspec-cranelift", "live")),
+            ("results/tlc-suite/baseline.tsv", ("xtask", None)),
+            ("crates/lir/tests/support/trap_cases.rs", ("warpspec-cranelift", "trap_parity")),
+        ]:
+            self.assertIn(reader, self.planned(path)[0], path)
+
+    def test_features_bound_what_the_host_builds(self):
+        dependents = self.workspace.dependents
+        self.assertIn("warpspec-host", dependents["warpspec-tableau"])
+        # the host takes the tableau without its front end, so sema never reaches it
+        self.assertNotIn("warpspec-host", dependents["warpspec-sema"])
+        self.assertIn("warpspec", dependents["warpspec-sema"])
+
+    def test_the_quick_gate_tests_every_changed_crate_at_once(self):
+        crates = sorted(p.parent.parent.name for p in ci.ROOT.glob("crates/*/src/lib.rs"))
+        self.assertGreater(len(crates), 6)
+        names = package_names()
+        with redirect_stderr(io.StringIO()):
+            checks = list(ci.quick_checks(
+                self.workspace, {f"crates/{crate}/src/lib.rs" for crate in crates}))
+        command = next(check.command for check in checks if check.name == "crate-libs")
+        tested = {command[i + 1] for i, arg in enumerate(command) if arg == "-p"}
+        self.assertEqual(tested, {names[f"crates/{crate}/"] for crate in crates}
+                         - {"warpspec-host"})
+        self.assertLessEqual({"warpspec-cuda", "warpspec-metal"}, tested)
 
 
 class KaniPlan(unittest.TestCase):

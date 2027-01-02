@@ -51,7 +51,6 @@ Append --full before any -- separator to allow a large local audit selection.
 
 import argparse
 import hashlib
-import io
 import json
 import math
 import os
@@ -63,10 +62,13 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import NoReturn
+
+from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -296,51 +298,18 @@ def validate_kani(crates: list[str], workflow: str) -> None:
             fail(f"kani.yml must list crates/{crate}/** under both paths filters")
 
 
-def crate_reverse_deps(root: Path) -> dict[str, set[str]]:
-    """Map each crate directory under crates/ to workspace crates that depend on it."""
-    import tomllib
-
-    by_pkg: dict[str, str] = {}
-    raw_deps: dict[str, set[str]] = {}
-    for cargo_toml in sorted((root / "crates").glob("*/Cargo.toml")):
-        crate_dir = cargo_toml.parent.name
-        data = tomllib.loads(cargo_toml.read_text())
-        by_pkg[data["package"]["name"]] = crate_dir
-        deps: set[str] = set()
-        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-            deps.update(data.get(section, {}).keys())
-        for target in data.get("target", {}).values():
-            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-                deps.update(target.get(section, {}).keys())
-        raw_deps[crate_dir] = deps
-    rev: dict[str, set[str]] = {c: set() for c in raw_deps}
-    for crate_dir, deps in raw_deps.items():
-        for dep in deps:
-            if dep in by_pkg:
-                rev[by_pkg[dep]].add(crate_dir)
-    return rev
-
-
 def affected_kani_crates(root: Path, changed: set[str]) -> list[str]:
     """Kani crates directly or transitively affected by `changed` repository paths."""
     all_kani = kani_crates(root)
-    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_tests.py"}
-           for p in changed):
+    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_impact.py",
+                 "scripts/ci_tests.py"} for p in changed):
         return all_kani
-    seeds = {Path(p).parts[1] for p in changed
-             if len(Path(p).parts) >= 2 and Path(p).parts[0] == "crates"}
-    if not seeds:
-        return []
-    rev = crate_reverse_deps(root)
-    reached = set(seeds)
-    stack = list(seeds)
-    while stack:
-        cur = stack.pop()
-        for nxt in rev.get(cur, ()):
-            if nxt not in reached:
-                reached.add(nxt)
-                stack.append(nxt)
-    return [c for c in all_kani if c in reached]
+    workspace = Workspace(root)
+    owners = {owner.name for path in changed if (owner := workspace.owner(path))}
+    reached = owners.union(*(workspace.dependents[name] for name in owners))
+    return [crate for crate in all_kani
+            if any(p.root == f"crates/{crate}/" and p.name in reached
+                   for p in workspace.packages.values())]
 
 
 def kani_matrix(root: Path, base: str | None = None) -> None:
@@ -458,7 +427,7 @@ def check_jobs(parts):
         seen.add(key)
 
 
-def matrix(include_soundness=False, soundness_only=False, ids=""):
+def linux_matrix(include_soundness=False, soundness_only=False, ids=""):
     validate_groups()
     parts = []
     if not soundness_only:
@@ -492,10 +461,15 @@ def matrix(include_soundness=False, soundness_only=False, ids=""):
                 parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
                               "cache": "cli", "save": save})
     check_jobs(parts)
+    return parts
+
+
+def matrix(include_soundness=False, soundness_only=False, ids=""):
+    parts = linux_matrix(include_soundness, soundness_only, ids)
     print("matrix=" + json.dumps({"include": parts}, separators=(",", ":")))
 
 
-def windows_matrix(pull_request=False):
+def windows_parts(pull_request=False):
     validate_groups()
     parts = [{"name": part, "part": part, "save": part == "core-fast"}
              for part in ("core-fast", "core-slow")]
@@ -506,6 +480,11 @@ def windows_matrix(pull_request=False):
             shard = f"{k}/{WINDOWS_TLC_SHARDS}"
             parts.append({"name": f"tlc {shard}", "part": "tlc", "shard": shard, "save": False})
     check_jobs(parts)
+    return parts
+
+
+def windows_matrix(pull_request=False):
+    parts = windows_parts(pull_request)
     print("windows_matrix=" + json.dumps(parts, separators=(",", ":")))
 
 
@@ -517,29 +496,55 @@ MACOS_FULL_MATRIX = [
     {"part": "tlc 2/2", "shard": "2/2", "save": False},
 ]
 
-GLOBAL_CI_TRIGGERS = {
-    "Cargo.toml", "Cargo.lock", "build.rs", ".github/workflows/ci.yml", "scripts/ci_tests.py",
-}
-HOST_TRIGGER_PREFIXES = (
-    "crates/host/", "crates/abi/", "crates/value/", "crates/intern/", "crates/cachefile/", "src/",
-)
-GPU_RATCHET_PREFIXES = (
-    "crates/gen/", "crates/sema/", "crates/syntax/", "crates/value/", "crates/tlc-value/",
-    "crates/abi/", "crates/ptx/", "crates/metal/", "crates/cranelift/", "crates/lir/",
-)
-METAMORPHIC_RATCHET_PREFIXES = (
-    "crates/interp/", "crates/tlc-value/", "crates/value/", "crates/syntax/", "crates/sema/",
-)
-NON_CODE_PREFIXES = ("docs/", "results/", ".github/ISSUE_TEMPLATE/")
+# the suites whose tests need more than one shard of the package they belong to. A change that only
+# links into warpspec runs the first shard of each, and the full batch runs the rest
+SAMPLED = ("cli", "check", "tlc")
+
+METAL = "warpspec-metal"
+HOST = "warpspec-host"
 
 
-def _is_non_code_only(paths: set[str]) -> bool:
-    if not paths:
-        return False
-    return all(
-        p.endswith(".md") or p.startswith(NON_CODE_PREFIXES)
-        for p in paths
-    )
+def unplanned_targets() -> set[Target]:
+    """Targets no job in the test matrices holds, each of which runs elsewhere"""
+    return {
+        # audit-plan selects their modules and the soundness job runs them
+        *(Target(CLI, suite) for suite in RELEASE_ONLY_SHARDED),
+        # the GPU queue runs these
+        *(Target(CLI, suite) for suite in GPU_ONLY_SUITES),
+        # fuzztla-nightly.yml and the release record run these
+        *(Target(XTASK, suite) for suite in XTASK_NEEDS_TLC),
+    }
+
+
+def part_targets(workspace: Workspace, part: str, shard: str) -> set[Target]:
+    """The test targets a job of the Linux matrix runs"""
+    def packages(names):
+        return {t for name in names for t in workspace.own_targets(workspace.packages[name])}
+
+    if part == "crates":
+        elsewhere = {CLI, *(crate for group in CRATE_JOBS.values() for crate in group)}
+        return packages(p.name for p in workspace.packages.values()
+                        if p.member and p.name not in elsewhere)
+    if part in CRATE_JOBS:
+        return packages(CRATE_JOBS[part])
+    if part == "xtask":
+        # every job fetches the corpus, and this one covers the tool that does
+        tools = (p.name for p in workspace.packages.values() if p.root.startswith("xtask/"))
+        return packages(tools) - unplanned_targets()
+    if part == "cli":
+        k = parse_shard(part, shard, CLI_SHARDS)
+        suites = cli_shards(sorted(workspace.packages[CLI].suites))[k - 1]
+        return {Target(CLI, s) for s in suites} | ({Target(CLI, None)} if k == 1 else set())
+    suites = CLI_JOBS.get(part) or (SHARDED_PARTS[part][0],)
+    return {Target(CLI, suite) for suite in suites}
+
+
+def core_suites(workflow: str) -> set[str]:
+    """The CLI suites the macOS and Windows core-fast jobs run"""
+    listed = re.search(r"^  CLI_TESTS_CORE_FAST: (.+)$", workflow, re.M)
+    if not listed:
+        fail("ci.yml lists no CLI_TESTS_CORE_FAST")
+    return set(listed[1].split()) - {"--test"}
 
 
 def _split_linux_matrix(linux_parts: list[dict[str, object]]) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -548,120 +553,86 @@ def _split_linux_matrix(linux_parts: list[dict[str, object]]) -> tuple[list[dict
     return direct, prebuilt
 
 
+@cache
+def workspace_at(root: Path) -> Workspace:
+    """The checkout's packages and sources, read once per process"""
+    return Workspace(root)
+
+
+def combined_claim(workspace: Workspace, changed: set[str]) -> Claim | None:
+    """What all of `changed` reaches together, or None when every job must run"""
+    claims = [workspace.claim(path) for path in sorted(changed)]
+    for found in claims:
+        if isinstance(found, Everything):
+            print(f"full plan: {found.reason}", file=sys.stderr)
+            return None
+    found = [c for c in claims if isinstance(c, Claim)]
+    return Claim(frozenset().union(*(c.whole for c in found)),
+                 frozenset().union(*(c.linked for c in found))) if changed else None
+
+
 def pr_plan(changed: set[str], *, full_batch: bool = False, include_soundness: bool = False) -> dict[str, object]:
     """Plan focused PR jobs vs coalesced full-batch jobs on merge_group/master/manual runs."""
     validate_groups()
-    if full_batch or include_soundness or not changed:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            matrix(include_soundness=include_soundness)
-            windows_matrix(pull_request=False)
-        lines = dict(line.split("=", 1) for line in buf.getvalue().splitlines() if "=" in line)
-        full_linux = json.loads(lines["matrix"])["include"]
-        direct_parts, prebuilt_parts = _split_linux_matrix(full_linux)
-        return {
-            "matrix": {"include": full_linux},
-            "direct_matrix": {"include": direct_parts},
-            "prebuilt_matrix": {"include": prebuilt_parts},
-            "run_tests": bool(direct_parts),
-            "run_tests_prebuilt": bool(prebuilt_parts),
-            "run_build_linux": True,
-            "run_host": True,
-            "macos_matrix": MACOS_FULL_MATRIX,
-            "run_macos": True,
-            "windows_matrix": json.loads(lines["windows_matrix"]),
-            "run_windows": True,
-            "run_action": True,
-        }
+    workspace = workspace_at(ROOT)
+    claim = None if full_batch or include_soundness else combined_claim(workspace, changed)
+    if claim is None:
+        return plan_jobs(linux_matrix(include_soundness=include_soundness),
+                         macos=MACOS_FULL_MATRIX, windows=windows_parts(), host=True, action=True)
+    return focused_plan(workspace, claim)
 
-    if _is_non_code_only(changed):
-        return {
-            "matrix": {"include": []},
-            "direct_matrix": {"include": []},
-            "prebuilt_matrix": {"include": []},
-            "run_tests": False,
-            "run_tests_prebuilt": False,
-            "run_build_linux": True,
-            "run_host": False,
-            "macos_matrix": [],
-            "run_macos": False,
-            "windows_matrix": [],
-            "run_windows": False,
-            "run_action": False,
-        }
 
-    global_hit = any(p in GLOBAL_CI_TRIGGERS for p in changed)
-    touched_xtask = any(p.startswith(("xtask/", "scripts/")) for p in changed)
-    touched_gen = any(p.startswith(("crates/gen/", "crates/ptx/", "crates/metal/",
-                                    "crates/cranelift/", "crates/lir/", "crates/sema/",
-                                    "crates/syntax/")) for p in changed)
-    touched_runtime = any(p.startswith(("crates/interp/", "crates/tlc-value/", "crates/value/",
-                                        "crates/intern/", "crates/trace/", "crates/cachefile/",
-                                        "crates/abi/", "src/", "specs/", "tests/")) for p in changed)
-    touched_metal = any(p.startswith("crates/metal/") for p in changed)
-    touched_host = global_hit or any(p.startswith(HOST_TRIGGER_PREFIXES) for p in changed)
-    touched_action = global_hit or any(p == "action.yml" or p.startswith("skills/") for p in changed)
+def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
+    """The jobs that hold a changed test, and those that build against a changed package"""
+    whole, linked = claim.whole, claim.linked
+    touched = {target.package for target in whole if target.suite is None}
 
-    linux_parts: list[dict[str, object]] = []
+    linux_parts = []
+    covered = unplanned_targets()
+    for job in linux_matrix():
+        targets = part_targets(workspace, job["part"], job["shard"])
+        covered |= targets
+        sampled = job["part"] in SAMPLED and job["shard"].startswith("1/") and CLI in linked
+        links = any(t.package in linked and t.package != CLI for t in targets)
+        if targets & whole or sampled or links:
+            linux_parts.append(job)
+    if stray := {t for t in whole if t.package not in {ACTION, HOST}} - covered:
+        fail(f"no job runs {sorted(f'{t.package}/{t.suite}' for t in stray)}")
 
-    def add_linux(name: str, part: str, shard: str = "", cache: str = "cli", save: bool = False) -> None:
-        if any(j["part"] == part and j["shard"] == shard for j in linux_parts):
-            return
-        linux_parts.append({"name": name, "part": part, "shard": shard, "cache": cache, "save": save})
+    core = {Target(CLI, suite)
+            for suite in core_suites((ROOT / ".github/workflows/ci.yml").read_text())}
+    # a package that picks code by operating system can fail on one of them alone
+    ported = {name for name in touched & workspace.packages.keys()
+              if (name == CLI or CLI in workspace.dependents[name])
+              and workspace.platform_specific(workspace.packages[name])}
+    macos = [{"part": "metal", "save": False}] if any(t.package == METAL for t in whole) else []
+    if ported or core & whole:
+        macos.append({"part": "core-fast", "save": True})
+    windows = ported - {METAL} or core & whole
+    return plan_jobs(
+        linux_parts, macos=macos,
+        windows=[job for job in windows_parts(pull_request=True)
+                 if windows and job["part"] == "core-fast"],
+        host=HOST in linked or any(target.package == HOST for target in whole),
+        action=any(target.package == ACTION for target in whole))
 
-    if global_hit or touched_runtime or touched_gen or touched_host:
-        add_linux("crates", "crates", "", "crates", True)
-    if global_hit or touched_gen or touched_runtime:
-        add_linux("crates-gen", "crates-gen", "", "crates", False)
-        add_linux("cli 1/4", "cli", f"1/{CLI_SHARDS}", "cli", True)
-    if global_hit or touched_xtask:
-        add_linux("xtask", "xtask", "", "xtask", True)
 
-    if "tests/check.rs" in changed:
-        n = SHARDED["check"]
-        for k in range(1, n + 1):
-            add_linux(f"check {k}/{n}", "check", f"{k}/{n}", "cli", False)
-    elif global_hit or touched_runtime:
-        add_linux(f"check 1/{SHARDED['check']}", "check", f"1/{SHARDED['check']}", "cli", False)
-
-    if "tests/tlc.rs" in changed:
-        n = SHARDED["tlc"]
-        for k in range(1, n + 1):
-            add_linux(f"tlc {k}/{n}", "tlc", f"{k}/{n}", "cli", False)
-    elif global_hit or any(p == "src/tlc.rs" or p.startswith("src/tlc/") for p in changed):
-        add_linux(f"tlc 1/{SHARDED['tlc']}", "tlc", f"1/{SHARDED['tlc']}", "cli", False)
-
-    for job_name, suites in CLI_JOBS.items():
-        if any(f"tests/{s}.rs" in changed for s in suites):
-            add_linux(job_name, job_name, "", "cli", False)
-
-    if linux_parts:
-        check_jobs(linux_parts)
-
-    macos_parts: list[dict[str, object]] = []
-    if touched_metal:
-        macos_parts.append({"part": "metal", "save": False})
-    if global_hit or touched_runtime or touched_metal:
-        macos_parts.append({"part": "core-fast", "save": True})
-
-    windows_parts: list[dict[str, object]] = []
-    if global_hit or touched_runtime:
-        windows_parts.append({"name": "core-fast", "part": "core-fast", "save": True})
-
-    direct_parts, prebuilt_parts = _split_linux_matrix(linux_parts)
+def plan_jobs(linux: list[dict[str, object]], *, macos: list[dict[str, object]],
+              windows: list[dict[str, object]], host: bool, action: bool) -> dict[str, object]:
+    direct, prebuilt = _split_linux_matrix(linux)
     return {
-        "matrix": {"include": linux_parts},
-        "direct_matrix": {"include": direct_parts},
-        "prebuilt_matrix": {"include": prebuilt_parts},
-        "run_tests": bool(direct_parts),
-        "run_tests_prebuilt": bool(prebuilt_parts),
+        "matrix": {"include": linux},
+        "direct_matrix": {"include": direct},
+        "prebuilt_matrix": {"include": prebuilt},
+        "macos_matrix": macos,
+        "windows_matrix": windows,
+        "run_tests": bool(direct),
+        "run_tests_prebuilt": bool(prebuilt),
         "run_build_linux": True,
-        "run_host": touched_host,
-        "macos_matrix": macos_parts,
-        "run_macos": bool(macos_parts),
-        "windows_matrix": windows_parts,
-        "run_windows": bool(windows_parts),
-        "run_action": touched_action,
+        "run_host": host,
+        "run_macos": bool(macos),
+        "run_windows": bool(windows),
+        "run_action": action,
     }
 
 
@@ -673,27 +644,44 @@ def emit_pr_plan(base: str | None = None, *, full_batch: bool = False, include_s
         except subprocess.CalledProcessError:
             full_batch = True
     plan_data = pr_plan(changed, full_batch=full_batch, include_soundness=include_soundness)
-    print("matrix=" + json.dumps(plan_data["matrix"], separators=(",", ":")))
-    print("direct_matrix=" + json.dumps(plan_data["direct_matrix"], separators=(",", ":")))
-    print("prebuilt_matrix=" + json.dumps(plan_data["prebuilt_matrix"], separators=(",", ":")))
-    print("macos_matrix=" + json.dumps(plan_data["macos_matrix"], separators=(",", ":")))
-    print("windows_matrix=" + json.dumps(plan_data["windows_matrix"], separators=(",", ":")))
-    for key in (
-        "run_tests",
-        "run_tests_prebuilt",
-        "run_build_linux",
-        "run_host",
-        "run_macos",
-        "run_windows",
-        "run_action",
-    ):
-        print(f"{key}={'true' if plan_data[key] else 'false'}")
+    for key, value in plan_data.items():
+        print(f"{key}={json.dumps(value, separators=(',', ':'))}")
+
+
+def ratchet_checks(claim: Claim | None) -> Iterator[Check]:
+    """The sub-second contract suites of the packages a change builds into, all without a claim"""
+    def built(package: str) -> bool:
+        return claim is None or package in claim.linked or Target(package, None) in claim.whole
+
+    def check(name: str, crate: str, suite: str) -> Check:
+        return Check(name, f"crates/{crate}/tests/{suite}", (
+            "cargo", "test", "--locked", *profile_args(), "-p", f"warpspec-{crate}", "--test", suite))
+
+    if built("warpspec-gen"):
+        yield check("gpu-ratchet", "gen", "gpu_eligibility_ratchet")
+        yield check("refusal-ratchet", "gen", "refusal_neighbors")
+    if built("warpspec-interp"):
+        yield check("metamorphic-ratchet", "interp", "metamorphic_laws")
+
+
+def quick_checks(workspace: Workspace, changed: set[str]) -> Iterator[Check]:
+    """The unit tests of every changed crate, in one build, then the ratchets"""
+    owners = {owner.name: owner for path in changed if not path.endswith(".md")
+              if (owner := workspace.owner(path))}
+    if any(owner.root.startswith("xtask/") for owner in owners.values()):
+        yield Check("xtask-lib", "xtask/", (
+            "cargo", "test", "--locked", *profile_args(), "--manifest-path", "xtask/Cargo.toml", "--lib"))
+    # the host job runs crates/host, which builds outside the workspace
+    libraries = sorted(name for name, owner in owners.items() if owner.member and owner.library)
+    if libraries:
+        yield Check("crate-libs", ", ".join(owners[name].root for name in libraries), (
+            "cargo", "test", "--locked", "--no-fail-fast", *profile_args(),
+            *(arg for name in libraries for arg in ("-p", name)), "--lib"))
+    yield from ratchet_checks(combined_claim(workspace, changed))
 
 
 def quick_pr(base: str | None = None) -> None:
-    """Fast PR front gate: directly affected crate unit tests + sub-second contract ratchets."""
-    import tomllib
-
+    """Fast PR front gate: changed crates' unit tests + sub-second contract ratchets."""
     started = time.monotonic()
     changed: set[str] = set()
     if base:
@@ -701,41 +689,7 @@ def quick_pr(base: str | None = None) -> None:
             changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
         except subprocess.CalledProcessError:
             changed = {"Cargo.toml"}
-
-    checks: list[Check] = []
-    prof = tuple(profile_args())
-
-    if any(p.startswith("xtask/") for p in changed):
-        checks.append(Check("xtask-lib", "xtask/", (
-            "cargo", "test", "--locked", *prof, "--manifest-path", "xtask/Cargo.toml", "--lib",
-        )))
-
-    direct_crates = sorted({
-        Path(p).parts[1] for p in changed
-        if len(Path(p).parts) >= 2 and Path(p).parts[0] == "crates"
-        and (ROOT / "crates" / Path(p).parts[1] / "Cargo.toml").is_file()
-        and Path(p).parts[1] not in {"host", "metal", "cuda"}
-    })
-    for crate_dir in direct_crates[:6]:
-        manifest = ROOT / "crates" / crate_dir / "Cargo.toml"
-        pkg = tomllib.loads(manifest.read_text())["package"]["name"]
-        if (ROOT / "crates" / crate_dir / "src/lib.rs").is_file():
-            checks.append(Check(f"lib-{pkg}", f"crates/{crate_dir}/", (
-                "cargo", "test", "--locked", *prof, "-p", pkg, "--lib",
-            )))
-
-    if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(GPU_RATCHET_PREFIXES) for p in changed):
-        checks.append(Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
-        )))
-        checks.append(Check("refusal-ratchet", "crates/gen/tests/refusal_neighbors", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "refusal_neighbors",
-        )))
-    if not changed or any(p in GLOBAL_CI_TRIGGERS or p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in changed):
-        checks.append(Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
-        )))
-
+    checks = list(quick_checks(workspace_at(ROOT), changed))
     if not checks:
         print(f"quick-pr: no affected Rust crates (0 checks in {time.monotonic() - started:.2f}s)")
         return
@@ -1056,14 +1010,14 @@ def run_exact(binary: TestBinary, names: list[str], extra: list[str]) -> None:
         sys.exit(status)
 
 
-def cli_names():
+def cli_names(suites=None):
     """The integration suites no other group runs."""
     elsewhere = set(ALL_SHARDED) | SEPARATE_CLI | GPU_ONLY_SUITES
-    return [s for s in cli_suites() if s not in elsewhere]
+    return [s for s in suites or cli_suites() if s not in elsewhere]
 
 
-def cli_shards():
-    return shards(cli_names(), CLI_SHARDS, load_timings("cli"))
+def cli_shards(suites=None):
+    return shards(cli_names(suites), CLI_SHARDS, load_timings("cli"))
 
 
 def run_cli(shard, extra):
@@ -1445,17 +1399,8 @@ def impact(paths: set[str], *, base: str | None = None, quick: bool = False) -> 
         elif package == "warpspec" and target.suite == "tlc":
             filters = ("--exact", "a_cfg_tlc_cannot_read_stops_it_before_sany")
         yield Check("test", owner, ("cargo", "test", *prof, *args, "--", *filters))
-    if any(p.startswith(GPU_RATCHET_PREFIXES) for p in paths):
-        yield Check("gpu-ratchet", "crates/gen/tests/gpu_eligibility_ratchet", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "gpu_eligibility_ratchet",
-        ))
-        yield Check("refusal-ratchet", "crates/gen/tests/refusal_neighbors", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-gen", "--test", "refusal_neighbors",
-        ))
-    if any(p.startswith(METAMORPHIC_RATCHET_PREFIXES) for p in paths):
-        yield Check("metamorphic-ratchet", "crates/interp/tests/metamorphic_laws", (
-            "cargo", "test", "--locked", *prof, "-p", "warpspec-interp", "--test", "metamorphic_laws",
-        ))
+    if paths and (claim := combined_claim(workspace_at(ROOT), paths)):
+        yield from ratchet_checks(claim)
 
 
 def run_checks(checks: list[Check]) -> bool:
