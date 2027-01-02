@@ -1171,11 +1171,6 @@ fn a_result_record_prints_as_java_built_it_until_tlc_sorts_it() {
     ];
     for (name, assumes, want) in cases {
         result_records(name, assumes, |at, code, v| {
-            if name == "ResultRegister" && forced_run(at) {
-                // the register's record shares its names within the machine that made it
-                assert_eq!(code, Some(1), "{at}: {v}");
-                return;
-            }
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
             assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
@@ -1183,35 +1178,44 @@ fn a_result_record_prints_as_java_built_it_until_tlc_sorts_it() {
     }
 }
 
-/// Every result record holds its names in one array of the IOUtils class, so sorting one
-/// record sets the names of another beside the wrong values: TLC prints `""` for the second
-/// `stdout` here and fails the comparisons. The check stops where a record is sorted while
-/// another is held, and where one is made after that
+/// Every result record holds its names in one array of the IOUtils class. Normalizing the first
+/// of them sorts that array and the values of that record alone, so each of the others has the
+/// name `stderr` beside its exit value, `exitValue` beside its output and `stdout` beside what
+/// it wrote to its error stream from then on. TLC prints `""` for the second `stdout` here and
+/// finds the equal records unequal. The check stops at such a read
 #[test]
 #[cfg(unix)]
-fn a_result_record_beside_a_sorted_one_is_refused() {
-    let made = "after TLC normalized an earlier result record of IOUtils";
-    let held = "normalizing one of several records whose field names TLC's Java holds in one array";
-    for (name, assumes, why) in [
+fn a_result_record_read_beside_a_sorted_one_is_refused() {
+    for (name, assumes) in [
         (
             "ResultAfterSort",
             "ASSUME Echo(\"a\") = A\nASSUME PrintT(Echo(\"b\").stdout)",
-            made,
         ),
         (
             "ResultsCompared",
             "ASSUME LET a == Echo(\"a\") b == Echo(\"a\") IN a = b",
-            held,
         ),
         (
             "ResultHeld",
             "ASSUME LET a == Echo(\"a\") b == Echo(\"b\") IN PrintT(b.stdout) /\\ a = A /\\ PrintT(b.stdout)",
-            held,
         ),
         (
             "ResultAfterForced",
             "ASSUME \\A s \\in {\"a\"} : PrintT(TLCEval(Echo(s)).stdout) /\\ PrintT(Echo(\"b\").stdout)",
-            made,
+        ),
+        // the print of a set sorts what it holds
+        (
+            "ResultAfterSet",
+            "ASSUME LET a == Echo(\"a\") IN PrintT({a}) /\\ PrintT(Echo(\"b\").stdout)",
+        ),
+        // the new `stdout` leaves the exit value where it was
+        (
+            "ResultChangedElsewhere",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == [Echo(\"b\") EXCEPT !.stdout = \"c\"] IN PrintT(b.exitValue)",
+        ),
+        (
+            "ResultRegisterRead",
+            "ASSUME TLCSet(1, Echo(\"b\")) /\\ Echo(\"a\") = A\nASSUME PrintT(TLCGet(1).stdout)",
         ),
     ] {
         result_records(name, assumes, |at, code, v| {
@@ -1219,7 +1223,66 @@ fn a_result_record_beside_a_sorted_one_is_refused() {
             assert_eq!(v["result"], "stopped", "{at}: {v}");
             assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
             let message = v["error"]["message"].as_str().unwrap_or("");
-            assert!(message.contains(why), "{at}: {v}");
+            assert!(
+                message.contains("which sorted the names away from this record's values"),
+                "{at}: {v}"
+            );
+        });
+    }
+}
+
+/// A result record whose names TLC sorted under it still answers what the sort cannot change:
+/// its field names, a field whose value is the one that moved there, a field given a new value,
+/// and nothing at all. The record the array was sorted for reads as it should, whatever others
+/// are held. TLC 2026.11.28 (`-workers 1`)
+#[test]
+#[cfg(unix)]
+fn a_result_record_beside_a_sorted_one_answers_what_the_sort_left() {
+    let names = r#"{"stderr", "exitValue", "stdout"}"#;
+    let plain = r#"{[stderr |-> "", exitValue |-> 0, stdout |-> "a"]}"#;
+    let sorted = r#""[stderr |-> \"\", exitValue |-> 0, stdout |-> \"a\"]""#;
+    let cases: [(&str, &str, &[&str]); 7] = [
+        (
+            "ResultNames",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == Echo(\"b\") IN PrintT(DOMAIN b)",
+            &[names],
+        ),
+        (
+            "ResultSameValue",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == IOExec(<<\"false\">>) IN PrintT(b.stdout)",
+            &["\"\""],
+        ),
+        (
+            "ResultChangedThere",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == [Echo(\"b\") EXCEPT !.stdout = \"c\"] IN PrintT(b.stdout)",
+            &["\"c\""],
+        ),
+        (
+            "ResultFirstSorted",
+            "ASSUME LET a == Echo(\"a\") b == Echo(\"b\") IN PrintT(b.stdout) /\\ a = A /\\ PrintT(a.stdout) /\\ PrintT(ToString(a))",
+            &["\"b\"", "\"a\"", sorted],
+        ),
+        (
+            "ResultUnread",
+            "ASSUME TLCSet(1, Echo(\"b\")) /\\ Echo(\"a\") = A /\\ PrintT(\"ran\")",
+            &["\"ran\""],
+        ),
+        (
+            "ResultCounted",
+            "ASSUME Echo(\"a\") = A\nASSUME LET b == <<Echo(\"b\"), 1>> IN PrintT(b[2])",
+            &["1"],
+        ),
+        (
+            "ResultSetPrinted",
+            "ASSUME LET r == Echo(\"a\") IN PrintT({r}) /\\ PrintT(ToString(r)) /\\ PrintT(r.stdout)",
+            &[plain, sorted, "\"a\""],
+        ),
+    ];
+    for (name, assumes, want) in cases {
+        result_records(name, assumes, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(counts(v), (1, 2, 1), "{at}: {v}");
+            assert_eq!(v["prints"], serde_json::json!(want), "{at}: {v}");
         });
     }
 }
