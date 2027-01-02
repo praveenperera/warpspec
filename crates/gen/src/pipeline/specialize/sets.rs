@@ -21,6 +21,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod binds;
+mod count;
 mod filter;
 mod masks;
 mod members;

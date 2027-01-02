@@ -18,6 +18,17 @@ const COUNTER: &str = "Init == x = 1\nNext == x < 4 /\\ x' = x + 1\n";
 /// Runs `behavior` and the invariants, each `name == test`, with forced `jit`, once with exact and
 /// once with compact storage
 fn check(name: &str, behavior: &str, invariants: &[(&str, &str)], code: i64) -> Vec<Value> {
+    check_with(&[], name, behavior, invariants, code)
+}
+
+/// [`check`] with `options` too
+fn check_with(
+    options: &[&str],
+    name: &str,
+    behavior: &str,
+    invariants: &[(&str, &str)],
+    code: i64,
+) -> Vec<Value> {
     let tmp = tempfile::tempdir().unwrap();
     let spec = tmp.path().join(format!("{name}.tla"));
     let defs: String = (invariants.iter())
@@ -45,7 +56,7 @@ fn check(name: &str, behavior: &str, invariants: &[(&str, &str)], code: i64) -> 
         .map(|flags| {
             let path = spec.to_str().unwrap();
             let args = ["check", path, "--cpu", "--json", "--cpu-backend", "jit"];
-            let v = json(&run(&[&args[..], flags].concat()));
+            let v = json(&run(&[&args[..], options, flags].concat()));
             assert_eq!(v["exit_code"], code, "{name} {flags:?}: {v}");
             v
         })
@@ -286,5 +297,62 @@ fn an_interval_is_as_long_as_the_state_says() {
             ("Empty", "(x + 1)..x = {} /\\ (x + 300)..1 = {}"),
         ];
         holds(&format!("Ends{n}"), &behavior, &tests, (4, 4, 4));
+    }
+}
+
+const CYCLE: &str = "Init == x = 0\nNext == x' = (x + 1) % 3\n";
+
+/// TLC multiplies the sizes of the parts of such a set and lists no member
+#[test]
+fn a_set_is_counted_from_its_parts() {
+    let sizes = [
+        ("Interval", "1..5000000", 5_000_000),
+        ("Below", "(-2000000000)..(-1)", 2_000_000_000),
+        ("Power", "SUBSET (1..17)", 1 << 17),
+        ("Powers", "SUBSET (1..30)", 1 << 30),
+        ("Nested", "SUBSET SUBSET {1, 2}", 16),
+        ("Functions", "[1..7 -> 1..10]", 10_000_000),
+        ("OneValue", "[SUBSET (1..40) -> {3}]", 1),
+        ("NoKeys", "[{} -> SUBSET (1..40)]", 1),
+        ("Product", "(1..3000) \\X (1..3000)", 9_000_000),
+        ("NoPart", "{} \\X SUBSET (1..40)", 0),
+        ("Records", "[b : 1..3000, a : 1..3000]", 9_000_000),
+        (
+            "Inside",
+            "[a : SUBSET (1..10), b : [1..3 -> 1..10]]",
+            1_024_000,
+        ),
+    ];
+    let tests: Vec<(&str, String)> = (sizes.iter())
+        .map(|(name, set, size)| (*name, format!("Cardinality({set}) + x = {size} + x")))
+        .collect();
+    let tests: Vec<(&str, &str)> = tests.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    holds("Counted", CYCLE, &tests, (3, 4, 3));
+}
+
+/// The size of each of these passes 2^31 - 1, where TLC stops. In 64 bits it is a number, which
+/// the interpreter gives and no compiled constant holds
+#[test]
+fn a_count_past_32_bits_fails_as_tlc_does() {
+    for (name, set) in [
+        ("WideInterval", "0..2147483647"),
+        ("WidePower", "SUBSET (1..31)"),
+        ("WideFunctions", "[1..10 -> 1..10]"),
+        ("WideProduct", "(1..100000) \\X (1..100000)"),
+        ("WideRecords", "[a : 1..100000, b : 1..100000]"),
+        ("WideKeys", "[0..2147483647 -> {0}]"),
+        ("WideFirst", "(0..2147483647) \\X {}"),
+    ] {
+        let test = format!("Cardinality({set}) + x >= 0");
+        let tests = [("Inv", test.as_str())];
+        for v in check_with(&["--tlc-ints"], name, CYCLE, &tests, 75) {
+            assert_eq!(v["error"]["invariant"], "Inv", "{name}: {v}");
+            assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{name}: {v}");
+        }
+    }
+    let tests = [("Inv", "Cardinality(SUBSET (1..31)) + x >= 0")];
+    for v in check("WidePower", CYCLE, &tests, 1) {
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
     }
 }

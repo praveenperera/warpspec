@@ -99,6 +99,11 @@ impl<'a> Spec<'a> {
         if arity(b, args) != Some(args.len()) {
             return Err(unplanned(b, id));
         }
+        if let (B::Cardinality, [set]) = (b, args)
+            && let Some(count) = self.unlisted_count(set, env, st, id)?
+        {
+            return Ok(count);
+        }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
         // order of its own, walks the left set's members one at a time in TLC's order through
         // the single SetForm owner

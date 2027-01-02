@@ -715,6 +715,19 @@ Before checking assumptions, the interpreter and generator use `warpspec_sema::a
 
 A quantifier over sets known at compile time is unrolled up to 4,096 contexts, which lets each member simplify its own copy. If the program is then too large, the specializer tries again with at most 16, 2 and 1 contexts (`UNROLLS` in `crates/gen/src/pipeline/specialize.rs`). A quantifier over a set known only at run time is a loop that runs its body once for each context, in TLC's order (`Action::ForEach` in `crates/gen/src/pipeline/core_ir.rs`). A slot with such a loop yields many successors: each call of its builder takes a cursor and returns the emission at that cursor, so there is still one emit site. `crates/gen/src/pipeline/core_ir/emission.rs` chooses the form of a whole slot before any walk writes code, and `crates/gen/src/pipeline/lower/walk.rs` writes it.
 
+### How many parts a value may have
+
+The 4,096 of `MAX_UNROLL` bounds only how many members get code of their own. A constant may list up to 4,194,304 (`MAX_LISTED`, which is the interpreter's `LIST_LIMIT`), and `-maxSetSize` applies to it as in TLC. Past `MAX_UNROLL`:
+
+- A quantifier, `CHOOSE`, filter, map or function constructor over a constant set is one loop over a table of its members, or over the integers of an interval. A filter is first decided at compile time, and the loop is written only where a test needs the state.
+- A set built by such a loop takes a bit for each member of the constant, where that takes no more words than listing what it can hold (`Universes::universe_room`).
+- A bound over a product or a record set walks the parts, the last one fastest, and joins one member at a time (`BoundWalk` in `crates/gen/src/pipeline/specialize/sets/binds.rs`). TLC lists the whole set first, so the walk counts the members and raises TLC's `-maxSetSize` error.
+- `Cardinality` of an interval, a power set, a function set, a product or a record set comes from the sizes of its parts (`crates/gen/src/pipeline/specialize/sets/count.rs`). The size follows the run's integers: past 32 bits it is TLC's error with `--tlc-ints`, and the compiler declines it otherwise.
+
+A function whose domain only the state tells has a presence bit and a slot for each possible key (`crates/gen/src/pipeline/lower/mask.rs`). Past 64 possible keys it is a list of its keys and values, in TLC's order of the keys, where that takes fewer words (`Rep::shape`). `crates/gen/src/pipeline/lower/walk/graph.rs` owns the list and its search, and the two forms of one function are converted where they meet (`crates/gen/src/pipeline/lower/walk/coerce.rs`). A key is found by subtraction among integers in a row, otherwise by binary search in a constant table.
+
+A stored sequence or function of 64 slots or more is read, written and compared by one loop over a constant table of its places, each a word, an offset, a mask and bounds (`crates/gen/src/pipeline/lower/state/table.rs`).
+
 Init runs at compile time. `crates/gen/src/pipeline/lower/init.rs` packs the states it generates in TLC's order and keeps the repeated and pruned ones at their ordinals. Generated Rust writes a long list of initial states as runs `(first, step, n)`, which stand for the `n` states `first + i * step`, word by word with wrapping (`crates/lir/src/rust_emit/metadata.rs`).
 
 `ENABLED` and the liveness atoms that search an action are `Stmt::Witness` regions. The walk tries the paths in TLC's order and stops at the first witness. A check before the witness can stop the run, as it stops TLC, and a check after it never runs (`specs/regress/WitnessOrder.tla`). `[A]_v` and `<<A>>_v` inside an action are `A \/ UNCHANGED v` and `A /\ v' # v`, with `v` evaluated only where `A` leaves the value open.
