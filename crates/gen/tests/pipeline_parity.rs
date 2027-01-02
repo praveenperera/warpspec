@@ -213,7 +213,7 @@ Shown == IF PrintT(1 \div x) THEN x ELSE 0"#;
         ),
         (
             "ViewUnlikeInOneBranch",
-            Answer::DeclinesUncounted(End::InitError, Decline::Interned),
+            Answer::DeclinesUncounted(End::InitError, Decline::Feature),
             "VIEW Sometimes",
         ),
         (
@@ -840,7 +840,7 @@ Init == x = 0 /\ s = {}
 Next == x' = 1 /\ s' = {1, TRUE}",
         "CONSTANTS s1 = s1 s2 = s2\nSYMMETRY Sym\nVIEW V\nCHECK_DEADLOCK FALSE",
     )
-    .declines(End::NextError, (1, 2, 1), Decline::Identity);
+    .declines(End::NextError, (1, 2, 1), Decline::Feature);
     for (spec, answer, cfg) in [
         (
             "SymBounds",
@@ -905,13 +905,21 @@ Next == UNCHANGED x"
         ),
         &format!("CONSTANTS b_1 = b_1 u = u\n{three}"),
     )
-    .stops(End::InitError, Some((0, 1, 1)), None);
+    .stops(
+        End::InitError,
+        Some((0, 1, 1)),
+        Some(TrapReason::OutsideUniverse),
+    );
     case("SymEqualFunctions", &swap("(FALSE :> 1)", "(0 :> 1)"), two).stops(
         End::InitError,
         Some((0, 1, 1)),
-        None,
+        Some(TrapReason::OutsideUniverse),
     );
-    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(End::Refused, None, None);
+    case("SymEqualTuples", &swap("<<FALSE>>", "<<0>>"), two).stops(
+        End::Refused,
+        None,
+        Some(TrapReason::OutsideUniverse),
+    );
     for (name, answer, values) in [
         (
             "SymFunctionSizes",
@@ -2418,10 +2426,7 @@ Inv == n < 2"
 
 #[test]
 fn product_key_receivers() {
-    use warpspec_gen::pipeline::{
-        self, CompileRequest, CompileTarget, DeclineReason, lower::LowerError,
-    };
-    let symmetry = case(
+    let product = case(
         "ProductSymmetry",
         r#"EXTENDS TLC, Naturals
 CONSTANTS a,b
@@ -2433,19 +2438,12 @@ Sym == Permutations({a,b})
 TypeOK == f \in [Keys -> BOOLEAN]"#,
         "CONSTANTS a=a b=b\nSYMMETRY Sym\nINVARIANT TypeOK",
     );
-    let model = symmetry.compiles(End::Pass, (3, 7, 3));
+    let model = product.compiles(End::Pass, (3, 7, 3));
     assert_eq!(model.lir().meta.words, 1);
     assert!(
         matches!(&model.package.plan().schema.vars[0].repr, VarRepr::Function { keys, .. } if keys.len() == 8)
     );
-    symmetry.with_input(CompileRequest::verdict(CompileTarget::Gpu), |input| {
-        assert!(matches!(
-            pipeline::compile(input, Default::default()),
-            Err(LowerError::Declined(
-                DeclineReason::UnsupportedFeature { .. }
-            ))
-        ));
-    });
+    product.answers_on_gpus(End::Pass, (3, 7, 3));
     rustc_agrees(&[&model]);
 
     case(

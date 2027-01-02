@@ -237,7 +237,7 @@ Init == x = u /\ y = B_1
 Next == x' \in {A_1, A_2} /\ y' \in {B_1, u}",
         "CONSTANTS A_1 = A_1 A_2 = A_2 B_1 = B_1 u = u\nINIT Init\nNEXT Next\nSYMMETRY Sym",
     )
-    .declines(End::Pass, (3, 13, 2), Decline::Identity);
+    .compiles(End::Pass, (3, 13, 2));
     let rotations = case(
         "SymRotations",
         r"EXTENDS TLC

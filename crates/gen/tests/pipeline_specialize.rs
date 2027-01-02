@@ -1423,7 +1423,13 @@ fn except_with_a_model_value_key_preserves_the_constructor() {
         ),
         (0, 0, 0)
     );
-    assert_eq!(record.core.as_ref().map(|c| c.fault_labels.len()), Ok(1));
+    // the second is of the comparison UNCHANGED makes of a value held whole
+    let labels = [
+        "Attempted to access record by a non-string argument",
+        "Eq { reflexive: false } of values TLC fails on",
+    ];
+    let faults = record.core.as_ref().map(|c| c.fault_labels.as_slice());
+    assert_eq!(faults, Ok(labels.map(String::from).as_slice()));
     assert!(matches!(record.compiled, Some(Err(Declined::Feature))));
 }
 
