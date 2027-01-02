@@ -7,6 +7,11 @@ Mode: 1 "permissionMode":"auto"
 
 Written for a session that has the brief and none of my memory. The product work is finished. What is left is one small test fix, the rest of the audit modules, and the final checks. Nothing is running and nothing is uncommitted. `cloud/cranelift-only` is at the commit above, and it builds.
 
+## Found and fixed in this session
+- **The shared build of the reference could change the machine's Rust toolchain** (`7274706`). `tests/support/reference.rs` started `env!("CARGO")`, a toolchain's own cargo. In a test binary that is run directly, as `scripts/ci_tests.py` runs its shards, nothing then sets `RUSTUP_TOOLCHAIN`. rustup's `rustc` proxy picks a toolchain in each dependency's directory, and `proc-macro2`, `quote` and `sharded-slab` ship a `rust-toolchain.toml`. Here it replaced Rust 1.100.1 with a partial 1.101.0 in the middle of the runs. It now starts `cargo` as the user has it, like the reference's own builds. Shown in two copies of one toolchain: the old way fails while it downloads `rust-src`, the new way builds and changes nothing. Every run that failed from that moment is discarded and repeated on Rust 1.100.1, which I installed again and made the default. Eight test files of `crates/gen` start `env!("CARGO")` the same way; they did so on the base, and run under `cargo test`, which sets the variable, so I left them.
+- **A stale name**: `ArtifactLease` left the product but not `docs/architecture.md` and one `check-arch` fixture (`3257b10`).
+- **A cache written by the v0.4.0 binary itself** (a real rustc build, 183 MB): `cache status` counts its runner, build directory and runtime tree, one JIT check evicts the build directory and the tree, `cache clean` removes all three, `doctor` reports no problem.
+
 <!--run-->
 ## Runs of this session
 | Suite or audit module | Commit | Result | Time |
@@ -18,13 +23,7 @@ Written for a session that has the brief and none of my memory. The product work
 | `soundness_audit.check_order` | 3257b10 | 20 passed, 0 failed, 0 ignored | 379s |
 | `soundness_audit.bag_dispatch` | 3257b10 | 15 passed, 0 failed, 0 ignored | 1048s |
 | `soundness_audit.chi_square_boundary` | 3257b10 | 1 passed, 0 failed, 0 ignored | 61s |
-| `view_identity` | 3257b10 | exit 124 | 1800s |
 | `soundness_audit.check_order_table` | 3257b10 | 26 passed, 0 failed, 0 ignored | 729s |
-| `soundness_audit.conformance` | 3257b10 | 7 passed, 5 failed, 0 ignored | 212s |
-| `soundness_audit.continue_invariants` | 3257b10 | 2 passed, 7 failed, 0 ignored | 7s |
-| `soundness_audit.config_props` | 3257b10 | 10 passed, 4 failed, 0 ignored | 251s |
-| `soundness_audit.effect_order` | 3257b10 | 0 passed, 8 failed, 0 ignored | 0s |
-| `soundness_audit.emitted_stop` | 3257b10 | 0 passed, 1 failed, 0 ignored | 1s |
 <!--/run-->
 
 ## State in short
