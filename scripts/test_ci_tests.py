@@ -157,6 +157,28 @@ class FastLocal(unittest.TestCase):
             self.assertIn("crates/gen", summary.read_text())
             self.assertIn("false warpspec-gen --test alias -- --skip real_rustc", summary.read_text())
 
+            def step(script):
+                return subprocess.run(["bash", "-ec", f"{report}\n{script}"], env=env,
+                                      capture_output=True, text=True)
+            result = step("set +e\nfalse one\nif [ a = b ]; then true; fi\nsh -c 'exit 7'\necho last")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout.count("::error::"), 2)
+            self.assertTrue(result.stdout.endswith("last\n"))
+            self.assertEqual(step("set +e\ntrue\necho last").returncode, 0)
+            self.assertNotIn("last", step("false\necho last").stdout)
+
+    def test_a_platform_step_that_hides_a_failure_is_refused(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        ci.validate_workflow(workflow)
+        for part in (" --no-fail-fast", "          set +e\n"):
+            starts = [found.start() for found in re.finditer(re.escape(part), workflow)]
+            self.assertGreater(len(starts), 4)
+            for at in starts:
+                mutant = workflow[:at] + workflow[at + len(part):]
+                with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    ci.validate_workflow(mutant)
+                self.assertIn("a failure must not hide", err.getvalue())
+
 
 
 class LocalAudit(unittest.TestCase):
@@ -1176,8 +1198,8 @@ class WindowsShards(unittest.TestCase):
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo test --locked --profile ci-test -p warpspec-metal --lib -- --skip metal\n", workflow)
-        self.assertIn("cargo test --locked -p warpspec-metal --lib\n", workflow)
+        self.assertIn("cargo test --locked --no-fail-fast --profile ci-test -p warpspec-metal --lib -- --skip metal\n", workflow)
+        self.assertIn("cargo test --locked --no-fail-fast -p warpspec-metal --lib\n", workflow)
         opens = []
         for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):
             for test in path.read_text().split("#[test]\n")[1:]:

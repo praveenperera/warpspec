@@ -75,8 +75,11 @@ env:
   SKIP_SLOW: --skip real_rustc
   REPORT_CHECK: |
     unset BASH_ENV
+    # a step that starts with `set +e` runs all its checks and still fails if one did
+    checks_failed=0
     report_check() {
       local cmd="$1" owner="$GITHUB_JOB"
+      checks_failed=1
       case "$cmd" in
         "python3 scripts/ci_tests.py "*) return ;;
         *warpspec-gen*) owner=crates/gen ;;
@@ -95,6 +98,7 @@ env:
       printf '### %s %s failed in %s\n\n    %s\n' "$GITHUB_JOB" "${PART:-}" "$owner" "$cmd" >> "$GITHUB_STEP_SUMMARY"
     }
     trap 'report_check "$BASH_COMMAND"' ERR
+    trap 'exit $(($? ? $? : checks_failed))' EXIT
 
 jobs:
   preflight:
@@ -648,17 +652,19 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
+          set +e
           cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops -- -D warnings
           cargo clippy --locked --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi -- -D warnings
-          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --lib
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --lib
 
       - name: Chaos sizing, worker liveness and the other suites
         if: matrix.part == 'suites'
         env:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
-          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
-          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
+          set +e
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
+          cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
 
   macos:
     if: needs.test-plan.outputs.run_macos == 'true'
@@ -729,23 +735,24 @@ jobs:
           SCOPE: ${{ needs.test-plan.outputs.scope }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          set +e
           if [ "$PART" = "core-fast" ]; then
             if [ "$SCOPE" = focused ]; then
-              cargo test --locked --profile ci-test -p warpspec-gen --lib
+              cargo test --locked --no-fail-fast --profile ci-test -p warpspec-gen --lib
             else
-              cargo test --locked --profile ci-test -p warpspec-gen
+              cargo test --locked --no-fail-fast --profile ci-test -p warpspec-gen
             fi
-            cargo test --locked --profile ci-test -p warpspec-cachefile
-            cargo test --locked --profile ci-test -p warpspec --bins
-            cargo test --locked --profile ci-test -p warpspec-metal --lib -- --skip metal
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec-cachefile
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec --bins
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec-metal --lib -- --skip metal
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked --profile ci-test -p warpspec $CLI_TESTS_CORE_FAST -- --skip metal $SKIP_SLOW
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec $CLI_TESTS_CORE_FAST -- --skip metal $SKIP_SLOW
           elif [ "$PART" = "core-slow" ]; then
             # Run serial cache_eviction alone with --test-threads=1 so upgrade can run in parallel
             # shellcheck disable=SC2086 # $SKIP_SLOW expands to separate flags
-            cargo test --locked --profile ci-test -p warpspec --test cache_eviction -- --skip metal $SKIP_SLOW --test-threads=1
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec --test cache_eviction -- --skip metal $SKIP_SLOW --test-threads=1
             # shellcheck disable=SC2086 # $SKIP_SLOW expands to separate flags
-            cargo test --locked --profile ci-test -p warpspec --test upgrade -- --skip metal $SKIP_SLOW
+            cargo test --locked --no-fail-fast --profile ci-test -p warpspec --test upgrade -- --skip metal $SKIP_SLOW
           else
             python3 scripts/ci_tests.py run macos-tlc "$SHARD"
           fi
@@ -756,12 +763,13 @@ jobs:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          cargo test --locked -p warpspec-metal --lib
-          cargo test --locked -p warpspec --test alias --test cache_doctor -- metal
-          cargo test --locked -p warpspec-metal --test golden --test sim -- --test-threads 2
-          cargo test --locked -p warpspec-metal --test lowered -- every_model_lowers_and_compiles nested_expression_blocks_compile_and_run_on_metal
-          cargo test --locked -p warpspec-metal --test lowered dense_bitmaps_keep_the_tables_counts_and_stops
-          cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
+          set +e
+          cargo test --locked --no-fail-fast -p warpspec-metal --lib
+          cargo test --locked --no-fail-fast -p warpspec --test alias --test cache_doctor -- metal
+          cargo test --locked --no-fail-fast -p warpspec-metal --test golden --test sim -- --test-threads 2
+          cargo test --locked --no-fail-fast -p warpspec-metal --test lowered -- every_model_lowers_and_compiles nested_expression_blocks_compile_and_run_on_metal
+          cargo test --locked --no-fail-fast -p warpspec-metal --test lowered dense_bitmaps_keep_the_tables_counts_and_stops
+          cargo test --locked --no-fail-fast -p warpspec --test check metal:: -- --test-threads 2
 
   windows:
     if: needs.test-plan.outputs.run_windows == 'true'
@@ -807,6 +815,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          set +e
           if [ "$PART" = "core-slow" ]; then
             cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast
           elif [ "$PART" = "core-fast" ]; then

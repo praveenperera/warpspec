@@ -247,6 +247,13 @@ def validate_workflow(source):
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
     if "GITHUB_EVENT_NAME" in source:
         fail("a step must follow the scope of the plan: a pull request can run the full batch")
+    for step in re.split(r"^      - ", source, flags=re.M):
+        commands = re.findall(r"^ +(cargo .+)$", step, re.M)
+        tests = [c for c in commands if c.startswith("cargo test ")]
+        if hiding := [c for c in tests if "--no-fail-fast" not in c]:
+            fail(f"a failure must not hide later tests, so add --no-fail-fast: {hiding[0]}")
+        if tests and len(commands) > 1 and "\n          set +e\n" not in step:
+            fail(f"a failure must not hide later commands, so start with `set +e`: {commands[0]}")
     for line in source.splitlines():
         if re.search(r"--(?:skip|ignored)\b", line):
             if line == "  SKIP_SLOW: --skip real_rustc":
