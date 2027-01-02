@@ -1,19 +1,15 @@
 //! Collect the same typed records that release verification consumes
 
 use super::*;
-use crate::verify::conformance::Engine;
 use crate::{
     audit_shards::{self, Shard},
     util::{self, Waited},
+    verify::kept_tests::listing::Listing,
 };
 use color_eyre::eyre::{Report, ensure, eyre};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{
-    env,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{env, process::Stdio, time::Duration};
 use summaries::{
     Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
     WitnessCheck,
@@ -105,69 +101,200 @@ fn inventory_of(names: &[&str]) -> Result<AuditTests> {
     })
 }
 
-fn prebuilt_suite_from(
-    root: &Path,
-    name: &str,
-    manifest_path: Option<&Path>,
-) -> Option<(PathBuf, PathBuf)> {
-    let manifest_path = manifest_path?;
-    if manifest_path.as_os_str().is_empty() {
-        return None;
-    }
-    let data: serde_json::Value = read(manifest_path).ok()?;
-    let warpspec = data.get("warpspec")?.as_str()?;
-    let suite_bin = data.get("suites")?.get(name)?.as_str()?;
-    let bin = root.join(suite_bin);
-    let cli = root.join(warpspec);
-    (bin.is_file() && cli.is_file()).then_some((bin, cli))
+/// What `scripts/ci_tests.py` writes beside the test binaries it prebuilt
+#[derive(Deserialize)]
+struct PrebuiltManifest {
+    /// The commit the binaries were built from
+    commit_sha: CommitSha,
+    warpspec: PathBuf,
+    suites: BTreeMap<String, PathBuf>,
 }
 
-fn suite_with_env(
-    root: &Path,
-    name: &str,
-    manifest_path: Option<&Path>,
-    profile: Option<&str>,
-) -> Command {
-    if let Some((bin, cli)) = prebuilt_suite_from(root, name, manifest_path) {
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(root).env("CARGO_BIN_EXE_warpspec", cli);
-        return cmd;
-    }
-    let mut cmd = util::cargo();
-    cmd.current_dir(root).args(["test", "--locked"]);
-    if let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
-        cmd.args(["--profile", profile]);
-    }
-    cmd.args(["-p", "warpspec", "--test", name, "--"]);
-    cmd
+/// Where the `soundness_audit` and `cross_product` test binaries come from: built here from the
+/// checkout, or prebuilt from the commit in question
+struct Suites {
+    prebuilt: Option<PrebuiltManifest>,
+    profile: Option<String>,
 }
 
-fn suite(root: &Path, name: &str) -> Command {
-    let manifest = env::var_os("WARPSPEC_PREBUILT_MANIFEST").map(PathBuf::from);
-    let profile = env::var("WARPSPEC_CARGO_PROFILE").ok();
-    suite_with_env(root, name, manifest.as_deref(), profile.as_deref())
+impl Suites {
+    fn from_env(head: &CommitSha) -> Result<Self> {
+        let manifest = env::var_os("WARPSPEC_PREBUILT_MANIFEST").filter(|p| !p.is_empty());
+        let profile = env::var("WARPSPEC_CARGO_PROFILE").ok();
+        Self::new(manifest.as_deref().map(Path::new), profile, head)
+    }
+
+    fn new(manifest: Option<&Path>, profile: Option<String>, head: &CommitSha) -> Result<Self> {
+        let prebuilt = manifest.map(read::<PrebuiltManifest>).transpose()?;
+        if let Some(PrebuiltManifest {
+            commit_sha: built, ..
+        }) = &prebuilt
+        {
+            ensure!(
+                built == head,
+                "WARPSPEC_PREBUILT_MANIFEST names binaries of {built}, not of {head}"
+            );
+        }
+        Ok(Self {
+            prebuilt,
+            profile: profile
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+        })
+    }
+
+    fn command(&self, root: &Path, name: &str) -> Result<Command> {
+        if let Some((manifest, bin)) = self
+            .prebuilt
+            .as_ref()
+            .and_then(|m| Some((m, m.suites.get(name)?)))
+        {
+            let (bin, cli) = (root.join(bin), root.join(&manifest.warpspec));
+            for path in [&bin, &cli] {
+                ensure!(path.is_file(), "missing prebuilt {}", path.display());
+            }
+            let mut cmd = Command::new(bin);
+            cmd.current_dir(root).env("CARGO_BIN_EXE_warpspec", cli);
+            return Ok(cmd);
+        }
+        let mut cmd = util::cargo();
+        cmd.current_dir(root).args(["test", "--locked"]);
+        if let Some(profile) = &self.profile {
+            cmd.args(["--profile", profile]);
+        }
+        cmd.args(["-p", "warpspec", "--test", name, "--"]);
+        Ok(cmd)
+    }
+
+    fn list(&self, root: &Path, name: &str) -> Result<String> {
+        output(
+            self.command(root, name)?
+                .args(["--list", "--format", "terse"]),
+        )
+    }
+
+    /// Runs a suite's tests, comparing every engine, and gives its output with the engines its
+    /// evidence has to record
+    fn run<'a>(
+        &self,
+        root: &Path,
+        name: &str,
+        args: impl IntoIterator<Item = &'a &'a str>,
+    ) -> Result<(String, SuiteEngines)> {
+        let engines = SuiteEngines::EVERY;
+        let mut cmd = self.command(root, name)?;
+        engines.require(&mut cmd);
+        Ok((output(cmd.args(args))?, engines))
+    }
 }
 
-fn list(root: &Path, name: &str) -> Result<String> {
-    output(suite(root, name).args(["--list", "--format", "terse"]))
-}
+const INVENTORY: &str = "results/release-inventory.json";
 
 fn inventory(root: &Path) -> Result<TestInventory> {
-    let mut inv: TestInventory = read(&root.join("results/release-inventory.json"))?;
-    inv.cross_product = audit_shards::listed(&list(root, "cross_product")?)?
+    let mut inv: TestInventory = read(&root.join(INVENTORY))?;
+    let head = git(root, &["rev-parse", "HEAD"])?
+        .parse()
+        .map_err(Report::msg)?;
+    let suites = Suites::from_env(&head)?;
+    inv.cross_product = audit_shards::listed(&suites.list(root, "cross_product")?)?
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let text = list(root, "soundness_audit")?;
+    let text = suites.list(root, "soundness_audit")?;
     let names = audit_shards::listed(&text)?;
-    let current = match platform()? {
-        Platform::Linux => &mut inv.audits.linux,
-        Platform::Macos => &mut inv.audits.macos,
-    };
-    for (i, slot) in current.iter_mut().enumerate() {
-        *slot = inventory_of(&selected(&names, u32::try_from(i + 1)?))?;
-    }
+    *inv.audits.on(platform()?) = audit_of(&names)?;
     Ok(inv)
+}
+
+impl PlatformAudits {
+    fn on(&mut self, platform: Platform) -> &mut Audit {
+        match platform {
+            Platform::Linux => &mut self.linux,
+            Platform::Macos => &mut self.macos,
+        }
+    }
+}
+
+fn audit_of(names: &[&str]) -> Result<Audit> {
+    let shards = (1..=AUDIT_SHARDS)
+        .map(|index| inventory_of(&selected(names, index)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(shards
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("one list for each shard")))
+}
+
+/// The inventory of the checkout's sources on both platforms, which takes no build. The lists the
+/// test binaries print still decide: `release-evidence --inventory` reads those
+fn inventory_from_source(root: &Path) -> Result<TestInventory> {
+    let listing = Listing::of_checkout(root, &["cross_product", "soundness_audit"])?;
+    let audit = |platform| {
+        let names = listing.names("soundness_audit", platform)?;
+        audit_of(&names.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let cross_product = listing.names("cross_product", Platform::Linux)?;
+    ensure!(
+        cross_product == listing.names("cross_product", Platform::Macos)?,
+        "{INVENTORY} holds one cross_product list, and its tests differ by platform"
+    );
+    Ok(TestInventory {
+        cross_product,
+        audits: PlatformAudits {
+            macos: audit(Platform::Macos)?,
+            linux: audit(Platform::Linux)?,
+        },
+    })
+}
+
+/// Where the tracked inventory differs from the sources, one line each
+fn stale(tracked: &TestInventory, source: &TestInventory) -> Vec<String> {
+    let missing = |from: &[String], than: &[String], what: &str| -> Vec<String> {
+        (from.iter().filter(|name| !than.contains(name)))
+            .map(|name| format!("cross_product::{name} {what}"))
+            .collect()
+    };
+    let (old, new) = (&tracked.cross_product, &source.cross_product);
+    let mut found = missing(new, old, "is not in the inventory");
+    found.extend(missing(old, new, "is not in the source"));
+    if found.is_empty() && old != new {
+        found.push("the cross_product tests are not in order".to_owned());
+    }
+    let count = |audit: &Audit| audit.iter().map(|shard| shard.passed).sum::<u64>();
+    for (platform, old, new) in [
+        ("Linux", &tracked.audits.linux, &source.audits.linux),
+        ("macOS", &tracked.audits.macos, &source.audits.macos),
+    ] {
+        if old != new {
+            let (old, new) = (count(old), count(new));
+            found.push(if old == new {
+                format!("soundness_audit on {platform}: {new} tests, with other names or shards")
+            } else {
+                format!("soundness_audit on {platform}: {new} tests, and {old} in the inventory")
+            });
+        }
+    }
+    found
+}
+
+/// Compares the tracked inventory with the checkout's sources, or writes it from them
+pub(crate) fn check_inventory(root: &Path, write: bool) -> Result<bool> {
+    let source = inventory_from_source(root)?;
+    let path = root.join(INVENTORY);
+    if write {
+        fs::write(&path, serde_json::to_string_pretty(&source)? + "\n")?;
+        println!("wrote {INVENTORY}");
+        return Ok(true);
+    }
+    let found = stale(&read(&path)?, &source);
+    if found.is_empty() {
+        println!("{INVENTORY} names the tests of the sources");
+        return Ok(true);
+    }
+    for line in &found {
+        println!("{line}");
+    }
+    println!("{INVENTORY} is stale: cargo xtask verify release-inventory --write");
+    Ok(false)
 }
 
 fn selected<'a>(names: &'a [&'a str], index: u32) -> Vec<&'a str> {
@@ -199,52 +326,52 @@ fn check_tests(log: &str, expected: &[&str], filtered: usize) -> Result<()> {
     Ok(())
 }
 
-fn test_result(root: &Path, head: CommitSha, index: Option<u32>) -> Result<Value> {
-    if let Some(index) = index {
-        ensure!(
-            (1..=AUDIT_SHARDS).contains(&index),
-            "unknown audit shard {index}"
-        );
-        let text = list(root, "soundness_audit")?;
-        let names = audit_shards::listed(&text)?;
-        let mine = selected(&names, index);
-        let tests = inventory_of(&mine)?;
-        let log = output(
-            suite(root, "soundness_audit")
-                .args(["--exact", "--test-threads=2", "--color", "never"])
-                .args(&mine),
-        )?;
-        check_tests(&log, &mine, names.len() - mine.len())?;
-        Ok(json!(ShardResult {
-            commit_sha: head,
-            index,
-            platform: platform()?,
-            tests_sha256: tests.tests_sha256,
-            passed: tests.passed,
-            failed: 0,
-            status: ShardStatus::Passed
-        }))
-    } else {
-        let jar = env::var_os("TLA2TOOLS_JAR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "tools/tla2tools.jar".into());
-        ensure!(
-            root.join(jar).is_file(),
-            "cross-product requires the TLC jar"
-        );
-        util::run_checked(Command::new("java").arg("-version"))?;
-        let text = list(root, "cross_product")?;
-        let names = audit_shards::listed(&text)?;
-        check_tests(
-            &output(suite(root, "cross_product").args(["--color", "never"]))?,
-            &names,
-            0,
-        )?;
-        Ok(json!(CrossProduct {
-            commit_sha: head,
-            tests: names.into_iter().map(str::to_owned).collect()
-        }))
-    }
+fn audit_shard(root: &Path, suites: &Suites, head: CommitSha, index: u32) -> Result<ShardResult> {
+    ensure!(
+        (1..=AUDIT_SHARDS).contains(&index),
+        "unknown audit shard {index}"
+    );
+    let text = suites.list(root, "soundness_audit")?;
+    let names = audit_shards::listed(&text)?;
+    let mine = selected(&names, index);
+    let tests = inventory_of(&mine)?;
+    let args = ["--exact", "--test-threads=2", "--color", "never"];
+    let (log, engines) = suites.run(root, "soundness_audit", args.iter().chain(&mine))?;
+    check_tests(&log, &mine, names.len() - mine.len())?;
+    Ok(ShardResult {
+        commit_sha: head,
+        index,
+        platform: platform()?,
+        tests_sha256: tests.tests_sha256,
+        engines,
+        passed: tests.passed,
+        failed: 0,
+        status: ShardStatus::Passed,
+    })
+}
+
+/// Fails unless the jar and the `java` that `cross_product` compares its answers with are here
+fn require_tlc(root: &Path) -> Result<()> {
+    let jar = env::var_os("TLA2TOOLS_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "tools/tla2tools.jar".into());
+    ensure!(
+        root.join(jar).is_file(),
+        "cross-product requires the TLC jar"
+    );
+    util::run_checked(Command::new("java").arg("-version"))
+}
+
+fn cross_product(root: &Path, suites: &Suites, head: CommitSha) -> Result<CrossProduct> {
+    let text = suites.list(root, "cross_product")?;
+    let names = audit_shards::listed(&text)?;
+    let (log, engines) = suites.run(root, "cross_product", &["--color", "never"])?;
+    check_tests(&log, &names, 0)?;
+    Ok(CrossProduct {
+        commit_sha: head,
+        engines,
+        tests: names.into_iter().map(str::to_owned).collect(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -367,8 +494,15 @@ fn capture(root: &Path, dir: &Path, name: &str, seed: Option<u64>) -> Result<()>
     cmd.current_dir(root);
     let result = match suite {
         Capture::Corpus => return corpus::capture(root, &head, work.path(), &path),
-        Capture::CrossProduct => test_result(root, head.clone(), None)?,
-        Capture::Audit(index) => test_result(root, head.clone(), Some(index))?,
+        Capture::CrossProduct => {
+            let suites = Suites::from_env(&head)?;
+            require_tlc(root)?;
+            json!(cross_product(root, &suites, head.clone())?)
+        }
+        Capture::Audit(index) => {
+            let suites = Suites::from_env(&head)?;
+            json!(audit_shard(root, &suites, head.clone(), index)?)
+        }
         Capture::TlcSuite => {
             let tsv = work.path().join("tlc-suite.tsv");
             util::run_checked(
@@ -977,6 +1111,10 @@ pub(crate) fn run(root: &Path, opts: Options) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod inventory_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1624,35 +1762,48 @@ mod tests {
         }
     }
 
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// Writes a manifest of two prebuilt files to `root`, `extra` merged over it
+    fn manifest(root: &Path, extra: &Value) -> PathBuf {
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for name in ["warpspec", "cross_product"] {
+            fs::write(root.join("bin").join(name), b"").unwrap();
+        }
+        let mut data = json!({
+            "warpspec": "bin/warpspec",
+            "suites": { "cross_product": "bin/cross_product" }
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        let path = root.join("prebuilt-manifest.json");
+        fs::write(&path, data.to_string()).unwrap();
+        path
+    }
+
     #[test]
     fn suite_honors_prebuilt_manifest_and_profile() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let warpspec = root.join("bin/warpspec");
-        let cross = root.join("bin/cross_product");
-        fs::create_dir_all(warpspec.parent().unwrap()).unwrap();
-        fs::write(&warpspec, b"").unwrap();
-        fs::write(&cross, b"").unwrap();
-        let manifest = root.join("prebuilt-manifest.json");
-        fs::write(
-            &manifest,
-            json!({
-                "warpspec": "bin/warpspec",
-                "suites": { "cross_product": "bin/cross_product" }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let head: CommitSha = HEAD.parse().unwrap();
+        let path = manifest(root, &json!({"commit_sha": HEAD}));
+        let profile = Some("ci-test".to_owned());
+        let suites = Suites::new(Some(&path), profile, &head).unwrap();
 
-        let direct = suite_with_env(root, "cross_product", Some(&manifest), Some("ci-test"));
-        assert_eq!(direct.get_program(), cross.as_os_str());
+        let direct = suites.command(root, "cross_product").unwrap();
+        assert_eq!(
+            direct.get_program(),
+            root.join("bin/cross_product").as_os_str()
+        );
+        let cli = root.join("bin/warpspec");
         assert!(
             direct
                 .get_envs()
-                .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(warpspec.as_os_str()))
+                .any(|(k, v)| k == "CARGO_BIN_EXE_warpspec" && v == Some(cli.as_os_str()))
         );
 
-        let fallback = suite_with_env(root, "soundness_audit", Some(&manifest), Some("ci-test"));
+        let fallback = suites.command(root, "soundness_audit").unwrap();
         let args: Vec<_> = fallback.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             args,
@@ -1668,5 +1819,77 @@ mod tests {
                 "--"
             ]
         );
+
+        fs::remove_file(cli).unwrap();
+        let missing = suites.command(root, "cross_product").unwrap_err();
+        assert!(missing.to_string().starts_with("missing prebuilt "));
+    }
+
+    #[test]
+    fn prebuilt_binaries_of_another_commit_are_no_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let head: CommitSha = HEAD.parse().unwrap();
+        for (extra, accepted) in [
+            (json!({"commit_sha": HEAD}), true),
+            (json!({"commit_sha": "b".repeat(40)}), false),
+            (json!({"commit_sha": "HEAD"}), false),
+            (json!({}), false),
+        ] {
+            let path = manifest(dir.path(), &extra);
+            let suites = Suites::new(Some(&path), None, &head);
+            assert_eq!(suites.is_ok(), accepted, "{extra}");
+        }
+        let missing = dir.path().join("none.json");
+        assert!(Suites::new(Some(&missing), None, &head).is_err());
+        assert!(Suites::new(None, None, &head).is_ok());
+    }
+
+    /// Stand-ins for the two test binaries, whose only test passes when it covers the rustc runner
+    #[cfg(unix)]
+    fn suites_that_need_rustc(root: &Path) -> Suites {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = manifest(
+            root,
+            &json!({
+                "commit_sha": HEAD,
+                "suites": {"soundness_audit": "bin/suite", "cross_product": "bin/suite"},
+            }),
+        );
+        let bin = root.join("bin/suite");
+        fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = --list ]; then echo 'a::b: test'; exit; fi\n\
+             [ \"$WARPSPEC_TEST_RUSTC\" = 1 ] || exit 1\n\
+             echo 'test a::b ... ok'\n\
+             echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        Suites::new(Some(&path), None, &HEAD.parse().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audit_shard_covers_every_engine_it_records() {
+        if !matches!(env::consts::OS, "linux" | "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let shard = audit_shard(dir.path(), &suites, HEAD.parse().unwrap(), 1).unwrap();
+        assert_eq!(shard.passed, 1);
+        assert_eq!(json!(shard)["engines"], json!(["interp", "jit", "rustc"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_product_covers_every_engine_it_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let suites = suites_that_need_rustc(dir.path());
+        let cells = cross_product(dir.path(), &suites, HEAD.parse().unwrap()).unwrap();
+        assert_eq!(cells.tests, ["a::b"]);
+        assert_eq!(json!(cells)["engines"], json!(["interp", "jit", "rustc"]));
     }
 }

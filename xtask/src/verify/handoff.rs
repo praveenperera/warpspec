@@ -22,6 +22,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::util;
+use crate::verify::release_record::SuiteEngines;
 use crate::verify::workflows;
 
 /// The standalone crate excluded from the workspace that holds the GPU host
@@ -585,6 +586,9 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
             format!("audit {a}"),
             cargo(&["test", "--locked", "--test", "soundness_audit"]).arg(a.0.clone()),
         ));
+    }
+    if !opts.audits.is_empty() {
+        notes.push(format!("the audits {}", SuiteEngines::NOT_REQUIRED));
     }
 
     if let Some(paths) = changes.by_owner.get(&Owner::RootTests)
@@ -1322,6 +1326,12 @@ mod tests {
             shown.contains(&"cargo test --locked --test soundness_audit liveness".to_string()),
             "{shown:?}"
         );
+        let names_rustc = |opts: &HandoffOpts| {
+            let notes = plan(&map(), &changes, opts, &INPUTS).notes;
+            notes.iter().any(|n| n.contains("WARPSPEC_TEST_RUSTC=1"))
+        };
+        assert!(names_rustc(&audits));
+        assert!(!names_rustc(&opts()), "no audit ran");
         assert!(
             shown
                 .iter()

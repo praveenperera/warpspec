@@ -188,7 +188,10 @@ impl Lowering<'_> {
                 })?;
                 Ok(finish(b, SET, h)?)
             }
-            Rep::Handle => self.no("a VIEW handle without a proven structural key"),
+            Rep::Handle => self.no(
+                DeclineRule::IncompatibleRegisterForm,
+                "a VIEW handle without a proven structural key",
+            ),
         }
     }
 

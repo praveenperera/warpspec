@@ -6,18 +6,22 @@
 //! no `ALIAS`/`POSTCONDITION`, no action composition `\cdot`, and no stateful/nondeterministic
 //! runtime effects across probe invocations). Each discovered model is compared step by step on
 //! both the LIR interpreter and Cranelift (raw and optimized LIR) against the TLA+ interpreter.
+//! A candidate it does not compare must be recorded with its reason in
+//! `fixtures/steps_regress_skips.txt`, and no time limit can add one.
 
 #[path = "support/parity.rs"]
 mod parity;
 #[path = "support/steps.rs"]
 mod steps;
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parity::{CPU, on_checker_stack};
-use steps::{DiskSpec, ENGINES, Stops, Tally, compare_spec};
+use steps::{Concrete, DiskSpec, ENGINES, Outside, Stops, Tally, Unwalked, compare_spec};
 use warpspec_gen::pipeline::{self, CompileOptions};
 use warpspec_interp::{Limits, RunConfig, StartupOutcome, startup};
 use warpspec_lir::VerifiedModule;
@@ -28,29 +32,47 @@ const MAX_STATES: usize = 32;
 /// Maximum generated states a discovered regression model may produce.
 const MAX_GENERATED: u64 = 256;
 
-/// Concrete lower bound on the number of discovered models so filtering cannot silently go empty.
-const MIN_DISCOVERED_MODELS: usize = 150;
+/// Fewest models the test may compare, so that a scope filter cannot silently leave it empty
+const MIN_COMPARED: usize = 200;
 
-/// Specs in `specs/regress/` excluded from the stateless in-process step probe, with reason:
-/// - `EnumExceptDomain`: `ProbeInit == x = [b |-> 2]` interns `"b"` before `"a"`, inverting TLC's
-///   string-intern order for `{[a |-> 1], [b |-> 2]}` relative to the real spec's `Init`.
-/// - `SeqMember`, `SeqRecordEq`, `SparseClashMiss`, `SparseEmptyEq`, `SparseEqClass`,
-///   `SparseEqSizeKind`, `SparseNestedElemsMiss`, `SparseNestedMiss`, `SparseSetFieldMiss`,
-///   `SparseVarMiss`: mixed-kind comparisons intentionally emit `INV_EVAL_ERROR` so the host's
-///   `warpspec-value` classifier stops as `unsettled`; the in-process LIR harness does not run
-///   the host classifier.
-const UNPROBED_REGRESS: &[&str] = &[
-    "EnumExceptDomain",
-    "SeqMember",
-    "SeqRecordEq",
-    "SparseClashMiss",
-    "SparseEmptyEq",
-    "SparseEqClass",
-    "SparseEqSizeKind",
-    "SparseNestedElemsMiss",
-    "SparseNestedMiss",
-    "SparseSetFieldMiss",
-    "SparseVarMiss",
+/// The candidates [`Skip`] leaves out, each with its reason as the test prints it. An entry no
+/// longer true fails like a missing one
+const SKIPS: &str = include_str!("fixtures/steps_regress_skips.txt");
+
+/// Why the harness disagrees on a spec where the engines do not
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    /// A probe starts from a state's text, which interns its strings in another order than the
+    /// spec's Init and Next do
+    InternOrder,
+    /// A probe starts from a state's text, and `<<>>` or `<<0>>` written out is a tuple where
+    /// the spec built a function, which a key that is no integer tells apart
+    TupleForm,
+    /// A probe takes the key of each state, and the VIEW fails on the state that ends the check
+    ViewFails,
+    /// A comparison of mixed kinds stops the engines for the host's `warpspec-value` classifier
+    /// to settle, which [`steps`] does not run
+    HostClassifier,
+}
+
+/// The specs a [`Limit`] keeps from agreeing. Every other disagreement is a failure, and so is
+/// one of these that agrees
+const LIMITS: &[(&str, Limit)] = &[
+    ("EmptyExcept", Limit::TupleForm),
+    ("EnumExceptDomain", Limit::InternOrder),
+    ("MapEmptyBag", Limit::InternOrder),
+    ("SeqFunctionModelKey", Limit::TupleForm),
+    ("SeqMember", Limit::HostClassifier),
+    ("SeqRecordEq", Limit::HostClassifier),
+    ("SparseClashMiss", Limit::HostClassifier),
+    ("SparseEmptyEq", Limit::HostClassifier),
+    ("SparseEqClass", Limit::HostClassifier),
+    ("SparseEqSizeKind", Limit::HostClassifier),
+    ("SparseNestedElemsMiss", Limit::HostClassifier),
+    ("SparseNestedMiss", Limit::HostClassifier),
+    ("SparseSetFieldMiss", Limit::HostClassifier),
+    ("SparseVarMiss", Limit::HostClassifier),
+    ("ViewEvalError", Limit::ViewFails),
 ];
 
 /// Parsed safety-BFS subset of a `.cfg` file supported by the step-by-step probe.
@@ -212,12 +234,6 @@ fn regress_dir() -> PathBuf {
 /// Discovers candidate `.tla`/`.cfg` pairs in `specs/regress/` with matching stems.
 fn candidate_specs() -> Vec<(String, PathBuf, PathBuf, ParsedCfg)> {
     let dir = regress_dir();
-    for name in UNPROBED_REGRESS {
-        assert!(
-            dir.join(format!("{name}.tla")).is_file(),
-            "stale UNPROBED_REGRESS entry: {name}"
-        );
-    }
     let mut cfgs: Vec<PathBuf> = std::fs::read_dir(&dir)
         .expect("read specs/regress")
         .filter_map(|e| {
@@ -232,22 +248,15 @@ fn candidate_specs() -> Vec<(String, PathBuf, PathBuf, ParsedCfg)> {
         let Some(stem) = cfg.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if UNPROBED_REGRESS.contains(&stem) {
-            continue;
-        }
         let tla = dir.join(format!("{stem}.tla"));
         if !tla.is_file() {
             continue;
         }
-        let Ok(cfg_text) = std::fs::read_to_string(&cfg) else {
-            continue;
-        };
+        let cfg_text = std::fs::read_to_string(&cfg).expect("read the cfg");
         let Some(parsed) = parse_safety_cfg(&cfg_text) else {
             continue;
         };
-        let Ok(tla_text) = std::fs::read_to_string(&tla) else {
-            continue;
-        };
+        let tla_text = std::fs::read_to_string(&tla).expect("read the spec");
         if !probe_compatible_source(&tla_text) {
             continue;
         }
@@ -256,45 +265,148 @@ fn candidate_specs() -> Vec<(String, PathBuf, PathBuf, ParsedCfg)> {
     out
 }
 
-fn compile_disk_spec(spec: &DiskSpec) -> Option<(VerifiedModule, warpspec_trace::Layout)> {
-    let options = spec.options();
+/// Why a candidate spec is not compared
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Skip {
+    /// Startup stops, or settles the check before a search
+    Startup(String),
+    /// The compiler takes no input from this startup
+    Input(String),
+    Declined(String),
+    /// [`steps`] decodes packed words alone, and has no arena to resolve a handle in
+    Interned,
+    NoVariables,
+    /// A packed set of integers decodes as `{1, 2, 3}` where the interpreter prints `1..3`
+    Interval,
+    Outside(Outside),
+}
+
+impl fmt::Display for Skip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (what, detail) = match self {
+            Self::Startup(why) => ("startup stops", Some(why)),
+            Self::Input(why) => ("no compiler input", Some(why)),
+            Self::Declined(why) => ("the compiler declines", Some(why)),
+            Self::Interned => ("its states hold interned values", None),
+            Self::NoVariables => ("it has no variables", None),
+            Self::Interval => ("its states print intervals", None),
+            Self::Outside(Outside::TooLarge) => ("its state space is too large", None),
+            Self::Outside(Outside::Verdict) => ("its verdict is not modeled", None),
+            Self::Outside(Outside::NoStates) => ("it has no states", None),
+            Self::Outside(Outside::Stopped(why)) => ("the interpreter stops", Some(why)),
+        };
+        f.write_str(what)?;
+        if let Some(why) = detail {
+            // a message of several lines stays on the entry's one line
+            write!(
+                f,
+                ": {}",
+                why.split_whitespace().collect::<Vec<_>>().join(" ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
+enum Outcome {
+    Compared(Tally),
+    Skipped(Skip),
+    Disagrees(String),
+}
+
+fn compile_disk_spec(spec: &DiskSpec) -> Result<(VerifiedModule, warpspec_trace::Layout), Skip> {
     let snapshot = startup(
         &spec.spec,
         &spec.cfg,
-        RunConfig::recorded(options, Limits::default()),
-        |outcome| match outcome {
-            StartupOutcome::Ready(ready) => Ok(ready.snapshot().ok().cloned()),
-            StartupOutcome::Settled(_) => Ok(None),
+        RunConfig::recorded(spec.options(), Limits::default()),
+        |outcome| {
+            Ok(match outcome {
+                StartupOutcome::Ready(ready) => ready
+                    .snapshot()
+                    .cloned()
+                    .map_err(|why| Skip::Input(format!("{why:?}"))),
+                StartupOutcome::Settled(_) => Err(Skip::Startup("settled".into())),
+            })
         },
     )
-    .ok()??;
-
-    let input = snapshot.compiler_input(CPU).ok()?;
-    let package = pipeline::compile(&input, CompileOptions::default()).ok()?;
-    // `steps.rs`'s `Decoder::state` decodes packed state words directly without an intern arena.
-    if package.layout().variables().is_empty() || package.layout().uses_intern() {
-        return None;
+    .map_err(|stop| Skip::Startup(stop.message().into_owned()))??;
+    let input = snapshot
+        .compiler_input(CPU)
+        .map_err(|why| Skip::Input(format!("{why:?}")))?;
+    let package = pipeline::compile(&input, CompileOptions::default())
+        .map_err(|why| Skip::Declined(why.to_string()))?;
+    let layout = package.layout();
+    if layout.variables().is_empty() {
+        return Err(Skip::NoVariables);
     }
-    let lir = package.lir()?.clone();
-    let layout = package.layout().clone();
-    Some((lir, layout))
+    if layout.uses_intern() {
+        return Err(Skip::Interned);
+    }
+    let lir = package.lir().expect("a CPU package has LIR");
+    Ok((lir.clone(), layout.clone()))
+}
+
+/// Compares one spec step by step on every engine
+fn compare(name: &str, tla: &Path, cfg: &Path, parsed: &ParsedCfg) -> Outcome {
+    let mut disk = DiskSpec {
+        name: name.to_string(),
+        module: name.to_string(),
+        spec: tla.to_path_buf(),
+        cfg: cfg.to_path_buf(),
+        init_op: parsed.init_op.clone(),
+        next_op: parsed.next_op.clone(),
+        variables: Vec::new(),
+        invariants: parsed.invariants.clone(),
+        constraints: parsed.constraints.clone(),
+        action_constraints: parsed.action_constraints.clone(),
+        view: parsed.view.clone(),
+        extra_cfg: parsed.extra_cfg.clone(),
+        max_set_size: None,
+        int_bits: None,
+    };
+    let (lir, layout) = match compile_disk_spec(&disk) {
+        Ok(compiled) => compiled,
+        Err(skip) => return Outcome::Skipped(skip),
+    };
+    disk.variables = layout.var_names().map(str::to_string).collect();
+    let reference = match disk.try_reference(MAX_STATES, MAX_GENERATED) {
+        Ok(reference) => reference,
+        Err(Unwalked::Broken(why)) => return Outcome::Disagrees(format!("{name}: {why}")),
+        Err(Unwalked::Outside(outside)) => return Outcome::Skipped(Skip::Outside(outside)),
+    };
+    let interval = |state: &Concrete| state.0.iter().any(|v| v.contains(".."));
+    if reference.steps.iter().any(|s| {
+        interval(&s.state)
+            || (s.expansion.iter()).any(|e| e.successors.iter().any(|k| interval(&k.state)))
+    }) {
+        return Outcome::Skipped(Skip::Interval);
+    }
+    let mut tally = Tally::default();
+    for engine in ENGINES {
+        match compare_spec(&disk, &reference, &lir, &layout, engine, Stops::Allowed) {
+            Ok(walked) => tally += walked,
+            Err(diff) => return Outcome::Disagrees(diff.to_string()),
+        }
+    }
+    Outcome::Compared(tally)
+}
+
+/// The entries of [`SKIPS`], a spec and its reason
+fn recorded_skips() -> BTreeMap<&'static str, &'static str> {
+    let mut skips = BTreeMap::new();
+    for line in SKIPS.lines().filter(|l| !l.starts_with('#')) {
+        let (name, why) = line.split_once(": ").expect("a `Name: reason` entry");
+        assert!(skips.insert(name, why).is_none(), "duplicate entry: {name}");
+    }
+    skips
 }
 
 #[test]
 fn regress_small_compiling_models_match_interp_step_by_step() {
-    let candidates = candidate_specs();
-    assert!(
-        candidates.len() >= MIN_DISCOVERED_MODELS,
-        "expected at least {MIN_DISCOVERED_MODELS} candidate specs in specs/regress, found {}",
-        candidates.len()
-    );
-
     const WORKERS: usize = 4;
+    let candidates = candidate_specs();
     let next = AtomicUsize::new(0);
-    let tested = AtomicUsize::new(0);
-    let totals = Mutex::new(Tally::default());
-    let failures = Mutex::new(Vec::<String>::new());
-
+    let outcomes = Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
         for _ in 0..WORKERS {
             scope.spawn(|| {
@@ -302,78 +414,50 @@ fn regress_small_compiling_models_match_interp_step_by_step() {
                     while let Some((name, tla, cfg, parsed)) =
                         candidates.get(next.fetch_add(1, Ordering::Relaxed))
                     {
-                        let mut disk = DiskSpec {
-                            name: name.clone(),
-                            module: name.clone(),
-                            spec: tla.clone(),
-                            cfg: cfg.clone(),
-                            init_op: parsed.init_op.clone(),
-                            next_op: parsed.next_op.clone(),
-                            variables: Vec::new(),
-                            invariants: parsed.invariants.clone(),
-                            constraints: parsed.constraints.clone(),
-                            action_constraints: parsed.action_constraints.clone(),
-                            view: parsed.view.clone(),
-                            extra_cfg: parsed.extra_cfg.clone(),
-                            max_set_size: None,
-                            int_bits: None,
-                        };
-
-                        let Some((lir, layout)) = compile_disk_spec(&disk) else {
-                            continue;
-                        };
-                        disk.variables = layout.var_names().map(str::to_string).collect();
-
-                        let Some(reference) = disk.try_reference(MAX_STATES, MAX_GENERATED) else {
-                            continue;
-                        };
-                        // Packed bitset layouts decode intervals as `{a, ..., b}` while the
-                        // interpreter prints `a..b`; skip specs whose state strings contain `..`.
-                        let has_interval_literal = reference.steps.iter().any(|s| {
-                            s.state.0.iter().any(|v| v.contains(".."))
-                                || s.expansion.as_ref().is_some_and(|e| {
-                                    e.successors
-                                        .iter()
-                                        .any(|k| k.state.0.iter().any(|v| v.contains("..")))
-                                })
-                        });
-                        if has_interval_literal {
-                            continue;
-                        }
-
-                        let mut local_failed = Vec::new();
-                        for engine in ENGINES {
-                            match compare_spec(
-                                &disk,
-                                &reference,
-                                &lir,
-                                &layout,
-                                engine,
-                                Stops::Allowed,
-                            ) {
-                                Ok(tally) => {
-                                    *totals.lock().expect("tally lock") += tally;
-                                }
-                                Err(diff) => local_failed.push(diff.to_string()),
-                            }
-                        }
-
-                        tested.fetch_add(1, Ordering::Relaxed);
-                        if !local_failed.is_empty() {
-                            failures.lock().expect("failures lock").extend(local_failed);
-                        }
+                        let outcome = compare(name, tla, cfg, parsed);
+                        let mut outcomes = outcomes.lock().expect("outcomes lock");
+                        outcomes.insert(name.as_str(), outcome);
                     }
                 });
             });
         }
     });
+    let outcomes = outcomes.into_inner().expect("outcomes lock");
 
-    let tested_count = tested.load(Ordering::Relaxed);
-    let tally = totals.into_inner().expect("tally lock");
-    let failed = failures.into_inner().expect("failures lock");
+    let mut limits: BTreeMap<&str, Limit> = LIMITS.iter().copied().collect();
+    let mut recorded = recorded_skips();
+    let (mut compared, mut tally) = (0, Tally::default());
+    let mut wrong = Vec::new();
+    for (name, outcome) in outcomes {
+        match outcome {
+            Outcome::Compared(walked) => {
+                compared += 1;
+                tally += walked;
+            }
+            Outcome::Skipped(skip) => {
+                let why = skip.to_string();
+                if recorded.remove(name) != Some(why.as_str()) {
+                    wrong.push(format!("not recorded as skipped:\n{name}: {why}"));
+                }
+            }
+            Outcome::Disagrees(why) => {
+                if limits.remove(name).is_none() {
+                    wrong.push(format!("the engines disagree: {why}"));
+                }
+            }
+        }
+    }
+    wrong.extend(
+        (recorded.iter())
+            .map(|(name, why)| format!("recorded, but not skipped so:\n{name}: {why}")),
+    );
+    wrong.extend(
+        (limits.iter()).map(|(name, limit)| format!("{name} has no disagreement from {limit:?}")),
+    );
 
     eprintln!(
-        "steps_regress: tested {tested_count} models from {} candidates ({} state-engine steps, {} kept, {} rejected, {} violated, {} faults, {} withheld)",
+        "steps_regress: compared {compared} of {} candidates ({} state-engine steps, {} kept, \
+         {} rejected, {} violated, {} faults, {} withheld)",
         candidates.len(),
         tally.states,
         tally.kept,
@@ -382,15 +466,15 @@ fn regress_small_compiling_models_match_interp_step_by_step() {
         tally.faults,
         tally.withheld,
     );
-
     assert!(
-        failed.is_empty(),
-        "step-by-step divergences ({}):\n{}",
-        failed.len(),
-        failed.join("\n")
+        wrong.is_empty(),
+        "{} specs are not as tests/fixtures/steps_regress_skips.txt and LIMITS say. Record a skip \
+         only for a new spec, or for one the compiler is meant to decline now:\n{}",
+        wrong.len(),
+        wrong.join("\n")
     );
     assert!(
-        tested_count >= MIN_DISCOVERED_MODELS,
-        "discovered too few compiling small regress models: {tested_count} < {MIN_DISCOVERED_MODELS}"
+        compared >= MIN_COMPARED,
+        "compared too few models: {compared} < {MIN_COMPARED}"
     );
 }

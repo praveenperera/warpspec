@@ -138,10 +138,13 @@ fn fresh_dir(name: &str) -> PathBuf {
 #[test]
 fn a_checkpoint_resumes_only_at_the_width_it_was_saved_with() {
     // each compiled backend must hand --fp128 to its runner, or it saves 64-bit keys
-    for (backend, save, resume, how) in ["jit", "rustc"].into_iter().flat_map(|b| {
-        // the hint names the flag that makes this run match the checkpoint
-        [(b, true, false, "with"), (b, false, true, "without")]
-    }) {
+    for (backend, save, resume, how) in crate::harness::active_backends(&["jit", "rustc"])
+        .into_iter()
+        .flat_map(|b| {
+            // the hint names the flag that makes this run match the checkpoint
+            [(b, true, false, "with"), (b, false, true, "without")]
+        })
+    {
         let spec = [
             "check",
             "tests/specs/Jugs.tla",

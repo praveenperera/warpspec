@@ -1,5 +1,6 @@
 //! Integer operators and intervals, each result inside the integers the run uses
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, OpError, ops};
@@ -155,7 +156,12 @@ impl<'a> Spec<'a> {
                 | CoreBinOp::Concat
                 | CoreBinOp::Apply
                 | CoreBinOp::And
-                | CoreBinOp::Or => return unsupported("arithmetic of another operator"),
+                | CoreBinOp::Or => {
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "arithmetic of another operator",
+                    );
+                }
             };
             return self.integer_result(r, id);
         }
@@ -245,7 +251,10 @@ impl<'a> Spec<'a> {
         let x = self.integer(x, FaultCause::EvalError, id)?;
         let y = self.integer(y, FaultCause::EvalError, id)?;
         let (Some(p), Some(q)) = (static_int(&x), static_int(&y)) else {
-            return unsupported("an exponent of values known only at run time");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "an exponent of values known only at run time",
+            );
         };
         self.integer_result(
             self.input.config.integers.power(i64::from(p), i64::from(q)),
@@ -281,9 +290,10 @@ impl<'a> Spec<'a> {
                 | FaultClass::Undefined
                 | FaultClass::Assert
                 | FaultClass::MaybeEval
-                | FaultClass::Unsupported => {
-                    unsupported(format!("an integer operation raising {:?}", f.class()))
-                }
+                | FaultClass::Unsupported => unsupported(
+                    DeclineRule::CertainFailure,
+                    format!("an integer operation raising {:?}", f.class()),
+                ),
             },
         }
     }

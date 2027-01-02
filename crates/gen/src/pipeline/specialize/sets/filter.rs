@@ -1,5 +1,6 @@
 //! `{x \in S : P}` and the operators that keep some members of a set
 
+use crate::pipeline::DeclineRule;
 use std::fmt;
 
 use warpspec_lir::budget::NODE_LIMIT;
@@ -16,7 +17,6 @@ use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Def, Domain, End, IterPlan, SetOp, SetSource,
     Sort, Stmt,
 };
-use crate::pipeline::types::DeclineReason;
 
 /// The most work the members of one initial filter may take between them
 const MEMBER_WORK: u64 = 4 * NODE_LIMIT.get();
@@ -84,7 +84,7 @@ impl fmt::Display for FilterDecline {
 
 impl From<FilterDecline> for Halt {
     fn from(why: FilterDecline) -> Self {
-        Halt::from(DeclineReason::unsupported(why.to_string()))
+        Halt::from(DeclineRule::LargeInitialFilter.with_detail(why.to_string()))
     }
 }
 

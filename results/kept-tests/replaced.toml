@@ -729,6 +729,45 @@ code_gone = ["t"]
 reason = "The second binary, tla-gpu-gen, is no longer part of a release; the same rule for a broken or wrong-version warpspec is tested"
 
 [[replaced]]
+test = "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers"
+change = "deleted"
+protected_by = [
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_a",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_b",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_ab",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_c",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_ac",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_bc",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_abc",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::every_nonempty_subset_has_a_test",
+]
+reason = "One test looped over the seven node subsets. Each subset now has a test that checks the same promises, fairness rules and steps, and the last requires all seven"
+
+[[replaced]]
+test = "xtask/workflows::nightly_runs_every_adversarial_template_with_community_modules"
+change = "deleted"
+protected_by = ["xtask/workflows::nightly_fuzzing_shares_one_build_across_every_campaign"]
+reason = "The matrix must still list every adversarial template. CommunityModules is now installed once, in the job whose tools every campaign unpacks, and that step must still have no condition"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::an_empty_interval_function_cannot_prove_record_nonmembership"
+change = { weakened = "12b80bf6ee2726c47086236054facc6e030f347eaed57a8d0345e8cef60bc7f8" }
+protected_by = ["warpspec/pipeline_cli::an_empty_interval_function_cannot_prove_record_nonmembership"]
+reason = "The same test, moved, with every assertion. It starts the binary Cargo built, and its rustc run needs WARPSPEC_TEST_RUSTC=1, which the nightly and release jobs set"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required"
+change = { weakened = "28714d9e93ebd4f5088f6722be70fbc60b000a48f4e3c906d054a95ca25fcdd5" }
+protected_by = ["warpspec/pipeline_cli::invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required"]
+reason = "The same test, moved, with every assertion. It starts the binary Cargo built, and its rustc run needs WARPSPEC_TEST_RUSTC=1, which the nightly and release jobs set"
+
+[[replaced]]
+test = "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"
+change = { weakened = "3e7afa299ea6f333cea9a506f8bd6c97e77c2fa489b31ba7d77c8504ff4a3597" }
+protected_by = ["warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"]
+reason = "It compared the exit codes of two backends. It now requires exit 1 from each one it runs, beside the same stop and error kind"
+
+[[replaced]]
 test = "xtask/lib::ratchet::tests::detects_deleted_test_function"
 change = "deleted"
 protected_by = ["xtask/lib::verify::kept_tests::tests::a_deleted_test_fails_by_name"]
@@ -750,3 +789,114 @@ protected_by = [
     "xtask/lib::verify::kept_tests::tests::a_stop_that_became_an_answer_and_a_new_test_are_kept",
 ]
 reason = "A test whose expected stop became an answer passes, and so does a new test beside it"
+
+[[replaced]]
+test = "warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable"
+change = { weakened = "2e2d77ec3cff38b7ff6f71f0c5c5ab7b2a0773e14f7ebe361d2c970914e178ed" }
+protected_by = ["warpspec/tlc::max_set_size_reaches_every_listing_and_leaves_intervals_walkable"]
+reason = "Every assertion is the same. The list of backends that may decline is the same one, read through a field that also holds the shorter list for pull requests"
+
+[[replaced]]
+test = "warpspec/tlc::tool_trace_includes_action_call_and_honors_max_set_size"
+change = { weakened = "3206ca30896cf99f234949223fe3934d20d017ed3133f91cabcd544a6de6700b" }
+protected_by = ["warpspec/tlc::tool_trace_includes_action_call_and_honors_max_set_size"]
+reason = "Every assertion is the same. The list of backends that may decline is the same one, read through a field that also holds the shorter list for pull requests"
+
+[[replaced]]
+test = "warpspec/progress::a_short_compiled_search_explains_the_restart_before_totals"
+change = "deleted"
+protected_by = ["warpspec/progress::a_compiled_search_explains_the_restart_before_totals"]
+reason = "The same test with the same checks. Its search is no longer short, as Windows could end it before the first progress line"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"
+change = { weakened = "045fd093bd1a3e40db9a86cd1ce6b20f88f0329934ac6a7a8e3203e847d96dad" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It passed over a spec it could not compare without a word. Each skip must now match a recorded reason, a divergence or a broken reference still fails, and at least 200 specs must be compared"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::compile_disk_spec"
+change = { weakened = "500cc17d9cd7990b4a6b9134f80176dd6c5c04acb1d038b31ef76b32159c32a6" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing for a spec the compiler refused. It now returns the refusal, which the test holds against its recorded reason"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::steps::DiskSpec::try_reference"
+change = { weakened = "72500aa9891ef91b7d017046e8e354d7c3b82f1ada9d79fef61e6ce5ef602874" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing when the interpreter stopped. It now returns the reason, and the test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/steps_regress::steps::Probe<'_>::ask"
+change = { weakened = "5af973daa2830ed9c035aaecb8dbc9be87756e705ad7756b3781d8cdbc1368e9" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "It returned nothing when the interpreter stopped. It now returns the reason, and the test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::steps::DiskSpec::try_reference"
+change = { weakened = "72500aa9891ef91b7d017046e8e354d7c3b82f1ada9d79fef61e6ce5ef602874" }
+protected_by = ["warpspec-gen/steps_regress::regress_small_compiling_models_match_interp_step_by_step"]
+reason = "Only steps_regress calls this shared helper. It returned nothing when the interpreter stopped. It now returns the reason, and that test fails for any that is not recorded"
+
+[[replaced]]
+test = "warpspec-gen/step_parity_planted_faults::steps::Probe<'_>::ask"
+change = { weakened = "5af973daa2830ed9c035aaecb8dbc9be87756e705ad7756b3781d8cdbc1368e9" }
+protected_by = [
+    "warpspec-gen/step_parity_planted_faults::every_planted_fault_is_named",
+    "warpspec-gen/step_parity_planted_faults::every_engine_steps_as_the_interpreter_does",
+]
+reason = "It panicked when the interpreter stopped. It now returns the reason, and the reference both tests are built on panics with it"
+
+[[replaced]]
+test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
+change = { weakened = "97dbdb7f5feac7bfc6f94a9a01463dd854341efb136e1901d96dbc549cbec381" }
+protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
+reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
+
+[[replaced]]
+test = "warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_with_rustc"
+change = "deleted"
+protected_by = ["warpspec/check::compact_and_spill_check_invariants_only_on_new_orbits_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/function_domain_error_parity::the_rustc_runner_raises_and_refuses_as_the_jit_does"
+change = "deleted"
+protected_by = ["warpspec/function_domain_error_parity::raises_and_refuses_as_the_jit_does_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/nested_temporal::the_rustc_runner_gives_tlcs_answer"
+change = "deleted"
+protected_by = ["warpspec/nested_temporal::tlcs_answer_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/parallel_search::the_rustc_runner_answers_the_same_on_any_threads"
+change = "deleted"
+protected_by = ["warpspec/parallel_search::the_same_answer_on_any_threads_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/symmetry_generated::asymmetric_invariants_see_each_orbits_first_state_with_rustc"
+change = "deleted"
+protected_by = ["warpspec/symmetry_generated::asymmetric_invariants_see_each_orbits_first_state_on_rustc"]
+reason = "The same test under the name that marks a test of the rustc runner alone"
+
+[[replaced]]
+test = "warpspec/check::dump_dot_and_coverage_under_a_view_match_tlc"
+change = { weakened = "8c1051b2b0b6c037cc3c1edaf4dd369160d1a15dfbe5fb9beeea44f40860ca39" }
+protected_by = ["warpspec/check::dump_dot_and_coverage_under_a_view_match_tlc"]
+reason = "It makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec/check::view_collapses_states_with_one_view"
+change = { weakened = "a0586293f741bbab6f200f9ed95ca6a74739c3a9871d4ca95ea51d4f23341311" }
+protected_by = ["warpspec/check::view_collapses_states_with_one_view"]
+reason = "The JIT's run moved into the loop over both compiled backends, which makes each check it made of the rustc runner of the JIT as well. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"
+
+[[replaced]]
+test = "warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"
+change = { weakened = "d51630838235c29294e6d0002ecb3f01ff656e338e243314a2140cc28778608b" }
+protected_by = ["warpspec/soundness_audit::check_order::a_step_reads_the_level_of_the_state_it_leaves"]
+reason = "It requires the refusal under each storage of the JIT as well as of the rustc runner. The harness runs the rustc rows where WARPSPEC_TEST_RUSTC=1"

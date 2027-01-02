@@ -19,6 +19,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +28,10 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::verify::conformance::Engine;
+
 /// The only record layout this module reads and writes
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// The release asset listing every archive's SHA-256, as `warpspec upgrade` reads it
 pub const SUMS_FILE: &str = "SHA256SUMS.txt";
@@ -46,9 +49,12 @@ struct TestInventory {
 
 #[derive(Serialize, Deserialize)]
 struct PlatformAudits {
-    macos: [AuditTests; AUDIT_SHARDS as usize],
-    linux: [AuditTests; AUDIT_SHARDS as usize],
+    macos: Audit,
+    linux: Audit,
 }
+
+/// The tests of each audit shard
+type Audit = [AuditTests; AUDIT_SHARDS as usize];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,7 +63,7 @@ pub(crate) enum Platform {
     Linux,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct AuditTests {
     passed: u64,
     tests_sha256: Sha256Digest,
@@ -573,6 +579,51 @@ pub enum ShardStatus {
     TimedOut,
 }
 
+/// The CPU engines a run of `soundness_audit`, `cross_product` or another suite compared. A
+/// record can name only the whole set, and [`SuiteEngines::require`] makes a test run cover it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Engine>", into = "Vec<Engine>")]
+pub struct SuiteEngines(());
+
+impl SuiteEngines {
+    const ALL: [Engine; 3] = [Engine::Interp, Engine::Jit, Engine::Rustc];
+    /// What `tests/support/backends.rs` reads before it checks a case on the rustc runner
+    const TEST_RUSTC: &str = "WARPSPEC_TEST_RUSTC";
+
+    pub(crate) const EVERY: Self = Self(());
+
+    /// What a command says of the tests it runs without [`SuiteEngines::require`]
+    pub(crate) const NOT_REQUIRED: &str = "compare with the rustc runner only if \
+        WARPSPEC_TEST_RUSTC=1 is set; without it a test of that runner alone passes with nothing \
+        compared";
+
+    /// Has the tests `cmd` runs cover these engines, whatever this process's environment
+    /// says
+    pub(crate) fn require(self, cmd: &mut Command) {
+        cmd.env(Self::TEST_RUSTC, "1");
+    }
+}
+
+impl From<SuiteEngines> for Vec<Engine> {
+    fn from(_: SuiteEngines) -> Self {
+        SuiteEngines::ALL.to_vec()
+    }
+}
+
+impl TryFrom<Vec<Engine>> for SuiteEngines {
+    type Error = String;
+
+    fn try_from(engines: Vec<Engine>) -> Result<Self, String> {
+        if engines == Self::ALL {
+            Ok(Self::EVERY)
+        } else {
+            Err(format!(
+                "a suite must run on interp, jit and rustc, not {engines:?}"
+            ))
+        }
+    }
+}
+
 /// One shard's result, its index counting from 1 as `scripts/ci_tests.py run soundness_audit K/N`
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
@@ -580,6 +631,7 @@ pub struct ShardResult {
     pub(crate) platform: Platform,
     pub commit_sha: CommitSha,
     pub tests_sha256: Sha256Digest,
+    pub engines: SuiteEngines,
     pub index: u32,
     pub passed: u64,
     pub failed: u64,
@@ -1835,6 +1887,42 @@ mod tests {
         assert_eq!(violations(&record_json(&[])), [Violation::NoArchives]);
     }
 
+    /// The record is refused when the run at `place` names no engines or too few
+    fn must_name_every_engine(place: &str) {
+        let refusal = |change: &dyn Fn(&mut Value)| {
+            let mut v = good();
+            change(v.pointer_mut(place).unwrap());
+            parse(&v).unwrap_err()
+        };
+        let err = refusal(&|run| {
+            run.as_object_mut().unwrap().remove("engines").unwrap();
+        });
+        assert!(err.contains("missing field `engines`"), "{err}");
+        for engines in [
+            json!([]),
+            json!(["interp", "jit"]),
+            json!(["jit", "jit", "rustc"]),
+        ] {
+            let err = refusal(&|run| run["engines"] = engines.clone());
+            assert!(err.contains("must run on interp, jit and rustc"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_cross_product_must_name_every_engine() {
+        must_name_every_engine("/summaries/cross_product");
+    }
+
+    #[test]
+    fn an_audit_shard_must_name_every_engine() {
+        must_name_every_engine("/soundness_audit/shards/4");
+
+        // the tests' gate reads the variable the collectors set
+        let gate = include_str!("../../../tests/support/backends.rs");
+        let name = format!("const TEST_RUSTC: &str = {:?};", SuiteEngines::TEST_RUSTC);
+        assert!(gate.contains(&name), "{name}");
+    }
+
     #[test]
     fn audit_requires_one_complete_platform() {
         let mut v = good();
@@ -1899,7 +1987,7 @@ mod tests {
 
     #[test]
     fn duplicate_out_of_range_and_contradictory_shards_do_not_parse() {
-        let shard = |index: u32| json!({"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": index, "passed": 1, "failed": 0, "status": "passed"});
+        let shard = |index: u32| json!({"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"engines":["interp","jit","rustc"],"index": index, "passed": 1, "failed": 0, "status": "passed"});
         let cases = [
             (
                 json!([shard(1), shard(1), shard(2)]),
@@ -1914,11 +2002,11 @@ mod tests {
                 "shard 19 is outside 1..=18",
             ),
             (
-                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
+                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"engines":["interp","jit","rustc"],"index": 1, "passed": 1, "failed": 3, "status": "passed"}]),
                 "marked passed with 3 failed",
             ),
             (
-                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
+                json!([{"platform":"macos","commit_sha":COMMIT,"tests_sha256":"a".repeat(64),"engines":["interp","jit","rustc"],"index": 1, "passed": 1, "failed": 0, "status": "flaky"}]),
                 "unknown variant `flaky`",
             ),
         ];
@@ -2962,7 +3050,7 @@ mod tests {
         }
 
         let bad = [
-            ("/schema_version", json!(2), "schema 3, not 2"),
+            ("/schema_version", json!(3), "schema 4, not 3"),
             ("/commit_sha", json!(COMMIT.to_uppercase()), "lowercase hex"),
             ("/commit_sha", json!(&COMMIT[..12]), "lowercase hex"),
             ("/version", json!("v0.5.0"), "no leading v"),

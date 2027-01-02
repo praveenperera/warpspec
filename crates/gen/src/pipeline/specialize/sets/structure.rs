@@ -1,5 +1,6 @@
 //! Membership in products and sets of records and functions, one part at a time
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{CanonValue, Lockstep, Name, Node, RankedFields, WalkEnd, ops};
@@ -11,7 +12,7 @@ use super::super::{
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{ArenaOp, CoreVal, Sort};
-use crate::pipeline::types::{DeclineReason, TrapReason};
+use crate::pipeline::types::TrapReason;
 
 /// The field names a record candidate may have
 pub(super) enum RecordNames {
@@ -63,7 +64,10 @@ impl<'a> Spec<'a> {
                 )
             } else if let SetVal::Value(CoreVal::Static(set)) = part {
                 let Node::Set(xs) = set.node() else {
-                    return unsupported("a function domain product with a non-set factor");
+                    return unsupported(
+                        DeclineRule::OperandSort,
+                        "a function domain product with a non-set factor",
+                    );
                 };
                 if !matches!(
                     sorts::elem(&sorts::of_value(set)),
@@ -76,7 +80,10 @@ impl<'a> Spec<'a> {
                 }
                 (Factor::Listed(set), xs.len())
             } else {
-                return unsupported("a function domain product without static factors");
+                return unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "a function domain product without static factors",
+                );
             };
             if size > MAX_UNROLL {
                 return too_large("a function domain factor", Some(size), id);
@@ -189,7 +196,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let Some(names) = rows.pop() else {
-            return unsupported("record-set membership of a record with no form");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "record-set membership of a record with no form",
+            );
         };
         if rows.is_empty() {
             return self.record_walk(x, &names, product, st, id);
@@ -219,9 +229,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let walk = product.lockstep(names).map_err(|e| {
-            Halt::from(DeclineReason::unsupported(format!(
-                "a record-set test TLC cannot rank: {e:?}"
-            )))
+            Halt::from(
+                DeclineRule::IncomparableOperands
+                    .with_detail(format!("a record-set test TLC cannot rank: {e:?}")),
+            )
         })?;
         match walk {
             Lockstep::Lengths => Ok(self.bool(false)),
@@ -249,7 +260,10 @@ impl<'a> Spec<'a> {
             names.into_iter().map(|n| (n, ())).collect(),
         ) {
             Ok(fields) => Ok(fields),
-            Err(e) => unsupported(format!("a record whose fields TLC cannot rank: {e:?}")),
+            Err(e) => unsupported(
+                DeclineRule::IncomparableOperands,
+                format!("a record whose fields TLC cannot rank: {e:?}"),
+            ),
         };
         let names: Vec<_> = match (x, sorts::of(x)) {
             (CoreVal::Static(c), _) => match c.node() {
@@ -303,9 +317,10 @@ impl<'a> Spec<'a> {
                 Some(false) => Ok(false),
                 Some(true) | None => self.model_fault(x, id),
             },
-            Sort::Symbol | Sort::Dynamic => {
-                unsupported("a set-of-functions membership of a value of varying shape")
-            }
+            Sort::Symbol | Sort::Dynamic => unsupported(
+                DeclineRule::VaryingShape,
+                "a set-of-functions membership of a value of varying shape",
+            ),
             Sort::Bottom | Sort::Bool | Sort::Int | Sort::Str | Sort::Set(_) => self.fail(
                 FaultCause::EvalError,
                 "Attempted to check if a value that is no function is in a set of functions".into(),
@@ -321,8 +336,9 @@ pub(in crate::pipeline::specialize) fn ranked_fields<T>(
 ) -> R<RankedFields<T>> {
     match RankedFields::new(fields) {
         Ok(fields) => Ok(fields),
-        Err(e) => unsupported(format!(
-            "a record product whose fields TLC cannot rank: {e:?}"
-        )),
+        Err(e) => unsupported(
+            DeclineRule::IncomparableOperands,
+            format!("a record product whose fields TLC cannot rank: {e:?}"),
+        ),
     }
 }

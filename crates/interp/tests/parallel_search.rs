@@ -4,6 +4,12 @@
 use warpspec_abi::wire::claim::Dispatch;
 use warpspec_interp::{Limits, Options, Report, Verdict, check};
 
+/// `Toil`, which holds everywhere and filters `2^load` sets by `var` for each parent, so that no
+/// worker finishes a level before another wakes
+fn toil(load: u32, var: &str) -> String {
+    format!(r"Toil == Cardinality({{S \in SUBSET (1..{load}) : Cardinality(S) + {var} >= 0}}) > 0")
+}
+
 fn search(name: &str, body: &str, cfg: &str, workers: u32) -> Report {
     let dir = std::env::temp_dir().join(format!(
         "warpspec_parallel_{name}_{workers}_{}",
@@ -37,13 +43,15 @@ fn counts(r: &Report) -> (u64, u64, u64) {
 fn a_definition_the_search_never_reads_leaves_it_to_every_worker() {
     let spec = |wide: u32, inv: &str| {
         format!(
-            r"EXTENDS Integers
+            r"EXTENDS Integers, FiniteSets
 VARIABLES a, b
+{toil}
 Unread == [n \in Int |-> n + 1]
 Init == a \in 0..{last} /\ b = 0
-Next == b < 3 /\ b' = b + 1 /\ a' = (a + 1) % {wide}
+Next == Toil /\ b < 3 /\ b' = b + 1 /\ a' = (a + 1) % {wide}
 Inv == {inv}",
-            last = wide - 1
+            last = wide - 1,
+            toil = toil(7, "a")
         )
     };
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
@@ -148,13 +156,15 @@ Small == \A S \in SUBSET (0..7) : 7 \in S => x < 40";
 /// A hundred counters to 30 under one temporal property
 fn counters(property: &str) -> String {
     format!(
-        r"EXTENDS Integers
+        r"EXTENDS Integers, FiniteSets
 VARIABLES x, y
+{toil}
 Init == x = 0 /\ y \in 0..99
-Next == x < 30 /\ x' = x + 1 /\ y' = y
+Next == Toil /\ x < 30 /\ x' = x + 1 /\ y' = y
 Spec == Init /\ [][Next]_<<x, y>> /\ WF_<<x, y>>(Next)
 Inv == LET g == [i \in Nat |-> i + x + 50] IN g[2] = x + 52
-Late == {property}"
+Late == {property}",
+        toil = toil(8, "x")
     )
 }
 

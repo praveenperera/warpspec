@@ -114,22 +114,41 @@ Classify every TLC difference before changing code or test expectations:
   `tests/soundness_audit/hostile_text.rs`. Its `BACKENDS` include the Cranelift JIT and a
   cold default check with tier 0 on (`AUTO_COLD`), since tier 0's verdict is final there:
   never turn tier 0 off for it. Per-spec `--cpu-backend rustc` runs in `BACKENDS`, `Run::ALL`,
-  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1` (enabled in
-  nightly and release soundness audits, off by default in PR loops).
+  and differential CLI/check loops are gated behind `WARPSPEC_TEST_RUSTC=1`, off by default.
+  Every job of `.github/workflows/soundness-audit.yml`, which runs nightly and for a release
+  tag, sets it, and `scripts/ci_tests.py validate` fails when a suite that reads the variable
+  has no job there. The release collectors (`cargo xtask release-evidence --run audit-K` and
+  `--run cross-product`, and `cargo xtask audit-shards`) set it too. Set it yourself for any
+  other run that must cover rustc. Go through such a list with `harness::active_backends`,
+  `harness::active_rows` for a table with a backend in each row, or a `BackendList` from
+  `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
+  in a crate's own tests. A unit test of the command that builds a runner takes its engine from
+  `active_rows` of `tests/support/backends.rs`. A test about the `rustc` runner's build, cache
+  or process may run it every time, and needs an entry with its reason in `RUSTC_TESTS` of
+  `xtask/src/arch/rules.rs`. `cargo xtask check-arch` rejects each mistake. A test that only
+  runs `rustc` has a name ending in `_on_rustc`, or is in a module with one, and panics without
+  the variable, so no job lists it as passed when it checked nothing. Run a suite that has one
+  with the variable, or with `-- --skip _on_rustc`, as CI does.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.
 - During a PR, run only the `soundness_audit` modules the change touches, with a filter
-  (`cargo test --test soundness_audit <module>`). Never run the unfiltered suite per PR: it
-  takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
-  unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
+  (`cargo test --test soundness_audit <module> -- --skip _on_rustc`). Never run the unfiltered
+  suite per PR: it takes 40+ minutes and belongs to the release gate. The harness refuses an
+  unfiltered run unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
 - Assert the required verdict, exit code, counts and witness validity, not just "no error".
   Require an exact witness where the supported execution order determines it; accept any
   valid witness for a documented arbitrary tie.
 - Assert typed metadata (such as `CoreProgram.sites` and `GenMeta.sites`) and typed report fields, not
   the presence or absence of prose in notes or messages.
-- Keep every answer and test of the previous release. CI runs `cargo xtask verify kept-answers`
-  and `cargo xtask verify kept-tests` (`xtask/README.md`, "Kept answers and tests"). When one
+- Before merging, run the full batch on the final commit: add the `full-ci` label, then push
+  that commit, or close and reopen the pull request if it is already pushed. Merge when
+  `ci-required` passes and its summary says the full batch ran. Nothing in GitHub enforces
+  this, and a focused plan does not run every test.
+- Keep every answer and test of the previous release (`xtask/README.md`, "Kept answers and
+  tests"). `cargo xtask verify kept-tests check` and `kept-answers history` run on pull requests,
+  nightly and for a release. `cargo xtask verify kept-answers check` runs only nightly and for a
+  release, so run it before merging a change that can lose an answer. When one
   fails, restore the answer or the test. Add an entry only after checking that the tests it
   names cover the same behavior, and never edit a recorded answer to match WarpSpec.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
@@ -159,8 +178,9 @@ Classify every TLC difference before changing code or test expectations:
 - Run `cargo test --locked -p warpspec-gen --lib` on the final commit before tagging or
   publishing by hand. Require the full suite to pass. Repeat the check if the commit
   changes or if the run was skipped, cancelled or incomplete.
-- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/18` for
-  each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
+- Run the full sharded `soundness_audit` with `WARPSPEC_TEST_RUSTC=1` (`scripts/ci_tests.py run
+  soundness_audit K/18` for each shard K, or one run with both that variable and
+  `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse (replacing a documented TLC
   soundness-bug verdict with the sound result is an improvement, not a regression).
@@ -172,7 +192,8 @@ Classify every TLC difference before changing code or test expectations:
   evidence and first excluded release. The panel always gates and ignores no failed row.
 - Run the representation × storage × feature cross-product: packed, interned and sparse
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
-  liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
+  liveness and `--tlc-ints` (`WARPSPEC_TEST_RUSTC=1 cargo test --test cross_product`, whose
+  rustc cells fail without the variable and whose TLC answers
   `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar; never re-bless a documented TLC
   soundness-bug case with TLC's wrong answer).
 - Run differential fuzzing (`cargo xtask fuzz diff` on both the random generator and every

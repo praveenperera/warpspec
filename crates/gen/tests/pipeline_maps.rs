@@ -220,7 +220,7 @@ Next == f' = [f EXCEPT ![{key}] = 1 - @]"
     assert!(matches!(
         declined(&pairs, "", GPU),
         DeclineReason::UnsupportedFeature {
-            rule: Some(DeclineRule::UnsupportedFunctionDomainSort),
+            rule: DeclineRule::UnsupportedFunctionDomainSort,
             why,
         } if why.starts_with("a function on values of sort")
     ));
@@ -241,7 +241,8 @@ V == {v}"
     for held in ["f", "<<x, f>>", "[at |-> f]"] {
         assert_eq!(
             declined(&view(held), "VIEW V\n", CPU),
-            DeclineReason::unsupported("a VIEW of a function whose domain changes"),
+            DeclineRule::ViewOfChangingDomain
+                .with_detail("a VIEW of a function whose domain changes"),
             "{held}"
         );
     }

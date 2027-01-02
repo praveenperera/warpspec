@@ -1,5 +1,6 @@
 //! Operators with effects: prints, asserts and the TLC registers
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_sema::startup::StartupRegister;
@@ -31,7 +32,10 @@ impl<'a> Spec<'a> {
             .any(|f| f.slots.iter().any(|slot| matches!(slot, Bound::Val(_))));
         let read = self.state_read(operand, env)?;
         if !bound && read == StateRead::Hidden {
-            return unsupported("a TLCEval override that can hide a state read from SANY");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a TLCEval override that can hide a state read from SANY",
+            );
         }
         // keep fingerprint mode for VIEW keys (including symmetry and forced
         // entries), but wrap their checks at the site like any other operand
@@ -53,7 +57,10 @@ impl<'a> Spec<'a> {
             || matches!(result, Err(Halt::Fails(Fails::If { .. }))))
             && self.b.sites()[first..].iter().any(wraps)
         {
-            return unsupported("a conditional error inside TLCEval");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a conditional error inside TLCEval",
+            );
         }
         if let Err(Halt::Fails(Fails::Raise(id))) = &result {
             let site = &self.b.sites()[usize::try_from(id.0).expect("site index fits usize")];
@@ -147,7 +154,10 @@ impl<'a> Spec<'a> {
             CoreVal::Static(c) => static_str(c).unwrap_or_else(|| to_tlc_string(&Reader, c)),
             // the message TLC prints is the value, which no check label can hold
             CoreVal::Dynamic(..) => {
-                return unsupported("an Assert whose message is known only at run time");
+                return unsupported(
+                    DeclineRule::EffectPlacement,
+                    "an Assert whose message is known only at run time",
+                );
             }
         };
         // TLC.Assert accepts only Boolean TRUE. A value of another kind raises
@@ -155,7 +165,10 @@ impl<'a> Spec<'a> {
         let ok = if matches!(ok, CoreVal::Dynamic(_, Sort::Dynamic)) && self.has_arena() {
             self.of_kind(ok, Sort::Bool, (FaultCause::AssertFalse, text.clone()), id)
         } else if matches!(ok, CoreVal::Dynamic(_, Sort::Dynamic | Sort::Bottom)) {
-            return unsupported("an Assert condition whose shape varies across states");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "an Assert condition whose shape varies across states",
+            );
         } else if matches!(ok, CoreVal::Dynamic(_, Sort::Bool)) {
             ok
         } else {
@@ -168,11 +181,16 @@ impl<'a> Spec<'a> {
     /// The register a TLCGet or TLCSet key names
     pub(super) fn register(&mut self, key: &CoreVal) -> R<StartupRegister> {
         let CoreVal::Static(k) = key else {
-            return unsupported("a register key known only at run time");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a register key known only at run time",
+            );
         };
         match (static_int(key), static_str(k)) {
             // TLC raises on a negative register, which no statement here models
-            (Some(i), _) if i < 0 => unsupported("a negative TLC register"),
+            (Some(i), _) if i < 0 => {
+                unsupported(DeclineRule::EffectPlacement, "a negative TLC register")
+            }
             (Some(i), _) => Ok(StartupRegister::Index(i64::from(i))),
             // a named register has no compiled slot; under a dynamic guard (such as a short-
             // circuited invariant or a _POSSIBLE tracker after a raising constraint) it traps
@@ -184,7 +202,10 @@ impl<'a> Spec<'a> {
                     why: format!("the named TLC register {name:?}"),
                 },
             ))),
-            (None, None) => unsupported("a register key that is neither an integer nor a string"),
+            (None, None) => unsupported(
+                DeclineRule::EffectPlacement,
+                "a register key that is neither an integer nor a string",
+            ),
         }
     }
 
@@ -279,7 +300,10 @@ impl<'a> Spec<'a> {
             st.mode,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge | Mode::Post
         ) {
-            return unsupported("TLCSet in an invariant, a PROPERTY or the VIEW");
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "TLCSet in an invariant, a PROPERTY or the VIEW",
+            );
         }
         let reg = self.register(&key)?;
         match (&self.regs, &value) {
@@ -295,7 +319,10 @@ impl<'a> Spec<'a> {
                 }
             }
             (Some(_), CoreVal::Dynamic(..)) => {
-                return unsupported("TLCSet in Init of a value known only at run time");
+                return unsupported(
+                    DeclineRule::RuntimeOperand,
+                    "TLCSet in Init of a value known only at run time",
+                );
             }
             // a register read as the search runs is read as an integer, which only holds
             // while every write the search makes is one

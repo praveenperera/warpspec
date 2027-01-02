@@ -45,6 +45,7 @@ mod unread;
 mod verify;
 pub(crate) mod visit;
 
+use crate::pipeline::DeclineRule;
 use visit::{Seen, Visit};
 
 use std::collections::HashMap;
@@ -384,7 +385,7 @@ type Temps = HashMap<TempId, CanonValue>;
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
 
 fn dynamic_init() -> DeclineReason {
-    DeclineReason::unsupported("an Init value known only at run time")
+    DeclineRule::RuntimeOperand.with_detail("an Init value known only at run time")
 }
 
 fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
@@ -396,9 +397,7 @@ fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
 
 fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
     let Node::Bool(b) = value(p, v)?.node() else {
-        return Err(DeclineReason::unsupported(
-            "an Init condition that is no Boolean",
-        ));
+        return Err(DeclineRule::OperandSort.with_detail("an Init condition that is no Boolean"));
     };
     Ok(b)
 }

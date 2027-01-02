@@ -183,6 +183,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         },
         |outcome| match outcome {
             StartupOutcome::Settled(done) => {
+                if let Err(stop) = r.race_policy.admits(tier0::Alone::Startup) {
+                    startup_prints = done.prints.into_values();
+                    return Err(stop);
+                }
                 if let Backend::Gpu { cuda } = r.backend {
                     let found = output.settled_message(&done);
                     startup_prints = done.prints.into_values();
@@ -202,6 +206,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     Ok(plan) => plan,
                     Err(why) => return Ok(report::Completion::declined(why)),
                 };
+                if let Err(barred) = plan.interpreter() {
+                    r.race_policy.admits(tier0::Alone::Compiled(barred))?;
+                }
                 let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
                 output.report_progress(&ready);
                 let depth = plan.options.depth;
@@ -213,19 +220,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     ready.admit_dfid()?;
                 }
                 if let Some(route) = plan.interpreter_route(&ready, output.tlc.is_some()) {
+                    r.race_policy.admits(tier0::Alone::Interpreter)?;
                     race.give_up();
                     output.record_fallback(FallbackKind::Routed(route));
                     return interpret_only(ready, plan.interpreter(), &mut output);
-                }
-                match r.race_policy {
-                    tier0::RacePolicy::Named(tier0::RaceEngine::Tier0) => {
-                        race.give_up();
-                        output.record_fallback(FallbackKind::Routed(Route::Interpreter));
-                        return interpret_only(ready, plan.interpreter(), &mut output);
-                    }
-                    tier0::RacePolicy::FirstWins
-                    | tier0::RacePolicy::Named(tier0::RaceEngine::Compiled)
-                    | tier0::RacePolicy::CompareBoth => {}
                 }
                 let engines = Engines {
                     cache: cache.as_ref(),

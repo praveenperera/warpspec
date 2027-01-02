@@ -29,7 +29,10 @@ const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
 
 /// Every backend, the compiled searches asked for by name first, so a test checks that they
 /// decline before it checks an answer the report may not hold in full
-pub(crate) const EVERY_BACKEND: [&str; 4] = ["jit", "rustc", AUTO_COLD, "interp"];
+pub(crate) const EVERY_BACKEND: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", AUTO_COLD, "interp"],
+    fast: &["jit", AUTO_COLD, "interp"],
+};
 
 /// Why a compiled search asked for by name declines a model whose answer TLC takes from Java
 /// internals, or from the order it explores states in, which the interpreter alone follows
@@ -609,15 +612,18 @@ fn check_membership((name, expr, bfs_exit): (&str, &str, i32)) {
         vec!["--spill".into(), spill_dir.to_string_lossy().into_owned()],
     ]
     .concat();
-    for (label, backend, extra, want) in [
-        ("auto_cold", AUTO_COLD, Vec::new(), bfs_exit),
-        ("interp", "interp", vec!["--no-cache".into()], bfs_exit),
-        ("jit", "jit", Vec::new(), bfs_exit),
-        ("compact", "jit", compact_args(), bfs_exit),
-        ("spill", "jit", spill, bfs_exit),
-        ("rustc", "rustc", Vec::new(), bfs_exit),
-        ("dfid", "jit", dfid_args(), 255),
-    ] {
+    for (label, backend, extra, want) in crate::harness::active_rows(
+        [
+            ("auto_cold", AUTO_COLD, Vec::new(), bfs_exit),
+            ("interp", "interp", vec!["--no-cache".into()], bfs_exit),
+            ("jit", "jit", Vec::new(), bfs_exit),
+            ("compact", "jit", compact_args(), bfs_exit),
+            ("spill", "jit", spill, bfs_exit),
+            ("rustc", "rustc", Vec::new(), bfs_exit),
+            ("dfid", "jit", dfid_args(), 255),
+        ],
+        |row| row.1,
+    ) {
         let (code, v) = check(&p, &f, backend, &extra);
         assert_eq!(code, Some(want), "{name} on {label}: {v}");
         assert_eq!(v["result"], "error", "{name} on {label}: {v}");
@@ -648,21 +654,24 @@ fn membership_error_class_and_unknown_fail_closed_nat_past_cap() {
     ]
     .concat();
     let compact_60k = vec!["--compact".into(), "16384".into()];
-    for (label, backend, extra) in [
-        ("auto_cold", AUTO_COLD, vec!["--no-trace".into()]),
-        ("jit", "jit", vec!["--no-trace".into()]),
-        (
-            "compact",
-            "jit",
-            [compact_60k, vec!["--no-trace".into()]].concat(),
-        ),
-        (
-            "spill",
-            "jit",
-            [spill_nat, vec!["--no-trace".into()]].concat(),
-        ),
-        ("rustc", "rustc", vec!["--no-trace".into()]),
-    ] {
+    for (label, backend, extra) in crate::harness::active_rows(
+        [
+            ("auto_cold", AUTO_COLD, vec!["--no-trace".into()]),
+            ("jit", "jit", vec!["--no-trace".into()]),
+            (
+                "compact",
+                "jit",
+                [compact_60k, vec!["--no-trace".into()]].concat(),
+            ),
+            (
+                "spill",
+                "jit",
+                [spill_nat, vec!["--no-trace".into()]].concat(),
+            ),
+            ("rustc", "rustc", vec!["--no-trace".into()]),
+        ],
+        |row| row.1,
+    ) {
         let (code, v) = check(&p, &f, backend, &extra);
         assert_eq!(code, Some(255), "MemNatPast50k on {label}: {v}");
         assert_eq!(v["result"], "error", "MemNatPast50k on {label}: {v}");
@@ -691,15 +700,18 @@ fn membership_error_class_and_unknown_fail_closed_interned_comparison() {
         ],
     ]
     .concat();
-    for (label, backend, extra) in [
-        ("auto_cold", AUTO_COLD, Vec::new()),
-        ("interp", "interp", vec!["--no-cache".into()]),
-        ("jit", "jit", Vec::new()),
-        ("compact", "jit", compact_args()),
-        ("spill", "jit", spill_lt),
-        ("rustc", "rustc", Vec::new()),
-        ("dfid", "jit", dfid_args()),
-    ] {
+    for (label, backend, extra) in crate::harness::active_rows(
+        [
+            ("auto_cold", AUTO_COLD, Vec::new()),
+            ("interp", "interp", vec!["--no-cache".into()]),
+            ("jit", "jit", Vec::new()),
+            ("compact", "jit", compact_args()),
+            ("spill", "jit", spill_lt),
+            ("rustc", "rustc", Vec::new()),
+            ("dfid", "jit", dfid_args()),
+        ],
+        |row| row.1,
+    ) {
         let (code, v) = check(&p, &f, backend, &extra);
         assert_eq!(code, Some(255), "InternLt on {label}: {v}");
         assert_eq!(v["result"], "error", "InternLt on {label}: {v}");
@@ -733,12 +745,15 @@ fn membership_error_class_and_unknown_fail_closed_interned_loops() {
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, s\nInit == x = 0 /\\ s = << <<>> >>\nTypeOK == s \\in Seq(Seq(Nat))\nId(e) == e\nNext == x < 3 /\\ x' = x + 1 /\\ s' = s /\\ (x = 1 => {expr})\n====\n"
         );
         let (p, f) = write_spec(dir.path(), name, &tla, INTERN_CFG);
-        for (label, backend, extra) in [
-            ("auto_cold", AUTO_COLD, Vec::new()),
-            ("interp", "interp", vec!["--no-cache".into()]),
-            ("jit", "jit", Vec::new()),
-            ("rustc", "rustc", Vec::new()),
-        ] {
+        for (label, backend, extra) in crate::harness::active_rows(
+            [
+                ("auto_cold", AUTO_COLD, Vec::new()),
+                ("interp", "interp", vec!["--no-cache".into()]),
+                ("jit", "jit", Vec::new()),
+                ("rustc", "rustc", Vec::new()),
+            ],
+            |row| row.1,
+        ) {
             let (code, v) = check(&p, &f, backend, &extra);
             assert_eq!(code, Some(want_exit), "{name} on {label}: {v}");
             assert_eq!(v["result"], "error", "{name} on {label}: {v}");
@@ -813,22 +828,25 @@ fn membership_error_class_and_unknown_fail_closed_unknown_past_cap() {
         ],
     ]
     .concat();
-    for (label, backend, extra) in [
-        ("auto_cold", AUTO_COLD, vec!["--no-trace".into()]),
-        ("interp", "interp", vec!["--no-trace".into()]),
-        ("jit", "jit", vec!["--no-trace".into()]),
-        (
-            "compact",
-            "jit",
-            [compact_60k, vec!["--no-trace".into()]].concat(),
-        ),
-        (
-            "spill",
-            "jit",
-            [spill_unk60k, vec!["--no-trace".into()]].concat(),
-        ),
-        ("rustc", "rustc", vec!["--no-trace".into()]),
-    ] {
+    for (label, backend, extra) in crate::harness::active_rows(
+        [
+            ("auto_cold", AUTO_COLD, vec!["--no-trace".into()]),
+            ("interp", "interp", vec!["--no-trace".into()]),
+            ("jit", "jit", vec!["--no-trace".into()]),
+            (
+                "compact",
+                "jit",
+                [compact_60k, vec!["--no-trace".into()]].concat(),
+            ),
+            (
+                "spill",
+                "jit",
+                [spill_unk60k, vec!["--no-trace".into()]].concat(),
+            ),
+            ("rustc", "rustc", vec!["--no-trace".into()]),
+        ],
+        |row| row.1,
+    ) {
         let (code, v) = check(&p, &f, backend, &extra);
         if forced(backend) {
             assert_declined(label, code, &v, NESTED_LAYOUT);

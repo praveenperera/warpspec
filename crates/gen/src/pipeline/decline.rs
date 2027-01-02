@@ -1,9 +1,10 @@
 //! Closed registry of typed pipeline refusal rules
 //!
-//! Every refusal site in analysis, symmetry, and lowering emits a [`DeclineRule`] variant
-//! rather than an ad-hoc free-text string, so tests and downstream tools match typed rules
-//! directly instead of scraping prose. Every variant listed in [`DeclineRule::ALL`] is paired
-//! with a triggering spec and a passing neighbor in `crates/gen/tests/refusal_neighbors.rs`.
+//! Every [`DeclineReason::UnsupportedFeature`] names a [`DeclineRule`] variant beside its text,
+//! so tests and downstream tools match typed rules directly instead of scraping prose. The
+//! other reasons are typed by their own [`DeclineReason`] variant. Every variant listed in
+//! [`DeclineRule::ALL`] is paired with a triggering spec and a passing neighbor in
+//! `crates/gen/tests/refusal_neighbors.rs`.
 
 use std::fmt;
 
@@ -46,6 +47,30 @@ pub enum DeclineRule {
     PrunedInitOutsideLayout,
     /// Lowering encountered incompatible or unrepresentable register or layout forms
     IncompatibleRegisterForm,
+    /// No state the search generates gives a variable a value, or there is no variable
+    ValuelessVariable,
+    /// The VIEW holds a function whose domain changes across states
+    ViewOfChangingDomain,
+    /// A large set of initial states has a filter that needs more than bounded scalar work
+    LargeInitialFilter,
+    /// An operand has values of different shapes where the operation needs one
+    VaryingShape,
+    /// An operand must be known while compiling and is known only at run time
+    RuntimeOperand,
+    /// A set or function TLC may hold unevaluated, used where that changes the answer
+    LazyValue,
+    /// An operand is of a sort the operation does not take, whose TLC error is not compiled
+    OperandSort,
+    /// The operation compares values that TLC may fail to compare or order
+    IncomparableOperands,
+    /// A call, operator argument or Java method has no proven evaluation plan
+    UnprovenOperation,
+    /// An action form is evaluated on the intermediate state of an action composition or a universal action
+    IntermediateState,
+    /// A TLC register, Assert or other effect runs where its order or result is not compiled
+    EffectPlacement,
+    /// An evaluation certainly fails where the compiled model has no matching TLC error
+    CertainFailure,
 }
 
 impl DeclineRule {
@@ -68,6 +93,18 @@ impl DeclineRule {
         Self::InitViewTrap,
         Self::PrunedInitOutsideLayout,
         Self::IncompatibleRegisterForm,
+        Self::ValuelessVariable,
+        Self::ViewOfChangingDomain,
+        Self::LargeInitialFilter,
+        Self::VaryingShape,
+        Self::RuntimeOperand,
+        Self::LazyValue,
+        Self::OperandSort,
+        Self::IncomparableOperands,
+        Self::UnprovenOperation,
+        Self::IntermediateState,
+        Self::EffectPlacement,
+        Self::CertainFailure,
     ];
 
     /// Stable machine-readable identifier for this refusal rule
@@ -90,6 +127,18 @@ impl DeclineRule {
             Self::InitViewTrap => "init-view-trap",
             Self::PrunedInitOutsideLayout => "pruned-init-outside-layout",
             Self::IncompatibleRegisterForm => "incompatible-register-form",
+            Self::ValuelessVariable => "valueless-variable",
+            Self::ViewOfChangingDomain => "view-of-changing-domain",
+            Self::LargeInitialFilter => "large-initial-filter",
+            Self::VaryingShape => "varying-shape",
+            Self::RuntimeOperand => "runtime-operand",
+            Self::LazyValue => "lazy-value",
+            Self::OperandSort => "operand-sort",
+            Self::IncomparableOperands => "incomparable-operands",
+            Self::UnprovenOperation => "unproven-operation",
+            Self::IntermediateState => "intermediate-state",
+            Self::EffectPlacement => "effect-placement",
+            Self::CertainFailure => "certain-failure",
         }
     }
 
@@ -115,13 +164,25 @@ impl DeclineRule {
             Self::InitViewTrap => "initial VIEW evaluation stopped on a trap",
             Self::PrunedInitOutsideLayout => "a pruned initial row outside the model's layout",
             Self::IncompatibleRegisterForm => "incompatible or unrepresentable register form",
+            Self::ValuelessVariable => "a variable no generated state gives a value",
+            Self::ViewOfChangingDomain => "a VIEW of a function whose domain changes",
+            Self::LargeInitialFilter => "a large initial filter the compiler does not run",
+            Self::VaryingShape => "a value whose shape varies across states",
+            Self::RuntimeOperand => "an operand known only at run time",
+            Self::LazyValue => "a lazy set or function whose TLC form matters",
+            Self::OperandSort => "an operand of a sort the operation does not take",
+            Self::IncomparableOperands => "operands TLC may not compare",
+            Self::UnprovenOperation => "an operation without a proven evaluation plan",
+            Self::IntermediateState => "an action form on an intermediate state",
+            Self::EffectPlacement => "an effect the compiler cannot place as TLC does",
+            Self::CertainFailure => "an evaluation that certainly fails",
         }
     }
 
     /// Build a [`DeclineReason`] for this rule using its canonical message
     pub fn into_reason(self) -> DeclineReason {
         DeclineReason::UnsupportedFeature {
-            rule: Some(self),
+            rule: self,
             why: self.message().to_owned(),
         }
     }
@@ -129,7 +190,7 @@ impl DeclineRule {
     /// Build a [`DeclineReason`] for this rule with site-specific detail text
     pub fn with_detail(self, detail: impl Into<String>) -> DeclineReason {
         DeclineReason::UnsupportedFeature {
-            rule: Some(self),
+            rule: self,
             why: detail.into(),
         }
     }

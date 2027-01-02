@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::{AddAssign, ControlFlow};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use warpspec_abi::{
     DecodedPrunedCode, FaultCause, FaultKind, FaultStage, InvFailureKind, RaisedKind, SiteRef,
@@ -21,7 +21,7 @@ use warpspec_abi::{
 };
 use warpspec_cranelift::{CompiledModel, Hosts, StateBuf, TracedModel};
 use warpspec_interp::{
-    Limits, NextCause, Options, PrintPhase, Pruner, Report, Verdict, check as interpret,
+    Limits, NextCause, Options, PrintPhase, Pruner, Report, Stop, Verdict, check as interpret,
 };
 use warpspec_lir::VerifiedModule;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
@@ -402,8 +402,8 @@ impl Model {
         let variables: Vec<String> = self.variables.iter().map(|v| (*v).to_string()).collect();
         let probe = self.probe(&variables);
         probe
-            .walk(dir.path(), whole, STATE_LIMIT, true)
-            .unwrap_or_else(|| panic!("{}: failed to walk reference", self.name))
+            .walk(dir.path(), whole, STATE_LIMIT)
+            .unwrap_or_else(|why| panic!("{}: {why:?}", self.name))
     }
 }
 
@@ -442,16 +442,26 @@ impl DiskSpec {
         options
     }
 
-    /// Walks up to `state_limit` concrete states on the interpreter, returning `None` when the
-    /// spec exceeds the state/time budget or cannot be probed cleanly
-    pub fn try_reference(&self, state_limit: usize, max_generated: u64) -> Option<Reference> {
+    /// Walks the states of the whole check on the interpreter, if it stays within both limits
+    pub fn try_reference(
+        &self,
+        state_limit: usize,
+        max_generated: u64,
+    ) -> Result<Reference, Unwalked> {
+        let options = self.options();
+        let started = Instant::now();
         let limits = Limits {
             max_distinct: Some(state_limit as u64),
-            max_elapsed: Some(Duration::from_secs(2)),
+            max_elapsed: Some(HUNG_AFTER),
             ..Limits::default()
         };
-        let options = self.options();
-        let whole = interpret(&self.spec, &self.cfg, &options, limits).ok()?;
+        let whole = match interpret(&self.spec, &self.cfg, &options, limits) {
+            Ok(whole) => whole,
+            Err(Stop::Limit(_)) if started.elapsed() < HUNG_AFTER => {
+                return Err(Unwalked::Outside(Outside::TooLarge));
+            }
+            Err(stop) => return Err(Unwalked::stopped(&stop, started)),
+        };
         if !matches!(
             whole.verdict,
             Verdict::Passed
@@ -459,15 +469,15 @@ impl DiskSpec {
                 | Verdict::InvariantError { .. }
                 | Verdict::NextError { .. }
         ) {
-            return None;
+            return Err(Unwalked::Outside(Outside::Verdict));
         }
-        if whole.stats.distinct == 0
-            || whole.stats.distinct as usize > state_limit
-            || whole.stats.generated > max_generated
-        {
-            return None;
+        if whole.stats.distinct == 0 {
+            return Err(Unwalked::Outside(Outside::NoStates));
         }
-        let dir = tempfile::tempdir().ok()?;
+        if whole.stats.generated > max_generated {
+            return Err(Unwalked::Outside(Outside::TooLarge));
+        }
+        let dir = tempfile::tempdir().expect("a spec directory");
         let probe = Probe {
             name: &self.name,
             module: &self.module,
@@ -481,7 +491,41 @@ impl DiskSpec {
             extra_cfg: &self.extra_cfg,
             options,
         };
-        probe.walk(dir.path(), whole, state_limit, false)
+        probe.walk(dir.path(), whole, state_limit)
+    }
+}
+
+/// How long one run of the interpreter may take before the walk reports that it hangs
+const HUNG_AFTER: Duration = Duration::from_secs(120);
+
+/// Why there is no reference to compare a spec with
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unwalked {
+    Outside(Outside),
+    /// The probes and the whole check disagree, or a run hung
+    Broken(String),
+}
+
+/// What puts a check outside those the walk follows
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// The check passes a limit of the walk
+    TooLarge,
+    /// The check ends in a way the walk does not model, such as an error in Init
+    Verdict,
+    /// Init has no state
+    NoStates,
+    /// The interpreter stopped without an answer on the check or on a probe of one state
+    Stopped(String),
+}
+
+impl Unwalked {
+    fn stopped(stop: &Stop, started: Instant) -> Self {
+        if started.elapsed() < HUNG_AFTER {
+            Self::Outside(Outside::Stopped(stop.message().into_owned()))
+        } else {
+            Self::Broken(format!("the interpreter ran for over {HUNG_AFTER:?}"))
+        }
     }
 }
 
@@ -500,36 +544,34 @@ struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    fn walk(
-        &self,
-        dir: &Path,
-        whole: Report,
-        state_limit: usize,
-        strict: bool,
-    ) -> Option<Reference> {
-        let init = self.ask(dir, &Ask::Init, strict)?;
+    fn walk(&self, dir: &Path, whole: Report, state_limit: usize) -> Result<Reference, Unwalked> {
+        let init = self.ask(dir, &Ask::Init)?;
         if init.report.verdict != Verdict::Passed {
-            if strict {
-                assert_eq!(init.report.verdict, Verdict::Passed, "{}", self.name);
-            }
-            return None;
+            return Err(Unwalked::Broken(format!(
+                "Init alone gives {:?}",
+                init.report.verdict
+            )));
         }
         let mut queue: VecDeque<Concrete> = init.kept.iter().cloned().collect();
         let mut seen = HashSet::new();
         let mut steps = Vec::new();
         while let Some(state) = queue.pop_front() {
-            let checked = self.checked(dir, &state, strict)?;
+            let checked = self.checked(dir, &state)?;
             if !seen.insert(checked.key.clone()) {
                 continue;
             }
             if steps.len() >= state_limit {
-                if strict {
-                    panic!("{}: too many states", self.name);
-                }
-                return None;
+                return Err(match whole.verdict {
+                    Verdict::Passed => Unwalked::Broken(format!(
+                        "the probes pass the {} states of the whole check",
+                        whole.stats.distinct
+                    )),
+                    // the whole check stopped at its failure, and the probes go on past it
+                    _ => Unwalked::Outside(Outside::TooLarge),
+                });
             }
             let expansion = if checked.check == Check::Holds {
-                let expansion = self.expanded(dir, &state, strict)?;
+                let expansion = self.expanded(dir, &state)?;
                 queue.extend(kept(&expansion.successors).cloned());
                 Some(expansion)
             } else {
@@ -563,56 +605,47 @@ impl Probe<'_> {
                     .filter_map(|s| s.expansion.as_ref())
                     .map(|e| e.successors.len() as u64)
                     .sum::<u64>();
-            if (reference.steps.len() as u64, generated) != (reference.counts.0, reference.counts.1)
-            {
-                if strict {
-                    assert_eq!(
-                        (reference.steps.len() as u64, generated),
-                        (reference.counts.0, reference.counts.1),
-                        "{}: the probes reach the states the whole check does",
-                        self.name
-                    );
-                }
-                return None;
+            let probed = (reference.steps.len() as u64, generated);
+            let whole = (reference.counts.0, reference.counts.1);
+            if probed != whole {
+                return Err(Unwalked::Broken(format!(
+                    "the probes count {probed:?} distinct and generated states, and the whole \
+                     check {whole:?}"
+                )));
             }
         }
-        Some(reference)
+        Ok(reference)
     }
 
-    fn checked(&self, dir: &Path, state: &Concrete, strict: bool) -> Option<Checked> {
-        let told = self.ask(dir, &Ask::Check(state), strict)?;
+    fn checked(&self, dir: &Path, state: &Concrete) -> Result<Checked, Unwalked> {
+        let told = self.ask(dir, &Ask::Check(state))?;
         let check = match told.report.verdict {
             Verdict::Passed => Check::Holds,
             Verdict::Violated { invariant } => Check::Violated(invariant),
             Verdict::InvariantError { invariant, .. } => Check::Raised(invariant),
             other => {
-                if strict {
-                    panic!("{}: checking {state:?} gives {other:?}", self.name);
-                }
-                return None;
+                return Err(Unwalked::Broken(format!(
+                    "checking {state:?} gives {other:?}"
+                )));
             }
         };
-        Some(Checked {
+        Ok(Checked {
             check,
             key: told.key.unwrap_or_else(|| format!("{:?}", state.0)),
             prints: told.prints,
         })
     }
 
-    fn expanded(&self, dir: &Path, state: &Concrete, strict: bool) -> Option<Expansion> {
-        let told = self.ask(dir, &Ask::Successors(state), strict)?;
+    fn expanded(&self, dir: &Path, state: &Concrete) -> Result<Expansion, Unwalked> {
+        let told = self.ask(dir, &Ask::Successors(state))?;
+        let broken = |why: &str| Unwalked::Broken(format!("expanding {state:?}: {why}"));
         // the probe's own initial state passes the CONSTRAINTs first, under the same tag
-        let Some((from, generated)) = told.generated.split_first() else {
-            if strict {
-                panic!("{}: the probe's own state missing", self.name);
-            }
-            return None;
-        };
+        let (from, generated) = told
+            .generated
+            .split_first()
+            .ok_or_else(|| broken("the probe's own state is missing"))?;
         if from != state {
-            if strict {
-                assert_eq!(from, state, "{}: the probe starts elsewhere", self.name);
-            }
-            return None;
+            return Err(broken(&format!("the probe starts at {from:?}")));
         }
         let mut kept = told.kept.into_iter().peekable();
         let mut successors: Vec<Successor> = Vec::with_capacity(generated.len());
@@ -623,7 +656,7 @@ impl Probe<'_> {
                 Some(_) => Fate::Kept,
                 // an error in a constraint ends the expansion on the successor it met
                 None if last && constraint_raised(&told.report.verdict) => break,
-                None => Fate::Rejected(self.checked(dir, state, strict)?.check),
+                None => Fate::Rejected(self.checked(dir, state)?.check),
             };
             rejected_failing = matches!(&fate, Fate::Rejected(check) if *check != Check::Holds);
             successors.push(Successor {
@@ -636,34 +669,23 @@ impl Probe<'_> {
         }
         if rejected_failing {
             if !told.prints.is_empty() {
-                if strict {
-                    assert!(told.prints.is_empty(), "{}: prints past its end", self.name);
-                }
-                return None;
+                return Err(broken("the probe prints past a rejected state"));
             }
-            return Some(Expansion {
+            return Ok(Expansion {
                 successors,
                 ending: Ending::RejectedFailing,
                 prints: Vec::new(),
             });
         }
         if kept.next().is_some() {
-            if strict {
-                panic!("{}: kept but not generated", self.name);
-            }
-            return None;
+            return Err(broken("the probe keeps a state it did not generate"));
         }
         let ending = match told.report.verdict {
             Verdict::Passed => Ending::Complete,
             Verdict::NextError { action, cause, .. } => Ending::Raised(Fault::of(action, cause)),
-            other => {
-                if strict {
-                    panic!("{}: expanding {state:?} gives {other:?}", self.name);
-                }
-                return None;
-            }
+            other => return Err(broken(&format!("{other:?}"))),
         };
-        Some(Expansion {
+        Ok(Expansion {
             successors,
             ending,
             prints: told.prints,
@@ -671,7 +693,7 @@ impl Probe<'_> {
     }
 
     /// Runs one probe module on the interpreter
-    fn ask(&self, dir: &Path, ask: &Ask<'_>, strict: bool) -> Option<Told> {
+    fn ask(&self, dir: &Path, ask: &Ask<'_>) -> Result<Told, Unwalked> {
         let say = |tag: &str| {
             let each = self.variables.iter().enumerate();
             each.map(|(i, v)| format!("PrintT(<<\"{tag}\", {i}, {v}>>)"))
@@ -740,23 +762,13 @@ impl Probe<'_> {
         let (spec, cfg_path) = (dir.join("Probe.tla"), dir.join("Probe.cfg"));
         std::fs::write(&spec, &module).expect("write the probe");
         std::fs::write(&cfg_path, &cfg).expect("write the probe's cfg");
-        let limits = if strict {
-            Limits::default()
-        } else {
-            Limits {
-                max_elapsed: Some(Duration::from_secs(2)),
-                ..Limits::default()
-            }
+        let started = Instant::now();
+        let limits = Limits {
+            max_elapsed: Some(HUNG_AFTER),
+            ..Limits::default()
         };
-        let report = match interpret(&spec, &cfg_path, &self.options, limits) {
-            Ok(report) => report,
-            Err(stop) => {
-                if strict {
-                    panic!("{}: {stop:?}\n{module}\n{cfg}", self.name);
-                }
-                return None;
-            }
-        };
+        let report = interpret(&spec, &cfg_path, &self.options, limits)
+            .map_err(|stop| Unwalked::stopped(&stop, started))?;
 
         let mut told = Told {
             generated: Vec::new(),
@@ -785,7 +797,7 @@ impl Probe<'_> {
                 None => told.prints.push(entry.values.clone()),
             }
         }
-        Some(told)
+        Ok(told)
     }
 }
 

@@ -29,6 +29,7 @@ on:
       - specs/bench/**
       - xtask/src/bench/**
       - .github/workflows/cli-benchmark.yml
+      - scripts/bench_baseline.sh
   workflow_dispatch:
 
 concurrency:
@@ -69,20 +70,42 @@ jobs:
           cargo build --locked --release --bin warpspec
           cargo build --locked --manifest-path xtask/Cargo.toml
 
-      - name: Build the pull request merge base
+      # cli-benchmark-baseline.yml fills this cache from master; this job only reads it
+      - name: Identify the merge base build
         if: github.event_name == 'pull_request'
+        id: base
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          base=$(git merge-base "$BASE_SHA" HEAD)
-          echo "Benchmark baseline $base"
-          mkdir "$RUNNER_TEMP/merge-base"
-          git archive "$base" | tar -x -C "$RUNNER_TEMP/merge-base"
-          cd "$RUNNER_TEMP/merge-base"
-          cargo build --locked --release --bin warpspec
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "warpspec") | .version')
-          digest=$(sha256sum target/release/warpspec | cut -d' ' -f1)
-          echo "BASELINE_TAG=v$version" >> "$GITHUB_ENV"
+          commit=$(git merge-base "$BASE_SHA" HEAD)
+          echo "Benchmark baseline $commit"
+          scripts/bench_baseline.sh identity "$commit" > "$RUNNER_TEMP/base-identity"
+          cat "$RUNNER_TEMP/base-identity"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "key=$(sha256sum "$RUNNER_TEMP/base-identity" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        if: github.event_name == 'pull_request'
+        id: cached
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: cli-benchmark-baseline-${{ steps.base.outputs.key }}
+
+      - name: Build the merge base
+        if: github.event_name == 'pull_request' && steps.cached.outputs.cache-hit != 'true'
+        env:
+          COMMIT: ${{ steps.base.outputs.commit }}
+        run: scripts/bench_baseline.sh build "$COMMIT" "$RUNNER_TEMP/baseline"
+
+      # the candidate was built under the same settings, which `identity` reads from this job
+      - name: Check the merge base binary
+        if: github.event_name == 'pull_request'
+        env:
+          COMMIT: ${{ steps.base.outputs.commit }}
+        run: |
+          scripts/bench_baseline.sh verify "$COMMIT" "$RUNNER_TEMP/baseline"
+          echo "BASELINE_TAG=v$(cat "$RUNNER_TEMP/baseline/version")" >> "$GITHUB_ENV"
+          digest=$(sha256sum "$RUNNER_TEMP/baseline/warpspec" | cut -d' ' -f1)
           echo "BASELINE_SHA256=$digest" >> "$GITHUB_ENV"
 
       - name: Download v0.4.0
@@ -100,7 +123,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- bench cli \
-            --baseline "$RUNNER_TEMP/merge-base/target/release/warpspec" \
+            --baseline "$RUNNER_TEMP/baseline/warpspec" \
             --baseline-tag "$BASELINE_TAG" --baseline-sha256 "$BASELINE_SHA256" \
             --quick --threads 1,4 --confirm-rounds 3 --timeout 60 --idle-wait 600 --gate
 

@@ -1,5 +1,6 @@
 //! How a walked path ends: with a value, in a TLC error, or declined
 
+use crate::pipeline::DeclineRule;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::ResourceStop;
 use warpspec_value::canon::{AdmissionError, Decline as ValueDecline};
@@ -158,8 +159,8 @@ pub(super) fn too_large<T>(what: &'static str, size: Option<usize>, expr: Option
 }
 
 /// A construct this pass does not compile
-pub(super) fn unsupported<T>(why: impl Into<String>) -> R<T> {
-    Err(Halt::from(DeclineReason::unsupported(why)))
+pub(super) fn unsupported<T>(rule: DeclineRule, why: impl Into<String>) -> R<T> {
+    Err(Halt::from(rule.with_detail(why)))
 }
 
 /// A startup value that did not admit as canonical, named by `slot`

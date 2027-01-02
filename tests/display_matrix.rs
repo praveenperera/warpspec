@@ -5,6 +5,7 @@ mod harness;
 use harness::{AUTO_COLD, repo, stdout, warpspec};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::Path,
     process::{Command, Output},
@@ -341,7 +342,7 @@ fn interval_and_enumeration_matrix() {
     ];
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let mut answers = [0; 4];
+    let mut answers: BTreeMap<&str, usize> = BTreeMap::new();
     for (step, expr, init, x, values) in cases {
         let (inv, y) = match step {
             SetChange => ("x = {}", "y"),
@@ -439,7 +440,7 @@ fn interval_and_enumeration_matrix() {
                     ),
                     "{body}"
                 );
-                for (i, backend) in BACKENDS.into_iter().enumerate() {
+                for backend in BACKENDS {
                     let out = check(dir, backend, &["--json"]);
                     if effects && matches!(backend, "jit" | "rustc") {
                         let why = match step {
@@ -485,12 +486,21 @@ fn interval_and_enumeration_matrix() {
                         assert_eq!(raw["vars"], json!({"x":values[j],"y":ys[j]}));
                         assert_eq!(raw["tla"], json!({"x":x[j],"y":ys[j].to_string()}));
                     }
-                    answers[i] += 1;
+                    *answers.entry(backend).or_default() += 1;
                 }
             }
         }
     }
-    assert_eq!(answers, [92, 92, 46, 46]);
+    let want = BACKENDS.into_iter().map(|backend| {
+        // a compiled backend answers only the cases without effects
+        let answered = if matches!(backend, "jit" | "rustc") {
+            46
+        } else {
+            92
+        };
+        (backend, answered)
+    });
+    assert_eq!(answers, want.collect());
 }
 
 #[test]

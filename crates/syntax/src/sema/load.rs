@@ -24,7 +24,7 @@ use crate::snapshot::{FileText, Probe, ReadError, Snapshot};
 use crate::{Library, SearchDir, ast, parser};
 use context::{Next, bind_if_not_bound};
 use extract::extract_module;
-use standard::parse_standard;
+use standard::{parse_library, parse_standard};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -357,7 +357,7 @@ impl Spec<'_> {
                 Rc::from(src),
                 ModuleOrigin::Standard,
             ),
-            Found::Library(text) => (parse(&text), text, ModuleOrigin::Library),
+            Found::Library(text) => (parse_library(&text), text, ModuleOrigin::Library),
             Found::Extracted { text, path } => (parse(&text), text, ModuleOrigin::RootFile(path)),
         };
         let path = origin.path().map(Path::to_path_buf);

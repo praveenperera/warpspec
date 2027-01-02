@@ -1,6 +1,7 @@
 //! Select the whole successor slot before any walk emits code. Only a packed
 //! product can consume a factored guard. A witness has no emission plan
 
+use crate::pipeline::DeclineRule;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -96,7 +97,8 @@ pub(crate) struct UnpackedGuard;
 
 impl From<UnpackedGuard> for super::DeclineReason {
     fn from(_: UnpackedGuard) -> Self {
-        Self::unsupported("a universal guard product without a packed successor")
+        DeclineRule::IncompatibleRegisterForm
+            .with_detail("a universal guard product without a packed successor")
     }
 }
 

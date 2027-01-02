@@ -343,6 +343,80 @@ pub(super) fn path_pairs(toks: &[Tok], a: &str, b: &str) -> Vec<usize> {
     lines
 }
 
+/// A name a `use` brings in
+pub(super) struct UseLeaf {
+    /// The path as written, ending in `*` for a glob
+    pub(super) path: Vec<String>,
+    pub(super) renamed: bool,
+    pub(super) line: usize,
+}
+
+/// Every name the `use` declarations among `toks` bring in, those in a function body included
+pub(super) fn use_leaves(toks: &[Tok]) -> Vec<UseLeaf> {
+    let mut leaves = Vec::new();
+    for i in 0..toks.len() {
+        if let Some(("use", line)) = ident_at(toks, i) {
+            use_tree(toks, i + 1, line, &mut Vec::new(), &mut leaves);
+        }
+    }
+    leaves
+}
+
+/// Reads the use tree at `toks[i..]` under `prefix`, and returns the index after it
+fn use_tree(
+    toks: &[Tok],
+    mut i: usize,
+    mut line: usize,
+    prefix: &mut Vec<String>,
+    leaves: &mut Vec<UseLeaf>,
+) -> usize {
+    let outer = prefix.len();
+    if path_sep_at(toks, i) {
+        i += 2;
+    }
+    while let Some((name, at)) = ident_at(toks, i) {
+        line = at;
+        prefix.push(name.to_owned());
+        i += 1;
+        if !path_sep_at(toks, i) {
+            break;
+        }
+        i += 2;
+    }
+    match toks.get(i) {
+        Some(Tok::Open(Delimiter::Brace)) => {
+            i += 1;
+            while !matches!(toks.get(i), None | Some(Tok::Close)) {
+                let next = use_tree(toks, i, line, prefix, leaves);
+                // past the comma, or past a token no use tree has
+                i = next.max(i) + usize::from(!matches!(toks.get(next), Some(Tok::Close)));
+            }
+            i += 1;
+        }
+        Some(Tok::Punct('*', _)) => {
+            prefix.push("*".to_owned());
+            leaves.push(UseLeaf {
+                path: prefix.clone(),
+                renamed: false,
+                line,
+            });
+            i += 1;
+        }
+        _ if prefix.len() > outer => {
+            let renamed = ident_at(toks, i).is_some_and(|(s, _)| s == "as");
+            leaves.push(UseLeaf {
+                path: prefix.clone(),
+                renamed,
+                line,
+            });
+            i += if renamed { 2 } else { 0 };
+        }
+        _ => {}
+    }
+    prefix.truncate(outer);
+    i
+}
+
 /// The text of a string, byte string or C string literal, without the NUL a C API
 /// lookup appends
 pub(super) fn literal_text(lit: &str) -> Option<String> {

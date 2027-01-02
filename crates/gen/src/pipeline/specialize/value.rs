@@ -21,6 +21,7 @@ mod names;
 mod quantify;
 mod update;
 
+use crate::pipeline::DeclineRule;
 use names::Entered;
 use warpspec_abi::FaultCause;
 use warpspec_sema::builtin::Replay;
@@ -143,7 +144,10 @@ impl<'a> Spec<'a> {
             )
             && !self.enumerates_distinct(st, e, env)
         {
-            return unsupported("a lazy set that may repeat members inside an assignment value");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a lazy set that may repeat members inside an assignment value",
+            );
         }
         match Entered::of(e, st) {
             Some(entered) => self.entered_value(entered, e, env, st, d),
@@ -195,7 +199,9 @@ impl<'a> Spec<'a> {
             ExprKind::Lit(literal) => self.literal(literal),
             ExprKind::Const(c) => self.constant(*c),
             ExprKind::EvalError(msg) => self.fail(FaultCause::EvalError, msg.to_string(), id),
-            ExprKind::Unsupported(why) => unsupported(why.to_string()),
+            ExprKind::Unsupported(why) => {
+                unsupported(DeclineRule::UnsupportedSyntax, why.to_string())
+            }
             ExprKind::Var(v) => self.read_var(*v, st, e),
             ExprKind::Primed(v) => self.read_primed(*v, st, e),
             ExprKind::And(xs) => self.junction(true, xs, env, st),
@@ -226,7 +232,10 @@ impl<'a> Spec<'a> {
             ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
             | ExprKind::Compose(..)
-            | ExprKind::Temporal(..) => unsupported("an action-level or temporal form as a value"),
+            | ExprKind::Temporal(..) => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "an action-level or temporal form as a value",
+            ),
         };
         self.demanded(made?.into(), d, id)
     }
@@ -313,7 +322,10 @@ impl<'a> Spec<'a> {
         match self.input.startup.cfg.get(c.index()) {
             Some(Ok(v)) => Ok(CoreVal::Static(v.clone())),
             Some(Err(err)) => Err(admission(self.input.program.const_name(c).into(), err)),
-            None => unsupported("a constant startup did not compute"),
+            None => unsupported(
+                DeclineRule::RuntimeOperand,
+                "a constant startup did not compute",
+            ),
         }
     }
 

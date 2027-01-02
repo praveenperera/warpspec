@@ -36,6 +36,7 @@ mod sets;
 mod unary;
 mod varying;
 
+use crate::pipeline::DeclineRule;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -234,8 +235,8 @@ impl Lowering<'_> {
     }
 
     /// Declines a construct the walk cannot lower
-    pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
-        Err(Stop::Decline(DeclineReason::unsupported(why)))
+    pub fn no<T>(&self, rule: DeclineRule, why: impl Into<String>) -> LR<T> {
+        Err(Stop::Decline(rule.with_detail(why)))
     }
 
     /// Declines an effect the walk cannot do as TLC does
@@ -697,7 +698,10 @@ impl<'m> Ctx<'m> {
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
                 Some(x) => Ok(x),
-                None => self.l.no(format!("the constant {c} in its use's form")),
+                None => self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    format!("the constant {c} in its use's form"),
+                ),
             },
         }
     }
@@ -729,12 +733,16 @@ impl<'m> Ctx<'m> {
                 let (Some(f), Some(r)) =
                     (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
                 else {
-                    return self.l.no("a read of an unknown variable");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a read of an unknown variable",
+                    );
                 };
                 if r != rep {
-                    return self
-                        .l
-                        .no("a variable read in another form than its layout's");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a variable read in another form than its layout's",
+                    );
                 }
                 self.l.codecs.read(b, state, (x, None), (f, r), u)
             }

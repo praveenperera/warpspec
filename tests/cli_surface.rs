@@ -72,13 +72,16 @@ fn backend_selection() {
     assert_eq!(default_run["stats"]["generated"], 4);
     assert_eq!(default_run["stats"]["distinct"], 3);
 
-    for (requested, actual) in [
-        ("auto", "auto"),
-        ("jit", "jit"),
-        ("cranelift", "jit"),
-        ("rustc", "rustc"),
-        ("interp", "interp"),
-    ] {
+    for (requested, actual) in crate::harness::active_rows(
+        [
+            ("auto", "auto"),
+            ("jit", "jit"),
+            ("cranelift", "jit"),
+            ("rustc", "rustc"),
+            ("interp", "interp"),
+        ],
+        |row| row.0,
+    ) {
         let r = run(check(&dir).args(["--cpu", "--cpu-backend", requested]), 0);
         assert_eq!(r["result"], "ok");
         assert_answered_by(&r, actual);
@@ -690,16 +693,19 @@ fn backend_environment_and_precedence() {
     assert_eq!(r["error"]["kind"], "usage");
     assert!(r["error"]["message"].as_str().unwrap().contains(key));
 
-    for (value, actual) in [
-        ("", "auto"),
-        ("   ", "auto"),
-        ("auto", "auto"),
-        ("cranelift", "jit"),
-        ("rust", "rustc"),
-        (" Tier0 ", "interp"),
-        ("INTERPRETER", "interp"),
-        ("interp", "interp"),
-    ] {
+    for (value, actual) in crate::harness::active_rows(
+        [
+            ("", "auto"),
+            ("   ", "auto"),
+            ("auto", "auto"),
+            ("cranelift", "jit"),
+            ("rust", "rustc"),
+            (" Tier0 ", "interp"),
+            ("INTERPRETER", "interp"),
+            ("interp", "interp"),
+        ],
+        |row| row.1,
+    ) {
         let r = run(check(&dir).arg("--cpu").env(key, value), 0);
         assert_answered_by(&r, actual);
         assert_eq!(r["stats"]["distinct"], 3);

@@ -16,6 +16,7 @@ mod injective;
 mod sequence;
 mod union;
 
+use crate::pipeline::DeclineRule;
 use sequence::is_sequence;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
@@ -48,7 +49,7 @@ fn unplanned(b: BuiltinId, id: Option<ExprId>) -> Halt {
     Halt::Decline(Decline::path_at(
         TrapReason::UnsupportedBuiltin,
         id,
-        DeclineReason::unsupported(unplanned_builtin(b)),
+        DeclineRule::UnprovenOperation.with_detail(unplanned_builtin(b)),
     ))
 }
 
@@ -220,6 +221,7 @@ impl<'a> Spec<'a> {
                 v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
                     if self.most(&v).is_none_or(|n| n >= 31) {
                         return unsupported(
+                            DeclineRule::LoweringCapacityLimit,
                             "a powerset whose size may exceed a signed 32-bit count",
                         );
                     }
@@ -227,7 +229,9 @@ impl<'a> Spec<'a> {
                     self.produce(SetSource::Power(v), sort, id)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
-                CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
+                CoreVal::Dynamic(..) => {
+                    unsupported(DeclineRule::OperandSort, "SUBSET of a non-set")
+                }
             },
             B::BigUnion => self
                 .big_union(arg(0), &args[0], env, st, id)
@@ -238,25 +242,35 @@ impl<'a> Spec<'a> {
                     let n = ops::cardinality(self.tree, &s);
                     let n = self.op(n, id)?;
                     let Ok(n) = i32::try_from(n) else {
-                        return unsupported("a cardinality past 32 bits");
+                        return unsupported(
+                            DeclineRule::LoweringCapacityLimit,
+                            "a cardinality past 32 bits",
+                        );
                     };
                     Ok(CoreVal::Static(self.tree.int(n)))
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
-                CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
+                CoreVal::Dynamic(..) => unsupported(
+                    DeclineRule::OperandSort,
+                    "Cardinality of a value whose sort is no set",
+                ),
             },
             B::IsFiniteSet => match arg(0) {
                 CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
                 CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
-                CoreVal::Static(_) | CoreVal::Dynamic(..) => {
-                    unsupported("IsFiniteSet of a value that is no listed set")
-                }
+                CoreVal::Static(_) | CoreVal::Dynamic(..) => unsupported(
+                    DeclineRule::LazyValue,
+                    "IsFiniteSet of a value that is no listed set",
+                ),
             },
             B::Len => {
                 let v = arg(0);
                 if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
                 {
-                    return unsupported("Len of a value whose sort is no sequence");
+                    return unsupported(
+                        DeclineRule::OperandSort,
+                        "Len of a value whose sort is no sequence",
+                    );
                 }
                 self.length(&v, id)
             }
@@ -340,7 +354,11 @@ impl<'a> Spec<'a> {
                 || matches!(sort, Sort::Function { dom, .. }
                     if matches!(*dom, Sort::Str | Sort::Symbol | Sort::Dynamic))
             {
-                return unsupported_builtin("AreConnectedIn needs a known graph record", id);
+                return unsupported_builtin(
+                    DeclineRule::RuntimeOperand,
+                    "AreConnectedIn needs a known graph record",
+                    id,
+                );
             }
             return self.fail(FaultCause::ModuleError, invalid.into(), id);
         }
@@ -355,12 +373,20 @@ impl<'a> Spec<'a> {
                 .iter()
                 .all(|row| matches!(row.get(name), Some(Sort::Set(_))))
             {
-                return unsupported_builtin("AreConnectedIn needs two known set fields", id);
+                return unsupported_builtin(
+                    DeclineRule::RuntimeOperand,
+                    "AreConnectedIn needs two known set fields",
+                    id,
+                );
             }
             let key = CoreVal::Static(self.op(self.tree.str(self.ranked_name(name)?), id)?);
             let value = self.apply(graph.clone(), key, id)?;
             if !matches!(sorts::of(&value), Sort::Set(_)) {
-                return unsupported_builtin("AreConnectedIn needs a known set element sort", id);
+                return unsupported_builtin(
+                    DeclineRule::RuntimeOperand,
+                    "AreConnectedIn needs a known set element sort",
+                    id,
+                );
             }
             Ok(value)
         };
@@ -368,7 +394,11 @@ impl<'a> Spec<'a> {
         let edges = field("edge")?;
         let node = sorts::elem(&sorts::of(&nodes));
         if !comparison_is_total(&node, self.types) {
-            return unsupported_builtin("AreConnectedIn may fail to normalize graph nodes", id);
+            return unsupported_builtin(
+                DeclineRule::IncomparableOperands,
+                "AreConnectedIn may fail to normalize graph nodes",
+                id,
+            );
         }
         let present = self.contains(start.clone(), nodes.clone(), id)?;
         let both = self.short(true, present, |s| {
@@ -383,6 +413,7 @@ impl<'a> Spec<'a> {
                 let edge = sorts::elem(&sorts::of(&edges));
                 if !comparison_is_total(&edge, s.types) {
                     return unsupported_builtin(
+                        DeclineRule::IncomparableOperands,
                         "AreConnectedIn may fail to normalize graph edges",
                         id,
                     );
@@ -403,6 +434,7 @@ impl<'a> Spec<'a> {
                     .any(|end| !comparison_is_total(&sorts::join(&node, end), s.types))
                 {
                     return unsupported_builtin(
+                        DeclineRule::IncomparableOperands,
                         "AreConnectedIn may compare incompatible edge endpoints",
                         id,
                     );
@@ -560,7 +592,10 @@ impl<'a> Spec<'a> {
             BagCheck::Set => (matches!(sort, Sort::Set(_)), "a finite set"),
             BagCheck::Function => (sort.is_function(), "a function with a finite domain"),
             BagCheck::Image | BagCheck::Difference | BagCheck::Subset | BagCheck::Union => {
-                return unsupported("a Bags operator without a proven operand plan");
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "a Bags operator without a proven operand plan",
+                );
             }
         };
         if sort == Sort::Dynamic && matches!(given, CoreVal::Dynamic(..)) {
@@ -576,7 +611,10 @@ impl<'a> Spec<'a> {
             return self.value(body, env, st);
         }
         if matches!(sort, Sort::Bottom | Sort::Dynamic) {
-            return unsupported("a Bags operator on a value whose shape varies across states");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a Bags operator on a value whose shape varies across states",
+            );
         }
         self.fail(
             FaultCause::ModuleError,
@@ -594,7 +632,10 @@ impl<'a> Spec<'a> {
         f: impl FnOnce(&Self, &[CanonValue]) -> Result<CanonValue, OpError>,
     ) -> R<CoreVal> {
         let Some(cs) = all_static(vals) else {
-            return unsupported(format!("{what} of values known only at run time"));
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                format!("{what} of values known only at run time"),
+            );
         };
         let r = f(self, &cs);
         self.op(r, id).map(CoreVal::Static)
@@ -690,11 +731,11 @@ fn comparison_is_total(sort: &Sort, types: ModelTypes) -> bool {
     comparable(sort, sort, types) && !(types.typed() && sorts::contains(sort, &Sort::Symbol))
 }
 
-fn unsupported_builtin<T>(why: &str, id: Option<ExprId>) -> R<T> {
+fn unsupported_builtin<T>(rule: DeclineRule, why: &str, id: Option<ExprId>) -> R<T> {
     Err(Halt::Decline(Decline::path_at(
         TrapReason::UnsupportedBuiltin,
         id,
-        DeclineReason::unsupported(why),
+        rule.with_detail(why),
     )))
 }
 

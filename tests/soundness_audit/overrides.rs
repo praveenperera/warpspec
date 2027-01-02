@@ -120,7 +120,7 @@ Inv == /\ IsPrefix(x,x)
         } else {
             &[AUTO_COLD, "interp", "jit", "rustc"]
         };
-        for &backend in backends {
+        for backend in crate::harness::active_backends(backends) {
             for (at, (code, report)) in check_modes(&spec, CFG, &[], backend) {
                 let context = format!("{call} on {at}: {report}");
                 assert_eq!(code, Some(75), "{context}");

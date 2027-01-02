@@ -45,12 +45,16 @@
 # the runner's newer one. Windows links the MSVC runtime statically, so the binaries need no
 # Visual C++ redistributable.
 #
-# Pull requests that touch the release files, the npm packages or the CLI build and check the
-# archives, then pack and install the npm packages and run warpspec through them, and install
-# warpspec from the packaged crates, without uploading or publishing anything.
+# Every push to master, and a pull request that touches the release files, the npm packages or
+# the manifests, builds and checks the archives, then packs and installs the npm packages and
+# runs warpspec through them, and installs warpspec from the packaged crates, without uploading
+# or publishing anything. A pull request that changes only src, crates or tests does not: the
+# push to master that follows it is the first to check those, always before a tag.
 #
 # Tag pushes also run all 18 soundness_audit shards (.github/workflows/soundness-audit.yml)
-# beside the archive builds and gate publishing the GitHub release, npm and crates.io on them.
+# beside the archive builds, and check that every answer and test of the previous release is
+# kept (.github/workflows/kept-answers.yml, kept-answers-history and kept-tests). Publishing the
+# GitHub release, npm and crates.io needs the success of each.
 # Both publication paths require release-record.json on the draft or published release.
 # See docs/releasing.md for the handoff after archive upload.
 
@@ -67,29 +71,46 @@ concurrency:
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
-  merge_group:
   pull_request:
     branches:
       - master
     paths:
       - .github/workflows/release.yml
       - .github/workflows/soundness-audit.yml
+      - .github/workflows/kept-answers.yml
+      - .cargo/config.toml
       - .gitattributes
+      - LICENSE
+      - THIRD_PARTY_LICENSES.md
       - scripts/install.sh
       - scripts/install.ps1
       - npm/**
       - build.rs
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
+      - xtask/src/verify/kept_answers.rs
+      - xtask/src/verify/kept_answers/**
+      - xtask/src/verify/kept_tests.rs
+      - xtask/src/verify/kept_tests/**
       - xtask/src/verify/release_record.rs
       - xtask/src/verify/release_record/**
+      # the models the archives and the packaged install check
+      - skills/warpspec/examples/Lock.*
+      - specs/regress/MapBagArith.*
+      - tests/specs/Jugs.*
       - results/examples-revision.txt
       - scripts/verify_release_runs.py
       - scripts/ci_tests.py
       - Cargo.toml
       - Cargo.lock
+      - crates/*/Cargo.toml
+      - crates/host/Cargo.lock
+      - xtask/Cargo.toml
+      - xtask/Cargo.lock
   workflow_dispatch:
     inputs:
       tag:
@@ -343,7 +364,8 @@ jobs:
   upload-assets:
     name: upload-assets (${{ matrix.target }})
     needs: [check-versions, create-release]
-    # runs on pull requests too, where create-release is skipped; a manual run only publishes npm
+    # runs on pull requests and master too, where create-release is skipped and nothing is
+    # uploaded; a manual run only publishes npm
     if: >-
       !failure() && !cancelled() && github.event_name != 'workflow_dispatch'
       && needs.check-versions.result == 'success' && needs.check-versions.outputs.tested-sha != ''
@@ -580,14 +602,64 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     uses: ./.github/workflows/soundness-audit.yml
 
+  # every model of results/kept-answers against TLC's answer and the previous release's
+  kept-answers:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    uses: ./.github/workflows/kept-answers.yml
+    with:
+      scope: full
+
+  # the rows at each commit that changed them. The previous release had none to compare with
+  kept-answers-history:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Check that no recorded answer changed without an entry
+        run: |
+          cargo build --locked --profile ci-test --manifest-path xtask/Cargo.toml
+          bases=$(git rev-list --first-parent HEAD -- results/kept-answers)
+          test -n "$bases"
+          for base in $bases; do
+            xtask/target/ci-test/xtask verify kept-answers history --base "$base"
+          done
+
+  kept-tests:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Check that every test of the previous release is kept
+        run: cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml -- verify kept-tests check --release
+
   release-record:
-    needs: [check-versions, upload-assets, attach-linux, upload-install-script, soundness-audit]
+    needs: [check-versions, upload-assets, attach-linux, upload-install-script, soundness-audit,
+            kept-answers, kept-answers-history, kept-tests]
     if: >-
       !cancelled() && needs.check-versions.result == 'success'
       && needs.check-versions.outputs.tested-sha != ''
       && (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'push' && needs.attach-linux.result == 'success' && needs.upload-assets.result == 'success'
-           && needs.upload-install-script.result == 'success' && needs.soundness-audit.result == 'success'))
+           && needs.upload-install-script.result == 'success' && needs.soundness-audit.result == 'success'
+           && needs.kept-answers.result == 'success' && needs.kept-answers-history.result == 'success'
+           && needs.kept-tests.result == 'success'))
     runs-on: ubuntu-24.04
     permissions:
       # GitHub restricts draft release assets to users with push access
@@ -729,12 +801,12 @@ jobs:
       - name: Publish
         run: node npm/scripts/npm.mjs publish
 
-  # pull requests package every crate, install warpspec from the packages outside the
+  # pull requests and pushes to master package every crate, install warpspec from the packages outside the
   # checkout as `cargo install warpspec` would, and check a spec with the rustc runner it
   # builds, so a crate that leaves out a file the install needs fails here, not on the tag
   crates-smoke:
     name: Install from the packaged crates
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

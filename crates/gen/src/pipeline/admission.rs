@@ -142,10 +142,7 @@ pub enum DeclineReason {
         limit: u64,
     },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
-    UnsupportedFeature {
-        rule: Option<DeclineRule>,
-        why: String,
-    },
+    UnsupportedFeature { rule: DeclineRule, why: String },
     /// A GPU's liveness pass cannot make the temporal checks of a module the CPU searches run
     DeviceLiveness(ChecksRefusal),
     /// A temporal PROPERTY under both a VIEW and a SYMMETRY, which no compiled search checks,
@@ -155,18 +152,11 @@ pub enum DeclineReason {
 }
 
 impl DeclineReason {
-    /// Construct an unregistered [`DeclineReason::UnsupportedFeature`]
-    pub fn unsupported(why: impl Into<String>) -> Self {
-        Self::UnsupportedFeature {
-            rule: None,
-            why: why.into(),
-        }
-    }
-
-    /// The typed [`DeclineRule`] for this decline, when emitted from a registered rule
+    /// The [`DeclineRule`] of an unsupported feature, which every other reason's own variant
+    /// stands in for
     pub fn decline_rule(&self) -> Option<DeclineRule> {
         match self {
-            Self::UnsupportedFeature { rule, .. } => *rule,
+            Self::UnsupportedFeature { rule, .. } => Some(*rule),
             Self::Expansion(_)
             | Self::Budget { .. }
             | Self::InitialEvaluation
@@ -395,7 +385,7 @@ impl Decline {
                 why,
             },
             TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
-                DeclineReason::unsupported(why)
+                DeclineRule::CertainFailure.with_detail(why)
             }
         };
         Self::path_at(trap, expr, reason)
@@ -613,7 +603,7 @@ mod tests {
 
     #[test]
     fn widening_to_the_check_keeps_the_first_cause() {
-        let cause = DeclineReason::unsupported("first");
+        let cause = DeclineRule::UnprovenOperation.with_detail("first");
         let decline = Decline::path(TrapReason::UnsupportedBuiltin, cause.clone());
         let whole = decline.for_whole_check();
         assert!(!whole.needs_order());

@@ -120,10 +120,9 @@ fn package(
         |(_, weight), (_, least)| weight.under(*least),
     )?;
     if weight.heavy() {
-        return Err(DeclineReason::unsupported(
-            "a function too large to compile in the memory a check may take",
-        )
-        .into());
+        return Err(DeclineRule::LoweringCapacityLimit
+            .with_detail("a function too large to compile in the memory a check may take")
+            .into());
     }
     Ok(package)
 }

@@ -1,5 +1,6 @@
 //! The errors and stops a program can report, each with its place in the spec
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{OpError, OpErrorClass};
@@ -269,7 +270,7 @@ impl Spec<'_> {
     /// TLC's error `cause` raised here, as the halt that ends the path
     pub(super) fn raise(&mut self, cause: FaultCause, label: String, expr: Option<ExprId>) -> Halt {
         match self.raising {
-            Raising::Entry => Halt::from(DeclineReason::unsupported(format!(
+            Raising::Entry => Halt::from(DeclineRule::CertainFailure.with_detail(format!(
                 "a function entry that fails, which TLC may never build: {label}"
             ))),
             Raising::Unordered => Halt::from(DeclineReason::IdentitySensitive {
