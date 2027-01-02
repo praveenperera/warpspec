@@ -10,7 +10,7 @@ use super::{
     Answerer, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay, answer::AnswerKind,
     totals,
 };
-use crate::dispatch::{DeviceWork, Engine, Path};
+use crate::dispatch::{DeviceWork, Path};
 use serde_json::{Value, json};
 use warpspec_interp::{NumeralSite, PrintPhase};
 
@@ -337,6 +337,7 @@ fn envelope<'a>(
 mod tests {
     use super::*;
     use crate::cache::{CodeUse, key::Key};
+    use crate::dispatch::Engine;
     use crate::report::{
         Decline, Fallback, FallbackKind, Invocation, SearchMode, stop::StopNotice,
     };

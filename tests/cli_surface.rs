@@ -1414,7 +1414,7 @@ fn environment_policies_cannot_be_silently_ignored() {
         assert_eq!(r["result"], "ok", "{key}: {r}");
         assert_eq!(r["stats"]["distinct"], 3, "{key}: {r}");
         let notes = r["notes"].as_array().unwrap().iter();
-        let notes = notes.filter(|n| n.as_str().is_some_and(&named)).count();
+        let notes = notes.filter(|n| n.as_str().is_some_and(named)).count();
         assert_eq!(notes, 1, "{key}: {r}");
 
         let out = tlc(&dir).env(key, value).output().unwrap();

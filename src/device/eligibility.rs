@@ -93,7 +93,8 @@ enum Stage {
 
 /// What keeps a check off the GPU, the blocker to act on first
 struct Blockers {
-    lead: Blocker,
+    /// Boxed, so a `Result` that carries the reasons stays small
+    lead: Box<Blocker>,
     others: Vec<Blocker>,
 }
 
@@ -107,13 +108,13 @@ impl Blockers {
     fn of(all: impl IntoIterator<Item = Blocker>) -> Option<Self> {
         let mut all = all.into_iter();
         Some(Self {
-            lead: all.next()?,
+            lead: Box::new(all.next()?),
             others: all.collect(),
         })
     }
 
     fn all(&self) -> impl Iterator<Item = &Blocker> {
-        std::iter::once(&self.lead).chain(&self.others)
+        std::iter::once(&*self.lead).chain(&self.others)
     }
 
     fn reasons(&self) -> String {
@@ -125,7 +126,7 @@ impl Blockers {
     /// is the way to run the check
     fn or_cpu(self) -> Self {
         Self {
-            lead: or_cpu(self.lead),
+            lead: Box::new(or_cpu(*self.lead)),
             others: self.others.into_iter().map(or_cpu).collect(),
         }
     }
@@ -134,7 +135,7 @@ impl Blockers {
 impl From<Blocker> for Blockers {
     fn from(lead: Blocker) -> Self {
         Self {
-            lead,
+            lead: Box::new(lead),
             others: Vec::new(),
         }
     }
@@ -143,7 +144,7 @@ impl From<Blocker> for Blockers {
 impl From<[Blocker; 2]> for Blockers {
     fn from([lead, also]: [Blocker; 2]) -> Self {
         Self {
-            lead,
+            lead: Box::new(lead),
             others: vec![also],
         }
     }
