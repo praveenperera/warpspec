@@ -286,6 +286,111 @@ fn an_update_of_a_tuple_or_record_the_pass_built_counts_every_state() {
     );
 }
 
+/// The functions of two arguments that are `k` everywhere, for `k` in `0..2`
+const TABLES: &str = r"{[i, j \in 1..2 |-> k] : k \in 0..2}";
+
+/// The pairs `<<k, k>>` for `k` in `1..3`
+const SEQUENCES: &str = r"{<<k, k>> : k \in 1..3}";
+
+/// A part of a value from a set of functions, records or tuples is made as that set is listed, so
+/// it holds no source however the set is written. The check stopped on each
+#[test]
+fn a_part_a_set_makes_holds_no_source() {
+    let functions = r"[1..2 -> SUBSET {1, 2}]";
+    stays("a value", functions, "x[1] = 5", (1, 1));
+    stays("any value", functions, r"\A i \in 1..2 : x[i] = 5", (1, 1));
+    stays("a LET", functions, "LET y == x[1] IN y = 5", (1, 1));
+    stays(
+        "an argument",
+        functions,
+        "LET F(y) == y = 5 IN F(x[1])",
+        (1, 1),
+    );
+    let values = r"x = [i \in 1..2 |-> 5]";
+    stays("a compared value", functions, values, (1, 1));
+    let records = r"[v : [1..2 -> SUBSET {1, 2}], t : {1, 2} \X {3}]";
+    stays("a field's value", records, "x.v[1] = 5", (1, 1));
+    stays("a tuple", records, "x.t = 5", (1, 1));
+    stays("a tuple's index", records, "x.t[3] = 5", (1, 1));
+    stays("a field as a set", records, r"5 \in x.t", (1, 1));
+    let mixed = "[a : SUBSET {1}, b : {<<1>>, <<2>>}]";
+    stays("a field", mixed, "x.a = 5", (1, 1));
+    moves("a field from an enumeration", mixed, "x.b = 5");
+    moves("a value from one", "[1..2 -> K]", r#"x[1]["a"] = 5"#);
+    let listed = r"[1..2 -> {<<1>>, <<2>>}]";
+    moves("a value from a written one", listed, "x[1] = 5");
+}
+
+/// A name bound to a member of such a set holds no source either
+#[test]
+fn a_bound_name_from_such_a_set_holds_no_source() {
+    let messages = r#"[msgs : SUBSET [type : {"a"}, to : 1..2], n : 1..2]"#;
+    stays("a message", messages, r"\A m \in x.msgs : m = 5", (3, 3));
+    stays("its field", messages, r"\A m \in x.msgs : m[1] = 5", (3, 3));
+    let sets = "[1..2 -> SUBSET {1, 2}]";
+    let filter = r"{s \in {x[1]} : s = 5} = {}";
+    stays("a filter", sets, filter, (1, 1));
+    let chosen = r"(CHOOSE s \in SUBSET {1, 2} : s = {1}) = 5";
+    stays("a CHOOSE", "1..3", chosen, (1, 1));
+    let pairs = r"\A <<a, b>> \in {{1}} \X SUBSET {1} : b = 5";
+    stays("a pair's second name", "1..3", pairs, (1, 1));
+    let pairs = r"\A <<a, b>> \in {{1}} \X SUBSET {1} : a = 5";
+    moves("a pair's first name", "1..3", pairs);
+}
+
+/// TLC makes the tuple a function of several arguments is applied to, and the tuples a product
+/// lists, so the keys of these functions hold no source
+#[test]
+fn a_tuple_key_tlc_makes_holds_no_source() {
+    stays("a number", TABLES, "x[1] = 0", (1, 1));
+    stays("a string", TABLES, r#"x["a"] = 0"#, (1, 1));
+    stays("an update", TABLES, "[x EXCEPT ![1] = 0] = x", (1, 1));
+    stays("a product", r"[{1} \X {2, 3} -> 1..2]", "x[1] = 5", (1, 1));
+    stays("subsets", "[SUBSET {1, 2} -> 1..2]", "x[1] = 5", (1, 1));
+    stays("records", "[[a : {1}] -> 1..2]", "x[1] = 5", (1, 1));
+    moves("written tuples", "[{<<1>>, <<2>>} -> 1..2]", "x[1] = 5");
+    moves("written records", "[{[a |-> 1]} -> 1..2]", "x[1] = 5");
+}
+
+/// The operators of `Sequences` give a new tuple with no source, but `\o` gives back one side
+/// where the other is empty
+#[test]
+fn a_sequence_java_makes_holds_no_source() {
+    for made in [
+        "Append(x, 1)",
+        "SubSeq(x, 1, 2)",
+        "Tail(x)",
+        r"(x \o <<1>>)",
+        r"SelectSeq(x, LAMBDA z : z = 1)",
+    ] {
+        stays(made, SEQUENCES, &format!("{made} = 5"), (1, 1));
+        stays(made, SEQUENCES, &format!("{made}[9] = 5"), (1, 1));
+    }
+    let maybe_empty = "{<<>>, <<1>>}";
+    moves("its left side", maybe_empty, r"(x \o <<>>) = 5");
+    moves("its right side", SEQUENCES, r"(<<>> \o x) = 5");
+    let second = r"x = <<>> \/ (x \o <<2>>) = 5";
+    stays("both sides", maybe_empty, second, (2, 2));
+}
+
+/// An `EXCEPT` makes a new value where the one it updates holds the whole path, and gives that one
+/// back elsewhere, which keeps its source
+#[test]
+fn an_update_that_changes_nothing_keeps_the_source() {
+    stays(
+        "a computed key",
+        SEQUENCES,
+        "[x EXCEPT ![1 + 0] = 7] = 5",
+        (1, 1),
+    );
+    moves("no such index", SEQUENCES, "[x EXCEPT ![1 + 6] = 7] = 5");
+    let later = r#"[x EXCEPT ![1] = 5, !["a"] = 1] = x"#;
+    stays("a later update", SEQUENCES, later, (1, 1));
+    let nested = "{[a |-> [b |-> k]] : k \\in 1..3}";
+    stays("a nested field", nested, "[x EXCEPT !.a.b = 1] = 5", (1, 1));
+    moves("no such nested field", nested, "[x EXCEPT !.a.c = 1] = 5");
+}
+
 /// With no initial state after the failing one both exceptions count the same
 #[test]
 fn an_error_on_the_last_initial_state_is_answered() {
