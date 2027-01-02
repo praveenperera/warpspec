@@ -608,7 +608,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     uses: ./.github/workflows/kept-answers.yml
     with:
-      scope: full
+      scope: release
 
   # the rows at each commit that changed them. The previous release had none to compare with
   kept-answers-history:
