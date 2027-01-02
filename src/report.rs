@@ -45,7 +45,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
-use warpspec_interp::{IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stats, Stop};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -57,11 +57,18 @@ pub(crate) struct SearchEvidence {
     pub(crate) checkpoint: Option<CheckpointReport>,
 }
 
+/// A search that saved a checkpoint and ended there, to be resumed
+pub(crate) struct Paused {
+    pub(crate) saved: CheckpointReport,
+    /// What it had counted when it saved the checkpoint, the runs it resumed included
+    pub(crate) totals: Stats,
+}
+
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
     /// The search was saved here before it ended
-    Paused(CheckpointReport),
+    Paused(Box<Paused>),
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
@@ -648,14 +655,7 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
-            }
+            Ok(Completion::Paused(paused)) => self.renderer().paused(&paused, &startup),
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {

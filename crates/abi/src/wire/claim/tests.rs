@@ -266,6 +266,7 @@ fn claims_bind_startup_completion_and_pause_to_the_request() {
         Search::Bfs,
         SearchExit::Bfs(BfsExit::Paused(Checkpoint {
             sequence: 0,
+            roots: 1,
             frontier: FRONTIER,
         })),
         ClosingTotals::Unavailable,
@@ -418,11 +419,19 @@ fn inconsistent_checkpoint_and_reserved_sites_never_reach_replay() {
     };
     reject(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
         sequence: 1,
+        roots: 1,
         frontier: BfsFrontier {
             width: TWO,
             ..FRONTIER
         },
     })));
+    for roots in [0, 2] {
+        reject(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
+            sequence: 0,
+            roots,
+            frontier: FRONTIER,
+        })));
+    }
     reject(stopped(
         Stop::Capacity {
             limit: CapacityKind::TableFull,

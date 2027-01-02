@@ -1,8 +1,9 @@
 //! TLC's messages, framed under `-tool` and plain otherwise
 //!
 //! This module alone knows TLC's message numbers, classes and frames
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, print, totals};
+use super::{Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, print, totals};
 use crate::progress::{Deepening, grouped};
+use crate::report::Paused;
 use crate::report::answer::{ResolutionRaised, Rows, Unresolved};
 use crate::report::stop::{ConfigFault, StopCause, StopNotice};
 use crate::report::transcript::{
@@ -721,6 +722,31 @@ impl Render for Tlc<'_> {
             | StopCause::Overflow(_)
             | StopCause::FullTable(_) => self.stopped(stop, &prints),
         }
+    }
+
+    fn paused(&self, paused: &Paused, startup: &[Vec<String>]) -> ExitCode {
+        let live = self.0.live();
+        if !live.started() {
+            self.preamble();
+            self.start(&[], None);
+        }
+        let prints: Vec<_> = live.rest_of_startup(startup).iter().collect();
+        if let Err(e) = self.0.write_user(&prints) {
+            return self.write_fault(e);
+        }
+        prints.iter().for_each(|p| self.print(p));
+        let s = self.stream();
+        s.emit(2199, 0, totals(&paused.totals));
+        s.emit(
+            1000,
+            0,
+            format_args!(
+                "{} Resume it with: -recover {}",
+                super::paused(paused),
+                paused.saved.dir.as_str()
+            ),
+        );
+        self.finish(PAUSED)
     }
 
     fn unread(&self, what: Unread<'_>, message: &str, _startup: &[Vec<String>]) -> ExitCode {

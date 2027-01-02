@@ -8918,8 +8918,7 @@ fn checkpoint_pauses_and_recover_ends_with_tlc_counts() {
         (Some("paused"), Some(3))
     );
     assert_eq!(v["backend"], "cpu");
-    // a paused search has no totals: its depth is the checkpoint's
-    assert!(v["stats"].is_null(), "{v}");
+    assert_eq!(v["stats"]["depth"], 30, "{v}");
     assert_eq!(v["checkpoint"]["depth"], 30, "{v}");
     assert_eq!(v["checkpoint"]["dir"], d, "{v}");
     assert!(dir.join("manifest.json").is_file());

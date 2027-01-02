@@ -8,7 +8,7 @@ use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
     CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
     InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, tier0,
+    prepare, prepare_cached_jit, run, stats_at, stats_so_far, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
@@ -340,10 +340,13 @@ impl<'a, 'run> Attempt<'a, 'run> {
     }
 
     fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
-        if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+        if let SearchExit::Bfs(BfsExit::Paused(at)) = exit.claim().outcome() {
             return match exit.checkpoint() {
                 Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
+                    Ok(report::Completion::Paused(Box::new(report::Paused {
+                        totals: stats_so_far(at, saved, exit.claim().dispatch()),
+                        saved: saved.clone(),
+                    })))
                 }
                 Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
             };

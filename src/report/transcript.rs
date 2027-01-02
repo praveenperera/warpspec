@@ -372,6 +372,12 @@ impl LiveTranscript {
         printed(self.rest(transcript))
     }
 
+    /// What startup printed that has not been shown yet
+    pub(crate) fn rest_of_startup(self, startup: &[Vec<String>]) -> &[Vec<String>] {
+        let shown = self.shown.map_or(0, |(_, prints)| prints);
+        &startup[shown.min(startup.len())..]
+    }
+
     /// The prints of a stop still to show, whose first are the ones startup made
     pub(crate) fn rest_of_stop<'a>(self, stop: &StopTranscript<'a>) -> Vec<&'a Vec<String>> {
         let shown = self.shown.map_or(0, |(_, prints)| prints);

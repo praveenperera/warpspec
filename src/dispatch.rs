@@ -54,7 +54,7 @@ mod overflow;
 mod plan;
 pub(crate) mod policy;
 use attempt::execute;
-use overflow::{InvariantOverflow, invariant_overflow, stats_at};
+use overflow::{InvariantOverflow, invariant_overflow, stats_at, stats_so_far};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};

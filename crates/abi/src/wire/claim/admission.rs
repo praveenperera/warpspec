@@ -1096,7 +1096,10 @@ impl<'a> AdmissionContext<'a> {
                         Ok(t)
                     }
                     BfsExit::Paused(p) => {
-                        counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;
+                        counts(
+                            p.frontier.reachable_with_deadlock(self.request.deadlock)
+                                && p.frontier.fits_roots(p.roots),
+                        )?;
                         Ok(ClosingTotals::Unavailable)
                     }
                     BfsExit::InitFailure(i) => self.init(i, &[]),

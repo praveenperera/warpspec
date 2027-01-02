@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -1222,6 +1222,8 @@ pub enum BfsExit {
 pub struct Checkpoint {
     /// Zero-based manifest identifier
     pub sequence: u64,
+    /// Distinct initial states after constraints and deduplication
+    pub roots: u64,
     /// Work to resume
     pub frontier: BfsFrontier,
 }

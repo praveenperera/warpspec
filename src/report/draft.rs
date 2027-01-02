@@ -7,11 +7,11 @@ use super::render::{Unread, lines};
 use super::stop::{OverflowCause, StopCause};
 use super::transcript::StopTranscript;
 use super::{
-    Answerer, Halt, Output, SearchEvidence, Started, TraceDisplay, answer::AnswerKind, totals,
+    Answerer, Halt, Output, Paused, SearchEvidence, Started, TraceDisplay, answer::AnswerKind,
+    totals,
 };
 use crate::dispatch::{Engine, Path};
 use serde_json::{Value, json};
-use warpspec_abi::wire::CheckpointReport;
 use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{NumeralSite, PrintPhase};
 
@@ -21,7 +21,7 @@ use warpspec_interp::{NumeralSite, PrintPhase};
 enum Kind<'a> {
     Answer(&'a AnswerKind, &'a SearchEvidence),
     /// A search saved in this checkpoint before it ended
-    Paused(&'a CheckpointReport),
+    Paused(&'a Paused),
     /// A model compiled with no search run
     Built,
     /// A spec or cfg TLC rejects before any search
@@ -57,7 +57,10 @@ impl<'a> Kind<'a> {
                 evidence.write(out);
             }
             Self::Built => out["cache"] = cache_entry(output),
-            Self::Paused(saved) => out["checkpoint"] = json!(saved),
+            Self::Paused(Paused { saved, totals }) => {
+                out["checkpoint"] = json!(saved);
+                out["stats"] = totals::finished(totals);
+            }
             Self::Rejected | Self::Stopped(_) => {}
         }
     }
@@ -95,14 +98,9 @@ pub(super) fn answered<'a>(
     envelope(output, Kind::Answer(kind, evidence), code, prints)
 }
 
-/// A search saved in the checkpoint `saved` before it ended
-pub(super) fn paused(
-    output: &Output,
-    saved: &CheckpointReport,
-    code: u8,
-    startup: &[Vec<String>],
-) -> Value {
-    envelope(output, Kind::Paused(saved), code, startup)
+/// A search saved in a checkpoint before it ended
+pub(super) fn paused(output: &Output, paused: &Paused, code: u8, startup: &[Vec<String>]) -> Value {
+    envelope(output, Kind::Paused(paused), code, startup)
 }
 
 /// A model compiled into the cache with no search run
@@ -395,6 +393,7 @@ mod tests {
     #[test]
     fn only_the_answer_of_the_search_that_used_it_carries_evidence() {
         use warpspec_abi::wire::{CheckpointReport, VisitedIndex};
+        use warpspec_interp::Stats;
         let note = json!("Interned values are held as handles");
         let saved = CheckpointReport {
             dir: "/saved".to_owned().try_into().unwrap(),
@@ -421,9 +420,21 @@ mod tests {
         assert_eq!(searched["checkpoint"]["depth"], 4);
         assert_eq!(searched["notes"], json!([note]));
 
-        let paused = super::paused(&output, &saved, 3, &[]);
+        let paused = Paused {
+            saved,
+            totals: Stats {
+                generated: 9,
+                distinct: 5,
+                depth: 4,
+                queue: 2,
+                ..Stats::default()
+            },
+        };
+        let paused = super::paused(&output, &paused, 3, &[]);
         assert_eq!(paused["result"], "paused");
         assert_eq!(paused["checkpoint"]["dir"], "/saved");
+        let counts = ["generated", "distinct", "depth", "queue"].map(|f| &paused["stats"][f]);
+        assert_eq!(counts, [9, 5, 4, 2]);
         assert!(paused["runner"].is_null(), "{paused}");
 
         let none = SearchEvidence::default();

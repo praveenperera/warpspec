@@ -515,7 +515,7 @@ An install a package manager owns is left to it, and `upgrade` prints the comman
 | Exit | Outcome |
 |---:|---|
 | 0 | No error |
-| 3 | A `--checkpoint` run paused by Ctrl-C or SIGTERM; resume it with `--recover` |
+| 3 | A `--checkpoint` run paused by Ctrl-C or SIGTERM, reported with its counts so far; resume it with `--recover` |
 | 10 | An `ASSUME` that is false, not a Boolean, or raises an error; once the search ends, a `POSTCONDITION` that is false or fails to evaluate, other than one TLC rejects at startup as a constant value (exit 255), or a `_POSSIBLE` predicate the search never witnessed |
 | 11 | Deadlock |
 | 12 | An invariant, or a `[]P` `PROPERTY`, violated |

@@ -1,12 +1,14 @@
 //! `warpspec check` for people
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
+use super::{
+    Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals,
+};
 use crate::report::answer::{Answer, CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
 use crate::report::ran::Ran;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
 use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
-use crate::report::{Output, TraceDisplay};
+use crate::report::{Output, Paused, TraceDisplay};
 use std::{num::NonZeroU32, process::ExitCode};
 use warpspec_abi::check_order::ContinueExitPolicy;
 use warpspec_interp::{
@@ -41,6 +43,23 @@ impl Render for Text<'_> {
         }
         finished.diagnostics.text();
         ExitCode::from(resolved.code)
+    }
+
+    fn paused(&self, paused: &Paused, startup: &[Vec<String>]) -> ExitCode {
+        heading(self.0, None);
+        startup.iter().for_each(|p| print(p));
+        let Stats {
+            generated,
+            distinct,
+            depth,
+            ..
+        } = paused.totals;
+        println!("{}", super::paused(paused));
+        println!(
+            "{generated} states generated, {distinct} distinct states found so far, to depth {depth}."
+        );
+        println!("Resume with: --recover {}", paused.saved.dir.as_str());
+        ExitCode::from(PAUSED)
     }
 
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
