@@ -286,6 +286,8 @@ mod pruned_invariant;
 
 #[path = "soundness_audit/composition.rs"]
 mod composition;
+#[path = "soundness_audit/composition_places.rs"]
+mod composition_places;
 
 #[path = "soundness_audit/property_names.rs"]
 mod property_names;
