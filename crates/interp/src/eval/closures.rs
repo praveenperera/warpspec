@@ -1051,6 +1051,7 @@ mod tests {
                 env: captured.clone(),
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
                 excepts: Vec::new(),
+                keeps: false,
             }))?;
             m.alloc_lazy_filter(LazyFilterEntry {
                 bind: &bind,

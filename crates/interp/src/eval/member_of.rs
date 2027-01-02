@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
@@ -302,12 +302,14 @@ impl<'p> Machine<'p> {
                 Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => source,
                 _ => source.with_operand(self.source_of(x)),
             },
-            // a function refuses to be asked itself
-            Value::Seq(..) | Value::Rec(..) | Value::Fun(..) if source == ValueSource::Parts => {
+            // a value that is no set refuses to be asked itself
+            _ if !set.is_set() => {
                 return self
                     .member_in_value(x, set)
-                    .inspect_err(|f| self.raised_on(ValueSource::Unsourced, &[x, set], f));
+                    .inspect_err(|f| self.raised_on(source.itself(), &[x, set], f));
             }
+            // a sorted set is searched by comparing `x` with its members, `x.compareTo(member)`
+            Value::Set(_) if is_scalar(x) && !self.adopted(x) => source.itself(),
             _ => source.with_operand(self.source_of(x)),
         };
         self.member_in_value(x, set)

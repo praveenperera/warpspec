@@ -471,6 +471,12 @@ impl<'p> Machine<'p> {
                     .collect::<R<Vec<_>>>()
                     .map_or(unknown, MemberSources::Listed)
             }
+            // what startup computed holds no source at any depth
+            ExprKind::Call(..)
+                if self.built_by(at.e, &at.env, &at.cx) == ValueSource::Unsourced =>
+            {
+                MemberSources::All(ValueSource::Unsourced)
+            }
             _ => unknown,
         }
     }
@@ -494,6 +500,7 @@ impl<'p> Machine<'p> {
     /// The source of `member`, taken from a set whose members have `sources`
     pub(crate) fn member_source(&self, sources: &MemberSources, member: &Value) -> ValueSource {
         match (self.source_of(member), sources) {
+            _ if self.adopted(member) => ValueSource::Unknown,
             (ValueSource::Unknown, MemberSources::All(source)) => *source,
             (ValueSource::Unknown, MemberSources::Listed(listed)) => {
                 let mut same = listed
@@ -618,7 +625,7 @@ impl<'p> Machine<'p> {
                     {
                         return Some([ValueSource::Unsourced; 2]);
                     }
-                    Err(_) => return Some([asked.1, new.1.asked(&new.0)]),
+                    Err(_) => return Some([asked.1, self.asked(new.1, &new.0)]),
                 }
                 if held {
                     break;
@@ -660,8 +667,20 @@ impl<'p> Machine<'p> {
 
     /// [`Self::receiver`], telling a value that holds no source itself from one none of whose
     /// parts does either
-    fn own_source(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
+    pub(super) fn own_source(
+        &self,
+        e: &'p Expr,
+        v: &Value,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> ValueSource {
         match (self.source_of(v), self.built_by(e, env, cx)) {
+            // `\cup` with an empty set gives the operand it returns its own source
+            (
+                ValueSource::Unsourced | ValueSource::Parts | ValueSource::Unknown,
+                built @ ValueSource::Built(_),
+            ) => built,
+            _ if self.adopted(v) => ValueSource::Unknown,
             (ValueSource::Unknown, built) => built,
             // the whole of it was built outside the pass
             (ValueSource::Parts, built @ (ValueSource::Unsourced | ValueSource::Decoded)) => built,
@@ -713,6 +732,18 @@ impl<'p> Machine<'p> {
         self.eval(e, env, cx).map(|value| (e, value))
     }
 
+    /// Notes that TLC returns `v`, the value of `e`, as the result of a `\cup` with an empty set,
+    /// unless nothing but the union can reach it
+    pub(crate) fn returned_operand(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) {
+        if self.in_diagnostic()
+            && !self
+                .origin(e, env, cx)
+                .is_ok_and(|at| builds_with_source(at.e))
+        {
+            self.adopt(v);
+        }
+    }
+
     /// The source an error comparing two operands leaves through. TLC compares through the left
     /// value, `x.equals(y)`, and a scalar there only prints the right one
     pub(super) fn comparison(
@@ -723,7 +754,7 @@ impl<'p> Machine<'p> {
     ) -> ValueSource {
         match x {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
-                ValueSource::Unsourced
+                self.receiver(a, x, env, cx)
             }
             // an infinite set refuses any other value without asking it
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
@@ -735,7 +766,7 @@ impl<'p> Machine<'p> {
                 ValueSource::Unsourced
             }
             _ => {
-                let asked = self.receiver(b, y, env, cx).asked(y);
+                let asked = self.asked(self.receiver(b, y, env, cx), y);
                 self.between(self.receiver(a, x, env, cx), asked)
             }
         }
@@ -759,6 +790,7 @@ impl<'p> Machine<'p> {
                 env,
                 ctx: SnapCtx::from_ctx(state.context(cx)),
                 excepts: Vec::new(),
+                keeps: true,
             })),
         }
     }
@@ -1031,14 +1063,17 @@ impl<'p> Machine<'p> {
                 }
             }
             let cx = entry.ctx.as_ctx();
-            let mut built = self.build_func_cons_eager(
+            let caller = self.lazy.keep.replace(entry.keeps);
+            let built = self.build_func_cons_eager(
                 entry.binds,
                 &entry.sets,
                 entry.body,
                 &entry.env,
                 &cx,
                 FunctionBuild::Force,
-            )?;
+            );
+            self.lazy.keep.set(caller);
+            let mut built = built?;
             for ex in entry.excepts {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }

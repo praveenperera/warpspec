@@ -4,11 +4,13 @@ use std::borrow::Cow;
 
 use warpspec_sema::hir::{Bind, Expr, PathEl};
 
+use crate::diagnostic::{ValueSource, is_scalar};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::{Control, Ctx, SnapCtx};
 use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Env, destructure_slots, push};
+use crate::eval::lazy::MemberSources;
 use crate::eval::members::Members;
 use crate::value::{self, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
@@ -91,6 +93,9 @@ pub(crate) struct LazyFunEntry<'p> {
     pub env: Env<'p>,
     pub ctx: SnapCtx,
     pub excepts: Vec<LazyExcept>,
+    /// Whether TLC evaluates each entry under `KeepLazy`, the control the constructor captured,
+    /// so that a function an entry builds stays unbuilt
+    pub keeps: bool,
 }
 
 impl<'p> LazyFunEntry<'p> {
@@ -123,6 +128,7 @@ impl<'p> Machine<'p> {
                 env: env.clone(),
                 ctx: SnapCtx::from_ctx(cx),
                 excepts: Vec::new(),
+                keeps: self.captures_keep(body, env, binds),
             }));
         }
         self.build_func_cons_eager(
@@ -201,6 +207,7 @@ impl<'p> Machine<'p> {
                 env: env.clone(),
                 ctx: SnapCtx::from_ctx(cx),
                 excepts: Vec::new(),
+                keeps: self.captures_keep(body, env, binds),
             }))
         };
         if !walked? {
@@ -215,13 +222,22 @@ impl<'p> Machine<'p> {
         };
         // TLC holds a recursive function unbuilt under every control
         let constructs = matches!(build, FunctionBuild::Construct(_));
-        let recursive = constructs
-            && self
-                .function_helper(body, env, binds.len())
-                .is_some_and(|helper| helper.recursive);
+        let recursive = constructs && self.is_recursive(body, env, binds);
         if recursive {
             self.lazy.built_early.set(true);
         }
+        // a key that may hold a source wraps the error it raises as the keys are sorted
+        let plain_keys = constructs
+            || kv.iter().all(|(k, _)| match k {
+                // TLC makes the tuple of a function of several arguments with no source
+                Value::Seq(parts, _) if !single => parts.iter().all(is_scalar),
+                k => is_scalar(k),
+            })
+            || single
+                && matches!(
+                    self.member_sources(&binds[0].set, env, cx),
+                    MemberSources::All(ValueSource::Unsourced | ValueSource::Decoded)
+                );
         let built = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
@@ -236,8 +252,24 @@ impl<'p> Machine<'p> {
                 }
                 Err(self.leaves_constructor(f))
             }
+            Err(f) if !plain_keys => {
+                self.leaves_value(&f);
+                Err(f)
+            }
             built => built,
         }
+    }
+
+    /// Whether the function `[binds |-> body]` calls itself
+    fn is_recursive(&self, body: &'p Expr, env: &Env<'p>, binds: &[Bind]) -> bool {
+        self.function_helper(body, env, binds.len())
+            .is_some_and(|helper| helper.recursive)
+    }
+
+    /// Whether the constructor `[binds |-> body]` captures `KeepLazy`, which TLC also gives each
+    /// recursive function (`FcnLambdaValue.makeRecursive`)
+    fn captures_keep(&self, body: &'p Expr, env: &Env<'p>, binds: &[Bind]) -> bool {
+        self.lazy.keep.get() || self.is_recursive(body, env, binds)
     }
 
     /// The error `f`, met building a function (`FcnLambdaValue.toFcnRcd`), as it leaves the
@@ -258,6 +290,8 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         let mut v = self.eval(f, env, cx)?;
+        // an update makes a new value, which holds no source
+        let mut own = self.own_source(f, &v, env, cx);
         for (path, x) in ups {
             let keys = path
                 .iter()
@@ -279,8 +313,9 @@ impl<'p> Machine<'p> {
             // TLC applies the update through the function it changes, `takeExcept`
             v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
                 let key_source = |key: &Value| self.key_source(f, key, env, cx);
-                self.raised_by_update((&v, &keys), key_source, fault)
+                self.raised_by_update((&v, &keys), own, key_source, fault)
             })?;
+            own = self.source_of(&v);
         }
         Ok(v)
     }
@@ -615,7 +650,15 @@ impl<'p> Machine<'p> {
             cx.control = control;
         }
         let (body, inner) = self.bound_entry(entry.body, &inner, k, &entry.sets)?;
-        self.eval(body, &inner, &cx).map(Selected::Value)
+        // selecting runs the entry under the control the constructor captured
+        let keeps = match access {
+            LazyAccess::Select => entry.keeps,
+            LazyAccess::Apply(_) => self.lazy.keep.get(),
+        };
+        let caller = self.lazy.keep.replace(keeps);
+        let value = self.eval(body, &inner, &cx);
+        self.lazy.keep.set(caller);
+        value.map(Selected::Value)
     }
 
     fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {
@@ -726,8 +769,10 @@ impl<'p> Machine<'p> {
     ) -> R<Fault> {
         let budget = self.budget();
         let ppr = |v: &Value| -> R<String> { Ok(crate::formats::ppr(&v.argument_text(budget)?)) };
-        let function = match function {
-            Ok(f) => Some(f),
+        // TLC writes the constructor where it cannot build the function or print what it holds
+        let printed = function.and_then(|f| Ok((ppr(&f)?, f)));
+        let function = match printed {
+            Ok(printed) => Some(printed),
             Err(f) if f.is_refusal() => return Err(f),
             Err(_) => {
                 if crate::load::diagnostic_has_effects(of.body, self.prog.hir.ops.defs()) {
@@ -740,7 +785,7 @@ impl<'p> Machine<'p> {
             }
         };
         let text = match &function {
-            Some(f) => format!("\n{}", ppr(f)?),
+            Some((text, _)) => format!("\n{text}"),
             None => (self.constructor_text(of)?)
                 .map(|text| format!("\n{}", crate::formats::ppr(&text)))
                 .unwrap_or_default(),
@@ -792,7 +837,7 @@ impl<'p> Machine<'p> {
         };
         // A startup graph survives diagnostic replay. Application must still
         // fail on that graph, but selection can now skip the update entirely.
-        if let Some(Value::LazyFun(id)) = &function {
+        if let Some((_, Value::LazyFun(id))) = &function {
             let graph = self.lazy.funs.borrow()[id.0 as usize].graph().cloned();
             if let Some(graph) = graph
                 && self.startup_holds_function(*id)?
@@ -810,7 +855,7 @@ impl<'p> Machine<'p> {
         }
         let message = format!("In applying the function{text},\n{reason}\n{place}");
         Ok(match &function {
-            Some(f) => self.evaluator_fault_formatting(&[f, key], message),
+            Some((_, f)) => self.evaluator_fault_formatting(&[f, key], message),
             None => self.evaluator_fault_formatting(&[key], message),
         })
     }

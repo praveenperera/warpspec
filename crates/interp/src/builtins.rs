@@ -146,8 +146,7 @@ impl<'p> Machine<'p> {
             BuiltinId::AtAt => {
                 let (f, g) = both()?;
                 // MethodValue wraps errors inside CombineFcn, not errors evaluating its arguments
-                stdlib::override_function(&f, &g, self.budget())
-                    .inspect_err(|fault| self.raised_here(fault))
+                stdlib::override_function(&f, &g, self.budget()).map_err(|f| self.leaves_method(f))
             }
 
             // TLC checks that the base is a set only when an operation inspects it

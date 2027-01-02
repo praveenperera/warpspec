@@ -4,7 +4,7 @@ use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{ValueSource, is_built_function};
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
@@ -304,9 +304,16 @@ impl<'p> Machine<'p> {
                             && !k.needs_fingerprint_norm()
                         {
                             self.raised_on(source, &[], fault);
-                        } else if matches!(self.source_of(&fv), ValueSource::Parts) {
+                        } else if is_built_function(&fv) {
+                            let own = match source {
+                                ValueSource::Built(_) | ValueSource::Unsourced => source,
+                                ValueSource::Parts
+                                | ValueSource::Decoded
+                                | ValueSource::Closure(_)
+                                | ValueSource::Unknown => self.source_of(&fv),
+                            };
                             let unknown = |_: &Value| ValueSource::Unknown;
-                            self.raised_by_lookup((&fv, &k), unknown, fault);
+                            self.raised_by_lookup((&fv, &k), own, unknown, fault);
                         }
                     })
                     .map(|v| {

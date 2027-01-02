@@ -71,17 +71,13 @@ impl ValueSource {
         }
     }
 
-    /// The source of `v` as the right operand of a comparison, which only prints, lists or sorts
-    /// it: a value that prints without doing either asks none of its parts
-    pub(crate) fn asked(self, v: &Value) -> Self {
+    /// The source of an error the value raises itself, whatever its parts hold
+    pub(crate) fn itself(self) -> Self {
         match self {
-            Self::Parts if formats_without_source(v) => Self::Unsourced,
-            Self::Parts
-            | Self::Built(_)
-            | Self::Unsourced
-            | Self::Decoded
-            | Self::Closure(_)
-            | Self::Unknown => self,
+            Self::Parts => Self::Unsourced,
+            Self::Built(_) | Self::Unsourced | Self::Decoded | Self::Closure(_) | Self::Unknown => {
+                self
+            }
         }
     }
 
@@ -306,6 +302,9 @@ pub(crate) struct CallStack {
     built: RefCell<Vec<ValueSource>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
+    /// Values other expressions share that `\cup` with an empty set returned as its result in
+    /// this pass, which gave each a source
+    adopted: RefCell<Vec<Value>>,
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
@@ -318,7 +317,7 @@ pub(crate) fn is_scalar(v: &Value) -> bool {
 
 /// Whether TLC holds `v` as a function it built (`FcnRcdValue`), the one value with parts that
 /// its evaluator never gives a source
-fn is_built_function(v: &Value) -> bool {
+pub(crate) fn is_built_function(v: &Value) -> bool {
     match v {
         Value::Fun(..) => true,
         Value::Seq(_, dom) => *dom != Dom::Tuple,
@@ -419,6 +418,7 @@ impl Machine<'_> {
         self.calls.failure.take();
         self.calls.gone_on.take();
         self.calls.built.borrow_mut().clear();
+        self.calls.adopted.borrow_mut().clear();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
@@ -903,11 +903,26 @@ impl Machine<'_> {
         }
     }
 
-    /// The source of `v` as far as the value alone tells: a scalar never holds one, and neither
-    /// does a function, though its parts may, or a filter or a function TLC keeps lazy, which
-    /// `CallStackTool` copies without its source
+    /// Notes that the result of an operator TLC gives a source is `v` itself, a value other
+    /// expressions share, which holds that source from here on
+    pub(crate) fn adopt(&self, v: &Value) {
+        if self.in_diagnostic() && !self.untraced() && !self.adopted(v) {
+            self.calls.adopted.borrow_mut().push(v.clone());
+        }
+    }
+
+    /// Whether `v` may be a value that holds the source of an operator that returned it
+    /// ([`Self::adopt`]), which an equal value is not told apart from
+    pub(crate) fn adopted(&self, v: &Value) -> bool {
+        self.calls.adopted.borrow().contains(v)
+    }
+
+    /// The source of `v` as far as the value alone tells: no evaluator gives one to a scalar, to
+    /// a function, though its parts may hold one, or to a filter or a function TLC keeps lazy,
+    /// which `CallStackTool` copies without its source
     pub(crate) fn source_of(&self, v: &Value) -> ValueSource {
         match v {
+            v if self.adopted(v) => ValueSource::Unknown,
             v if is_scalar(v) => ValueSource::Unsourced,
             v if is_built_function(v) => ValueSource::Parts,
             Value::LazyFun(id) => ValueSource::Closure(Handle::Function(*id)),
@@ -981,11 +996,59 @@ impl Machine<'_> {
         }
     }
 
+    /// Whether TLC can print `v`, and convert it to compare it, with no error that may leave
+    /// through a part of it. It sorts a function's keys to convert it, and only a key raises an
+    /// error there
+    fn converts_without_source(&self, v: &Value) -> bool {
+        self.sorts_without_source(v)
+            && formats_without_source(v)
+            && match v {
+                Value::Set(xs) | Value::Seq(xs, _) => {
+                    xs.iter().all(|x| self.converts_without_source(x))
+                }
+                Value::Rec(fs, _) => fs.iter().all(|(_, x)| self.converts_without_source(x)),
+                Value::Fun(kv, _) => kv.iter().all(|(k, x)| {
+                    self.converts_without_source(k) && self.converts_without_source(x)
+                }),
+                Value::Bool(_)
+                | Value::Int(_)
+                | Value::Str(_)
+                | Value::Model(_)
+                | Value::Lazy(_)
+                | Value::LazyFun(_) => true,
+            }
+    }
+
+    /// Whether no key of `v`, where it is a function, raises an error that may leave through a
+    /// source as TLC sorts its keys
+    fn sorts_without_source(&self, v: &Value) -> bool {
+        match v {
+            Value::Fun(kv, _) => {
+                kv.iter().all(|(k, _)| is_scalar(k)) || v.graph(self.budget()).is_ok()
+            }
+            _ => true,
+        }
+    }
+
+    /// The source `source` of `v` as the right operand of a comparison, which prints or converts
+    /// it without asking any of its parts more
+    pub(crate) fn asked(&self, source: ValueSource, v: &Value) -> ValueSource {
+        match source {
+            ValueSource::Parts if self.converts_without_source(v) => ValueSource::Unsourced,
+            ValueSource::Parts
+            | ValueSource::Built(_)
+            | ValueSource::Unsourced
+            | ValueSource::Decoded
+            | ValueSource::Closure(_)
+            | ValueSource::Unknown => source,
+        }
+    }
+
     /// Whether the error `x.equals(y)` raises meets no value on its way out that may hold a
-    /// source, where `x` holds none and the sources of its parts are not known. TLC asks each part of the
-    /// left operand about its counterpart, so only the values of `x` around the pair that fails
-    /// have a handler: a function adds none, and a tuple, record or set may. An error a side
-    /// raises as it is printed could leave through any part of it, so both must print without one
+    /// source, where `x` holds none and the sources of its parts are not known. TLC asks each
+    /// part of the left operand about its counterpart, so only the values of `x` around the pair
+    /// that fails have a handler: a function adds none, and a tuple, record or set may. An error
+    /// printing a side could leave through any part of it, so both must print without one
     pub(crate) fn equality_meets_no_source(&self, x: &Value, y: &Value) -> bool {
         if !formats_without_source(x) || !formats_without_source(y) {
             return false;
@@ -994,8 +1057,9 @@ impl Machine<'_> {
         match x {
             Value::Seq(xs, Dom::Tuple) => match y.tuple_items(budget) {
                 Ok(Some(ys)) => xs.len() == ys.len() && self.refused_pair(xs.iter().zip(ys.iter())),
-                // the tuple refuses a value of any other kind itself
-                Ok(None) => true,
+                // the tuple refuses a value of any other kind itself, once it has sorted the keys
+                // of a function
+                Ok(None) => self.sorts_without_source(y),
                 Err(_) => false,
             },
             Value::Rec(xs, RecordForm::Record) => match y {
@@ -1006,6 +1070,8 @@ impl Machine<'_> {
                 }
                 _ => !y.is_fcn(),
             },
+            // the set refuses a value of any other kind itself
+            Value::Set(_) => !y.is_set(),
             _ => self.refused_part(x, y),
         }
     }
@@ -1024,6 +1090,9 @@ impl Machine<'_> {
     /// [`Self::equality_meets_no_source`] for a part `x` of a value, which may hold a source
     /// unless it is a scalar or a function
     fn refused_part(&self, x: &Value, y: &Value) -> bool {
+        if self.adopted(x) {
+            return false;
+        }
         if is_scalar(x) {
             return true;
         }
@@ -1034,14 +1103,9 @@ impl Machine<'_> {
         if !y.is_fcn() {
             return true;
         }
-        let scalar_keys = |f: &Value| match f {
-            Value::Fun(kv, _) => kv.iter().all(|(k, _)| is_scalar(k)),
-            _ => true,
-        };
         let budget = self.budget();
         let (Ok(Some(f)), Ok(Some(g))) = (x.graph(budget), y.graph(budget)) else {
-            // sorting a domain failed, which asks one key about another
-            return scalar_keys(x) && scalar_keys(y);
+            return self.sorts_without_source(x) && self.sorts_without_source(y);
         };
         let on_interval = matches!(
             y,
@@ -1056,18 +1120,31 @@ impl Machine<'_> {
         self.refused_pair(keys.chain(values))
     }
 
-    /// Notes that `fault` left looking `k` up in the function `f`, which holds no source itself.
-    /// It refuses a key outside its interval's kind or its domain itself, and any other key is
+    /// Notes that `fault` left looking `k` up in the function `f`, whose source is `own`. It
+    /// refuses a key outside its interval's kind or its domain itself, and any other key is
     /// refused by a key of `f`, asked in turn whether it equals `k`, whose source `key_source`
     /// tells where the value alone does not
     pub(crate) fn raised_by_lookup(
         &self,
         (f, k): (&Value, &Value),
+        own: ValueSource,
         key_source: impl Fn(&Value) -> ValueSource,
         fault: &Fault,
     ) {
         if self.calls.pass.get().is_none() {
             return;
+        }
+        match own {
+            ValueSource::Built(_) | ValueSource::Closure(_) | ValueSource::Unknown => {
+                self.raised_on(own, &[f, k], fault);
+                return;
+            }
+            // no part of the function holds one either, and neither does any the key raises
+            ValueSource::Unsourced | ValueSource::Decoded if self.converts_without_source(k) => {
+                self.raised_on(own, &[f, k], fault);
+                return;
+            }
+            ValueSource::Unsourced | ValueSource::Decoded | ValueSource::Parts => {}
         }
         // the keys of any other function are all numbers, or all strings
         let (pairs, scalar) = match f {
@@ -1104,19 +1181,20 @@ impl Machine<'_> {
         let known = |key: &&Value| self.refused_part(key, k);
         let source = match &refusing[..] {
             keys if keys.iter().all(known) => ValueSource::Unsourced,
-            [key] => key_source(key),
+            [key] if self.converts_without_source(k) => key_source(key),
             _ => ValueSource::Unknown,
         };
         self.raised_on(source, &[k], fault);
     }
 
-    /// Notes that `fault` left updating `v` at the path `keys` (`EXCEPT`), whose top level's
-    /// keys have the source `key_source` tells. TLC walks the whole path first (`Value.select`),
-    /// each value on it looking up the next key itself with only the handler of `v` around that,
-    /// then evaluates the right side outside every value
+    /// Notes that `fault` left updating `v`, whose source is `own`, at the path `keys`
+    /// (`EXCEPT`), whose top level's keys have the source `key_source` tells. TLC walks the whole
+    /// path first (`Value.select`), each value on it looking up the next key itself with only the
+    /// handler of `v` around that, then evaluates the right side outside every value
     pub(crate) fn raised_by_update(
         &self,
         (v, keys): (&Value, &[Value]),
+        own: ValueSource,
         key_source: impl Fn(&Value) -> ValueSource,
         fault: &Fault,
     ) {
@@ -1132,9 +1210,16 @@ impl Machine<'_> {
             Some(held) if held.unwound => return,
             Some(_) | None => {}
         }
-        let sourceless = is_scalar(v) || is_built_function(v);
+        let sourceless = matches!(
+            own,
+            ValueSource::Unsourced | ValueSource::Decoded | ValueSource::Parts
+        ) && (is_scalar(v) || is_built_function(v));
         if !self.raised_on_path((v, keys), key_source, fault) || !sourceless {
-            self.raised_on(ValueSource::Unknown, &[], fault);
+            let through = match own {
+                ValueSource::Built(_) => own,
+                _ => ValueSource::Unknown,
+            };
+            self.raised_on(through, &[], fault);
         }
     }
 
@@ -1167,7 +1252,12 @@ impl Machine<'_> {
                 0 => key_source(key),
                 _ => ValueSource::Unknown,
             };
-            self.raised_by_lookup((&at, k), known, fault);
+            // the handler of `v` is the caller's, and one further down may be adopted
+            let own = match depth {
+                0 => ValueSource::Parts,
+                _ => self.source_of(&at),
+            };
+            self.raised_by_lookup((&at, k), own, known, fault);
             return true;
         }
         false

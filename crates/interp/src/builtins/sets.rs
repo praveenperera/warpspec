@@ -132,6 +132,12 @@ impl<'p> Machine<'p> {
             RightOperand::Updated(result) => return Ok(result),
             RightOperand::Evaluated(b) => b,
         };
+        // `Tool` gives the operand TLC returns as it is the source of the union
+        if is_empty_reducible(&a) {
+            self.returned_operand(&args[1], &b, env, cx);
+        } else if !is_reducible(&a) && is_empty_reducible(&b) {
+            self.returned_operand(&args[0], &a, env, cx);
+        }
         let budget = self.budget();
         // the standard implementation owns lazy dispatch and the written order of set
         // literals. For two reducible operands, keep intervals unlisted until both size
@@ -267,7 +273,11 @@ impl<'p> Machine<'p> {
         if listed_when_asked(&a) || !reducible && self.holds_filter_effect(&b) {
             return unlisted(Lazy::Diff(a, b));
         }
-        let other = (&b, ValueSource::Unknown);
+        let tested = match b.is_set() {
+            true => ValueSource::Unknown,
+            false => self.source_of(&b),
+        };
+        let other = (&b, tested);
         let narrowed = self.narrow((&a, receiver), other, Keeps::Outside, reducible)?;
         narrowed.finish((!reducible).then(|| Origin::Diff(a, b)), self.budget())
     }
@@ -281,6 +291,11 @@ impl<'p> Machine<'p> {
         keeps: Keeps,
         reducible: bool,
     ) -> R<Narrowed> {
+        // a value that is no set refuses the first member itself, which asks no part of `walked`
+        let receiver = match other.is_set() {
+            true => receiver,
+            false => receiver.itself(),
+        };
         let what = keeps.operation();
         let budget = self.budget();
         let unsorted = value::unsorted_enum(walked);
@@ -319,6 +334,10 @@ impl<'p> Machine<'p> {
             _ => false,
         };
         let source = || match (listed, sa) {
+            // `Tool` refuses a left operand that is no set, and such a right one refuses the
+            // first member, each itself
+            _ if !a.is_set() => ValueSource::Unsourced,
+            _ if !b.is_set() => self.between(sa.itself(), sb.itself()),
             (true, ValueSource::Unsourced) => sb,
             _ => self.between(sa, sb),
         };
