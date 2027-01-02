@@ -103,6 +103,14 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Whether each use of the definition with this body is a function of its own that TLC holds
+    /// unbuilt here. One built at another use differs: it has no value at a key longer than its
+    /// bounds
+    fn holds_afresh(&self, body: &Expr) -> bool {
+        self.lazy.keep.get()
+            && matches!(&body.kind, ExprKind::FuncCons(binds, _) if binds.len() > 1)
+    }
+
     pub(super) fn call_global_lazy(
         &self,
         id: OpId,
@@ -138,7 +146,7 @@ impl<'p> Machine<'p> {
                 mode
             };
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
+            if frames.is_some() || self.holds_afresh(&op.body) {
                 return self.eval_lazy_mode(&op.body, &frames, cx, body_mode);
             }
             // use `subst` / `state_memo` only when already cached; never force an uncached
@@ -422,7 +430,7 @@ impl<'p> Machine<'p> {
             }
             // what TLC's context decides differs between uses, so no value is kept
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
+            if frames.is_some() || self.holds_afresh(&op.body) {
                 return self.eval(&op.body, &frames, cx);
             }
             if let Some(memo) = &cache.subst {

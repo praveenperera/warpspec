@@ -2149,6 +2149,48 @@ fn a_long_key_reads_what_an_earlier_use_converted() {
     }
 }
 
+/// Each use of a definition that reads the state is a function of its own. TLC holds the one in
+/// `Next` unbuilt, whatever the invariant did with the one it read in the same state. An interpreter
+/// once applied the graph it kept for the invariant and failed where TLC 2026.11.28 passes
+#[test]
+fn a_long_key_ignores_the_graph_another_use_built() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let module = |name: &str, next: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nCONSTANT m\nVARIABLES v, w\nF == [i \\in {{1}}, j \\in {{1}} |-> v - v]\nInit == v = 0 /\\ w = 0\nNext == v < 2 /\\ {next} /\\ v' = v + 1 /\\ w' = w\nInv == {inv}\n====\n"
+        )
+    };
+    for (name, next, inv) in [
+        ("LongFresh", "F[<<1, 1, 2>>] = 0", "DOMAIN F # {}"),
+        ("LongFreshCompared", "F[<<1, 1, 2>>] = 0", "F = F"),
+        (
+            "LongFreshHeld",
+            "Head(<<F>>)[<<1, 1, 2>>] = 0",
+            "DOMAIN F # {}",
+        ),
+        (
+            "LongFreshUpdate",
+            "[F EXCEPT ![<<1, 1, 2>>] = 7][<<1, 1, 2>>] = 7",
+            "DOMAIN F # {}",
+        ),
+    ] {
+        check_long_key(
+            dir.path(),
+            name,
+            &module(name, next, inv),
+            Ok(Answer::passed((3, 3, 3))),
+        );
+    }
+    let built = "v = 1 => LET g == F IN g = g /\\ g[<<1, 1, 2>>] = 0";
+    let trace = [json!({"v":"0","w":"0"}), json!({"v":"1","w":"0"})];
+    check_long_key(
+        dir.path(),
+        "LongFreshBuilt",
+        &module("LongFreshBuilt", "TRUE", built),
+        Ok(Answer::invariant_error(76, "Inv", (2, 2, 2), &trace)),
+    );
+}
+
 /// Checks the interpreter and the default check give `want`, and that a compiled search either
 /// gives the same or stops with no part of an answer
 fn check_long_key(dir: &Path, name: &str, tla: &str, want: Result<Answer, Decline>) {
