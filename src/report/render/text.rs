@@ -124,6 +124,7 @@ fn traced_answer(finished: &Finished<'_>) {
                 Message::Startup(_)
                 | Message::ComputingInit
                 | Message::SimulationInit(_)
+                | Message::SearchedLiveness(_)
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
@@ -195,6 +196,7 @@ impl Text<'_> {
             | Item::Message(
                 Message::Startup(_)
                 | Message::SimulationInit(_)
+                | Message::SearchedLiveness(_)
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)

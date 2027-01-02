@@ -148,6 +148,8 @@ pub struct CheckMessages {
     pub state_properties: Vec<String>,
     /// Number of temporal solutions, absent without temporal checking
     pub temporal: Option<usize>,
+    /// Whether the finished search looked for cycles that violate them
+    pub cycle_search: crate::CycleSearch,
     /// Source ranges for trace captions, absent where a name covers different actions
     pub diagnostic_actions: BTreeMap<String, Option<String>>,
     /// The action of Init a simulated trace's first state shows, where the spec's source is

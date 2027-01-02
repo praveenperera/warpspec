@@ -6026,18 +6026,19 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
 }
 
 #[test]
-fn help_separates_the_options_it_runs_from_those_it_refuses() {
+fn help_lists_the_options_it_runs() {
     let help = tlc(&["-help"]);
     assert_eq!(help.status.code(), Some(0));
     let help = stdout(&help);
-    let (supported, refused) = help
-        .split_once("Recognized but not available:")
-        .expect("the options it refuses");
-    for option in ["-checkpoint MIN", "-metadir DIR", "-recover DIR"] {
-        assert!(supported.contains(option), "{option}: {help}");
-        assert!(!refused.contains(option), "{option}: {help}");
+    for option in [
+        "-checkpoint MIN",
+        "-metadir DIR",
+        "-recover DIR",
+        "-lncheck final|seqfinal|off",
+    ] {
+        assert!(help.contains(option), "{option}: {help}");
     }
-    assert_eq!(refused.trim(), "-lncheck off", "{help}");
+    assert!(!help.contains("not available"), "{help}");
 }
 
 /// TLC (2026.11.28) names an action by the definition it came from, or `UnnamedAction` for a
@@ -8573,7 +8574,7 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
                 "{backend} {args:?}: {f:#?}"
             );
         }
-        // a periodic strategy is ignored with a warning; disabling just cycles is unsupported
+        // a periodic strategy is ignored with a warning, and `off` skips temporal liveness cycles
         let out = tlc_on(
             backend,
             dir.path(),
@@ -8588,14 +8589,8 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
             &["-tool", "-workers", "1", "-lncheck", "off", "Past"],
         );
         let f = frames(&stdout(&out));
-        assert_eq!(out.status.code(), Some(1), "{backend}: {f:#?}");
-        assert_eq!(codes(&f), [2262, 1102], "{backend}: {f:#?}");
-        assert_eq!(f[1].1, 1);
-        assert!(
-            f[1].2
-                .starts_with("Error: the TLC option -lncheck off is not supported:"),
-            "{f:#?}"
-        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+        assert!(f.iter().all(|(c, ..)| *c != 1000), "{backend}: {f:#?}");
 
         let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Boxed"]);
         let f = frames(&stdout(&out));

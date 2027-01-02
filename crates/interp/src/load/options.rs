@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
 pub use warpspec_value::DEFAULT_MAX_SET_SIZE;
 
+pub use warpspec_abi::check_order::CycleSearch;
 pub use warpspec_sema::evaluation::AfterAssigned;
 
 /// How to load and check a spec, beyond the spec and cfg themselves
@@ -20,6 +21,9 @@ pub struct Options {
     /// Leave the PROPERTIES that need the liveness pass unchecked, with a note, rather than
     /// refuse the spec (`--skip-liveness`)
     pub skip_liveness: bool,
+    /// Whether a breadth-first search looks for cycles that violate a temporal property once
+    /// it is done (TLC's `-lncheck off` skips that). A simulation always does, as TLC's does
+    pub cycle_search: CycleSearch,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
     /// Keep at most this many distinct states, as a fixed fingerprint table of this many
@@ -110,6 +114,7 @@ impl Default for Options {
             lib_first: Vec::new(),
             libs: Vec::new(),
             skip_liveness: false,
+            cycle_search: CycleSearch::Run,
             no_deadlock: false,
             slots: None,
             after_assigned: AfterAssigned::default(),

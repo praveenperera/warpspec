@@ -9,7 +9,7 @@ use super::stop::{StopCause, StopNotice};
 use crate::progress::Deepening;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
-use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
+use warpspec_abi::check_order::{ContinueExitPolicy, CycleSearch, KeepCallStack};
 use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::trace_recovery::{
     InvariantSite, RecoveryFailureKind, TraceFailure, TraceRecoveryOutcome,
@@ -111,7 +111,9 @@ pub(crate) enum Message<'a> {
     ComputingInit,
     /// A simulation computed this many initial states
     SimulationInit(u64),
-    /// The temporal properties are checked over the finished graph
+    /// The search of a spec with temporal properties is done
+    SearchedLiveness(&'a Stats),
+    /// The finished graph is searched for cycles that violate the temporal properties
     CheckingLiveness(&'a Stats),
     LivenessChecked,
     Failed(Failure<'a>),
@@ -648,9 +650,15 @@ impl<'a> Builder<'a> {
                     && messages.temporal.is_some()
                     && matches!(verdict, Verdict::Passed | Verdict::LivenessViolated { .. })
                 {
-                    self.message(Message::CheckingLiveness(&report.stats));
-                    if matches!(verdict, Verdict::Passed) {
-                        self.message(Message::LivenessChecked);
+                    self.message(Message::SearchedLiveness(&report.stats));
+                    match messages.cycle_search {
+                        CycleSearch::Run => {
+                            self.message(Message::CheckingLiveness(&report.stats));
+                            if matches!(verdict, Verdict::Passed) {
+                                self.message(Message::LivenessChecked);
+                            }
+                        }
+                        CycleSearch::Skip => {}
                     }
                 }
                 if unscheduled {

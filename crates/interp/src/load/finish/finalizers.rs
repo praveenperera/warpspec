@@ -384,6 +384,7 @@ impl Scheduled<'_> {
             possible_checks,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
+            cycle_search: opts.cycle_search,
             written_constraints: constraints,
             possible: !cfg.possible.is_empty(),
             replay_trace,

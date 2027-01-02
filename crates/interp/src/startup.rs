@@ -662,7 +662,11 @@ pub(crate) fn run_startup<'a>(
         Ok(plan) => plan,
         Err(e) => return settled(e.into()),
     };
-    m.output.messages.borrow_mut().temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
+    {
+        let mut messages = m.output.messages.borrow_mut();
+        messages.temporal = plan.as_ref().map(|p| p.schedule.solutions.len());
+        messages.cycle_search = m.prog.cycle_search;
+    }
     let under_symmetry = match mode {
         StartupMode::Search => prog.plan.symmetry.as_ref().and(plan.as_ref()),
         StartupMode::RandomWalk => None,

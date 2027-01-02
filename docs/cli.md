@@ -421,9 +421,9 @@ The default is one worker. Use `-deadlock` to turn off deadlock checks, `-fp` an
 - TLC would print an initial state that failed to evaluate
 - it is combined with `-continue`, `-dfid`, `-simulate`, `-generate` or `-dump`, or with both `-difftrace` and an `ALIAS`
 
-For a compiled breadth-first safety search without runtime effects, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` with a positive interval to change the directory from `states`. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
+For a compiled breadth-first safety search without runtime effects, `-checkpoint N` saves a WarpSpec checkpoint at intervals of N minutes. Use `-metadir DIR` to change the directory from `states`. Without a positive interval nothing is saved, and `-metadir` changes nothing. Use `-recover DIR` to resume a WarpSpec checkpoint. `-checkpoint 0` disables the timer. The interval for `warpspec check --checkpoint-interval` is in seconds, not minutes.
 
-`-depth N` and `-aril N` apply only to `-simulate` and `-generate`. Both `-lncheck final` and `-lncheck seqfinal` check liveness at the end. WarpSpec refuses `-lncheck off` because it cannot skip cycle checks alone and still check initial and action properties.
+`-depth N` and `-aril N` apply only to `-simulate` and `-generate`. Both `-lncheck final` and `-lncheck seqfinal` check liveness at the end. `-lncheck off` skips the search of the finished state graph for cycles, as in TLC. Invariants, initial and action properties, and the predicates of temporal properties on each state and step are still checked, so an error in one still stops the check. `-simulate` and `-generate` check temporal properties on each behavior under every strategy.
 
 ## `warpspec sany`
 

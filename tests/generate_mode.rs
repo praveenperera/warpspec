@@ -1272,28 +1272,21 @@ fn generate_postcondition_liveness_and_soundness_guards() {
         };
         // warpspec cannot report NoLivelock and NoStarvation jointly. TLC checks both
         // on generated behaviors even with exhaustive cycle checking disabled
-        let refused = run("DiningPhilosophers.cfg", &["-tool"]);
-        let text = stdout(&refused);
-        assert_eq!(refused.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
-            "{text}"
-        );
-        let off = run("DiningPhilosophers.cfg", &["-tool", "-lncheck", "off"]);
-        let text = stdout(&off);
-        assert_eq!(off.status.code(), Some(1), "{text}");
-        assert!(
-            text.contains("@!@!@STARTMSG 1102:1 @!@!@")
-                && text.contains("the TLC option -lncheck off is not supported")
-                && !text.contains("@!@!@STARTMSG 2185:"),
-            "{text}"
-        );
+        for options in [&["-tool"][..], &["-tool", "-lncheck", "off"]] {
+            let refused = run("DiningPhilosophers.cfg", options);
+            let text = stdout(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{text}");
+            assert!(
+                text.contains("@!@!@ENDMSG 2185 @!@!@\n@!@!@STARTMSG 1000:1 @!@!@"),
+                "{text}"
+            );
+        }
         let safety = write_file(
             dir.path(),
             "Safety.cfg",
             "CONSTANTS N = 5\nSPECIFICATION Spec\nINVARIANT TypeOK NoDeadlock\n",
         );
-        let out = run(safety.to_str().unwrap(), &[]);
+        let out = run(safety.to_str().unwrap(), &["-lncheck", "off"]);
         let text = stdout(&out);
         assert_eq!(
             out.status.code(),
