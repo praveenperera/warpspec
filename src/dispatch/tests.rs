@@ -929,6 +929,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
             why,
             interpreter: Some(report::Unanswered::Barred(barred)),
         })) => {
+            assert_eq!(why, "no lowering");
             assert_eq!(barred, NeedsCompiled::Checkpoint.why());
         }
         Ok(_) => panic!("expected Declined completion"),
