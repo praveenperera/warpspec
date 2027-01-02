@@ -999,7 +999,13 @@ mod tests {
         let keep = fs::read_to_string(&manifest).expect("manifest");
         let line = |name: &str| {
             let quoted = format!("\"{name}\": ");
-            keep.lines().find(|l| l.trim_start().starts_with(&quoted)).unwrap_or_else(|| panic!("{name}")).to_owned() + "\n"
+            let mut lines = keep.lines().skip_while(|l| !l.trim_start().starts_with(&quoted));
+            let mut field = lines.next().unwrap_or_else(|| panic!("{name}")).to_owned() + "\n";
+            while field.ends_with("[\n") || (field.contains("[\n") && !field.contains(']')) {
+                field += lines.next().expect("a list's end");
+                field.push('\n');
+            }
+            field
         };
         // a line cut from the end of an object leaves a comma before the brace
         let closed = |text: String| {
