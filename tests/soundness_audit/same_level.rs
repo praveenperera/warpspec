@@ -352,52 +352,83 @@ enum Supplier {
     Probe,
     /// The check's own run, after the probe stopped at its limit
     OwnRun,
+    /// The compiled search, which runs without a probe at a width given by hand
+    Compiled,
 }
 
-/// The compiled check cannot build the initial function. Both a cold check and
-/// a check promoted past the tier limit must report Grow, never Mark
+/// [`SPEC`] beside a function of 1,200 entries that all vary over 31 bits, 601 words where a state
+/// holds 512. TLC 2026.11.28 gives the same answer as for `SPEC`
+fn past_layouts() -> String {
+    SPEC.replace("MODULE UnresolvedLevel", "MODULE PastLayouts")
+        .replace(
+            "VARIABLES s, pc",
+            "VARIABLES s, pc, w\nWide(n) == [i \\in 1..1200 |-> n * 1000000000 + i]",
+        )
+        .replace("/\\ pc = 0\nGrow", "/\\ pc = 0 /\\ w = Wide(0)\nGrow")
+        .replace("UNCHANGED pc", "UNCHANGED pc /\\ w' = Wide(1)")
+        .replace("UNCHANGED s", "UNCHANGED s /\\ w' = Wide(1)")
+}
+
+/// No layout holds the state of [`past_layouts`]. Both a cold check and a check promoted past the
+/// tier limit must report Grow, never Mark, and so must a check of [`SPEC`] kept from widening,
+/// or one given the room by hand
 #[test]
 fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let (tla, cfg) = write_spec(dir.path(), "UnresolvedLevel", SPEC, CFG);
-    let base = ["check", arg(&tla), arg(&cfg), "--cpu", "--json"];
+    let past = write_spec(dir.path(), "PastLayouts", &past_layouts(), CFG);
+    let held = write_spec(dir.path(), "UnresolvedLevel", SPEC, CFG);
+    let base = ["check", arg(&past.0), arg(&past.1), "--cpu", "--json"];
     let jit = run(&[&base[..], &["--cpu-backend", "jit"]].concat());
     assert_eq!(jit.status.code(), Some(1), "{}", json(&jit));
     assert_eq!(json(&jit)["error"]["reason"], "unsupported");
     let promote = &[("WARPSPEC_TIER0_MAX_STATES", "0")][..];
     // a time limit the probe never reaches, so only it can supply the answer
     let ample_time = &[("WARPSPEC_TIER0_MAX_MS", "30000")][..];
-    for (at, extra, env, supplier) in [
+    for (at, (tla, cfg), extra, env, supplier) in [
         (
             "default cold race",
+            &past,
             &["--no-cache"][..],
             &[][..],
             Supplier::Either,
         ),
-        ("cold", &["--no-cache"], ample_time, Supplier::Probe),
-        ("promoted", &["--no-cache"], promote, Supplier::OwnRun),
+        ("cold", &past, &["--no-cache"], ample_time, Supplier::Probe),
+        (
+            "promoted",
+            &past,
+            &["--no-cache"],
+            promote,
+            Supplier::OwnRun,
+        ),
         (
             "promoted at a width too small",
+            &held,
             &["--no-cache", "--no-auto-widen"],
             promote,
             Supplier::OwnRun,
         ),
         (
             "promoted without widening",
+            &held,
             &["--no-cache", "--no-auto-widen", "--seq-words", "16"],
             promote,
-            Supplier::OwnRun,
+            Supplier::Compiled,
         ),
-        ("default cached race", &[], &[], Supplier::Either),
-        ("cached selection", &[], ample_time, Supplier::Probe),
+        ("default cached race", &past, &[], &[], Supplier::Either),
+        ("cached selection", &past, &[], ample_time, Supplier::Probe),
     ] {
+        let base = ["check", arg(tla), arg(cfg), "--cpu", "--json"];
         let out = tier0(&[&base[..], extra].concat())
             .envs(env.iter().copied())
             .output()
             .expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{at}: {v}");
-        assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+        let engine = match supplier {
+            Supplier::Either | Supplier::Probe | Supplier::OwnRun => "interp",
+            Supplier::Compiled => "jit",
+        };
+        assert_eq!(v["cpu_backend"], engine, "{at}: {v}");
         let took = (
             v["speculative"].as_str(),
             v["tier0"]["outcome"].as_str(),
@@ -410,6 +441,7 @@ fn the_default_backend_reaches_tlcs_violation_past_the_overflow() {
             Supplier::Either => &[finished_first, declined_first, own_run][..],
             Supplier::Probe => &[finished_first, declined_first],
             Supplier::OwnRun => &[own_run],
+            Supplier::Compiled => &[(None, None, None)],
         };
         assert!(expected.contains(&took), "{at}: {v}");
         assert_eq!(v["violation"]["property"], "A", "{at}: {v}");
