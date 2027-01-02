@@ -156,6 +156,8 @@ pub struct Resolver<'a> {
     /// The innermost ENABLED, WF or SF around the code being resolved, numbered apart from
     /// every other, or 0 outside all of them
     branch: u32,
+    /// The operator parameters read under an ENABLED
+    branched: Rc<Branched>,
     /// The last number [`Resolver::branch`] took
     branches: u32,
     /// Whether resolution followed any cfg `CONSTANT X <- Y` operator replacement
@@ -192,6 +194,7 @@ impl<'a> Resolver<'a> {
             home: None,
             branch: 0,
             branches: 0,
+            branched: g.fresh.branched.clone(),
             hit_replace: Cell::new(false),
             refused: None,
         }
@@ -279,7 +282,7 @@ impl<'a> Resolver<'a> {
             .zip(&d.op_arity)
             .map(|(p, &a)| (p.clone(), param_entry(a)))
             .collect();
-        let branched = self.g.fresh.branched(d);
+        let branched = self.branched.of(d);
         self.with_frame(params, |c| {
             if let Some(f) = c.frames.last_mut() {
                 let names = branched.iter().map(|&of| BranchedName { of, fresh: None });
@@ -289,11 +292,13 @@ impl<'a> Resolver<'a> {
         })
     }
 
-    /// A top-level expression, in no frame; a reference the binding pass refused refuses it.
-    /// It can hold the text of any definition a SPECIFICATION applies, so an ENABLED in it may
-    /// prime apart the variables of every instance
-    pub fn top(&mut self, a: &Ast) -> Result<Expr, ReferenceError> {
+    /// A top-level expression, in no frame, with the operator parameters its own LET
+    /// definitions read under an ENABLED; a reference the binding pass refused refuses it. It can
+    /// hold the text of any definition a SPECIFICATION applies, so an ENABLED in it may prime
+    /// apart the variables of every instance
+    pub fn top(&mut self, a: &Ast, branched: Rc<Branched>) -> Result<Expr, ReferenceError> {
         self.home = self.g.fresh.every_scope();
+        self.branched = branched;
         let e = self.expr(a);
         self.settled(e)
     }

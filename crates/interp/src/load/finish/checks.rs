@@ -243,7 +243,7 @@ impl<'a> Resolved<'a> {
 
     fn resolve(&self, a: &Ast) -> L<Expr> {
         let mut e = Resolver::new(&self.globals())
-            .top(a)
+            .top(a, self.loader.branched_in(a, &self.fresh_scopes))
             .map_err(refused_reference)?;
         refuse_effectful_let_inst_subs(&mut e, &self.effectful);
         Ok(e)

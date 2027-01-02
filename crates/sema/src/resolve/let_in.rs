@@ -15,7 +15,7 @@ impl<'a> Resolver<'a> {
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let wrapped = d.is_wrapped();
-            let branched = self.g.fresh.branched(d);
+            let branched = self.branched.of(d);
             let (entry, override_body) = match &d.origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
@@ -111,7 +111,7 @@ impl<'a> Resolver<'a> {
                     InstanceRole::LetLevelOnly | InstanceRole::LetPrivateLevelOnly
                 );
                 let hir_instance = hir_role(d.instance);
-                let params = self.g.fresh.arities(d);
+                let params = self.branched.arities(d);
                 let had_override = override_body.is_some();
                 let (mut body, def_replaced) = if level_only {
                     (Expr::bool(false), false)

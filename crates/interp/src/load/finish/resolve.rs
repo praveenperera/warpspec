@@ -189,7 +189,7 @@ impl<'a> Indexed<'a> {
                             &mut locations,
                         );
                     }
-                    let params = fresh_scopes.arities(d);
+                    let params = fresh_scopes.branched().arities(d);
                     let read_once = warpspec_sema::resolve::read_once(&body, &params);
                     let recursive = d.in_recursive;
                     let library = loader.library_def(OpId::from_index(id));

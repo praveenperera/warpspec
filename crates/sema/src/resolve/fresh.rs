@@ -54,7 +54,7 @@ pub struct FreshScopes {
     /// where none of the operators it reaches reads one
     pub special: HashMap<(OpId, BTreeSet<String>), OpId>,
     /// The operator parameters each definition reads under an ENABLED it states
-    pub(super) branched: Branched,
+    pub(super) branched: Rc<Branched>,
 }
 
 /// The operator parameters read under an ENABLED, by the definition that takes them
@@ -64,7 +64,7 @@ pub struct FreshScopes {
 /// an instance substitutes in the module the body is written in. So each parameter listed here
 /// is followed, past the ones its definition writes, by one that takes the argument as such an
 /// ENABLED reads it
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Branched {
     /// The positions of a global or LET definition's parameters, by the definition's address,
     /// which the loader keeps alive while it resolves
@@ -85,20 +85,27 @@ impl Branched {
         true
     }
 
+    /// The arities of the parameters `d` takes: those it writes, then one for each listed
+    pub fn arities(&self, d: &Def) -> Vec<u32> {
+        let written = d.op_arity.iter().map(|&a| a as u32);
+        let again = self.of(d);
+        let again = again.iter().map(|&i| d.op_arity[i as usize] as u32);
+        written.chain(again).collect()
+    }
+
     /// Numbers the lists of the global operators, whose definitions are `defs`
     pub fn number(&mut self, defs: &[Arc<Def>]) {
         self.ops = defs.iter().map(|d| self.of(d)).collect();
     }
 
     /// The positions listed for global operator `id`, in order
-    pub(super) fn of_op(&self, id: OpId) -> &[u32] {
-        self.ops.get(id.index()).map_or(&[], |v| v)
+    pub(super) fn of_op(&self, id: OpId) -> Rc<[u32]> {
+        self.ops.get(id.index()).cloned().unwrap_or_default()
     }
 
     /// The positions listed for `d`, in order
     pub fn of(&self, d: &Def) -> Rc<[u32]> {
-        let none = || Rc::from([]);
-        self.params.get(&address(d)).cloned().unwrap_or_else(none)
+        self.params.get(&address(d)).cloned().unwrap_or_default()
     }
 }
 
@@ -120,7 +127,7 @@ impl FreshScopes {
             ops,
             at: HashMap::new(),
             special,
-            branched,
+            branched: Rc::new(branched),
         }
     }
 
@@ -132,18 +139,9 @@ impl FreshScopes {
             .then(|| Rc::new(self.slots.keys().cloned().collect()))
     }
 
-    /// The parameters of `d` read under an ENABLED it states (see [`Branched`])
-    pub fn branched(&self, d: &Def) -> Rc<[u32]> {
-        self.branched.of(d)
-    }
-
-    /// The arities of the parameters `d` takes here: those it writes, then one for each listed
-    /// in [`Branched`]
-    pub fn arities(&self, d: &Def) -> Vec<u32> {
-        let written = d.op_arity.iter().map(|&a| a as u32);
-        let again = self.branched(d);
-        let again = again.iter().map(|&i| d.op_arity[i as usize] as u32);
-        written.chain(again).collect()
+    /// The parameters the definitions read under an ENABLED
+    pub fn branched(&self) -> &Branched {
+        &self.branched
     }
 
     /// Places the ENABLED, WF or SF `a` in a definition stated in `scope`; one node two

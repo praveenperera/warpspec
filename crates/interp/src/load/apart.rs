@@ -219,6 +219,18 @@ impl Loader<'_> {
         }
         (scopes, specials)
     }
+
+    /// The operator parameters read under an ENABLED, those of the LET definitions in the
+    /// top-level expression `a` included
+    pub(super) fn branched_in(&self, a: &Ast, scopes: &FreshScopes) -> Rc<Branched> {
+        let mut s = Stated::new(self, scopes.branched().clone());
+        s.grew = !scopes.slots.is_empty();
+        while std::mem::take(&mut s.grew) {
+            s.used.clear();
+            s.walk(a, false);
+        }
+        Rc::new(s.branched)
+    }
 }
 
 /// What the definitions state under an ENABLED, WF or SF, as TLC reads it: the statement's own
@@ -253,19 +265,24 @@ enum Lexical<'l> {
 }
 
 impl<'l, 'a> Stated<'l, 'a> {
-    /// What every definition `loader` holds states, or nothing where no ENABLED primes a
-    /// variable apart
-    fn by(loader: &'l Loader<'a>, any: bool) -> Self {
-        let mut s = Stated {
+    fn new(loader: &'l Loader<'a>, branched: Branched) -> Self {
+        Stated {
             loader,
             at: Vec::new(),
             roots: Vec::new(),
-            branched: Branched::default(),
-            grew: any,
+            branched,
+            grew: false,
             scope: &DefScope::Outside,
             names: Vec::new(),
             used: HashSet::new(),
-        };
+        }
+    }
+
+    /// What every definition `loader` holds states, or nothing where no ENABLED primes a
+    /// variable apart
+    fn by(loader: &'l Loader<'a>, any: bool) -> Self {
+        let mut s = Self::new(loader, Branched::default());
+        s.grew = any;
         // a definition passes its own parameter on to one read under an ENABLED elsewhere
         while std::mem::take(&mut s.grew) {
             s.at.clear();

@@ -365,7 +365,7 @@ impl<'a> Resolver<'a> {
                     args.len()
                 )));
             }
-            let args = self.operands(args, arities, self.g.fresh.branched.of_op(id));
+            let args = self.operands(args, arities, &self.branched.of_op(id));
             let rebound = matches!(found, Occurrence::Bound(b) if b.rebound);
             let reference = Reference {
                 entry: entry_for(self.op_wrapped(id), rebound, name.origin()),
