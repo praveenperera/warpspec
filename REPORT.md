@@ -3,7 +3,7 @@ Mode:       1 permissionMode:auto
 
 Continues the earlier session from `a5eec8c6a`. All 15 rows give TLC's answer on `jit`, `interp`, `auto`, `--compact` and `--spill`, and so do 214 of 225 neighbours; the other 11 are explained below or stop outside this task.
 
-Code and docs are pushed. The new audit module, the restored expectations and the full suites are being built and run on the final code; the results follow.
+Code, docs and tests are pushed. `soundness_audit/composition_places.rs` (207 cases) passes on the interpreter, the cold default check, the JIT in memory, compact and spilled, and on rustc for the first case of each table. Direct PTX emits `AcCdot` and `AcCdotMemo` again (`tests/device_emission.rs`). The full suites and clippy are running.
 
 ## Commits so far
 - `06e5c659e` Infer a composed Boolean as a guard
