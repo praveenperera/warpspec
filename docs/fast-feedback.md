@@ -58,6 +58,9 @@ pull request, and `ci-required` needs them. See [local audit limits](../xtask/RE
 The interpreter's own unit tests run first and compile it unoptimized, since they take about a
 second at either level and the optimized build takes four times as long. Every suite that searches
 with the interpreter keeps it optimized there, and so do all tests of `ci.yml`.
+The checker that runs the sentinel models is built with the interpreter at level 1. Unoptimized, it
+would hide a slowdown that costs the same at every level, and the largest model would come too near
+its time limit.
 
 On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
 answers on one runner. It builds the product and runs the sentinel models only when the change

@@ -113,8 +113,9 @@ jobs:
       - name: Build the CPU checker and xtask
         id: build
         if: ${{ !cancelled() && steps.plan.outputs.rust == 'true' && steps.plan.outputs.product == 'true' }}
+        # level 1 compiles faster than level 2, and the models stay far from their time limits
         run: |
-          cargo build --locked -p warpspec
+          cargo build --locked --config profile.dev.package.warpspec-interp.opt-level=1 -p warpspec
           cargo build --locked --manifest-path xtask/Cargo.toml
           mkdir bin
           cp target/debug/warpspec xtask/target/debug/xtask bin/
