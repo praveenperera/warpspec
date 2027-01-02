@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', '.github/workflows/miri.yml']
+    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', 'scripts/miri_tableau.py', '.github/workflows/miri.yml']
   pull_request:
     branches: [master]
-    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', '.github/workflows/miri.yml']
+    paths: ['crates/intern/**', 'crates/value/**', 'crates/abi/**', 'crates/store/**', 'crates/tableau/**', 'crates/host/**', 'scripts/miri_tableau.py', '.github/workflows/miri.yml']
 
 concurrency:
   group: miri-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
@@ -49,7 +49,7 @@ jobs:
           if printf '%s\n' "$changed" | grep -qE '^crates/(intern|value|abi|store|host)/'; then
             run_core=true
           fi
-          if printf '%s\n' "$changed" | grep -qE '^crates/(tableau|sema|syntax)/'; then
+          if printf '%s\n' "$changed" | grep -qE '^(crates/(tableau|sema|syntax)/|scripts/(miri_tableau|ci_tests)\.py$)'; then
             run_tableau=true
           fi
           echo "run_core=$run_core" >> "$GITHUB_OUTPUT"
@@ -111,9 +111,9 @@ jobs:
           unset CARGO_TARGET_DIR
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component miri,rust-src
           cargo miri setup
-      # the skipped tests build automata or schedules too large to interpret within minutes
+      # Miri interprets a process's threads one at a time, so the script runs a process per test
       - name: Check shared liveness automata and products
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --skip promise_automata_accept_the_expansions_lassos --skip promise_automaton_stops_at_max_nodes_before_product_blowup --skip a_failing_tick_stops_the_schedule_build_at_once --skip an_expansion_accepts_the_lassos_its_nested_formula_holds_on --skip a_deeply_nested_leads_to_expands_within_a_small_budget
+          python3 scripts/miri_tableau.py
