@@ -53,6 +53,26 @@ impl UnionOrder {
     }
 }
 
+/// How TLC holds a union it may not compute at once
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnionForm {
+    /// Unbuilt, its operands tested in this order where the syntax tells it
+    Lazy(Option<UnionOrder>),
+    /// Unbuilt or as one enumeration, which compares the members of the operands and so may
+    /// raise before any member is tested
+    MayBuild,
+}
+
+impl UnionForm {
+    /// The form for operands TLC computes at once or not as `left` and `right` say
+    pub(crate) fn of(left: Option<bool>, right: Option<bool>) -> UnionForm {
+        match (left, right) {
+            (Some(false), _) | (_, Some(false)) => UnionForm::Lazy(UnionOrder::of(left, right)),
+            (Some(true) | None, Some(true) | None) => UnionForm::MayBuild,
+        }
+    }
+}
+
 impl SetClass {
     /// Whether TLC computes with the set at once, keeps it lazily, or may do either
     pub fn reduces(self) -> Option<bool> {

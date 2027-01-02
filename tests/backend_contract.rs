@@ -1,8 +1,12 @@
 //! The same Cut checks and witnesses through each forced runner
+
 #[path = "support/harness.rs"]
 mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
+#[allow(dead_code)]
+#[path = "../crates/reference/src/rustc/mod.rs"]
+mod rustc;
 use serde_json::{Value, json};
 use std::{fs, process::Command, sync::LazyLock};
 use warpspec_abi::wire::claim::{
@@ -41,6 +45,13 @@ fn fixture(cfg: &str) -> tempfile::TempDir {
     dir
 }
 
+static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+    jsonschema::draft202012::new(
+        &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
+    )
+    .unwrap()
+});
+
 fn check_spec(
     name: &str,
     tla: &str,
@@ -49,16 +60,10 @@ fn check_spec(
     cuda: Option<&str>,
     exit: i32,
 ) -> Value {
-    static SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
-        jsonschema::draft202012::new(
-            &serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap(),
-        )
-        .unwrap()
-    });
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
     fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    let mut cmd = Command::new(harness::program_for(args));
     // tier 0 answers models this small before a cold JIT is built, so with it on, the engine
     // that answers depends on what the code cache already holds
     cmd.current_dir(dir.path())
@@ -341,17 +346,31 @@ fn metal_and_automatic_selection() {
 
 #[cfg(not(target_os = "macos"))]
 #[test]
+fn a_forced_check_without_a_cuda_device_is_refused() {
+    let dir = fixture("");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .current_dir(dir.path())
+        .args(["check", "Cut.tla", "--json", "--gpu"])
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("WARPSPEC_TIER0", "off")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .output()
+        .unwrap();
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    SCHEMA.validate(&r).unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(out.status.code(), Some(1), "{r}");
+    assert_eq!(r["exit_code"], 1);
+    assert_eq!(r["error"]["kind"], "gpu_unavailable");
+    assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
+    assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn cuda_compilers() {
-    if warpspec_cuda::driver::Driver::load()
-        .and_then(|driver| driver.device(0))
-        .is_err()
-    {
-        let r = check("", &["--gpu"], None, 1);
-        assert_eq!(r["error"]["kind"], "gpu_unavailable");
-        assert_eq!(r["gpu_ineligible"]["outcome"], "refused");
-        assert_eq!(r["gpu_ineligible"]["blockers"][0]["kind"], "device");
-        return;
-    }
     for compiler in ["ptx", "nvrtc"] {
         cut(&["--gpu"], Some(compiler), "gpu", None);
         check_unsupported_gpu_evidence_falls_back_to_tlc(Some(compiler));
@@ -362,7 +381,7 @@ fn cuda_compilers() {
 fn text_output_reports_decline_note_and_forced_refusal_hint() {
     let dir = fixture("");
     let run_text = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        Command::new(harness::program_for(args))
             .current_dir(dir.path())
             .args(["check", "Cut.tla"])
             .args(args)
@@ -462,7 +481,7 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
 fn forced_refusal_and_automatic_fallback() {
     let check_with_gpu_env = |cfg: &str, args: &[&str], no_gpu: bool, exit: i32| -> Value {
         let dir = fixture(cfg);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program_for(args));
         cmd.current_dir(dir.path())
             .args(["check", "Cut.tla", "--json"])
             .args(args)
@@ -714,8 +733,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert_ne!(request.execution, again.execution);
         assert_eq!(request.startup, again.startup);
         assert_eq!(
-            runner::rustc::prepare(&package, &request).unwrap().label(),
-            runner::rustc::prepare(&package, &again).unwrap().label()
+            rustc::prepare(&package, &request).unwrap().label(),
+            rustc::prepare(&package, &again).unwrap().label()
         );
         assert!(
             ready
@@ -754,8 +773,8 @@ fn equal_width_models_cannot_exchange_executables_or_finished_claims() {
         assert!(ready.packed_request(&bound, &passing).is_err());
         assert!(matches!(runner::jit::JitRun::new(&passing, &request),
             Err(runner::jit::JitError::Refused(_))));
-        assert!(matches!(runner::rustc::prepare(&passing, &request),
-            Err(runner::rustc::Refused::Request(_))));
+        assert!(matches!(rustc::prepare(&passing, &request),
+            Err(rustc::Refused::Request(_))));
         let exit = runner::jit::JitRun::new(&failing, &request).unwrap().search_with(&Default::default()).unwrap();
         assert!(matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::ExpansionStop(e))
             if matches!(&e.failure, ExpansionFault::Check(SuccessorCheck::Invariant { which, .. }) if which.name.as_str() == "Inv")));

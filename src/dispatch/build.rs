@@ -9,13 +9,12 @@
 //! publish a result computed past an unvalidated or skipped write
 
 use super::{
-    CPU_REQUEST, CheckEffects, Engine, Path, Plan, Prepared, Run, TraceWalks, eligibility,
-    lower_decline, prepare,
+    CPU_REQUEST, CheckEffects, Path, Plan, Prepared, Run, TraceWalks, cpu_plan, eligibility,
+    lower_decline,
 };
 use crate::cache::{CodeUse, Store};
 use crate::report::{self, Fallback, FallbackKind};
 use crate::request::{Backend, Cpu, Mode, Request};
-use crate::runner::rustc;
 use std::path::Path as FilePath;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -91,10 +90,8 @@ enum StartupBuild {
 
 /// What a build came to
 enum Outcome {
-    /// The rustc runner could not be built because cargo is unavailable
-    NoCargo,
     /// The model compiled, with the cache entry that keeps its code unless the cache is off
-    Built(Engine, Option<CodeUse>),
+    Built(Option<CodeUse>),
     /// The compiler declined the model
     Declined(Fallback),
 }
@@ -106,7 +103,7 @@ pub(super) fn run(
     store: Option<&Store>,
     mut output: report::Output,
 ) -> ExitCode {
-    let engine = match (&r.mode, r.backend) {
+    match (&r.mode, r.backend) {
         (Mode::Walk(_), _) => {
             return output.stop(Stop::Unsupported(
                 "--build-only builds a search, not --simulate or --generate".into(),
@@ -121,21 +118,14 @@ pub(super) fn run(
             return output.stop(stop);
         }
         (_, Backend::Cpu(cpu) | Backend::Automatic { cpu, .. }) => match cpu {
-            Cpu::Auto | Cpu::Jit => Engine::Jit,
-            Cpu::Rustc if store.is_some_and(Store::keeps_runners) => Engine::Rustc,
-            Cpu::Rustc => {
-                return output.stop(Stop::Unsupported(
-                    "--build-only --cpu-backend rustc with the cache off, which keeps no runner"
-                        .into(),
-                ));
-            }
+            Cpu::Auto | Cpu::Jit => {}
             Cpu::Interp => {
                 return output.stop(Stop::Unsupported(
                     "--build-only has nothing to build for the interpreter".into(),
                 ));
             }
         },
-    };
+    }
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the build's effects: {e}"))),
@@ -158,7 +148,6 @@ pub(super) fn run(
         ))),
         StartupOutcome::Ready(ready) => Ok(StartupBuild::Ready(build(
             &ready,
-            engine,
             r.compile,
             store,
             &mut output,
@@ -183,8 +172,8 @@ pub(super) fn run(
     }
     match result {
         Ok(StartupBuild::Settled(answer)) => output.show(Ok(answer), Vec::new(), &effects),
-        Ok(StartupBuild::Ready(Ok(Outcome::Built(engine, code)))) => {
-            output.start(Path::Compiled(engine));
+        Ok(StartupBuild::Ready(Ok(Outcome::Built(code)))) => {
+            output.start(Path::Compiled);
             output.cached(code);
             output.built()
         }
@@ -192,9 +181,6 @@ pub(super) fn run(
             output.record_fallback(cause.kind);
             let why = format!("--build-only built nothing: {}", cause.why);
             output.show(Ok(report::Completion::declined(why)), Vec::new(), &effects)
-        }
-        Ok(StartupBuild::Ready(Ok(Outcome::NoCargo))) => {
-            output.show(Ok(report::Completion::NoCargo), Vec::new(), &effects)
         }
         Ok(StartupBuild::Ready(Err(stop))) | Err(stop) => {
             output.show(Err(stop.without_prints()), Vec::new(), &effects)
@@ -205,7 +191,6 @@ pub(super) fn run(
 /// Compiles the model and keeps its code in the cache, under the key the check looks it up by
 fn build(
     ready: &ReadyRun<'_, LiveEffects>,
-    engine: Engine,
     opts: CompileOptions,
     store: Option<&Store>,
     output: &mut report::Output,
@@ -218,7 +203,7 @@ fn build(
         Ok(input) => input,
         Err(e) => return Ok(Outcome::Declined(Fallback::startup(&e))),
     };
-    let compilation = engine.compilation(opts);
+    let compilation = cpu_plan(opts);
     let generating = Instant::now();
     let package = match compilation.compile(&input) {
         Ok(package) => package,
@@ -237,45 +222,18 @@ fn build(
     let request = ready.packed_request(&bound, &package)?;
     let keyed =
         store.and_then(|store| store.keyed(ready.source_deps(), &input, compilation, &package));
-    let prepared = match prepare(
-        engine,
+    let built = Prepared::of(
         &package,
         &request,
         None,
         keyed.as_ref(),
         TraceWalks::OnDemand,
         output,
-    ) {
-        Ok(prepared) => prepared,
-        Err(Run::Declined(why)) => return Ok(Outcome::Declined(Fallback::runner(why))),
-        Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-        Err(Run::NoCargo) => return Ok(Outcome::NoCargo),
-    };
-    match prepared {
-        Prepared::Jit(_, code) => Ok(Outcome::Built(engine, code)),
-        // the runner is compiled only into its cache entry, so nothing is built without one
-        Prepared::Rustc(source) => {
-            let keyed = keyed
-                .as_ref()
-                .filter(|keyed| keyed.keeps_runners())
-                .ok_or_else(|| {
-                    Stop::Unsupported(
-                        "--build-only built nothing: the cache has no entry to keep the runner in"
-                            .into(),
-                    )
-                })?;
-            let building = Instant::now();
-            let runner = match keyed.runner(&source) {
-                Ok(runner) => runner,
-                Err(e) if e.is::<rustc::NoCargo>() => {
-                    return Ok(Outcome::NoCargo);
-                }
-                Err(e) => return Err(Stop::Fault(format!("build the rustc runner: {e:#}"))),
-            };
-            if !runner.code.hit {
-                output.spent_building(building.elapsed());
-            }
-            Ok(Outcome::Built(engine, Some(runner.code.clone())))
-        }
+    )
+    .and_then(|prepared| prepared.built(output));
+    match built {
+        Ok(code) => Ok(Outcome::Built(code)),
+        Err(Run::Declined(why)) => Ok(Outcome::Declined(Fallback::runner(why))),
+        Err(Run::Failed(why)) => Err(Stop::Fault(why)),
     }
 }

@@ -1,0 +1,853 @@
+{
+  "case": {
+    "id": "SymLiveFail",
+    "spec": "specs/regress/SymLive.tla",
+    "cfg": "SymLiveFail"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymLive.tla": "e5b95ed79671231172b644853e6789aa6435870b91e6535f1ab837288c9024a9",
+    "SymLiveFail.cfg": "08e98b37d02ac92f8e0ef4875bdff7fa25a52fa601da3b4130be936830fd2056"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 17,
+          "distinct": 9,
+          "depth": 6
+        },
+        "failure": {
+          "properties": [
+            "NeverAllDone"
+          ]
+        },
+        "trace": [
+          {
+            "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+            "turn": "a"
+          },
+          {
+            "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+            "turn": "a"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"idle\")",
+            "turn": "a"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"idle\")",
+            "turn": "b"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"busy\")",
+            "turn": "b"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"done\")",
+            "turn": "b"
+          }
+        ],
+        "back_to": 6,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 17,
+          "distinct": 9,
+          "depth": 6
+        },
+        "failure": {
+          "properties": [
+            "NeverAllDone"
+          ]
+        },
+        "trace": [
+          {
+            "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+            "turn": "a"
+          },
+          {
+            "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+            "turn": "a"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"idle\")",
+            "turn": "a"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"idle\")",
+            "turn": "b"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"busy\")",
+            "turn": "b"
+          },
+          {
+            "pc": "(a :> \"done\" @@ b :> \"done\")",
+            "turn": "b"
+          }
+        ],
+        "back_to": 6,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 17,
+            "distinct": 9,
+            "depth": 6
+          },
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"idle\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "NeverAllDone"
+            ]
+          },
+          "trace": [
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"idle\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"idle\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"busy\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "a"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"busy\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "b"
+            },
+            {
+              "pc": "(a :> \"done\" @@ b :> \"done\")",
+              "turn": "a"
+            }
+          ],
+          "back_to": 6,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

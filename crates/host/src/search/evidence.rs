@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn later_successors_rejects_malformed_and_missing_walks() {
-        let storage = Storage::default();
+        let storage = Storage::default().resolve().unwrap();
 
         let states0 = Discovered::<LaterModel<0>>::new(None).unwrap();
         let table0 = Visited::new::<LaterModel<0>>(&storage, Numbering::KeysAlone).unwrap();
@@ -731,7 +731,7 @@ mod tests {
         use warpspec_abi::TrapClass;
 
         let model = LaterModel::<MODE>::meta().name;
-        let storage = Storage { graph: true, workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() };
+        let storage = Storage { graph: true, workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() }.resolve().unwrap();
         let request = Request {
             startup: StartupId::fresh(), execution: ExecutionId::fresh(), encoding: Encoding::Scalar,
             model: model.to_owned().try_into().unwrap(), words: std::num::NonZeroU64::MIN,

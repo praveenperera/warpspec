@@ -213,9 +213,8 @@ pub const RETIRED_MODULES: &[RetiredModule] = &[
     RetiredModule {
         crate_dir: ".",
         module: "zero_rustc",
-        owner: "compiled CPU models run through src/runner, in process by the JIT or as a \
-                standalone rustc runner, and settle through the host's claim search and the \
-                reference machine",
+        owner: "compiled CPU models run through src/runner, in process by the JIT, and settle \
+                through the host's claim search and the reference machine",
     },
     RetiredModule {
         crate_dir: "crates/interp",
@@ -342,11 +341,11 @@ pub const RUSTC_GATES: &[&str] = &[
     "BackendList",
 ];
 
-/// The functions of the command that hand a model to the `rustc` runner, which starts at
+/// The functions of the `rustc` reference that hand a model to its runner, which starts at
 /// `rustc::prepare`. Any other function that does is a test's
 pub const RUNNER_BUILDS: &[(&str, &str)] = &[
-    ("src/conform.rs", "compiled"),
-    ("src/dispatch.rs", "prepare"),
+    ("crates/reference/src/engine.rs", "conforming"),
+    ("crates/reference/src/engine.rs", "of"),
 ];
 
 /// A function of a command line test that runs `rustc` on every test run
@@ -363,29 +362,9 @@ pub struct RustcTest {
 /// A test that compares `rustc`'s answers with another backend's is none of them
 pub const RUSTC_TESTS: &[RustcTest] = &[
     RustcTest {
-        path: "tests/cache_eviction.rs",
-        test: "a_zero_cache_limit_keeps_no_rustc_build_or_runner",
-        reason: "needs the target directory and the runner only a rustc build leaves",
-    },
-    RustcTest {
-        path: "tests/cache_eviction.rs",
-        test: "racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt",
-        reason: "needs a runner that checks share",
-    },
-    RustcTest {
         path: "tests/check.rs",
         test: "built_runner",
         reason: "builds the runner whose own command line its callers test",
-    },
-    RustcTest {
-        path: "tests/check.rs",
-        test: "a_build_with_the_cache_off_never_claims_a_rustc_runner",
-        reason: "tests what a rustc build reports with the cache off",
-    },
-    RustcTest {
-        path: "tests/check.rs",
-        test: "a_pruned_runtime_tree_is_rewritten",
-        reason: "tests the runtime tree only a rustc build reads",
     },
     RustcTest {
         path: "tests/check.rs",
@@ -394,7 +373,7 @@ pub const RUSTC_TESTS: &[RustcTest] = &[
     },
     RustcTest {
         path: "tests/check.rs",
-        test: "cargo_build_target_config_still_runs_this_spec",
+        test: "a_cargo_build_target_still_runs_this_spec_on_the_reference",
         reason: "tests the Cargo configuration only a rustc build reads",
     },
     RustcTest {
@@ -403,34 +382,24 @@ pub const RUSTC_TESTS: &[RustcTest] = &[
         reason: "tests the process only the rustc backend searches in",
     },
     RustcTest {
-        path: "tests/check.rs",
-        test: "checks_run_without_cargo_on_path",
-        reason: "asks for rustc where there is no Cargo, which builds nothing",
-    },
-    RustcTest {
-        path: "tests/code_cache.rs",
-        test: "failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry",
-        reason: "tests what a failed rustc build leaves in the cache",
-    },
-    RustcTest {
-        path: "tests/conform.rs",
-        test: "rustc_runners_follow_the_cache_policy",
-        reason: "tests which runners the cache keeps",
-    },
-    RustcTest {
-        path: "tests/dispatch_faults.rs",
-        test: "a_failed_runner_build_is_not_a_refusal",
-        reason: "replaces Cargo with one that fails, which builds nothing",
-    },
-    RustcTest {
         path: "tests/handles.rs",
-        test: "signals_pause_rustc_runner_and_recover_uninterrupted_result",
+        test: "signals_pause_a_compiled_search_and_recover_the_uninterrupted_result",
         reason: "tests the signals passed on to a runner",
     },
     RustcTest {
         path: "tests/progress.rs",
         test: "the_rustc_runner_reports_through_its_stderr",
         reason: "tests the progress read from a runner",
+    },
+    RustcTest {
+        path: "tests/removed_cpu_backend.rs",
+        test: "spellings",
+        reason: "names the removed backend, which is refused before anything starts",
+    },
+    RustcTest {
+        path: "tests/removed_cpu_backend.rs",
+        test: "the_named_replacements_answer_and_help_lists_no_other",
+        reason: "looks for the removed backend's name in the help",
     },
     RustcTest {
         path: "tests/rustc_package.rs",
@@ -632,13 +601,6 @@ pub const SINGLE_OWNERS: &[SingleOwner] = &[
         owners: &["crates/host/src/storage.rs"],
         patterns: &[Pattern::Struct("ResolvedStorage")],
         why: "storage.rs alone resolves a search's keys, capacities and memory budget",
-    },
-    SingleOwner {
-        job: "artifact-lease",
-        scope: Scope::Crate("."),
-        owners: &["src/cache/lease.rs"],
-        patterns: &[Pattern::Struct("ArtifactLease")],
-        why: "one lease type keeps a cached artifact from eviction while a check runs it",
     },
     SingleOwner {
         job: "fallback-policy",
@@ -962,7 +924,6 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
             "warpspec-pcal",
             "warpspec-store",
             "warpspec-syntax",
-            "warpspec-tableau",
             "warpspec-trace",
             "warpspec-value",
         ],
@@ -1042,6 +1003,29 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
     ("warpspec-modules", &["warpspec-syntax"]),
     ("warpspec-pcal", &[]),
     ("warpspec-ptx", &["warpspec-abi", "warpspec-lir"]),
+    // compiles the product's modules, so it has the product's edges; nothing may depend on it
+    (
+        "warpspec-reference",
+        &[
+            "warpspec-abi",
+            "warpspec-cachefile",
+            "warpspec-cranelift",
+            "warpspec-cuda",
+            "warpspec-gen",
+            "warpspec-gpu",
+            "warpspec-host",
+            "warpspec-intern",
+            "warpspec-interp",
+            "warpspec-lir",
+            "warpspec-metal",
+            "warpspec-modules",
+            "warpspec-pcal",
+            "warpspec-store",
+            "warpspec-syntax",
+            "warpspec-trace",
+            "warpspec-value",
+        ],
+    ),
     (
         "warpspec-sema",
         &[
@@ -1286,6 +1270,18 @@ pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
     EnvVarOwner {
         file: "crates/interp/src/host.rs",
         why: "owns live host adapter PATH and TLA+ IOEnv lookups",
+    },
+    EnvVarOwner {
+        file: "crates/reference/src/config.rs",
+        why: "owns CARGO_HOME and the environment cargo inherits for a reference build",
+    },
+    EnvVarOwner {
+        file: "crates/reference/src/rustc/mod.rs",
+        why: "owns CARGO and the build variables a reference build must not inherit",
+    },
+    EnvVarOwner {
+        file: "crates/reference/src/store.rs",
+        why: "owns RUSTC for the compiler version a stored reference build is keyed by",
     },
     EnvVarOwner {
         file: "crates/sema/src/order.rs",

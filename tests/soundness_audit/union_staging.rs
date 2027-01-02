@@ -9,7 +9,7 @@ use serde_json::json as state_json;
 
 use crate::evaluation_order::{self, assert_answer, assert_declined, forces_compiled};
 use crate::gen_error_class::{Answer, Decline, assert_answers, assert_verdict_declined};
-use crate::harness::{counts, json, run};
+use crate::harness::{counts, json, run, tier0};
 use crate::support::{
     BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, check_modes, write_spec,
 };
@@ -20,6 +20,10 @@ fn spec(next: &str, body: &str) -> String {
         "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}\n{body}\n====\n"
     )
 }
+
+/// Why a compiled check asked for by name declines a union whose building may compare members
+/// that do not compare
+const UNTOLD_UNION: &str = "a union TLC may build of sets whose members may not compare";
 
 const INV_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
 
@@ -76,8 +80,13 @@ fn assert_union_case(
     want: &evaluation_order::Answer<'_>,
     decline: Option<evaluation_order::Decline>,
 ) {
-    for backend in BACKENDS.into_iter().chain(["interp"]) {
+    // `auto` keeps the probe off, whose own answer would hide a wrong compiled one
+    for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
         for (mode, (code, v)) in check_modes(tla, INV_CFG, &[], backend) {
+            // the interpreter, which answers what the compiler declines, has no other storage
+            if backend == "auto" && mode != "auto exact" {
+                continue;
+            }
             let at = format!("{what} on {mode}");
             if let Some(why) = decline.filter(|_| forces_compiled(backend) && code == Some(1)) {
                 assert_declined(&at, code, &v, why);
@@ -86,6 +95,22 @@ fn assert_union_case(
             }
         }
     }
+    // the probe gives up after one state, so the compiled search or its fallback answers
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", tla, INV_CFG);
+    let out = tier0(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--no-cache",
+        "--json",
+    ])
+    .env("WARPSPEC_TIER0_MAX_STATES", "1")
+    .output()
+    .expect("run warpspec");
+    let at = format!("{what} on auto past a probe of one state");
+    assert_answer(&at, out.status.code(), &json(&out), want);
 }
 
 /// A union's left operand runs before the right operand's condition, which reads the
@@ -299,9 +324,8 @@ fn a_spec_defined_standard_name_is_not_lazy() {
             spec("x' = 1 - x", "Inv == 1 \\in (Nat \\cup {\"a\"})"),
         ),
     ] {
-        let decline = (what == "let_seq_shadow").then_some(evaluation_order::Decline::Identity(
-            "membership in a set whose lazy TLC form the syntax does not tell",
-        ));
+        let decline =
+            (what == "let_seq_shadow").then_some(evaluation_order::Decline::Identity(UNTOLD_UNION));
         assert_union_case(what, &tla, &want, decline);
     }
 }
@@ -325,6 +349,7 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
     let lazy = Some(evaluation_order::Decline::Generation(
         "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell",
     ));
+    let untold = Some(evaluation_order::Decline::Identity(UNTOLD_UNION));
     let subset = Some(evaluation_order::Decline::Runner(
         "unsupported construct in compiled model",
     ));
@@ -363,14 +388,14 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
             "diff_eager_err",
             flip(r"Inv == TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {3}) \cup {TRUE})"),
             after_step,
-            lazy,
+            untold,
         ),
         // a lazy `SUBSET {2} \ {"a"}` asks `{"a"}` about `{2}` only once `SUBSET {2}` holds it
         (
             "diff_lazy_err",
             flip(r#"Inv == {2} \in (((IF x = 0 THEN SUBSET {2} ELSE {{5}}) \ {"a"}) \cup {})"#),
             at_init,
-            lazy,
+            untold,
         ),
         (
             "subseteq_runtime",
@@ -392,6 +417,156 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
         ),
     ] {
         assert_union_case(what, &tla, &want, decline);
+    }
+}
+
+/// A `\cup` of two sets TLC computes builds one enumeration, which compares the members of
+/// both before any test of a member. So `0 \in ({0} \cup {TRUE})` is an error, though the left
+/// operand alone holds 0, whatever picked the right operand: a CASE, an operator's argument or
+/// a field. With `SUBSET {x}` on the right the union stays lazy, and a test stops in the left
+/// operand. A compiled check asked for by name may decline where the syntax does not tell which
+/// of these TLC does
+#[test]
+fn a_member_of_the_left_operand_hides_no_comparison() {
+    let flip = |body: &str| spec("x' = 1 - x", body);
+    let step = [state_json!({"x": "0"}), state_json!({"x": "1"})];
+    let error = evaluation_order::Answer::invariant_error(76, "Inv", (2, 2, 2), &step);
+    let untold = Some(evaluation_order::Decline::Identity(UNTOLD_UNION));
+    for (what, body, want) in [
+        (
+            "case_arm",
+            r"Inv == 0 \in ({0} \cup (CASE x = 0 -> SUBSET {x} [] OTHER -> {TRUE}))",
+            error,
+        ),
+        (
+            "operator_argument",
+            "F(y) == IF y = 0 THEN SUBSET {y} ELSE {TRUE}\nInv == 0 \\in ({0} \\cup F(x))",
+            error,
+        ),
+        (
+            "local_operator",
+            "Inv == LET F(y) == IF y = 0 THEN SUBSET {y} ELSE {TRUE} IN 0 \\in ({0} \\cup F(x))",
+            error,
+        ),
+        (
+            "record_field",
+            r"Inv == 0 \in ({0} \cup [a |-> IF x = 0 THEN SUBSET {x} ELSE {TRUE}].a)",
+            error,
+        ),
+        (
+            "function_result",
+            r"Inv == 0 \in ({0} \cup [i \in 0..1 |-> IF i = 0 THEN SUBSET {x} ELSE {TRUE}][x])",
+            error,
+        ),
+        (
+            "if_first",
+            r"Inv == 0 \in ((IF x = 0 THEN SUBSET {x} ELSE {TRUE}) \cup {0})",
+            error,
+        ),
+        (
+            "case_first",
+            r"Inv == 0 \in ((CASE x = 0 -> SUBSET {x} [] OTHER -> {TRUE}) \cup {0})",
+            error,
+        ),
+        (
+            "field_first",
+            r"Inv == 0 \in ([a |-> IF x = 0 THEN SUBSET {x} ELSE {TRUE}].a \cup {0})",
+            error,
+        ),
+        (
+            "if_arm",
+            r"Inv == 0 \in ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))",
+            error,
+        ),
+        (
+            "named_record_field",
+            "R == [f |-> IF x = 0 THEN SUBSET {x} ELSE {TRUE}]\nInv == 0 \\in ({0} \\cup R.f)",
+            error,
+        ),
+        (
+            "operator_first",
+            "F(y) == IF y = 0 THEN SUBSET {y} ELSE {TRUE}\nInv == 0 \\in (F(x) \\cup {0})",
+            error,
+        ),
+    ] {
+        assert_union_case(what, &flip(body), &want, untold);
+    }
+}
+
+/// TLC never looks at a right operand that is no set once the left one holds the member (exit 0,
+/// 2 distinct, 3 generated)
+#[test]
+fn a_right_operand_that_is_no_set_is_not_looked_at() {
+    let tla = spec(
+        "x' = 1 - x",
+        r"Inv == 0 \in ({0} \cup (IF x = 0 THEN {1} ELSE 5))",
+    );
+    for (at, (code, v)) in check_modes(&tla, INV_CFG, &[], "interp") {
+        assert_answer(&at, code, &v, &evaluation_order::Answer::passed((2, 3, 2)));
+    }
+}
+
+/// TLC builds the union below wherever it stands, and raises on comparing `0` with `TRUE` as it
+/// does (exit 76), so a test that finds its member in the left operand must not pass. A
+/// compiled search asked for by name may decline these
+#[test]
+fn a_nested_union_hides_no_comparison() {
+    let flip = |body: &str| {
+        spec("x' = 1 - x", body).replace("EXTENDS Naturals", "EXTENDS Naturals, Sequences")
+    };
+    let step = [state_json!({"x": "0"}), state_json!({"x": "1"})];
+    let error = evaluation_order::Answer::invariant_error(76, "Inv", (2, 2, 2), &step);
+    let untold = Some(evaluation_order::Decline::Identity(UNTOLD_UNION));
+    for (what, test, want) in [
+        ("subset", r"{0} \subseteq ({0} \cup F(x))", error),
+        ("empty_subset", r"{} \subseteq ({0} \cup F(x))", error),
+        (
+            "conditional_subset",
+            r"{0} \subseteq ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))",
+            error,
+        ),
+        (
+            "case_subset",
+            r"{0} \subseteq ({0} \cup (CASE x = 0 -> SUBSET {x} [] OTHER -> {TRUE}))",
+            error,
+        ),
+        ("third_operand", r"0 \in (({0} \cup F(x)) \cup {5})", error),
+        ("powerset", r"{0} \in SUBSET ({0} \cup F(x))", error),
+        ("sequences", r"<<0>> \in Seq({0} \cup F(x))", error),
+        (
+            "functions",
+            r"[i \in {1} |-> 0] \in [{1} -> {0} \cup F(x)]",
+            error,
+        ),
+        ("records", r"[a |-> 0] \in [a : {0} \cup F(x)]", error),
+        (
+            "powerset_of_if",
+            r"{0} \in SUBSET ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))",
+            error,
+        ),
+        (
+            "sequences_of_if",
+            r"<<0>> \in Seq({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))",
+            error,
+        ),
+        (
+            "functions_of_if",
+            r"[i \in {1} |-> 0] \in [{1} -> ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))]",
+            error,
+        ),
+        (
+            "records_of_if",
+            r"[a |-> 0] \in [a : ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))]",
+            error,
+        ),
+        (
+            "inner_union",
+            r"0 \in ({5} \cup ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE})))",
+            error,
+        ),
+    ] {
+        let body = format!("F(y) == IF y = 0 THEN SUBSET {{y}} ELSE {{TRUE}}\nInv == {test}");
+        assert_union_case(what, &flip(&body), &want, untold);
     }
 }
 

@@ -1,6 +1,8 @@
 //! The CPU liveness pass with its state graph and product in files: `--spill DIR --spill-ram 0`
 //! without `--compact` sends every array the pass can spill to disk, and
-//! `WARPSPEC_LIVE_SPILL_RAM=0` does the same where the pass spills on its own under the cache.
+//! `WARPSPEC_LIVE_SPILL_RAM=0` does the same where the pass has a budget of its own: under the
+//! cache, or in `DIR` beside a compact table. Without `--spill` every file of a search goes to
+//! the cache directory.
 //! The verdicts, counts and counterexamples must be the in-memory pass's, and the files go when
 //! the run ends
 
@@ -12,7 +14,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{counts, json, repo, run, stdout, target};
+use harness::{cache_dir, counts, json, repo, run, stdout, target, warpspec};
 
 /// An empty directory for `name` under the test target
 fn fresh_dir(name: &str) -> PathBuf {
@@ -36,6 +38,18 @@ fn left_in(dir: &Path) -> Vec<String> {
                 .collect()
         },
     )
+}
+
+/// Where the files of a run with no `--spill` go in the cache directory `cache`
+fn spills_in(cache: &Path) -> PathBuf {
+    cache.join("v1/spill")
+}
+
+/// A run made files in `cache` and took every one with it
+fn assert_spilled_in(cache: &Path, at: &str) {
+    let dir = spills_in(cache);
+    assert!(dir.is_dir(), "{at}: nothing spilled in {}", dir.display());
+    assert_eq!(left_in(&dir), Vec::<String>::new(), "{at}");
 }
 
 /// The report without what differs from run to run or between the spilled and the in-memory
@@ -200,6 +214,282 @@ fn forced_spills_match_the_pass_in_memory() {
     assert!(alias.ends_with("AliasLasso.cfg"));
 }
 
+/// The index, the states and the trace log past a memory budget, and a temporal graph past its
+/// own, go to the cache directory the run was given, which `--no-cache` keeps from holding
+/// anything else. The system's temporary directory is a regular file here, so a store sent
+/// there would stop the run. A pass, a violation and an evaluation error leave nothing behind
+#[cfg(unix)]
+#[test]
+fn files_go_to_the_cache_where_no_spill_directory_is_named() {
+    let root = fresh_dir("cache-home");
+    let not_a_dir = root.join("tmp");
+    std::fs::write(&not_a_dir, "").expect("block the temporary directory");
+    let module = |name: &str, last: &str| {
+        let spec = root.join(format!("{name}.tla"));
+        let text = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\n\
+             Next == \\/ x < 63 /\\ x' = x + 1 /\\ y' = y\n        \
+             \\/ y < 63 /\\ y' = y + 1 /\\ x' = x\n{last}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("write the spec");
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        std::fs::write(spec.with_extension("cfg"), cfg).expect("write the cfg");
+        spec
+    };
+    let pass = module("SpillPass", "Inv == x + y < 127");
+    let fail = module("SpillFail", "Inv == x + y < 120");
+    let raise = module("SpillRaise", "Inv == 1 \\div (120 - x - y) < 2");
+    let (live_spec, live_cfg) = (
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+    );
+    let budget = ["--no-dense-bitmap", "--auto-ram", "4K"];
+    let searches = [
+        (pass.to_str().expect("utf-8"), None, &budget[..], 0),
+        (fail.to_str().expect("utf-8"), None, &budget[..], 12),
+        (raise.to_str().expect("utf-8"), None, &budget[..], 76),
+        (live_spec, Some(live_cfg), &[][..], 0),
+    ];
+    // how the run is told of the cache, and what it adds to the command
+    for (told, no_cache) in [
+        ("flag", false),
+        ("flag", true),
+        ("WARPSPEC_CACHE_DIR", true),
+        ("XDG_CACHE_HOME", false),
+        ("HOME", true),
+    ] {
+        for (n, (spec, cfg, flags, code)) in searches.iter().enumerate() {
+            let at = format!("{told} --no-cache {no_cache}: {spec}");
+            let at_root = root.join(format!("{told}-{no_cache}-{n}"));
+            let (given, unused) = (at_root.join("given"), at_root.join("unused"));
+            let mut args = vec!["check", spec];
+            args.extend(cfg);
+            args.extend(["--cpu", "--cpu-backend", "jit", "--json"]);
+            args.extend(*flags);
+            args.extend(no_cache.then_some("--no-cache"));
+            let mut cmd = warpspec(&args);
+            cmd.env("TMPDIR", &not_a_dir)
+                .env("HOME", &unused)
+                .env_remove("XDG_CACHE_HOME");
+            if cfg.is_some() {
+                cmd.env("WARPSPEC_LIVE_SPILL_RAM", "0");
+            }
+            let cache = match told {
+                "flag" => {
+                    cmd.arg("--cache-dir").arg(&given);
+                    given
+                }
+                "HOME" => {
+                    cmd.env(told, &given);
+                    given.join(".cache/warpspec")
+                }
+                "XDG_CACHE_HOME" => {
+                    cmd.env(told, &given);
+                    given.join("warpspec")
+                }
+                _ => {
+                    cmd.env(told, &given);
+                    given
+                }
+            };
+            let out = cmd.output().expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(*code), "{at}: {v}");
+            if cfg.is_some() {
+                assert_eq!(counts(&v), (4, 5, 4), "{at}: {v}");
+                let live = &v["runner"]["extra"]["liveness"];
+                assert_eq!(live["spilled"], true, "{at}: {v}");
+            } else if *code == 0 {
+                // as TLC counts, which also gives the other two exit codes
+                assert_eq!(counts(&v), (4096, 8065, 127), "{at}: {v}");
+                assert_eq!(v["runner"]["index"]["kind"], "spill", "{at}: {v}");
+            }
+            assert_spilled_in(&cache, &at);
+            assert!(!unused.exists(), "{at}: files outside the given cache");
+            if no_cache {
+                let kept = left_in(&cache.join("v1"));
+                assert_eq!(kept, ["spill"], "{at}: --no-cache keeps nothing else");
+            }
+        }
+    }
+}
+
+/// Every table under every memory option, with the temporal graph's own budget at its default and
+/// at nothing: TLC's counts and verdicts each time, and every file in the one directory the run's
+/// files go to. A budget too small for the search or its graph must fill that directory, and one
+/// with room must leave it alone. A default budget is a share of the memory free just then, so
+/// only the place of its files is known. The system's temporary directory is a regular file
+#[cfg(unix)]
+#[test]
+fn every_storage_option_keeps_tlcs_answer_and_one_place_for_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = fresh_dir("combinations");
+    let not_a_dir = root.join("tmp");
+    std::fs::write(&not_a_dir, "").expect("block the temporary directory");
+    let spec = root.join("Grid.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y, z\nv == <<x, y, z>>\n\
+         Init == x = 0 /\\ y = 0 /\\ z = 0\n\
+         Next == \\/ x < 15 /\\ x' = x + 1 /\\ UNCHANGED <<y, z>>\n        \
+         \\/ y < 15 /\\ y' = y + 1 /\\ UNCHANGED <<x, z>>\n        \
+         \\/ z < 15 /\\ z' = z + 1 /\\ UNCHANGED <<x, y>>\n\
+         Spec == Init /\\ [][Next]_v /\\ WF_v(Next)\n\
+         Done == <>(x = 15 /\\ y = 15 /\\ z = 15)\nNever == <>(x > 15)\n====\n",
+    )
+    .expect("write the spec");
+    let cfg = |name: &str, property: &str| {
+        let path = root.join(format!("{name}.cfg"));
+        let text = format!("SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n{property}\n");
+        std::fs::write(&path, text).expect("write the cfg");
+        path
+    };
+    let properties = [
+        (cfg("Safe", ""), false, 0),
+        (cfg("Done", "PROPERTY Done"), true, 0),
+        (cfg("Never", "PROPERTY Never"), true, 13),
+    ];
+    let tables: [&[&str]; 6] = [
+        &[],
+        &["--no-dense-bitmap"],
+        &["--fp128"],
+        &["--slots", "5000"],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--slots", "5000"],
+    ];
+    let mut ran = 0;
+    for (cfg, temporal, code) in &properties {
+        for table in tables {
+            let growing = !table.contains(&"--slots") && !table.contains(&"--compact");
+            let compact = table.contains(&"--compact");
+            // whether the user names the directory, and whether the budget is too small if known
+            for (memory, named, small) in [
+                (&[][..], false, None),
+                (&["--spill"], true, None),
+                (&["--spill", "--spill-ram", "4G"], true, Some(false)),
+                (&["--spill", "--spill-ram", "4K"], true, Some(true)),
+                (&["--auto-ram", "4G"], false, Some(false)),
+                (&["--auto-ram", "4K"], false, Some(true)),
+            ] {
+                if !growing && memory.first() == Some(&"--auto-ram") {
+                    continue;
+                }
+                for graph_ram in [None, Some("0")] {
+                    let case = root.join(format!("run-{ran}"));
+                    ran += 1;
+                    let (dir, cache) = (case.join("dir"), case.join("cache"));
+                    std::fs::create_dir_all(&dir).expect("make the spill directory");
+                    let made = |d: &Path| std::fs::metadata(d).map(|m| (m.mtime(), m.mtime_nsec()));
+                    let before = made(&dir).expect("the spill directory");
+
+                    let mut cmd = warpspec(&["check"]);
+                    cmd.args([&spec, cfg]).args(["--cpu", "--cpu-backend"]);
+                    cmd.args(["jit", "--threads", "2", "--json"]).args(table);
+                    for flag in memory {
+                        cmd.arg(flag);
+                        if *flag == "--spill" {
+                            cmd.arg(&dir);
+                        }
+                    }
+                    cmd.arg("--cache-dir").arg(&cache).env("TMPDIR", &not_a_dir);
+                    if let Some(ram) = graph_ram {
+                        cmd.env("WARPSPEC_LIVE_SPILL_RAM", ram);
+                    }
+                    let out = cmd.output().expect("run warpspec");
+                    let v = json(&out);
+                    let at = format!("{} {table:?} {memory:?} {graph_ram:?}", cfg.display());
+                    assert_eq!(out.status.code(), Some(*code), "{at}: {v}");
+                    assert_eq!(counts(&v), (4096, 11521, 46), "{at}: {v}");
+
+                    // the graph has a budget of its own beside a compact table or where no
+                    // option sets one, and a share of the search's otherwise
+                    let graph_small = if compact || memory.is_empty() {
+                        graph_ram.map(|_| true)
+                    } else {
+                        small
+                    };
+                    if let (true, Some(want)) = (*temporal, graph_small) {
+                        let spilled = &v["runner"]["extra"]["liveness"]["spilled"];
+                        assert_eq!(*spilled, want, "{at}: {v}");
+                    }
+                    let in_dir = made(&dir).expect("the spill directory") != before;
+                    let in_cache = spills_in(&cache).exists();
+                    let elsewhere = if named { in_cache } else { in_dir };
+                    assert!(!elsewhere, "{at}: the wrong place");
+                    let parts = [small, if *temporal { graph_small } else { Some(false) }];
+                    if parts.contains(&Some(true)) {
+                        assert!(in_dir || in_cache, "{at}: no files");
+                    } else if parts == [Some(false); 2] {
+                        assert!(!in_dir && !in_cache, "{at}: files nothing needed");
+                    }
+                    assert_eq!(left_in(&dir), Vec::<String>::new(), "{at}");
+                    if in_cache {
+                        assert_spilled_in(&cache, &at);
+                    }
+                    std::fs::remove_dir_all(&case).expect("remove the case's files");
+                }
+            }
+        }
+    }
+    assert_eq!(ran, 180);
+}
+
+/// A compact table's search and its graph both spill under the user's directory, and the graph
+/// of one with no `--spill` under the cache. The JIT has a cache of its own here, which shows
+/// where each run's files went
+#[test]
+fn a_compact_search_spills_its_graph_where_the_user_says() {
+    let dir = fresh_dir("compact");
+    let d = dir.to_str().expect("utf-8 path");
+    let own = fresh_dir("compact-cache");
+    let (spec, cfg) = (
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        // a runner's dependencies take too long to compile for a cache of its own
+        let cache = if backend == "jit" {
+            own.clone()
+        } else {
+            cache_dir()
+        };
+        let on = |extra: &[&str]| {
+            let args = [
+                &["check", spec, cfg, "--cpu", "--json"][..],
+                &["--cache-dir", cache.to_str().expect("utf-8 path")],
+                &["--cpu-backend", backend, "--compact", "64"],
+                extra,
+            ]
+            .concat();
+            let out = warpspec(&args)
+                .env("WARPSPEC_LIVE_SPILL_RAM", "0")
+                .output()
+                .expect("run warpspec");
+            (out.status.code(), json(&out))
+        };
+        for (flags, in_cache) in [
+            (&["--spill", d, "--spill-ram", "0"][..], false),
+            (&[], true),
+        ] {
+            let (code, v) = on(flags);
+            let at = format!("{backend} {flags:?}: {v}");
+            assert_eq!(code, Some(0), "{at}");
+            assert_eq!(counts(&v), (4, 5, 4), "{at}");
+            let live = &v["runner"]["extra"]["liveness"];
+            assert_eq!(live["spilled"], true, "{at}");
+            assert_eq!(live["ram_budget"], 0, "{at}");
+            assert!(live["spill_bytes"].as_u64().is_some_and(|n| n > 0), "{at}");
+            assert_eq!(left_in(&dir), Vec::<String>::new(), "{at}");
+            if backend == "jit" {
+                assert_eq!(spills_in(&own).exists(), in_cache, "{at}");
+                assert_eq!(left_in(&spills_in(&own)), Vec::<String>::new(), "{at}");
+            }
+        }
+    }
+}
+
 /// A state the spilled map moved to a run is still known, so the cycle back to x = 0 closes on
 /// the state the search found first. No compiled search reads a level, which an invariant that
 /// held only on a new state would need, so that check stops with no answer
@@ -279,7 +569,7 @@ fn a_spilled_lasso_without_its_trace_and_under_a_budget() {
     for k in ["violation", "stats"] {
         assert_eq!(c[k], a[k], "{k}: {c}");
     }
-    assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
+    assert_spilled_in(&cache, "a graph budget");
 
     // the interpreter writes TLC's messages about a temporal check, and its graph cannot spill
     let framed = budget(

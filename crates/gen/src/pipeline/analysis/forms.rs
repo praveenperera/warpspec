@@ -29,7 +29,7 @@ use warpspec_sema::startup::CompilerInput;
 use super::callgraph::kept;
 use super::effects::EffectFacts;
 
-pub(crate) use class::{SetClass, UnionOrder};
+pub(crate) use class::{SetClass, UnionForm};
 pub(crate) use kinds::{FuncKind, GraphKeys};
 pub(crate) use scope::FormScope;
 pub(super) use variables::variables;
@@ -65,9 +65,9 @@ pub(crate) enum SetForm<'a, F> {
     RecordSet(Vec<(warpspec_sema::hir::Name, SetForm<'a, F>)>),
     /// `S1 \X ... \X Sn`
     Product(Vec<SetForm<'a, F>>),
-    /// A union TLC keeps lazily, with its resolved operand order (or `None` if unknown)
+    /// A union the syntax does not prove TLC computes at once
     Union {
-        order: Option<UnionOrder>,
+        held: UnionForm,
         parts: Vec<SetForm<'a, F>>,
     },
     /// A lazy intersection whose operands are tested in order
@@ -839,12 +839,10 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 let left_red = self.class(&args[0], frames, next).reduces();
                 let right_red = self.class(&args[1], frames, next).reduces();
-                let order =
-                    UnionOrder::of(left_red, right_red).filter(|_| class.reduces().is_some());
                 let a = self.inspect(&args[0], effects, frames, false, next);
                 let b = self.inspect(&args[1], effects, frames, false, next);
                 sourced(SetForm::Union {
-                    order,
+                    held: UnionForm::of(left_red, right_red),
                     parts: vec![a, b],
                 })
             }

@@ -7,8 +7,8 @@ mod effects;
 use std::path::{Path, PathBuf};
 
 use warpspec_interp::{
-    CompileDecline, Limits, Options, Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict,
-    check_with, startup,
+    CompileDecline, Limits, OpaqueHolder, Options, Recorded, Report, RunConfig, StartupOutcome,
+    Stop, Verdict, WholeReader, check_with, startup,
 };
 
 /// A directory of its own for one spec, removed when the test ends
@@ -108,20 +108,23 @@ fn refusal(report: Result<Report, Stop>) -> String {
 /// as a reader of a function just where something that runs uses it
 #[test]
 fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
-    for (name, reader, shared) in [
-        ("none", "", "G[0, 0, 0] = 1 + 0 * n"),
+    for (name, by, reader, shared) in [
+        ("none", None, "", "G[0, 0, 0] = 1 + 0 * n"),
         (
             "parameters",
+            Some("K"),
             "K(y) == [G EXCEPT ![<<0, 0, 0>>] = y]",
             "K(1)[0, 0, 0] = 1 + 0 * n",
         ),
         (
             "recursive",
+            Some("R"),
             "RECURSIVE R(_)\nR(y) == IF y = 0 THEN G ELSE R(y - 1)",
             "R(1)[0, 0, 0] = 1 + 0 * n",
         ),
         (
             "function",
+            Some("F"),
             "F[y \\in 0..n] == IF y = 0 THEN G ELSE F[y - 1]",
             "F[0][0, 0, 0] = 1 + 0 * n",
         ),
@@ -136,7 +139,12 @@ fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
             Dir::new(&format!("{name}_{tag}"), &[("M", &text)], &cfg).decline(2)
         };
         assert_eq!(declined("unread", ""), None, "{name}");
-        let want = (!reader.is_empty()).then_some(CompileDecline::OpaqueValue);
+        let want = by.map(|by| {
+            CompileDecline::OpaqueValue(OpaqueHolder::Definition {
+                name: "G".into(),
+                reader: Some(WholeReader::Definition(by.into())),
+            })
+        });
         assert_eq!(declined("read", "Shared"), want, "{name}");
     }
 }
@@ -224,13 +232,13 @@ fn an_unused_writer_does_not_make_a_file_reading_replacement_show() {
 /// SANY keeps one of two definitions whose texts and everything they read are alike, and warns.
 /// TLC passes each accepted spec (exit 0, 5 states generated, 4 distinct, depth 4)
 #[test]
-fn a_repeated_operator_is_one_through_the_definitions_it_reads() {
-    let run = |name: &str, root: &str, inner: &str| {
+fn a_repeated_operator_is_one_through_what_it_reads() {
+    let run = |name: &str, root: &str, instance: &str, inner: &str| {
         let head = "EXTENDS Naturals, TLC\nCONSTANT Most\nVARIABLE x";
-        let root = format!("{head}\n{root}\nINSTANCE Z");
+        let root = format!("{head}\n{root}\n{instance}");
         let inner = format!(
             "{head}\n{inner}\nInit == x = 0\n\
-             Next == x' = IF x < Most THEN Step(x) ELSE x\nInv == x \\in 0..Most"
+             Next == x' = IF x < 3 THEN Step(x) ELSE x\nInv == x \\in 0..3"
         );
         Dir::new(
             &format!("repeat_{name}"),
@@ -239,6 +247,7 @@ fn a_repeated_operator_is_one_through_the_definitions_it_reads() {
         )
         .check()
     };
+    let bound = "Step(n) == IF n < Most THEN n + 1 ELSE n";
     for (name, text) in [
         ("calls", "Inc(n) == n + 1\nStep(n) == Inc(n)"),
         (
@@ -255,25 +264,45 @@ fn a_repeated_operator_is_one_through_the_definitions_it_reads() {
             "RECURSIVE Step(_), Other(_)\nOther(n) == IF n = 0 THEN 1 ELSE Step(n - 1) + 1\n\
              Step(n) == IF n = 0 THEN 1 ELSE Other(n - 1) + 1",
         ),
+        ("constant", "K == 1 + 0\nStep(n) == n + K"),
+        ("bound", bound),
+        ("bound_constant", "K == Most - 2\nStep(n) == n + K"),
+        ("unused", "Other(n) == n < Most\nStep(n) == n + 1"),
     ] {
-        assert_eq!(counts(run(name, text, text)), (4, 5), "{name}");
+        assert_eq!(
+            counts(run(name, text, "INSTANCE Z", text)),
+            (4, 5),
+            "{name}"
+        );
     }
-    let startup_value = "K == 1 + 0\nStep(n) == n + K";
-    for (name, root, inner, why) in [
+    let itself = run("itself", bound, "INSTANCE Z WITH Most <- Most", bound);
+    assert_eq!(counts(itself), (4, 5));
+
+    let prints = "K == PrintT(1)\nStep(n) == n + 1";
+    for (name, root, instance, inner, why) in [
         (
             "read_apart",
             "Inc(n) == n + 2\nStep(n) == Inc(n)",
+            "INSTANCE Z",
             "Inc(n) == n + 1\nStep(n) == Inc(n)",
-            "which read the distinct ones of Inc",
+            "Step in the loaded modules, which read the distinct ones of Inc",
         ),
         (
-            "startup_value",
-            startup_value,
-            startup_value,
-            "which read the distinct ones of K",
+            "substituted",
+            bound,
+            "INSTANCE Z WITH Most <- 2",
+            bound,
+            "Step in the loaded modules",
+        ),
+        (
+            "startup_shows",
+            prints,
+            "INSTANCE Z",
+            prints,
+            "K in the loaded modules, one of which may show what startup computes of it",
         ),
     ] {
-        let want = format!("distinct declarations of Step in the loaded modules, {why}");
-        assert_eq!(refusal(run(name, root, inner)), want, "{name}");
+        let want = format!("distinct declarations of {why}");
+        assert_eq!(refusal(run(name, root, instance, inner)), want, "{name}");
     }
 }

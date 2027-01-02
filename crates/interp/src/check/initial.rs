@@ -32,7 +32,8 @@ use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
+    CheckError, CheckRaised, InitDiagnostic, InitStep, InitTotals, InitialContext,
+    InvariantErrorAt, Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -315,7 +316,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         }
                     };
                     replay_check = Some((
-                        context.clone(),
                         InitReplay::Check {
                             converted,
                             site,
@@ -426,10 +426,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 u => return Err(u),
             },
         }
-        if let Some((context, cause, claimed)) = replay_check {
+        if let Some((cause, claimed)) = replay_check {
             E::initial_check(self, claimed)?;
             let result = self.initial_error(cause, &mut level)?;
-            return self.initial_result(result, &context).map(T::from);
+            return self.initial_result(result).map(T::from);
         }
         if let Some(message) = unprintable {
             if self.cont.is_some() {
@@ -684,7 +684,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         E::initial_raised(self, &fault)?;
         let fault = fault.into_deferred().map_err(|r| r.into_fault())?;
         let result = self.initial_error(InitReplay::Evaluation(fault), level)?;
-        self.initial_result(result, &InitialContext::Predicate)
+        self.initial_result(result)
     }
 
     /// Places the error `cause` with TLC's second pass over Init, then dumps the states Init
@@ -727,13 +727,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         Ok(result)
     }
 
-    /// The answer to an error the search stops at on Init, which TLC reports in `context`. Under
-    /// `--continue` it joins the failures before it
-    fn initial_result(
-        &mut self,
-        result: (Verdict, Option<Trace>),
-        context: &InitialContext,
-    ) -> R<(Verdict, Option<Trace>)> {
+    /// The answer to an error the search stops at on Init. Under `--continue` it joins the
+    /// failures before it, with the state the second pass's diagnostic names
+    fn initial_result(&mut self, result: (Verdict, Option<Trace>)) -> R<(Verdict, Option<Trace>)> {
         use crate::diag::ContinueKind;
         let Some(mut cont) = self.cont.take() else {
             return Ok(result);
@@ -795,13 +791,17 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             | Verdict::SpecError { .. }
             | Verdict::Continued(_) => return Err(mismatch()),
         };
-        let trace = match context {
-            InitialContext::Predicate => None,
-            InitialContext::AtState(state) => Some(
-                result
-                    .1
-                    .unwrap_or_else(|| Trace::at_initial_state(&error, state)),
-            ),
+        let trace = match self.m.output.init_diagnostic.borrow().as_ref() {
+            Some(InitDiagnostic::Evaluation { context, .. }) => match context.as_ref() {
+                InitialContext::Predicate => None,
+                InitialContext::AtState(state) => Some(
+                    result
+                        .1
+                        .unwrap_or_else(|| Trace::at_initial_state(&error, state)),
+                ),
+            },
+            Some(InitDiagnostic::Predicate { .. }) => None,
+            None => return Err(mismatch()),
         };
         let mut snap = self.stats.clone();
         snap.depth = self.depth();

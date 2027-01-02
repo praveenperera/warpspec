@@ -1,0 +1,901 @@
+{
+  "case": {
+    "id": "SymMutexWFStarve",
+    "spec": "specs/regress/SymMutex.tla",
+    "cfg": "SymMutexWFStarve"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymMutex.tla": "2e77edf4962a33afc4c00ceb09b52549b4b8c8acd3fbe3cad8ecb0c62b59eec3",
+    "SymMutexWFStarve.cfg": "5db0e531dac9cc6b5a3ee9905baf3c91642b4e160e7775e8db9be95f3a4cd3c0"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 55,
+          "distinct": 21,
+          "depth": 11
+        },
+        "failure": {
+          "properties": [
+            "Starve"
+          ]
+        },
+        "trace": [
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"cs\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"wait\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"cs\" @@ b :> \"wait\" @@ c :> \"wait\")",
+            "served": "2"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"wait\" @@ c :> \"wait\")",
+            "served": "2"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"idle\" @@ b :> \"cs\" @@ c :> \"wait\")",
+            "served": "0"
+          }
+        ],
+        "back_to": 2,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 55,
+          "distinct": 21,
+          "depth": 11
+        },
+        "failure": {
+          "properties": [
+            "Starve"
+          ]
+        },
+        "trace": [
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "0"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"cs\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"wait\")",
+            "served": "1"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"cs\" @@ b :> \"wait\" @@ c :> \"wait\")",
+            "served": "2"
+          },
+          {
+            "lock": "\"free\"",
+            "pc": "(a :> \"idle\" @@ b :> \"wait\" @@ c :> \"wait\")",
+            "served": "2"
+          },
+          {
+            "lock": "\"held\"",
+            "pc": "(a :> \"idle\" @@ b :> \"cs\" @@ c :> \"wait\")",
+            "served": "0"
+          }
+        ],
+        "back_to": 2,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 55,
+            "distinct": 21,
+            "depth": 11
+          },
+          "failure": {
+            "properties": [
+              "Starve"
+            ]
+          },
+          "trace": [
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"idle\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "0"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "1"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"idle\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"free\"",
+              "pc": "(a :> \"wait\" @@ b :> \"wait\" @@ c :> \"idle\")",
+              "served": "2"
+            },
+            {
+              "lock": "\"held\"",
+              "pc": "(a :> \"wait\" @@ b :> \"cs\" @@ c :> \"idle\")",
+              "served": "0"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

@@ -325,11 +325,4 @@ case ":$PATH:" in
         ;;
 esac
 
-# the interpreter, the CPU JIT, Apple silicon Metal and NVIDIA direct PTX need no compiler, so
-# only mention Rust
-if ! command -v cargo > /dev/null 2>&1; then
-    say "note: CPU checks (interpreter and Cranelift JIT), Apple silicon Metal and NVIDIA GPU checks need no Rust toolchain;"
-    say "      stable Rust from https://rustup.rs is needed only for --cpu-backend rustc, for the rare spec neither the JIT nor the interpreter checks"
-fi
-
 say "run: $run check Spec.tla"

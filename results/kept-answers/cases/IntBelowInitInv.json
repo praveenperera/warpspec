@@ -1,0 +1,392 @@
+{
+  "case": {
+    "id": "IntBelowInitInv",
+    "spec": "specs/regress/IntBelowInitInv.tla",
+    "cfg": "IntBelowInitInv"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "IntBelowInitInv.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "IntBelowInitInv.tla": "a5c3e1505843e9cb6ace53d79f19ca62fcc199fc83229beb6be8d933d1fe2458"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 15,
+          "distinct": 15,
+          "depth": 15
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "-3"
+          },
+          {
+            "x": "-6"
+          },
+          {
+            "x": "-9"
+          },
+          {
+            "x": "-12"
+          },
+          {
+            "x": "-15"
+          },
+          {
+            "x": "-18"
+          },
+          {
+            "x": "-21"
+          },
+          {
+            "x": "-24"
+          },
+          {
+            "x": "-27"
+          },
+          {
+            "x": "-30"
+          },
+          {
+            "x": "-33"
+          },
+          {
+            "x": "-36"
+          },
+          {
+            "x": "-39"
+          },
+          {
+            "x": "-42"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 16,
+            "distinct": 15,
+            "depth": 15
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "-3"
+            },
+            {
+              "x": "-6"
+            },
+            {
+              "x": "-9"
+            },
+            {
+              "x": "-12"
+            },
+            {
+              "x": "-15"
+            },
+            {
+              "x": "-18"
+            },
+            {
+              "x": "-21"
+            },
+            {
+              "x": "-24"
+            },
+            {
+              "x": "-27"
+            },
+            {
+              "x": "-30"
+            },
+            {
+              "x": "-33"
+            },
+            {
+              "x": "-36"
+            },
+            {
+              "x": "-39"
+            },
+            {
+              "x": "-42"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 16,
+            "distinct": 15,
+            "depth": 15
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "-3"
+            },
+            {
+              "x": "-6"
+            },
+            {
+              "x": "-9"
+            },
+            {
+              "x": "-12"
+            },
+            {
+              "x": "-15"
+            },
+            {
+              "x": "-18"
+            },
+            {
+              "x": "-21"
+            },
+            {
+              "x": "-24"
+            },
+            {
+              "x": "-27"
+            },
+            {
+              "x": "-30"
+            },
+            {
+              "x": "-33"
+            },
+            {
+              "x": "-36"
+            },
+            {
+              "x": "-39"
+            },
+            {
+              "x": "-42"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

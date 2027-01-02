@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use warpspec_abi::wire::claim::{Request, Search};
 use warpspec_abi::{AfterSearch, EffectGate, SpeculativeRun};
 
-use crate::Storage;
+use crate::ResolvedStorage;
 use crate::generated::{InitReplay, Spec};
 
 /// Proof that evaluating rows early, or rows a stop discards, has no effect
@@ -69,7 +69,7 @@ impl RouteRefusal {
 
 impl Route {
     /// None for random walks, which keep no states
-    pub(crate) fn of<P: Spec>(request: &Request, storage: &Storage) -> Option<Self> {
+    pub(crate) fn of<P: Spec>(request: &Request, storage: &ResolvedStorage) -> Option<Self> {
         let quiet = Quiet::of::<P>();
         let runtime = P::meta().runtime;
         let because = match request.search {

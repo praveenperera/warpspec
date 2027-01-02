@@ -1,6 +1,7 @@
 //! Exercise CLI parsing, preflight refusals and backend selection
 #[path = "support/harness.rs"]
 mod harness;
+use harness::SelectCpu;
 use serde_json::{Value, json};
 use std::{fs, process::Command};
 use tempfile::TempDir;
@@ -82,7 +83,7 @@ fn backend_selection() {
         ],
         |row| row.0,
     ) {
-        let r = run(check(&dir).args(["--cpu", "--cpu-backend", requested]), 0);
+        let r = run(check(&dir).arg("--cpu").cpu_backend_arg(requested), 0);
         assert_eq!(r["result"], "ok");
         assert_answered_by(&r, actual);
         assert_eq!(r["stats"]["generated"], 4);
@@ -99,10 +100,7 @@ fn continued_search_reports_shortest_traces() {
     )
     .unwrap();
     for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
-        let r = run(
-            check(&dir).args(["--continue", "--cpu-backend", backend]),
-            12,
-        );
+        let r = run(check(&dir).arg("--continue").cpu_backend_arg(backend), 12);
         assert_eq!(r["stats"]["generated"], 4);
         assert_eq!(r["violations"][0]["name"], "Inv");
         assert_eq!(r["violations"][0]["depth"], 3);
@@ -134,7 +132,8 @@ Inv == x # 1
         for (flags, code) in [(&[][..], 11), (&["--no-deadlock"], 255)] {
             let r = run(
                 check(&dir)
-                    .args(["--continue", "--cpu-backend", backend])
+                    .arg("--continue")
+                    .cpu_backend_arg(backend)
                     .args(flags),
                 code,
             );
@@ -165,7 +164,7 @@ fn tlc_continues_in_occurrence_order_and_exits_zero() {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .current_dir(dir.path())
             .args(["tlc", "-workers", "1", "-continue", "-tool", "Ring.tla"])
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .output()
             .unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
@@ -306,7 +305,9 @@ fn dumps_and_coverage_agree_byte_for_byte_on_every_cpu_engine() {
             let mut written = vec![];
             for (flag, key) in [("--dump-dot", "dump_dot"), ("--dump-states", "dump_states")] {
                 let r = run(
-                    check(&dir).args(["--cpu-backend", cpu, "--coverage", flag, "out"]),
+                    check(&dir)
+                        .args(["--coverage", flag, "out"])
+                        .cpu_backend_arg(cpu),
                     code,
                 );
                 let expected = if cpu == "auto" { "interp" } else { cpu };
@@ -408,7 +409,7 @@ fn trace_files_follow_a_counterexample_and_nothing_else() {
     let traces = ["--dump-trace-json", "t.json", "--dump-trace-tla", "T.tla"];
     for cpu in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let dir = graph_model("Three");
-        let r = run(check(&dir).args(["--cpu-backend", cpu]).args(traces), 12);
+        let r = run(check(&dir).cpu_backend_arg(cpu).args(traces), 12);
         assert_eq!(
             r["trace_dumps"],
             json!([{"format":"json","path":"t.json"},{"format":"tla","path":"T.tla"}])
@@ -440,7 +441,7 @@ fn trace_files_follow_a_counterexample_and_nothing_else() {
 
         // a passing check has no counterexample
         let dir = graph_model("Stuck");
-        let r = run(check(&dir).args(["--cpu-backend", cpu]).args(traces), 0);
+        let r = run(check(&dir).cpu_backend_arg(cpu).args(traces), 0);
         assert!(r.get("trace_dumps").is_none(), "{r}");
         assert_eq!(files(&dir), ["Ring.cfg", "Ring.tla"]);
     }
@@ -515,7 +516,7 @@ fn a_file_that_cannot_be_written_is_a_fault() {
         (["--dump-states", "/dev/full"], "the state dump"),
     ] {
         for cpu in ["interp", "jit"] {
-            let r = run(check(&dir).args(["--cpu-backend", cpu]).args(args), 1);
+            let r = run(check(&dir).cpu_backend_arg(cpu).args(args), 1);
             assert_eq!(r["result"], "stopped", "{args:?}: {r}");
             assert_eq!(r["error"]["kind"], "runner");
             assert_eq!(r["error"]["reason"], "fault", "{args:?}: {r}");
@@ -699,7 +700,6 @@ fn backend_environment_and_precedence() {
             ("   ", "auto"),
             ("auto", "auto"),
             ("cranelift", "jit"),
-            ("rust", "rustc"),
             (" Tier0 ", "interp"),
             ("INTERPRETER", "interp"),
             ("interp", "interp"),
@@ -732,9 +732,7 @@ fn checks_default_to_a_worker_per_core_and_tlc_to_one() {
             (&["--threads", "1"], 1),
         ] {
             let r = run(
-                check(&dir)
-                    .args(["--cpu", "--cpu-backend", engine])
-                    .args(flags),
+                check(&dir).arg("--cpu").cpu_backend_arg(engine).args(flags),
                 0,
             );
             assert_eq!(r["threads"], threads, "{engine} {flags:?}: {r}");
@@ -907,7 +905,7 @@ fn cpu_storage_and_depth_are_resolved_before_device_selection() {
         assert_eq!(refused["error"]["reason"], "unsupported");
         assert!(refused["stats"].is_null());
         for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
-            let r = run(check(&dir).args(flags).args(["--cpu-backend", cpu]), 0);
+            let r = run(check(&dir).args(flags).cpu_backend_arg(cpu), 0);
             assert_answered_by(&r, cpu);
             if cpu == "auto" {
                 assert_eq!(r["gpu_ineligible"]["outcome"], "cpu_fallback");
@@ -944,7 +942,7 @@ fn exhausted_storage_and_failed_writes_never_retry_with_defaults() {
     for cpu in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let cmd = || {
             let mut c = check(&dir);
-            c.args(["--cpu-backend", cpu]);
+            c.cpu_backend_arg(cpu);
             c
         };
         let full = run(cmd().args(["--slots", "1"]), 1);
@@ -982,7 +980,7 @@ fn storage_preserves_a_violation_on_a_pruned_successor() {
             &["--threads", "4"],
         ] {
             let mut cmd = check(&dir);
-            cmd.args(["--cpu", "--cpu-backend", cpu]).args(flags);
+            cmd.arg("--cpu").cpu_backend_arg(cpu).args(flags);
             if cpu == "interp"
                 && matches!(
                     flags.first(),
@@ -1342,7 +1340,9 @@ Bad == IF x = {x} THEN {expr} = 1 ELSE TRUE
             .unwrap();
             for backend in ["auto", "interp"] {
                 let report = run(
-                    check(&dir).args(["--cpu", "--continue", "--cpu-backend", backend]),
+                    check(&dir)
+                        .args(["--cpu", "--continue"])
+                        .cpu_backend_arg(backend),
                     75,
                 );
                 let totals = harness::continued_stop(&report);
@@ -1394,7 +1394,9 @@ fn continued_diagnostics_are_not_search_violations() {
         .unwrap();
         for backend in ["auto", "interp"] {
             let report = run(
-                check(&dir).args(["--cpu", "--continue", "--cpu-backend", backend]),
+                check(&dir)
+                    .args(["--cpu", "--continue"])
+                    .cpu_backend_arg(backend),
                 code,
             );
             assert_eq!(report["invariants_before_stop"], earlier, "{report}");
@@ -1644,9 +1646,10 @@ fn a_failed_trace_write_leaves_no_partial_file() {
         let mut cmd = Command::new("sh");
         cmd.current_dir(dir.path())
             .args(["-c", "ulimit -f \"$1\"; shift; exec \"$@\"", "sh", blocks])
-            .arg(env!("CARGO_BIN_EXE_warpspec"))
+            .arg(harness::program(cpu))
             .args(["check", "Ring.tla", "--json", "--no-cache"])
-            .args(["--cpu-backend", cpu, flag, name]);
+            .args([flag, name])
+            .cpu_backend_arg(cpu);
         cmd
     };
     let refused = |cmd: &mut Command, context: &str| {
@@ -2301,5 +2304,239 @@ Live == <> (x = 5)
         assert_eq!(r["cpu_backend"], "jit", "no_gpu={no_gpu}: {r}");
         assert_eq!(r["cache"]["hit"], true, "no_gpu={no_gpu}: {r}");
         assert!(r["speculative"].is_null(), "no_gpu={no_gpu}: {r}");
+    }
+}
+
+#[test]
+fn restored_option_conflicts_limits_and_dfid() {
+    let dir = model();
+    for flag in ["--checkpoint", "--recover"] {
+        for other in [&["--continue"][..], &["--dfid", "5"], &["--gpu"]] {
+            let mut args = vec![flag, "d"];
+            args.extend_from_slice(other);
+            let r = run(check(&dir).args(&args), 1);
+            assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+            assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
+        }
+    }
+    let ck_dir = dir.path().join("ck");
+    let ck = run(
+        check(&dir).args(["--checkpoint", ck_dir.to_str().unwrap(), "--cpu"]),
+        0,
+    );
+    assert_eq!(ck["result"], "ok", "{ck}");
+    assert_eq!(ck["stats"]["generated"], 4, "{ck}");
+    assert_eq!(ck["stats"]["distinct"], 3, "{ck}");
+
+    for other in [
+        &["--slots", "64"][..],
+        &["--spill", "s"],
+        &["--frontier", "64"],
+        &["--trace-limit", "64"],
+        &["--dfid", "3"],
+        &["--checkpoint", "c"],
+        &["--recover", "c"],
+    ] {
+        let mut args = vec!["--simulate"];
+        args.extend_from_slice(other);
+        let r = run(check(&dir).args(&args), 1);
+        assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+        assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
+    }
+    for other in [
+        &["--dfid", "3"][..],
+        &["--checkpoint", "c"],
+        &["--recover", "c"],
+    ] {
+        let mut args = vec!["--generate"];
+        args.extend_from_slice(other);
+        let r = run(check(&dir).args(&args), 1);
+        assert_eq!(r["result"], "stopped", "{args:?}: {r}");
+        assert_eq!(r["error"]["kind"], "usage", "{args:?}: {r}");
+    }
+    for bad in ["4294967297", "2^61", "2^63", "9223372036854775809"] {
+        let r = run(check(&dir).args(["--slots", bad]), 1);
+        assert_eq!(r["result"], "stopped", "{bad}: {r}");
+        assert_eq!(r["error"]["kind"], "usage", "{bad}: {r}");
+        let msg = r["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("at most 2^32 slots"), "{bad}: {msg}");
+    }
+    let jit_env = run(
+        check(&dir)
+            .arg("--cpu")
+            .env("WARPSPEC_CPU_BACKEND", " JIT "),
+        0,
+    );
+    assert_eq!(jit_env["cpu_backend"], "jit", "{jit_env}");
+    assert_eq!(jit_env["stats"]["distinct"], 3, "{jit_env}");
+    assert_eq!(jit_env["stats"]["generated"], 4, "{jit_env}");
+    let bad_env = run(check(&dir).arg("--cpu").env("WARPSPEC_CPU_BACKEND", "c"), 1);
+    assert_eq!(bad_env["result"], "stopped", "{bad_env}");
+    assert_eq!(bad_env["error"]["kind"], "usage", "{bad_env}");
+    let msg = bad_env["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("WARPSPEC_CPU_BACKEND") && msg.contains("expected auto, jit or interp"),
+        "{msg}"
+    );
+
+    let spec = dir.path().join("Ring.tla");
+    let cfg = dir.path().join("Ring.cfg");
+    let (spec_s, cfg_s) = (spec.to_str().unwrap(), cfg.to_str().unwrap());
+    for backend in [harness::AUTO_COLD, "interp", "jit"] {
+        for threads in ["4", "3"] {
+            let out = harness::run(&[
+                "check",
+                spec_s,
+                cfg_s,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--simulate",
+                "--num-traces",
+                "10",
+                "--depth",
+                "4",
+                "--seed",
+                "5",
+                "--threads",
+                threads,
+                "--json",
+            ]);
+            let r = harness::json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} t={threads}: {r}");
+            assert_eq!(r["mode"], "simulate", "{backend} t={threads}: {r}");
+            assert_eq!(
+                r["threads"],
+                threads.parse::<u64>().unwrap(),
+                "{backend} t={threads}: {r}"
+            );
+            assert_eq!(r["simulation"]["traces"], 10, "{backend} t={threads}: {r}");
+            assert_eq!(
+                r["simulation"]["traces_completed"], 10,
+                "{backend} t={threads}: {r}"
+            );
+            assert_eq!(r["simulation"]["depth"], 4, "{backend} t={threads}: {r}");
+            assert_eq!(r["simulation"]["seed"], 5, "{backend} t={threads}: {r}");
+            assert_eq!(
+                r["simulation"]["states_generated"], 41,
+                "{backend} t={threads}: {r}"
+            );
+            if backend == "jit" {
+                assert_eq!(r["cpu_backend"], "jit", "{r}");
+            }
+        }
+        let out = harness::run(&[
+            "check",
+            spec_s,
+            cfg_s,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--generate",
+            "--num-traces",
+            "8",
+            "--depth",
+            "12",
+            "--seed",
+            "7",
+            "--aril",
+            "3",
+            "--json",
+        ]);
+        let r = harness::json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {r}");
+        assert_eq!(r["mode"], "simulate", "{backend}: {r}");
+        assert_eq!(r["simulation"]["traces"], 8, "{backend}: {r}");
+        assert_eq!(r["simulation"]["traces_completed"], 8, "{backend}: {r}");
+        assert_eq!(r["simulation"]["depth"], 12, "{backend}: {r}");
+        assert_eq!(r["simulation"]["seed"], 7, "{backend}: {r}");
+        assert_eq!(r["simulation"]["states_generated"], 97, "{backend}: {r}");
+        if backend == "jit" {
+            assert_eq!(r["cpu_backend"], "jit", "{r}");
+        }
+    }
+
+    let dfid_dir = tempfile::tempdir().unwrap();
+    let dfid_spec = dfid_dir.path().join("DfidFlags.tla");
+    let pass_cfg = dfid_dir.path().join("Pass.cfg");
+    let fail_cfg = dfid_dir.path().join("Fail.cfg");
+    fs::write(
+        &dfid_spec,
+        "---- MODULE DfidFlags ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x < 5\nInvBad == x < 2\nLive == <>(x = 4)\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        &pass_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Live\n",
+    )
+    .unwrap();
+    fs::write(
+        &fail_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT InvBad\nPROPERTY Live\n",
+    )
+    .unwrap();
+    for backend in [harness::AUTO_COLD, "interp", "jit"] {
+        let out = harness::run(&[
+            "check",
+            dfid_spec.to_str().unwrap(),
+            pass_cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--dfid",
+            "5",
+            "--threads",
+            "8",
+            "--skip-liveness",
+            "--no-deadlock",
+            "--no-trace",
+            "--json",
+        ]);
+        let r = harness::json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {r}");
+        assert_eq!(r["mode"], "dfid", "{backend}: {r}");
+        assert_eq!(r["threads"], 1, "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 10, "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 4, "{backend}: {r}");
+        assert_eq!(r["stats"]["depth"], 4, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["max_depth"], 5, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["complete"], true, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["deadlock"], false, "{backend}: {r}");
+        assert!(r["trace"].is_null(), "{backend}: {r}");
+        if backend == "jit" {
+            assert_eq!(r["cpu_backend"], "jit", "{r}");
+        }
+
+        let out = harness::run(&[
+            "check",
+            dfid_spec.to_str().unwrap(),
+            fail_cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--dfid",
+            "5",
+            "--threads",
+            "8",
+            "--skip-liveness",
+            "--no-deadlock",
+            "--no-trace",
+            "--json",
+        ]);
+        let r = harness::json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {r}");
+        assert_eq!(r["mode"], "dfid", "{backend}: {r}");
+        assert_eq!(r["threads"], 1, "{backend}: {r}");
+        assert_eq!(r["violation"]["property"], "InvBad", "{backend}: {r}");
+        assert_eq!(r["stats"]["generated"], 4, "{backend}: {r}");
+        assert_eq!(r["stats"]["distinct"], 3, "{backend}: {r}");
+        assert_eq!(r["stats"]["depth"], 3, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["max_depth"], 5, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["complete"], false, "{backend}: {r}");
+        assert_eq!(r["stats"]["dfid"]["deadlock"], false, "{backend}: {r}");
+        assert!(r["trace"].is_null(), "{backend}: {r}");
+        if backend == "jit" {
+            assert_eq!(r["cpu_backend"], "jit", "{r}");
+        }
     }
 }

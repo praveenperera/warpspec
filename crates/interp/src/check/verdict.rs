@@ -533,15 +533,15 @@ impl CheckRaised {
 
     /// Whether TLC's totals for this error may count the initial states past it
     pub(super) fn counts_past(self) -> bool {
-        !matches!(
-            self,
+        match self {
+            CheckRaised::Tlc | CheckRaised::Sourced | CheckRaised::Undefined => true,
             CheckRaised::Method
-                | CheckRaised::Module
-                | CheckRaised::Overflow
-                | CheckRaised::Assert
-                | CheckRaised::NotBoolean
-                | CheckRaised::Runtime
-        )
+            | CheckRaised::Module
+            | CheckRaised::Overflow
+            | CheckRaised::Assert
+            | CheckRaised::NotBoolean
+            | CheckRaised::Runtime => false,
+        }
     }
 }
 

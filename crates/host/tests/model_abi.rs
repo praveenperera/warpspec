@@ -109,7 +109,7 @@ fn c_model_runs_under_dfid() {
     assert_eq!(v["trace"], want["trace"]);
 
     // without NotSolved, a depth past the diameter reaches all 16 states
-    let plain = build("diehard", &[]);
+    let plain = build("diehard_dfid", &[]);
     let (ok, v, stderr) = host(&["gen-cpu-dfid", "--lib", plain.to_str().unwrap(), "--max-depth", "9"]);
     assert!(ok, "{stderr}");
     assert_eq!((counts(&v).0, counts(&v).2), (16, 8));

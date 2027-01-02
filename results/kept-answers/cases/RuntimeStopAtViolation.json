@@ -1,0 +1,468 @@
+{
+  "case": {
+    "id": "RuntimeStopAtViolation",
+    "spec": "specs/regress/RuntimeStopAtViolation.tla",
+    "cfg": "RuntimeStopAtViolation"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimeStopAtViolation.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "RuntimeStopAtViolation.tla": "8295392cdddd4bfd65b35204f376b5b162bb43be78edd72b4191e0edcb7959ce"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "<<\"inv\", 0>>",
+          "<<\"inv\", 10>>",
+          "<<\"inv\", 1>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "time"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "<<\"inv\", 0>>",
+          "<<\"inv\", 10>>",
+          "<<\"inv\", 1>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 66,
+            "distinct": 32,
+            "depth": 12
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"inv\", 0>>",
+            "<<\"inv\", 10>>",
+            "<<\"inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"inv\", 2>>",
+            "<<\"inv\", 11>>",
+            "<<\"B\", 10>>",
+            "<<\"inv\", 12>>",
+            "<<\"B\", 1>>",
+            "<<\"inv\", 3>>",
+            "<<\"B\", 2>>",
+            "<<\"inv\", 4>>",
+            "<<\"B\", 11>>",
+            "<<\"inv\", 13>>",
+            "<<\"B\", 12>>",
+            "<<\"inv\", 14>>",
+            "<<\"B\", 3>>",
+            "<<\"inv\", 5>>",
+            "<<\"B\", 4>>",
+            "<<\"inv\", 6>>",
+            "<<\"B\", 13>>",
+            "<<\"inv\", 15>>",
+            "<<\"B\", 14>>",
+            "<<\"inv\", 16>>",
+            "<<\"B\", 5>>",
+            "<<\"inv\", 7>>",
+            "<<\"B\", 6>>",
+            "<<\"inv\", 8>>",
+            "<<\"B\", 15>>",
+            "<<\"inv\", 17>>",
+            "<<\"B\", 16>>",
+            "<<\"inv\", 18>>",
+            "<<\"B\", 7>>",
+            "<<\"inv\", 9>>",
+            "<<\"B\", 8>>",
+            "<<\"B\", 17>>",
+            "<<\"inv\", 19>>",
+            "<<\"B\", 18>>",
+            "<<\"inv\", 20>>",
+            "<<\"B\", 9>>",
+            "<<\"B\", 19>>",
+            "<<\"inv\", 21>>",
+            "<<\"B\", 20>>",
+            "<<\"inv\", 22>>",
+            "<<\"B\", 21>>",
+            "<<\"inv\", 23>>",
+            "<<\"B\", 22>>",
+            "<<\"inv\", 24>>",
+            "<<\"B\", 23>>",
+            "<<\"inv\", 25>>",
+            "<<\"B\", 24>>",
+            "<<\"inv\", 26>>",
+            "<<\"B\", 25>>",
+            "<<\"inv\", 27>>",
+            "<<\"B\", 26>>",
+            "<<\"inv\", 28>>",
+            "<<\"B\", 27>>",
+            "<<\"inv\", 29>>",
+            "<<\"B\", 28>>",
+            "<<\"inv\", 30>>",
+            "<<\"B\", 29>>",
+            "<<\"inv\", 31>>",
+            "<<\"B\", 30>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 66,
+            "distinct": 32,
+            "depth": 12
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"inv\", 0>>",
+            "<<\"inv\", 10>>",
+            "<<\"inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"inv\", 2>>",
+            "<<\"inv\", 11>>",
+            "<<\"B\", 10>>",
+            "<<\"inv\", 12>>",
+            "<<\"B\", 1>>",
+            "<<\"inv\", 3>>",
+            "<<\"B\", 2>>",
+            "<<\"inv\", 4>>",
+            "<<\"B\", 11>>",
+            "<<\"inv\", 13>>",
+            "<<\"B\", 12>>",
+            "<<\"inv\", 14>>",
+            "<<\"B\", 3>>",
+            "<<\"inv\", 5>>",
+            "<<\"B\", 4>>",
+            "<<\"inv\", 6>>",
+            "<<\"B\", 13>>",
+            "<<\"inv\", 15>>",
+            "<<\"B\", 14>>",
+            "<<\"inv\", 16>>",
+            "<<\"B\", 5>>",
+            "<<\"inv\", 7>>",
+            "<<\"B\", 6>>",
+            "<<\"inv\", 8>>",
+            "<<\"B\", 15>>",
+            "<<\"inv\", 17>>",
+            "<<\"B\", 16>>",
+            "<<\"inv\", 18>>",
+            "<<\"B\", 7>>",
+            "<<\"inv\", 9>>",
+            "<<\"B\", 8>>",
+            "<<\"B\", 17>>",
+            "<<\"inv\", 19>>",
+            "<<\"B\", 18>>",
+            "<<\"inv\", 20>>",
+            "<<\"B\", 9>>",
+            "<<\"B\", 19>>",
+            "<<\"inv\", 21>>",
+            "<<\"B\", 20>>",
+            "<<\"inv\", 22>>",
+            "<<\"B\", 21>>",
+            "<<\"inv\", 23>>",
+            "<<\"B\", 22>>",
+            "<<\"inv\", 24>>",
+            "<<\"B\", 23>>",
+            "<<\"inv\", 25>>",
+            "<<\"B\", 24>>",
+            "<<\"inv\", 26>>",
+            "<<\"B\", 25>>",
+            "<<\"inv\", 27>>",
+            "<<\"B\", 26>>",
+            "<<\"inv\", 28>>",
+            "<<\"B\", 27>>",
+            "<<\"inv\", 29>>",
+            "<<\"B\", 28>>",
+            "<<\"inv\", 30>>",
+            "<<\"B\", 29>>",
+            "<<\"inv\", 31>>",
+            "<<\"B\", 30>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"inv\", 0>>",
+            "<<\"inv\", 10>>",
+            "<<\"B\", 0>>",
+            "<<\"inv\", 1>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [
+            "<<\"inv\", 0>>",
+            "<<\"inv\", 10>>",
+            "<<\"B\", 0>>",
+            "<<\"inv\", 1>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    }
+  }
+}

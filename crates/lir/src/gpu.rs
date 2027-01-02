@@ -18,7 +18,7 @@ use crate::{Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, c, meta, trace
 
 /// The hint of a [`Kind::PrunedChecks`] blocker for a backend that skips the checks on pruned
 /// states
-pub const PRUNED_HINT: &str = "check it on the CPU (--cpu), where the Cranelift JIT and the rustc runner check the states a constraint prunes, as TLC does";
+pub const PRUNED_HINT: &str = "check it on the CPU (--cpu), where the Cranelift JIT checks the states a constraint prunes, as TLC does";
 
 /// One reason a model cannot run on a GPU backend
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +156,7 @@ impl Blocker {
                  the properties, and the {backend} liveness pass does not check them"
             ),
             "rerun with --skip-liveness to check safety on the GPU, or check on the CPU (--cpu), \
-             where the Cranelift JIT and the rustc runner check the states a constraint prunes",
+             where the Cranelift JIT checks the states a constraint prunes",
         )
     }
 
