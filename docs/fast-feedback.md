@@ -137,10 +137,16 @@ The tests that run whole checks on macOS and Windows compare with `rustc` there 
 `macos-rustc` and `windows-rustc` of `soundness-audit.yml`. On Windows, `windows-tlc` of
 `nightly-soundness.yml` compares the tests in `tests/tlc.rs`: nightly or by hand, and a release
 needs its success. On a pull request these tests run with `auto`, `interp` and `jit`.
+
+To make the comparison on your machine, set `WARPSPEC_TEST_RUSTC=1`. Without it, leave out the
+tests that only run `rustc` with `cargo test -- --skip _on_rustc`, since each fails rather than
+pass and check nothing.
+
 `LINUX_ONLY_RUSTC` in `scripts/ci_tests.py` lists the suites that only Linux compares, with the
 reason. Preflight fails when any other suite that can make the comparison runs on a system where
-no job makes it. `cache_eviction`, `code_cache` and `progress` build and run `rustc` runners on
-both systems in the full batch.
+no job makes it. In the full batch `cache_eviction`, `code_cache`, `conform` and `progress` build
+`rustc` runners on both systems, for the tests about the runner itself that `RUSTC_TESTS` of
+`xtask/src/arch/rules.rs` names.
 
 GitHub runs a scheduled workflow only on `master`, so the nightly run never sees a branch. To
 get the `rustc` comparison and the full audit before a merge, dispatch them on the branch:

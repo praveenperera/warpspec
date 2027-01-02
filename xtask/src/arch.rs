@@ -34,11 +34,15 @@
 //!   time ([`OptionalBinary`](rules::OptionalBinary)) passes without checking anything when it finds none, or checks a
 //!   stale build. Every file under `tests/` and `crates/*/tests/` is read, helpers included
 //! - test runs: a test under `crates/*/tests/` does not build or start the command line
-//!   ([`CLI`](rules::CLI)), whose tests are in `tests/`. A test that runs each backend of a list
-//!   naming `rustc` goes through [`TEST_HARNESS`](rules::TEST_HARNESS), which keeps `rustc` for
-//!   `WARPSPEC_TEST_RUSTC=1`. The rule follows a list written in the loop, or bound to a
-//!   constant, a variable, a struct field or a column of a table in the same file. It does not
-//!   follow one into a function's argument, and a test may name `rustc` for a single run
+//!   ([`CLI`](rules::CLI)), whose tests are in `tests/`. A test there that runs `rustc` goes
+//!   through [`TEST_HARNESS`](rules::TEST_HARNESS), which keeps `rustc` for
+//!   `WARPSPEC_TEST_RUSTC=1`. The rule follows a list of backends written in the loop, or bound
+//!   to a constant, a variable, a struct field or a column of a table in the same file. Any other
+//!   `"rustc"` is a run, whatever holds it (a tuple, a nested slice, an argument of a function or
+//!   macro), unless it stands where only a name can: a pattern, a comparison, an assertion, a key
+//!   or a tool. [`RUSTC_TESTS`](rules::RUSTC_TESTS) names the tests about the `rustc` backend
+//!   itself, each with its reason, and one that no longer needs its entry fails. So does a test
+//!   that returns where `rustc` is left out, since it would pass and check nothing
 //! - reachable rules ([`REACHABLE_CRATES`](rules::REACHABLE_CRATES)): every `pub fn` of a crate that states rules for the
 //!   others is reached from production code. One that only tests, proofs or other unreached
 //!   functions call is a second copy of a rule production decides elsewhere, and its tests

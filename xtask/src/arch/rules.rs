@@ -326,12 +326,110 @@ pub const TEST_BINARIES: &[&str] = &["warpspec", "warpspec-host"];
 /// The command line's binary and package, which only that package's tests run
 pub const CLI: &str = "warpspec";
 
-/// The harness of the command line's tests, which alone decides when a backend list runs `rustc`
+/// The harness of the command line's tests, which alone decides when a test runs `rustc`
 pub const TEST_HARNESS: &str = "tests/support/harness.rs";
 
 /// The `--cpu-backend` values that start no `rustc`. A list with one of them and `rustc` is a
 /// list of backends to run
 pub const CPU_ENGINES: &[&str] = &["auto", "cranelift", "interp", "jit"];
+
+/// The calls and types of [`TEST_HARNESS`] that leave `rustc` out of what they hold
+pub const RUSTC_GATES: &[&str] = &[
+    "active_backends",
+    "active_rows",
+    "rows_to_run",
+    "BackendList",
+];
+
+/// A function of a command line test that runs `rustc` on every test run
+pub struct RustcTest {
+    /// Its file
+    pub path: &'static str,
+    /// Its name
+    pub test: &'static str,
+    /// What it does that only the `rustc` backend can, as the verb of a sentence about it
+    pub reason: &'static str,
+}
+
+/// The tests about the `rustc` backend itself: the runner's build, its cache and its process.
+/// A test that compares `rustc`'s answers with another backend's is none of them
+pub const RUSTC_TESTS: &[RustcTest] = &[
+    RustcTest {
+        path: "tests/cache_eviction.rs",
+        test: "a_zero_cache_limit_keeps_no_rustc_build_or_runner",
+        reason: "needs the target directory and the runner only a rustc build leaves",
+    },
+    RustcTest {
+        path: "tests/cache_eviction.rs",
+        test: "racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt",
+        reason: "needs a runner that checks share",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "built_runner",
+        reason: "builds the runner whose own command line its callers test",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "a_build_with_the_cache_off_never_claims_a_rustc_runner",
+        reason: "tests what a rustc build reports with the cache off",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "a_pruned_runtime_tree_is_rewritten",
+        reason: "tests the runtime tree only a rustc build reads",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "second_run_reuses_the_cached_rustc_runner",
+        reason: "tests the cached runner",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "cargo_build_target_config_still_runs_this_spec",
+        reason: "tests the Cargo configuration only a rustc build reads",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "killing_warpspec_kills_its_runner",
+        reason: "tests the process only the rustc backend searches in",
+    },
+    RustcTest {
+        path: "tests/check.rs",
+        test: "checks_run_without_cargo_on_path",
+        reason: "asks for rustc where there is no Cargo, which builds nothing",
+    },
+    RustcTest {
+        path: "tests/code_cache.rs",
+        test: "failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry",
+        reason: "tests what a failed rustc build leaves in the cache",
+    },
+    RustcTest {
+        path: "tests/conform.rs",
+        test: "rustc_runners_follow_the_cache_policy",
+        reason: "tests which runners the cache keeps",
+    },
+    RustcTest {
+        path: "tests/dispatch_faults.rs",
+        test: "a_failed_runner_build_is_not_a_refusal",
+        reason: "replaces Cargo with one that fails, which builds nothing",
+    },
+    RustcTest {
+        path: "tests/handles.rs",
+        test: "signals_pause_rustc_runner_and_recover_uninterrupted_result",
+        reason: "tests the signals passed on to a runner",
+    },
+    RustcTest {
+        path: "tests/progress.rs",
+        test: "the_rustc_runner_reports_through_its_stderr",
+        reason: "tests the progress read from a runner",
+    },
+    RustcTest {
+        path: "tests/soundness_audit/support.rs",
+        test: "run_bfs_files",
+        reason: "runs the runner alone, whose summary gives a stop a check's report drops",
+    },
+];
 
 /// A way an integration test goes on without the binary it is meant to run
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

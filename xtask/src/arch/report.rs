@@ -81,8 +81,15 @@ pub enum RuleKind {
     OptionalTestBinary(OptionalBinary),
     /// A test of another package builds or starts [`CLI`]
     CliRunOutsidePackage,
-    /// A test runs each backend of a list that names `rustc`, past [`TEST_HARNESS`]
+    /// A test runs the `rustc` backend, in a list or alone, past [`TEST_HARNESS`]
     UngatedRustcRun,
+    /// A test returns, and so passes, where `rustc` is left out
+    RustcTestReturns,
+    /// A test of [`RUSTC_TESTS`](super::rules::RUSTC_TESTS) is gone or names no run of its own
+    StaleRustcTest {
+        /// The function the exception names
+        test: &'static str,
+    },
     /// A required product capability or mandatory regression suite is missing
     MissingCapability {
         /// The capability or suite name

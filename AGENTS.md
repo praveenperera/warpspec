@@ -119,17 +119,22 @@ Classify every TLC difference before changing code or test expectations:
   tag, sets it, and `scripts/ci_tests.py validate` fails when a suite that reads the variable
   has no job there. The release collectors (`cargo xtask release-evidence --run audit-K` and
   `--run cross-product`, and `cargo xtask audit-shards`) set it too. Set it yourself for any
-  other run that must cover rustc. Go through such a list with `harness::active_backends` or
-  a `BackendList` from `tests/support/harness.rs`, and put every test that starts the
-  command line in `tests/`, not in a crate's own tests. `cargo xtask check-arch`
-  rejects both mistakes.
+  other run that must cover rustc. Go through such a list with `harness::active_backends`,
+  `harness::active_rows` for a table with a backend in each row, or a `BackendList` from
+  `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
+  in a crate's own tests. A test about the `rustc` runner's build, cache or process may run it
+  every time, and needs an entry with its reason in `RUSTC_TESTS` of
+  `xtask/src/arch/rules.rs`. `cargo xtask check-arch` rejects each mistake. A test that only
+  runs `rustc` has a name ending in `_on_rustc`, or is in a module with one, and panics without
+  the variable, so no job lists it as passed when it checked nothing. Run a suite that has one
+  with the variable, or with `-- --skip _on_rustc`, as CI does.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.
 - During a PR, run only the `soundness_audit` modules the change touches, with a filter
-  (`cargo test --test soundness_audit <module>`). Never run the unfiltered suite per PR: it
-  takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
-  unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
+  (`cargo test --test soundness_audit <module> -- --skip _on_rustc`). Never run the unfiltered
+  suite per PR: it takes 40+ minutes and belongs to the release gate. The harness refuses an
+  unfiltered run unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
 - Assert the required verdict, exit code, counts and witness validity, not just "no error".
   Require an exact witness where the supported execution order determines it; accept any
   valid witness for a documented arbitrary tie.
@@ -171,7 +176,8 @@ Classify every TLC difference before changing code or test expectations:
   publishing by hand. Require the full suite to pass. Repeat the check if the commit
   changes or if the run was skipped, cancelled or incomplete.
 - Run the full sharded `soundness_audit` with `WARPSPEC_TEST_RUSTC=1` (`scripts/ci_tests.py run
-  soundness_audit K/18` for each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
+  soundness_audit K/18` for each shard K, or one run with both that variable and
+  `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse (replacing a documented TLC
   soundness-bug verdict with the sound result is an improvement, not a regression).
@@ -184,7 +190,7 @@ Classify every TLC difference before changing code or test expectations:
 - Run the representation × storage × feature cross-product: packed, interned and sparse
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
   liveness and `--tlc-ints` (`WARPSPEC_TEST_RUSTC=1 cargo test --test cross_product`, whose
-  rustc cells compare nothing without the variable and whose TLC answers
+  rustc cells fail without the variable and whose TLC answers
   `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar; never re-bless a documented TLC
   soundness-bug case with TLC's wrong answer).
 - Run differential fuzzing (`cargo xtask fuzz diff` on both the random generator and every
