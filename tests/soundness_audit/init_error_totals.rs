@@ -202,10 +202,14 @@ fn an_update_of_a_tuple_counts_by_where_it_was_built() {
     check("an update", "{<<1>>, <<2>>}", update, [Some((1, 2)), None]);
 }
 
-/// TLC keeps a filter over a value that is no set lazy, and it holds no source where a later
-/// operation lists it. The check stopped where the other operand did hold one
+/// TLC keeps a filter or a function constructor over a value that is no set lazy, and it holds no
+/// source where a later operation lists or applies it. The check stopped where the other operand
+/// did hold one, and on most uses of such a function
 #[test]
-fn a_filter_over_no_set_raises_with_no_source() {
+fn a_closure_over_no_set_raises_with_no_source() {
+    let function = r"[i \in x |-> i]";
+    stays("applied", "1..3", &format!("{function}[9] = 1"), (1, 1));
+    stays("compared", "1..3", &format!("{function} = 5"), (1, 1));
     let filter = r"{i \in x : i = 1}";
     stays("its own", "1..3", &format!("{filter} = {{9}}"), (1, 1));
     stays(

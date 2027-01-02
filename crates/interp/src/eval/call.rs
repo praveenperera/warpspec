@@ -351,7 +351,7 @@ impl<'p> Machine<'p> {
             sets: &sets,
             body,
         };
-        let (key, inner) = self.bind_lambda_key(of, &fenv, &key, Applying::Value, || {
+        let (key, inner) = self.bind_lambda_key(of, (&fenv, cx), &key, Applying::Value, || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -657,9 +657,10 @@ impl<'p> Machine<'p> {
             sets: &sets,
             body,
         };
-        let (arg, out) = self.bind_lambda_key(of, &fenv, &arg, Applying::Action(f), || {
-            self.build_func_cons(binds, &sets, body, &fenv, cx)
-        })?;
+        let (arg, out) =
+            self.bind_lambda_key(of, (&fenv, cx), &arg, Applying::Action(f), || {
+                self.build_func_cons(binds, &sets, body, &fenv, cx)
+            })?;
         let (body, inner) = self.bound_entry(body, &out, &arg, &sets)?;
         Ok(ActionApplication::Walk(body, inner))
     }

@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Constructor, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
-use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::{RuntimeClass, SetSource};
 
 use crate::diagnostic::{ValueSource, is_scalar, members_hold_no_source};
 use crate::error::{Fault, R};
@@ -1098,8 +1098,16 @@ impl<'p> Machine<'p> {
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
             for set in &entry.sets {
-                let sz = value::tlc_size(set, budget)
-                    .inspect_err(|f| self.raised_on(self.source_of(set), &[], f))?;
+                let sz = value::tlc_size(set, budget).inspect_err(|f| {
+                    // TLC counts these as sets, and the constructor then refuses to walk them
+                    let source = match set.runtime_class() {
+                        RuntimeClass::Tuple | RuntimeClass::Record | RuntimeClass::FcnRcd => {
+                            ValueSource::Unsourced
+                        }
+                        _ => self.source_of(set),
+                    };
+                    self.raised_on(source, &[], f);
+                })?;
                 total = total.saturating_mul(sz);
                 if total > *self.prog.integers.range().end() as u64 {
                     if self.prog.integers == crate::IntegerPolicy::Math {

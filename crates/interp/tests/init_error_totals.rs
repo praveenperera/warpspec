@@ -708,3 +708,35 @@ fn a_filter_over_a_function_is_finite() {
     let number = r"IsFiniteSet({i \in x : i = 1})";
     stays("a number", "1..3", number, (1, 1));
 }
+
+/// TLC keeps a function constructor over a value that is no set unbuilt. That value refuses a key
+/// through its own source, and TLC refuses to walk it, outside every value, once it counted the
+/// members of a tuple, record or function
+#[test]
+fn a_constructor_over_no_set_fails_where_it_is_applied_or_built() {
+    let functions = r"{[i \in {5} |-> k] : k \in 1..3}";
+    let (tuples, records) = (r"{<<k>> : k \in 1..3}", "[a : 1..3]");
+    for inv in [
+        r"[i \in x |-> i][9] = 1",
+        r"[i \in {1}, j \in x |-> i][1, 2] = 1",
+        r"LET G == [i \in x |-> i] IN G[9] = 1",
+        r"[[i \in x |-> i] EXCEPT ![1] = 2] = 1",
+    ] {
+        for set in ["1..3", functions, records] {
+            stays(&format!("{inv} over {set}"), set, inv, (1, 1));
+        }
+        counts_past(&format!("{inv} over tuples"), tuples, inv, (1, 3));
+    }
+    for inv in [
+        r"[i \in x |-> i] # {}",
+        r"[i \in x |-> i] = 5",
+        r"{} \cup [i \in x |-> i] = 7",
+        r"[i \in x |-> i].a = 1",
+    ] {
+        for set in ["1..3", functions, records, tuples] {
+            stays(&format!("{inv} over {set}"), set, inv, (1, 1));
+        }
+    }
+    let unused = r"{} \cap [i \in x |-> i] = {}";
+    passes("a constructor nothing asks", "1..3", unused, (3, 6));
+}

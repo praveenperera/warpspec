@@ -49,7 +49,7 @@ enum LambdaFailure {
 /// A function constructor with its evaluated bounds
 #[derive(Clone, Copy)]
 pub(super) struct Constructor<'a, 'p> {
-    pub binds: &'a [Bind],
+    pub binds: &'p [Bind],
     pub sets: &'a [Value],
     pub body: &'p Expr,
 }
@@ -591,6 +591,23 @@ impl<'p> Machine<'p> {
         budget.items(xs).map(Some)
     }
 
+    /// Whether `set`, the bound of a function TLC keeps lazy, holds `part` of a key. A value that
+    /// is no set refuses to be asked itself
+    fn in_bound(
+        &self,
+        part: &Value,
+        (bind, set): (&'p Bind, &Value),
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<bool> {
+        value::member(part, set, self.budget()).inspect_err(|f| {
+            if !set.is_set() {
+                let source = self.own_source(&bind.set, set, env, cx);
+                self.raised_on(source.itself(), &[part, set], f);
+            }
+        })
+    }
+
     /// Evaluates a lazy function's base body at `k`, matching TLC's `FcnLambdaValue.select` /
     /// `apply`
     fn eval_lazy_fun_base(
@@ -601,10 +618,12 @@ impl<'p> Machine<'p> {
         access: LazyAccess,
     ) -> R<Selected> {
         let _g = self.enter()?;
-        let budget = self.budget();
         // selection reaches the bound only for an unconverted lambda. Unlike a speculative
         // listing this is the actual membership test, including its error on a model value
-        let member = |part: &Value, set: &Value| value::member(part, set, budget);
+        let member = |part: &Value, at: usize| {
+            let bound = (&entry.binds[at], &entry.sets[at]);
+            self.in_bound(part, bound, &entry.env, &entry.ctx.as_ctx())
+        };
         let mut inner = entry.env.clone();
         let materialized;
         let applying = match access {
@@ -622,7 +641,7 @@ impl<'p> Machine<'p> {
         };
         let mut k = k;
         if entry.binds.len() == 1 {
-            if !member(k, &entry.sets[0])? {
+            if !member(k, 0)? {
                 return Ok(Selected::Outside(0));
             }
             let b = &entry.binds[0];
@@ -645,10 +664,8 @@ impl<'p> Machine<'p> {
                 return Err(mismatch(LambdaFailure::ArgumentList));
             };
             check_key_width(entry.binds, xs.len())?;
-            for (at, ((b, part), set)) in
-                (entry.binds.iter().zip(xs.iter()).zip(&entry.sets)).enumerate()
-            {
-                if !member(part, set)? {
+            for (at, (b, part)) in entry.binds.iter().zip(xs.iter()).enumerate() {
+                if !member(part, at)? {
                     return Ok(Selected::Outside(at));
                 }
                 let arg = self.argument_tuple(part, b.tuple)?;
@@ -902,7 +919,7 @@ impl<'p> Machine<'p> {
     pub(super) fn bind_lambda_key(
         &self,
         of: Constructor<'_, 'p>,
-        fenv: &Env<'p>,
+        (fenv, cx): (&Env<'p>, &Ctx),
         key: &Value,
         applying: Applying<'p>,
         built: impl FnOnce() -> R<Value>,
@@ -920,7 +937,7 @@ impl<'p> Machine<'p> {
         };
         let mut inner = fenv.clone();
         for (at, ((b, part), set)) in binds.iter().zip(parts).zip(sets).enumerate() {
-            if !value::member(part, set, self.budget())? {
+            if !self.in_bound(part, (b, set), fenv, cx)? {
                 return failed(&key, LambdaFailure::Outside(at));
             }
             let arg = self.argument_tuple(part, b.tuple)?;
