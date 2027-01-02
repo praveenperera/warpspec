@@ -51,6 +51,15 @@ fn outside_the_search() -> Halt {
     })
 }
 
+/// The level of the state `steps` past the one Next expands
+fn level_past(steps: u32) -> LevelOf {
+    match steps {
+        0 => LevelOf::Expanded,
+        1 => LevelOf::Checked,
+        n => LevelOf::Composed(n),
+    }
+}
+
 impl<'a> Spec<'a> {
     /// TLC's EvaluatingValue wraps errors evaluating the operand as core evaluator errors
     pub(in crate::pipeline::specialize) fn tlc_eval(
@@ -293,8 +302,10 @@ impl<'a> Spec<'a> {
     /// `TLCGet("level")`, primed for the successor's
     fn tlc_level(&mut self, mode: Mode) -> R<CoreVal> {
         let of = match mode {
-            Mode::Next | Mode::Step => LevelOf::Expanded,
-            Mode::Primed | Mode::Candidate | Mode::State => LevelOf::Checked,
+            Mode::Next => level_past(self.action_levels.source),
+            Mode::Primed => level_past(self.action_levels.output),
+            Mode::Step => LevelOf::Expanded,
+            Mode::Candidate | Mode::State => LevelOf::Checked,
             Mode::Edge if self.phase == EffectPhase::Step => LevelOf::Expanded,
             Mode::Post if self.phase == EffectPhase::Step => LevelOf::Checked,
             // TLC gives an initial state no level until it is made
@@ -309,7 +320,9 @@ impl<'a> Spec<'a> {
         if self.regs.is_some() {
             return match of {
                 LevelOf::Checked => self.int(1),
-                LevelOf::Expanded => unsupported("the level of a step where Init takes none"),
+                LevelOf::Expanded | LevelOf::Composed(_) => {
+                    unsupported("the level of a step where Init takes none")
+                }
             };
         }
         self.require_effects()?;

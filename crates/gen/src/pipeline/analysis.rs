@@ -491,17 +491,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
         if composition {
-            // A pure operand can be replayed to visit its paths in order. Include
-            // effects in actual arguments and captured definitions in this proof.
-            if effects.reached().any() {
-                return Err(DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: "effects during action composition".into(),
-                });
-            }
-            let checked =
-                !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
-            if stepped && checked {
+            if stepped && !search.action_properties.is_empty() {
                 return Err(DeclineReason::UnsupportedFeature {
                     why: "action composition with checks on the outer step".into(),
                 });

@@ -104,6 +104,8 @@ pub enum CoreVerifyError {
         expected: Option<u64>,
         found: Option<u64>,
     },
+    /// A walk made again that gives an effect the number of another
+    RepeatedEffect(u64),
     /// A candidate with another number of values than the state has variables, or an
     /// incomplete one that assigns every variable
     Candidate(String),
@@ -231,14 +233,24 @@ impl Region {
 
 type V<T = ()> = Result<T, CoreVerifyError>;
 
+/// What a successor effect does, which every walk that gives its number again must do too
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberedEffect<'p> {
+    Print,
+    PrintT,
+    Write(&'p StartupRegister),
+    Read(&'p StartupRegister),
+    IsSet(&'p StartupRegister),
+}
+
 struct Verifier<'p> {
     p: &'p CoreProgram,
     defined: HashSet<TempId>,
     /// The node each pure temporary binds, which a guard is read through
     defs: HashMap<TempId, CoreExpr>,
     scopes: Vec<HashSet<TempId>>,
-    /// The number of the last successor effect met in walk order
-    effects: u64,
+    /// Each successor effect in walk order, by number from 1
+    effects: Vec<NumberedEffect<'p>>,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -259,7 +271,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defined: HashSet::new(),
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
-        effects: 0,
+        effects: Vec::new(),
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -277,7 +289,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
     let mut effect_cuts = Vec::with_capacity(p.next.len());
     for slot in &p.next {
         v.scoped(|v| v.action(&slot.body, Region::NextBody))?;
-        effect_cuts.push(v.effects);
+        effect_cuts.push(v.effects.len() as u64);
     }
     for inv in &p.invariants {
         v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::Invariant))?;
@@ -661,15 +673,23 @@ impl Verifier<'_> {
         }
     }
 
-    fn effect_site(&mut self, site: EffectSite, r: Region) -> V {
+    fn effect_site(&mut self, site: EffectSite, effect: NumberedEffect<'p>, r: Region) -> V {
         if site.phase != r.phase() {
             return Err(CoreVerifyError::WrongPhase {
                 expected: r.phase(),
                 found: site.phase,
             });
         }
-        let expected = (site.phase == EffectPhase::Successor).then_some(self.effects + 1);
-        if site.number != expected {
+        if let (true, Some(n)) = (site.again, site.number) {
+            let first = usize::try_from(n).ok().and_then(|n| n.checked_sub(1));
+            return match first.and_then(|first| self.effects.get(first)) {
+                Some(first) if *first == effect => Ok(()),
+                Some(_) | None => Err(CoreVerifyError::RepeatedEffect(n)),
+            };
+        }
+        let next = self.effects.len() as u64 + 1;
+        let expected = (site.phase == EffectPhase::Successor).then_some(next);
+        if site.number != expected || site.again {
             return Err(CoreVerifyError::EffectNumber {
                 expected,
                 found: site.number,
@@ -681,12 +701,12 @@ impl Verifier<'_> {
                     "effect number {n} past the runtime's"
                 )));
             }
-            self.effects = n;
+            self.effects.push(effect);
         }
         Ok(())
     }
 
-    fn stmts(&mut self, stmts: &[Stmt], r: Region) -> V {
+    fn stmts(&mut self, stmts: &'p [Stmt], r: Region) -> V {
         for (i, s) in stmts.iter().enumerate() {
             match s {
                 Stmt::Let { dst, sort, def } => {
@@ -711,21 +731,21 @@ impl Verifier<'_> {
                             }
                             self.defs.insert(*dst, e.clone());
                         }
-                        Def::ReadRegister { site, .. } => {
+                        Def::ReadRegister { key, site } => {
                             self.calls_runtime(r)?;
-                            self.effect_site(*site, r)?;
+                            self.effect_site(*site, NumberedEffect::Read(key), r)?;
                             runtime_sort(*dst, sort, Sort::Int)?;
                         }
-                        Def::RegisterSet { site, .. } => {
+                        Def::RegisterSet { key, site } => {
                             self.calls_runtime(r)?;
-                            self.effect_site(*site, r)?;
+                            self.effect_site(*site, NumberedEffect::IsSet(key), r)?;
                             runtime_sort(*dst, sort, Sort::Bool)?;
                         }
                         Def::ReadLevel(of) => {
                             self.calls_runtime(r)?;
                             let expands =
                                 matches!(r.phase(), EffectPhase::Successor | EffectPhase::Step);
-                            if *of == LevelOf::Expanded && !expands {
+                            if *of != LevelOf::Checked && !expands {
                                 return Err(CoreVerifyError::NoExpandedState);
                             }
                             runtime_sort(*dst, sort, Sort::Int)?;
@@ -742,17 +762,22 @@ impl Verifier<'_> {
                 }
                 Stmt::Effect { effect, site } => {
                     self.calls_runtime(r)?;
-                    match effect {
+                    let numbered = match effect {
                         super::Effect::Print { label, value } => {
                             self.operand(label)?;
                             self.operand(value)?;
+                            NumberedEffect::Print
                         }
-                        super::Effect::PrintT { value }
-                        | super::Effect::WriteRegister { value, .. } => {
+                        super::Effect::PrintT { value } => {
                             self.operand(value)?;
+                            NumberedEffect::PrintT
                         }
-                    }
-                    self.effect_site(*site, r)?;
+                        super::Effect::WriteRegister { key, value } => {
+                            self.operand(value)?;
+                            NumberedEffect::Write(key)
+                        }
+                    };
+                    self.effect_site(*site, numbered, r)?;
                 }
                 Stmt::If {
                     cond,
@@ -942,7 +967,7 @@ impl Verifier<'_> {
         }
     }
 
-    fn set_expr(&mut self, dst: TempId, sort: &Sort, e: &CoreExpr, r: Region) -> V {
+    fn set_expr(&mut self, dst: TempId, sort: &Sort, e: &'p CoreExpr, r: Region) -> V {
         let bad = || CoreVerifyError::InvalidSet(dst);
         let elem = |v: &CoreVal| {
             let Sort::Set(x) = sorts::of(v) else {
@@ -1098,7 +1123,7 @@ impl Verifier<'_> {
     }
 
     /// A block yielding a value of `want`
-    fn block(&mut self, b: &Block, want: &Sort, r: Region) -> V {
+    fn block(&mut self, b: &'p Block, want: &Sort, r: Region) -> V {
         self.stmts(&b.stmts, r)?;
         match &b.end {
             End::Yield(v) => {
@@ -1121,7 +1146,7 @@ impl Verifier<'_> {
     }
 
     /// A block yielding a value of any one sort (the VIEW)
-    fn block_any(&mut self, b: &Block, r: Region) -> V {
+    fn block_any(&mut self, b: &'p Block, r: Region) -> V {
         let want = yielded_sort(b);
         self.block(b, &want, r)
     }
@@ -1173,7 +1198,7 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    fn action(&mut self, a: &Action, r: Region) -> V {
+    fn action(&mut self, a: &'p Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
             Action::Found if r == Region::Witness => Ok(()),
@@ -1236,7 +1261,7 @@ impl Verifier<'_> {
         }
     }
 
-    fn judge(&mut self, j: &Judge, r: Region) -> V {
+    fn judge(&mut self, j: &'p Judge, r: Region) -> V {
         match j {
             Judge::Constraint { index, check } => {
                 if !matches!(r, Region::InitJudge(previous) if previous.is_none_or(|p| p < *index))

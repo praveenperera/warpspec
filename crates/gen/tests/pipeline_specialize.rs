@@ -3051,6 +3051,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     let successor = |number| EffectSite {
         phase: EffectPhase::Successor,
         number,
+        again: false,
     };
     let cases: Vec<(&str, CoreProgram, CoreVerifyError)> = vec![
         // what one arm binds read after the conditional
@@ -3188,6 +3189,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                     site: EffectSite {
                         phase: EffectPhase::Init,
                         number: None,
+                        again: false,
                     },
                 }],
                 vec![Sort::Int],
@@ -3214,6 +3216,31 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                 found: None,
             },
         ),
+        // a print said to repeat the number of an earlier effect, which wrote a register
+        (
+            "repeated_effect",
+            program(
+                vec![
+                    Stmt::Effect {
+                        effect: Effect::WriteRegister {
+                            key: warpspec_sema::startup::StartupRegister::Index(1),
+                            value: x.clone(),
+                        },
+                        site: successor(Some(1)),
+                    },
+                    Stmt::Effect {
+                        effect: Effect::PrintT { value: x.clone() },
+                        site: EffectSite {
+                            again: true,
+                            ..successor(Some(1))
+                        },
+                    },
+                ],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::RepeatedEffect(1),
+        ),
     ];
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
@@ -3223,6 +3250,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     let state = EffectSite {
         phase: EffectPhase::State,
         number: None,
+        again: false,
     };
     let register = || warpspec_sema::startup::StartupRegister::Index(1);
     let invariant = |stmts: Vec<Stmt>| {

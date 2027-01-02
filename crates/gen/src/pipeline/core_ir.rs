@@ -91,6 +91,9 @@ pub enum EffectPhase {
 pub struct EffectSite {
     pub phase: EffectPhase,
     pub number: Option<u64>,
+    /// Whether an earlier walk of the same expressions wrote this effect under this number, so
+    /// the runtime, which does a number once for each state expanded, did it already
+    pub again: bool,
 }
 
 /// An ordered effect with no result, over Core operands or their frozen values
@@ -132,6 +135,9 @@ pub enum LevelOf {
     Expanded,
     /// A successor of that state, or an initial state where the search expands none
     Checked,
+    /// A state this many steps past the one Next expands, which the right action of a
+    /// composition nested in another starts from
+    Composed(u32),
 }
 
 /// One ordered statement of a region
@@ -979,8 +985,17 @@ pub struct Mark {
     temps: usize,
     sites: usize,
     scopes: usize,
-    effects: u64,
+    effects: EffectNumbers,
     lift: Option<Lift>,
+}
+
+/// Where a walk stands in the numbers of the successor effects
+#[derive(Clone, Copy, Debug, Default)]
+struct EffectNumbers {
+    /// The number of the last effect written
+    last: u64,
+    /// The highest number any walk gave
+    highest: u64,
 }
 
 impl Mark {
@@ -991,13 +1006,13 @@ impl Mark {
 }
 
 /// Writes ordered statements into nested scopes, with exact structural CSE over the scopes
-/// that dominate the current point, and numbers effects in walk order
+/// that dominate the current point, and numbers effects in walk order. A walk made again
+/// ([`Self::number_from`]) gives each effect the number the first one gave it
 pub struct CoreBuilder {
     temps: Vec<Sort>,
     sites: Vec<FaultSite>,
     scopes: Vec<Scope>,
-    /// The number of the last successor effect written
-    effects: u64,
+    effects: EffectNumbers,
     /// How each temporary was bound, by id
     bound: Vec<Binding>,
     /// Where cheap nodes are lifted to, none to bind each where it is met
@@ -1017,7 +1032,7 @@ impl CoreBuilder {
             temps: Vec::new(),
             sites: Vec::new(),
             scopes: vec![Scope::default()],
-            effects: 0,
+            effects: EffectNumbers::default(),
             bound: Vec::new(),
             lift: None,
         }
@@ -1149,11 +1164,33 @@ impl CoreBuilder {
 
     /// The site of an effect of `phase`, numbered when the runtime counts it: a successor effect
     pub fn effect_site(&mut self, phase: EffectPhase) -> EffectSite {
-        let number = (phase == EffectPhase::Successor).then(|| {
-            self.effects += 1;
-            self.effects
-        });
-        EffectSite { phase, number }
+        if phase != EffectPhase::Successor {
+            return EffectSite {
+                phase,
+                number: None,
+                again: false,
+            };
+        }
+        let EffectNumbers { last, highest } = &mut self.effects;
+        *last += 1;
+        let again = *last <= *highest;
+        *highest = (*highest).max(*last);
+        EffectSite {
+            phase,
+            number: Some(*last),
+            again,
+        }
+    }
+
+    /// The number of the last successor effect this walk wrote, 0 before the first
+    pub fn last_effect(&self) -> u64 {
+        self.effects.last
+    }
+
+    /// Numbers the next successor effect right after `last`, one a walk gave. Gives where this
+    /// walk stood
+    pub fn number_from(&mut self, last: u64) -> u64 {
+        std::mem::replace(&mut self.effects.last, last)
     }
 
     fn top(&mut self) -> &mut Scope {
@@ -1701,6 +1738,7 @@ mod tests {
         let site = EffectSite {
             phase: EffectPhase::State,
             number: None,
+            again: false,
         };
         let r = StartupRegister::Index(0);
         assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
@@ -1716,6 +1754,25 @@ mod tests {
         assert_eq!(
             (first.number, init.number, second.number),
             (Some(1), None, Some(2))
+        );
+    }
+
+    /// A second walk of the same effects repeats their numbers, and says so, and what follows
+    /// both is numbered after them
+    #[test]
+    fn a_walk_made_again_repeats_its_effect_numbers() {
+        let mut b = CoreBuilder::new();
+        let sites = |b: &mut CoreBuilder, n: usize| -> Vec<_> {
+            (0..n)
+                .map(|_| b.effect_site(EffectPhase::Successor))
+                .map(|site| (site.number, site.again))
+                .collect()
+        };
+        assert_eq!(sites(&mut b, 2), [(Some(1), false), (Some(2), false)]);
+        assert_eq!(b.number_from(0), 2);
+        assert_eq!(
+            sites(&mut b, 3),
+            [(Some(1), true), (Some(2), true), (Some(3), false)]
         );
     }
 }

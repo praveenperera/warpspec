@@ -367,7 +367,8 @@ fn model_prints(stdout: &str) -> Result<Vec<String>> {
     Ok(tool_output(stdout)?.printed)
 }
 
-/// Separates messages from prints. A print is a line outside TLC's message frames once SANY
+/// Separates messages from prints. A message may quote another, framed too, which comes before
+/// the one that quotes it. A print is a line outside TLC's message frames once SANY
 /// has finished, as SANY's own lines are unframed
 pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
     const SANY_FINISHED: &str = "2219";
@@ -375,15 +376,14 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
         let message = line.strip_prefix(edge)?.strip_suffix(" @!@!@")?;
         Some(message.split(':').next()?.to_owned())
     };
-    let mut frame: Option<(String, Vec<&str>)> = None;
+    let mut frames: Vec<(String, Vec<&str>)> = Vec::new();
     let mut parsed = false;
     let mut output = ToolOutput::default();
     for line in stdout.lines() {
         if let Some(start) = code(line, "@!@!@STARTMSG ") {
-            ensure!(frame.is_none(), "TLC message {start} inside another");
-            frame = Some((start, Vec::new()));
+            frames.push((start, Vec::new()));
         } else if let Some(end) = code(line, "@!@!@ENDMSG ") {
-            let Some((code, text)) = frame.take().filter(|(code, _)| *code == end) else {
+            let Some((code, text)) = frames.pop().filter(|(code, _)| *code == end) else {
                 bail!("TLC message {end} ends without its start");
             };
             parsed |= end == SANY_FINISHED;
@@ -393,14 +393,14 @@ pub(crate) fn tool_output(stdout: &str) -> Result<ToolOutput> {
             });
         } else {
             ensure!(!line.contains("@!@!@"), "unreadable TLC message: {line}");
-            match &mut frame {
+            match frames.last_mut() {
                 Some((_, text)) => text.push(line),
                 None if parsed => output.printed.push(line.to_owned()),
                 None => {}
             }
         }
     }
-    ensure!(parsed && frame.is_none(), "incomplete TLC messages");
+    ensure!(parsed && frames.is_empty(), "incomplete TLC messages");
     Ok(output)
 }
 
@@ -530,6 +530,14 @@ mod tests {
         );
         assert_eq!(model_prints(&run).unwrap(), ["<< 1,", "   2 >>", "3"]);
         assert_eq!(model_prints(&parsed).unwrap(), Vec::<String>::new());
+        let quoting = format!(
+            "An assumption failed.\n{}",
+            message(2154, "a null worker").trim_end()
+        );
+        let codes: Vec<String> = (tool_output(&format!("{parsed}{}4\n", message(2105, &quoting))))
+            .map(|o| o.messages.into_iter().map(|m| m.code).collect())
+            .unwrap();
+        assert_eq!(codes, ["2220", "2219", "2154", "2105"]);
         for bad in [
             "1\n".to_owned(),
             format!("{parsed}@!@!@STARTMSG 2186:0 @!@!@\n"),

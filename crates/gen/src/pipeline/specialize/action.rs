@@ -17,6 +17,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -89,7 +90,7 @@ pub(super) enum Cont<'a> {
     /// One entry of the outer worker's intermediate vector.
     Count,
     /// Start the right action with the original partial successor.
-    Compose(&'a Expr, Env<'a>, St<'a>, Rc<Cont<'a>>),
+    Compose(Rc<Right<'a>>),
     /// Unprimed reads in this walk come from a completed left path.
     From(Rc<Cont<'a>>),
     /// The path is a witness of the ENABLED it searches
@@ -112,6 +113,52 @@ pub(super) enum Cont<'a> {
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The parts of an `UNCHANGED` from this one on, stated by the expression
     Unchanged(Unchanged<'a>, usize, &'a Expr, Rc<Cont<'a>>),
+}
+
+/// The right action of a composition, walked from each state the left one reaches
+pub(super) struct Right<'a> {
+    action: &'a Expr,
+    env: Env<'a>,
+    /// What the composition's own path assigned before it
+    output: St<'a>,
+    rest: Rc<Cont<'a>>,
+    /// The levels the composition itself reads
+    levels: ActionLevels,
+    /// The last effect a walk of the right action wrote, which its next walk goes on from: none
+    /// where the left one is walked once, so that the effects are numbered as they are met
+    effects: Option<Cell<u64>>,
+}
+
+/// The states `TLCGet("level")` tells of in an action, in steps past the state Next expands
+#[derive(Clone, Copy)]
+pub(super) struct ActionLevels {
+    /// The state the action starts from
+    pub(super) source: u32,
+    /// The one a primed read tells of
+    pub(super) output: u32,
+}
+
+impl ActionLevels {
+    /// The levels of Next outside every composition
+    pub(super) const NEXT: Self = Self {
+        source: 0,
+        output: 1,
+    };
+
+    /// The left action of a composition has no successor of its own yet
+    fn left(self) -> Self {
+        Self {
+            source: self.source,
+            output: self.source,
+        }
+    }
+
+    fn right(self) -> Self {
+        Self {
+            source: self.source + 1,
+            output: self.output,
+        }
+    }
 }
 
 impl<'a> Cont<'a> {
@@ -301,6 +348,14 @@ impl<'a> Spec<'a> {
         search
     }
 
+    /// Runs `f` where an action reads `levels`
+    fn at_levels<T>(&mut self, levels: ActionLevels, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.action_levels, levels);
+        let r = f(self);
+        self.action_levels = before;
+        r
+    }
+
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
     /// gives, or before the one a path that stopped ends with
     pub(super) fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
@@ -323,16 +378,23 @@ impl<'a> Spec<'a> {
             Cont::Done => self.candidate(st),
             Cont::Collect => Ok(Action::Disabled),
             Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
-            Cont::Compose(right, env, output, rest) => {
+            Cont::Compose(right) => {
                 if st.primed.iter().any(Option::is_none) {
                     return unsupported("a partially assigned intermediate state");
                 }
                 // Keep primed reads on the output and isolate cached local values
                 // from the previous unprimed state.
+                let rest = &right.rest;
                 let k = rest.ending(Rc::new(Cont::From(rest.terminal())))?;
                 let previous = self.intermediate.replace(st);
                 let names = std::mem::take(&mut self.names);
-                let action = self.scoped(right, env, k, output.clone());
+                let left = (right.effects.as_ref()).map(|e| self.b.number_from(e.get()));
+                let action = self.at_levels(right.levels.right(), |s| {
+                    s.scoped(right.action, &right.env, k, right.output.clone())
+                });
+                if let (Some(effects), Some(left)) = (&right.effects, left) {
+                    effects.set(self.b.number_from(left));
+                }
                 self.names = names;
                 self.intermediate = previous;
                 action
@@ -775,9 +837,13 @@ impl<'a> Spec<'a> {
             }
         }
         let outer = matches!(*k.terminal(), Cont::Done);
+        let levels = self.action_levels;
+        let from = self.b.last_effect();
+        // each walk of the left action after the first repeats its effects under their numbers
         let left = |s: &mut Self, end| {
-            let end = Rc::new(end);
-            s.scoped(a, env, k.ending(end)?, seed.clone())
+            let end = k.ending(Rc::new(end))?;
+            s.b.number_from(from);
+            s.at_levels(levels.left(), |s| s.scoped(a, env, end, seed.clone()))
         };
         let mut paths = Vec::new();
         let preflight = self.trial(|s| {
@@ -786,7 +852,8 @@ impl<'a> Spec<'a> {
             if bound.is_none_or(|n| n > MAX_UNROLL) {
                 return too_large("an action's intermediate states", bound, Some(a.id()));
             }
-            Ok(action_raises(&collect) && !one_path(&collect))
+            let ordered = action_raises(&collect) || s.b.last_effect() != from;
+            Ok(ordered && !one_path(&collect))
         })?;
         if preflight {
             paths.push(left(self, Cont::Collect)?);
@@ -794,10 +861,23 @@ impl<'a> Spec<'a> {
         if outer {
             paths.push(left(self, Cont::Count)?);
         }
-        paths.push(left(
-            self,
-            Cont::Compose(b, env.clone(), st.clone(), k.clone()),
-        )?);
+        let first = self.b.last_effect();
+        let right = Rc::new(Right {
+            action: b,
+            env: env.clone(),
+            output: st.clone(),
+            rest: k.clone(),
+            levels,
+            effects: (!paths.is_empty()).then(|| Cell::new(first)),
+        });
+        paths.push(left(self, Cont::Compose(right.clone()))?);
+        if let Some(effects) = &right.effects {
+            assert_eq!(
+                self.b.number_from(effects.get()),
+                first,
+                "every walk of a left action writes the same effects"
+            );
+        }
         Ok(choose(paths))
     }
 
@@ -1468,7 +1548,7 @@ impl<'a> Spec<'a> {
             }
         };
         let before = std::mem::replace(&mut self.phase, phase);
-        let judge = self.judge(&cs, &state);
+        let judge = self.at_levels(ActionLevels::NEXT, |s| s.judge(&cs, &state));
         self.phase = before;
         let judge = judge?;
         Ok(prefix(

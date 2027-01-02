@@ -248,6 +248,9 @@ impl Ctx<'_> {
         match of {
             LevelOf::Expanded => Ok(expanded),
             LevelOf::Checked => Ok(expanded.wrapping_add(StagedVal::i64(1))?),
+            LevelOf::Composed(steps) => {
+                Ok(expanded.wrapping_add(StagedVal::i64(i64::from(steps)))?)
+            }
         }
     }
 

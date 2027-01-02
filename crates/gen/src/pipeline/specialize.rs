@@ -315,6 +315,8 @@ pub(crate) struct Spec<'a> {
     fixed: HashMap<VarId, CanonValue>,
     /// Unprimed source while specializing a right operand.
     intermediate: Option<St<'a>>,
+    /// The states an action reads the levels of where the walk stands
+    action_levels: action::ActionLevels,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
     /// The domains startup kept ([`kept_domains`])
@@ -429,6 +431,7 @@ impl<'a> Spec<'a> {
             narrowed: HashMap::new(),
             fixed: HashMap::new(),
             intermediate: None,
+            action_levels: action::ActionLevels::NEXT,
             frames: env::FrameAlloc::default(),
             changes: None,
             primed_reads: Vec::new(),
