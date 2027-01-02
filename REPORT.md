@@ -17,7 +17,7 @@ Now:
 | Suite | Ran | Passed tests | Failed tests | Ignored | Not run |
 | --- | --- | --- | --- | --- | --- |
 | `soundness_audit`, filtered (383 tests) | | 383 | 0 | 0 | 0 tests |
-| Root suites nearest the change | 0 of 24 binaries | 0 | 0 | 0 | 24 binaries |
+| Root suites nearest the change | 1 of 24 binaries | 5 | 0 | 0 | 23 binaries |
 | `xtask` | 0 of 16 binaries | 0 | 0 | 0 | 16 binaries |
 | Other root suites | 0 of 73 binaries | 0 | 0 | 0 | 73 binaries |
 | Root performance tests | 0 of 3 binaries | 0 | 0 | 0 | 3 binaries |
