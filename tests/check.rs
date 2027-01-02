@@ -16842,6 +16842,37 @@ fn startup_prints_and_unseeded_random_element_bypass_warm_cache() {
         draw_keys[0], draw_keys[1],
         "unseeded RandomElement in Init must redraw a distinct code cache key"
     );
+
+    // Seeded BFS through `warpspec tlc -seed 42` reproduces its startup draw across all backends
+    let seeded_bfs = dir.path().join("SeededBfs.tla");
+    std::fs::write(
+        &seeded_bfs,
+        "---- MODULE SeededBfs ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         ASSUME RandomElement({1, 2}) \\in {1, 2}\n\
+         Init == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("write SeededBfs");
+    for backend in ["interp", "auto", "jit"] {
+        let out = warpspec(&[
+            "tlc",
+            "-workers",
+            "1",
+            "-seed",
+            "42",
+            "-config",
+            cfg.to_str().unwrap(),
+            seeded_bfs.to_str().unwrap(),
+        ])
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .output()
+        .expect("run seeded bfs");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "seeded bfs {backend}: {text}");
+        assert!(
+            text.contains("2 states generated, 1 distinct states found"),
+            "seeded bfs {backend}: {text}"
+        );
+    }
 }
 
 #[test]

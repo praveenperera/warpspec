@@ -2196,6 +2196,63 @@ fn tlcfp_eval_errors_and_unreproducible_values_match_tlc() {
             "{backend}: {msg}"
         );
     }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let big_tla = "---- MODULE Main ----\nEXTENDS Integers, TLCExt\nVARIABLE x\nASSUME TLCFP(2147483647 + 1) = 0\nInit == x = 0\nNext == x' = x\n====\n";
+    let (spec, conf) = write_spec(dir.path(), "Main", big_tla, NO_INV_CFG);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(1), "tlcfp i32 overflow on {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("outside TLC's 32-bit range"),
+            "{backend}: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let unranked_tla = "---- MODULE Main ----\nEXTENDS Naturals, IOUtils, TLCExt\nVARIABLE x\nASSUME TLCFP({\"zeta\", IOEnv.A, IOEnv.B}) = 0\nInit == x = 0\nNext == x' = x\n====\n";
+        let (spec, conf) = write_spec(dir.path(), "Main", unranked_tla, NO_INV_CFG);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"));
+            cmd.args([
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--threads",
+                "1",
+                "--no-cache",
+                "--json",
+            ])
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+            .env("A", "unranked1")
+            .env("B", "unranked2")
+            .env("UNRANKED", std::ffi::OsStr::from_bytes(b"\xff"));
+            if backend == AUTO_COLD {
+                cmd.args(["--cpu-backend", "auto"]);
+            } else {
+                cmd.args(["--cpu-backend", backend]);
+            }
+            let out = cmd.output().expect("run unranked tlcfp");
+            let v = json(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "tlcfp unranked on {backend}: {v}"
+            );
+            assert_eq!(v["result"], "stopped", "tlcfp unranked on {backend}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "tlcfp unranked on {backend}: {v}"
+            );
+        }
+    }
 }
 
 #[test]

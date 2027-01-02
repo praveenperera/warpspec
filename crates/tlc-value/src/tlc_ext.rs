@@ -194,6 +194,15 @@ mod tests {
         let lazy = |l: Lazy| Value::Lazy(LazySet::new(l));
         let names = || set(vec![st("alpha"), st("zeta")]);
         assert_eq!(low(&names()), Ok(-1513802782));
+        let rec_za = Value::rec(
+            vec![
+                (i.atom("zeta"), Value::Int(1)),
+                (i.atom("alpha"), Value::Int(2)),
+            ],
+            b,
+        )
+        .unwrap();
+        assert_eq!(low(&rec_za), Ok(237457325));
         let rec = Value::rec(
             vec![
                 (i.atom("alpha"), Value::Int(2)),
@@ -216,10 +225,24 @@ mod tests {
             low(&set(vec![Value::Int(3), Value::Int(1), Value::Int(2)])),
             Ok(-606207455)
         );
-        // the empty function over an empty interval and the empty tuple
+        // the empty function over an empty interval, empty record and the empty tuple
         let over_empty = Value::fun(vec![], Dom::Interval, b).unwrap();
+        let empty_rec = Value::rec(vec![], b).unwrap();
         assert_eq!(low(&over_empty), Ok(-1747993664));
+        assert_eq!(low(&empty_rec), Ok(-1747993664));
         assert_eq!(low(&Value::empty_seq()), Ok(-1747993664));
+        // a function over 1..2 equals the tuple it matches
+        let fun12 = Value::fun(
+            vec![
+                (Value::Int(1), Value::Int(10)),
+                (Value::Int(2), Value::Int(20)),
+            ],
+            Dom::Listed,
+            b,
+        )
+        .unwrap();
+        let tup12 = Value::tuple(Items::small(vec![Value::Int(10), Value::Int(20)]));
+        assert_eq!(low(&fun12), low(&tup12));
         let pairs = set(vec![
             Value::tuple(Items::small(vec![Value::Int(1), st("zeta")])),
             Value::tuple(Items::small(vec![Value::Int(1), st("alpha")])),
@@ -236,5 +259,17 @@ mod tests {
             set(vec![]),
         ]);
         assert_eq!(low(&nested), Ok(-1281910619));
+        // incomparable set members fail evaluation; out-of-range ints overflow; unranked strings
+        // after an unknown order mark the interner uncertain when sorted for fingerprinting
+        let mixed = Value::set_unsorted(Items::small(vec![Value::Int(1), st("zeta")]));
+        assert!(matches!(fp.fingerprint(&mixed, b), Err(Fault::Eval(_))));
+        assert!(matches!(
+            fp.fingerprint(&Value::Int(i64::from(i32::MAX) + 1), b),
+            Err(Fault::Overflow(_))
+        ));
+        i.unknown_order("unknown string rank".into());
+        let unranked = Value::set_unsorted(Items::small(vec![st("unranked1"), st("unranked2")]));
+        let _ = fp.fingerprint(&unranked, b);
+        assert_eq!(i.check_order(), Err("unknown string rank".into()));
     }
 }
