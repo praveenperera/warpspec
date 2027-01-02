@@ -583,7 +583,7 @@ Next == x = 0 /\ x' = Cardinality(DOMAIN f)
 Inv == x \in {0,2}"#,
         "INVARIANT Inv",
         &[],
-        Interpreted(holds(2, 2, 2)),
+        All(holds(2, 2, 2)),
     );
     exercise(
         r#"VARIABLE x
@@ -749,7 +749,7 @@ Init == y = 0 /\ x = [s \in SUBSET {1}, t \in {1} |-> 0]
 Next == y < 2 /\ y' = y + 1 /\ x' = [x EXCEPT ![<<{}, 1, 2>>] = 5]"#,
         "VIEW W",
         &[],
-        Refuse,
+        Interpreted(holds(3, 3, 3)),
     );
     exercise(
         r#"VARIABLES x, y
@@ -1065,7 +1065,7 @@ Con == y < 1
 Inv == y = 0 \/ x[<<{}, 1, 2>>] = 0"#,
         "CONSTRAINT Con\nINVARIANT Inv",
         &[],
-        Refuse,
+        Interpreted(holds(1, 2, 1)),
     );
     exercise(
         r#"VARIABLES x, y
