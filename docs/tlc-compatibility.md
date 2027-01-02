@@ -67,6 +67,17 @@ TLC keeps a fingerprint for each state and finds the states again by evaluating 
 - **A step that depends on a register.** `Next` takes a step only where `TLCGet(0) = 2`, and an invariant set that register during the search. When TLC rebuilds the trace, the register has another value, so TLC does not find the last state and prints the trace without it. WarpSpec shows that state too.
 - **A cycle that closes only under the `VIEW`.** With `VIEW x`, TLC ends a cycle at a state with the same `x` as an earlier one, whatever the other variables are. The step back may be none of the model's. For `Init == x = 0 /\ n = 0` and `Next == x' = 1 - x /\ n' = (n + 1) % 4`, TLC prints the cycle (0, 0), (1, 1), though `Next` leads from (1, 1) to (0, 2). WarpSpec shows a cycle of four states, in which each step is one of `Next`.
 
+## Several operators of one name
+
+A module can hold more than one operator of a name, such as its own `K` beside the `K` that a bare `INSTANCE Z` copies in. SANY warns and points each use at the declaration its own module reads. A cfg override such as `K <-[Z] Ten` therefore changes what Z's definitions read and leaves the module's own alone. WarpSpec follows the same rule, and refuses these cases with exit 1 and no answer:
+
+| Case | TLC | WarpSpec |
+|---|---|---|
+| A definition reads an operator other than the one the loaded modules keep for its name, and the two differ in text or in what they read, as in `Inc(n) == n + 2` beside an `INSTANCE Z` whose `Step(n) == Inc(n)` reads Z's own `Inc(n) == n + 1` | Reads Z's `Inc`. | Refuse where a check reaches such a use, since the loaded modules share one namespace. Two operators that differ only because the cfg overrides one of them stay supported. |
+| A parameterized `I(c) == INSTANCE W` where `W` itself holds two operators of one name | Reads W's own. | Refuse a use of `I(c)!Op`, as the instance is not expanded. An instance without parameters is supported. |
+| `F <-[Z] Op`, or a table `F(1) = [Z]v`, read by the definitions of a parameterized `Q(c) == INSTANCE Z` | Applies `Op` to the arguments written in Z. | Refuse where a loaded definition reads it. A value, `F = [Z]v`, is supported, as it stands for the whole application. |
+| Two constant definitions of one name that print, draw a random value, or make a string at startup, such as `K == PrintT(1)` in both modules | Can compute more than one of them, so a print can appear twice and two draws can differ. An instanced module that declares a constant or variable is the exception: its copies are not computed at startup. | Refuse at startup in both cases, as WarpSpec computes only one. Repeated definitions without such an effect are supported. |
+
 ## CommunityModules predicates
 
 The compiled backends check `IsInjective` when they can prove that comparing images is safe

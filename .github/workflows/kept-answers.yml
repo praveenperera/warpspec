@@ -145,7 +145,7 @@ jobs:
           before=$(sha256sum kept/passed.json || true)
           kept/build/xtask verify kept-answers baseline --scope "$SCOPE" --shard "$PART/4" --passed kept/passed.json ${ALWAYS:+--always}
           [ "$before" = "$(sha256sum kept/passed.json)" ] || echo "ran=true" >> "$GITHUB_OUTPUT"
-      - if: steps.baseline.outputs.ran == 'true'
+      - if: steps.baseline.outputs.ran == 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master')
         uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: kept/passed.json

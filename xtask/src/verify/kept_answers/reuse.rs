@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::gpu::GpuBackend;
 use super::judge::Shards;
 use super::record::{Record, Scope, sha256};
+use crate::util;
 use crate::verify::release_record::collect::git;
 use crate::verify::release_record::{CommitSha, Sha256Digest};
 
@@ -38,7 +39,9 @@ pub(super) fn save(bin: &Path, commit: CommitSha, dir: &Path) -> Result<()> {
     write(&dir.join(BUILT), &built)
 }
 
-/// The binary `save` put in `dir`, if it is that one and a build of `commit`
+/// The absolute path of the binary `save` put in `dir`, if it is that one and a build of `commit`
+///
+/// A check runs it in the directory of each spec
 pub(super) fn saved(dir: &Path, commit: &CommitSha) -> Result<PathBuf> {
     let built: Built = read(&dir.join(BUILT))?;
     ensure!(
@@ -48,7 +51,7 @@ pub(super) fn saved(dir: &Path, commit: &CommitSha) -> Result<PathBuf> {
         built.commit
     );
     // each run starts it in a directory of its own
-    let bin = std::path::absolute(dir.join(BINARY))?;
+    let bin = util::absolute(&dir.join(BINARY))?;
     ensure!(
         digest(&bin)? == built.binary_sha256,
         "{} is not the binary that was built",

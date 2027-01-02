@@ -64,6 +64,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: cli-benchmark
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
       - name: Build the candidate and the benchmark
         run: |

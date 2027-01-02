@@ -223,7 +223,7 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
             Ok(true)
         }
         Command::Judge(args) => {
-            let shipped = shipped(root)?.for_scope(args.scope);
+            let shipped = shipped(root, Record::load(root)?)?.for_scope(args.scope);
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
             let evidence = joined(&args.evidence, &shipped.record.digests()?)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
@@ -397,7 +397,7 @@ fn runs_in(
 }
 
 fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
-    let mut shipped = shipped(root)?.for_scope(args.run.scope);
+    let mut shipped = shipped(root, Record::load(root)?)?.for_scope(args.run.scope);
     if !args.case.is_empty() {
         shipped.record = shipped.record.named(&args.case)?;
     }
@@ -472,7 +472,7 @@ fn closes(root: &Path, args: &ClosesArgs) -> Result<()> {
         differences,
         mut open,
         ..
-    } = shipped(root)?;
+    } = shipped(root, Record::load(root)?)?;
     let named: BTreeSet<_> = open.cells().map(|cell| cell.place().0.clone()).collect();
     let record = record.only(|id| named.contains(id));
     let bin = reuse::saved(&args.build, &args.commit)?;
@@ -535,9 +535,8 @@ impl Shipped {
     }
 }
 
-/// Reads `results/kept-answers`, and fails where its files do not agree
-fn shipped(root: &Path) -> Result<Shipped> {
-    let record = Record::load(root)?;
+/// `record` with the lists beside it in `results/kept-answers`. Fails where they do not agree
+fn shipped(root: &Path, record: Record) -> Result<Shipped> {
     let differences = Differences::load(root)?;
     differences.check(|id| record.rows.contains_key(id) || record.options.contains_key(id))?;
     let open = OpenLosses::load(root)?;

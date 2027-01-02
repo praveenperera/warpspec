@@ -1035,10 +1035,6 @@ fn targets_parse_to_the_nearest_known_arch() {
 /// variant records) declines on GPU rather than fabricating a packed layout
 #[test]
 fn wide_integer_models_emit() {
-    use warpspec_lir::{
-        build::{ModuleBuilder, StagedVal as V},
-        ir::{Int, Pass, Ty},
-    };
     assert!(
         matches!(
             packed::recorded("variant_msgs"),
@@ -1048,6 +1044,27 @@ fn wide_integer_models_emit() {
         ),
         "variant_msgs requires CPU interned handles on GPU"
     );
+    let m = wide_integer_model();
+    assert_eq!(m.widest_int(), 128);
+    let ptx_text = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
+    assert!(
+        ptx_text.contains("shl.b64"),
+        "128-bit shifts of both halves"
+    );
+    let it = interp(&m);
+    let p = ptx(&m);
+    assert_eq!(
+        ptx_search(&m, &p, 32, 0, u64::MAX),
+        interp_search(&m, &it, 32, false)
+    );
+}
+
+/// A model of two words whose fingerprint mixes them as one 128-bit integer
+fn wide_integer_model() -> warpspec_lir::VerifiedModule {
+    use warpspec_lir::{
+        build::{ModuleBuilder, StagedVal as V},
+        ir::{Int, Pass, Ty},
+    };
     let mut raw = warpspec_gen::fixtures::width(2).into_module();
     let mut b = ModuleBuilder::new();
     let u = Ty::Int(Int::U64);
@@ -1073,20 +1090,7 @@ fn wide_integer_models_emit() {
     .unwrap();
     raw.funcs.retain(|f| f.name != "fingerprint");
     raw.funcs.extend(b.finish().unwrap().funcs);
-    let m = verify(raw).expect("verified 128-bit GPU module");
-    assert_eq!(m.widest_int(), 128);
-    let ptx_text = crate::emit(&gpu(&m), Target::new(89).unwrap()).unwrap();
-    assert!(
-        ptx_text.contains("shl.b64"),
-        "128-bit shifts of both halves"
-    );
-    let it = interp(&m);
-    let p = ptx(&m);
-    assert_eq!(
-        ptx_search(&m, &p, 32, 0, u64::MAX),
-        interp_search(&m, &it, 32, false)
-    );
-    assembles(&p, "wide-int-model");
+    verify(raw).expect("verified 128-bit GPU module")
 }
 
 /// A device function computing fuzz case `c`'s function of its arguments, a bool result as
@@ -1163,14 +1167,14 @@ fn env_num(name: &str) -> Option<u64> {
     Some(parsed.unwrap_or_else(|_| panic!("{name}={v} is not a number")))
 }
 
-/// ptxas, when this machine has it: `WARPSPEC_PTXAS`, /usr/local/cuda/bin/ptxas or on PATH
-fn ptxas() -> Option<PathBuf> {
+/// The ptxas of this machine: `WARPSPEC_PTXAS`, /usr/local/cuda/bin/ptxas or on PATH
+fn ptxas() -> PathBuf {
     if let Some(p) = std::env::var_os("WARPSPEC_PTXAS") {
-        return Some(p.into());
+        return p.into();
     }
     let cuda = PathBuf::from("/usr/local/cuda/bin/ptxas");
     if cuda.is_file() {
-        return Some(cuda);
+        return cuda;
     }
     match std::process::Command::new("ptxas")
         .arg("--version")
@@ -1181,22 +1185,17 @@ fn ptxas() -> Option<PathBuf> {
                 output.status.success(),
                 "ptxas --version failed: {output:?}"
             );
-            Some("ptxas".into())
+            "ptxas".into()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => panic!("cannot run ptxas: {e}"),
     }
 }
 
 /// The fuzz cases of warpspec-lir's differential tests, each row through the PTX on the
-/// simulator against the interpreter, and the whole batch through ptxas where there is one.
-/// `WARPSPEC_LIR_FUZZ_SEED` and `WARPSPEC_LIR_FUZZ_CASES` pick the random cases, as there
+/// simulator against the interpreter
 #[test]
 fn fuzz_cases_match_the_interpreter() {
-    let seed = env_num("WARPSPEC_LIR_FUZZ_SEED").unwrap_or(0x5eed_1a5e_d1ff_f022);
-    let count = env_num("WARPSPEC_LIR_FUZZ_CASES").unwrap_or(300) as usize;
-    let mut cases = curated::all();
-    cases.extend(random::cases(seed, count, "r", 24));
+    let cases = fuzz_cases();
     let wide_cases = cases
         .iter()
         .filter(|c| {
@@ -1205,10 +1204,20 @@ fn fuzz_cases_match_the_interpreter() {
         })
         .count();
     assert!(wide_cases > 100, "{wide_cases} cases with 128-bit integers");
-    let (rows, wide_rows, helpers) = run_cases(&cases, "fuzz");
+    let (rows, wide_rows, helpers) = run_cases(&cases);
     assert!(rows > 2000, "{rows} rows");
     assert!(wide_rows > 1000, "{wide_rows} rows with 128-bit integers");
     assert_eq!(helpers, 2, "both division helpers");
+}
+
+/// `WARPSPEC_LIR_FUZZ_SEED` and `WARPSPEC_LIR_FUZZ_CASES` pick the random cases, as in
+/// warpspec-lir's tests
+fn fuzz_cases() -> Vec<case::Case> {
+    let seed = env_num("WARPSPEC_LIR_FUZZ_SEED").unwrap_or(0x5eed_1a5e_d1ff_f022);
+    let count = env_num("WARPSPEC_LIR_FUZZ_CASES").unwrap_or(300) as usize;
+    let mut cases = curated::all();
+    cases.extend(random::cases(seed, count, "r", 24));
+    cases
 }
 
 /// 128-bit integers where the fuzz cases seldom put them: in arrays and tuples kept in local
@@ -1216,6 +1225,11 @@ fn fuzz_cases_match_the_interpreter() {
 /// global data, as a switch's scrutinee, as leaves of compared aggregates, and reversed
 #[test]
 fn wide_values_in_memory_match_the_interpreter() {
+    let (rows, _, _) = run_cases(&wide_memory_cases());
+    assert!(rows >= 300, "{rows} rows");
+}
+
+fn wide_memory_cases() -> Vec<case::Case> {
     use case::{boundary, cross};
     let small: Vec<i128> = (0..12).collect();
     let (u, i) = (boundary(Int::U128), boundary(Int::I128));
@@ -1229,7 +1243,7 @@ fn wide_values_in_memory_match_the_interpreter() {
         1 << 64,
         i128::MAX,
     ];
-    let cases = [
+    vec![
         wm(
             "wm_table",
             wide_cases::table,
@@ -1272,9 +1286,7 @@ fn wide_values_in_memory_match_the_interpreter() {
             Int::U128,
             u.iter().chain(&small).map(|&v| vec![v]).collect(),
         ),
-    ];
-    let (rows, _, _) = run_cases(&cases, "wide-memory");
-    assert!(rows >= 300, "{rows} rows");
+    ]
 }
 
 mod wide_cases;
@@ -1295,13 +1307,9 @@ fn wm(
     }
 }
 
-/// Runs each row of `cases` through the PTX on the simulator against the interpreter, then
-/// assembles the batch with ptxas where there is one; gives the rows run, those of cases with
-/// 128-bit integers, and the division helpers the batch needed
-fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
-    let m = case::module(cases);
-    let it = Interp::new(&m).expect("an interpreter");
-    let cx = ModuleCx::new(&m).expect("a context");
+/// The PTX of `cases`, and the division helpers they needed
+fn cases_ptx(m: &Module, cases: &[case::Case]) -> (Ptx, usize) {
+    let cx = ModuleCx::new(m).expect("a context");
     let mut data = DataSet::default();
     let mut funcs = Vec::new();
     for c in cases {
@@ -1319,6 +1327,16 @@ fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
         data: data.data,
         funcs: all,
     };
+    (p, helpers)
+}
+
+/// Runs each row of `cases` through the PTX on the simulator against the interpreter; gives
+/// the rows run, those of cases with 128-bit integers, and the division helpers the batch
+/// needed
+fn run_cases(cases: &[case::Case]) -> (usize, usize, usize) {
+    let m = case::module(cases);
+    let it = Interp::new(&m).expect("an interpreter");
+    let (p, helpers) = cases_ptx(&m, cases);
     let mut mc = Machine::new(&p);
     let (mut failed, mut rows, mut wide_rows) = (Vec::new(), 0, 0);
     for c in cases {
@@ -1370,16 +1388,46 @@ fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
         failed.len(),
         failed[..failed.len().min(5)].join("\n")
     );
-    drop(mc);
-    assembles(&p, tag);
     (rows, wide_rows, helpers)
 }
 
-/// Assembles `p`'s functions for sm_89 with ptxas, when this machine has it
+/// The programs the simulator runs in the tests here, which ptxas must take too
+#[test]
+#[ignore = "needs ptxas: run with --ignored where it is installed"]
+fn every_simulated_program_assembles() {
+    for (tag, cases) in [
+        ("fuzz", fuzz_cases()),
+        ("wide-memory", wide_memory_cases()),
+        ("wide-arithmetic", wide_cases::arithmetic().0),
+        ("guarded_i64_min_div_rem", guarded_division_cases()),
+        ("calls", call_cases()),
+    ] {
+        assembles(&cases_ptx(&case::module(&cases), &cases).0, tag);
+    }
+    for (tag, p) in trap_parity::programs() {
+        assembles(&p, tag);
+    }
+    assembles(&literal_indices(), "literal-indices");
+    assembles(&ptx(&wide_integer_model()), "wide-int-model");
+    let target = Target::new(89).unwrap();
+    let live_range = crate::live::module(&model("live_range"), target).unwrap();
+    assembles(&live_range, "live-range");
+    let view = crate::kernels::module(&view_only_model(), target).expect("ptx module");
+    assembles(&view, "view-only-ordered");
+    let mut live = 0;
+    for (name, m) in models() {
+        if has_liveness_module(&m) {
+            let p = crate::live::module(&m, target).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assembles(&p, &format!("live-{name}"));
+            live += 1;
+        }
+    }
+    assert!(live >= 15, "{live} liveness modules");
+}
+
+/// Assembles `p`'s functions for sm_89 with ptxas
 fn assembles(p: &Ptx, tag: &str) {
-    let Some(ptxas) = ptxas() else {
-        return;
-    };
+    let ptxas = ptxas();
     let dir = std::env::temp_dir().join(format!("warpspec-ptx-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch dir");
     let path = dir.join(format!("{tag}.ptx"));
@@ -1452,6 +1500,24 @@ fn traps() -> warpspec_lir::VerifiedModule {
 /// traps where Rust reaches it and nowhere else
 #[test]
 fn literal_indices_out_of_range_trap_where_reached() {
+    let p = literal_indices();
+    let mut mc = Machine::new(&p);
+    for x in [0, 4, u64::MAX] {
+        for name in ["dead_oob", "dead_oob_inner", "tabled_oob"] {
+            let r = mc.call(name, &[x]);
+            assert!(matches!(r, Err(Stop::Trap)), "{name}({x}): {r:?}");
+        }
+        assert_eq!(mc.call("dead_in_bounds", &[x]), Ok(Some(7)), "{x}");
+        let r = mc.call("guarded_oob", &[x]);
+        match x {
+            0 => assert_eq!(r, Ok(Some(0)), "guarded_oob(0)"),
+            _ => assert!(matches!(r, Err(Stop::Trap)), "guarded_oob({x}): {r:?}"),
+        }
+    }
+}
+
+/// The optimized PTX of [`traps`]
+fn literal_indices() -> Ptx {
     let m = warpspec_lir::opt::optimize(&traps());
     let cx = ModuleCx::new(&m).expect("a context");
     let mut data = DataSet::default();
@@ -1477,35 +1543,19 @@ fn literal_indices_out_of_range_trap_where_reached() {
         })
         .collect();
     let target = Target::new(89).expect("sm_89");
-    let p = Ptx {
+    Ptx {
         version: target.ptx_version(),
         sm: target.sm(),
         data: data.data,
         funcs,
-    };
-    let mut mc = Machine::new(&p);
-    for x in [0, 4, u64::MAX] {
-        for name in ["dead_oob", "dead_oob_inner", "tabled_oob"] {
-            let r = mc.call(name, &[x]);
-            assert!(matches!(r, Err(Stop::Trap)), "{name}({x}): {r:?}");
-        }
-        assert_eq!(mc.call("dead_in_bounds", &[x]), Ok(Some(7)), "{x}");
-        let r = mc.call("guarded_oob", &[x]);
-        match x {
-            0 => assert_eq!(r, Ok(Some(0)), "guarded_oob(0)"),
-            _ => assert!(matches!(r, Err(Stop::Trap)), "guarded_oob({x}): {r:?}"),
-        }
     }
-    drop(mc);
-    assembles(&p, "literal-indices");
 }
 
 /// Every checked-in model whose PROPERTIES need the liveness pass gets its liveness module:
-/// the recording kernels and every check's sweeps, each named as the host launches them,
-/// assembled by ptxas where there is one; a SYMMETRY model is refused, as the pass keeps
-/// every state
+/// the recording kernels and every check's sweeps, each named as the host launches them; a
+/// SYMMETRY model is refused, as the pass keeps every state
 #[test]
-fn liveness_modules_emit_and_assemble() {
+fn every_liveness_module_emits() {
     let target = Target::new(89).expect("sm_89");
     let mut emitted = 0;
     for (name, m) in models() {
@@ -1537,10 +1587,16 @@ fn liveness_modules_emit_and_assemble() {
                 assert!(names.contains(s.kernel(c).as_str()), "{name}: {s:?}");
             }
         }
-        assembles(&p, &format!("live-{name}"));
+        assert!(has_liveness_module(&m), "{name}");
         emitted += 1;
     }
     assert!(emitted >= 15, "{emitted} liveness modules");
+}
+
+/// Whether the liveness pass takes `m`, whose properties its kernels then check
+fn has_liveness_module(m: &ProbeModule) -> bool {
+    matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_))
+        && !(m.meta.pruned_checks || m.meta.symmetry || m.meta.view)
 }
 
 /// The inlined emit path checks a new state's invariants unless `FLAG_DEFER_INV` leaves them
@@ -1918,6 +1974,42 @@ fn trace_kernels_refuse_a_missing_pruned_callback() {
 
 #[test]
 fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
+    let cases = guarded_division_cases();
+    let (ran, _, _) = run_cases(&cases);
+    assert_eq!(ran, 29);
+    let m = case::module(&cases);
+    let cx = ModuleCx::new(&m).expect("context");
+    let mut data = DataSet::default();
+    let funcs: Vec<_> = cases
+        .iter()
+        .map(|c| case_function(&cx, &mut data, c).expect("ptx func"))
+        .collect();
+    let target = Target::new(89).expect("sm_89");
+    let ptx_mod = Ptx {
+        version: target.ptx_version(),
+        sm: target.sm(),
+        data: data.data,
+        funcs,
+    };
+    let mut mc = Machine::new(&ptx_mod);
+    let min_bits = i64::MIN as u64;
+    let neg1_bits = (-1i64) as u64;
+    assert_eq!(mc.call_n("div_const_neg_one", &[min_bits]), Ok(vec![0]));
+    assert_eq!(
+        mc.call_n("div_const_neg_one", &[(-7i64) as u64]),
+        Ok(vec![7])
+    );
+    assert_eq!(
+        mc.call_n("div_var_guarded", &[min_bits, neg1_bits]),
+        Ok(vec![0])
+    );
+    assert_eq!(
+        mc.call_n("rem_var_guarded", &[min_bits, neg1_bits]),
+        Ok(vec![0])
+    );
+}
+
+fn guarded_division_cases() -> Vec<case::Case> {
     let rows = vec![
         vec![i128::from(i64::MIN), -1],
         vec![i128::from(i64::MIN), 0],
@@ -1933,7 +2025,7 @@ fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
         vec![0, 0],
     ];
     use warpspec_lir::{build::StagedVal as V, ir::Intrinsic};
-    let cases = vec![
+    vec![
         wm(
             "div_const_neg_one",
             |_, args| {
@@ -1981,39 +2073,7 @@ fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
             Int::I64,
             rows,
         ),
-    ];
-    let (ran, _, _) = run_cases(&cases, "guarded_i64_min_div_rem");
-    assert_eq!(ran, 29);
-    let m = case::module(&cases);
-    let cx = ModuleCx::new(&m).expect("context");
-    let mut data = DataSet::default();
-    let funcs: Vec<_> = cases
-        .iter()
-        .map(|c| case_function(&cx, &mut data, c).expect("ptx func"))
-        .collect();
-    let target = Target::new(89).expect("sm_89");
-    let ptx_mod = Ptx {
-        version: target.ptx_version(),
-        sm: target.sm(),
-        data: data.data,
-        funcs,
-    };
-    let mut mc = Machine::new(&ptx_mod);
-    let min_bits = i64::MIN as u64;
-    let neg1_bits = (-1i64) as u64;
-    assert_eq!(mc.call_n("div_const_neg_one", &[min_bits]), Ok(vec![0]));
-    assert_eq!(
-        mc.call_n("div_const_neg_one", &[(-7i64) as u64]),
-        Ok(vec![7])
-    );
-    assert_eq!(
-        mc.call_n("div_var_guarded", &[min_bits, neg1_bits]),
-        Ok(vec![0])
-    );
-    assert_eq!(
-        mc.call_n("rem_var_guarded", &[min_bits, neg1_bits]),
-        Ok(vec![0])
-    );
+    ]
 }
 
 #[test]
@@ -2040,7 +2100,6 @@ fn nested_range_step_matches_the_interpreter() {
         assert_eq!(mc.call("lv_step", &[bits, ctl, 0, 1, s, t]), Ok(None));
         assert_eq!(mc.mem.words(bits, 1), [1]);
     }
-    assembles(&p, "live-range");
 }
 
 #[path = "../fixtures/calls/outlined.rs"]
@@ -2050,7 +2109,12 @@ mod spill;
 
 #[test]
 fn recursive_calls_and_large_constant_index_locals_match_the_interpreter() {
-    let cases = [
+    let (rows, _, _) = run_cases(&call_cases());
+    assert_eq!(rows, 6);
+}
+
+fn call_cases() -> Vec<case::Case> {
+    [
         ("outlined", case::Program::Functions(outlined::build)),
         ("spill", case::Program::Functions(spill::build)),
     ]
@@ -2061,9 +2125,8 @@ fn recursive_calls_and_large_constant_index_locals_match_the_interpreter() {
         params: vec![Int::U64],
         ret: case::Ret::Int(Int::U64),
         rows: vec![vec![0x1234], vec![0xfeed_1234], vec![i128::from(u64::MAX)]],
-    });
-    let (rows, _, _) = run_cases(&cases, "calls");
-    assert_eq!(rows, 6);
+    })
+    .into()
 }
 
 #[test]
@@ -2166,47 +2229,7 @@ fn set_quantifiers_match_tlc_on_interp_and_ptx() {
 /// when all initial states collide on the same VIEW key.
 #[test]
 fn view_only_emits_ordered_seed_and_sym_kernels() {
-    use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
-    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
-
-    let dir = tempfile::tempdir().expect("temp dir");
-    let spec = dir.path().join("ViewDupInitB.tla");
-    let cfg = dir.path().join("ViewDupInitB.cfg");
-    std::fs::write(
-        &spec,
-        "---- MODULE ViewDupInitB ----\n\
-         EXTENDS Integers\n\
-         VARIABLES x, h\n\
-         Init == x = 0 /\\ h \\in 0..7\n\
-         Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h\n\
-         View == x\n\
-         Inv == h = 0\n\
-         ====\n",
-    )
-    .expect("write spec");
-    std::fs::write(
-        &cfg,
-        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-    )
-    .expect("write cfg");
-    let lir = startup(
-        &spec,
-        &cfg,
-        RunConfig::recorded(Options::default(), Limits::default()),
-        |outcome| match outcome {
-            StartupOutcome::Ready(ready) => {
-                let snap = ready.snapshot().expect("snapshot");
-                let input = snap
-                    .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
-                    .expect("compiler input");
-                let pkg = pipeline::compile(&input, CompileOptions::default()).expect("compile");
-                Ok(pkg.lir().expect("verdict module").clone())
-            }
-            StartupOutcome::Settled(r) => panic!("unexpected startup settlement: {r:?}"),
-        },
-    )
-    .expect("startup");
-    let gpu = warpspec_lir::GpuModule::try_from(lir).expect("gpu module");
+    let gpu = view_only_model();
     assert!(gpu.meta.view && !gpu.meta.symmetry);
     assert!(gpu.meta.needs_ordered_representatives());
 
@@ -2216,7 +2239,6 @@ fn view_only_emits_ordered_seed_and_sym_kernels() {
     }
 
     let p = crate::kernels::module(&gpu, Target::new(89).unwrap()).expect("ptx module");
-    assembles(&p, "view-only-ordered");
 
     let w = gpu.meta.words;
     let init = &gpu.meta.init;
@@ -2287,4 +2309,49 @@ fn view_only_emits_ordered_seed_and_sym_kernels() {
     let cst = mc.mem.words(commit_stats, 5);
     assert_eq!(cst[2], 1, "winner inserted: {cst:?}");
     assert_eq!(cst[3], 0, "winner passes Inv: {cst:?}");
+}
+
+/// Eight initial states that share one view
+fn view_only_model() -> GpuModule<VerdictReady> {
+    use warpspec_gen::pipeline::{self, CompileOptions, CompileRequest, CompileTarget};
+    use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("ViewDupInitB.tla");
+    let cfg = dir.path().join("ViewDupInitB.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE ViewDupInitB ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x, h\n\
+         Init == x = 0 /\\ h \\in 0..7\n\
+         Next == IF h = 0 THEN x < 2 /\\ x' = x + 1 /\\ h' = 0 ELSE x < 1 /\\ x' = x + 1 /\\ h' = h\n\
+         View == x\n\
+         Inv == h = 0\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    let lir = startup(
+        &spec,
+        &cfg,
+        RunConfig::recorded(Options::default(), Limits::default()),
+        |outcome| match outcome {
+            StartupOutcome::Ready(ready) => {
+                let snap = ready.snapshot().expect("snapshot");
+                let input = snap
+                    .compiler_input(CompileRequest::verdict(CompileTarget::Gpu))
+                    .expect("compiler input");
+                let pkg = pipeline::compile(&input, CompileOptions::default()).expect("compile");
+                Ok(pkg.lir().expect("verdict module").clone())
+            }
+            StartupOutcome::Settled(r) => panic!("unexpected startup settlement: {r:?}"),
+        },
+    )
+    .expect("startup");
+    warpspec_lir::GpuModule::try_from(lir).expect("gpu module")
 }

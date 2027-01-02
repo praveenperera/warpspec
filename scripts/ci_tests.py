@@ -194,9 +194,12 @@ KEPT_TESTS_DATA = ("results/kept-tests/", "results/tlc-suite/baseline.tsv", "spe
 # what `xtask verify release-inventory` compares: the list, and the tests and times it is made of
 INVENTORY_DATA = ("results/release-inventory.json", "tests/", "scripts/ci_test_timings.json")
 
-# the jobs that hold a build to the previous release, and the line each has. {scope} is its workflow's
+# the workflows that hold a build to the previous release, and how strictly: a release accepts no open loss
+KEPT_SCOPES = {"nightly-soundness.yml": "full", "release.yml": "release"}
+
+# the jobs that do it, and the line each has
 KEPT_JOBS = {
-    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: {scope}$",
+    "kept-answers": r"^    uses: \./\.github/workflows/kept-answers\.yml\n    with:\n      scope: SCOPE$",
     "kept-answers-history": r'^ +xtask/target/ci-test/xtask verify kept-answers history --base "\$base"$',
     "kept-tests": r"^ +run: cargo run .*-- verify kept-tests check --release$",
 }
@@ -225,13 +228,18 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # these integration binaries require a GPU and run separately in the GPU queue, on an NVIDIA
 # GPU (`cargo test --locked --test cuda_matrix -- --ignored --test-threads=1`) and on Apple
 # silicon (`cargo test --locked --test metal_matrix -- --ignored --test-threads=1`);
-# device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
+# the other suites run their tests without a GPU in the CPU jobs and their ignored ones in the
+# queue, as docs/releasing.md lists them
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
 # crates whose harnesses leave out the default features, which link the whole front end. Its 23
 # harnesses prove two at a time, which Kani allows with terse output only. gpu stays serial: two of
 # its proofs at a time leave 3 GB of a hosted runner, and four run out of memory
 KANI_FLAGS = {"tableau": "--no-default-features --jobs 2 --output-format terse"}
+
+# the crates whose proofs take longest, which start first: kani.yml runs three jobs at a time on a
+# pull request, and a long one that started last would end the run late
+KANI_LONGEST = {"gpu", "tableau"}
 
 # what every proof and Miri run depends on beside the sources it builds: how cargo resolves and
 # builds them, and the scripts that choose which run
@@ -532,7 +540,7 @@ def kani_matrix(root: Path, base: str | None = None) -> None:
         selected = affected_kani_crates(root, changed_or_all(base))
     jobs = [{"package": tomllib.loads((root / "crates" / crate / "Cargo.toml").read_text())
              ["package"]["name"], "flags": KANI_FLAGS.get(crate, "")}
-            for crate in selected]
+            for crate in sorted(selected, key=lambda crate: crate not in KANI_LONGEST)]
     print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")))
 
 
@@ -573,8 +581,11 @@ def validate():
     validate_callers(workflows)
     validate_release_paths(workflows)
     validate_kept(workflows)
+    validate_caches(workflows)
     validate_platforms(workspace_at(ROOT), ci_workflow, json.loads(PLATFORM_SUITES_PATH.read_text()))
-    validate_metal(ci_workflow, (ROOT / "docs/releasing.md").read_text(), metal_sources())
+    releasing = (ROOT / "docs/releasing.md").read_text()
+    validate_metal(ci_workflow, releasing, metal_sources())
+    validate_cuda(releasing, cuda_sources())
     validate_proofs(workspace_at(ROOT), workflows)
 
 
@@ -828,11 +839,36 @@ def validate_release_paths(workflows: dict[str, str]) -> None:
         fail(f"a pull request must start release.yml on a change to {', '.join(sorted(missing))}")
 
 
+SAVES_CACHE = (r"github\.event_name == 'pull_request' \|\| github\.ref == 'refs/heads/master'",
+               r"github\.ref == 'refs/heads/master'")
+
+
+def validate_caches(workflows: dict[str, str]) -> None:
+    """Only pull requests and master save a cache. GitHub keeps 10 GB for the repository, and what
+    another branch or a tag saves pushes out the caches every run starts from"""
+    allowed = "|".join(rf"(?:[^|]+ && )?\({c}\)|{c}" for c in SAVES_CACHE)
+    allowed += rf"|[^|]+ && {SAVES_CACHE[1]}"
+    for name, text in workflows.items():
+        for step in re.split(r"^ +- (?=\w+:)", text, flags=re.M):
+            used = re.search(r"^ *uses: (Swatinem/rust-cache|actions/cache(?:/save)?)@", step, re.M)
+            if not used:
+                continue
+            if used[1] == "actions/cache":
+                fail(f"{name} must restore and save in two steps, as actions/cache saves for every branch")
+            key = "save-if" if used[1] == "Swatinem/rust-cache" else "if"
+            given = re.search(rf"^ *{key}: (.+)$", step, re.M)
+            condition = re.sub(r"^\$\{\{ | \}\}$", "", given[1]) if given else ""
+            if not re.fullmatch(allowed, condition) and (key, condition) != ("save-if", "false"):
+                fail(f"{name} saves a cache for other branches than pull requests and master: "
+                     f"{used[1]} needs `{key}: ${{{{ github.event_name == 'pull_request' "
+                     "|| github.ref == 'refs/heads/master' }}`")
+
+
 def validate_kept(workflows: dict[str, str]) -> None:
     """The checks against the previous release run nightly, and a release needs each to succeed"""
     for name, scope in KEPT_SCOPES.items():
         for job, line in KEPT_JOBS.items():
-            command = line.replace("{scope}", scope)
+            command = line.replace("SCOPE", scope)
             text = workflow_job(workflows[name], job)
             if not re.search(command, text, re.M) or "continue-on-error" in text:
                 fail(f"{name} needs a job {job} that can fail and has {command}")
@@ -905,6 +941,12 @@ def metal_sources() -> dict[str, str]:
     return texts | {"tests/check.rs": re.search(r"^mod metal \{\n.*?^\}$", check, re.M | re.S)[0]}
 
 
+def gpu_runs(releasing: str, system: str) -> list[str]:
+    """The test commands of the section of docs/releasing.md on the run with `system`'s GPU"""
+    section = re.search(rf"^### Run the {system} tests .*?(?=^### )", releasing, re.M | re.S)
+    return re.findall(r"^  ((?:\w+=\w+ )?cargo test .*)$", section[0], re.M) if section else []
+
+
 # a device that is not demanded, or a message that the test was skipped
 QUIET_METAL = (r"Gpu::new\(\)(?!\?|\s*\.(?:(?:expect|unwrap|map_err)\(|unwrap_or_else\(\|e\| panic!))"
                r"|eprintln!\(\s*\"skipp")
@@ -919,11 +961,49 @@ def validate_metal(workflow: str, releasing: str, sources: dict[str, str]) -> No
         if tests and "runner.environment == 'self-hosted'" not in step:
             fail("ci.yml runs Metal tests on a hosted Mac, whose GPU the Metal backend refuses")
         runs += tests
-    if not runs or runs != re.findall(r"^  (cargo test .*)$", releasing, re.M):
+    if not runs or runs != gpu_runs(releasing, "Metal"):
         fail("docs/releasing.md and ci.yml's macos job must list the same Metal tests")
     for path, text in sources.items():
         if re.search(QUIET_METAL, text):
             fail(f"{path}: a Metal test without a GPU has to fail, not skip")
+
+
+def cuda_sources() -> dict[str, str]:
+    """The Rust code that holds or helps the tests of CUDA, NVRTC and ptxas"""
+    roots = ("tests", "crates/cuda", "crates/ptx")
+    return {str(path.relative_to(ROOT)): path.read_text()
+            for root in roots for path in sorted((ROOT / root).rglob("*.rs"))}
+
+
+# CUDA's driver, NVRTC or ptxas looked for and not demanded, or a message that they are missing
+QUIET_CUDA = (r"(?:Driver::load\(\)|Nvrtc::load\(\)|Nvrtc::for_device\([^()]*\)|\bptxas\(\)(?! ->|;))"
+              r"(?:\s*\.and_then\((?:[^()]|\([^()]*\))*\))?+"
+              r"(?!\?|\s*\.(?:(?:expect|unwrap|map_err)\(|unwrap_or_else\(\|e\| panic!))"
+              r"|if [^{}]*\"gpu_unavailable\""
+              r"|eprintln!\(\s*\"(?:skipp|no )[^\"]*(?:NVRTC|CUDA|GPU|ptxas|\{e)")
+IGNORED_CUDA = r"#\[ignore = \"needs (?:a GPU|an NVIDIA GPU|NVRTC|ptxas)\b"
+
+
+def validate_cuda(releasing: str, sources: dict[str, str]) -> None:
+    """A test of CUDA, NVRTC or ptxas that did not run never shows as passed"""
+    listed = set()
+    for command in gpu_runs(releasing, "CUDA"):
+        selection, _, arguments = command.partition(" -- ")
+        if arguments not in ("--ignored", "--ignored --test-threads=1"):
+            fail(f"docs/releasing.md: `{command}` has to run every ignored test")
+        package = re.search(r" -p (\S+)", selection)[1]
+        listed |= {(package, suite or "--lib")
+                   for suite in re.findall(r" --test (\w+)| --lib", selection)}
+    held = set()
+    for path, text in sources.items():
+        if re.search(QUIET_CUDA, text):
+            fail(f"{path}: a test without CUDA's driver, NVRTC or ptxas has to fail, not skip")
+        if re.search(IGNORED_CUDA, text):
+            crate, suite = re.fullmatch(r"(?:crates/(\w+)/)?(?:tests/(\w+)|src/).*\.rs", path).groups()
+            held.add((f"{CLI}-{crate}" if crate else CLI, suite or "--lib"))
+    if held != listed:
+        odd = ", ".join(" ".join(pair) for pair in sorted(held ^ listed))
+        fail(f"docs/releasing.md must run the ignored CUDA tests where they are: {odd}")
 
 
 def validate_platforms(workspace: Workspace, workflow: str, recorded: dict[str, list[str]]) -> None:
@@ -1993,9 +2073,9 @@ def target_owner(target: Target) -> str:
 
 
 def needs_gpu(target: Target) -> bool:
-    """Whether the target runs only through the GPU queue; unit tests need no device"""
-    gpu = target.package in {"warpspec-metal", "warpspec-cuda"}
-    return gpu and target.suite is not None or target.suite in GPU_ONLY_SUITES
+    """Whether the target runs only through the GPU queue; unit tests need no device, and the
+    tests of CUDA that need one are ignored"""
+    return target.package == "warpspec-metal" and target.suite is not None or target.suite in GPU_ONLY_SUITES
 
 
 def edited_target(path: str) -> Target | None:
@@ -2020,7 +2100,9 @@ def smallest_suite(path: str) -> Target | None:
                key=lambda t: (seconds.get(t.suite or "", float("inf")), target_owner(t)), default=None)
 
 
-def xtask_command(*args: str) -> tuple[str, ...]:
+def xtask_command(*args: str, binary: Path | None = None) -> tuple[str, ...]:
+    if binary is not None:
+        return (str(binary), *args)
     if prof := profile_args():
         return ("cargo", "run", "--locked", "--quiet", *prof, "--manifest-path", "xtask/Cargo.toml", "--", *args)
     return ("cargo", "xtask", *args)
@@ -2200,15 +2282,31 @@ exit 1
 """
 
 
-def xtask_is_built() -> bool:
-    """Whether cargo finds the built xtask current, without compiling or downloading anything"""
+def xtask_is_built() -> Path | None:
+    """The built xtask binary when cargo finds it current, without compiling or downloading anything"""
     with tempfile.TemporaryDirectory() as folder:
         wrapper = Path(folder) / "no-compiler"
         wrapper.write_text(NO_COMPILER)
         wrapper.chmod(0o755)
-        return subprocess.run(
-            ("cargo", "build", "--locked", "--offline", *profile_args(), "--manifest-path", "xtask/Cargo.toml"),
-            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)), capture_output=True).returncode == 0
+        ran = subprocess.run(
+            ("cargo", "build", "--locked", "--offline", *profile_args(),
+             "--manifest-path", "xtask/Cargo.toml", "--message-format=json"),
+            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)),
+            capture_output=True, text=True,
+        )
+    if ran.returncode != 0:
+        return None
+    for line in ran.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
+            continue
+        target = msg["target"]
+        if target["name"] == "xtask" and "bin" in target["kind"]:
+            exe = Path(msg["executable"])
+            return exe if exe.is_file() else None
+    return None
 
 
 def format_checks() -> Iterator[Check]:
@@ -2217,7 +2315,7 @@ def format_checks() -> Iterator[Check]:
         yield Check("fmt", folder, ("cargo", "fmt", "--manifest-path", f"{folder}/Cargo.toml", "--check"))
 
 
-def repository_checks(base: str) -> Iterator[Check]:
+def repository_checks(base: str, xtask: Path | None = None) -> Iterator[Check]:
     """The checks of the quick gate that xtask makes of a pull request, the longest first"""
     titled = ("--check-env", "PR title", "PR_TITLE") if "PR_TITLE" in os.environ else ()
     for name, *command in (
@@ -2228,7 +2326,7 @@ def repository_checks(base: str) -> Iterator[Check]:
         ("release-inventory", "verify", "release-inventory"),
         ("check-arch", "check-arch"),
     ):
-        yield Check(name, "the repository", xtask_command(*command))
+        yield Check(name, "the repository", xtask_command(*command, binary=xtask))
 
 
 # The longest first, so that two at a time end soonest
@@ -2260,8 +2358,8 @@ def run_static(base: str, paths: set[str]) -> bool:
     """The checks that read the sources alone, each to its end. Without a current xtask, those
     that need it are left to the quick gate of ci.yml"""
     checks = []
-    if xtask_is_built():
-        checks += repository_checks(base)
+    if xtask := xtask_is_built():
+        checks += repository_checks(base, xtask)
     else:
         print("slice: left to quick-gate in ci.yml, because xtask has to be compiled: "
               "the checks of the repository", file=sys.stderr, flush=True)

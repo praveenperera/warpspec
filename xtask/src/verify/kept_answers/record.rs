@@ -755,11 +755,24 @@ impl Record {
         Ok(self.only(|id| wanted.contains(id)))
     }
 
+    /// The record, for models that are all as TLC answered them
     pub fn load(root: &Path) -> Result<Self> {
+        let record = Self::read(root, |_| true)?;
+        GpuCases::load(root, &record.panel)?.ensure_every_example(root, &record.panel)?;
+        record.ensure_inputs(root, |_| true)?;
+        Ok(record)
+    }
+
+    /// The record alone, whose rows agree with the panel and the option lists. Of the cases that
+    /// only a GPU is asked about it has those that `here` picks, and it reads no other model
+    pub fn read(root: &Path, here: impl Fn(&Case) -> bool) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
         let gpu = GpuCases::load(root, &panel)?;
-        gpu.ensure_every_example(root, &panel)?;
+        let on_gpu: Vec<_> = (panel.cases().iter().filter(|case| !matrix().has(&case.id)))
+            .chain(gpu.cases())
+            .map(|case| case.id.clone())
+            .collect();
         let crossed = matrix::Rows::load(root)?;
         crossed.check()?;
         let mut record = Self {
@@ -772,6 +785,7 @@ impl Record {
                 .into_iter()
                 .map(|case| (case, AskBaseline::EachTime)))
             .chain((gpu.slow.into_iter()).map(|slow| (slow.case, AskBaseline::Once)))
+            .filter(|(case, _)| here(case))
             .map(|(case, baseline)| {
                 let inputs = inputs(root, &case)?.digests();
                 Ok(GpuOnly {
@@ -789,10 +803,14 @@ impl Record {
         record.rows.extend(crossed.cases);
         record.options.extend(crossed.options);
         record.check(&lists)?;
-        let cases = record.gpu_cases().map(|case| &case.id);
-        record.gpu.check(&record.panel.baseline, cases)?;
+        (record.gpu).check(&record.panel.baseline, on_gpu.iter())?;
         record.gpu.check_false_yes(&record.false_yes)?;
-        for row in record.rows.values() {
+        Ok(record)
+    }
+
+    /// The models of the cases that `of` picks are as TLC answered them
+    pub fn ensure_inputs(&self, root: &Path, of: impl Fn(&Case) -> bool) -> Result<()> {
+        for row in self.rows.values().filter(|row| of(&row.case)) {
             let now = inputs(root, &row.case)?;
             ensure!(
                 now.digests() == row.inputs,
@@ -800,14 +818,14 @@ impl Record {
                 row.case.id
             );
         }
-        for row in record.options.values() {
+        for row in self.options.values().filter(|row| of(&row.list.case())) {
             ensure!(
                 row.list.inputs(root)?.digests() == row.inputs,
                 "{}: its model changed since TLC answered",
                 row.list.id
             );
         }
-        Ok(record)
+        Ok(())
     }
 
     pub fn check(&self, lists: &[List]) -> Result<()> {

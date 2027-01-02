@@ -709,7 +709,11 @@ fn another_fair_cycle_is_right_unless_the_baseline_showed_tlcs() {
         let failures = judged(&record, &evidence).into_iter();
         failures
             .filter_map(|failure| match failure {
-                Failure::Mode { mode, why, .. } if mode == Mode::Interp => Some(why),
+                Failure::Mode {
+                    mode: Mode::Interp,
+                    why,
+                    ..
+                } => Some(why),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1711,6 +1715,20 @@ fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invarian
 }
 
 #[test]
+fn a_saved_build_runs_from_any_directory() {
+    let here = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(&here).unwrap();
+    let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
+    std::fs::write(&bin, "a build").unwrap();
+    reuse::save(&bin, commit('a'), &out).unwrap();
+    let relative = out.strip_prefix(&here).unwrap();
+    assert_eq!(
+        reuse::saved(relative, &commit('a')).unwrap(),
+        out.join("warpspec")
+    );
+}
+
+#[test]
 fn only_the_binary_built_from_the_commit_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
@@ -1959,11 +1977,20 @@ fn a_part_without_cases_is_no_check() {
     );
 }
 
-/// Each row, the panel, the lists beside them and the entries in the code agree
+/// Whether the case's model is in this repository, and not in the corpus, which has its own
+fn here(case: &Case) -> bool {
+    !case.spec.starts_with("corpus/examples")
+}
+
+/// Each row, the panel, the lists beside them and the entries in the code agree, and the models
+/// of this repository are as TLC answered them. Those of the corpus need its checkout
 #[test]
 fn check_accepts_the_record_it_ships_with() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let record = super::shipped(root).unwrap().record;
+    let record = Record::read(root, here).unwrap();
+    assert!(record.rows.values().any(|row| here(&row.case)));
+    record.ensure_inputs(root, here).unwrap();
+    let record = super::shipped(root, record).unwrap().record;
     assert_eq!(record.rows.len(), record.panel.cases().len());
 }
 
@@ -2655,7 +2682,7 @@ fn every_outcome_is_beside_every_pair_of_features() {
 #[test]
 fn a_crossing_without_a_row_fails() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let record = || super::shipped(root).unwrap().record;
+    let record = || Record::read(root, here).unwrap();
     let lists = super::record::option_lists(root).unwrap();
     let (mut no_case, mut no_list) = (record(), record());
     assert!(no_case.rows.remove(&matrix().cases[9].id).is_some());
