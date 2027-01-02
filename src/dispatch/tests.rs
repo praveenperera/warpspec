@@ -582,7 +582,7 @@ Inv == n < 5
     assert_eq!(warm_viol_calls, 0);
     assert_eq!(warm_viol_ans.verdict(), cold_viol_ans.verdict());
 
-    // a warm search prints every line the cold one did, once
+    // a model that prints starts cold each time and prints every line once from the cached image
     let prints_tla = "\
 ---- MODULE Prints ----
 EXTENDS Naturals, TLC
@@ -592,9 +592,9 @@ Next == x < 3 /\\ PrintT(x) /\\ x' = x + 1
 ====
 ";
     let prints_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    for compiles in [1, 0] {
+    for _ in 0..2 {
         let (calls, answer) = run_spec("Prints", prints_tla, prints_cfg, Cpu::Jit, &[]);
-        assert_eq!(calls, compiles);
+        assert_eq!(calls, 1);
         assert_eq!(answer.verdict(), &interp::Verdict::Passed);
         assert_eq!(answer.prints().values(), [["0"], ["1"], ["2"]]);
     }
