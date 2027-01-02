@@ -71,7 +71,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value};
-use crate::reach::{Reached, searched_exprs};
+use crate::reach::{CheckUses, Reached, searched_exprs};
 use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::tlc_eval::{ContextUse, Detached};
 use crate::value::{self, Budget, Value, visit_lazy_values};
@@ -230,7 +230,7 @@ pub(crate) enum Holding<'a> {
     /// another as withheld, and a use of it is refused
     Reached(&'a Reached),
     /// The definitions reachable from the check and its finalizers.
-    Compiled(&'a Reached),
+    Compiled(&'a CheckUses),
 }
 
 /// What a store does with values startup kept
@@ -240,6 +240,8 @@ enum Custody {
     Copied,
     /// Marks them absent, as no reader of the store uses their definition
     Withheld,
+    /// Leaves the definition to each use, which evaluates it as TLC tests the filter it keeps
+    Retested,
     /// Cannot be made ([`CompileDecline::OpaqueValue`]): a reader uses the values, and one is a
     /// closure of this machine. Even a converted lambda stays one, as a graph alone loses the
     /// distinction between its stored keys and the domain in the compiler's definition
@@ -262,9 +264,13 @@ impl Holding<'_> {
         match self {
             Self::Reached(reached) if !reached.holds(op) => match Custody::read(values) {
                 Custody::Copied => Custody::Copied,
-                Custody::Withheld | Custody::Declined => Custody::Withheld,
+                Custody::Withheld | Custody::Retested | Custody::Declined => Custody::Withheld,
             },
-            Self::Compiled(reached) if !reached.holds(op) => Custody::Withheld,
+            Self::Compiled(uses) if !uses.reached.holds(op) => Custody::Withheld,
+            Self::Compiled(uses) if uses.retested.holds(op) => match Custody::read(values) {
+                Custody::Declined => Custody::Retested,
+                custody => custody,
+            },
             Self::All | Self::Reached(_) | Self::Compiled(_) => Custody::read(values),
         }
     }
@@ -284,6 +290,7 @@ impl Holding<'_> {
             Fold::Folded(kept) => match self.custody(op, values(kept)) {
                 Custody::Copied => Fold::Folded(copy(kept)),
                 Custody::Withheld => Fold::Withheld,
+                Custody::Retested => Fold::Unfolded,
                 Custody::Declined => return Err(CompileDecline::OpaqueValue),
             },
         })
@@ -326,7 +333,9 @@ impl FrozenSemanticStore {
         // every reader of the store may read a cfg value or a register
         let transferable = |v: &Value| match Custody::read([v]) {
             Custody::Copied => Ok(()),
-            Custody::Withheld | Custody::Declined => Err(CompileDecline::OpaqueValue),
+            Custody::Withheld | Custody::Retested | Custody::Declined => {
+                Err(CompileDecline::OpaqueValue)
+            }
         };
         let cfg = prog
             .consts
@@ -355,6 +364,7 @@ impl FrozenSemanticStore {
                 RootEntry::Function => FrozenRoot::Function,
                 RootEntry::Value(v) => match holding.custody(idx, std::slice::from_ref(v)) {
                     Custody::Withheld => FrozenRoot::Withheld,
+                    Custody::Retested => FrozenRoot::Definition,
                     Custody::Declined => return Err(CompileDecline::OpaqueValue),
                     Custody::Copied => {
                         let range = encode(&mut buf, v);
@@ -710,8 +720,8 @@ impl StartupSnapshot {
         if reaches_detached_eval(m) {
             return Err(CompileDecline::DetachedEval);
         }
-        let reached = Reached::by_check(m);
-        let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
+        let uses = CheckUses::of(m);
+        let holding = uses.as_ref().map_or(Holding::All, Holding::Compiled);
         let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let permutations = started

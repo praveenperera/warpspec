@@ -2065,6 +2065,57 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
     verify(&tla, &cfg, None, want);
 }
 
+/// Startup keeps `D` as a filter over an unbuilt product with no test run, and each walk of it
+/// tests the members again, the rest of the step between two of them. TLC 2026.11.28 gives these
+/// lines
+#[test]
+fn a_kept_lazy_filter_is_tested_again_at_each_use() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let init_twice = "Init == x \\in D /\\ y \\in D /\\ PrintT(<<\"r\", x[1], y[1]>>)\nNext == UNCHANGED <<x, y>>";
+    let next_once = "Init == x = <<0,0>> /\\ y = 9\n\
+         Next == y = 9 /\\ y' = 0 /\\ x' \\in D /\\ PrintT(<<\"r\", x'[1]>>)";
+    let t = |n: u32| format!("<<\"t\", {n}>>");
+    let r = |n: &str| format!("<<\"r\", {n}>>");
+    let cases = [
+        (
+            "KeptInit",
+            init_twice,
+            (4, 8, 1),
+            vec![
+                t(1),
+                t(1),
+                r("1, 1"),
+                t(2),
+                r("1, 2"),
+                t(2),
+                t(1),
+                r("2, 1"),
+                t(2),
+                r("2, 2"),
+            ],
+        ),
+        (
+            "KeptNext",
+            next_once,
+            (3, 3, 2),
+            vec![t(1), r("1"), t(2), r("2")],
+        ),
+    ];
+    for (name, body, counts, lines) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\n\
+                 D == {{t \\in {{1,2}} \\X {{0}} : PrintT(<<\"t\", t[1]>>)}}\n{body}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        verify(&tla, &cfg, None, Answer::passed(counts).printing(&lines));
+    }
+}
+
 /// Under `VIEW`, a state variable omitted from the view is not fingerprinted by TLC. A variable
 /// whose every `Init` and `Next` branch holds a flat set may still be enumerated (covered by
 /// `SparseMemberOrder` / `SparseViewHold`), whereas one that can hold an unbuilt union — in
