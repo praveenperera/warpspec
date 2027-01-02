@@ -748,3 +748,21 @@ test = "xtask/workflows::nightly_runs_every_adversarial_template_with_community_
 change = "deleted"
 protected_by = ["xtask/workflows::nightly_fuzzing_shares_one_build_across_every_campaign"]
 reason = "The matrix must still list every adversarial template. CommunityModules is now installed once, in the job whose tools every campaign unpacks, and that step must still have no condition"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::an_empty_interval_function_cannot_prove_record_nonmembership"
+change = { weakened = "12b80bf6ee2726c47086236054facc6e030f347eaed57a8d0345e8cef60bc7f8" }
+protected_by = ["warpspec/pipeline_cli::an_empty_interval_function_cannot_prove_record_nonmembership"]
+reason = "The same test, moved, with every assertion. It starts the binary Cargo built, and its rustc run needs WARPSPEC_TEST_RUSTC=1, which the nightly and release jobs set"
+
+[[replaced]]
+test = "warpspec-gen/pipeline_e2e::invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required"
+change = { weakened = "28714d9e93ebd4f5088f6722be70fbc60b000a48f4e3c906d054a95ca25fcdd5" }
+protected_by = ["warpspec/pipeline_cli::invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required"]
+reason = "The same test, moved, with every assertion. It starts the binary Cargo built, and its rustc run needs WARPSPEC_TEST_RUSTC=1, which the nightly and release jobs set"
+
+[[replaced]]
+test = "warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"
+change = { weakened = "3e7afa299ea6f333cea9a506f8bd6c97e77c2fa489b31ba7d77c8504ff4a3597" }
+protected_by = ["warpspec/check::a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runner"]
+reason = "It compared the exit codes of two backends. It now requires exit 1 from each one it runs, beside the same stop and error kind"
