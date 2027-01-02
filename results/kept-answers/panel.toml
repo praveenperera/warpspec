@@ -9139,3 +9139,8 @@ id = "ZeroPow"
 spec = "tests/specs/tlc_ints/Overflow.tla"
 cfg = "ZeroPow"
 flags = { tlc_ints = true }
+
+[[case]]
+id = "LongFunctionSteps"
+spec = "results/kept-answers/specs/state-width/LongFunctionSteps.tla"
+cfg = "LongFunctionSteps"

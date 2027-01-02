@@ -632,7 +632,8 @@ decide:
 - WarpSpec's integers have 64 bits by default, so TLC decides a model on which its 32-bit
   integers overflow only with `tlc_ints = true`. Without it, the previous release's answer counts.
 - `tests/specs/tier0/OneBig.tla` is no case. Each run builds a value of 2.5 million entries, so its
-  24 modes take over 20 minutes. `tests/tier0.rs` checks its answer on the interpreter and `auto`.
+  24 modes take over 20 minutes. `tests/tier0.rs` checks its answer on the interpreter and `auto`,
+  but not under forced `jit`, which v0.4.0 refused on models like it.
 
 A stop that replaces an answer needs an entry in `xtask/src/verify/kept_answers/allowed.rs`. An
 entry names a case, the engines and the ways to search, never the stop's message, and holds only
