@@ -15,7 +15,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-use harness::{counts, json, tier0 as raced, warpspec};
+use harness::{ProbeOutrun, counts, json, probe_answered, tier0 as raced, warpspec};
 
 const DIR: &str = "tests/specs/tier0";
 
@@ -136,8 +136,8 @@ fn cold_auto_uses_the_default_tier_limits_and_engine() {
     let out = cmd.output().unwrap();
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(v["cpu_backend"], "interp");
     assert_eq!(counts(&v), (3, 3, 3));
+    probe_answered(&v, ProbeOutrun::Compiled, "Lambda");
 }
 
 #[test]
