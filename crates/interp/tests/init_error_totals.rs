@@ -427,3 +427,93 @@ fn an_error_replaced_as_it_leaves_stops_the_count() {
     let printed = r#"[i \in {5} |-> {x, "a"}][6] = 1"#;
     stays("printing", "1..3", printed, (1, 1));
 }
+
+/// The nonempty subsets of `1..3`
+const SUBSETS: &str = r"{s \in SUBSET (1..3) : s /= {}}";
+
+/// The nonempty sets of the tuples `<<1>>` and `<<2>>`
+const TUPLE_SETS: &str = r"{s \in SUBSET {<<1>>, <<2>>} : s /= {}}";
+
+/// A scalar of a set, or an interval, refuses a value of another kind itself
+#[test]
+fn a_member_refusing_another_kind_stops_the_count() {
+    stays("equal", SUBSETS, r#"x = {"a"}"#, (1, 1));
+    stays("equal, later", SUBSETS, r#"x /= {"a", "b"}"#, (4, 4));
+    stays("equal to a literal", SUBSETS, "x = {x, x}", (1, 1));
+    stays(
+        "equal to a subset",
+        "SUBSET 1..2",
+        r#"x /= SUBSET {"a"}"#,
+        (4, 4),
+    );
+    stays("added to", SUBSETS, r#"x \cup {"a"} = x"#, (1, 1));
+    stays(
+        "sought in tuples",
+        TUPLE_SETS,
+        r#"x \cup {"a"} = x"#,
+        (1, 1),
+    );
+    stays("held in BOOLEAN", SUBSETS, r"x \subseteq BOOLEAN", (1, 1));
+    stays(
+        "held in an interval",
+        TUPLE_SETS,
+        r"x \subseteq 1..1",
+        (1, 1),
+    );
+    moves("a tuple refuses", TUPLE_SETS, r#"x = {<<"a">>}"#);
+}
+
+/// TLC prints these operands with no error, so nothing leaves through a part of one
+#[test]
+fn an_operand_tlc_prints_stops_the_count() {
+    let functions = "[{5} -> 1..3]";
+    stays("a literal", functions, "x = {<<x[5]>>, <<2>>}", (1, 1));
+    stays(
+        "a literal as a key",
+        functions,
+        "x[{<<x[5]>>, <<2>>}] = 1",
+        (1, 1),
+    );
+    stays("a subset", functions, "x = SUBSET {x[5], 2}", (1, 1));
+    stays("a product", functions, r"x = {x[5], 2} \X {1}", (1, 1));
+    stays("records", "[a : 1..3]", "x = [a : {x.a, 2}]", (1, 1));
+    moves("a set it cannot sort", functions, r#"x = {<<x[5]>>, "a"}"#);
+}
+
+/// TLC refuses these before it runs an operation of a value
+#[test]
+fn an_error_outside_any_value_stops_the_count() {
+    let functions = "[{5} -> 1..3]";
+    stays("a sum", functions, "x + 1 = 2", (1, 1));
+    stays(
+        "a later sum",
+        "[1..1 -> 1..3]",
+        "x[1] /= 2 \\/ x + 1 = 2",
+        (2, 2),
+    );
+    stays("a negation", "BOOLEAN", "-x = 1", (1, 1));
+    stays("a range", SUBSETS, "1..x = {}", (1, 1));
+    stays("a domain", "1..3", "DOMAIN x = {}", (1, 1));
+}
+
+/// `EXCEPT` at a key the value holds makes a new one, with no source, and at any other key gives
+/// the value back
+#[test]
+fn a_value_an_update_makes_holds_no_source() {
+    let (records, tuples) = ("[a : 1..3]", "{<<1, 2>>, <<2, 1>>}");
+    stays("a field", records, "[x EXCEPT !.a = 1] = 5", (1, 1));
+    stays(
+        "a name",
+        records,
+        r#"[x EXCEPT !["a"] = 1] = <<1>>"#,
+        (1, 1),
+    );
+    stays("applied", records, "[x EXCEPT !.a = 1][7] = 5", (1, 1));
+    stays("a component", tuples, "[x EXCEPT ![1] = 7] = 5", (1, 1));
+    stays(
+        "a component, applied",
+        tuples,
+        "[x EXCEPT ![1] = 7][9] = 5",
+        (1, 1),
+    );
+}
