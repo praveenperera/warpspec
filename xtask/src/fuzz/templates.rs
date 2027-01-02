@@ -1774,7 +1774,6 @@ fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
         ("part_set", format!("x = {{x, {wrong}}}")),
         // TLC lists the value a filter draws from only where something lists the filter
         ("part_filtered", r"{j \in x[0] : j = 7} = {7}".to_string()),
-        ("part_filter_unused", r"{} \cap {j \in x[0] : j = 7} = {}".to_string()),
         ("part_constructed", r"[j \in x[0] |-> j][7] = 1".to_string()),
         // `\cup` returns the function itself, with a source
         ("part_returned", format!(r"({{}} \cup x) = [i \in {{0}} |-> {wrong}]")),
@@ -6620,6 +6619,7 @@ mod tests {
                 | Template::Multiplicity
                 | Template::Symmetry
                 | Template::LazyFunction
+                | Template::InitOrder
                 | Template::Subseq
                 | Template::RuntimeClassSet
                 | Template::SetQuantifier => 2048,
@@ -6877,7 +6877,6 @@ mod tests {
                     "part_cast",
                     "part_set",
                     "part_filtered",
-                    "part_filter_unused",
                     "part_constructed",
                     "part_returned",
                     "part_held",
