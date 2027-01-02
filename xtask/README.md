@@ -540,7 +540,8 @@ Each test has 300 seconds by default. A timeout stops its process group.
 An empty shard, ignored test, incorrect test count, timeout or test failure
 makes the command fail. The JSON contains `shards` for diagnostics. Only builds
 from a known, clean Git checkout on Linux or macOS without `--bin` include `soundness_audit`
-for the release record. Each result identifies the platform, commit and SHA-256
+for the release record. The runner sets `WARPSPEC_TEST_RUSTC=1` for every test, and
+each result names the engines covered, the platform, commit and SHA-256
 hash of the sorted test names in that shard, one per line with a final newline.
 Each shard reports the sum of test times
 in `duration_s`. The failed count includes timeouts. Each failure includes
@@ -633,11 +634,12 @@ match. A capture that does not record them is refused, so capture the corpus aga
 With `tools/tla2tools.jar` present, each counterexample is replayed through TLC as
 `verify validate-traces` does, and TLC decides between two answers that differ only in
 their prints. Without it, a changed counterexample or changed prints fail.
-The record uses schema 3. It contains `version` without a leading v, `commit_sha`,
+The record uses schema 4. It contains `version` without a leading v, `commit_sha`,
 `created_at_utc`, `schema_version`, `tlc_version`, `workflows`, `hardware_checks`,
 `soundness_audit`, `summaries` and `archives`. The audit has `total_shards` and
-`shards` with `index` (1 through 18), `platform` (`macos` or `linux`), `commit_sha`, `tests_sha256`, `passed`, `failed`
-and `status`. Every shard must pass with zero failures. The verifier checks counts
+`shards` with `index` (1 through 18), `platform` (`macos` or `linux`), `commit_sha`, `tests_sha256`, `engines`,
+`passed`, `failed` and `status`. `engines` is always `["interp", "jit", "rustc"]`. The collector sets
+`WARPSPEC_TEST_RUSTC=1` for the tests, and a shard without all three does not parse. Every shard must pass with zero failures. The verifier checks counts
 and SHA-256 digests of sorted test names (one per line with a final newline) for a
 single platform. When the test list changes, refresh the reference on each
 affected platform. This command retains the other platform's audit results.

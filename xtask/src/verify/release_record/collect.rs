@@ -1,7 +1,6 @@
 //! Collect the same typed records that release verification consumes
 
 use super::*;
-use crate::verify::conformance::Engine;
 use crate::{
     audit_shards::{self, Shard},
     util::{self, Waited},
@@ -9,11 +8,7 @@ use crate::{
 use color_eyre::eyre::{Report, ensure, eyre};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::{
-    env,
-    process::{Command, Stdio},
-    time::Duration,
-};
+use std::{env, process::Stdio, time::Duration};
 use summaries::{
     Backend, CorpusConfig, LegacyReport, Origin, Outcome, Pair, Side, TlcPrints, Witness,
     WitnessCheck,
@@ -252,6 +247,8 @@ fn test_result(root: &Path, suites: &Suites, head: CommitSha, index: Option<u32>
         let mine = selected(&names, index);
         let tests = inventory_of(&mine)?;
         let mut cmd = suites.command(root, "soundness_audit")?;
+        let engines = AuditEngines::EVERY;
+        engines.require(&mut cmd);
         let log = output(
             cmd.args(["--exact", "--test-threads=2", "--color", "never"])
                 .args(&mine),
@@ -262,6 +259,7 @@ fn test_result(root: &Path, suites: &Suites, head: CommitSha, index: Option<u32>
             index,
             platform: platform()?,
             tests_sha256: tests.tests_sha256,
+            engines,
             passed: tests.passed,
             failed: 0,
             status: ShardStatus::Passed
@@ -1753,5 +1751,38 @@ mod tests {
         let missing = dir.path().join("none.json");
         assert!(Suites::new(Some(&missing), None, Use::Inventory(&head)).is_err());
         assert!(Suites::new(None, None, Use::Evidence(&head)).is_ok());
+    }
+
+    /// A stand-in for the audit binary whose only test passes when it covers the rustc runner
+    #[cfg(unix)]
+    #[test]
+    fn an_audit_shard_covers_every_engine_it_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !matches!(env::consts::OS, "linux" | "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = manifest(
+            root,
+            &json!({"commit_sha": HEAD, "suites": {"soundness_audit": "bin/audit"}}),
+        );
+        let bin = root.join("bin/audit");
+        fs::write(
+            &bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = --list ]; then echo 'a::b: test'; exit; fi\n\
+             [ \"$WARPSPEC_TEST_RUSTC\" = 1 ] || exit 1\n\
+             echo 'test a::b ... ok'\n\
+             echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let head: CommitSha = HEAD.parse().unwrap();
+        let suites = Suites::new(Some(&path), None, Use::Evidence(&head)).unwrap();
+        let shard = test_result(root, &suites, head, Some(1)).unwrap();
+        assert_eq!(shard["engines"], json!(["interp", "jit", "rustc"]));
+        assert_eq!(shard["passed"], 1);
     }
 }
