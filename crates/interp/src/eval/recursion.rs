@@ -11,6 +11,7 @@ use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::env::{Binding, Env, Frame, lookup};
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
+use crate::eval::provenance::Key;
 use crate::value::{self, Value};
 
 /// The state a function's entries read. TLC's `FcnLambdaValue` keeps the states it was built
@@ -99,14 +100,14 @@ fn function_entry<'p>(
     helper: &'p Expr,
     scope: Env<'p>,
     leading: Vec<Binding<'p>>,
-    key: Value,
+    key: Key,
     activation: Option<Rc<Activation<'p>>>,
 ) -> R<(&'p Expr, Env<'p>)> {
     let result = helper
         .function_result()
         .ok_or_else(|| Fault::unsupported("unexpected function guard"))?;
     let mut slots = leading;
-    slots.push(Binding::Val(key));
+    slots.push(key.binding());
     let mut frame = Frame::new(slots, scope);
     frame.activation = activation;
     Ok((result, Some(Rc::new(frame))))
@@ -247,9 +248,23 @@ impl<'p> Machine<'p> {
             },
             None => self.recursive_function(owner_id, binds, cx)?,
         };
-        let key = self.check_function_key(self.eval(arg, env, cx)?, binds, &sets)?;
+        let key = self.recursive_key(arg, env, cx, (binds, &sets))?;
         let (body, env) = function_entry(&op.body, None, Vec::new(), key, None)?;
         Ok(RecursiveEntry { body, env, state })
+    }
+
+    /// The key `arg` gives a recursive function bound by `binds` over `sets`
+    fn recursive_key(
+        &self,
+        arg: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+        (binds, sets): (&[Bind], &[Value]),
+    ) -> R<Key> {
+        Ok(Key {
+            value: self.check_function_key(self.eval(arg, env, cx)?, binds, sets)?,
+            built: self.key_provenance(std::slice::from_ref(arg), env, cx),
+        })
     }
 
     fn check_function_key(&self, arg: Value, binds: &[Bind], sets: &[Value]) -> R<Value> {
@@ -348,7 +363,7 @@ impl<'p> Machine<'p> {
         &self,
         body: &'p Expr,
         inner: &Env<'p>,
-        key: &Value,
+        key: &Key,
         sets: &[Value],
     ) -> R<(&'p Expr, Env<'p>)> {
         if let Some(helper) = self.function_helper(body, inner, 0) {
@@ -409,8 +424,7 @@ impl<'p> Machine<'p> {
                 }
             {
                 let (leading, arg) = self.instance_args(&helper, e, env)?;
-                let key =
-                    self.check_function_key(self.eval(arg, env, cx)?, domain.binds, &domain.sets)?;
+                let key = self.recursive_key(arg, env, cx, (domain.binds, &domain.sets))?;
                 let state = match &e.kind {
                     ExprKind::Call(id, _) => self
                         .prog
@@ -462,7 +476,7 @@ impl<'p> Machine<'p> {
                     return Ok(Binding::Arg(a, env.clone(), Memo::default()));
                 };
                 Ok(match &lookup(env, slot).0 {
-                    Binding::Val(v) => Binding::Val(v.clone()),
+                    Binding::Val(v, built) => Binding::Val(v.clone(), built.clone()),
                     Binding::Thunk(x, at) => Binding::Thunk(x, at.clone()),
                     // each entry passes the parameter on to the next, so naming the one it was
                     // passed keeps a deep recursion from reading it through every entry

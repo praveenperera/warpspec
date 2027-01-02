@@ -119,6 +119,8 @@ impl ValueSources {
 #[derive(Clone, Copy)]
 enum Comparison {
     Tlc,
+    /// One TLC would make of the same values but does not, which keeps nothing it lists
+    Unobserved,
     Storage,
 }
 
@@ -203,6 +205,14 @@ impl<'a> Budget<'a> {
         }
     }
 
+    /// Compares and lists as TLC does, leaving the values as they were
+    pub fn unobserved(self) -> Self {
+        Self {
+            comparison: Comparison::Unobserved,
+            ..self
+        }
+    }
+
     // read-only comparison budget that never mutates caches/order or evaluates opaque closures
     pub(super) fn pure_check(self) -> Self {
         Self {
@@ -222,7 +232,7 @@ impl<'a> Budget<'a> {
 
     pub(super) fn compare_function(self, v: &Value) -> R<()> {
         match self.comparison {
-            Comparison::Tlc => v.normalize_order_in(self),
+            Comparison::Tlc | Comparison::Unobserved => v.normalize_order_in(self),
             Comparison::Storage => v.sort_fault().map_or(Ok(()), |f| Err(f.to_fault())),
         }
     }

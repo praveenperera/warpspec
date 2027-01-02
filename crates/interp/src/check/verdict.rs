@@ -30,7 +30,8 @@ pub enum CheckError {
 impl CheckError {
     /// Whether `replay` is this error raised again by the call-stack tool. Values hold sources
     /// there and a failing filter stays lazy, so the same evaluation error may pass a handler it
-    /// did not meet before and change its class, but never its message
+    /// did not meet before and change its class. Its message stays the same, except where a filter
+    /// that caught it lets it through (`Machine::error_escaped`)
     pub(super) fn replayed_as(&self, replay: &Self) -> bool {
         self == replay
             || matches!((self, replay), (Self::Raised(a), Self::Raised(b)) if a.message() == b.message())

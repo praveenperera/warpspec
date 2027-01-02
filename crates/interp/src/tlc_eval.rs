@@ -200,7 +200,7 @@ fn context_is_empty(env: &Env<'_>) -> bool {
     while let Some(f) = frame {
         if f.slots.iter().any(|b| match b {
             Binding::Let(d, from, _) => d.params.is_empty() && from.in_tlc_context(),
-            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(_) => true,
+            Binding::Val(..) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(_) => true,
         }) {
             return false;
         }
@@ -223,6 +223,11 @@ impl<'p> Machine<'p> {
                 self.once_per_run(CacheKey::Eval(e.id()), || self.eval_constant(e, env))
             }
         }
+    }
+
+    /// Whether TLC gives `TLCEval(e)` in `env` the value it computed without a state
+    pub(crate) fn evaluates_detached(&self, e: &'p Expr, env: &Env<'p>) -> bool {
+        context_is_empty(env) && self.placement(e, env) != Placement::InPlace
     }
 
     fn eval_constant(&self, e: &'p Expr, env: &Env<'p>) -> R<Value> {
@@ -264,7 +269,7 @@ impl<'p> Machine<'p> {
             ContextUse::Substituted => true,
         };
         if bound {
-            push(&None, vec![Binding::Val(Value::Bool(true))])
+            push(&None, vec![Binding::value(Value::Bool(true))])
         } else {
             None
         }

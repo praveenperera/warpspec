@@ -1,0 +1,168 @@
+a | R | f | Q | - | 1/0
+a | R | f | Q | VIEW Whole | 1/0
+a | R | f | Q | SYMMETRY Perms | 1/0
+a | R | f | Q | SYMMETRY Perms VIEW Whole | 1/0
+a | R | f | Q | SYMMETRY Perms VIEW Part | 1/0
+a | R | f | Q | VIEW Part | ok 5/4
+a | Q | f | R | - | 2/0
+a | Q | f | R | VIEW Whole | 2/0
+a | Q | f | R | SYMMETRY Perms | 2/0
+a | Q | f | R | SYMMETRY Perms VIEW Whole | 2/0
+a | Q | f | R | SYMMETRY Perms VIEW Part | 2/0
+a | Q | f | R | VIEW Part | ok 5/4
+a | <<B>> | f | R | - | 2/0
+a | <<B>> | f | R | VIEW Whole | 2/0
+a | <<B>> | f | R | SYMMETRY Perms | 1/0
+a | <<B>> | f | R | SYMMETRY Perms VIEW Whole | 1/0
+a | <<B>> | f | R | SYMMETRY Perms VIEW Part | 1/0
+a | <<B>> | f | R | VIEW Part | ok 5/4
+a | [i \in Nat |-> 1] | f | <<Q>> | - | 1/0
+a | [i \in Nat |-> 1] | f | <<Q>> | VIEW Whole | 1/0
+a | [i \in Nat |-> 1] | f | <<Q>> | SYMMETRY Perms | 1/0
+a | [i \in Nat |-> 1] | f | <<Q>> | SYMMETRY Perms VIEW Whole | 1/0
+a | [i \in Nat |-> 1] | f | <<Q>> | SYMMETRY Perms VIEW Part | 1/0
+a | [i \in Nat |-> 1] | f | <<Q>> | VIEW Part | ok 5/4
+a | Nat | f | <<B>> | - | 1/0
+a | Nat | f | <<B>> | VIEW Whole | 2/0
+a | Nat | f | <<B>> | SYMMETRY Perms | 1/0
+a | Nat | f | <<B>> | SYMMETRY Perms VIEW Whole | 1/0
+a | Nat | f | <<B>> | SYMMETRY Perms VIEW Part | 1/0
+a | Nat | f | <<B>> | VIEW Part | ok 5/4
+a | [R EXCEPT ![1] = {1, p1, "a"}] | f | <<Q>> | - | 0/0
+a | [R EXCEPT ![1] = {1, p1, "a"}] | f | <<Q>> | VIEW Whole | 0/0
+a | [R EXCEPT ![1] = {1, p1, "a"}] | f | <<Q>> | SYMMETRY Perms | 0/0
+a | [R EXCEPT ![1] = {1, p1, "a"}] | f | <<Q>> | SYMMETRY Perms VIEW Whole | 0/0
+a | [R EXCEPT ![1] = {1, p1, "a"}] | f | <<Q>> | SYMMETRY Perms VIEW Part | 0/0
+a | [R EXCEPT ![1] = {1, p1, "a"}] | f | <<Q>> | VIEW Part | 0/0
+a | [R EXCEPT ![2] = {1, "a"}] | f | [Q EXCEPT ![1] = {2, "b"}] | - | 0/0
+a | [R EXCEPT ![2] = {1, "a"}] | f | [Q EXCEPT ![1] = {2, "b"}] | VIEW Whole | 0/0
+a | [R EXCEPT ![2] = {1, "a"}] | f | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms | 0/0
+a | [R EXCEPT ![2] = {1, "a"}] | f | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Whole | 0/0
+a | [R EXCEPT ![2] = {1, "a"}] | f | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Part | 0/0
+a | [R EXCEPT ![2] = {1, "a"}] | f | [Q EXCEPT ![1] = {2, "b"}] | VIEW Part | 0/0
+f | R | a | Q | - | 2/0
+f | R | a | Q | VIEW Whole | 1/0
+f | R | a | Q | SYMMETRY Perms | 2/0
+f | R | a | Q | SYMMETRY Perms VIEW Whole | 2/0
+f | R | a | Q | SYMMETRY Perms VIEW Part | 2/0
+f | R | a | Q | VIEW Part | ok 5/4
+f | Q | a | R | - | 1/0
+f | Q | a | R | VIEW Whole | 2/0
+f | Q | a | R | SYMMETRY Perms | 1/0
+f | Q | a | R | SYMMETRY Perms VIEW Whole | 1/0
+f | Q | a | R | SYMMETRY Perms VIEW Part | 1/0
+f | Q | a | R | VIEW Part | ok 5/4
+f | <<B>> | a | R | - | 1/0
+f | <<B>> | a | R | VIEW Whole | 2/0
+f | <<B>> | a | R | SYMMETRY Perms | 1/0
+f | <<B>> | a | R | SYMMETRY Perms VIEW Whole | 1/0
+f | <<B>> | a | R | SYMMETRY Perms VIEW Part | 1/0
+f | <<B>> | a | R | VIEW Part | ok 5/4
+f | [i \in Nat |-> 1] | a | <<Q>> | - | 2/0
+f | [i \in Nat |-> 1] | a | <<Q>> | VIEW Whole | 1/0
+f | [i \in Nat |-> 1] | a | <<Q>> | SYMMETRY Perms | 2/0
+f | [i \in Nat |-> 1] | a | <<Q>> | SYMMETRY Perms VIEW Whole | 2/0
+f | [i \in Nat |-> 1] | a | <<Q>> | SYMMETRY Perms VIEW Part | 2/0
+f | [i \in Nat |-> 1] | a | <<Q>> | VIEW Part | ok 5/4
+f | Nat | a | <<B>> | - | 2/0
+f | Nat | a | <<B>> | VIEW Whole | 2/0
+f | Nat | a | <<B>> | SYMMETRY Perms | 1/0
+f | Nat | a | <<B>> | SYMMETRY Perms VIEW Whole | 1/0
+f | Nat | a | <<B>> | SYMMETRY Perms VIEW Part | 1/0
+f | Nat | a | <<B>> | VIEW Part | ok 5/4
+f | [R EXCEPT ![1] = {1, p1, "a"}] | a | <<Q>> | - | 0/0
+f | [R EXCEPT ![1] = {1, p1, "a"}] | a | <<Q>> | VIEW Whole | 0/0
+f | [R EXCEPT ![1] = {1, p1, "a"}] | a | <<Q>> | SYMMETRY Perms | 0/0
+f | [R EXCEPT ![1] = {1, p1, "a"}] | a | <<Q>> | SYMMETRY Perms VIEW Whole | 0/0
+f | [R EXCEPT ![1] = {1, p1, "a"}] | a | <<Q>> | SYMMETRY Perms VIEW Part | 0/0
+f | [R EXCEPT ![1] = {1, p1, "a"}] | a | <<Q>> | VIEW Part | 0/0
+f | [R EXCEPT ![2] = {1, "a"}] | a | [Q EXCEPT ![1] = {2, "b"}] | - | 0/0
+f | [R EXCEPT ![2] = {1, "a"}] | a | [Q EXCEPT ![1] = {2, "b"}] | VIEW Whole | 0/0
+f | [R EXCEPT ![2] = {1, "a"}] | a | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms | 0/0
+f | [R EXCEPT ![2] = {1, "a"}] | a | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Whole | 0/0
+f | [R EXCEPT ![2] = {1, "a"}] | a | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Part | 0/0
+f | [R EXCEPT ![2] = {1, "a"}] | a | [Q EXCEPT ![1] = {2, "b"}] | VIEW Part | 0/0
+z | R | b | Q | - | 2/0
+z | R | b | Q | VIEW Whole | 1/0
+z | R | b | Q | SYMMETRY Perms | 2/0
+z | R | b | Q | SYMMETRY Perms VIEW Whole | 2/0
+z | R | b | Q | SYMMETRY Perms VIEW Part | 2/0
+z | R | b | Q | VIEW Part | ok 5/4
+z | Q | b | R | - | 1/0
+z | Q | b | R | VIEW Whole | 2/0
+z | Q | b | R | SYMMETRY Perms | 1/0
+z | Q | b | R | SYMMETRY Perms VIEW Whole | 1/0
+z | Q | b | R | SYMMETRY Perms VIEW Part | 1/0
+z | Q | b | R | VIEW Part | ok 5/4
+z | <<B>> | b | R | - | 1/0
+z | <<B>> | b | R | VIEW Whole | 2/0
+z | <<B>> | b | R | SYMMETRY Perms | 1/0
+z | <<B>> | b | R | SYMMETRY Perms VIEW Whole | 1/0
+z | <<B>> | b | R | SYMMETRY Perms VIEW Part | 1/0
+z | <<B>> | b | R | VIEW Part | ok 5/4
+z | [i \in Nat |-> 1] | b | <<Q>> | - | 2/0
+z | [i \in Nat |-> 1] | b | <<Q>> | VIEW Whole | 1/0
+z | [i \in Nat |-> 1] | b | <<Q>> | SYMMETRY Perms | 2/0
+z | [i \in Nat |-> 1] | b | <<Q>> | SYMMETRY Perms VIEW Whole | 2/0
+z | [i \in Nat |-> 1] | b | <<Q>> | SYMMETRY Perms VIEW Part | 2/0
+z | [i \in Nat |-> 1] | b | <<Q>> | VIEW Part | ok 5/4
+z | Nat | b | <<B>> | - | 2/0
+z | Nat | b | <<B>> | VIEW Whole | 2/0
+z | Nat | b | <<B>> | SYMMETRY Perms | 1/0
+z | Nat | b | <<B>> | SYMMETRY Perms VIEW Whole | 1/0
+z | Nat | b | <<B>> | SYMMETRY Perms VIEW Part | 1/0
+z | Nat | b | <<B>> | VIEW Part | ok 5/4
+z | [R EXCEPT ![1] = {1, p1, "a"}] | b | <<Q>> | - | 0/0
+z | [R EXCEPT ![1] = {1, p1, "a"}] | b | <<Q>> | VIEW Whole | 0/0
+z | [R EXCEPT ![1] = {1, p1, "a"}] | b | <<Q>> | SYMMETRY Perms | 0/0
+z | [R EXCEPT ![1] = {1, p1, "a"}] | b | <<Q>> | SYMMETRY Perms VIEW Whole | 0/0
+z | [R EXCEPT ![1] = {1, p1, "a"}] | b | <<Q>> | SYMMETRY Perms VIEW Part | 0/0
+z | [R EXCEPT ![1] = {1, p1, "a"}] | b | <<Q>> | VIEW Part | 0/0
+z | [R EXCEPT ![2] = {1, "a"}] | b | [Q EXCEPT ![1] = {2, "b"}] | - | 0/0
+z | [R EXCEPT ![2] = {1, "a"}] | b | [Q EXCEPT ![1] = {2, "b"}] | VIEW Whole | 0/0
+z | [R EXCEPT ![2] = {1, "a"}] | b | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms | 0/0
+z | [R EXCEPT ![2] = {1, "a"}] | b | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Whole | 0/0
+z | [R EXCEPT ![2] = {1, "a"}] | b | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Part | 0/0
+z | [R EXCEPT ![2] = {1, "a"}] | b | [Q EXCEPT ![1] = {2, "b"}] | VIEW Part | 0/0
+b | R | z | Q | - | 1/0
+b | R | z | Q | VIEW Whole | 1/0
+b | R | z | Q | SYMMETRY Perms | 1/0
+b | R | z | Q | SYMMETRY Perms VIEW Whole | 1/0
+b | R | z | Q | SYMMETRY Perms VIEW Part | 1/0
+b | R | z | Q | VIEW Part | ok 5/4
+b | Q | z | R | - | 2/0
+b | Q | z | R | VIEW Whole | 2/0
+b | Q | z | R | SYMMETRY Perms | 2/0
+b | Q | z | R | SYMMETRY Perms VIEW Whole | 2/0
+b | Q | z | R | SYMMETRY Perms VIEW Part | 2/0
+b | Q | z | R | VIEW Part | ok 5/4
+b | <<B>> | z | R | - | 2/0
+b | <<B>> | z | R | VIEW Whole | 2/0
+b | <<B>> | z | R | SYMMETRY Perms | 1/0
+b | <<B>> | z | R | SYMMETRY Perms VIEW Whole | 1/0
+b | <<B>> | z | R | SYMMETRY Perms VIEW Part | 1/0
+b | <<B>> | z | R | VIEW Part | ok 5/4
+b | [i \in Nat |-> 1] | z | <<Q>> | - | 1/0
+b | [i \in Nat |-> 1] | z | <<Q>> | VIEW Whole | 1/0
+b | [i \in Nat |-> 1] | z | <<Q>> | SYMMETRY Perms | 1/0
+b | [i \in Nat |-> 1] | z | <<Q>> | SYMMETRY Perms VIEW Whole | 1/0
+b | [i \in Nat |-> 1] | z | <<Q>> | SYMMETRY Perms VIEW Part | 1/0
+b | [i \in Nat |-> 1] | z | <<Q>> | VIEW Part | ok 5/4
+b | Nat | z | <<B>> | - | 1/0
+b | Nat | z | <<B>> | VIEW Whole | 2/0
+b | Nat | z | <<B>> | SYMMETRY Perms | 1/0
+b | Nat | z | <<B>> | SYMMETRY Perms VIEW Whole | 1/0
+b | Nat | z | <<B>> | SYMMETRY Perms VIEW Part | 1/0
+b | Nat | z | <<B>> | VIEW Part | ok 5/4
+b | [R EXCEPT ![1] = {1, p1, "a"}] | z | <<Q>> | - | 0/0
+b | [R EXCEPT ![1] = {1, p1, "a"}] | z | <<Q>> | VIEW Whole | 0/0
+b | [R EXCEPT ![1] = {1, p1, "a"}] | z | <<Q>> | SYMMETRY Perms | 0/0
+b | [R EXCEPT ![1] = {1, p1, "a"}] | z | <<Q>> | SYMMETRY Perms VIEW Whole | 0/0
+b | [R EXCEPT ![1] = {1, p1, "a"}] | z | <<Q>> | SYMMETRY Perms VIEW Part | 0/0
+b | [R EXCEPT ![1] = {1, p1, "a"}] | z | <<Q>> | VIEW Part | 0/0
+b | [R EXCEPT ![2] = {1, "a"}] | z | [Q EXCEPT ![1] = {2, "b"}] | - | 0/0
+b | [R EXCEPT ![2] = {1, "a"}] | z | [Q EXCEPT ![1] = {2, "b"}] | VIEW Whole | 0/0
+b | [R EXCEPT ![2] = {1, "a"}] | z | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms | 0/0
+b | [R EXCEPT ![2] = {1, "a"}] | z | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Whole | 0/0
+b | [R EXCEPT ![2] = {1, "a"}] | z | [Q EXCEPT ![1] = {2, "b"}] | SYMMETRY Perms VIEW Part | 0/0
+b | [R EXCEPT ![2] = {1, "a"}] | z | [Q EXCEPT ![1] = {2, "b"}] | VIEW Part | 0/0

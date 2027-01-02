@@ -205,7 +205,7 @@ impl<'p> Machine<'p> {
                         [PathEl::Field(f)] if self.prog.atom(*f) == field => {
                             // the new value is in a frame of its own, `@`, which is the old
                             // value, whose form is not followed
-                            let at = push(env, vec![Binding::Val(Value::TRUE)]);
+                            let at = push(env, vec![Binding::value(Value::TRUE)]);
                             return self.java_form(x, &at, depth + 1);
                         }
                         [PathEl::Field(f), ..] if self.prog.atom(*f) == field => {

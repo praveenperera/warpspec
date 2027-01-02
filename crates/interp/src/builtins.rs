@@ -35,7 +35,7 @@ use warpspec_tlc_value::{LazySet, stdlib};
 use warpspec_value::integer::Division;
 
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Deferral, Effects, Env, Machine};
+use crate::eval::{Ctx, Deferral, Effects, Env, Machine, Provenance, Register};
 use crate::java::Taken;
 use crate::value::{Dom, Items, Lazy, Value};
 
@@ -82,22 +82,30 @@ impl<'p> Machine<'p> {
         match bi {
             BuiltinId::Java(_) => unreachable!("dispatched above"),
 
-            BuiltinId::Plus => self.arithmetic("Plus", both()?, IntegerPolicy::add),
-            BuiltinId::Minus => self.arithmetic("Minus", both()?, IntegerPolicy::subtract),
-            BuiltinId::Times => self.arithmetic("Times", both()?, IntegerPolicy::multiply),
-            BuiltinId::Div => self.arithmetic("Divide", both()?, |integers, a, b| {
-                integers.divide(Division::Quotient, a, b)
-            }),
-            BuiltinId::Mod => self.arithmetic("Mod", both()?, |integers, a, b| {
+            BuiltinId::Plus => self.in_method(self.arithmetic("Plus", both()?, IntegerPolicy::add)),
+            BuiltinId::Minus => {
+                self.in_method(self.arithmetic("Minus", both()?, IntegerPolicy::subtract))
+            }
+            BuiltinId::Times => {
+                self.in_method(self.arithmetic("Times", both()?, IntegerPolicy::multiply))
+            }
+            BuiltinId::Div => {
+                self.in_method(self.arithmetic("Divide", both()?, |integers, a, b| {
+                    integers.divide(Division::Quotient, a, b)
+                }))
+            }
+            BuiltinId::Mod => self.in_method(self.arithmetic("Mod", both()?, |integers, a, b| {
                 integers.divide(Division::Modulo, a, b)
-            }),
-            BuiltinId::Pow => self.arithmetic("Expt", both()?, IntegerPolicy::power),
-            BuiltinId::Neg => self.negated(&ev(0)?),
+            })),
+            BuiltinId::Pow => {
+                self.in_method(self.arithmetic("Expt", both()?, IntegerPolicy::power))
+            }
+            BuiltinId::Neg => self.in_method(self.negated(&ev(0)?)),
             BuiltinId::Lt => arithmetic::compare(both()?, i64::lt),
             BuiltinId::Gt => arithmetic::compare(both()?, i64::gt),
             BuiltinId::Le => arithmetic::compare(both()?, i64::le),
             BuiltinId::Ge => arithmetic::compare(both()?, i64::ge),
-            BuiltinId::Range => arithmetic::range(both()?),
+            BuiltinId::Range => self.in_method(arithmetic::range(both()?)),
 
             BuiltinId::Nat => unlisted(Lazy::Nat),
             BuiltinId::IntSet => unlisted(Lazy::Int),
@@ -116,19 +124,19 @@ impl<'p> Machine<'p> {
             BuiltinId::SetMinus => self.set_minus(args, env, cx),
             BuiltinId::Intersect => {
                 let (a, b) = both()?;
-                let sources = [
-                    self.receiver(&args[0], &a, env, cx),
-                    self.receiver(&args[1], &b, env, cx),
+                let from = [
+                    self.operand(&args[0], &a, env, cx),
+                    self.operand(&args[1], &b, env, cx),
                 ];
-                self.builtin_intersect_vals(a, b, sources)
+                self.builtin_intersect_vals(a, b, from)
             }
             BuiltinId::Subseteq => {
                 let (a, b) = both()?;
-                let sources = [
-                    self.receiver(&args[0], &a, env, cx),
-                    self.receiver(&args[1], &b, env, cx),
+                let from = [
+                    self.operand(&args[0], &a, env, cx),
+                    self.operand(&args[1], &b, env, cx),
                 ];
-                self.subseteq(&a, &b, sources).map(Value::Bool)
+                self.subseteq(&a, &b, from).map(Value::Bool)
             }
             BuiltinId::Subset => subset_of(ev(0)?),
             BuiltinId::BigUnion => self.big_union(&args[0], env, cx),
@@ -136,13 +144,19 @@ impl<'p> Machine<'p> {
                 .map_err(|f| self.leaves_method(f))
                 .map(Value::Bool),
             BuiltinId::Cardinality => {
-                stdlib::cardinality(&ev(0)?, self.budget()).map_err(|f| self.leaves_method(f))
+                let set = ev(0)?;
+                let size =
+                    stdlib::cardinality(&set, self.budget()).map_err(|f| self.leaves_method(f))?;
+                self.sets_sorted(&[(&args[0], &set)], env, cx);
+                Ok(size)
             }
-            BuiltinId::Permutations => self.permutations(&ev(0)?),
+            BuiltinId::Permutations => self.in_method(self.permutations(&ev(0)?)),
 
             BuiltinId::Domain => self.eval_domain(&args[0], env, cx),
             // TLC builds `:>` and `@@` on their keys listed, whatever the operands were built on
-            BuiltinId::ColonGt => Value::fun(vec![both()?], Dom::Listed, self.budget()),
+            BuiltinId::ColonGt => {
+                self.in_method(Value::fun(vec![both()?], Dom::Listed, self.budget()))
+            }
             BuiltinId::AtAt => {
                 let (f, g) = both()?;
                 // MethodValue wraps errors inside CombineFcn, not errors evaluating its arguments
@@ -152,18 +166,18 @@ impl<'p> Machine<'p> {
 
             // TLC checks that the base is a set only when an operation inspects it
             BuiltinId::Seq => unlisted(Lazy::Seq(ev(0)?)),
-            BuiltinId::Len => self.sequence_len(&ev(0)?),
+            BuiltinId::Len => self.in_method(self.sequence_len(&ev(0)?)),
             BuiltinId::Concat => {
                 let (a, b) = both()?;
-                self.concat(&a, &b)
+                self.in_method(self.concat(&a, &b))
             }
             BuiltinId::Append => {
                 let (s, x) = both()?;
-                self.append(&s, x)
+                self.in_method(self.append(&s, x))
             }
-            BuiltinId::Head => self.head(&ev(0)?),
-            BuiltinId::Tail => self.tail(&ev(0)?),
-            BuiltinId::SubSeq => self.sub_seq(&ev(0)?, &ev(1)?, &ev(2)?),
+            BuiltinId::Head => self.in_method(self.head(&ev(0)?)),
+            BuiltinId::Tail => self.in_method(self.tail(&ev(0)?)),
+            BuiltinId::SubSeq => self.in_method(self.sub_seq(&ev(0)?, &ev(1)?, &ev(2)?)),
             BuiltinId::SelectSeq => self.select_seq(args, env, cx),
             BuiltinId::SortSeq => self.sort_seq(args, env, cx),
 
@@ -210,10 +224,28 @@ impl<'p> Machine<'p> {
             BuiltinId::TlcEval => self
                 .tlc_eval(&args[0], env, cx)
                 .map_err(|fault| self.leaves_method(fault.wrapped())),
-            BuiltinId::TlcGet => self.tlc_get(self.tlc_get_key(args, env, cx)?, cx),
+            BuiltinId::TlcGet => {
+                let key = self.tlc_get_key(args, env, cx)?;
+                let register = Register::of(&key);
+                // TLC makes any other value as it reads it, but for those an action binds
+                let other = match &key {
+                    Value::Str(s) if s.as_str() == "action" => Provenance::UNKNOWN,
+                    _ => Provenance::UNSOURCED,
+                };
+                let v = self.tlc_get(key, cx)?;
+                self.register_read((&args[0], &v), register, || other);
+                Ok(v)
+            }
             BuiltinId::TlcSet => {
                 let (key, v) = both()?;
-                self.tlc_set(key, v)
+                let written = (self.in_diagnostic())
+                    .then(|| Some((Register::of(&key)?, self.provenance(&args[1], env, cx))))
+                    .flatten();
+                let done = self.tlc_set(key, v)?;
+                if let Some((register, from)) = written {
+                    self.register_written(register, from);
+                }
+                Ok(done)
             }
             BuiltinId::RandomElement => self.random_element(args, env, cx),
             BuiltinId::JavaTime => self.java_time(),

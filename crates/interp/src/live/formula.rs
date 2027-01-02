@@ -285,7 +285,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             ExprKind::Local(s) => match lookup(env, *s).0 {
                 Binding::Thunk(..) | Binding::Arg(..) => Shape::Param,
                 Binding::Let(..) | Binding::Op(_) => Shape::Local(&[]),
-                Binding::Val(_) => Shape::Other,
+                Binding::Val(..) => Shape::Other,
             },
             ExprKind::CallLocal(_, args) => Shape::Local(args),
             _ => Shape::Other,

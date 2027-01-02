@@ -154,7 +154,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             if found {
                 evidence.prefix = StepEvidence::Clean;
                 if let Some(p) = printer.as_deref_mut() {
-                    p.reached(m, 0, &rebuilt)?;
+                    // printTrace shows an initial state it expanded last as the search holds it
+                    let shown = if expanded <= 1 { &first.0 } else { &rebuilt };
+                    p.reached(m, 0, shown)?;
                 }
             } else {
                 evidence.prefix =

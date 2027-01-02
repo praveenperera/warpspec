@@ -80,6 +80,8 @@
 //! - `model-or-set`: a value that is a model value in some states and a set in others, under
 //!   `\cup`, `\cap`, `\` and `UNION`, tested by `=`, `#`, `\in` and `\subseteq` in an invariant, a
 //!   guard or an update
+//! - `value-source`: an error checking the first initial state, raised on a value that `Init`
+//!   built, read from a constant or got from a module, with more initial states after it
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -1177,6 +1179,8 @@ pub enum Template {
     FilterFault,
     /// Set operators and tests on a value that is a model value in some states
     ModelOrSet,
+    /// Errors checking an initial state, raised on values `Init` built or read
+    ValueSource,
 }
 
 /// Why a template skips a check before running it
@@ -1192,7 +1196,7 @@ const FUNCTION_ONLY: u64 = 1 << 63;
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 28] = [
+    pub const ADVERSARIAL: [Template; 29] = [
         Template::Override,
         Template::ModuleOverrides,
         Template::Symmetry,
@@ -1221,6 +1225,7 @@ impl Template {
         Template::PrunedAction,
         Template::FilterFault,
         Template::ModelOrSet,
+        Template::ValueSource,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1255,6 +1260,7 @@ impl Template {
             Template::PrunedAction => "pruned-action",
             Template::FilterFault => "filter-fault",
             Template::ModelOrSet => "model-or-set",
+            Template::ValueSource => "value-source",
         }
     }
 
@@ -1294,6 +1300,7 @@ impl Template {
             | Template::PrunedAction
             | Template::FilterFault
             | Template::ModelOrSet
+            | Template::ValueSource
             | Template::RuntimeClassSet => &[],
         }
     }
@@ -1345,7 +1352,9 @@ impl Template {
                 Simulate,
                 Dfid,
             ],
-            Self::StoredGuard => vec![Bfs, Jit, Interp, ColdAuto, ThreadsInterp],
+            Self::StoredGuard | Self::ValueSource => {
+                vec![Bfs, Jit, Interp, ColdAuto, ThreadsInterp]
+            }
             Self::SimulationOrder => vec![Simulate, Generate],
             // check the compatibility CLI's exit code after a continued overflow
             Self::QueryOverflow => vec![ContinueTlc],
@@ -1465,6 +1474,7 @@ impl Template {
             Template::PrunedAction => pruned_action(&mut rng),
             Template::FilterFault => filter_fault(&mut rng),
             Template::ModelOrSet => model_or_set(&mut rng),
+            Template::ValueSource => value_source(&mut rng),
         })
     }
 }
@@ -3900,10 +3910,12 @@ fn stored_guard(rng: &mut Rng) -> TextSpec {
         2 => format!(r" /\ DOMAIN {stored} # {{}}"),
         _ => String::new(),
     };
-    let guard = match rng.below(5) {
+    let guard = match rng.below(7) {
         0 => format!("({entry}[1] = TRUE)"),
         1 => format!("Apply({entry})"),
-        2 => format!("(IF {step} = 1 THEN {entry}[1] ELSE TRUE)"),
+        2 => format!("Passed({entry})"),
+        3 => "Passed(R)".to_string(),
+        4 => format!("(IF {step} = 1 THEN {entry}[1] ELSE TRUE)"),
         _ => format!("{entry}[1]"),
     };
     let limit = rng.range(2, 4);
@@ -3929,6 +3941,8 @@ R[i \in 0..2] == IF i = 0 THEN @B ELSE R[i - 1]
 R0 == LET w[i \in 0..2] == IF i = 0 THEN @B ELSE w[i - 1] IN w
 Keep(v) == {stored} = v
 Apply(v) == v[1]
+Same(v) == v[1] = TRUE /\ v = v
+Passed(v) == Same(v) /\ IF {step} < 9 THEN v[1] ELSE FALSE
 Perms == Permutations({{p1, p2}})
 Init == {other} {other_init} /\ {step} = 0 /\ {store}{compared}
 Next == {step} < {limit} /\ {guard} /\ {step}' = {step} + 1 /\ UNCHANGED <<{stored}, {other}>>
@@ -3951,6 +3965,140 @@ Inv == {invariant}
             false,
         ),
         features,
+    }
+}
+
+fn value_source(rng: &mut Rng) -> TextSpec {
+    // preserve the random stream for the other values
+    if rng.clone().below(4) == 3 {
+        rng.below(4);
+        return unsettled_state(rng);
+    }
+    let (feature, value) = *rng.pick(&[
+        ("built_literal", "= <<0>>"),
+        ("built_argument", "= Id(<<0>>)"),
+        ("built_let", r"= LET v == <<0>> IN v"),
+        ("built_choice", r"= CHOOSE v \in {<<0>>} : TRUE"),
+        ("built_member", r"\in {<<0>>}"),
+        ("built_selection", "= <<S0, <<0>>>>[2]"),
+        ("built_branch", "= IF n = 0 THEN <<0>> ELSE S0"),
+        ("built_function", r"= [i \in 1..1 |-> 0]"),
+        ("updated_value", "= [<<1>> EXCEPT ![1] = 0]"),
+        ("constant_value", "= S0"),
+        ("constant_argument", "= Id(S0)"),
+        ("constant_member", r"\in M0"),
+        ("constant_selection", "= <<S0, <<0>>>>[1]"),
+        ("constant_branch", "= IF n = 0 THEN S0 ELSE <<0>>"),
+        ("module_value", "= Append(<<>>, 0)"),
+    ]);
+    let entry = *rng.pick(&["s", "s", "<<s>>[1]", "[g |-> s].g"]);
+    let (used, operation) = match rng.below(9) {
+        0 => ("applied", format!("{entry}[k] = 0")),
+        1 => ("applied", format!("At({entry}, k) = 0")),
+        2 => ("applied", format!(r"\A x \in {{{entry}}} : x[k] = 0")),
+        3 => ("updated", format!("[{entry} EXCEPT ![k] = 1] = s")),
+        4 => ("compared", format!(r#"{entry} # <<"a">>"#)),
+        5 => ("compared", format!(r#"<<"a">> # {entry}"#)),
+        6 => ("compared", format!(r#"{{{entry}}} # {{<<"a">>}}"#)),
+        7 => ("tested", format!(r#"{entry} \in {{<<"a">>}}"#)),
+        _ => ("tested", format!(r#"<<"a">> \in {{{entry}}}"#)),
+    };
+    let last = rng.range(0, 3);
+    let body = format!(
+        r"CONSTANTS p1, p2
+VARIABLES k, n, s
+S0 == <<0>>
+M0 == {{<<0>>}}
+Id(v) == v
+At(f, x) == f[x]
+Init == k \in {{p1, p2}} /\ n \in 0..{last} /\ s {value}
+Next == UNCHANGED <<k, n, s>>
+Inv == {operation}
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(
+            &["p1 = p1".into(), "p2 = p2".into()],
+            &["Inv".into()],
+            "",
+            false,
+        ),
+        features: BTreeSet::from([feature, used]),
+    }
+}
+
+/// Initial states holding a value TLC cannot sort, fingerprint or print, and comparisons of a
+/// constant set it cannot list. `VIEW`, `SYMMETRY` and the order of the variables decide which
+/// error TLC meets first
+fn unsettled_state(rng: &mut Rng) -> TextSpec {
+    const NAMES: [&str; 6] = ["a", "f", "z", "msgs", "queue", "pc"];
+    let [n, s, t, k] = sample(rng, &NAMES, 4)[..] else {
+        unreachable!("four distinct names");
+    };
+    let entry = *rng.pick(&[r"1 \div 0", "<<1>>[2]", r#"(1 = "a")"#]);
+    const VALUES: [(&str, &str); 14] = [
+        ("unsortable", r#"{1, "a"}"#),
+        ("unsortable", r#"<<1, {1, "a"}>>"#),
+        ("unsortable", r#"SUBSET {1, "a"}"#),
+        ("unsortable_update", r#"[R EXCEPT ![1] = {1, "a"}]"#),
+        ("unsortable_update", r#"[G EXCEPT ![1] = {1, "a"}]"#),
+        ("failing_entry", "F"),
+        ("failing_entry", "<<F>>"),
+        ("failing_entry", r"{F}"),
+        ("failing_entry", r"[F EXCEPT ![1] = 2]"),
+        ("unlisted", r"[i \in Nat |-> 1]"),
+        ("unlisted", r"{i \in Nat : i > 0}"),
+        ("settled", "<<0>>"),
+        ("settled", "R"),
+        ("settled", "{1, 2}"),
+    ];
+    let (feature, value) = *rng.pick(&VALUES[..11]);
+    let (_, beside) = *rng.pick(&VALUES);
+    let constant = *rng.pick(&[
+        r"Nat \ Nat",
+        r"SUBSET Nat",
+        r"{1} \cup Nat",
+        r"{i \in Nat : i < 0}",
+    ]);
+    let (feature, value, beside, invariant) = match rng.below(4) {
+        0 => (
+            "unlisted_constant",
+            "{1}",
+            "<<0>>",
+            (*rng.pick(&["DD = {}", "{} = DD", "DD = @S", "@S # DD"])).replace("@S", s),
+        ),
+        _ => (feature, value, beside, "TRUE".to_string()),
+    };
+    let (symmetry, keys) = match rng.below(3) {
+        0 => ("SYMMETRY Perms\n", r"\in {p1, p2}"),
+        _ => ("", "= p1"),
+    };
+    let view = *rng.pick(&["VIEW Shown\n", ""]);
+    let last = rng.range(0, 3);
+    let body = format!(
+        r"CONSTANTS p1, p2
+VARIABLES {n}, {s}, {t}, {k}
+R[i \in 0..2] == IF i = 0 THEN 1 ELSE R[i - 1]
+F[i \in 0..2] == IF i = 0 THEN {entry} ELSE F[i - 1]
+G == [i \in 0..2 |-> 1]
+DD == {constant}
+Perms == Permutations({{p1, p2}})
+Init == {k} {keys} /\ {n} \in 0..{last} /\ {s} = {value} /\ {t} = {beside}
+Next == UNCHANGED <<{n}, {s}, {t}, {k}>>
+Shown == <<{k}, {n}>>
+Inv == {invariant}
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(
+            &["p1 = p1".into(), "p2 = p2".into()],
+            &["Inv".into()],
+            &format!("{symmetry}{view}"),
+            false,
+        ),
+        features: BTreeSet::from([feature]),
     }
 }
 
@@ -6974,6 +7122,35 @@ mod tests {
                     "mixed_invariant",
                     "mixed_deadlock",
                     "mixed_update",
+                ][..],
+            ),
+            (
+                Template::ValueSource,
+                &[
+                    "built_literal",
+                    "built_argument",
+                    "built_let",
+                    "built_choice",
+                    "built_member",
+                    "built_selection",
+                    "built_branch",
+                    "built_function",
+                    "updated_value",
+                    "constant_value",
+                    "constant_argument",
+                    "constant_member",
+                    "constant_selection",
+                    "constant_branch",
+                    "module_value",
+                    "applied",
+                    "updated",
+                    "compared",
+                    "tested",
+                    "unsortable",
+                    "unsortable_update",
+                    "failing_entry",
+                    "unlisted",
+                    "unlisted_constant",
                 ][..],
             ),
             (

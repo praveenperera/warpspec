@@ -114,6 +114,30 @@ impl<'k, F: Fn(usize) -> Cow<'k, Value>> Keys for Search<'_, F> {
     }
 }
 
+/// The keys a lookup visits, with the last one it compared
+struct Visited<K> {
+    keys: K,
+    last: Option<usize>,
+}
+
+impl<K: Keys> Keys for Visited<K> {
+    type Error = K::Error;
+
+    fn visit(&mut self) -> Result<(), K::Error> {
+        self.keys.visit()
+    }
+
+    fn equals(&mut self, i: usize) -> Result<bool, K::Error> {
+        self.last = Some(i);
+        self.keys.equals(i)
+    }
+
+    fn compare(&mut self, i: usize) -> Result<Ordering, K::Error> {
+        self.last = Some(i);
+        self.keys.compare(i)
+    }
+}
+
 impl<T: Clone> Items<(Value, T)> {
     /// How TLC's `select` visits this graph
     pub fn lookup_strategy(&self) -> LookupStrategy {
@@ -123,13 +147,31 @@ impl<T: Clone> Items<(Value, T)> {
     /// TLC's `select` of `key`: the storage position of the entry it finds, None outside the
     /// domain, and the error TLC raises comparing `key` with the keys it visits
     pub fn lookup_slot(&self, key: &Value, b: Budget<'_>) -> R<Option<usize>> {
+        self.search(key, b).find(self.lookup_strategy(), self.len())
+    }
+
+    /// The key whose comparison with `key` raises the error of [`Self::lookup_slot`], which TLC
+    /// asks whether it equals `key`. None where the lookup raises none
+    pub fn refusing_key(&self, key: &Value, b: Budget<'_>) -> Option<&Value> {
+        let mut visited = Visited {
+            keys: self.search(key, b),
+            last: None,
+        };
+        let found = self.lookup_strategy().find(self.len(), &mut visited);
+        (found.is_err().then_some(visited.last).flatten()).map(|i| &self[visited.keys.slot(i)].0)
+    }
+
+    fn search<'a>(
+        &'a self,
+        key: &'a Value,
+        budget: Budget<'a>,
+    ) -> Search<'a, impl Fn(usize) -> Cow<'a, Value>> {
         Search {
             snapshot: self.order().visiting(),
             key: |i: usize| Cow::Borrowed(&self[i].0),
             arg: key,
-            budget: b,
+            budget,
         }
-        .find(self.lookup_strategy(), self.len())
     }
 }
 

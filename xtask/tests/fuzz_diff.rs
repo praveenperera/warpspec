@@ -572,9 +572,9 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                 (Template::Bitwise | Template::PrunedAction, 0)
                 | (Template::BagQueries, _)
                 | (Template::FilterFault | Template::QueryOverflow, 1) => Some(255),
-                (Template::Bitwise, 1) | (Template::FilterFault, 0) | (Template::InitOrder, _) => {
-                    Some(75)
-                }
+                (Template::Bitwise, 1)
+                | (Template::FilterFault, 0)
+                | (Template::InitOrder | Template::ValueSource, _) => Some(75),
                 _ => None,
             };
             if let Some(code) = error {
@@ -689,7 +689,13 @@ fn every_template_checks_fixed_inputs_without_sampling_until_agreement() {
                         | Template::Symmetry,
                         _,
                     )
-                    | (_, Template::InfiniteCompare | Template::StoredFunction, 0)
+                    | (
+                        _,
+                        Template::InfiniteCompare
+                        | Template::StoredFunction
+                        | Template::ValueSource,
+                        0,
+                    )
                     | (
                         _,
                         Template::Multiplicity

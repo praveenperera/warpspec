@@ -1140,7 +1140,7 @@ mod tests {
     use super::*;
 
     // evaluation spans the shared value regressions as well as function and bag dispatch
-    const MAX_OWNER_MODULES: usize = 17;
+    const MAX_OWNER_MODULES: usize = 19;
 
     #[test]
     fn shared_owners_select_their_regressions() {
@@ -1634,12 +1634,14 @@ mod tests {
                 "membership_kinds",
                 "quantifier_bounds",
                 "sorted_domains",
+                "stored_functions",
                 "stored_sets",
                 "tier0_values",
                 "trace_validation",
                 "union_staging",
                 "value_fingerprints",
                 "value_order",
+                "value_sources",
             ])
         );
     }

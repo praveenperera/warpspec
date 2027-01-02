@@ -208,6 +208,10 @@ pub(crate) struct LazyArena<'p> {
     pub(crate) filters: RefCell<Closures<LazyFilterEntry<'p>>>,
     /// How many functions TLC has converted in place so far
     pub(super) converted: Cell<u64>,
+    /// Whether the evaluation in progress is the interpreter's alone ([`Machine::unobserved`])
+    pub(crate) unobserved: Cell<bool>,
+    /// The functions that evaluation has built
+    pub(super) built_unobserved: RefCell<Vec<crate::value::LazyFunId>>,
     /// Which operators have an effect, found at the first question about a closure's
     pub(super) effectful: OnceCell<Vec<bool>>,
     /// Nesting depth of active lazy `App` / `DOMAIN` evaluations

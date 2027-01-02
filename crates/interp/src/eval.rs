@@ -17,6 +17,7 @@ mod memo;
 mod node;
 mod op_cache;
 mod passed;
+mod provenance;
 mod recursion;
 mod registers;
 mod rehearsal;
@@ -52,12 +53,12 @@ pub(crate) use env::{
     Binding, Closure, Env, Frame, LetFrom, bind_slots, let_frame, lookup, push, reentered,
 };
 pub(crate) use function::{apply, concrete_function};
-pub(crate) use lazy::MemberSources;
 pub(crate) use levels::Callback;
 pub(crate) use members::{AssignmentWalk, Members};
 pub(crate) use memo::Memo;
 pub(crate) use node::temporal_formula_error;
 pub(crate) use op_cache::{CachePlan, Fold, OpCache, PredicatePlan, RootEntry};
+pub(crate) use provenance::{Printing, Provenance, Settling, Shown};
 #[cfg(test)]
 pub(crate) use recursion::STACK;
 pub(crate) use recursion::stack_for;
@@ -171,6 +172,10 @@ impl<'p> Machine<'p> {
         )
         .with_eval(self)
         .with_sources(self.value_sources());
+        let budget = match self.lazy.unobserved.get() {
+            true => budget.unobserved(),
+            false => budget,
+        };
         if self.startup.rereads_written.get() {
             budget.speculative()
         } else {

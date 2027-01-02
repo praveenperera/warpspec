@@ -247,7 +247,7 @@ impl<'m, 'p> Freezer<'m, 'p> {
 
     fn binding(&mut self, b: &Binding<'_>) -> FrozenBinding<Encoded> {
         match b {
-            Binding::Val(v) => FrozenBinding::Value(self.value(v)),
+            Binding::Val(v, _) => FrozenBinding::Value(self.value(v)),
             Binding::Thunk(e, env) => FrozenBinding::Thunk(e.id(), self.scope(env)),
             Binding::Arg(e, env, _) => FrozenBinding::Argument(e.id(), self.scope(env)),
             Binding::Op(c) => FrozenBinding::Operator(self.operator(c)),

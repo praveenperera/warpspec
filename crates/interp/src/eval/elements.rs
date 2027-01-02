@@ -135,7 +135,7 @@ impl<'p> Elements<'p> {
         match &**l {
             Lazy::Filter(id) => {
                 let entry = m.lazy_filter(*id);
-                entry.enumerable()?;
+                entry.enumerable(m)?;
                 let base = Self::open(m, &entry.set, false).map_err(|f| {
                     f.map(|f| {
                         m.leaves_filter(*id, &entry.set, &f);
@@ -156,8 +156,9 @@ impl<'p> Elements<'p> {
             Lazy::Cap(a, b) if value::walkable(b) => Self::narrowed(m, b, a, Keeps::Inside),
             Lazy::Diff(a, b) if value::walkable(a) => Self::narrowed(m, a, b, Keeps::Outside),
             Lazy::Union(sets) if fresh_unions && value::walkable(sets) => {
-                let mut sets = Box::new(Self::open(m, sets, false)?);
-                let current = Self::next_set(m, &mut sets)?;
+                let opened = |f| caught(l, f, budget);
+                let mut sets = Box::new(Self::open(m, sets, false).map_err(opened)?);
+                let current = Self::next_set(m, &mut sets).map_err(|f| l.caught(f, budget))?;
                 Ok(Self::Union { sets, current })
             }
             Lazy::Union(_) => Err(WalkFault::UnionOrder(value::union_walk_refused(set))),
@@ -225,7 +226,7 @@ impl<'p> Elements<'p> {
             return Ok(None);
         };
         if !value::walkable(&set) {
-            return Err(Fault::Sourced(format!(
+            return Err(Fault::eval(format!(
                 "Attempted to enumerate a UNION whose member {set} is non-enumerable"
             )));
         }
@@ -249,7 +250,7 @@ impl<'p> Elements<'p> {
             Self::Filter { id, entry, base } => {
                 let mut passing = || {
                     while let Some(x) = base.next(m)? {
-                        if entry.test(m, &x)? {
+                        if entry.test(m, &x, None)? {
                             return Ok(Some(x));
                         }
                     }

@@ -212,7 +212,7 @@ fn fresh_frame<'p>(f: &Rc<Frame<'p>>) -> Rc<Frame<'p>> {
         .slots
         .iter()
         .map(|b| match b {
-            Binding::Val(v) => Binding::Val(v.clone()),
+            Binding::Val(v, built) => Binding::Val(v.clone(), built.clone()),
             Binding::Thunk(x, e) => Binding::Thunk(x, fresh(e)),
             Binding::Arg(x, e, _) => Binding::Arg(x, fresh(e), Memo::default()),
             Binding::Op(c) => Binding::Op(match c {

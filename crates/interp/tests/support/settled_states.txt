@@ -1,0 +1,391 @@
+{1, "a"} | - | - | 255
+{1, "a"} | <<x, f>> | VIEW Whole | 255
+{1, "a"} | f | VIEW Whole | 255
+{1, "a"} | - | SYMMETRY Perms | 255
+{1, "a"} | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+<<{1, "a"}>> | - | - | 255
+<<{1, "a"}>> | <<x, f>> | VIEW Whole | 255
+<<{1, "a"}>> | f | VIEW Whole | 255
+<<{1, "a"}>> | - | SYMMETRY Perms | 255
+<<{1, "a"}>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+Bad | - | - | 255
+Bad | <<x, f>> | VIEW Whole | 255
+Bad | f | VIEW Whole | 255
+Bad | - | SYMMETRY Perms | 255
+Bad | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+<<Bad>> | - | - | 255
+<<Bad>> | <<x, f>> | VIEW Whole | 255
+<<Bad>> | f | VIEW Whole | 255
+<<Bad>> | - | SYMMETRY Perms | 255
+<<Bad>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+<<p1, {1, "a"}>> | - | - | 255
+<<p1, {1, "a"}>> | <<x, f>> | VIEW Whole | 255
+<<p1, {1, "a"}>> | f | VIEW Whole | 255
+<<p1, {1, "a"}>> | - | SYMMETRY Perms | 255
+<<p1, {1, "a"}>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+[g |-> {2, {1, "a"}}] | - | - | 255
+[g |-> {2, {1, "a"}}] | <<x, f>> | VIEW Whole | 255
+[g |-> {2, {1, "a"}}] | f | VIEW Whole | 255
+[g |-> {2, {1, "a"}}] | - | SYMMETRY Perms | 255
+[g |-> {2, {1, "a"}}] | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+[i \in 1..2 |-> {1, "a"}] | - | - | 255
+[i \in 1..2 |-> {1, "a"}] | <<x, f>> | VIEW Whole | 255
+[i \in 1..2 |-> {1, "a"}] | f | VIEW Whole | 255
+[i \in 1..2 |-> {1, "a"}] | - | SYMMETRY Perms | 255
+[i \in 1..2 |-> {1, "a"}] | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+B | - | - | 1/0
+B | <<x, f>> | VIEW Whole | 1/0
+B | f | VIEW Whole | 1/0
+B | - | SYMMETRY Perms | 1/0
+B | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<B>> | - | - | 2/0
+<<B>> | <<x, f>> | VIEW Whole | 2/0
+<<B>> | f | VIEW Whole | 2/0
+<<B>> | - | SYMMETRY Perms | 1/0
+<<B>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+[i \in Nat |-> 1] | - | - | 1/0
+[i \in Nat |-> 1] | <<x, f>> | VIEW Whole | 1/0
+[i \in Nat |-> 1] | f | VIEW Whole | 1/0
+[i \in Nat |-> 1] | - | SYMMETRY Perms | 1/0
+[i \in Nat |-> 1] | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<[i \in Nat |-> 1]>> | - | - | 2/0
+<<[i \in Nat |-> 1]>> | <<x, f>> | VIEW Whole | 2/0
+<<[i \in Nat |-> 1]>> | f | VIEW Whole | 2/0
+<<[i \in Nat |-> 1]>> | - | SYMMETRY Perms | 2/0
+<<[i \in Nat |-> 1]>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+{i \in Nat : i > 1} | - | - | 1/0
+{i \in Nat : i > 1} | <<x, f>> | VIEW Whole | 1/0
+{i \in Nat : i > 1} | f | VIEW Whole | 1/0
+{i \in Nat : i > 1} | - | SYMMETRY Perms | 1/0
+{i \in Nat : i > 1} | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<{i \in Nat : i > 1}>> | - | - | 2/0
+<<{i \in Nat : i > 1}>> | <<x, f>> | VIEW Whole | 2/0
+<<{i \in Nat : i > 1}>> | f | VIEW Whole | 2/0
+<<{i \in Nat : i > 1}>> | - | SYMMETRY Perms | 2/0
+<<{i \in Nat : i > 1}>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+{i \in SUBSET (0..1) : 1 \div 0 = 1} | - | - | 1/0
+{i \in SUBSET (0..1) : 1 \div 0 = 1} | <<x, f>> | VIEW Whole | 1/0
+{i \in SUBSET (0..1) : 1 \div 0 = 1} | f | VIEW Whole | 1/0
+{i \in SUBSET (0..1) : 1 \div 0 = 1} | - | SYMMETRY Perms | 1/0
+{i \in SUBSET (0..1) : 1 \div 0 = 1} | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<{i \in SUBSET (0..1) : <<1>> = 3}>> | - | - | 2/0
+<<{i \in SUBSET (0..1) : <<1>> = 3}>> | <<x, f>> | VIEW Whole | 2/0
+<<{i \in SUBSET (0..1) : <<1>> = 3}>> | f | VIEW Whole | 2/0
+<<{i \in SUBSET (0..1) : <<1>> = 3}>> | - | SYMMETRY Perms | 2/0
+<<{i \in SUBSET (0..1) : <<1>> = 3}>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+[i \in 0..1 |-> R] | - | - | 1/0
+[i \in 0..1 |-> R] | <<x, f>> | VIEW Whole | 1/0
+[i \in 0..1 |-> R] | f | VIEW Whole | 1/0
+[i \in 0..1 |-> R] | - | SYMMETRY Perms | 1/0
+[i \in 0..1 |-> R] | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<p1, R>> | - | - | 2/0
+<<p1, R>> | <<x, f>> | VIEW Whole | 2/0
+<<p1, R>> | f | VIEW Whole | 2/0
+<<p1, R>> | - | SYMMETRY Perms | 2/0
+<<p1, R>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+{Q} | - | - | 2/0
+{Q} | <<x, f>> | VIEW Whole | 2/0
+{Q} | f | VIEW Whole | 2/0
+{Q} | - | SYMMETRY Perms | 2/0
+{Q} | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+<<[R EXCEPT ![2] = 5]>> | - | - | 0/0
+<<[R EXCEPT ![2] = 5]>> | <<x, f>> | VIEW Whole | 0/0
+<<[R EXCEPT ![2] = 5]>> | f | VIEW Whole | 0/0
+<<[R EXCEPT ![2] = 5]>> | - | SYMMETRY Perms | 0/0
+<<[R EXCEPT ![2] = 5]>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 0/0
+SUBSET {1, "a"} | - | - | 255
+SUBSET {1, "a"} | <<x, f>> | VIEW Whole | 255
+SUBSET {1, "a"} | f | VIEW Whole | 255
+SUBSET {1, "a"} | - | SYMMETRY Perms | 255
+SUBSET {1, "a"} | <<x, f>> | SYMMETRY Perms VIEW Whole | 255
+Nat | - | - | 1/0
+Nat | <<x, f>> | VIEW Whole | 1/0
+Nat | f | VIEW Whole | 1/0
+Nat | - | SYMMETRY Perms | 1/0
+Nat | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<Nat>> | - | - | 2/0
+<<Nat>> | <<x, f>> | VIEW Whole | 2/0
+<<Nat>> | f | VIEW Whole | 2/0
+<<Nat>> | - | SYMMETRY Perms | 2/0
+<<Nat>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+UNION {{1}, {"a"}} | - | - | 0/0
+UNION {{1}, {"a"}} | <<x, f>> | VIEW Whole | 0/0
+UNION {{1}, {"a"}} | f | VIEW Whole | 0/0
+UNION {{1}, {"a"}} | - | SYMMETRY Perms | 0/0
+UNION {{1}, {"a"}} | <<x, f>> | SYMMETRY Perms VIEW Whole | 0/0
+<<{1} \cup {"a"}>> | - | - | 0/0
+<<{1} \cup {"a"}>> | <<x, f>> | VIEW Whole | 0/0
+<<{1} \cup {"a"}>> | f | VIEW Whole | 0/0
+<<{1} \cup {"a"}>> | - | SYMMETRY Perms | 0/0
+<<{1} \cup {"a"}>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 0/0
+[g |-> N, h |-> U] | - | - | 2/0
+[g |-> N, h |-> U] | <<x, f>> | VIEW Whole | 2/0
+[g |-> N, h |-> U] | f | VIEW Whole | 2/0
+[g |-> N, h |-> U] | - | SYMMETRY Perms | 2/0
+[g |-> N, h |-> U] | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+<<1, 2>> | <<x, f[3]>> | VIEW Whole | 2/0
+T | <<x, f[3]>> | VIEW Whole | 1/0
+{<<1>>} | <<x, f[3]>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, f[3]>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f[3]>> | VIEW Whole | 2/0
+Q | <<x, f[3]>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, f.h>> | VIEW Whole | 1/0
+T | <<x, f.h>> | VIEW Whole | 1/0
+{<<1>>} | <<x, f.h>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, f.h>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f.h>> | VIEW Whole | 1/0
+Q | <<x, f.h>> | VIEW Whole | 2/0
+<<1, 2>> | <<x, f = 1>> | VIEW Whole | 2/0
+T | <<x, f = 1>> | VIEW Whole | 1/0
+{<<1>>} | <<x, f = 1>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, f = 1>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f = 1>> | VIEW Whole | 2/0
+Q | <<x, f = 1>> | VIEW Whole | 2/0
+<<1, 2>> | <<x, f \cup {1}>> | VIEW Whole | 1/0
+T | <<x, f \cup {1}>> | VIEW Whole | 1/0
+{<<1>>} | <<x, f \cup {1}>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, f \cup {1}>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f \cup {1}>> | VIEW Whole | 1/0
+Q | <<x, f \cup {1}>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, f \cup {"a"}>> | VIEW Whole | 1/0
+T | <<x, f \cup {"a"}>> | VIEW Whole | 1/0
+{<<1>>} | <<x, f \cup {"a"}>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, f \cup {"a"}>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f \cup {"a"}>> | VIEW Whole | 1/0
+Q | <<x, f \cup {"a"}>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, {f, 1}>> | VIEW Whole | 1/0
+T | <<x, {f, 1}>> | VIEW Whole | 1/0
+{<<1>>} | <<x, {f, 1}>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, {f, 1}>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, {f, 1}>> | VIEW Whole | 1/0
+Q | <<x, {f, 1}>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, 1 \in f>> | VIEW Whole | 2/0
+T | <<x, 1 \in f>> | VIEW Whole | 1/0
+{<<1>>} | <<x, 1 \in f>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, 1 \in f>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, 1 \in f>> | VIEW Whole | 2/0
+Q | <<x, 1 \in f>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, f \in {1}>> | VIEW Whole | 1/0
+T | <<x, f \in {1}>> | VIEW Whole | 1/0
+{<<1>>} | <<x, f \in {1}>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, f \in {1}>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f \in {1}>> | VIEW Whole | 1/0
+Q | <<x, f \in {1}>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, [f EXCEPT ![1] = 1 \div 0]>> | VIEW Whole | 1/0
+T | <<x, [f EXCEPT ![1] = 1 \div 0]>> | VIEW Whole | 1/0
+{<<1>>} | <<x, [f EXCEPT ![1] = 1 \div 0]>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, [f EXCEPT ![1] = 1 \div 0]>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, [f EXCEPT ![1] = 1 \div 0]>> | VIEW Whole | 2/0
+Q | <<x, [f EXCEPT ![1] = 1 \div 0]>> | VIEW Whole | 2/0
+<<1, 2>> | <<x, [f EXCEPT ![7] = 1]>> | VIEW Whole | ok 5/4
+T | <<x, [f EXCEPT ![7] = 1]>> | VIEW Whole | ok 5/4
+{<<1>>} | <<x, [f EXCEPT ![7] = 1]>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, [f EXCEPT ![7] = 1]>> | VIEW Whole | ok 5/4
+[g |-> <<1>>] | <<x, [f EXCEPT ![7] = 1]>> | VIEW Whole | 2/0
+Q | <<x, [f EXCEPT ![7] = 1]>> | VIEW Whole | 2/0
+<<1, 2>> | <<x, <<f>> = <<1>> >> | VIEW Whole | 2/0
+T | <<x, <<f>> = <<1>> >> | VIEW Whole | 1/0
+{<<1>>} | <<x, <<f>> = <<1>> >> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, <<f>> = <<1>> >> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, <<f>> = <<1>> >> | VIEW Whole | 2/0
+Q | <<x, <<f>> = <<1>> >> | VIEW Whole | 2/0
+<<1, 2>> | <<x, Cardinality(f)>> | VIEW Whole | 1/0
+T | <<x, Cardinality(f)>> | VIEW Whole | 1/0
+{<<1>>} | <<x, Cardinality(f)>> | VIEW Whole | ok 5/4
+[N EXCEPT ![1] = <<1>>] | <<x, Cardinality(f)>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, Cardinality(f)>> | VIEW Whole | 1/0
+Q | <<x, Cardinality(f)>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, Len(f)>> | VIEW Whole | ok 5/4
+T | <<x, Len(f)>> | VIEW Whole | ok 5/4
+{<<1>>} | <<x, Len(f)>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, Len(f)>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, Len(f)>> | VIEW Whole | 1/0
+Q | <<x, Len(f)>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, Append(f, 1)[9]>> | VIEW Whole | 1/0
+T | <<x, Append(f, 1)[9]>> | VIEW Whole | 1/0
+{<<1>>} | <<x, Append(f, 1)[9]>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, Append(f, 1)[9]>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, Append(f, 1)[9]>> | VIEW Whole | 1/0
+Q | <<x, Append(f, 1)[9]>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, LET g == f IN g[3]>> | VIEW Whole | 2/0
+T | <<x, LET g == f IN g[3]>> | VIEW Whole | 1/0
+{<<1>>} | <<x, LET g == f IN g[3]>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, LET g == f IN g[3]>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, LET g == f IN g[3]>> | VIEW Whole | 2/0
+Q | <<x, LET g == f IN g[3]>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, DOMAIN f>> | VIEW Whole | ok 5/4
+T | <<x, DOMAIN f>> | VIEW Whole | ok 5/4
+{<<1>>} | <<x, DOMAIN f>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, DOMAIN f>> | VIEW Whole | ok 5/4
+[g |-> <<1>>] | <<x, DOMAIN f>> | VIEW Whole | ok 5/4
+Q | <<x, DOMAIN f>> | VIEW Whole | ok 5/4
+<<1, 2>> | <<x, \A y \in f : y = 3>> | VIEW Whole | 1/0
+T | <<x, \A y \in f : y = 3>> | VIEW Whole | 1/0
+{<<1>>} | <<x, \A y \in f : y = 3>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, \A y \in f : y = 3>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, \A y \in f : y = 3>> | VIEW Whole | 1/0
+Q | <<x, \A y \in f : y = 3>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
+T | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
+{<<1>>} | <<x, {y[2] : y \in f}>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = <<1>>] | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
+Q | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, UNION f>> | VIEW Whole | 1/0
+T | <<x, UNION f>> | VIEW Whole | 1/0
+{<<1>>} | <<x, UNION f>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, UNION f>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, UNION f>> | VIEW Whole | 1/0
+Q | <<x, UNION f>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, f[1] + 1>> | VIEW Whole | ok 5/4
+T | <<x, f[1] + 1>> | VIEW Whole | ok 5/4
+{<<1>>} | <<x, f[1] + 1>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, f[1] + 1>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, f[1] + 1>> | VIEW Whole | 2/0
+Q | <<x, f[1] + 1>> | VIEW Whole | 2/0
+<<1, 2>> | <<x, [y \in 1..1 |-> f[9]]>> | VIEW Whole | 2/0
+T | <<x, [y \in 1..1 |-> f[9]]>> | VIEW Whole | 1/0
+{<<1>>} | <<x, [y \in 1..1 |-> f[9]]>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, [y \in 1..1 |-> f[9]]>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, [y \in 1..1 |-> f[9]]>> | VIEW Whole | 2/0
+Q | <<x, [y \in 1..1 |-> f[9]]>> | VIEW Whole | 1/0
+<<1, 2>> | <<x, IF f THEN 1 ELSE 2>> | VIEW Whole | 1/0
+T | <<x, IF f THEN 1 ELSE 2>> | VIEW Whole | 1/0
+{<<1>>} | <<x, IF f THEN 1 ELSE 2>> | VIEW Whole | 1/0
+[N EXCEPT ![1] = <<1>>] | <<x, IF f THEN 1 ELSE 2>> | VIEW Whole | 1/0
+[g |-> <<1>>] | <<x, IF f THEN 1 ELSE 2>> | VIEW Whole | 1/0
+Q | <<x, IF f THEN 1 ELSE 2>> | VIEW Whole | 1/0
+SUBSET {1, "a"} | x | VIEW Whole | 255
+<<SUBSET {1, "a"}>> | - | - | 255
+<<SUBSET {1, "a"}>> | <<x, f>> | VIEW Whole | 255
+<<SUBSET {1, "a"}>> | x | VIEW Whole | 255
+<<SUBSET {1, "a"}>> | - | SYMMETRY Perms | 255
+{1, "a"} \cup Nat | - | - | 255
+{1, "a"} \cup Nat | <<x, f>> | VIEW Whole | 255
+{1, "a"} \cup Nat | x | VIEW Whole | 255
+{1, "a"} \cup Nat | - | SYMMETRY Perms | 255
+Nat \ {1, "a"} | - | - | 255
+Nat \ {1, "a"} | <<x, f>> | VIEW Whole | 255
+Nat \ {1, "a"} | x | VIEW Whole | 255
+Nat \ {1, "a"} | - | SYMMETRY Perms | 255
+Nat \cap {1, "a"} | - | - | 0/0
+Nat \cap {1, "a"} | <<x, f>> | VIEW Whole | 0/0
+Nat \cap {1, "a"} | x | VIEW Whole | 0/0
+Nat \cap {1, "a"} | - | SYMMETRY Perms | 0/0
+{1, "a"} \ {"a"} | - | - | 0/0
+{1, "a"} \ {"a"} | <<x, f>> | VIEW Whole | 0/0
+{1, "a"} \ {"a"} | x | VIEW Whole | 0/0
+{1, "a"} \ {"a"} | - | SYMMETRY Perms | 0/0
+[{1, "a"} -> {2}] | - | - | 255
+[{1, "a"} -> {2}] | <<x, f>> | VIEW Whole | 255
+[{1, "a"} -> {2}] | x | VIEW Whole | 255
+[{1, "a"} -> {2}] | - | SYMMETRY Perms | 255
+[1..2 -> {1, "a"}] | - | - | 255
+[1..2 -> {1, "a"}] | <<x, f>> | VIEW Whole | 255
+[1..2 -> {1, "a"}] | x | VIEW Whole | 255
+[1..2 -> {1, "a"}] | - | SYMMETRY Perms | 255
+[a : {1, "a"}] | - | - | 255
+[a : {1, "a"}] | <<x, f>> | VIEW Whole | 255
+[a : {1, "a"}] | x | VIEW Whole | 255
+[a : {1, "a"}] | - | SYMMETRY Perms | 255
+{1, "a"} \X {2} | - | - | 255
+{1, "a"} \X {2} | <<x, f>> | VIEW Whole | 255
+{1, "a"} \X {2} | x | VIEW Whole | 255
+{1, "a"} \X {2} | - | SYMMETRY Perms | 255
+UNION {{1, "a"}} | - | - | 0/0
+UNION {{1, "a"}} | <<x, f>> | VIEW Whole | 0/0
+UNION {{1, "a"}} | x | VIEW Whole | 0/0
+UNION {{1, "a"}} | - | SYMMETRY Perms | 0/0
+UNION {SUBSET {1, "a"}} | - | - | 255
+UNION {SUBSET {1, "a"}} | <<x, f>> | VIEW Whole | 255
+UNION {SUBSET {1, "a"}} | x | VIEW Whole | 255
+UNION {SUBSET {1, "a"}} | - | SYMMETRY Perms | 255
+{i \in {1, "a"} : TRUE} | - | - | 0/0
+{i \in {1, "a"} : TRUE} | <<x, f>> | VIEW Whole | 0/0
+{i \in {1, "a"} : TRUE} | x | VIEW Whole | 0/0
+{i \in {1, "a"} : TRUE} | - | SYMMETRY Perms | 0/0
+{i \in SUBSET {1, "a"} : TRUE} | - | - | 255
+{i \in SUBSET {1, "a"} : TRUE} | <<x, f>> | VIEW Whole | 255
+{i \in SUBSET {1, "a"} : TRUE} | x | VIEW Whole | 255
+{i \in SUBSET {1, "a"} : TRUE} | - | SYMMETRY Perms | 255
+LET g[i \in {1, "a"}] == IF i = 1 THEN 2 ELSE g[1] IN g | - | - | 255
+LET g[i \in {1, "a"}] == IF i = 1 THEN 2 ELSE g[1] IN g | <<x, f>> | VIEW Whole | 255
+LET g[i \in {1, "a"}] == IF i = 1 THEN 2 ELSE g[1] IN g | x | VIEW Whole | 255
+LET g[i \in {1, "a"}] == IF i = 1 THEN 2 ELSE g[1] IN g | - | SYMMETRY Perms | 255
+LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g | - | - | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g | <<x, f>> | VIEW Whole | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g | x | VIEW Whole | ok 5/4
+LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g | - | SYMMETRY Perms | 2/0
+<<LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g>> | - | - | 2/0
+<<LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g>> | <<x, f>> | VIEW Whole | 2/0
+<<LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g>> | x | VIEW Whole | ok 5/4
+<<LET g[i \in 0..1] == IF i = 0 THEN {1, "a"} ELSE g[0] IN g>> | - | SYMMETRY Perms | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN <<{1, "a"}>> ELSE g[0] IN g | - | - | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN <<{1, "a"}>> ELSE g[0] IN g | <<x, f>> | VIEW Whole | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN <<{1, "a"}>> ELSE g[0] IN g | x | VIEW Whole | ok 5/4
+LET g[i \in 0..1] == IF i = 0 THEN <<{1, "a"}>> ELSE g[0] IN g | - | SYMMETRY Perms | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN SUBSET {1, "a"} ELSE g[0] IN g | - | - | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN SUBSET {1, "a"} ELSE g[0] IN g | <<x, f>> | VIEW Whole | 2/0
+LET g[i \in 0..1] == IF i = 0 THEN SUBSET {1, "a"} ELSE g[0] IN g | x | VIEW Whole | ok 5/4
+LET g[i \in 0..1] == IF i = 0 THEN SUBSET {1, "a"} ELSE g[0] IN g | - | SYMMETRY Perms | 2/0
+[B EXCEPT ![1] = 3] | - | - | 2/0
+[B EXCEPT ![1] = 3] | <<x, f>> | VIEW Whole | 2/0
+[B EXCEPT ![1] = 3] | x | VIEW Whole | ok 5/4
+[B EXCEPT ![1] = 3] | - | SYMMETRY Perms | 2/0
+[N EXCEPT ![1] = {1, "a"}] | - | - | 2/0
+[N EXCEPT ![1] = {1, "a"}] | <<x, f>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = {1, "a"}] | x | VIEW Whole | 2/0
+[N EXCEPT ![1] = {1, "a"}] | - | SYMMETRY Perms | 2/0
+[N EXCEPT ![1] = SUBSET {1, "a"}] | - | - | 2/0
+[N EXCEPT ![1] = SUBSET {1, "a"}] | <<x, f>> | VIEW Whole | 2/0
+[N EXCEPT ![1] = SUBSET {1, "a"}] | x | VIEW Whole | 2/0
+[N EXCEPT ![1] = SUBSET {1, "a"}] | - | SYMMETRY Perms | 2/0
+<<B, 1>> | - | - | 2/0
+<<B, 1>> | <<x, f>> | VIEW Whole | 2/0
+<<B, 1>> | x | VIEW Whole | ok 5/4
+<<B, 1>> | - | SYMMETRY Perms | 1/0
+[g |-> B] | - | - | 2/0
+[g |-> B] | <<x, f>> | VIEW Whole | 2/0
+[g |-> B] | x | VIEW Whole | ok 5/4
+[g |-> B] | - | SYMMETRY Perms | 1/0
+{B} | - | - | 2/0
+{B} | <<x, f>> | VIEW Whole | 2/0
+{B} | x | VIEW Whole | ok 5/4
+{B} | - | SYMMETRY Perms | 1/0
+SUBSET {1, 2} | - | - | ok 5/4
+SUBSET {1, 2} | <<x, f>> | VIEW Whole | ok 5/4
+SUBSET {1, 2} | x | VIEW Whole | ok 5/4
+SUBSET {1, 2} | - | SYMMETRY Perms | ok 5/4
+R | <<x, f>> | VIEW Whole | 1/0
+<<R>> | <<x, f>> | VIEW Whole | 2/0
+R | f | VIEW Whole | 1/0
+{i \in 0..2 : 1 \div 0 = i} | <<x, f>> | VIEW Whole | 0/0
+[R EXCEPT ![1] = 4] | <<x, f>> | VIEW Whole | 0/0
+W | <<x, f>> | VIEW Whole | 2/0
+V | <<x, f>> | VIEW Whole | 1/0
+Q | <<x, f>> | VIEW Whole | 2/0
+U | <<x, f>> | VIEW Whole | 1/0
+<<Q>> | <<x, f>> | VIEW Whole | 2/0
+Q | - | - | 2/0
+R | - | - | 1/0
+<<R>> | - | - | 2/0
+R | - | SYMMETRY Perms | 1/0
+<<R>> | - | SYMMETRY Perms | 2/0
+R | <<x, f>> | SYMMETRY Perms VIEW Whole | 1/0
+<<R>> | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+Q | <<x, f>> | SYMMETRY Perms VIEW Whole | 2/0
+Q | - | SYMMETRY Perms | 2/0
+R | <<x, f = f>> | VIEW Whole | 1/0
+R | <<x, f[1]>> | VIEW Whole | 1/0
+<<R>> | <<x, f[1][1]>> | VIEW Whole | 1/0
+<<R>> | <<x, f[1]>> | VIEW Whole | 1/0
+R | x + f[0] | VIEW Whole | 1/0
+U | - | - | 1/0
+[i \in 1..2 |-> R] | <<x, f>> | VIEW Whole | 1/0
+{R} | <<x, f>> | VIEW Whole | 2/0
+[R EXCEPT ![2] = <<1>>] | [f EXCEPT ![1] = 2] | VIEW Whole | 0/0
+LET g[i \in 0..2] == IF i = 0 THEN 1 \div 0 ELSE g[i - 1] IN g | <<x, f>> | VIEW Whole | 1/0
+Q | <<x, f = f>> | VIEW Whole | 2/0
+Q | <<x, f[1]>> | VIEW Whole | 2/0
+<<Q>> | <<x, f[1][1]>> | VIEW Whole | 2/0
+{i \in SUBSET (0..2) : 1 \div 0 = 1} | <<x, f>> | VIEW Whole | 1/0

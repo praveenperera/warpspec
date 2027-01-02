@@ -52,7 +52,7 @@ use warpspec_sema::overrides::EnvironmentInit;
 pub use warpspec_sema::overrides::OverrideEffect as Reach;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Ctx, Env, Machine, lookup};
+use crate::eval::{Binding, Ctx, Env, Machine, Register, lookup};
 use crate::value::{Budget, Interner, Value};
 
 use admission::Admitted;
@@ -224,7 +224,17 @@ impl<'p> Machine<'p> {
             Reach::Read => self.read_host(&call),
             Reach::Write => self.write_host(&call),
             Reach::Process => self.run_process(&call, args, env),
-            Reach::Names | Reach::Registers | Reach::State => self.read_run(&call, cx),
+            Reach::Names | Reach::Registers | Reach::State => {
+                let read = self.read_run(&call, cx)?;
+                if let (JavaNative::TlcGetOrDefault, [key, default]) = (op, args) {
+                    let register = Register::of(&vals[0])
+                        .filter(|r| self.registers.values.borrow().contains_key(r));
+                    self.register_read((key, &read), register, || {
+                        self.provenance(default, env, cx)
+                    });
+                }
+                Ok(read)
+            }
             Reach::Random => self.draw_at_random(&call),
         }
     }

@@ -11,7 +11,7 @@ use crate::eval::{Machine, St, Stage};
 use crate::fingerprint::State;
 use crate::list::List;
 use crate::memory::BudgetedVec;
-use crate::value::{self, Value};
+use crate::value::Value;
 
 use crate::check::dfid;
 use crate::check::failure::recovery;
@@ -198,7 +198,8 @@ impl SecondPass {
                 ));
             }
         };
-        if replayed_site != site || !fault.replayed_as(replayed_fault) {
+        let repeated = fault.replayed_as(replayed_fault) || m.error_escaped();
+        if replayed_site != site || !repeated {
             return Err(Fault::Internal(
                 "a different failure replaying initial checks".into(),
             ));
@@ -489,20 +490,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             Err(f) => return pass.init_error(self.m, f),
         };
         if kept {
-            for v in t.iter() {
-                if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
-                    return Ok(pass.stop_at(Pass2::Unprintable(err.to_string())));
-                }
-            }
             let derived = match self.derived_key(State::Built(t), 1) {
                 Ok(d) => d,
-                Err(f)
-                    if CheckRaised::of(&f).is_some()
-                        && t.iter().any(value::holds_unlisted_union) =>
-                {
-                    return Ok(pass.stop_at(Pass2::Unprintable(f.to_string())));
-                }
                 Err(f) => {
+                    if let Some(err) = self.unprintable(t, &f)? {
+                        return Ok(pass.stop_at(Pass2::Unprintable(err.to_string())));
+                    }
                     // `CallStackTool` handles neither exception this can be, so the pass goes on
                     if self.prog.plan.view.is_none()
                         && self.prog.plan.symmetry.is_none()

@@ -323,7 +323,7 @@ impl<'p> IrLevels<'p> {
                     Closure::Undefined => Form::Constant,
                 }
             }
-            Binding::Val(_) | Binding::Op(_) | Binding::Thunk(..) | Binding::Arg(..) => {
+            Binding::Val(..) | Binding::Op(_) | Binding::Thunk(..) | Binding::Arg(..) => {
                 Form::Constant
             }
         }

@@ -12,9 +12,10 @@ use crate::eval::context::{Ctx, St};
 use crate::eval::effects::Effects;
 use crate::eval::env::{Binding, Closure, Env, LetFrom, let_frame, lookup, push};
 use crate::eval::filter::FilterSite;
-use crate::eval::function::{FunctionBuild, concrete_function};
+use crate::eval::function::{FunctionBuild, concrete_function, lists_in_order};
 use crate::eval::lazy::Callable;
 use crate::eval::members::Members;
+use crate::eval::provenance::Shown;
 use crate::value::{self, Lazy, LazySet, Value};
 
 /// TLC's `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` error message for evaluating a temporal
@@ -144,15 +145,19 @@ impl<'p> Machine<'p> {
                 let dims = (self.quantifier_bounds(binds, env, cx)?.into_iter())
                     .map(|bound| self.open(bound))
                     .collect::<R<Vec<_>>>()?;
-                return self.each_member_binding(binds, &dims, env, f);
+                let from = self.bound_provenance(binds, env, cx);
+                return self.each_member_binding(binds, (&dims, &from), env, f);
             }
         };
         let members = self.open(self.quantifier_bound(&bind.set, env, cx)?)?;
+        let from = self.bound_provenance(binds, env, cx);
         let budget = self.budget();
         let mut member_env: Env<'p> = None;
         for i in 0..members.len() {
             budget.tick()?;
-            let binding = Binding::Val(members.get(i, budget)?);
+            let x = members.get(i, budget)?;
+            let built = (from.first()).map(|set| Rc::new(set.member(&x, budget)));
+            let binding = Binding::Val(x, built);
             if let Some(frame) = member_env.as_mut().and_then(Rc::get_mut) {
                 frame.slots[0] = binding;
             } else {
@@ -228,7 +233,7 @@ impl<'p> Machine<'p> {
                         let c = Closure::Let(d, frame.clone());
                         self.call_closure(&c, e, args, env, cx)
                     }
-                    Binding::Val(v) if args.is_empty() => Ok(v.clone()),
+                    Binding::Val(v, _) if args.is_empty() => Ok(v.clone()),
                     _ => Err(Fault::unsupported("applying a value as an operator")),
                 }
             }
@@ -294,17 +299,27 @@ impl<'p> Machine<'p> {
                 let eq = x
                     .receiving(source, self.budget(), compare)
                     .inspect_err(|f| {
-                        self.raised_on(self.comparison([(a, &x), (b, &y)], env, cx), &[&y], f)
+                        let source = self.comparison([(a, &x), (b, &y)], env, cx);
+                        // one that lists two sets prints neither
+                        let lists = x.is_set() && y.is_set() && !value::is_user_value(&x);
+                        let shown = [Shown::new(&y, self.provenance(b, env, cx))];
+                        self.raised_on(source, if lists { &[] } else { &shown }, f)
                     })?;
+                // `SetEnumValue.equals` sorts both sets, and an interval makes itself one
+                self.sets_sorted(&[(a, &x), (b, &y)], env, cx);
                 Ok(Value::Bool(eq == matches!(e.kind, ExprKind::Eq(..))))
             }
             ExprKind::In(a, b) => {
                 let x = self.eval(a, env, cx)?;
-                self.member_of(&x, b, env, cx).map(Value::Bool)
+                let held = self.member_of((&x, &|| self.provenance(a, env, cx)), b, env, cx)?;
+                self.set_tested(b, env, cx);
+                Ok(Value::Bool(held))
             }
             ExprKind::NotIn(a, b) => {
                 let x = self.eval(a, env, cx)?;
-                self.member_of(&x, b, env, cx).map(|m| Value::Bool(!m))
+                let held = self.member_of((&x, &|| self.provenance(a, env, cx)), b, env, cx)?;
+                self.set_tested(b, env, cx);
+                Ok(Value::Bool(!held))
             }
             ExprKind::Label(_) | ExprKind::If(..) | ExprKind::Case(..) | ExprKind::Let(..) => {
                 match self.branch(e, env, cx)? {
@@ -336,12 +351,19 @@ impl<'p> Machine<'p> {
             ExprKind::Choose(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
-                let members = Members::normalized(&set, budget)
-                    .inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+                let members = Members::normalized(&set, budget).inspect_err(|f| {
+                    let from = || self.operand(&b.set, &set, env, cx);
+                    self.listing_refused(&set, from, None, f);
+                })?;
+                self.sets_sorted(&[(&b.set, &set)], env, cx);
+                let from = self.bound_provenance(std::slice::from_ref(b), env, cx);
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i, budget)?;
-                    let env2 = push(env, self.converted_slots(b, &x)?);
+                    let slots =
+                        (self.converted_slots(b, &x)).inspect_err(|f| self.raised_here(f))?;
+                    let slots = self.placed(slots, (b, &x), from.first());
+                    let env2 = push(env, slots);
                     if self.bool(body, &env2, cx)? {
                         return Ok(x);
                     }
@@ -377,7 +399,7 @@ impl<'p> Machine<'p> {
                 // guarantee the same entry order, independently of set normalization
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path
                 // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
-                if matches!(sets.as_slice(), [Value::Lazy(l)] if matches!(&**l, Lazy::Interval(..)))
+                if lists_in_order(&sets)
                     && self.builds_at_once(binds, &sets, body, env, FunctionTarget::Reduce)
                 {
                     return self.build_func_cons_eager(
@@ -420,7 +442,7 @@ impl<'p> Machine<'p> {
             ExprKind::App(f, args) => {
                 let _lazy = self.enter_lazy();
                 let target = self.eval_target(f, env, cx)?;
-                match self.apply_callable(target, args, env, cx, None)? {
+                match self.apply_callable((f, target), args, env, cx, None)? {
                     Callable::Val(v, _) => Ok(v),
                     Callable::Lambda { .. } => unreachable!("result mode is None"),
                 }
@@ -459,26 +481,28 @@ impl<'p> Machine<'p> {
                 if rv.is_fcn() {
                     let field = rv.apply(&Value::Str(a.clone()), self.budget());
                     // `OPCODE_rs` selects from a tuple or record by a name, which it compares
-                    // with no value of the expression's own
-                    let selected = field.inspect_err(|f| {
-                        if matches!(
-                            rv.runtime_class(),
-                            RuntimeClass::Tuple | RuntimeClass::Record
-                        ) {
-                            self.raised_here(f);
+                    // with no value of the expression's own, and applies any other function
+                    let selected = field.inspect_err(|f| match rv.runtime_class() {
+                        RuntimeClass::Tuple | RuntimeClass::Record => self.raised_here(f),
+                        _ if self.in_diagnostic() => {
+                            let (built, k) = (self.operand(r, &rv, env, cx), Value::Str(a.clone()));
+                            let source = self.lookup_source(&built, &rv, &k);
+                            let formatted = [Shown::new(&rv, built), Shown::unplaced(&k)];
+                            self.raised_on(source, &formatted, f);
                         }
+                        _ => {}
                     })?;
                     match selected {
                         Some(v) => Ok(v),
                         // printing the record can fail before Tool raises the field error
-                        None => Err(self.evaluator_fault_formatting(&[&rv], self.located_error(e,format!(
+                        None => Err(self.evaluator_fault_formatting(&[Shown::new(&rv, self.operand(r, &rv, env, cx))], self.located_error(e,format!(
                             "Attempted to select nonexistent field \"{}\" from the record\n{rv}",
                             a.as_str()
                         )))),
                     }
                 } else {
                     Err(self.evaluator_fault_formatting(
-                        &[&rv],
+                        &[Shown::new(&rv, self.operand(r, &rv, env, cx))],
                         format!(
                             "Attempted to access field '{}' of {} {rv}, which is not a record",
                             a.as_str(),

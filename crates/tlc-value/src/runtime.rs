@@ -412,6 +412,12 @@ impl Value {
         })
     }
 
+    /// This value with a copy of each function in its tuples, records and functions that TLC holds
+    /// unbuilt, as `CallStackTool.eval` returns one
+    pub fn with_own_functions(&self, b: Budget<'_>) -> R<Self> {
+        self.copy_for(CopyMode::Print, b)
+    }
+
     /// Read stored entries without publishing the conversion to the search.
     pub fn graph_copy(&self, b: Budget<'_>) -> R<Self> {
         self.copy_for(CopyMode::Graph, b)

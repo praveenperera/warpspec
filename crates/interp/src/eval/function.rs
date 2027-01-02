@@ -1,16 +1,19 @@
 //! Building, applying and updating functions, built or lazy
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use warpspec_sema::evaluation::{self, FunctionTarget};
 use warpspec_sema::hir::{Bind, Expr, PathEl};
 
+use crate::diagnostic::Maker;
 use crate::error::{Fault, R, TlcError};
 use crate::eval::Machine;
 use crate::eval::context::{Control, Ctx, SnapCtx};
 use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Env, destructure_slots, push};
 use crate::eval::members::Members;
+use crate::eval::provenance::{Key, Provenance, Refusal, Shown};
 use crate::value::{self, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
 /// Materialize only the outer function for Java's toFcnRcd and toRcd conversions
@@ -27,10 +30,20 @@ pub(super) enum FunctionBuild {
     Force,
 }
 
+/// Whether TLC lists the bounds `sets` in one order however it built them, so effects of the
+/// entries run in that order where it builds the function
+pub(super) fn lists_in_order(sets: &[Value]) -> bool {
+    matches!(sets, [Value::Lazy(l)] if matches!(**l, Lazy::Interval(..)))
+}
+
 /// Only application supplies a new control and requires an exact tuple argument
 #[derive(Clone, Copy)]
-enum LazyAccess {
-    Apply(Control),
+enum LazyAccess<'a> {
+    Apply {
+        control: Control,
+        /// Where the argument was built, in a diagnostic pass
+        built: Option<&'a Rc<Provenance>>,
+    },
     Select,
 }
 
@@ -52,6 +65,23 @@ pub(super) struct Constructor<'a, 'p> {
     pub body: &'p Expr,
     /// The scope its parameters are bound in
     pub env: &'a Env<'p>,
+}
+
+/// The right side of an update `EXCEPT !path = x`, and where it is evaluated
+#[derive(Clone, Copy)]
+pub(super) struct Update<'a, 'p> {
+    pub x: &'p Expr,
+    pub env: &'a Env<'p>,
+    pub cx: &'a Ctx<'a>,
+    /// Where the value `@` names was built, in a diagnostic pass
+    pub built: Option<&'a Rc<Provenance>>,
+}
+
+impl<'p> Update<'_, 'p> {
+    /// The scope of `x` where `@` names `old`
+    fn scope(&self, old: Value) -> Env<'p> {
+        push(self.env, vec![Binding::Val(old, self.built.cloned())])
+    }
 }
 
 /// Who applies an unbuilt function, which decides how TLC words a failure
@@ -94,6 +124,8 @@ pub(crate) struct LazyFunEntry<'p> {
     pub env: Env<'p>,
     pub ctx: SnapCtx,
     pub excepts: Vec<LazyExcept>,
+    /// The tool that made the function, and with it the sets of its bounds
+    pub maker: Maker,
 }
 
 impl<'p> LazyFunEntry<'p> {
@@ -164,6 +196,7 @@ impl<'p> Machine<'p> {
             env,
             ctx: SnapCtx::from_ctx(cx),
             excepts: Vec::new(),
+            maker: self.maker(),
         }))
     }
 
@@ -184,51 +217,57 @@ impl<'p> Machine<'p> {
             matches!(build, FunctionBuild::Construct(_)) && !sets.iter().all(value::is_reducible);
         let mut keys: Vec<Value> = Vec::new();
         let _domain = self.early_domain(body, sets);
-        let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |entry_env, keys| {
-            let k = if single {
-                keys[0].clone()
-            } else {
-                // one key a bound name
-                Value::tuple(Items::small(keys.to_vec()))
-            };
-            let v = {
-                let _deferred = match build {
-                    FunctionBuild::Construct(Effects::Run) => None,
-                    FunctionBuild::Construct(Effects::Deferred(why)) => Some(self.defer(why)),
-                    FunctionBuild::Force => Some(self.defer(Deferral::FunctionEntries)),
+        let from = self.bound_provenance(binds, env, cx);
+        let walked = self.each_binding_keys(
+            binds,
+            (sets, &from),
+            env,
+            &mut keys,
+            &mut |entry_env, keys| {
+                let k = self.listed_key(keys, &from);
+                let v = {
+                    let _deferred = match build {
+                        FunctionBuild::Construct(Effects::Run) => None,
+                        FunctionBuild::Construct(Effects::Deferred(why)) => Some(self.defer(why)),
+                        FunctionBuild::Force if lists_in_order(sets) => None,
+                        FunctionBuild::Force => Some(self.defer(Deferral::FunctionEntries)),
+                    };
+                    self.bound_entry(body, entry_env, &k, sets)
+                        .and_then(|(entry, inner)| self.eval(entry, &inner, cx))
                 };
-                self.bound_entry(body, entry_env, &k, sets)
-                    .and_then(|(entry, inner)| self.eval(entry, &inner, cx))
-            };
-            // Tool.eval leaves recursive functions lazy. A failed speculative entry
-            // becomes observable only when the caller actually forces the function
-            let v = match v {
-                Err(f) if speculative && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) => {
-                    self.caught_failure();
-                    return Ok(false);
-                }
-                Err(f)
-                    if matches!(build, FunctionBuild::Construct(_))
-                        && TlcError::of(&f).is_some() =>
-                {
-                    let recursive = self
-                        .function_helper(body, entry_env, 0)
-                        .is_some_and(|helper| helper.recursive);
-                    if recursive || self.lazy.keep.get() {
+                // Tool.eval leaves recursive functions lazy. A failed speculative entry
+                // becomes observable only when the caller actually forces the function
+                let v = match v {
+                    Err(f)
+                        if speculative
+                            && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
+                    {
+                        self.caught_failure();
                         return Ok(false);
                     }
-                    // a function built outside the call-stack tool has no source to wrap with
-                    return Err(match self.untraced() {
-                        true => f,
-                        false => f.wrapped().sourced(),
-                    });
-                }
-                other => other?,
-            };
-            let entry = (k, v);
-            self.budget().push(&mut kv, entry)?;
-            Ok(true)
-        });
+                    Err(f)
+                        if matches!(build, FunctionBuild::Construct(_))
+                            && TlcError::of(&f).is_some() =>
+                    {
+                        let recursive = self
+                            .function_helper(body, entry_env, 0)
+                            .is_some_and(|helper| helper.recursive);
+                        if recursive || self.lazy.keep.get() {
+                            return Ok(false);
+                        }
+                        // a function built outside the call-stack tool has no source to wrap with
+                        return Err(match self.untraced() {
+                            true => f,
+                            false => f.wrapped().sourced(),
+                        });
+                    }
+                    other => other?,
+                };
+                let entry = (k.value, v);
+                self.budget().push(&mut kv, entry)?;
+                Ok(true)
+            },
+        );
         if !walked? {
             return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx);
         }
@@ -253,8 +292,12 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        let mut v = self.eval(f, env, cx)?;
-        for (path, x) in ups {
+        // the replay follows the branch a conditional takes, whose value this updates
+        let (f, mut v) = match self.in_diagnostic() {
+            true => self.comparison_operand(f, env, cx)?,
+            false => (f, self.eval(f, env, cx)?),
+        };
+        for (done, (path, x)) in ups.iter().enumerate() {
             let keys = path
                 .iter()
                 .map(|el| match el {
@@ -272,51 +315,74 @@ impl<'p> Machine<'p> {
                     }
                 })
                 .collect::<R<Vec<_>>>()?;
-            // TLC applies the update through the function it changes, `takeExcept`
-            v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
-                let source = self.update_source((f, &v), &keys, env, cx);
-                self.raised_on(source, &[], fault)
-            })?;
+            let refused = |depth, held: &Value, fault: &Fault| {
+                let refusal = Refusal {
+                    whole: &v,
+                    depth,
+                    held,
+                };
+                self.update_refused((f, &ups[..done]), &keys, refusal, (env, cx), fault)
+            };
+            let built = self.replaced((f, &ups[..done]), &keys, env, cx);
+            let update = Update {
+                x,
+                env,
+                cx,
+                built: built.as_ref(),
+            };
+            v = self.except(&v, &keys, update, &refused)?;
         }
         Ok(v)
     }
 
-    fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if keys.is_empty() {
+    /// `[v EXCEPT !keys = update]`, noting with `refused` a part that fails to find its key
+    pub(super) fn except(
+        &self,
+        v: &Value,
+        keys: &[Value],
+        update: Update<'_, 'p>,
+        refused: &dyn Fn(usize, &Value, &Fault),
+    ) -> R<Value> {
+        self.except_from(v, keys, update, 0, refused)
+    }
+
+    /// [`Self::except`] on `v`, the part the first `depth` of `keys` lead to
+    fn except_from(
+        &self,
+        v: &Value,
+        keys: &[Value],
+        update: Update<'_, 'p>,
+        depth: usize,
+        refused: &dyn Fn(usize, &Value, &Fault),
+    ) -> R<Value> {
+        let keys_left = &keys[depth..];
+        if keys_left.is_empty() {
             return Ok(v.clone());
         }
         if matches!(v, Value::LazyFun(_)) {
             let mut cur = v.clone();
-            for k in keys {
-                let Some(next) = self.select_for_except(&cur, k)? else {
+            for (at, k) in (depth..).zip(keys_left) {
+                let found = self.select_for_except(&cur, k);
+                let Some(next) = found.inspect_err(|fault| refused(at, &cur, fault))? else {
                     return Ok(v.clone());
                 };
                 cur = next;
             }
-            let env2 = push(env, vec![Binding::Val(cur)]);
-            let new = self.eval(x, &env2, cx)?;
-            return self.take_except_val(v, keys, new);
+            let new = self.eval(update.x, &update.scope(cur), update.cx)?;
+            return self.take_except_val(v, keys_left, new);
         }
-        let Some((k, rest)) = keys.split_first() else {
+        let Some((k, rest)) = keys_left.split_first() else {
             return Ok(v.clone());
         };
-        self.tests_kind_first(v, k)?;
-        let found = v.apply(k, self.budget()).map_err(|f| v.select_fault(k, f));
-        let Some(old) = found? else {
-            return match (v, k) {
-                (v, k) if v.unbuilt() => Err(v.select_fault(k, Fault::eval(""))),
-                (v, k) if v.is_fcn() => self.outside_domain(v, k).map(|()| v.clone()),
-                _ => Err(Fault::eval(format!(
-                    "Attempted to apply EXCEPT to {} {v}, which is not a function",
-                    v.describe()
-                ))),
-            };
+        let found = self.select_for_except(v, k);
+        let Some(old) = found.inspect_err(|fault| refused(depth, v, fault))? else {
+            return Ok(v.clone());
         };
         let new = if rest.is_empty() {
-            let env2 = push(env, vec![Binding::Val(old)]);
-            self.eval(x, &env2, cx)?.normalized(self.budget())?
+            self.eval(update.x, &update.scope(old), update.cx)?
+                .normalized(self.budget())?
         } else {
-            self.except(&old, rest, x, env, cx)?
+            self.except_from(&old, keys, update, depth + 1, refused)?
         };
         replace_at(v, k, new, self.budget())
     }
@@ -544,28 +610,39 @@ impl<'p> Machine<'p> {
         access: LazyAccess,
     ) -> R<Selected> {
         let _g = self.enter()?;
-        let budget = self.budget();
-        // selection reaches the bound only for an unconverted lambda. Unlike a speculative
-        // listing this is the actual membership test, including its error on a model value
-        let member = |part: &Value, set: &Value| value::member(part, set, budget);
         let mut inner = entry.env.clone();
         let materialized;
-        let applying = match access {
-            LazyAccess::Apply(_) => Applying::Value,
-            LazyAccess::Select => Applying::Select,
+        let (applying, of_key) = match access {
+            LazyAccess::Apply { built, .. } => (Applying::Value, built),
+            LazyAccess::Select => (Applying::Select, None),
+        };
+        // selection reaches the bound only for an unconverted lambda. Unlike a speculative
+        // listing this is the actual membership test, including its error on a model value
+        let member = |part: &Value, at: usize| {
+            self.in_bound(
+                (part, at),
+                entry.constructor(),
+                of_key,
+                &|| match entry.maker {
+                    Maker::CallStack | Maker::Plain => {
+                        self.provenance(&entry.binds[at].set, &entry.env, &entry.ctx.as_ctx())
+                    }
+                    Maker::Search => Provenance::UNSOURCED,
+                },
+            )
         };
         let mismatch = |why| {
             self.lambda_fault(
                 Ok(Value::LazyFun(id)),
                 entry.constructor(),
                 applying,
-                k,
+                (k, of_key),
                 why,
             )
         };
         let mut k = k;
         if entry.binds.len() == 1 {
-            if !member(k, &entry.sets[0])? {
+            if !member(k, 0)? {
                 return Ok(Selected::Outside(0));
             }
             let b = &entry.binds[0];
@@ -576,22 +653,21 @@ impl<'p> Machine<'p> {
                     return Err(mismatch(LambdaFailure::ArgumentList));
                 };
                 if xs.len() != b.n as usize {
-                    if matches!(access, LazyAccess::Apply(_)) {
+                    if matches!(access, LazyAccess::Apply { .. }) {
                         return Err(null_tuple_result());
                     }
                     return Ok(Selected::Outside(0));
                 }
             }
-            inner = push(&inner, destructure_slots(b, k)?);
+            let slots = destructure_slots(b, k)?;
+            inner = push(&inner, self.placed_key(slots, (entry.binds, 0), of_key));
         } else {
             let Some(xs) = self.to_tuple(k)? else {
                 return Err(mismatch(LambdaFailure::ArgumentList));
             };
             check_key_width(entry.binds, xs.len())?;
-            for (at, ((b, part), set)) in
-                (entry.binds.iter().zip(xs.iter()).zip(&entry.sets)).enumerate()
-            {
-                if !member(part, set)? {
+            for (at, (b, part)) in entry.binds.iter().zip(xs.iter()).enumerate() {
+                if !member(part, at)? {
                     return Ok(Selected::Outside(at));
                 }
                 let arg = self.argument_tuple(part, b.tuple)?;
@@ -601,29 +677,34 @@ impl<'p> Machine<'p> {
                         return Err(mismatch(LambdaFailure::Pattern(at)));
                     };
                     if parts.len() != b.n as usize {
-                        if matches!(access, LazyAccess::Apply(_)) {
+                        if matches!(access, LazyAccess::Apply { .. }) {
                             return Err(mismatch(LambdaFailure::Pattern(at)));
                         }
                         return Ok(Selected::Outside(at));
                     }
                 }
-                inner = push(&inner, destructure_slots(b, part)?);
+                let slots = destructure_slots(b, part)?;
+                inner = push(&inner, self.placed_key(slots, (entry.binds, at), of_key));
             }
             check_key_reaches(entry.binds, xs.len())?;
         }
         // FcnLambdaValue.apply replaces only the control, never the captured states
         let mut cx = entry.ctx.as_ctx();
-        if let LazyAccess::Apply(control) = access {
+        if let LazyAccess::Apply { control, .. } = access {
             cx.control = control;
         }
-        let (body, inner) = self.bound_entry(entry.body, &inner, k, &entry.sets)?;
+        let key = Key {
+            value: k.clone(),
+            built: of_key.cloned(),
+        };
+        let (body, inner) = self.bound_entry(entry.body, &inner, &key, &entry.sets)?;
         self.eval(body, &inner, &cx).map(Selected::Value)
     }
 
     fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         // the value at a key does not depend on the order or the repeats of a walk over them
-        if let (LazyAccess::Apply(_), Some(graph)) = (access, pending.graph())
+        if let (LazyAccess::Apply { .. }, Some(graph)) = (access, pending.graph())
             && let Ok(Some(v)) = graph.apply(k, self.budget())
         {
             return Ok(Selected::Value(v));
@@ -640,7 +721,7 @@ impl<'p> Machine<'p> {
                     LazyAccess::Select => Ok(self
                         .select_for_except(graph, k)?
                         .map_or(Selected::Outside(0), Selected::Value)),
-                    LazyAccess::Apply(_) => apply(graph, k, self.budget()).map(Selected::Value),
+                    LazyAccess::Apply { .. } => apply(graph, k, self.budget()).map(Selected::Value),
                 };
             }
             FunctionView::Lambda(entry) => entry,
@@ -648,7 +729,9 @@ impl<'p> Machine<'p> {
         let matched = self.match_excepts(&entry.excepts, k)?;
         let mut res = match matched.replacement {
             Some(v) => v,
-            None => match self.eval_lazy_fun_base(id, entry, k, access)? {
+            None => match self.as_made(entry.maker, || {
+                self.eval_lazy_fun_base(id, entry, k, access)
+            })? {
                 Selected::Value(v) => v,
                 outside @ Selected::Outside(_) => return Ok(outside),
             },
@@ -671,10 +754,15 @@ impl<'p> Machine<'p> {
     pub(super) fn lazy_fun_apply(
         &self,
         id: value::LazyFunId,
-        k: &Value,
+        key: &Key,
         control: Control,
     ) -> R<Value> {
-        let at = match self.lazy_fun_lookup(id, k, LazyAccess::Apply(control))? {
+        let k = &key.value;
+        let access = LazyAccess::Apply {
+            control,
+            built: key.built.as_ref(),
+        };
+        let at = match self.lazy_fun_lookup(id, k, access)? {
             Selected::Value(value) => return Ok(value),
             Selected::Outside(at) => at,
         };
@@ -683,7 +771,7 @@ impl<'p> Machine<'p> {
             Ok(Value::LazyFun(id)),
             pending.entry().constructor(),
             Applying::Value,
-            k,
+            (k, key.built.as_ref()),
             LambdaFailure::Outside(at),
         ))
     }
@@ -716,7 +804,7 @@ impl<'p> Machine<'p> {
         function: R<Value>,
         of: Constructor<'_, 'p>,
         applying: Applying<'p>,
-        key: &Value,
+        key: (&Value, Option<&Rc<Provenance>>),
         why: LambdaFailure,
     ) -> Fault {
         self.lambda_message(function, of, applying, key, why)
@@ -729,7 +817,7 @@ impl<'p> Machine<'p> {
         function: R<Value>,
         of: Constructor<'_, 'p>,
         applying: Applying<'p>,
-        key: &Value,
+        (key, of_key): (&Value, Option<&Rc<Provenance>>),
         why: LambdaFailure,
     ) -> R<Fault> {
         let budget = self.budget();
@@ -817,42 +905,69 @@ impl<'p> Machine<'p> {
             }
         }
         let message = format!("In applying the function{text},\n{reason}\n{place}");
+        let key = Shown::new(key, of_key.map_or(Provenance::UNKNOWN, |of| (**of).clone()));
         Ok(match &function {
-            Some(f) => self.evaluator_fault_formatting(&[f, key], message),
+            Some(f) => self.evaluator_fault_formatting(&[Shown::unplaced(f), key], message),
             None => self.evaluator_fault_formatting(&[key], message),
         })
     }
 
     /// Function keys are eager, in order, unlike operator arguments
-    pub(super) fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        match args {
-            [a] => self.eval(a, env, cx),
+    pub(super) fn function_key(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Key> {
+        let value = match args {
+            [a] => self.eval(a, env, cx)?,
             _ => Value::seq(
                 args.iter()
                     .map(|a| self.eval(a, env, cx))
                     .collect::<R<_>>()?,
                 self.budget(),
-            ),
-        }
+            )?,
+        };
+        let built = self.key_provenance(args, env, cx);
+        Ok(Key { value, built })
+    }
+
+    /// Whether the set of bound `at` holds `part`, the argument there of a key from `of_key`.
+    /// `bound` gives where the set came from
+    fn in_bound(
+        &self,
+        (part, at): (&Value, usize),
+        of: Constructor<'_, 'p>,
+        of_key: Option<&Rc<Provenance>>,
+        bound: &dyn Fn() -> Provenance,
+    ) -> R<bool> {
+        let set = &of.sets[at];
+        value::member(part, set, self.budget()).inspect_err(|f| {
+            if !self.in_diagnostic() {
+                return;
+            }
+            let of_part = match (of_key, of.binds.len()) {
+                (None, _) => Provenance::UNKNOWN,
+                (Some(key), 1) => (**key).clone(),
+                (Some(key), _) => key.part(&Value::Int(at as i64 + 1), self.budget()),
+            };
+            self.member_refused((part, of_part), (set, bound()), f);
+        })
     }
 
     /// Bind one key component per bound, or the whole key for a single bound. `built` gives the
-    /// function a failure to bind one writes
+    /// function a failure to bind one writes, and `bound` where the set of each bound came from
     pub(super) fn bind_lambda_key(
         &self,
         of: Constructor<'_, 'p>,
-        key: &Value,
+        key: &Key,
         applying: Applying<'p>,
+        bound: &dyn Fn(usize) -> Provenance,
         built: impl FnOnce() -> R<Value>,
-    ) -> R<(Value, Env<'p>)> {
+    ) -> R<(Key, Env<'p>)> {
         let Constructor {
-            binds,
-            sets,
-            env: fenv,
-            ..
+            binds, env: fenv, ..
         } = of;
-        let key = self.argument_tuple(key, binds.len() > 1)?;
-        let failed = |key: &Value, why| Err(self.lambda_fault(built(), of, applying, key, why));
+        let of_key = &key.built;
+        let key = self.argument_tuple(&key.value, binds.len() > 1)?;
+        let failed = |key: &Value, why| {
+            Err(self.lambda_fault(built(), of, applying, (key, of_key.as_ref()), why))
+        };
         let parts = match (binds.len(), key.as_ref()) {
             (1, k) => std::slice::from_ref(k),
             (_, Value::Seq(xs, _)) => {
@@ -862,8 +977,8 @@ impl<'p> Machine<'p> {
             _ => return failed(&key, LambdaFailure::ArgumentList),
         };
         let mut inner = fenv.clone();
-        for (at, ((b, part), set)) in binds.iter().zip(parts).zip(sets).enumerate() {
-            if !value::member(part, set, self.budget())? {
+        for (at, (b, part)) in binds.iter().zip(parts).enumerate() {
+            if !self.in_bound((part, at), of, of_key.as_ref(), &|| bound(at))? {
                 return failed(&key, LambdaFailure::Outside(at));
             }
             let arg = self.argument_tuple(part, b.tuple)?;
@@ -880,10 +995,15 @@ impl<'p> Machine<'p> {
                 };
                 return failed(&key, why);
             }
-            inner = push(&inner, destructure_slots(b, arg.as_ref())?);
+            let slots = destructure_slots(b, arg.as_ref())?;
+            inner = push(&inner, self.placed_key(slots, (binds, at), of_key.as_ref()));
         }
         check_key_reaches(binds, parts.len())?;
-        Ok((key.into_owned(), inner))
+        let key = Key {
+            value: key.into_owned(),
+            built: of_key.clone(),
+        };
+        Ok((key, inner))
     }
 }
 
@@ -891,12 +1011,13 @@ fn null_tuple_result() -> Fault {
     Fault::unsupported("a tuple member of the wrong width makes a lazy function return Java null")
 }
 
-/// TLC reads the tuple of arguments past its end once every argument it holds is bound
+/// TLC reads the tuple of arguments past its end once every argument it holds is bound, which
+/// raises a Java exception of no class of TLC's (see `enumeration_slots`)
 fn check_key_reaches(binds: &[Bind], width: usize) -> R<()> {
     if width < binds.len() {
-        return Err(Fault::eval(format!(
-            "Index {width} out of bounds for length {width}"
-        )));
+        return Err(
+            Fault::eval(format!("Index {width} out of bounds for length {width}")).sourced(),
+        );
     }
     Ok(())
 }

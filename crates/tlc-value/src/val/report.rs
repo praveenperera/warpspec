@@ -5,7 +5,6 @@ use warpspec_value::error::R;
 
 use super::Value;
 use super::budget::Budget;
-use super::classify::is_unlisted;
 use super::closure::FilterFailure;
 use super::compare::cmp;
 use super::convert::materialize;
@@ -19,17 +18,9 @@ impl Value {
     }
 }
 
-/// Whether `v` holds a non-enumerable [`Lazy::Union`], whose `UnionValue.toString` ignores
-/// `swallow` in TLC and throws an uncaught `RuntimeException` when TLC formats an initial
-/// state error (exit 255)
-pub fn holds_unlisted_union(v: &Value) -> bool {
-    contains_lazy(v, LazyQuery::UnlistedUnion)
-}
-
 #[derive(Clone, Copy)]
 enum LazyQuery {
     Opaque,
-    UnlistedUnion,
     FailedFilter,
 }
 
@@ -42,7 +33,6 @@ fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
         Value::Rec(fs, _) => fs.iter().any(|(_, x)| contains(x)),
         Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
         Value::Lazy(l) => match &**l {
-            Lazy::Union(_) if matches!(query, LazyQuery::UnlistedUnion) && is_unlisted(l) => true,
             Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => contains(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 contains(a) || contains(b)
@@ -59,15 +49,11 @@ fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
                         }
             }
             Lazy::Held(xs, held) => {
-                xs.iter().any(contains)
-                    || matches!(query, LazyQuery::UnlistedUnion | LazyQuery::Opaque)
-                        && contains(held)
+                xs.iter().any(contains) || matches!(query, LazyQuery::Opaque) && contains(held)
             }
             Lazy::FailedFilter(base, passed, _) => match query {
                 LazyQuery::FailedFilter => true,
-                LazyQuery::UnlistedUnion | LazyQuery::Opaque => {
-                    contains(base) || passed.iter().any(contains)
-                }
+                LazyQuery::Opaque => contains(base) || passed.iter().any(contains),
             },
             Lazy::Filter(_) => matches!(query, LazyQuery::Opaque),
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
@@ -144,64 +130,58 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
 }
 
 /// Whether TLC's `Value.toString()` (with `swallow = true` and `TLCGlobals.expand = true`) is
-/// known to print `v` without raising an error. Normalizes set enumerations and lists unions
-/// using `compareTo` without fingerprinting members, mutating caches/orders, or evaluating
-/// opaque closures
+/// known to print `v` without raising an error
 pub fn tlc_prints(v: &Value, budget: Budget<'_>) -> bool {
-    if budget.tick().is_err() {
-        return false;
-    }
-    let all = |xs: &[&Value]| xs.iter().all(|x| tlc_prints(x, budget));
+    printed(v, budget).is_ok()
+}
+
+/// The error TLC's `Value.toString()` raises on `v`, where it raises one. Normalizes set
+/// enumerations and lists unions using `compareTo` without fingerprinting members, mutating
+/// caches/orders, or evaluating opaque closures
+fn printed(v: &Value, budget: Budget<'_>) -> R<()> {
+    budget.tick()?;
+    let print = |x: &Value| printed(x, budget);
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
         // `FcnLambdaValue.toString` catches any failure in `toFcnRcd().toString()` and falls
         // back to `params.toString()`, which prints each domain set
-        Value::LazyFun(id) => budget
-            .lazy_eval()
-            .and_then(|eval| eval.fun_domain(*id))
-            .is_ok_and(|domain| tlc_prints(&domain, budget)),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(|x| tlc_prints(x, budget)),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| tlc_prints(x, budget)),
-        Value::Fun(kv, _) => kv.iter().all(|(k, x)| all(&[k, x])),
+        Value::LazyFun(id) => print(&budget.lazy_eval()?.fun_domain(*id)?),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().try_for_each(print),
+        Value::Rec(fs, _) => fs.iter().try_for_each(|(_, x)| print(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .try_for_each(|(k, x)| print(k).and_then(|()| print(x))),
         Value::Lazy(l) => match &**l {
-            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
             // TLC prints one of these as written where it is too large to list or infinite
-            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => tlc_prints(s, budget),
-            Lazy::FunSet(s, t) => all(&[s, t]),
-            Lazy::RecSet(fs) => fs.iter().all(|(_, s)| tlc_prints(s, budget)),
-            Lazy::Product(sets) => sets.iter().all(|s| tlc_prints(s, budget)),
-            Lazy::Held(xs, _) => xs.iter().all(|x| tlc_prints(x, budget)),
+            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => print(s),
+            Lazy::FunSet(s, t) => print(s).and_then(|()| print(t)),
+            Lazy::RecSet(fs) => fs.iter().try_for_each(|(_, s)| print(s)),
+            Lazy::Product(sets) => sets.iter().try_for_each(print),
+            Lazy::Held(xs, _) => xs.iter().try_for_each(print),
             // where listing one of these fails, TLC catches Throwable (swallow = true) and
             // prints what it was built from
             Lazy::Cup(s, t, _)
             | Lazy::Cap(s, t)
             | Lazy::Diff(s, t)
-            | Lazy::Unreduced(_, _, Origin::Cap(s, t) | Origin::Diff(s, t)) => all(&[s, t]),
-            Lazy::FailedFilter(s, ..) | Lazy::Unreduced(_, _, Origin::Filter(s, _)) => {
-                tlc_prints(s, budget)
+            | Lazy::Unreduced(_, _, Origin::Cap(s, t) | Origin::Diff(s, t)) => {
+                print(s).and_then(|()| print(t))
             }
+            Lazy::FailedFilter(s, ..) | Lazy::Unreduced(_, _, Origin::Filter(s, _)) => print(s),
             // `SetPredValue.toString` catches any failure in `toSetEnum().toString()` and falls
             // back to printing `inVal`
-            Lazy::Filter(id) => budget
-                .lazy_eval()
-                .and_then(|eval| eval.filter_base(*id))
-                .is_ok_and(|base| tlc_prints(&base, budget)),
+            Lazy::Filter(id) => print(&budget.lazy_eval()?.filter_base(*id)?),
             // `SetEnumValue.toString` normalizes via `ValueVec.sort(true)` (comparing members
             // with `compareTo` without fingerprinting; zero comparisons for at most one member),
             // then prints each resulting member
-            Lazy::Unreduced(xs, _, Origin::Enum) => l
-                .normalize_literal(xs, budget.pure_check())
-                .is_ok_and(|sorted| sorted.iter().all(|x| tlc_prints(x, budget))),
+            Lazy::Unreduced(xs, _, Origin::Enum) => {
+                let sorted = l.normalize_literal(xs, budget.pure_check())?;
+                sorted.iter().try_for_each(print)
+            }
             // `UnionValue.toString` has no try/catch around `toSetEnum().toString()`: it lists
             // into a `SetEnumValue` (without fingerprinting), normalizes with `compareTo`, and
             // prints each resulting member
-            Lazy::Union(_) => materialize(l, budget.pure_check())
-                .ok()
-                .and_then(|v| match v {
-                    Value::Set(xs) => Some(xs),
-                    _ => None,
-                })
-                .is_some_and(|xs| xs.iter().all(|x| tlc_prints(x, budget))),
+            Lazy::Union(_) => print(&materialize(l, budget.pure_check())?),
         },
     }
 }
@@ -235,10 +215,14 @@ pub fn unsorted_error(v: &Value, budget: Budget<'_>) -> Option<Fault> {
     sort_failure(v, budget).map(|(set, fault)| set.caught(fault, budget))
 }
 
-/// An incompatible comparison that fails again when TLC prints the initial state
-pub fn unprintable_initial(v: &Value, budget: Budget<'_>) -> Option<Fault> {
-    let (_, fault) = sort_failure(v, budget)?;
-    matches!(fault, Fault::Eval(_)).then_some(fault)
+/// The error TLC's `Value.toString()` raises on `v`, none where it prints `v`. Fails where the
+/// engine cannot tell
+pub fn unprintable(v: &Value, budget: Budget<'_>) -> R<Option<Fault>> {
+    match printed(v, budget) {
+        Ok(()) => Ok(None),
+        Err(raised) if raised.is_tlc_error() => Ok(Some(raised)),
+        Err(unknown) => Err(unknown),
+    }
 }
 
 // Fingerprinting visits concrete children in order. A model union hides its source,

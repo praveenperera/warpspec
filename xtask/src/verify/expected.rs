@@ -121,6 +121,11 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
         ("Github1515Nested", TlcSuiteBaseline, LazyExcept),
         ("Github1515Successor", TlcSuiteBaseline, LazyExcept),
         (
+            "an_updated_entry_is_its_new_value",
+            IntegrationTest,
+            LazyExcept,
+        ),
+        (
             "UnicodeFunctionFingerprint",
             TlcSuiteBaseline,
             UnicodeFingerprint,

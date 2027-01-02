@@ -17,9 +17,9 @@ use warpspec_tlc_value::order::{self, Settled};
 
 use crate::action::Succ;
 use crate::check::{Permutations, check_view_symmetry_order, min_orbit, permuted_variables};
-use crate::diagnostic::permuted_sources;
+use crate::diagnostic::{HeldFailure, permuted_sources};
 use crate::error::{Fault, R};
-use crate::eval::{Ctx, Machine, St};
+use crate::eval::{Ctx, Machine, Settling, St};
 use crate::list::List;
 use crate::load::Program;
 use crate::uses::{Analysis, Uses};
@@ -38,6 +38,14 @@ impl<'a> State<'a> {
         match self {
             State::Built(t) => St::Full(t),
             State::Held(t) => t.st(),
+        }
+    }
+
+    /// What variable `i` holds
+    fn value(self, i: usize) -> &'a Value {
+        match self {
+            State::Built(t) => &t[i],
+            State::Held(t) => t.get(i),
         }
     }
 
@@ -135,12 +143,19 @@ pub(crate) fn state_key<'p>(
     level: u64,
 ) -> R<StateKey> {
     let budget = m.budget();
-    // `deepNormalize()` sorts every unsorted set enumeration a variable holds first, VIEW or
-    // not, which raises where its members do not compare
-    t.values().try_for_each(|v| unsorted(v, budget))?;
+    // what `TLCStateMut.fingerPrint` does first to each variable, in the order it holds them
+    let by = match (&prog.plan.view, perms.is_empty()) {
+        (_, false) => Settling::Permuted,
+        (Some(_), true) => Settling::Sorted,
+        (None, true) => Settling::Fingerprinted,
+    };
     if let Some(view) = &prog.plan.view {
-        for v in t.values() {
-            order::settle(v.clone(), budget)?;
+        // `deepNormalize()` sorts a variable the VIEW omits too
+        for &i in &prog.state_order {
+            let v = t.value(i);
+            unsorted(v, budget)
+                .and_then(|()| order::settle(v.clone(), budget).map(drop))
+                .map_err(|f| m.variable_refused(i, v, by, f))?;
         }
         if perms.is_empty() {
             let _level = m.at_level(level);
@@ -158,27 +173,21 @@ pub(crate) fn state_key<'p>(
     let fingerprinted = |i| prog.plan.view.is_none() || prog.view_projection.keeps(i);
     // a failure TLC raises only where it reaches the variable
     let deferred = |i, f: &Fault| f.is_tlc_error() && !fingerprinted(i);
-    let mut raised: Vec<(usize, Fault)> = Vec::new();
-    for (i, v) in t.values().enumerate() {
-        match unfingerprintable(v, budget) {
-            Err(f) if deferred(i, &f) => raised.push((i, f)),
-            checked => checked?,
-        }
-    }
-    let rebuilt = if !raised.is_empty() || t.values().any(Value::needs_fingerprint_norm) {
-        let mut norm = Vec::with_capacity(prog.hir.vars.len());
-        for (i, v) in t.values().enumerate() {
-            if raised.iter().any(|&(j, _)| i == j) {
-                norm.push(Value::FALSE);
-                continue;
-            }
-            norm.push(match listed(v, budget) {
+    let mut raised: Vec<(usize, Fault, HeldFailure)> = Vec::new();
+    let rebuilt = if t.values().any(Value::needs_fingerprint_norm) {
+        let mut norm: Vec<Value> = t.values().cloned().collect();
+        for &i in &prog.state_order {
+            let v = t.value(i);
+            let listed = unfingerprintable(v, budget)
+                .and_then(|()| listed(v, budget))
+                .map_err(|f| m.variable_refused(i, v, by, f));
+            norm[i] = match listed {
                 Err(f) if deferred(i, &f) => {
-                    raised.push((i, f));
+                    raised.push((i, f, m.set_aside()));
                     Value::FALSE
                 }
                 listed => listed?,
-            });
+            };
         }
         Some(List::from(norm))
     } else {
@@ -207,8 +216,10 @@ pub(crate) fn state_key<'p>(
         )?),
     };
     for &i in permuted.iter() {
-        if let Some(at) = raised.iter().position(|(j, _)| i == *j) {
-            return Err(raised.swap_remove(at).1);
+        if let Some(at) = raised.iter().position(|(j, ..)| i == *j) {
+            let (_, fault, failure) = raised.swap_remove(at);
+            m.hold_again(failure);
+            return Err(fault);
         }
     }
     if let Some(view) = &prog.plan.view {
@@ -305,7 +316,16 @@ pub(crate) fn view_value(m: &Machine<'_>, state: &List<Value>) -> R<Option<Value
 /// a value the pass built and the VIEW reads keeps its own
 fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
     m.fingerprinting(view, t, || {
-        fingerprint(m.eval(view, &None, &Ctx::succ(None, t))?, m.budget())
+        let cx = Ctx::succ(None, t);
+        let v = m.eval(view, &None, &cx)?;
+        let held = m.in_diagnostic().then(|| v.clone());
+        fingerprint(v, m.budget()).map_err(|fault| match held {
+            Some(v) => {
+                let from = m.provenance(view, &None, &cx);
+                m.unfingerprinted(&v, &from, Settling::Fingerprinted, fault)
+            }
+            None => fault,
+        })
     })
 }
 

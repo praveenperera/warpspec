@@ -8,7 +8,7 @@ use warpspec_tlc_value::{contains_failed_filter, tlc_enumerable};
 use super::unlisted;
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
-use crate::eval::{Ctx, Elements, Env, Machine, Members};
+use crate::eval::{Ctx, Elements, Env, Machine, Members, Provenance};
 use crate::value::{
     self, Budget, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
@@ -132,22 +132,34 @@ impl<'p> Machine<'p> {
             RightOperand::Updated(result) => return Ok(result),
             RightOperand::Evaluated(b) => b,
         };
+        let from = || {
+            [
+                self.operand(&args[0], &a, env, cx),
+                self.operand(&args[1], &b, env, cx),
+            ]
+        };
+        self.united(&a, &b)
+            .inspect_err(|f| self.cup_refused([&a, &b], from, f))
+    }
+
+    /// `S \cup T` on evaluated operands `a` and `b`
+    pub(crate) fn united(&self, a: &Value, b: &Value) -> R<Value> {
         let budget = self.budget();
         // the standard implementation owns lazy dispatch and the written order of set
         // literals. For two reducible operands, keep intervals unlisted until both size
         // checks pass, before comparing members
-        if !is_reducible(&a)
-            || !is_reducible(&b)
-            || value::unsorted_enum(&a).is_some()
-            || value::unsorted_enum(&b).is_some()
+        if !is_reducible(a)
+            || !is_reducible(b)
+            || value::unsorted_enum(a).is_some()
+            || value::unsorted_enum(b).is_some()
         {
-            return stdlib::cup(a, b, budget);
+            return stdlib::cup(a.clone(), b.clone(), budget);
         }
-        if is_empty_reducible(&a) {
-            return Ok(b);
+        if is_empty_reducible(a) {
+            return Ok(b.clone());
         }
-        let ma = Members::of(&a, budget)?;
-        let mb = Members::of(&b, budget)?;
+        let ma = Members::of(a, budget)?;
+        let mb = Members::of(b, budget)?;
         // union's distinct count is at least max(|a|, |b|), so reject huge sides early
         budget.check_set_size(ma.len().min(u64::MAX as u128) as u64)?;
         budget.check_set_size(mb.len().min(u64::MAX as u128) as u64)?;
@@ -161,7 +173,7 @@ impl<'p> Machine<'p> {
             let x = mb.get(i, budget)?;
             // TLC's Reducible.cup checks `!this.member(elem)` before adding,
             // raising cross-kind comparison errors when both sides are nonempty
-            if !value::member(&x, &a, budget).map_err(budget.on_source(Fault::demote_module))? {
+            if !value::member(&x, a, budget).map_err(budget.on_source(Fault::demote_module))? {
                 budget.push(&mut xs, x)?;
                 budget.check_set_size(xs.len() as u64)?;
             }
@@ -175,8 +187,11 @@ impl<'p> Machine<'p> {
         match self.right_operand(&a, ModelUpdate::Remove, args, env, cx)? {
             RightOperand::Updated(result) => Ok(result),
             RightOperand::Evaluated(b) => {
-                let source = self.receiver(&args[0], &a, env, cx);
-                self.builtin_set_minus_vals(a, b, source)
+                let from = [
+                    self.operand(&args[0], &a, env, cx),
+                    self.operand(&args[1], &b, env, cx),
+                ];
+                self.builtin_set_minus_vals(a, b, from)
             }
         }
     }
@@ -214,21 +229,21 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `S \cap T` on evaluated operands `a` and `b`, built at `sources`
+    /// `S \cap T` on evaluated operands `a` and `b`, from `from`
     pub(crate) fn builtin_intersect_vals(
         &self,
         a: Value,
         b: Value,
-        sources: [ValueSource; 2],
+        from: [Provenance; 2],
     ) -> R<Value> {
         let lazy = (!is_reducible(&a)
             && !is_reducible(&b)
             && (self.in_fold() || (!contains_failed_filter(&a) && !contains_failed_filter(&b))))
         .then(|| Lazy::Cap(a.clone(), b.clone()));
-        self.listed_or_kept(self.list_intersect(a, b, sources), lazy)
+        self.listed_or_kept(self.list_intersect(a, b, from), lazy)
     }
 
-    fn list_intersect(&self, a: Value, b: Value, [sa, sb]: [ValueSource; 2]) -> R<Value> {
+    fn list_intersect(&self, a: Value, b: Value, [of_a, of_b]: [Provenance; 2]) -> R<Value> {
         let reducible = is_reducible(&a) || is_reducible(&b);
         if !reducible
             && (listed_when_asked(&a)
@@ -242,33 +257,32 @@ impl<'p> Machine<'p> {
         let (walked, other) = if is_reducible(&a)
             || !is_reducible(&b) && (tlc_enumerable(&a) || !tlc_enumerable(&b))
         {
-            ((&a, sa), (&b, sb))
+            ((&a, of_a), (&b, of_b))
         } else {
-            ((&b, sb), (&a, sa))
+            ((&b, of_b), (&a, of_a))
         };
         let narrowed = self.narrow(walked, other, Keeps::Inside, reducible)?;
         narrowed.finish((!reducible).then(|| Origin::Cap(a, b)), self.budget())
     }
 
-    /// `S \ T` on evaluated operands `a`, built at `receiver`, and `b`
+    /// `S \ T` on evaluated operands `a` and `b`, from `from`
     pub(crate) fn builtin_set_minus_vals(
         &self,
         a: Value,
         b: Value,
-        receiver: ValueSource,
+        from: [Provenance; 2],
     ) -> R<Value> {
         let lazy = (!is_reducible(&a) && (self.in_fold() || !contains_failed_filter(&a)))
             .then(|| Lazy::Diff(a.clone(), b.clone()));
-        self.listed_or_kept(self.list_minus(a, b, receiver), lazy)
+        self.listed_or_kept(self.list_minus(a, b, from), lazy)
     }
 
-    fn list_minus(&self, a: Value, b: Value, receiver: ValueSource) -> R<Value> {
+    fn list_minus(&self, a: Value, b: Value, [of_a, of_b]: [Provenance; 2]) -> R<Value> {
         let reducible = is_reducible(&a);
         if listed_when_asked(&a) || !reducible && self.holds_filter_effect(&b) {
             return unlisted(Lazy::Diff(a, b));
         }
-        let other = (&b, ValueSource::Unknown);
-        let narrowed = self.narrow((&a, receiver), other, Keeps::Outside, reducible)?;
+        let narrowed = self.narrow((&a, of_a), (&b, of_b), Keeps::Outside, reducible)?;
         narrowed.finish((!reducible).then(|| Origin::Diff(a, b)), self.budget())
     }
 
@@ -276,8 +290,8 @@ impl<'p> Machine<'p> {
     /// other operand. `reducible` says TLC lists the result as it builds it
     fn narrow(
         &self,
-        (walked, receiver): (&Value, ValueSource),
-        (other, tested): (&Value, ValueSource),
+        (walked, of_walked): (&Value, Provenance),
+        (other, of_other): (&Value, Provenance),
         keeps: Keeps,
         reducible: bool,
     ) -> R<Narrowed> {
@@ -292,10 +306,11 @@ impl<'p> Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = listing(members.get(i, budget), reducible, what)?;
+            let sides = || [of_walked.member(&x, budget), of_other.clone()];
             let inside = self
-                .member_in(&x, other, tested)
+                .member_sides(&x, other, &sides)
                 .map_err(budget.on_source(Fault::demote_module))
-                .inspect_err(|f| self.raised_on(receiver, &[], f));
+                .inspect_err(|f| self.raised_on(of_walked.source, &[], f));
             if keeps.accepts(listing(inside, reducible, what)?) {
                 budget.push(&mut kept, x)?;
                 if reducible {
@@ -310,16 +325,22 @@ impl<'p> Machine<'p> {
         })
     }
 
-    /// `S \subseteq T` on evaluated operands `a` and `b`, built at `sources`
-    pub(super) fn subseteq(&self, a: &Value, b: &Value, [sa, sb]: [ValueSource; 2]) -> R<bool> {
+    /// `S \subseteq T` on evaluated operands `a` and `b`, from `from`
+    pub(super) fn subseteq(&self, a: &Value, b: &Value, from: [Provenance; 2]) -> R<bool> {
+        let [sa, sb] = [&from[0], &from[1]].map(|from| from.source);
+        // `Tool` refuses an operand it cannot list itself
+        if !value::walkable(a) {
+            return value::subseteq(a, b, self.budget()).inspect_err(|f| self.raised_here(f));
+        }
         // a set TLC holds listed raises nothing itself, only asking `b` for each member
         let listed = match a {
             Value::Set(_) => true,
             Value::Lazy(l) => matches!(**l, Lazy::Interval(..)),
             _ => false,
         };
-        let source = || match (listed, sa) {
+        let source = || match (listed, sa.own()) {
             (true, ValueSource::Unsourced) => sb,
+            _ if self.cannot_list(a) => sa,
             _ => self.between(sa, sb),
         };
         let filter = matches!(b, Value::Lazy(l) if matches!(**l, Lazy::Filter(_)));
@@ -330,7 +351,9 @@ impl<'p> Machine<'p> {
                 .inspect_err(|f| self.raised_on(source(), &[], f));
         }
         if !(listed && filter) {
-            return value::subseteq(a, b, budget).inspect_err(|f| self.raised_on(source(), &[], f));
+            let [of_a, of_b] = from;
+            return value::subseteq(a, b, budget)
+                .inspect_err(|f| self.subset_refused((a, of_a), (b, of_b), f));
         }
         // a filter asked here runs with no value's handler but `a`'s between
         let within = || {

@@ -87,6 +87,11 @@ pub trait LazyEval {
     fn filter_is_empty(&self, id: LazyFilterId) -> R<bool>;
     /// `DOMAIN f` for a lazy function (TLC's `FcnLambdaValue.getDomain`)
     fn fun_domain(&self, id: LazyFunId) -> R<Value>;
+    /// What the pending `EXCEPT`s of an unbuilt function hold, each one's value and then the keys
+    /// of its path, as `FcnLambdaValue.deepNormalize` visits them
+    fn fun_updates(&self, _id: LazyFunId) -> Vec<Value> {
+        Vec::new()
+    }
     /// A filter TLC cannot list as `SetPredValue.toString` writes it, none where the
     /// evaluator does not know the constructor's source
     fn filter_source(&self, _id: LazyFilterId) -> R<Option<String>> {

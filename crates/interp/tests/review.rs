@@ -13,9 +13,9 @@ use warpspec_abi::check_order::ReplayCheck;
 mod effects;
 
 use warpspec_interp::{
-    AfterAssigned, Cancel, ConfigError, ConfigFault, InitCount, InitStep, InitTotals,
-    IntegerPolicy, InvariantErrorAt, Limits, NextCause, Options, PossibleRegisters, PropertyKind,
-    Pruner, Replay, Report, SpecError, Stop, Verdict, check,
+    AfterAssigned, Cancel, ConfigError, ConfigFault, InitCount, InitDiagnostic, InitStep,
+    InitTotals, InitialContext, IntegerPolicy, InvariantErrorAt, Limits, NextCause, Options,
+    PossibleRegisters, PropertyKind, Pruner, Replay, Report, SpecError, Stop, Verdict, check,
 };
 
 fn spec(name: &str) -> PathBuf {
@@ -492,21 +492,43 @@ fn a_false_assert_in_next_is_told_apart() {
 }
 
 #[test]
-fn except_at_a_key_of_the_wrong_type_is_refused() {
-    // TLC counts the second state only when its diagnostic pass built the tuple
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
-    let r = check(
-        &dir.join("RuntimeTupleModelKey.tla"),
-        &dir.join("RuntimeTupleModelKey.cfg"),
-        &Options::default(),
-        Limits::default(),
-    );
-    match r {
-        Err(Stop::Unsupported(why)) => assert_eq!(
-            why,
-            "an error checking an initial state, on a value whose source the interpreter does not track, where Init gives more initial states after it and TLC counts them only when its second pass built that value"
-        ),
-        other => panic!("expected a refusal, got {other:?}"),
+fn except_at_a_key_of_the_wrong_type_is_tlcs_error() {
+    // TLC's second pass over Init built the tuple, so it goes past the error and counts the
+    // second state. One startup computed stops it at the first
+    for (tuple, totals) in [
+        ("<<0>>", InitTotals::Replayed(2)),
+        ("Zero", InitTotals::SoFar),
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let specs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
+        let read = |name| std::fs::read_to_string(specs.join(name)).expect("a fixture");
+        let spec = read("RuntimeTupleModelKey.tla").replace(
+            "Init == s = <<0>>",
+            &format!("Zero == <<0>>\nInit == s = {tuple}"),
+        );
+        let (tla, cfg) = (
+            dir.path().join("RuntimeTupleModelKey.tla"),
+            dir.path().join("RuntimeTupleModelKey.cfg"),
+        );
+        std::fs::write(&tla, spec).expect("a spec");
+        std::fs::write(&cfg, read("RuntimeTupleModelKey.cfg")).expect("a configuration");
+        match check(&tla, &cfg, &Options::default(), Limits::default()) {
+            Ok(Report {
+                verdict:
+                    Verdict::InvariantError {
+                        invariant,
+                        at: InvariantErrorAt::Initial(found),
+                        ..
+                    },
+                stats,
+                ..
+            }) => {
+                assert_eq!(invariant, "Inv", "{tuple}");
+                assert_eq!(found, totals, "{tuple}");
+                assert_eq!((stats.generated, stats.distinct), (1, 1), "{tuple}");
+            }
+            other => panic!("{tuple}: expected TLC's error, got {other:?}"),
+        }
     }
 }
 
@@ -612,12 +634,14 @@ fn a_function_built_in_full_runs_no_effect() {
 
 #[test]
 fn an_unlisted_set_is_compared_only_as_tlc_compares_it() {
-    // TLC fails to list Nat \ Nat to compare it with {} (exit 75)
-    let m = match run("InfiniteEq") {
-        Err(Stop::MaybeEval(m)) => m,
-        other => panic!("expected InfiniteEq MaybeEval, got {other:?}"),
+    // TLC fails to list Nat \ Nat to compare it with {} (exit 75, 1 state generated, 1 distinct)
+    let r = run("InfiniteEq").expect("TLC's error");
+    let Verdict::InvariantError { invariant, at, .. } = &r.verdict else {
+        panic!("{:?}", r.verdict);
     };
-    assert!(m.contains("which TLC fails to compare or list"), "{m}");
+    assert_eq!(invariant, "Inv");
+    assert_eq!(*at, InvariantErrorAt::Initial(InitTotals::SoFar));
+    assert_eq!((r.stats.generated, r.stats.distinct), (1, 1));
 }
 
 #[test]
@@ -2583,12 +2607,28 @@ Next == UNCHANGED x
             "INIT Init\nNEXT Next\n",
             &Options::default(),
         );
-        if tag != "Nat" {
-            // the error state must show the original expression, not a placeholder
-            assert!(matches!(r, Err(Stop::Unsupported(_))), "FpInf{tag}: {r:?}");
-            continue;
-        }
         let r = r.unwrap_or_else(|e| panic!("FpInf{tag}: {e:?}"));
+        // the error state must show what TLC prints, not a placeholder
+        let shown = match tag {
+            "Fun" => Some(
+                "x = [n \\in Nat |-> <expression line 4, col 28 to line 4, col 28 of \
+                 module FpInfFun>]",
+            ),
+            "Filter" => Some(
+                "x = {n \\in Nat : <expression line 4, col 26 to line 4, col 30 of \
+                 module FpInfFilter> }",
+            ),
+            _ => None,
+        };
+        if let Some(shown) = shown {
+            let Some(InitDiagnostic::Evaluation { context, .. }) = &r.init_diagnostic else {
+                panic!("FpInf{tag}: {:?}", r.init_diagnostic);
+            };
+            let InitialContext::AtState(state) = &**context else {
+                panic!("FpInf{tag}: {context:?}");
+            };
+            assert!(state.text.contains(shown), "{}", state.text);
+        }
         assert!(
             matches!(
                 &r.verdict,
@@ -2740,15 +2780,24 @@ Next == x' = x
 }
 
 #[test]
-fn counterexample_trace_or_print_with_opaque_lazy_value_refuses_placeholder() {
-    // Under VIEW, a state can carry an infinite lazy function or lazy filter. When an
-    // invariant fails on that state, warpspec must stop with Unsupported instead of emitting
-    // `<function>` or `<filter>` placeholders in the counterexample trace
+fn an_infinite_function_or_filter_is_never_shown_as_a_placeholder() {
+    // Under VIEW, a state can carry an infinite function or filter. The trace to a false
+    // invariant shows either as TLC does, where its body is
     let cases = [
-        ("Fun", "[n \\in Nat |-> n]"),
-        ("Filter", "{n \\in Nat : n > 0}"),
+        (
+            "Fun",
+            "[n \\in Nat |-> n]",
+            "f = [n \\in Nat |-> <expression line 4, col 37 to line 4, col 37 of \
+             module LazyTraceFun>]",
+        ),
+        (
+            "Filter",
+            "{n \\in Nat : n > 0}",
+            "f = {n \\in Nat : <expression line 4, col 35 to line 4, col 39 of \
+             module LazyTraceFilter> }",
+        ),
     ];
-    for (tag, val) in cases {
+    for (tag, val, shown) in cases {
         let tla = format!(
             "---- MODULE LazyTrace{tag} ----\nEXTENDS Naturals\nVARIABLES i, f\nInit == i = 0 /\\ f = {val}\nNext == i < 2 /\\ i' = i + 1 /\\ UNCHANGED f\nView == i\nInv == i < 1\n====\n"
         );
@@ -2758,13 +2807,14 @@ fn counterexample_trace_or_print_with_opaque_lazy_value_refuses_placeholder() {
             "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
             &Options::default(),
         );
-        assert!(
-            matches!(res, Err(Stop::Unsupported(_))),
-            "LazyTrace{tag} must refuse placeholder trace, got {res:?}"
-        );
+        let report = res.expect("TLC prints the value");
+        assert!(matches!(&report.verdict, Verdict::Violated { invariant } if invariant == "Inv"));
+        assert_eq!((report.stats.generated, report.stats.distinct), (2, 2));
+        let text = report.trace.expect("a trace").text;
+        assert!(text.contains(shown), "{text}");
 
-        // PrintT of an infinite lazy function or filter must also refuse instead of printing
-        // `<function>` or `<filter>`
+        // PrintT of an infinite lazy function writes its constructor as TLC does. TLC fails to
+        // print such a filter, which must refuse rather than print `<filter>`
         let print_tla = format!(
             "---- MODULE LazyPrint{tag} ----\nEXTENDS Naturals, TLC\nASSUME PrintT({val})\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
         );
@@ -2774,10 +2824,21 @@ fn counterexample_trace_or_print_with_opaque_lazy_value_refuses_placeholder() {
             "INIT Init\nNEXT Next\n",
             &Options::default(),
         );
-        assert!(
-            matches!(print_res, Err(Stop::Unsupported(_))),
-            "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
-        );
+        if tag == "Fun" {
+            let report = print_res.expect("TLC prints the function");
+            assert_eq!(report.verdict, Verdict::Passed);
+            assert_eq!(
+                report.prints.values(),
+                [vec![
+                    "[n \\in Nat |-> <expression line 3, col 30 to line 3, col 30 of module LazyPrintFun>]"
+                ]]
+            );
+        } else {
+            assert!(
+                matches!(print_res, Err(Stop::Unsupported(_))),
+                "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
+            );
+        }
     }
 }
 
@@ -3465,7 +3526,8 @@ Inv ==
         );
     }
 
-    // Comparing an unlisted UNION against another set declines with MaybeEval (like Nat = {})
+    // TLC lists both sets to compare them, and fails on the UNION (exit 75, 1 state generated,
+    // 1 distinct)
     for (name, inv_expr) in [
         ("EqUnionSelf", "(UNION { Int }) = (UNION { Int })"),
         ("EqUnionEmpty", "(UNION { Int }) = {}"),
@@ -3475,17 +3537,22 @@ Inv ==
             "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\n\
              Init == x = 0\nNext == UNCHANGED x\nInv == {inv_expr}\n====\n"
         );
-        let err = run_inline(
+        let r = run_inline(
             name,
             &tla,
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
             1,
         )
-        .expect_err("unlisted UNION set equality must decline with MaybeEval");
+        .unwrap_or_else(|stop| panic!("{name}: {stop:?}"));
+        let Verdict::InvariantError { invariant, at, .. } = &r.verdict else {
+            panic!("{name}: {:?}", r.verdict);
+        };
+        assert_eq!(invariant, "Inv", "{name}");
         assert!(
-            matches!(err, Stop::MaybeEval(_)),
-            "{name}: expected MaybeEval, got {err:?}"
+            matches!(at, warpspec_interp::InvariantErrorAt::Initial(_)),
+            "{name}: {at:?}"
         );
+        assert_eq!((r.stats.generated, r.stats.distinct), (1, 1), "{name}");
     }
 
     // Storing an unlisted UNION in an initial state variable fails fingerprinting and then

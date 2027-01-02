@@ -7,6 +7,7 @@ use warpspec_sema::hir::{Bind, Expr, Lambda, LetDef, LetGroup, LocalSlot, OpId};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::memo::Memo;
+use crate::eval::provenance::Provenance;
 use crate::eval::recursion::Activation;
 use crate::load::{calls_local, op_effectful, reaches_global_effect};
 use crate::value::{Dom, Value};
@@ -37,7 +38,8 @@ impl<'p> Frame<'p> {
 
 /// What a local name is bound to
 pub(crate) enum Binding<'p> {
-    Val(Value),
+    /// A value, with where it was built when a diagnostic pass bound it
+    Val(Value, Option<Rc<Provenance>>),
     /// An argument not yet evaluated, as an action's operator gets one: it may read primed
     /// variables that only later conjuncts assign
     Thunk(&'p Expr, Env<'p>),
@@ -50,6 +52,13 @@ pub(crate) enum Binding<'p> {
     /// A LET definition of the group whose frame holds it, with how the frame was entered,
     /// and the value it keeps for the states it was computed in
     Let(&'p LetDef, LetFrom, Memo<'p>),
+}
+
+impl Binding<'_> {
+    /// A value from anywhere
+    pub(crate) fn value(v: Value) -> Self {
+        Self::Val(v, None)
+    }
 }
 
 /// How a LET's frame was entered, which decides whether TLC keeps the values of its
@@ -115,7 +124,7 @@ fn scope_has_effects(env: &Env<'_>, effectful: &[bool]) -> bool {
                 || scope_has_effects(&Some(frame.clone()), effectful)
         }
         Binding::Op(Closure::Undefined)
-        | Binding::Val(_)
+        | Binding::Val(..)
         | Binding::Thunk(..)
         | Binding::Arg(..) => false,
     })
@@ -166,13 +175,15 @@ pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
     destructure_slots(b, x)
 }
 
-/// Tool's reducible filter and FcnLambdaValue.toFcnRcd read one TupleValue element per name.
+/// Tool's reducible filter and FcnLambdaValue.toFcnRcd read one TupleValue element per name. The
+/// Java exception a value of another shape raises there is none of TLC's own, so the second pass
+/// over Init goes past it as it does a `FingerprintException`
 pub(super) fn enumeration_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
     if !b.tuple {
-        return Ok(vec![Binding::Val(x.clone())]);
+        return Ok(vec![Binding::value(x.clone())]);
     }
     let Value::Seq(xs, Dom::Tuple) = x else {
-        return Err(Fault::eval("Expected a tuple in a tuple bound"));
+        return Err(Fault::eval("Expected a tuple in a tuple bound").sourced());
     };
     let parts = xs.get(..b.n as usize).ok_or_else(|| {
         Fault::eval(format!(
@@ -180,17 +191,18 @@ pub(super) fn enumeration_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> 
             b.n,
             xs.len()
         ))
+        .sourced()
     })?;
-    Ok(parts.iter().cloned().map(Binding::Val).collect())
+    Ok(parts.iter().cloned().map(Binding::value).collect())
 }
 
 pub(super) fn destructure_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
     if !b.tuple {
-        return Ok(vec![Binding::Val(x.clone())]);
+        return Ok(vec![Binding::value(x.clone())]);
     }
     match x {
         Value::Seq(xs, _) if xs.len() == b.n as usize => {
-            Ok(xs.iter().cloned().map(Binding::Val).collect())
+            Ok(xs.iter().cloned().map(Binding::value).collect())
         }
         _ => Err(Fault::eval(format!(
             "Attempted to bind a tuple of {} names to {x}",

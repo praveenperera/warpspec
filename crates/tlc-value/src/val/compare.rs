@@ -24,7 +24,12 @@ pub fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
     if matches!(a, Value::Lazy(l) if matches!(**l, Lazy::Any)) {
         return false;
     }
-    let shared = match (a, b) {
+    shares(a, b) || eq(a, b, budget).unwrap_or(false)
+}
+
+/// Whether `a` is a copy of `b` that shares its parts, rather than an equal value built apart
+pub fn shares(a: &Value, b: &Value) -> bool {
+    match (a, b) {
         (Value::Set(x), Value::Set(y)) | (Value::Seq(x, _), Value::Seq(y, _)) => {
             Items::ptr_eq(x, y)
         }
@@ -32,8 +37,16 @@ pub fn same(a: &Value, b: &Value, budget: Budget<'_>) -> bool {
         (Value::Fun(x, _), Value::Fun(y, _)) => Items::ptr_eq(x, y),
         (Value::Lazy(x), Value::Lazy(y)) => LazySet::ptr_eq(x, y),
         _ => false,
-    };
-    shared || eq(a, b, budget).unwrap_or(false)
+    }
+}
+
+/// Whether a variable holding `now` still holds `kept` as `TLCState.isSubset` finds it. Its
+/// `Objects.equals` calls no `equals` on one same object, so it builds no function there
+pub fn still_holds(now: &Value, kept: &Value, budget: Budget<'_>) -> bool {
+    match (now, kept) {
+        (Value::LazyFun(x), Value::LazyFun(y)) if x == y => true,
+        _ => same(now, kept, budget),
+    }
 }
 
 /// The type TLC gives a model value named like `a_1`: its first letter
@@ -64,10 +77,10 @@ fn non_overridden(a: &Value, b: &Value, budget: Budget<'_>) -> R<Fault> {
 fn comparison_receiver(a: &Value, b: &Value, budget: Budget<'_>) -> R<Option<Value>> {
     let l = match a {
         Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(*id).map(Some),
-        Value::Lazy(l) if !b.is_set() => &**l,
+        Value::Lazy(l) if !b.is_set() => l,
         _ => return Ok(None),
     };
-    match l {
+    match &**l {
         Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
         _ if !matches!(b, Value::Model(_)) => Ok(None),
         Lazy::Any | Lazy::Perms(_) => Ok(None),
@@ -538,7 +551,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Raised<bool> {
         }
         // `UserValue.compareTo` refuses every set that is not one, without listing it
         (a, b) if is_user_value(a) && !is_user_value(b) => raise(non_overridden(a, b, budget)?),
-        _ if cannot_list => raise(unlisted_eq(a, b)),
+        _ if cannot_list => raise(unlisted_eq(a, b, budget)),
         _ => {
             let (x, y) = (a.to_set_enum(budget)?, b.to_set_enum(budget)?);
             // TLC dispatches `a.equals(b)` on `a`, calling `convertAndCache()` only on `a`
@@ -625,9 +638,16 @@ fn same_kind_eq(x: &Lazy, y: &Lazy, budget: Budget<'_>) -> Option<R<bool>> {
 /// Comparing sets one of which is non-enumerable or a difference or union TLC lists to compare:
 /// TLC compares `Nat`, `Int`, `STRING` and `Seq(S)` only with one another, and fails to list
 /// the rest (`Nat = {}`, `Seq({}) = {<<>>}`, `(Nat \ Nat) # {}` and `[{1} -> Nat] = {}` are
-/// TLC's errors), with messages that depend on how TLC built each set
-fn unlisted_eq(a: &Value, b: &Value) -> Fault {
-    Fault::maybe_eval(format!(
-        "comparing the set {a} with {b}, which TLC fails to compare or list"
-    ))
+/// TLC's errors). It lists the left set, then the right, so the first to fail gives the error.
+/// A refusal where listing them here does not fail as TLC's does
+fn unlisted_eq(a: &Value, b: &Value, budget: Budget<'_>) -> Fault {
+    [a, b]
+        .into_iter()
+        .find_map(|set| set.members(budget).err())
+        .filter(Fault::is_tlc_error)
+        .unwrap_or_else(|| {
+            Fault::maybe_eval(format!(
+                "comparing the set {a} with {b}, which TLC fails to compare or list"
+            ))
+        })
 }

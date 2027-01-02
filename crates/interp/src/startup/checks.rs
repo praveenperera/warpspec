@@ -458,7 +458,7 @@ fn quant_instances<'p>(
         sets.push(set);
     }
     let mut out = Vec::new();
-    m.each_binding_keys(binds, &sets, env, &mut Vec::new(), &mut |e, _| {
+    m.each_binding_keys(binds, (&sets, &[]), env, &mut Vec::new(), &mut |e, _| {
         out.push(e.clone());
         Ok(true)
     })?;
@@ -597,7 +597,7 @@ impl<'p> Split<'_, '_, 'p> {
             ExprKind::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
-                    Binding::Val(v) => return held_property(name, v),
+                    Binding::Val(v, _) => return held_property(name, v),
                     Binding::Arg(x, aenv, _) | Binding::Thunk(x, aenv) => {
                         return self.part(name, x, aenv, scope, d);
                     }

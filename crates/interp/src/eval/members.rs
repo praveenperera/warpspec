@@ -1,6 +1,7 @@
 //! The members of a set in TLC's enumeration orders, and the walks that bind them
 
 use warpspec_sema::hir::{Bind, Expr, ExprKind};
+use warpspec_tlc_value::val::ValueSources;
 
 use crate::diagnostic::ValueSource;
 use crate::error::{Fault, R, WalkFault};
@@ -9,6 +10,7 @@ use crate::eval::context::Ctx;
 use crate::eval::effects::Deferral;
 use crate::eval::elements::Elements;
 use crate::eval::env::{Env, bind_slots, enumeration_slots, push};
+use crate::eval::provenance::{Provenance, Shown};
 use crate::eval::state_memo::{MemoKey, StateMemo};
 use crate::value::{self, Atom, Dom, Items, Lazy, LazySet, Origin, Value};
 
@@ -128,6 +130,8 @@ pub(super) enum Bound<'p> {
     Walked(Items<Value>),
     Set {
         set: Value,
+        /// Where a diagnostic pass says the set came from
+        from: Provenance,
         /// Where to keep the members once listed
         keep: Option<(&'p StateMemo, MemoKey)>,
     },
@@ -384,8 +388,13 @@ impl Members {
         allow_unsorted: bool,
         machine: Option<&Machine<'_>>,
     ) -> Walked<Self> {
+        // `elements()` catches what making its enumerator raises
+        let unlistable = |why: String| match set {
+            Value::Lazy(l) => l.caught(Fault::eval(why), budget),
+            _ => Fault::eval(why),
+        };
         if !value::walkable(s) {
-            return Err(Fault::Sourced(format!(
+            return Err(unlistable(format!(
                 "Attempted to enumerate the non-enumerable set {set}"
             ))
             .into());
@@ -403,9 +412,12 @@ impl Members {
             budget.tick()?;
             let m = ms.get(i, budget)?;
             if !value::walkable(&m) {
-                return Err(Fault::Sourced(format!(
-                    "Attempted to enumerate {set}, but member {m} is non-enumerable"
-                ))
+                let why = format!("Attempted to enumerate {set}, but member {m} is non-enumerable");
+                // the enumerator opens the first member as it is made, and any other as it steps
+                return Err(match i {
+                    0 => unlistable(why),
+                    _ => Fault::eval(why),
+                }
                 .into());
             }
             let mm = Self::walk_in(&m, budget, false, machine)?;
@@ -721,8 +733,10 @@ impl<'p> Machine<'p> {
                 Err(key) => key.map(|key| (memo, key)),
             },
         };
-        let set = self.eval(set, env, cx)?;
-        Ok(Bound::Set { set, keep })
+        let (v, from) = (self.eval(set, env, cx)?, self.provenance(set, env, cx));
+        // every bound is listed before the body runs
+        self.sets_sorted(&[(set, &v)], env, cx);
+        Ok(Bound::Set { set: v, from, keep })
     }
 
     /// The memo of the definition `set` names, where a use gives what its body does in the
@@ -739,19 +753,45 @@ impl<'p> Machine<'p> {
         self.definition_env(*id, env).is_none().then_some(memo)
     }
 
+    /// Notes that listing the bound `set` raised `fault`. A set lists its own members, so its
+    /// failure is raised through it and through the part of it that failed, where `from` says
+    /// that came from. `Tool` refuses any value it cannot list itself, in a message that prints
+    /// the value where `printed` says where that came from
+    pub(super) fn listing_refused(
+        &self,
+        set: &Value,
+        from: impl FnOnce() -> Provenance,
+        printed: Option<Provenance>,
+        fault: &Fault,
+    ) {
+        if value::walkable(set) {
+            let source = match self.value_sources() {
+                ValueSources::Inherited if self.in_diagnostic() => {
+                    self.listing_source(set, &from())
+                }
+                _ => self.source_of(set),
+            };
+            return self.raised_on(source, &[], fault);
+        }
+        let printed: Vec<_> = (printed.into_iter())
+            .map(|from| Shown::new(set, from))
+            .collect();
+        self.raised_on(ValueSource::Unsourced, &printed, fault);
+    }
+
     /// The members of `bound` in the order a quantifier walks them
     pub(super) fn open(&self, bound: Bound<'p>) -> R<Members> {
-        let (set, keep) = match bound {
+        let (set, from, keep) = match bound {
             Bound::Walked(members) => return Ok(Members::Listed(members)),
-            Bound::Set { set, keep } => (set, keep),
+            Bound::Set { set, from, keep } => (set, from, keep),
         };
-        // a set lists its own members, `elements()`, so its failure is raised through it
         let members = match self.listed_on_demand(&set) {
             Ok(Some(members)) => return Ok(members),
             Ok(None) => Members::normalized(&set, self.budget()),
             Err(f) => Err(f),
         };
-        let members = members.inspect_err(|f| self.raised_on(self.source_of(&set), &[], f))?;
+        let members = members
+            .inspect_err(|f| self.listing_refused(&set, || from.clone(), Some(from.clone()), f))?;
         if let (Some((memo, key)), Members::Listed(xs)) = (keep, &members) {
             memo.keep_walk(key, xs);
         }
@@ -761,25 +801,33 @@ impl<'p> Machine<'p> {
     /// Calls `f` with the environment of each binding of `binds` to members of `sets` until it
     /// returns false, in the order of TLC's `ContextEnumerator`, which varies the first bound
     /// fastest and walks each set normalized, so a quantifier over two bounds meets an error
-    /// or a witness when TLC does
+    /// or a witness when TLC does. `from` gives where the sets came from in a diagnostic pass
     pub(crate) fn each_binding(
         &self,
         binds: &'p [Bind],
-        sets: &[Value],
+        (sets, from): (&[Value], &[Provenance]),
         env: &Env<'p>,
         f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
     ) -> R<bool> {
-        let dims = (sets.iter().cloned())
-            .map(|set| self.open(Bound::Set { set, keep: None }))
+        let bound = |(at, set): (usize, &Value)| {
+            let from = from.get(at).cloned().unwrap_or(Provenance::UNKNOWN);
+            self.open(Bound::Set {
+                set: set.clone(),
+                from,
+                keep: None,
+            })
+        };
+        let dims = (sets.iter().enumerate())
+            .map(bound)
             .collect::<R<Vec<_>>>()?;
-        self.each_member_binding(binds, &dims, env, f)
+        self.each_member_binding(binds, (&dims, from), env, f)
     }
 
     /// [`Machine::each_binding`] over opened bounds
     pub(super) fn each_member_binding(
         &self,
         binds: &'p [Bind],
-        dims: &[Members],
+        (dims, from): (&[Members], &[Provenance]),
         env: &Env<'p>,
         f: &mut dyn FnMut(&Env<'p>) -> R<bool>,
     ) -> R<bool> {
@@ -791,9 +839,12 @@ impl<'p> Machine<'p> {
         loop {
             budget.tick()?;
             let mut inner = env.clone();
-            for ((b, d), &i) in binds.iter().zip(dims).zip(&at) {
+            for (at, ((b, d), &i)) in binds.iter().zip(dims).zip(&at).enumerate() {
                 let x = d.get(i, budget)?;
-                inner = push(&inner, bind_slots(b, &x)?);
+                // `ContextEnumerator` refuses a member of another shape itself
+                let slots = bind_slots(b, &x).inspect_err(|f| self.raised_here(f))?;
+                let slots = self.placed(slots, (b, &x), from.get(at));
+                inner = push(&inner, slots);
             }
             if !f(&inner)? {
                 return Ok(false);
@@ -816,11 +867,11 @@ impl<'p> Machine<'p> {
 
     /// Calls `f` with the environment and keys of each binding of `binds` to members of
     /// `sets`, the first bound slowest, as a function's domain is ordered, until it returns
-    /// false
+    /// false. `from` gives where the sets came from in a diagnostic pass
     pub(crate) fn each_binding_keys(
         &self,
         binds: &'p [Bind],
-        sets: &[Value],
+        (sets, from): (&[Value], &[Provenance]),
         env: &Env<'p>,
         keys: &mut Vec<Value>,
         f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
@@ -829,18 +880,20 @@ impl<'p> Machine<'p> {
         // Even a domain past an empty one must sort, and must sort only once
         let domains = sets
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(at, s)| {
+                let of_set = || from.get(at).cloned().unwrap_or(Provenance::UNKNOWN);
                 Members::normalized(s, self.budget())
-                    .inspect_err(|f| self.raised_on(self.source_of(s), &[], f))
+                    .inspect_err(|f| self.listing_refused(s, of_set, None, f))
             })
             .collect::<R<Vec<_>>>()?;
-        self.each_domain_key(binds, &domains, env, keys, f)
+        self.each_domain_key(binds, (&domains, from), env, keys, f)
     }
 
     fn each_domain_key(
         &self,
         binds: &'p [Bind],
-        domains: &[Members],
+        (domains, from): (&[Members], &[Provenance]),
         env: &Env<'p>,
         keys: &mut Vec<Value>,
         f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
@@ -853,9 +906,11 @@ impl<'p> Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(env, enumeration_slots(b, &x)?);
+            let slots = self.placed(enumeration_slots(b, &x)?, (b, &x), from.first());
+            let env2 = push(env, slots);
             keys.push(x);
-            let more = self.each_domain_key(rest, &domains[1..], &env2, keys, f)?;
+            let left = (&domains[1..], from.get(1..).unwrap_or_default());
+            let more = self.each_domain_key(rest, left, &env2, keys, f)?;
             keys.pop();
             if !more {
                 return Ok(false);

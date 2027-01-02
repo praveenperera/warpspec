@@ -6,7 +6,10 @@
 use std::path::Path;
 
 use warpspec_abi::check_order::KeepCallStack;
-use warpspec_interp::{ContinueKind, Limits, Options, Report, Stop, Verdict, check};
+use warpspec_interp::{
+    ContinueKind, FinalReport, Limits, Options, Recorded, Report, RunConfig, StartupOutcome, Stop,
+    Verdict, check, startup,
+};
 
 const TABLE: &str = include_str!("support/stored_functions.txt");
 const CONTINUED: &str = include_str!("support/stored_functions_continued.txt");
@@ -140,7 +143,7 @@ fn an_action_walks_a_function_exactly_where_tlc_holds_it_unbuilt() {
         .filter(|line| !line.starts_with('#'))
         .map(Row::parse)
         .collect();
-    assert_eq!(rows.len(), 103);
+    assert_eq!(rows.len(), 118);
     let mut wrong = Vec::new();
     for row in &rows {
         for (body, answers) in [TWO_PATHS, FAILING].into_iter().zip(row.answers) {
@@ -170,7 +173,7 @@ enum End {
 
 impl End {
     fn of(verdict: &Verdict) -> Self {
-        let kinds = match verdict {
+        let mut kinds = match verdict {
             Verdict::Passed => return Self::Complete,
             Verdict::NextError {
                 keep_call_stack, ..
@@ -179,7 +182,7 @@ impl End {
             Verdict::Continued(failures) => failures.iter().map(|failure| &failure.kind),
             other => panic!("no spec here ends with {other:?}"),
         };
-        match kinds.last().expect("a failure") {
+        match kinds.next_back().expect("a failure") {
             ContinueKind::Invariant(_) => Self::Complete,
             ContinueKind::NextError {
                 keep_call_stack, ..
@@ -197,6 +200,26 @@ impl End {
             other => panic!("no spec here leaves the stack {other:?}"),
         }
     }
+}
+
+/// The whole run as the CLI makes it, with the finalizers that print each violation
+fn finalized(spec: &Path, config: &Path, options: &Options) -> Result<FinalReport, Stop> {
+    startup(
+        spec,
+        config,
+        RunConfig {
+            grant: Recorded::default(),
+            limits: Limits::default(),
+            options: options.clone(),
+        },
+        |outcome| match outcome {
+            StartupOutcome::Ready(run) => {
+                let (searched, exit) = run.search()?;
+                searched.finish(exit)
+            }
+            StartupOutcome::Settled(s) => panic!("startup settled the check: {:?}", s.verdict),
+        },
+    )
 }
 
 #[test]
@@ -239,8 +262,9 @@ fn a_printed_violation_builds_the_functions_tlc_reads() {
                 "quiet" => (End::Quiet, counts(want)),
                 other => panic!("{name} ends {other}"),
             };
-            let report = check(&spec, &config, &options, Limits::default())
-                .unwrap_or_else(|stop| panic!("{name} {body}: {stop:?}"));
+            let report = finalized(&spec, &config, &options)
+                .unwrap_or_else(|stop| panic!("{name} {body}: {stop:?}"))
+                .report;
             let found = (End::of(&report.verdict), counted(&report));
             if found != want {
                 wrong.push(format!("{name} {body}: {found:?}, TLC {want:?}"));

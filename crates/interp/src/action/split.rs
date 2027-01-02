@@ -445,7 +445,7 @@ impl<'p> ActionHost<'p> for Host<'_, 'p> {
                 &c.env.eval,
                 args.iter()
                     .map(|a| match a {
-                        Arg::Val(v) => Binding::Val(v.clone()),
+                        Arg::Val(v) => Binding::value(v.clone()),
                         Arg::Op(c) => Binding::Op(c.clone()),
                     })
                     .collect(),

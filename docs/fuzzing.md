@@ -223,6 +223,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `pruned-action` | A `[][A]_x` property returns false, fails an `Assert` or divides by zero on a step that `CONSTRAINT` or `ACTION_CONSTRAINT` prunes. Constraints can also keep, discard or inspect a lazy intersection, difference or product |
 | `filter-fault` | Nested filters over listed pairs or lazy products, forced by membership, set operations, `SelectSeq` or `SortSeq`. A predicate can fail on a member other than the one queried |
 | `model-or-set` | A value that is a model value in some states and a set in others, under `\cup`, `\cap`, `\` and `UNION`. An invariant, a guard or an update tests the result by `=`, `#`, `\in` or `\subseteq` |
+| `value-source` | An error checking the first of several initial states, raised by applying, updating, comparing or testing a tuple at a model value or against a string. `Init` builds the tuple, reads it from a constant or gets it from a module, which decides how many initial states TLC counts. One case in four holds a state TLC cannot sort, fingerprint or print, such as a set of a number and a string, a recursive function with a failing entry or a function over `Nat`, or compares a constant set TLC cannot list |
 
 For `community-io` and `statement-cache`, each run starts with a separate copy of the spec and cfg. The comparison includes the names and bytes of the files the templates write.
 
@@ -289,7 +290,7 @@ The four backend checks are `bfs,jit,interp,cold-auto`. Each family has these de
 | `init-order` | Four backend checks plus `threads` |
 | `pruned-action` | Four backend checks plus `threads,compact,spill` |
 | `stored-function` | Four backend checks plus `compact,spill,continue,continue-tlc,simulate,dfid` |
-| `stored-guard` | Four backend checks plus `threads-interp` |
+| `stored-guard`, `value-source` | Four backend checks plus `threads-interp` |
 | `random` | Four backend checks plus `default-ints,threads,compact,spill,continue,dfid` |
 | All others, including `bitwise`, `bag-queries`, `filter-fault` and `model-or-set` | Four backend checks plus `threads,compact,spill,continue,dfid` |
 

@@ -114,3 +114,79 @@ Inv == {invariant}
         }
     }
 }
+
+/// What TLC says of an initial state it cannot sort, permute or fingerprint
+#[derive(Clone, Copy)]
+enum Unsettled {
+    /// Exit 75, with the initial states it generated
+    After(u64),
+    /// Exit 255 and no counts, as printing the state fails too
+    Unprintable,
+}
+
+/// Before TLC keeps a state it sorts every variable, one the VIEW leaves out too, and then
+/// permutes and fingerprints it. The error that stops it counts the later initial states where
+/// it leaves a value the second pass built, and an entry of a function built before the pass
+/// is none
+#[test]
+fn an_initial_state_tlc_cannot_fingerprint_stops_as_tlc_does() {
+    const OMITTED: &str = "VIEW X\n";
+    const SYMMETRY: &str = "SYMMETRY Perms\n";
+    for (f, setting, want) in [
+        ("R", "", Unsettled::After(1)),
+        ("<<R>>", "", Unsettled::After(2)),
+        ("<<R>>", SYMMETRY, Unsettled::After(2)),
+        ("<<B>>", "", Unsettled::After(2)),
+        ("<<B>>", SYMMETRY, Unsettled::After(1)),
+        (r"[i \in Nat |-> 1]", "", Unsettled::After(1)),
+        (
+            r#"[N EXCEPT ![1] = {1, "a"}]"#,
+            OMITTED,
+            Unsettled::After(2),
+        ),
+        (r#"{1, "a"}"#, OMITTED, Unsettled::Unprintable),
+        (r#"SUBSET {1, "a"}"#, "", Unsettled::Unprintable),
+    ] {
+        let tla = format!(
+            r#"---- MODULE M ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLES f, x
+Perms == Permutations({{p1, p2}})
+X == x
+R[i \in 0..2] == IF i = 0 THEN 1 \div 0 ELSE R[i - 1]
+B[i \in 0..2] == IF i = 0 THEN {{1, "a"}} ELSE B[i - 1]
+N[i \in 0..2] == IF i = 0 THEN p1 ELSE N[i - 1]
+Init == x \in 0..1 /\ f = {f}
+Next == x < 3 /\ x' = x + 1 /\ UNCHANGED f
+====
+"#
+        );
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANTS p1 = p1 p2 = p2\n{setting}"
+        );
+        for (run, code, report) in check_every_run(&tla, &cfg, &[], &[]) {
+            let at = format!("{f} under {setting:?} on {run:?}");
+            let declines = match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => false,
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => code == Some(1),
+            };
+            if declines {
+                assert_report(&at, code, report, &Tlc::Unsupported);
+                continue;
+            }
+            match want {
+                Unsettled::After(generated) => {
+                    assert_eq!(code, Some(75), "{at}: {report}");
+                    let totals = stop_totals(&report);
+                    assert_eq!(totals["generated"], generated, "{at}: {report}");
+                    assert_eq!(totals["distinct"], 0, "{at}: {report}");
+                }
+                Unsettled::Unprintable => {
+                    assert_eq!(code, Some(255), "{at}: {report}");
+                    assert!(report["violation"].is_null(), "{at}: {report}");
+                }
+            }
+        }
+    }
+}

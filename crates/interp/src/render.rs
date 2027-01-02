@@ -8,7 +8,7 @@ use crate::check::Trace;
 use crate::error::{Fault, R};
 use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow};
 use crate::load::Program;
-use crate::value::{Atom, Budget, Lazy, Value, lazy_len};
+use crate::value::{Atom, Budget, Lazy, LazySet, Value, lazy_len};
 
 /// A state as TLC prints it in a trace, and as the runner's JSON gives it
 #[derive(Clone, Debug, PartialEq)]
@@ -59,8 +59,8 @@ pub(crate) fn check_width(prog: &Program, width: usize) -> R<()> {
 
 /// Whether `l` is a set of functions, records or tuples past `-maxSetSize`, which TLC fails to
 /// list
-pub(crate) fn unlisted(prog: &Program, l: &Lazy) -> bool {
-    matches!(l, Lazy::Product(_) | Lazy::FunSet(..) | Lazy::RecSet(_))
+pub(crate) fn unlisted(prog: &Program, l: &LazySet) -> bool {
+    matches!(**l, Lazy::Product(_) | Lazy::FunSet(..) | Lazy::RecSet(_))
         && !matches!(
             lazy_len(l, Budget::outside_eval(prog.integers)),
             Ok(Some(n)) if n <= value_vec_limit(prog.max_set_size)
@@ -185,15 +185,16 @@ pub(crate) fn show_record(
     })
 }
 
-/// `v` as TLC prints it and as JSON. TLC writes a function with a failing entry as its
-/// constructor, which is all either form can give of the value holding it
+/// `v` as TLC prints it and as JSON. TLC writes a function with a failing entry, and a filter it
+/// cannot list, as its constructor, which is all either form can give of the value holding it
 fn shown_variable(prog: &Program, b: Budget<'_>, v: &Value) -> R<(String, Json)> {
+    let written = || {
+        let text = v.with_print_copy(b, |copy, b| copy.argument_text(b))?;
+        Ok((text.clone(), Json::String(text)))
+    };
     let graph = match v.graph_copy(b) {
         Ok(graph) => graph,
-        Err(f) if f.is_tlc_error() && !prog.replay_trace => {
-            let text = v.with_print_copy(b, |copy, b| copy.argument_text(b))?;
-            return Ok((text.clone(), Json::String(text)));
-        }
+        Err(f) if f.is_tlc_error() && !prog.replay_trace => return written(),
         Err(f) => {
             return Err(Fault::unsupported(format!(
                 "printing a stored function whose conversion fails: {f}"
@@ -201,9 +202,12 @@ fn shown_variable(prog: &Program, b: Budget<'_>, v: &Value) -> R<(String, Json)>
         }
     };
     if graph.has_opaque_lazy() {
-        return Err(Fault::unsupported(
-            "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
-        ));
+        if prog.replay_trace {
+            return Err(Fault::unsupported(
+                "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+            ));
+        }
+        return written();
     }
     if prog.replay_trace {
         crate::value::check_replay_text(&graph)?;

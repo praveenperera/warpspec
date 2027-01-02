@@ -3258,10 +3258,14 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         // stack keeps the second disjunct's expressions
         (r"x = <<1>> \/ x = <<2>>", "x[2] = 1", "2102:1", "2147:1", 2),
         (r"x \in {<<1>>, <<2>>}", "x[2] = 1", "2102:1", "2147:1", 2),
+        // it stops at a tuple computed at startup, which holds no source
+        (r"x \in S", "x[2] = 1", "2102:1", "2103:1", 1),
     ] {
         let spec = fixture(
             dir.path(),
-            &format!("VARIABLE x\nInit == {init}\nNext == x' = x\nInv == {inv}"),
+            &format!(
+                "VARIABLE x\nS == {{<<1>>, <<2>>}}\nInit == {init}\nNext == x' = x\nInv == {inv}"
+            ),
             "INIT Init NEXT Next INVARIANT Inv",
         );
         let (tool, plain) = diagnostic(&spec, 75, first);
@@ -3300,30 +3304,6 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
                 }
             }
         }
-    }
-    // a failure on a value whose source the interpreter cannot place stops every backend
-    let spec = fixture(
-        dir.path(),
-        "VARIABLE x\nS == {<<1>>, <<2>>}\nInit == x \\in S\nNext == x' = x\nInv == x[2] = 1",
-        "INIT Init NEXT Next INVARIANT Inv",
-    );
-    for backend in ["interp", "auto", "jit", "rustc"] {
-        let out = command()
-            .env("WARPSPEC_CPU_BACKEND", backend)
-            .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
-            .output()
-            .unwrap();
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
-        assert_eq!(
-            events(&text)
-                .into_iter()
-                .filter(|id| id.ends_with(":1"))
-                .collect::<Vec<_>>(),
-            ["1000:1"],
-            "{backend}: {text}"
-        );
-        assert!(!text.contains("states generated"), "{backend}: {text}");
     }
 }
 
@@ -3589,8 +3569,8 @@ fn an_initial_view_failure_is_traced_as_tlc_fingerprints_the_state() {
 }
 
 /// Whether TLC's second pass counts the initial states after a VIEW's failure depends on
-/// whether the pass built the value the failure is on, so a VIEW that reads one either names
-/// its source or stops without an answer
+/// whether the pass built the value the failure is on, so a VIEW that reads one names
+/// its source
 #[test]
 fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
     let dir = tempfile::tempdir().unwrap();
@@ -3618,25 +3598,22 @@ fn an_initial_view_failure_counts_the_states_after_it_by_its_source() {
         (body("<<1>>", "x.foo"), cfg, "2103:1", 1),
         (body("<<1>>", "UNION {x}"), cfg, "2103:1", 1),
         (body("<<1>>", "1 = y"), cfg, "2103:1", 1),
+        // sorting asks the later member, so only the second set asks the tuple Init built
+        (body("<<1>>", "{y, 1}"), cfg, "2103:1", 1),
+        (body("<<1>>", "{1, y}"), cfg, "2147:1", 2),
+        // a register keeps the source of the value Init wrote
+        (
+            body(r"0 /\ TLCSet(1, <<1>>)", "TLCGet(1)[2]"),
+            cfg,
+            "2147:1",
+            2,
+        ),
         // the first state is its own least permutation, and TLC makes a new one of the second
         (symmetric("a", "b"), symmetry, "2147:1", 2),
         (symmetric("b", "a"), symmetry, "2103:1", 1),
     ] {
         let spec = fixture(dir.path(), &body, cfg);
         placed_failure(&spec, stack, (generated, 0, 0));
-    }
-    for body in [
-        body("<<1>>", "{y, 1}"),
-        // a register keeps the source of the value Init wrote
-        body(r"0 /\ TLCSet(1, <<1>>)", "TLCGet(1)[2]"),
-    ] {
-        let spec = fixture(dir.path(), &body, cfg);
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{body}: {report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{body}: {report}");
-        for field in ["stats", "verdict", "trace", "violation"] {
-            assert!(report[field].is_null(), "{body}: {report}");
-        }
     }
 }
 

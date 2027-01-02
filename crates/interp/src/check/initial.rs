@@ -496,6 +496,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         r
     }
 
+    /// The error TLC raises printing initial state `t` after `fault` stopped its checks, which
+    /// ends the run
+    pub(super) fn unprintable(&self, t: &List<Value>, fault: &Fault) -> R<Option<Fault>> {
+        if CheckRaised::of(fault).is_none() {
+            return Ok(None);
+        }
+        for v in t.iter() {
+            if let Some(raised) = value::unprintable(v, self.m.budget())? {
+                return Ok(Some(raised));
+            }
+        }
+        Ok(None)
+    }
+
     fn initial_inner(
         &mut self,
         t: List<Value>,
@@ -509,33 +523,19 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let constrained =
             m.fast_tool(|| m.state_constraints_hold(St::Full(&t), 1, &Known::NONE, self.checks));
         let kept = match constrained {
-            Ok(true) => {
-                for v in t.iter() {
-                    if let Some(err) = value::unprintable_initial(v, self.m.budget()) {
+            Ok(true) => match self.m.fast_tool(|| self.derived_key(State::Built(&t), 1)) {
+                Ok(d) => Some(d),
+                Err(f) => {
+                    if let Some(err) = self.unprintable(&t, &f)? {
                         return Ok(Initial::Unprintable(err.to_string()));
                     }
-                }
-                match self.m.fast_tool(|| self.derived_key(State::Built(&t), 1)) {
-                    Ok(d) => Some(d),
-                    Err(f)
-                        if CheckRaised::of(&f).is_some()
-                            && t.iter().any(value::holds_unlisted_union) =>
-                    {
-                        return Ok(Initial::Unprintable(f.to_string()));
+                    if self.prog.plan.view.is_some() {
+                        self.evidence
+                            .failed_view(self.m.budget(), State::Built(&t), None, &f)?;
                     }
-                    Err(f) => {
-                        if self.prog.plan.view.is_some() {
-                            self.evidence.failed_view(
-                                self.m.budget(),
-                                State::Built(&t),
-                                None,
-                                &f,
-                            )?;
-                        }
-                        return Err(f);
-                    }
+                    return Err(f);
                 }
-            }
+            },
             Ok(false) => None,
             Err(error) => {
                 let (index, why, raised) = match error {

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot};
 use warpspec_value::error::TlcException;
 
-use crate::diagnostic::ValueSource;
+use crate::diagnostic::{Maker, ValueSource};
 use crate::error::{Fault, R, TlcError, WalkFault};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
@@ -13,6 +13,7 @@ use crate::eval::effects::Deferral;
 use crate::eval::env::{Binding, Env, bind_slots, enumeration_slots, push};
 use crate::eval::members::{Members, Walked};
 use crate::eval::op_cache::Fold;
+use crate::eval::provenance::{Provenance, Shown};
 use crate::eval::startup::Folding;
 use crate::eval::state_memo::{MemoScope, StateResult};
 use crate::formats;
@@ -30,34 +31,60 @@ pub(crate) struct LazyFilterEntry<'p> {
     /// Whether an operation listed the filter. TLC may hold the listing in its place from then
     /// on, so the predicate can have no more effects
     pub listed: Cell<bool>,
+    /// The tool that made the filter, and with it the set it filters
+    pub maker: Maker,
 }
 
 impl<'p> LazyFilterEntry<'p> {
-    /// Both membership and enumeration use the predicate's captured control
-    pub(super) fn test(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
-        let env = push(&self.env, m.converted_slots(self.bind, x)?);
+    /// Both membership and enumeration use the predicate's captured control. `built` tells where
+    /// `x` was built, in a diagnostic pass
+    pub(super) fn test(&self, m: &Machine<'p>, x: &Value, built: Option<&Provenance>) -> R<bool> {
+        let slots = m.placed_at(m.converted_slots(self.bind, x)?, self.bind, built);
+        let env = push(&self.env, slots);
         let _deferred = (self.listed.get()).then(|| m.defer(Deferral::FilterPredicate));
-        m.bool(self.body, &env, &self.ctx.as_ctx())
+        m.as_made(self.maker, || m.bool(self.body, &env, &self.ctx.as_ctx()))
     }
 
     /// Whether the filter's set is one `SetPredValue$Enumerator` opens, which raises otherwise
-    pub(super) fn enumerable(&self) -> R<()> {
+    pub(super) fn enumerable(&self, m: &Machine<'p>) -> R<()> {
         if value::walkable(&self.set) {
             return Ok(());
         }
-        Err(Fault::eval(format!(
+        let fault = Fault::eval(format!(
             "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
             self.set
-        )))
+        ));
+        if m.in_diagnostic() {
+            let shown = Shown::new(&self.set, self.from(m));
+            m.raised_on(ValueSource::Unsourced, &[shown], &fault);
+        }
+        Err(fault)
+    }
+
+    /// Where a diagnostic pass says the set filtered came from
+    fn from(&self, m: &Machine<'p>) -> Provenance {
+        match self.maker {
+            Maker::CallStack | Maker::Plain => m.as_made(self.maker, || {
+                m.provenance(&self.bind.set, &self.env, &self.ctx.as_ctx())
+            }),
+            Maker::Search => Provenance::UNSOURCED,
+        }
     }
 
     /// `SetPredValue.member`, which tests `x \in S` and then `P(x)`
-    pub(super) fn member(&self, m: &Machine<'p>, x: &Value) -> R<bool> {
-        m.member_in(x, &self.set, ValueSource::Unknown)
-            .and_then(|inside| Ok(inside && self.test(m, x)?))
+    pub(super) fn member(&self, m: &Machine<'p>, x: &Value, built: Option<&Provenance>) -> R<bool> {
+        let sides = || {
+            let of_x = built.cloned().unwrap_or(Provenance::UNKNOWN);
+            [of_x, self.from(m)]
+        };
+        m.member_sides(x, &self.set, &sides)
+            .and_then(|inside| Ok(inside && self.test(m, x, built)?))
             .map_err(|fault| match undecided(&fault) {
                 true => m.undecided_member(x, &self.set, self.body),
-                false => fault,
+                false => {
+                    m.escapes_filter(&fault);
+                    fault
+                }
             })
     }
 }
@@ -93,6 +120,7 @@ impl<'p> FilterSite<'_, 'p> {
             env: self.env.clone(),
             ctx: SnapCtx::from_ctx(self.cx),
             listed: Cell::new(false),
+            maker: m.maker(),
         })
     }
 
@@ -119,7 +147,8 @@ impl<'p> FilterSite<'_, 'p> {
         // TLC keeps these predicates unevaluated until a later operation needs
         // their members. In particular, a discarded successor does not run them.
         if !reducible
-            && (matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
+            && (!set.is_set()
+                || matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
                 || expr_has_effects(self.body))
         {
             return self.keep_lazy(m, set);
@@ -259,6 +288,7 @@ impl<'p> FilterSite<'_, 'p> {
         out: &mut Vec<Value>,
     ) -> R<()> {
         let budget = m.budget();
+        let from = m.bound_provenance(std::slice::from_ref(self.bind), self.env, self.cx);
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
@@ -269,6 +299,7 @@ impl<'p> FilterSite<'_, 'p> {
             } else {
                 m.converted_slots(self.bind, &x)?
             };
+            let slots = m.placed(slots, (self.bind, &x), from.first());
             let env2 = push(self.env, slots);
             if m.bool(self.body, &env2, self.cx)? {
                 budget.push(out, x)?;
@@ -352,7 +383,7 @@ impl<'p> FilterSite<'_, 'p> {
     ) -> R<Option<Vec<Value>>> {
         let budget = m.budget();
         // Dummy frame for `E` (unreferenced by `P`), so `P`'s local slots resolve directly.
-        let e_env = push(self.env, vec![Binding::Val(Value::FALSE)]);
+        let e_env = push(self.env, vec![Binding::value(Value::FALSE)]);
         let _deferred = m.defer(Deferral::FilterPredicate);
         let mut good = Vec::new();
         for i in 0..base.len() {
@@ -389,7 +420,7 @@ impl<'p> FilterSite<'_, 'p> {
     pub(super) fn member(
         &self,
         m: &Machine<'p>,
-        x: &Value,
+        (x, built): (&Value, Option<&Provenance>),
         in_base: R<bool>,
         base: impl FnOnce() -> R<Value>,
     ) -> R<bool> {
@@ -397,12 +428,14 @@ impl<'p> FilterSite<'_, 'p> {
             if !inside {
                 return Ok(false);
             }
-            let env = push(self.env, m.converted_slots(self.bind, x)?);
+            let slots = m.placed_at(m.converted_slots(self.bind, x)?, self.bind, built);
+            let env = push(self.env, slots);
             let _deferred = m.defer(Deferral::FilterPredicate);
             m.bool(self.body, &env, self.cx)
         });
         holds.map_err(|fault| {
             if !undecided(&fault) {
+                m.escapes_filter(&fault);
                 return fault;
             }
             match base() {
@@ -434,7 +467,7 @@ impl<'p> Machine<'p> {
             message.push(' ');
             message.push_str(&at.location());
         }
-        self.replaces_caught(&[x, set], message)
+        self.replaces_caught(&[x, set].map(Shown::unplaced), message)
     }
 
     /// Whether every UNION reached through binary unions is built for this walk
@@ -575,13 +608,13 @@ impl<'p> Machine<'p> {
         let _g = self.enter()?;
         let entry = self.lazy_filter(id);
         let budget = self.budget();
-        entry.enumerable()?;
+        entry.enumerable(self)?;
         let members = Members::walk_in(&entry.set, budget, false, Some(self))?;
         let mut out = Vec::new();
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            if entry.test(self, &x)? {
+            if entry.test(self, &x, None)? {
                 budget.push(&mut out, x)?;
                 if into_vector {
                     budget.check_set_size(out.len() as u64)?;

@@ -347,7 +347,7 @@ CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversaria
 `lazy-function`, `stored-function`, `stored-guard`, `made-strings`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`,
 `runtime-class-set`, `continued-deadlock`, `community-io`, `statement-cache`, `mixed-failures`,
 `simulation-order`, `set-quantifier`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
-`filter-fault`, and `community` for sequence folds and nested SVG traces using
+`filter-fault`, `model-or-set`, `value-source`, and `community` for sequence folds and nested SVG traces using
 `CommunityModules-deps.jar`). The checks compare the interpreter, cold
 default, Cranelift and rustc searches, continuation, DFID and seeded walks with pinned TLC.
 The thread checks (`threads*`) and storage checks (`compact`, `spill`) also compare directly
@@ -587,7 +587,7 @@ for family in random override module-overrides symmetry hostile-text multiplicit
   lazy-function stored-function stored-guard made-strings infinite-compare subseq temporal tlcget-key \
   runtime-class-set continued-deadlock community-io statement-cache mixed-failures \
   simulation-order set-quantifier bitwise bag-queries query-overflow init-order pruned-action filter-fault \
-  model-or-set
+  model-or-set value-source
 do
   cargo xtask release-evidence "$inputs/fuzz" --run "$family"
 done

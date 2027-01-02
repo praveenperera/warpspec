@@ -194,6 +194,67 @@ fn a_recursive_function_reads_the_parameters_of_its_instance() {
     model("fails", raised).ends(End::Assert, 2, 2);
 }
 
+/// TLC evaluates the entries of a function it keeps unbuilt where an operation applies or
+/// builds it, so what they print comes out there, once for each time
+#[test]
+fn a_function_kept_unbuilt_prints_its_entries_where_tlc_builds_it() {
+    let model = |name: &str, step: &str| {
+        Model::new(
+            name,
+            "Integers, TLC",
+            &format!(
+                "VARIABLES x, y\n\
+                 f[i \\in 0..2] == IF PrintT(i) /\\ i = 0 THEN 4 ELSE f[i - 1] + 1\n\
+                 L(a) == LET r[i \\in 0..2] == IF PrintT(i) /\\ i = 0 THEN a ELSE r[i - 1] + 1 IN r\n\
+                 g == [i \\in 0..2 |-> IF PrintT(i) THEN i + x + 4 ELSE 0]\n\
+                 Use(h) == PrintT(h[2]) /\\ PrintT(h) /\\ h = h\n\
+                 Same(h) == h[2] = 6 /\\ h = h\n\
+                 Twice(h) == Same(h) /\\ h = h /\\ h[2] = 6\n\
+                 Init == x = 0 /\\ y = 0\n\
+                 Next == x = 0 /\\ x' = 1 /\\ {step}"
+            ),
+            "",
+        )
+    };
+    const WHOLE: &str = "(0 :> 4 @@ 1 :> 5 @@ 2 :> 6)";
+    let whole = |prints: &[&str]| prints.iter().map(|p| p.replace('W', WHOLE)).collect();
+    for (name, step, prints) in [
+        ("applied", "y' = 0 /\\ PrintT(f[2])", "2 1 0 6"),
+        ("printed", "y' = 0 /\\ PrintT(f)", "0 1 0 2 1 0 W"),
+        (
+            "named",
+            "y' = 0 /\\ LET h == L(4) IN PrintT(h) /\\ PrintT(h)",
+            "0 1 0 2 1 0 W 0 1 0 2 1 0 W",
+        ),
+        ("passed", "y' = 0 /\\ Use(g)", "2 6 0 1 2 W 0 1 2"),
+        (
+            "updated",
+            "y' = 0 /\\ PrintT([L(4) EXCEPT ![1] = 5])",
+            "1 0 0 1 0 2 1 0 W",
+        ),
+        (
+            "stored",
+            "y' = L(4) /\\ PrintT(y')",
+            "0 1 0 2 1 0 W 0 1 0 2 1 0",
+        ),
+        (
+            "shared with the definition",
+            "y' = 0 /\\ Same(f) /\\ f[2] = 6",
+            "2 1 0 0 1 0 2 1 0",
+        ),
+        (
+            "shared with an argument",
+            "y' = 0 /\\ Twice(L(4))",
+            "2 1 0 0 1 0 2 1 0",
+        ),
+    ] {
+        let report = model(name, step).ends(End::Pass, 2, 2);
+        let printed: Vec<String> = report.prints.into_values().into_iter().flatten().collect();
+        let expected: Vec<String> = whole(&prints.split(' ').collect::<Vec<_>>());
+        assert_eq!(printed, expected, "{name}");
+    }
+}
+
 /// Walking a nested lazy filter over an unorderable lazy `UNION` preserves
 /// `WalkFault::UnionOrder`, so enumerating either `UNION F1` or a nested filter `F2` over an
 /// overlapping union refuses, while unenumerated/membership-only uses and strictly sorted

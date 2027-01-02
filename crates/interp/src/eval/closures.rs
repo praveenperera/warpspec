@@ -5,6 +5,7 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{SnapCtx, SnapSt};
 use crate::eval::env::{Binding, Closure, Env};
+use crate::eval::lazy::FunctionObject;
 use crate::eval::memo::{Cached, CachedEnv, Memo};
 use crate::eval::registers::CacheKey;
 use crate::eval::state_memo::StateResult;
@@ -469,8 +470,13 @@ impl Reachable<'_> {
                     }
                 }
                 Cached::Built(v) => self.value(v)?,
-                Cached::Lambda { sets, env, .. } => {
+                Cached::Lambda {
+                    sets, env, object, ..
+                } => {
                     self.values(sets)?;
+                    if let FunctionObject::Made(value) = object {
+                        self.values(value.get())?;
+                    }
                     if let CachedEnv::Env(e) = env {
                         self.env(e)?;
                     }
@@ -493,7 +499,7 @@ impl Reachable<'_> {
             }
             for slot in &frame.slots {
                 match slot {
-                    Binding::Val(v) => self.value(v)?,
+                    Binding::Val(v, _) => self.value(v)?,
                     Binding::Arg(_, e, memo) => {
                         self.env(e)?;
                         self.memo(memo)?;
@@ -802,6 +808,7 @@ impl<'p> Machine<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostic::Maker;
     use crate::eval::{Ctx, St, stack_for};
     use crate::load::{LoadMode, Options, Program, load};
     use crate::memory::{Gate, MemoryLimit};
@@ -1049,7 +1056,7 @@ mod tests {
         );
         let observed = std::cell::RefCell::new(None);
         let result = m.scoped_predicate(&None, &Ctx::CONSTANT, || {
-            let captured = crate::eval::push(&None, vec![Binding::Val(Value::Int(42))]);
+            let captured = crate::eval::push(&None, vec![Binding::value(Value::Int(42))]);
             let weak = Rc::downgrade(captured.as_ref().unwrap());
             m.alloc_lazy_fun(crate::value::PendingFunction::new(LazyFunEntry {
                 binds: std::slice::from_ref(&bind),
@@ -1058,6 +1065,7 @@ mod tests {
                 env: captured.clone(),
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
                 excepts: Vec::new(),
+                maker: Maker::Search,
             }))?;
             m.alloc_lazy_filter(LazyFilterEntry {
                 bind: &bind,
@@ -1066,6 +1074,7 @@ mod tests {
                 env: captured,
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
                 listed: std::cell::Cell::new(false),
+                maker: Maker::Search,
             })?;
             assert_eq!(weak.strong_count(), 2);
             assert_eq!(live_slots(&m.lazy.funs.borrow()), 1);

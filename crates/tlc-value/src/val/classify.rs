@@ -27,7 +27,7 @@ pub fn is_empty_reducible(v: &Value) -> bool {
 }
 
 /// Whether TLC holds the set `v` as a `UserValue`: `ANY`, `Nat`, `Int`, `STRING` or `Seq(S)`
-pub(super) fn is_user_value(v: &Value) -> bool {
+pub fn is_user_value(v: &Value) -> bool {
     matches!(
         v,
         Value::Lazy(l) if matches!(

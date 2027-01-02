@@ -15,12 +15,11 @@ use std::rc::Rc;
 
 use crate::check::NonBooleanInit;
 use crate::constraints::Asked;
-use crate::diagnostic::ValueSource;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
     ActionApplication, AssignmentWalk, Binding, Callback, Closure, Control, Ctx, Defer, Elements,
-    Env, LetFrom, Machine, MemberSources, Members, St, let_frame, lookup, push,
+    Env, LetFrom, Machine, Members, Provenance, St, let_frame, lookup, push,
 };
 use crate::list::List;
 use crate::load::InitNode;
@@ -180,7 +179,9 @@ impl<'p> AliasHostTrait<'p> for AliasHost<'_, '_, 'p, '_, '_> {
             Binding::Let(d, ..) => Local::Let(d, Some(frame.clone())),
             Binding::Op(Closure::Global(id)) => Local::Global(*id),
             Binding::Op(Closure::Let(d, f)) => Local::Let(d, Some(f.clone())),
-            Binding::Val(_) | Binding::Op(Closure::Lambda(..) | Closure::Undefined) => Local::Value,
+            Binding::Val(..) | Binding::Op(Closure::Lambda(..) | Closure::Undefined) => {
+                Local::Value
+            }
         }
     }
 
@@ -720,19 +721,19 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         &mut self,
         i: u32,
         walk: AssignmentWalk<'p>,
-        sources: &MemberSources,
+        set: &Provenance,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
         let ms = match walk {
             AssignmentWalk::Members(ms) => ms,
             AssignmentWalk::OnDemand(elements) => {
-                return self.assign_on_demand(i, elements, sources, k, act);
+                return self.assign_on_demand(i, elements, set, k, act);
             }
         };
         // only Init's first choice is split, which every thread reaches the same way
         match self.fork.take() {
-            None => self.assign_from(i, (&ms, sources), 0, k, act),
+            None => self.assign_from(i, (&ms, set), 0, k, act),
             Some(Fork::Fan(fan)) => self.fan_out(fan, i, &ms, k, act),
             Some(Fork::Take(_)) => Err(Fault::Internal(
                 "a worker evaluated the set of Init's first choice".into(),
@@ -746,7 +747,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         &mut self,
         i: u32,
         mut elements: Elements<'p>,
-        sources: &MemberSources,
+        set: &Provenance,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
@@ -756,8 +757,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             ));
         }
         while let Some(x) = self.m.next_element(&mut elements)? {
-            let source = self.m.member_source(sources, &x);
-            if !self.assign(i, x, source, k, act)? {
+            let built = set.member(&x, self.m.budget());
+            if !self.assign(i, x, built, k, act)? {
                 return Ok(false);
             }
         }
@@ -776,7 +777,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         };
         self.skipping = false;
         while let Some(x) = feed.next()? {
-            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
+            if !self.assign(i, x, Provenance::UNKNOWN, k, act)? {
                 break;
             }
         }
@@ -790,7 +791,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     fn assign_from(
         &mut self,
         i: u32,
-        (ms, sources): (&Members, &MemberSources),
+        (ms, set): (&Members, &Provenance),
         from: u128,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
@@ -798,8 +799,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         // each member is made as it is assigned, so a limit stops the walk
         for j in from..ms.len() {
             let x = self.m.next_member(ms, j)?;
-            let source = self.m.member_source(sources, &x);
-            if !self.assign(i, x, source, k, act)? {
+            let built = set.member(&x, self.m.budget());
+            if !self.assign(i, x, built, k, act)? {
                 return Ok(false);
             }
         }
@@ -822,7 +823,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         let mut j = 0;
         while j < n && !fan.wants(n, j) {
             let x = self.m.next_member(ms, j)?;
-            if !self.assign(i, x, ValueSource::Unknown, k, act)? {
+            if !self.assign(i, x, Provenance::UNKNOWN, k, act)? {
                 return Ok(false);
             }
             j += 1;
@@ -835,13 +836,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 .map_while(|at| ms.get(at, self.m.budget()).ok())
                 .collect();
             if members.is_empty() {
-                return self.assign_from(
-                    i,
-                    (ms, &MemberSources::All(ValueSource::Unknown)),
-                    j,
-                    k,
-                    act,
-                );
+                return self.assign_from(i, (ms, &Provenance::UNKNOWN), j, k, act);
             }
             let window = fan.window(members)?;
             // a window that finished no member and hands none back would never end
@@ -852,13 +847,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     j += 1;
                 }
-                return self.assign_from(
-                    i,
-                    (ms, &MemberSources::All(ValueSource::Unknown)),
-                    j,
-                    k,
-                    act,
-                );
+                return self.assign_from(i, (ms, &Provenance::UNKNOWN), j, k, act);
             }
             for states in window.done {
                 if !self.emit_fanned(fan, states, act)? {
@@ -1144,16 +1133,17 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         self.m.in_callback(self.callback, || emit(t, act, known))
     }
 
-    /// Assigns `x'` to `v` for the rest of the conjuncts, a value from `source`
+    /// Assigns `x'` to `v` for the rest of the conjuncts, a value from `from`
     fn assign(
         &mut self,
         i: u32,
         v: Value,
-        source: ValueSource,
+        from: Provenance,
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let held = self.m.hold_source(i as usize, source);
+        let v = self.m.held_by_pass(v)?;
+        let held = self.m.hold_source(i as usize, from);
         self.next[i as usize] = Some(v);
         let asked = self.ask();
         let r = self.proceed(k, act);
@@ -1290,29 +1280,32 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.go(body, &env, k, act)
             }
             ExprKind::Quant(false, binds, body) => {
-                let sets = {
+                let (sets, from) = {
                     let cx = self.cx();
-                    self.m.bind_sets(binds, env, &cx)?
+                    let sets = self.m.bind_sets(binds, env, &cx)?;
+                    (sets, self.m.bound_provenance(binds, env, &cx))
                 };
                 let m = self.m;
                 let mut cont = true;
-                m.each_binding(binds, &sets, env, &mut |env| {
+                m.each_binding(binds, (&sets, &from), env, &mut |env| {
                     cont = self.go(body, env, k, act)?;
                     Ok(cont)
                 })?;
                 Ok(cont)
             }
             ExprKind::Quant(true, binds, body) => {
-                let sets = {
+                let (sets, from) = {
                     let cx = self.cx();
-                    self.m.bind_sets(binds, env, &cx)?
+                    let sets = self.m.bind_sets(binds, env, &cx)?;
+                    (sets, self.m.bound_provenance(binds, env, &cx))
                 };
                 let mut items: Vec<(&'p Expr, Env<'p>)> = Vec::new();
                 let budget = self.m.budget();
-                self.m.each_binding(binds, &sets, env, &mut |env| {
-                    budget.push(&mut items, (&**body, env.clone()))?;
-                    Ok(true)
-                })?;
+                self.m
+                    .each_binding(binds, (&sets, &from), env, &mut |env| {
+                        budget.push(&mut items, (&**body, env.clone()))?;
+                        Ok(true)
+                    })?;
                 // TLC takes the first instance, then conses the others onto its list of
                 // actions, so it walks them last first
                 if items.len() > 2 {
@@ -1361,12 +1354,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             ExprKind::Eq(lhs, rhs) => {
                 if let Some(i) = self.target(lhs, env)? {
-                    let (v, source) = {
+                    let (v, from) = {
                         let cx = self.cx();
-                        let v = self.m.eval(rhs, env, &cx)?;
-                        (v, self.m.built_by(rhs, env, &cx))
+                        self.m.eval_placed(rhs, env, &cx)?
                     };
-                    return self.assign(i, v, source, k, act);
+                    return self.assign(i, v, from, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1375,14 +1367,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     if self.take_members(i, k, act)? {
                         return Ok(false);
                     }
-                    let (s, source, sources) = {
+                    let (s, source, from) = {
                         let cx = self.cx();
                         let s = self.m.eval(set, env, &cx)?;
                         let source = self.m.receiver(set, &s, env, &cx);
-                        (s, source, self.m.member_sources(set, env, &cx))
+                        (s, source, self.m.provenance(set, env, &cx))
                     };
                     let members = self.m.assignment_walk(set, &s, source)?;
-                    return self.assign_each(i, members, &sources, k, act);
+                    return self.assign_each(i, members, &from, k, act);
                 }
                 self.guard(e, env, k, act)
             }
@@ -1405,8 +1397,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     None => {
                         let members = self.m.assignment_walk(e, &subsets, source)?;
                         // `SubsetValue` makes each subset as it lists it
-                        let sources = MemberSources::All(ValueSource::Unsourced);
-                        self.assign_each(i, members, &sources, k, act)
+                        self.assign_each(i, members, &Provenance::UNSOURCED, k, act)
                     }
                     Some(x) => {
                         let inside = self.m.member_in(&x, &subsets, source)?;
@@ -1612,7 +1603,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 match &self.next[i.index()] {
                     None => {
                         // the state the step leaves holds the value, with no source
-                        let held = self.m.hold_source(i.index(), ValueSource::Unsourced);
+                        let held = self.m.hold_source(i.index(), Provenance::UNSOURCED);
                         self.next[i.index()] = Some(now);
                         let asked = self.ask();
                         let r = self.unchanged(more, k, act);

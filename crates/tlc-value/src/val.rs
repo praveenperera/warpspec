@@ -59,11 +59,11 @@ use sort::{ConcreteOrder, concrete_order, permute};
 pub use budget::{Budget, Cancel, Cutoff, TICKS_PER_CLOCK, TICKS_PER_MEMORY, ValueSources};
 pub use classify::{
     any_lazy_filter, definitely_non_enumerable, finite, finite_val, is_empty_reducible,
-    is_reducible, is_set_enum, is_unlisted, set_enum_items, tlc_enumerable, union_walk_refused,
-    unsorted_enum,
+    is_reducible, is_set_enum, is_unlisted, is_user_value, set_enum_items, tlc_enumerable,
+    union_walk_refused, unsorted_enum,
 };
 pub use closure::{FilterFailure, LazyEval, LazyFilterId, LazyFunId};
-pub use compare::{cmp, eq, model_type, same};
+pub use compare::{cmp, eq, model_type, same, shares, still_holds};
 pub(crate) use convert::{Listing, fun_in_order};
 pub use convert::{fun_sorted, materialize, subset_at, to_set_enum};
 pub(crate) use graph::IntervalCheck;
@@ -73,8 +73,8 @@ pub(crate) use lazy::mark_converted;
 pub use lazy::{Lazy, LazySet, Listed, Origin, SetOrder, Walk};
 pub use member::{member, search_set, subseteq, union_finite, walkable};
 pub use report::{
-    check_diagnostic, contains_failed_filter, failed_filter_error, filter_failure,
-    holds_unlisted_union, holds_unsorted, tlc_prints, unprintable_initial, unsorted_error,
+    check_diagnostic, contains_failed_filter, failed_filter_error, filter_failure, holds_unsorted,
+    tlc_prints, unprintable, unsorted_error,
 };
 pub use size::{lazy_len, set_len, tlc_is_empty, tlc_size};
 pub use sort::{ModelUpdate, sort_dedup_with, strictly_sorted, try_sort_by};

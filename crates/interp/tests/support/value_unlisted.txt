@@ -1,0 +1,218 @@
+s = {1} | (Nat \ Nat) = {} | - | 2/1
+s = {1} | {} = (Nat \ Nat) | - | 2/1
+s = {1} | (Nat \ Nat) = s | - | 2/1
+s = {1} | s # (Nat \ Nat) | - | 2/1
+s = {1} | ({1} \cup Nat) = {} | - | 2/1
+s = {1} | {} = ({1} \cup Nat) | - | 2/1
+s = {1} | ({1} \cup Nat) = s | - | 2/1
+s = {1} | s # ({1} \cup Nat) | - | 2/1
+s = {1} | (SUBSET Nat) = {} | - | 2/1
+s = {1} | {} = (SUBSET Nat) | - | 2/1
+s = {1} | (SUBSET Nat) = s | - | 2/1
+s = {1} | s # (SUBSET Nat) | - | 2/1
+s = {1} | (UNION {Nat}) = {} | - | 2/1
+s = {1} | {} = (UNION {Nat}) | - | 2/1
+s = {1} | (UNION {Nat}) = s | - | 2/1
+s = {1} | s # (UNION {Nat}) | - | 2/1
+s = {1} | ([{1} -> Nat]) = {} | - | 2/1
+s = {1} | {} = ([{1} -> Nat]) | - | 2/1
+s = {1} | ([{1} -> Nat]) = s | - | 2/1
+s = {1} | s # ([{1} -> Nat]) | - | 2/1
+s = {1} | (Nat \cap Nat) = {} | - | 2/1
+s = {1} | {} = (Nat \cap Nat) | - | 2/1
+s = {1} | (Nat \cap Nat) = s | - | 2/1
+s = {1} | s # (Nat \cap Nat) | - | 2/1
+s = {1} | (Nat \X {1}) = {} | - | 2/1
+s = {1} | {} = (Nat \X {1}) | - | 2/1
+s = {1} | (Nat \X {1}) = s | - | 2/1
+s = {1} | s # (Nat \X {1}) | - | 2/1
+s = {1} | ([a : Nat]) = {} | - | 2/1
+s = {1} | {} = ([a : Nat]) | - | 2/1
+s = {1} | ([a : Nat]) = s | - | 2/1
+s = {1} | s # ([a : Nat]) | - | 2/1
+s = {1} | (UNION {{1}, Nat}) = {} | - | 2/1
+s = {1} | {} = (UNION {{1}, Nat}) | - | 2/1
+s = {1} | (UNION {{1}, Nat}) = s | - | 2/1
+s = {1} | s # (UNION {{1}, Nat}) | - | 2/1
+s = {1} | (UNION {{"a"}, Nat}) = {} | - | 2/1
+s = {1} | {} = (UNION {{"a"}, Nat}) | - | 2/1
+s = {1} | (UNION {{"a"}, Nat}) = s | - | 2/1
+s = {1} | s # (UNION {{"a"}, Nat}) | - | 2/1
+s = {1} | ({1, "a"} \cup Nat) = {} | - | 2/1
+s = {1} | {} = ({1, "a"} \cup Nat) | - | 2/1
+s = {1} | ({1, "a"} \cup Nat) = s | - | 2/1
+s = {1} | s # ({1, "a"} \cup Nat) | - | 2/1
+s = {1} | (Nat \ {"a"}) = {} | - | 2/1
+s = {1} | {} = (Nat \ {"a"}) | - | 2/1
+s = {1} | (Nat \ {"a"}) = s | - | 2/1
+s = {1} | s # (Nat \ {"a"}) | - | 2/1
+s = {1} | DD = {} | - | 1/1
+s = {1} | s = DD | - | 2/1
+s = {1} | Id(DD) = s | - | 1/1
+s = {1} | <<DD>> = <<s>> | - | 2/1
+s = {1} | {DD} = {s} | - | 2/1
+s = {1} | DU = {} | - | 1/1
+s = {1} | s = DU | - | 2/1
+s = {1} | Id(DU) = s | - | 1/1
+s = {1} | <<DU>> = <<s>> | - | 2/1
+s = {1} | {DU} = {s} | - | 2/1
+s = {1} | DS = {} | - | 1/1
+s = {1} | s = DS | - | 2/1
+s = {1} | Id(DS) = s | - | 1/1
+s = {1} | <<DS>> = <<s>> | - | 2/1
+s = {1} | {DS} = {s} | - | 2/1
+s = {1} | DN = {} | - | 1/1
+s = {1} | s = DN | - | 2/1
+s = {1} | Id(DN) = s | - | 1/1
+s = {1} | <<DN>> = <<s>> | - | 2/1
+s = {1} | {DN} = {s} | - | 2/1
+s = {1} | DF = {} | - | 1/1
+s = {1} | s = DF | - | 2/1
+s = {1} | Id(DF) = s | - | 1/1
+s = {1} | <<DF>> = <<s>> | - | 2/1
+s = {1} | {DF} = {s} | - | 2/1
+s = {1} | DC = {} | - | 1/1
+s = {1} | s = DC | - | 2/1
+s = {1} | Id(DC) = s | - | 1/1
+s = {1} | <<DC>> = <<s>> | - | 2/1
+s = {1} | {DC} = {s} | - | 2/1
+s = {1} | DP = {} | - | 1/1
+s = {1} | s = DP | - | 2/1
+s = {1} | Id(DP) = s | - | 1/1
+s = {1} | <<DP>> = <<s>> | - | 2/1
+s = {1} | {DP} = {s} | - | 2/1
+s = {1} | DR = {} | - | 1/1
+s = {1} | s = DR | - | 2/1
+s = {1} | Id(DR) = s | - | 1/1
+s = {1} | <<DR>> = <<s>> | - | 2/1
+s = {1} | {DR} = {s} | - | 2/1
+s = {1} | LET q == Nat \ Nat IN q = s | - | 2/1
+s = {1} | LET q == Nat \ Nat IN s = q | - | 2/1
+s = {1} | Eq(Nat \ Nat, s) | - | 2/1
+s = {1} | Eq(s, Nat \ Nat) | - | 2/1
+s = {1} | <<Nat \ Nat>> = <<s>> | - | 2/1
+s = {1} | <<s>> = <<Nat \ Nat>> | - | 2/1
+s = {1} | [a |-> Nat \ Nat] = [a |-> s] | - | 2/1
+s = {1} | [i \in {1} |-> Nat \ Nat] = [i \in {1} |-> s] | - | 2/1
+s = {1} | (Nat \ Nat) \in {s} | - | 2/1
+s = {1} | s \in {Nat \ Nat} | - | 2/1
+s = {1} | (Nat \ Nat) = (Nat \cup Nat) | - | 2/1
+s = {1} | (Nat \ Nat) = (Nat \ Nat) | - | 2/1
+s = {1} | (Nat \ Nat) = 1 | - | 2/1
+s = {1} | (Nat \ Nat) = "a" | - | 2/1
+s = {1} | (Nat \ Nat) = <<1>> | - | 2/1
+s = {1} | (Nat \ Nat) = A | - | 2/1
+s = {1} | 1 = (Nat \ Nat) | - | 1/1
+s = <<1>> | s = (Nat \ Nat) | - | 2/1
+s = <<1>> | (UNION s) = (Nat \ Nat) | - | 2/1
+s = <<1>> | (Nat \ Nat) = (s \cup {1}) | - | 2/1
+s = <<1>> | (s \cap {1}) = {} | - | 2/1
+s = <<1>> | ({1} \cap s) = {} | - | 2/1
+s = <<1>> | [{1} -> s] = {} | - | 2/1
+s = <<1>> | [s -> {1}] = {} | - | 2/1
+s = <<1>> | [a : s] = {} | - | 2/1
+s = <<1>> | (s \X {1}) = {} | - | 2/1
+s = <<1>> | ({x \in s : TRUE}) = {} | - | 1/1
+s = <<1>> | ({x \in s : TRUE} \ {1}) = {} | - | 2/1
+s = <<1>> | ({1} \ {x \in s : TRUE}) = {} | - | 2/1
+s = <<1>> | (UNION {{x \in s : TRUE}}) = {} | - | 2/1
+s = <<1>> | (SUBSET {x \in s : TRUE}) = {} | - | 2/1
+s = {1} | ({x \in Nat : x > 0} \cup s) = {} | - | 2/1
+s = {1} | ({x \in Nat : x > 0} \ s) = s | - | 2/1
+s = {1} | s = (s \cup {x \in Nat : x > 0}) | - | 2/1
+s = {"a"} | (s \cup Nat) = {} | - | 2/1
+s = {"a"} | {1} = (s \cup Nat) | - | 2/1
+s = {"a"} | (Nat \ s) = {} | - | 2/1
+s = {"a"} | (UNION {s, Nat}) = {1} | - | 2/1
+s = {1} | \E x \in (Nat \ Nat) : x = 5 | - | 2/1
+s = {1} | \E x \in (UNION {Nat}) : x = 5 | - | 2/1
+s = {1} | \E x \in (UNION ({{1}} \cup UNION {{Nat}})) : x = 5 | - | 2/1
+s = {1} | \E x \in DD : x = 5 | - | 1/1
+s = {1} | \E x \in DN : x = 5 | - | 1/1
+s = {1} | \E x \in DM : x = 5 | - | 2/1
+s = {1} | \A x \in (Nat \ Nat) : TRUE | - | 2/1
+s = {1} | \A x \in (UNION {Nat}) : TRUE | - | 2/1
+s = {1} | \A x \in (UNION ({{1}} \cup UNION {{Nat}})) : TRUE | - | 2/1
+s = {1} | \A x \in DD : TRUE | - | 1/1
+s = {1} | \A x \in DN : TRUE | - | 1/1
+s = {1} | \A x \in DM : TRUE | - | 2/1
+s = {1} | {x \in (Nat \ Nat) : TRUE} = {} | - | 2/1
+s = {1} | {x \in (UNION {Nat}) : TRUE} = {} | - | 2/1
+s = {1} | {x \in (UNION ({{1}} \cup UNION {{Nat}})) : TRUE} = {} | - | 2/1
+s = {1} | {x \in DD : TRUE} = {} | - | 1/1
+s = {1} | {x \in DN : TRUE} = {} | - | 1/1
+s = {1} | {x \in DM : TRUE} = {} | - | 2/1
+s = {1} | {x + 0 : x \in (Nat \ Nat)} = {} | - | 2/1
+s = {1} | {x + 0 : x \in (UNION {Nat})} = {} | - | 2/1
+s = {1} | {x + 0 : x \in (UNION ({{1}} \cup UNION {{Nat}}))} = {} | - | 2/1
+s = {1} | {x + 0 : x \in DD} = {} | - | 1/1
+s = {1} | {x + 0 : x \in DN} = {} | - | 1/1
+s = {1} | {x + 0 : x \in DM} = {} | - | 2/1
+s = {1} | (CHOOSE x \in (Nat \ Nat) : TRUE) = 0 | - | 2/1
+s = {1} | (CHOOSE x \in (UNION {Nat}) : TRUE) = 0 | - | 2/1
+s = {1} | (CHOOSE x \in (UNION ({{1}} \cup UNION {{Nat}})) : TRUE) = 0 | - | 2/1
+s = {1} | (CHOOSE x \in DD : TRUE) = 0 | - | 1/1
+s = {1} | (CHOOSE x \in DN : TRUE) = 0 | - | 1/1
+s = {1} | (CHOOSE x \in DM : TRUE) = 0 | - | 2/1
+s = {1} | (UNION ({{1}} \cup UNION {{Nat}})) = {} | - | 2/1
+s = {1} | DM = {} | - | 2/1
+s = {1} | (Nat \ Nat) \subseteq {1} | - | 2/1
+s = {1} | (UNION {Nat}) \subseteq {1} | - | 2/1
+s = {1} | (UNION ({{1}} \cup UNION {{Nat}})) \subseteq {1} | - | 2/1
+s = {1} | DD \subseteq {1} | - | 1/1
+s = {1} | DN \subseteq {1} | - | 1/1
+s = {1} | DM \subseteq {1} | - | 2/1
+s = {1} | {1} \subseteq (UNION {Nat}) | - | ok
+s = {1} | {1} \subseteq (UNION ({{1}} \cup UNION {{Nat}})) | - | 2/1
+s = {1} | {1} \subseteq DN | - | ok
+s = {1} | {1} \subseteq DM | - | 2/1
+s = {1} | Cardinality((Nat \ Nat)) = 0 | - | 1/1
+s = {1} | Cardinality((UNION {Nat})) = 0 | - | 1/1
+s = {1} | Cardinality((UNION ({{1}} \cup UNION {{Nat}}))) = 0 | - | 2/1
+s = {1} | Cardinality(DD) = 0 | - | 1/1
+s = {1} | Cardinality(DN) = 0 | - | 1/1
+s = {1} | Cardinality(DM) = 0 | - | 2/1
+s = {1} | IsFiniteSet((Nat \ Nat)) | - | 1/1
+s = {1} | IsFiniteSet((UNION ({{1}} \cup UNION {{Nat}}))) | - | 2/1
+s = {1} | IsFiniteSet(DD) | - | 1/1
+s = {1} | IsFiniteSet(DM) | - | 2/1
+s = {1} | [x \in (Nat \ Nat) |-> x] = <<>> | - | 2/1
+s = {1} | [x \in (UNION {Nat}) |-> x] = <<>> | - | 2/1
+s = {1} | [x \in (UNION ({{1}} \cup UNION {{Nat}})) |-> x] = <<>> | - | 2/1
+s = {1} | [x \in DD |-> x] = <<>> | - | 1/1
+s = {1} | [x \in DN |-> x] = <<>> | - | 1/1
+s = {1} | [x \in DM |-> x] = <<>> | - | 2/1
+s = {1} | SUBSET (Nat \ Nat) = {} | - | 2/1
+s = {1} | SUBSET (UNION {Nat}) = {} | - | 2/1
+s = {1} | SUBSET (UNION ({{1}} \cup UNION {{Nat}})) = {} | - | 2/1
+s = {1} | SUBSET DD = {} | - | 2/1
+s = {1} | SUBSET DN = {} | - | 2/1
+s = {1} | SUBSET DM = {} | - | 2/1
+s = {1} | ((Nat \ Nat) \cup {1}) = {} | - | 2/1
+s = {1} | ((UNION {Nat}) \cup {1}) = {} | - | 2/1
+s = {1} | ((UNION ({{1}} \cup UNION {{Nat}})) \cup {1}) = {} | - | 2/1
+s = {1} | (DD \cup {1}) = {} | - | 2/1
+s = {1} | (DN \cup {1}) = {} | - | 2/1
+s = {1} | (DM \cup {1}) = {} | - | 2/1
+s = {1} | <<(Nat \ Nat)>> = <<{}>> | - | 2/1
+s = {1} | <<(UNION {Nat})>> = <<{}>> | - | 2/1
+s = {1} | <<(UNION ({{1}} \cup UNION {{Nat}}))>> = <<{}>> | - | 2/1
+s = {1} | <<DD>> = <<{}>> | - | 2/1
+s = {1} | <<DN>> = <<{}>> | - | 2/1
+s = {1} | <<DM>> = <<{}>> | - | 2/1
+s = {1} | (Nat \ Nat) \in {{}} | - | 2/1
+s = {1} | (UNION {Nat}) \in {{}} | - | 2/1
+s = {1} | (UNION ({{1}} \cup UNION {{Nat}})) \in {{}} | - | 2/1
+s = {1} | DD \in {{}} | - | 2/1
+s = {1} | DN \in {{}} | - | 2/1
+s = {1} | DM \in {{}} | - | 2/1
+s = {1} | ToString((Nat \ Nat)) = "" | - | 1/1
+s = {1} | ToString((UNION {Nat})) = "" | - | 1/1
+s = {1} | ToString((UNION ({{1}} \cup UNION {{Nat}}))) = "" | - | 2/1
+s = {1} | ToString(DD) = "" | - | 1/1
+s = {1} | ToString(DN) = "" | - | 1/1
+s = {1} | ToString(DM) = "" | - | 2/1
+s = {1} | {} = (UNION ({{1}} \cup UNION {{Nat}})) | - | 2/1
+s = {1} | {} = DD | - | 2/1
+s = {1} | {} = DN | - | 2/1
+s = {1} | {} = DM | - | 2/1

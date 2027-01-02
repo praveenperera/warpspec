@@ -794,7 +794,10 @@ fn deep(v: &Value, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
             let lazy = b.lazy_eval()?;
             match lazy.fun_graph(*id) {
                 Some(graph) => visit(&graph)?,
-                None => visit(&lazy.fun_domain(*id)?)?,
+                None => {
+                    lazy.fun_updates(*id).iter().try_for_each(visit)?;
+                    visit(&lazy.fun_domain(*id)?)?;
+                }
             }
         }
         Value::Bool(_) | Value::Int(_) | Value::Model(_) | Value::Str(_) => {}

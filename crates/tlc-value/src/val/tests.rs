@@ -476,9 +476,9 @@ fn strings_sort_by_interning_and_clashes_are_errors() {
 #[test]
 fn lazy_sets_list_in_tlc_order() {
     let base = Value::set(vec![Value::Int(1), Value::Int(2)], B, false).unwrap();
-    let subsets = materialize(&Lazy::Subset(base.clone()), B).unwrap();
+    let subsets = materialize(&Lazy::Subset(base.clone()).into(), B).unwrap();
     assert_eq!(subsets.to_string(), "{{}, {1}, {2}, {1, 2}}");
-    let fs = materialize(&Lazy::FunSet(base.clone(), base.clone()), B).unwrap();
+    let fs = materialize(&Lazy::FunSet(base.clone(), base.clone()).into(), B).unwrap();
     assert_eq!(fs.to_string(), "{<<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}");
     let f = Value::seq(vec![Value::Int(2), Value::Int(1)], B).unwrap();
     assert!(
@@ -491,24 +491,27 @@ fn lazy_sets_list_in_tlc_order() {
     );
     let nat = Value::Lazy(LazySet::new(Lazy::Nat));
     assert!(member(&Value::Int(3), &nat, B).unwrap());
-    assert!(matches!(materialize(&Lazy::Nat, B), Err(Fault::Eval(_))));
     assert!(matches!(
-        materialize(&Lazy::Subset(nat), B),
+        materialize(&Lazy::Nat.into(), B),
+        Err(Fault::Eval(_))
+    ));
+    assert!(matches!(
+        materialize(&Lazy::Subset(nat).into(), B),
         Err(Fault::Sourced(_))
     ));
     // A finite set whose cardinality overflows u64 remains Unsupported rather than a TLC eval error
     assert!(matches!(
-        materialize(&Lazy::Subset(interval(1, 65)), B),
+        materialize(&Lazy::Subset(interval(1, 65)).into(), B),
         Err(Fault::Unsupported(_))
     ));
 }
 
 #[test]
 fn full_interval_does_not_wrap_to_an_empty_set() {
-    let full = Lazy::Interval(i64::MIN, i64::MAX);
+    let full = LazySet::new(Lazy::Interval(i64::MIN, i64::MAX));
     assert_eq!(lazy_len(&full, B).unwrap(), None);
     assert_eq!(
-        lazy_len(&Lazy::Interval(i64::MIN, i64::MAX - 1), B).unwrap(),
+        lazy_len(&Lazy::Interval(i64::MIN, i64::MAX - 1).into(), B).unwrap(),
         Some(u64::MAX)
     );
 }
@@ -547,7 +550,11 @@ fn a_held_set_equals_its_listing_but_is_no_set_enumeration() {
     };
     assert!(matches!(&xs[0], Value::Lazy(l) if matches!(**l, Lazy::Held(..))));
     assert!(!is_reducible(&xs[0]));
-    let listed = materialize(&Lazy::Product(vec![interval(1, 2), interval(1, 2)]), B).unwrap();
+    let listed = materialize(
+        &Lazy::Product(vec![interval(1, 2), interval(1, 2)]).into(),
+        B,
+    )
+    .unwrap();
     assert!(matches!(listed, Value::Set(_)));
     assert_eq!(
         listed.to_string(),
@@ -824,7 +831,7 @@ fn interval_hash64_is_o1_and_agrees_with_listed_and_held_sets() {
     let set_of = |xs: Vec<Value>| Value::set(xs, B, true).unwrap();
     let held_of = |a: i64, b: i64| {
         let mut v = interval(a, b);
-        let listed = materialize(&Lazy::Interval(a, b), B).unwrap();
+        let listed = materialize(&Lazy::Interval(a, b).into(), B).unwrap();
         let Value::Set(xs) = listed else {
             unreachable!()
         };

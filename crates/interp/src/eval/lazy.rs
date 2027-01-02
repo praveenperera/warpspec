@@ -1,14 +1,15 @@
 //! Evaluating a function's target or a domain with TLC's KeepLazy, and TLC's lazy values
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative};
+use warpspec_sema::hir::{Bind, Expr, ExprKind, OpId};
 use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
 
-use crate::diagnostic::{ValueSource, is_scalar};
+use crate::diagnostic::{Maker, ValueSource};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapSt};
@@ -18,9 +19,10 @@ use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
 use crate::eval::node::Branch;
+use crate::eval::provenance::{made_alike, sorted_members};
 use crate::eval::recursion::EntryState;
 use crate::fingerprint::State;
-use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
+use crate::value::{self, Conversion, FunctionView, Items, Lazy, LazySet, Value};
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -33,7 +35,25 @@ pub(super) enum Callable<'p> {
         body: &'p Expr,
         env: Env<'p>,
         state: EntryState,
+        object: FunctionObject,
     },
+}
+
+/// The object TLC makes for a function it leaves unbuilt. Its holders share it, so an operation
+/// that builds it for one builds it for all
+#[derive(Clone)]
+pub(super) enum FunctionObject {
+    /// The value startup keeps of a recursive definition
+    Definition(OpId),
+    /// One evaluation of its constructor made it. It holds the value the first holder to need
+    /// one gave it
+    Made(Rc<OnceCell<Value>>),
+}
+
+impl FunctionObject {
+    pub(super) fn made() -> Self {
+        Self::Made(Rc::default())
+    }
 }
 
 impl<'p> Machine<'p> {
@@ -54,11 +74,11 @@ impl<'p> Machine<'p> {
             Binding::Let(d, super::env::LetFrom::Expression, memo) if d.params.is_empty() => {
                 (memo, Some(frame))
             }
-            Binding::Let(..) | Binding::Thunk(..) | Binding::Val(_) | Binding::Op(_) => {
+            Binding::Let(..) | Binding::Thunk(..) | Binding::Val(..) | Binding::Op(_) => {
                 return Ok(None);
             }
         };
-        match memo.get_callable(cx, self.budget(), owner) {
+        match memo.get_callable(cx, self, owner) {
             None => Ok(None),
             Some(Callable::Val(v, _)) => Ok(Some(v)),
             Some(Callable::Lambda {
@@ -171,6 +191,9 @@ impl<'p> Machine<'p> {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
             }
+            Callable::Val(v, _) if !v.is_fcn() => {
+                v.domain(self.budget()).inspect_err(|f| self.raised_here(f))
+            }
             Callable::Val(v, _) => v.domain(self.budget()),
         }
     }
@@ -223,11 +246,12 @@ impl<'p> Machine<'p> {
                     body,
                     env: env.clone(),
                     state: EntryState::Use,
+                    object: FunctionObject::made(),
                 })
             }
             ExprKind::App(f, args) => {
                 let target = self.eval_target(f, env, cx)?;
-                self.apply_callable(target, args, env, cx, Some(mode))
+                self.apply_callable((f, target), args, env, cx, Some(mode))
             }
             ExprKind::Call(id, args) => self.call_global_lazy(*id, args, env, cx, mode),
             ExprKind::CallLocal(s, args) => {
@@ -241,7 +265,7 @@ impl<'p> Machine<'p> {
                         let c = Closure::Let(d, frame.clone());
                         self.call_closure_lazy(&c, e, args, env, cx, mode)
                     }
-                    Binding::Val(v) if args.is_empty() => {
+                    Binding::Val(v, _) if args.is_empty() => {
                         Ok(Callable::Val(v.clone(), ValueSource::Unknown))
                     }
                     _ => Err(Fault::unsupported("applying a value as an operator")),
@@ -252,7 +276,7 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Thunk(x, tenv) => self.eval_lazy_mode(x, tenv, cx, mode),
                     Binding::Arg(x, tenv, memo) => {
-                        if let Some(c) = memo.get_callable(cx, self.budget(), None) {
+                        if let Some(c) = memo.get_callable(cx, self, None) {
                             return Ok(c);
                         }
                         let res = self.eval_lazy_mode(x, tenv, cx, mode)?;
@@ -261,7 +285,7 @@ impl<'p> Machine<'p> {
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
                         let keep = memo.may_keep();
-                        if keep && let Some(c) = memo.target(cx, self.budget(), frame) {
+                        if keep && let Some(c) = memo.target(cx, self, frame) {
                             return Ok(c);
                         }
                         let fenv = self.let_env(d, *from, frame);
@@ -288,338 +312,6 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Which expression built the value `e` evaluates to in `env` and `cx`, as TLC's call-stack
-    /// tool records it as the value's source: the one owner of a value's source for an
-    /// assignment and for a function application's receiver. It follows only the bindings and
-    /// definitions that pass a value on unchanged, and is [`ValueSource::Unknown`] wherever
-    /// the value's source depends on more than the expression
-    pub(crate) fn built_by(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> ValueSource {
-        if !self.in_diagnostic() {
-            return ValueSource::Unknown;
-        }
-        self.expression_source(e, env, cx)
-    }
-
-    /// [`Self::built_by`] in any pass. The search's own evaluation holds no sources, so there it
-    /// answers what the call-stack tool will record when it evaluates `e` again
-    fn expression_source(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> ValueSource {
-        let Ok(Origin { e, cx, .. }) = self.origin(e, env, cx) else {
-            return ValueSource::Unknown;
-        };
-        match &e.kind {
-            _ if builds_with_source(e) => self.built_at(e),
-            ExprKind::Builtin(BuiltinId::Java(JavaNative::FromCbor), _) => ValueSource::Decoded,
-            // a cfg constant, a definition SpecProcessor computed at startup, or the result
-            // of a module's Java method
-            ExprKind::Const(_)
-            | ExprKind::FuncCons(..)
-            | ExprKind::Builtin(
-                BuiltinId::ColonGt
-                | BuiltinId::Range
-                | BuiltinId::Nat
-                | BuiltinId::IntSet
-                | BuiltinId::Strings
-                | BuiltinId::Any,
-                _,
-            ) => ValueSource::Unsourced,
-            ExprKind::Var(i) => self.var_source(i.index(), false, &cx),
-            ExprKind::Primed(i) => self.var_source(i.index(), true, &cx),
-            ExprKind::Call(id, args)
-                if args.is_empty()
-                    && self.may_keep(*id)
-                    && self.prog.cache(*id).memo.borrow().value().is_some() =>
-            {
-                ValueSource::Unsourced
-            }
-            _ => ValueSource::Unknown,
-        }
-    }
-
-    /// The expression whose value `e` passes on unchanged in `env` and `cx`, through labels, LETs,
-    /// arguments and definitions, `Err` where a chain of them is too long to follow
-    pub(super) fn origin<'e>(
-        &self,
-        e: &'p Expr,
-        env: &Env<'p>,
-        cx: &Ctx<'e>,
-    ) -> Result<Origin<'p, 'e>, ChainTooLong> {
-        let mut at = Origin {
-            e,
-            env: env.clone(),
-            cx: *cx,
-        };
-        for _ in 0..32 {
-            if let Branch::Into { expr, env: inner } = Branch::unguarded(at.e, &at.env) {
-                at.e = expr;
-                at.env = inner.unwrap_or(at.env);
-                continue;
-            }
-            match &at.e.kind {
-                ExprKind::Prime(x) if !at.cx.primed => {
-                    at.e = x;
-                    at.cx = at.cx.primed();
-                }
-                ExprKind::Local(s) => {
-                    let (b, frame) = lookup(&at.env, *s);
-                    let (e, env) = match b {
-                        Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => (*x, tenv.clone()),
-                        Binding::Let(d, from, _) if d.params.is_empty() => {
-                            (&d.body, self.let_env(d, *from, frame))
-                        }
-                        Binding::Val(_) | Binding::Op(_) | Binding::Let(..) => return Ok(at),
-                    };
-                    at.e = e;
-                    at.env = env;
-                }
-                ExprKind::Call(id, args) if args.is_empty() => {
-                    let op = &self.prog.hir.ops[*id];
-                    if !op.params.is_empty() || op.rec_fn || self.may_keep(*id) {
-                        return Ok(at);
-                    }
-                    at.env = self.definition_env(*id, &at.env);
-                    at.e = &op.body;
-                }
-                _ => return Ok(at),
-            }
-        }
-        Err(ChainTooLong)
-    }
-
-    /// The sources of the members of the set `set` evaluates to in `env` and `cx`, which TLC
-    /// gives the values it takes from the set
-    pub(crate) fn member_sources(&self, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> MemberSources {
-        let unknown = MemberSources::All(ValueSource::Unknown);
-        if !self.in_diagnostic() {
-            return unknown;
-        }
-        let Ok(at) = self.origin(set, env, cx) else {
-            return unknown;
-        };
-        match &at.e.kind {
-            ExprKind::SetFilter(bind, _) => self.member_sources(&bind.set, &at.env, &at.cx),
-            ExprKind::SetMap(body, _) if builds_with_source(body) => {
-                MemberSources::All(self.built_at(body))
-            }
-            // these make each member as they list it, outside the evaluator
-            ExprKind::FuncSet(..)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Product(_)
-            | ExprKind::Builtin(BuiltinId::Subset, _) => MemberSources::All(ValueSource::Unsourced),
-            ExprKind::SetEnum(items) => {
-                let source = |e| self.built_by(e, &at.env, &at.cx);
-                if let [e, rest @ ..] = &items[..] {
-                    let shared = source(e);
-                    if rest.iter().all(|e| source(e) == shared) {
-                        return MemberSources::All(shared);
-                    }
-                }
-                if !items.iter().all(evaluates_again) {
-                    return unknown;
-                }
-                let listed = items.iter().map(|e| {
-                    let v = self.off_stack(|| self.eval(e, &at.env, &at.cx))?;
-                    Ok((v, source(e)))
-                });
-                listed
-                    .collect::<R<Vec<_>>>()
-                    .map_or(unknown, MemberSources::Listed)
-            }
-            _ => unknown,
-        }
-    }
-
-    /// The source of `member`, taken from a set whose members have `sources`
-    pub(crate) fn member_source(&self, sources: &MemberSources, member: &Value) -> ValueSource {
-        match (self.source_of(member), sources) {
-            (ValueSource::Unknown, MemberSources::All(source)) => *source,
-            (ValueSource::Unknown, MemberSources::Listed(listed)) => {
-                let mut same = listed
-                    .iter()
-                    .filter(|(v, _)| value::same(v, member, self.budget()));
-                match (same.next(), same.next()) {
-                    (Some((_, source)), None) => *source,
-                    // the sort kept one of several equal members
-                    _ => ValueSource::Unknown,
-                }
-            }
-            (known, _) => known,
-        }
-    }
-
-    /// The source an error listing `UNION v` leaves through, where `v` is the value of `set` in
-    /// `env` and `cx`. TLC adds each member to a new enumeration, which holds no source, by asking
-    /// every member before it whether it equals the new one, so only the two compared can hold one
-    pub(crate) fn union_source(
-        &self,
-        set: &'p Expr,
-        v: &Value,
-        env: &Env<'p>,
-        cx: &Ctx,
-    ) -> ValueSource {
-        if !self.in_diagnostic() {
-            return ValueSource::Unknown;
-        }
-        let Ok(at) = self.origin(set, env, cx) else {
-            return ValueSource::Unknown;
-        };
-        let sets = match &at.e.kind {
-            ExprKind::SetEnum(sets) => &sets[..],
-            _ => &[],
-        };
-        let written = (!sets.is_empty())
-            .then(|| {
-                sets.iter()
-                    .map(|set| self.written_members(set, &at.env, &at.cx))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .flatten();
-        if let Some(written) = written {
-            let written = written.concat();
-            return self
-                .refused_equality(&written)
-                .map_or(ValueSource::Unknown, |[asked, new]| {
-                    self.between(asked, new)
-                });
-        }
-        let unsourced = |x: &Value| self.source_of(x) == ValueSource::Unsourced;
-        let scalars = (warpspec_tlc_value::set_enum_items(v).into_iter())
-            .flat_map(|sets| sets.iter())
-            .all(|set| {
-                warpspec_tlc_value::set_enum_items(set).is_some_and(|xs| xs.iter().all(unsourced))
-            });
-        let built_unsourced = !sets.is_empty()
-            && sets.iter().all(|set| {
-                matches!(
-                    self.member_sources(set, &at.env, &at.cx),
-                    MemberSources::All(ValueSource::Unsourced)
-                )
-            });
-        match scalars || built_unsourced {
-            true => ValueSource::Unsourced,
-            false => ValueSource::Unknown,
-        }
-    }
-
-    /// The members of the enumeration `set` in the order it writes them, each with its source,
-    /// none where evaluating them again could have an effect
-    fn written_members(
-        &self,
-        set: &'p Expr,
-        env: &Env<'p>,
-        cx: &Ctx,
-    ) -> Option<Vec<(Value, ValueSource)>> {
-        let at = self.origin(set, env, cx).ok()?;
-        let ExprKind::SetEnum(items) = &at.e.kind else {
-            return None;
-        };
-        let listed = items.iter().map(|e| {
-            let from = self.origin(e, &at.env, &at.cx).ok()?;
-            let bound = matches!(&from.e.kind, ExprKind::Local(s)
-                if matches!(lookup(&from.env, *s).0, Binding::Val(_)));
-            if !bound && !evaluates_again(from.e) {
-                return None;
-            }
-            let v = self
-                .off_stack(|| self.eval(from.e, &from.env, &from.cx))
-                .ok()?;
-            let source = self.receiver(from.e, &v, &from.env, &from.cx);
-            Some((v, source))
-        });
-        listed.collect()
-    }
-
-    /// The sources of the first two `members` whose equality fails, as TLC compares each with
-    /// every one kept before it: the one asked, and the one it is compared with
-    fn refused_equality(&self, members: &[(Value, ValueSource)]) -> Option<[ValueSource; 2]> {
-        let mut kept: Vec<&(Value, ValueSource)> = Vec::new();
-        for new in members {
-            let mut held = false;
-            for asked in &kept {
-                match value::eq(&asked.0, &new.0, self.budget()) {
-                    Ok(equal) => held = equal,
-                    Err(_) if is_scalar(&asked.0) => return Some([ValueSource::Unsourced; 2]),
-                    Err(_) => return Some([asked.1, new.1]),
-                }
-                if held {
-                    break;
-                }
-            }
-            if !held {
-                kept.push(new);
-            }
-        }
-        None
-    }
-
-    /// The source an error updating `v`, the value of `f` in `env` and `cx`, at the path `keys`
-    /// leaves through. A function TLC builds holds no source. One on an interval refuses a key of
-    /// another kind itself, and any other looks its key `k` up by asking each key of its domain in
-    /// turn whether it equals `k`, `key.equals(k)`
-    pub(super) fn update_source(
-        &self,
-        (f, v): (&'p Expr, &Value),
-        keys: &[Value],
-        env: &Env<'p>,
-        cx: &Ctx,
-    ) -> ValueSource {
-        let source = self.source_of(v);
-        if !self.in_diagnostic() || self.lazy.built_early.get() {
-            return source;
-        }
-        if self.interval_refuses(v, keys) {
-            return ValueSource::Unsourced;
-        }
-        let (Value::Fun(kv, _), [k]) = (v, keys) else {
-            return source;
-        };
-        let fails = |key: &&Value| value::eq(key, k, self.budget()).is_err();
-        let mut failing = kv.iter().map(|(key, _)| key).filter(fails);
-        let (Some(key), None) = (failing.next(), failing.next()) else {
-            return source;
-        };
-        let Ok(at) = self.origin(f, env, cx) else {
-            return source;
-        };
-        match &at.e.kind {
-            ExprKind::FuncCons(binds, _) if binds.len() == 1 => {
-                let keys = self.member_sources(&binds[0].set, &at.env, &at.cx);
-                self.member_source(&keys, key)
-            }
-            _ => source,
-        }
-    }
-
-    /// Whether the path `keys` from `v` leads through functions on intervals alone to one its next
-    /// key is no integer for
-    fn interval_refuses(&self, v: &Value, keys: &[Value]) -> bool {
-        let mut at = v.clone();
-        for k in keys {
-            if !matches!(
-                at,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
-            ) {
-                return false;
-            }
-            if !matches!(k, Value::Int(_)) {
-                return true;
-            }
-            match at.apply(k, self.budget()) {
-                Ok(Some(next)) => at = next,
-                Ok(None) | Err(_) => return false,
-            }
-        }
-        false
-    }
-
-    /// The source of `v`, the value `e` evaluated to in `env` and `cx`: what the value itself
-    /// tells of it, else what the expression does ([`Self::built_by`])
-    pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
-        match self.source_of(v) {
-            ValueSource::Unknown => self.built_by(e, env, cx),
-            known => known,
-        }
-    }
-
     /// Whether TLC's call-stack tool gives `x`, the left operand `a` of a comparison, a source.
     /// The search and the replay of its failing step must class an error alike, so both answer
     /// for the replay. A value neither can trace counts as having none, and its error keeps the
@@ -632,12 +324,13 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> SetSource {
         let source = match self.source_of(x) {
-            ValueSource::Unknown => self.expression_source(a, env, cx),
+            ValueSource::Unknown => self.traced(a, env, cx).source,
             known => known,
         };
         match source {
             ValueSource::Built(_) => SetSource::Expression,
-            ValueSource::Unsourced
+            ValueSource::Viewed(_)
+            | ValueSource::Unsourced
             | ValueSource::Decoded
             | ValueSource::Closure(_)
             | ValueSource::Unknown => SetSource::None,
@@ -663,6 +356,11 @@ impl<'p> Machine<'p> {
         self.eval(e, env, cx).map(|value| (e, value))
     }
 
+    /// Whether TLC fails to list the set `v` whatever its members are
+    pub(crate) fn cannot_list(&self, v: &Value) -> bool {
+        value::definitely_non_enumerable(v, self.budget()).unwrap_or(false)
+    }
+
     /// The source an error comparing two operands leaves through. TLC compares through the left
     /// value, `x.equals(y)`, and a scalar there only prints the right one
     pub(super) fn comparison(
@@ -677,7 +375,20 @@ impl<'p> Machine<'p> {
             }
             // an infinite set refuses any other value without asking it
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
-                self.receiver(a, x, env, cx)
+                self.receiver(a, x, env, cx).own()
+            }
+            // it lists itself first, so the right value raises nothing
+            _ if y.is_set() && self.cannot_list(x) => self.receiver(a, x, env, cx).own(),
+            // no set converts to a function, nor a function to a set
+            _ if x.is_fcn()
+                && !matches!((x, y), (Value::LazyFun(_), _) | (_, Value::LazyFun(_)))
+                || sorted_members(x).is_some()
+                    && (sorted_members(y).is_some() || !matches!(y, Value::Lazy(_)))
+                || made_alike(x, y).is_some()
+                || self.value_sources() == ValueSources::Inherited && x.is_set() && y.is_set() =>
+            {
+                let (of_x, of_y) = (self.provenance(a, env, cx), self.provenance(b, env, cx));
+                self.equality_source((x, &of_x), (y, &of_y))
             }
             _ => self.between(self.receiver(a, x, env, cx), self.receiver(b, y, env, cx)),
         }
@@ -689,10 +400,24 @@ impl<'p> Machine<'p> {
         self.held_value(target, cx)
     }
 
-    /// The value of a function evaluated in `cx`. Once it is a value its holders share it, so
-    /// whoever keeps `target` for later uses must keep this in its place
+    /// `target` as its holders find it now, a value once one of them needed it as one
+    pub(super) fn as_held(&self, target: Callable<'p>) -> Callable<'p> {
+        let held = match &target {
+            Callable::Val(..) => None,
+            Callable::Lambda { object, .. } => match object {
+                FunctionObject::Definition(id) => (self.prog.cache(*id).memo.borrow().value())
+                    .map(|v| (v.clone(), ValueSource::Unsourced)),
+                FunctionObject::Made(value) => {
+                    value.get().map(|v| (v.clone(), ValueSource::Unknown))
+                }
+            },
+        };
+        held.map_or(target, |(v, source)| Callable::Val(v, source))
+    }
+
+    /// The value of a function evaluated in `cx`, which every holder of it shares from here on
     pub(super) fn held_value(&self, target: Callable<'p>, cx: &Ctx) -> R<Value> {
-        match target {
+        match self.as_held(target) {
             Callable::Val(v, _) => Ok(v),
             Callable::Lambda {
                 binds,
@@ -700,68 +425,21 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
-                ..
-            } => self.hold_lambda(binds, sets, body, env, &state.context(cx)),
+                object,
+            } => match object {
+                FunctionObject::Definition(id) => self.share_recursive(id, sets),
+                FunctionObject::Made(value) => {
+                    let held = self.hold_lambda(binds, sets, body, env, &state.context(cx))?;
+                    Ok(value.get_or_init(|| held).clone())
+                }
+            },
         }
-    }
-}
-
-/// An expression whose value others pass on unchanged, with where it is evaluated
-pub(super) struct Origin<'p, 'e> {
-    pub(super) e: &'p Expr,
-    pub(super) env: Env<'p>,
-    pub(super) cx: Ctx<'e>,
-}
-
-/// A chain of definitions longer than [`Machine::origin`] follows
-pub(super) struct ChainTooLong;
-
-/// The sources of a set's members
-pub(crate) enum MemberSources {
-    /// Every member's
-    All(ValueSource),
-    /// Each member as an enumeration writes it, with its source
-    Listed(Vec<(Value, ValueSource)>),
-}
-
-/// Whether `Tool.evalAppl` sets the source of what `e` builds, as it does of the tuples, records
-/// and sets it builds, and of the operand a set operator returns. Fingerprinting a state evaluates
-/// with no call-stack tool, which sets none
-fn builds_with_source(e: &Expr) -> bool {
-    matches!(
-        &e.kind,
-        ExprKind::Tuple(_)
-            | ExprKind::Record(_)
-            | ExprKind::SetEnum(_)
-            | ExprKind::SetMap(..)
-            | ExprKind::FuncSet(..)
-            | ExprKind::RecordSet(_)
-            | ExprKind::Product(_)
-            | ExprKind::Builtin(
-                BuiltinId::Union
-                    | BuiltinId::Intersect
-                    | BuiltinId::SetMinus
-                    | BuiltinId::BigUnion
-                    | BuiltinId::Domain
-                    | BuiltinId::Subset,
-                _,
-            )
-    )
-}
-
-/// Whether evaluating `e` again in one state gives the same value with no effect
-fn evaluates_again(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Var(_) => true,
-        ExprKind::Tuple(xs) | ExprKind::SetEnum(xs) => xs.iter().all(evaluates_again),
-        ExprKind::Record(fields) => fields.iter().all(|(_, x)| evaluates_again(x)),
-        _ => false,
     }
 }
 
 impl<'p> value::LazyEval for Machine<'p> {
     fn filter_member(&self, id: value::LazyFilterId, x: &Value) -> R<bool> {
-        self.filter_test(id, x)
+        self.filter_test(id, x, None)
             .inspect_err(|f| self.leaves_filter(id, &self.filter_set(id), f))
     }
 
@@ -786,13 +464,13 @@ impl<'p> value::LazyEval for Machine<'p> {
             let _g = self.enter()?;
             let entry = self.lazy_filter(id);
             let budget = self.budget();
-            entry.enumerable()?;
+            entry.enumerable(self)?;
             let _deferred = self.defer(Deferral::FilterPredicate);
             let members = Members::of(&entry.set, budget)?;
             for i in 0..members.len() {
                 budget.tick()?;
                 let x = members.get(i, budget)?;
-                if entry.test(self, &x)? {
+                if entry.test(self, &x, None)? {
                     return Ok(false);
                 }
             }
@@ -817,6 +495,13 @@ impl<'p> value::LazyEval for Machine<'p> {
     fn fun_source(&self, id: value::LazyFunId) -> R<Option<String>> {
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
         self.constructor_text(pending.entry().constructor())
+    }
+
+    fn fun_updates(&self, id: value::LazyFunId) -> Vec<Value> {
+        let funs = self.lazy.funs.borrow();
+        (funs[id.0 as usize].entry().excepts.iter())
+            .flat_map(|ex| std::iter::once(&ex.value).chain(&ex.path).cloned())
+            .collect()
     }
 
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
@@ -864,7 +549,17 @@ impl<'p> value::LazyEval for Machine<'p> {
 
     fn fun_print_copy(&self, id: value::LazyFunId) -> R<Value> {
         let copy = self.lazy.funs.borrow()[id.0 as usize].clone();
-        self.alloc_lazy_fun(copy)
+        let copied = self.alloc_lazy_fun(match self.maker() {
+            Maker::CallStack => copy.with_entry(|entry| LazyFunEntry {
+                maker: Maker::CallStack,
+                ..entry
+            }),
+            Maker::Search | Maker::Plain => copy,
+        })?;
+        if let (Value::LazyFun(new), false) = (&copied, self.built_before_pass(id)) {
+            self.built_in_pass(*new);
+        }
+        Ok(copied)
     }
 
     fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
@@ -1023,6 +718,30 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Runs `run`, which works out what TLC would do or record without TLC evaluating anything,
+    /// and leaves every value as TLC holds it: a function it builds is unbuilt again, a set keeps
+    /// none of the members it lists, and no effect runs
+    pub(super) fn unobserved<T>(&self, run: impl FnOnce() -> T) -> T {
+        if self.lazy.unobserved.replace(true) {
+            return run();
+        }
+        let result = {
+            let _deferred = self.defer(Deferral::Verification);
+            run()
+        };
+        self.lazy.unobserved.set(false);
+        let built = self.lazy.built_unobserved.take();
+        self.lazy
+            .converted
+            .set(self.lazy.converted.get() - built.len() as u64);
+        let mut funs = self.lazy.funs.borrow_mut();
+        for id in built {
+            funs[id.0 as usize].leave_unconverted();
+        }
+        drop(funs);
+        result
+    }
+
     fn materialize_fun(&self, id: value::LazyFunId) -> R<Value> {
         let _g = self.enter()?;
         let pending = self.lazy.funs.borrow()[id.0 as usize].clone();
@@ -1046,6 +765,10 @@ impl<'p> Machine<'p> {
             Conversion::WholeOnly(built.clone())
         })?;
         self.lazy.converted.set(self.lazy.converted.get() + 1);
+        self.built_in_pass(id);
+        if self.lazy.unobserved.get() {
+            self.lazy.built_unobserved.borrow_mut().push(id);
+        }
         Ok(built)
     }
 
@@ -1055,9 +778,15 @@ impl<'p> Machine<'p> {
             // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
-            for set in &entry.sets {
-                let sz = value::tlc_size(set, budget)
-                    .inspect_err(|f| self.raised_on(self.source_of(set), &[], f))?;
+            for (bind, set) in entry.binds.iter().zip(&entry.sets) {
+                let sz = value::tlc_size(set, budget).inspect_err(|f| {
+                    let from = || {
+                        self.as_made(entry.maker, || {
+                            self.provenance(&bind.set, &entry.env, &entry.ctx.as_ctx())
+                        })
+                    };
+                    self.listing_refused(set, from, None, f);
+                })?;
                 total = total.saturating_mul(sz);
                 if total > *self.prog.integers.range().end() as u64 {
                     if self.prog.integers == crate::IntegerPolicy::Math {
@@ -1071,14 +800,16 @@ impl<'p> Machine<'p> {
                 }
             }
             let cx = entry.ctx.as_ctx();
-            let mut built = self.build_func_cons_eager(
-                entry.binds,
-                &entry.sets,
-                entry.body,
-                &entry.env,
-                &cx,
-                FunctionBuild::Force,
-            )?;
+            let mut built = self.as_made(entry.maker, || {
+                self.build_func_cons_eager(
+                    entry.binds,
+                    &entry.sets,
+                    entry.body,
+                    &entry.env,
+                    &cx,
+                    FunctionBuild::Force,
+                )
+            })?;
             for ex in entry.excepts {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }

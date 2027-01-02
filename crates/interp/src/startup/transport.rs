@@ -375,7 +375,7 @@ impl<'p> Thaw<'_, 'p> {
     ) -> R<Binding<'p>> {
         let nodes = self.nodes;
         Ok(match b {
-            FrozenBinding::Value(v) => Binding::Val(value(v)?),
+            FrozenBinding::Value(v) => Binding::value(value(v)?),
             FrozenBinding::Thunk(e, env) => Binding::Thunk(nodes.expr(*e)?, self.scope(*env)?),
             FrozenBinding::Argument(e, env) => {
                 Binding::Arg(nodes.expr(*e)?, self.scope(*env)?, Memo::default())

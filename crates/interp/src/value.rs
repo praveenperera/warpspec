@@ -6,12 +6,12 @@ use std::cell::{Cell, OnceCell};
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
     Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, any_lazy_filter,
-    check_diagnostic, cmp, definitely_non_enumerable, eq, failed_filter_error, filter_failure,
-    fingerprinted, fun_sorted, holds_unlisted_union, holds_unsorted, is_empty_reducible,
-    is_reducible, is_unlisted, lazy_len, member, model_type, same, strictly_sorted, subset_at,
-    subseteq, tlc_is_empty, tlc_prints, tlc_size, to_set_enum, union_walk_refused,
-    unprintable_initial, unsorted_enum, unsorted_error, walkable,
+    LazySet, Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
+    any_lazy_filter, check_diagnostic, cmp, definitely_non_enumerable, eq, failed_filter_error,
+    filter_failure, fingerprinted, fun_sorted, holds_unsorted, is_empty_reducible, is_reducible,
+    is_unlisted, is_user_value, lazy_len, member, model_type, same, shares, still_holds,
+    strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints, tlc_size, to_set_enum,
+    union_walk_refused, unprintable, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_value::LIST_LIMIT;
 
@@ -30,7 +30,7 @@ pub(crate) fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&LazySet)) {
 pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
     let mut result = Ok(());
     visit_values(v, &mut |v| {
-        if let Value::Rec(fs, warpspec_tlc_value::RecordForm::Record) = v {
+        if let Value::Rec(fs, RecordForm::Record) = v {
             for (name, _) in fs.iter() {
                 let key = name.as_str();
                 if key.contains("|->") || key.contains([']', ',']) || key.trim() != key {
@@ -313,6 +313,14 @@ impl<T> PendingFunction<T> {
         self.conversion
             .set(conversion)
             .map_err(|_| Fault::Internal("recursive function conversion".into()))
+    }
+
+    /// The same function, and what TLC built of it, with its entry given by `f`
+    pub(crate) fn with_entry(self, f: impl FnOnce(T) -> T) -> Self {
+        Self {
+            entry: self.entry.map(f),
+            ..self
+        }
     }
 
     /// Drops a conversion the search made to read the function where TLC reads nothing of it

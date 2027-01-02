@@ -3,14 +3,14 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId, VarId};
-use warpspec_tlc_value::val::ValueSources;
+use warpspec_tlc_value::{SetSource, val::ValueSources};
 
 use crate::{
     CheckError,
     error::{Fault, R, TlcError},
-    eval::{Ctx, Handle, Machine, St},
+    eval::{Ctx, Handle, Machine, Printing, Provenance, Register, Shown, St},
     load::SpecLoc,
-    value::{Lazy, LazyFilterId, LazyFunId, Origin, Value, tlc_prints},
+    value::{self, Lazy, LazyFilterId, LazyFunId, Origin, Value},
 };
 
 /// A failure together with the frames active when it was raised
@@ -48,11 +48,46 @@ pub enum DiagnosticStack {
 }
 
 impl ValueSource {
+    /// Where an error the value raises itself leaves through, rather than one of its parts
+    pub(crate) fn own(self) -> Self {
+        match self {
+            Self::Viewed(_) => Self::Unsourced,
+            Self::Built(_) | Self::Unsourced | Self::Decoded | Self::Closure(_) | Self::Unknown => {
+                self
+            }
+        }
+    }
+
+    /// The same value reached through a name or a value that holds it, whose earlier uses may
+    /// have sorted it
+    pub(crate) fn kept(self) -> Self {
+        match self {
+            Self::Viewed(v) if v.order == Order::Written => Self::Viewed(Viewed {
+                order: Order::Either,
+                ..v
+            }),
+            _ => self,
+        }
+    }
+
+    /// The same value once a use has sorted it
+    pub(crate) fn sorted(self) -> Self {
+        match self {
+            Self::Viewed(v) => Self::Viewed(Viewed {
+                order: Order::Sorted,
+                ..v
+            }),
+            _ => self,
+        }
+    }
+
     /// The source an error leaves through where this receiver's operation asks an operand from
     /// `operand` to compare itself: a receiver built in the pass wraps whatever the operand
     /// raises, and one with no source wraps nothing
     pub(crate) fn with_operand(self, operand: Self) -> Self {
         match (self, operand) {
+            (Self::Viewed(v), _) if !v.holds => Self::Unsourced.with_operand(operand),
+            (_, Self::Viewed(v)) if !v.holds => self.with_operand(Self::Unsourced),
             (Self::Built(_), _)
             | (
                 Self::Unsourced | Self::Decoded | Self::Closure(_),
@@ -62,9 +97,9 @@ impl ValueSource {
             (Self::Unsourced | Self::Decoded, Self::Closure(_)) => operand,
             (
                 Self::Unsourced | Self::Decoded | Self::Closure(_),
-                Self::Built(_) | Self::Unknown,
+                Self::Built(_) | Self::Viewed(_) | Self::Unknown,
             )
-            | (Self::Unknown, _) => Self::Unknown,
+            | (Self::Viewed(_) | Self::Unknown, _) => Self::Unknown,
         }
     }
 }
@@ -200,12 +235,35 @@ pub(crate) enum ValueSource {
     /// TLC holds it with no source, as a constant computed at startup or a value of the state
     /// a step leaves: the operation's error is raised where the operation is
     Unsourced,
+    /// A VIEW built it, which TLC evaluates with no call-stack tool, so it holds no source
+    Viewed(Viewed),
     /// The Java decoder builds the entire graph, including its keys, outside Tool.setSource.
     Decoded,
     /// A filter or function TLC keeps lazy, which `CallStackTool` copies without its source
     Closure(Handle),
     /// The interpreter cannot tell which ([`Thrown::UnknownSource`])
     Unknown,
+}
+
+/// What decides how an error leaves a value a VIEW built, which wraps none itself
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Viewed {
+    /// Whether a part of it may hold a source, as one the state holds does. An error that part
+    /// raises leaves through it
+    pub(crate) holds: bool,
+    /// Where it is a set, how TLC holds its members
+    pub(crate) order: Order,
+}
+
+/// How TLC holds the members of a set enumeration, which decides what a comparison asks:
+/// each member of an unsorted one, in turn, but the value sought of a sorted one
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    /// As the expression that built it lists them
+    Written,
+    Sorted,
+    /// As written unless an earlier use sorted them
+    Either,
 }
 
 /// The expression TLC's call-stack tool built a value at. Only [`Machine::built_at`], which knows
@@ -218,6 +276,21 @@ impl BuildSite {
         self.0
     }
 }
+
+/// Which of TLC's tools made a function or filter it holds unbuilt, which evaluates its body
+/// whichever tool asks for it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Maker {
+    /// The search's, before any diagnostic pass, or outside one
+    Search,
+    /// The pass's call-stack tool, which gives what the body builds its source
+    CallStack,
+    /// The plain tool, with which the pass evaluates a VIEW or a liveness atom
+    Plain,
+}
+
+/// A failure a diagnostic pass placed, set aside while it looks for one TLC meets first
+pub(crate) struct HeldFailure(Option<Frozen>);
 
 /// What an expression reads that the evaluation before it may have given a source
 enum SourcedReads {
@@ -265,11 +338,61 @@ pub(crate) struct CallStack {
     held: RefCell<Vec<bool>>,
     frames: RefCell<Vec<ExprId>>,
     failure: RefCell<Option<Frozen>>,
-    /// The source of each variable's value in the state the pass builds: Init's state, or
+    /// Where each variable's value in the state the pass builds came from: Init's state, or
     /// the successor of the step it replays
-    built: RefCell<Vec<ValueSource>>,
+    built: RefCell<Vec<Provenance>>,
+    /// Where the registers the pass wrote got their values. Any other holds one from before the
+    /// pass, with no source
+    registers: RefCell<HashMap<Register, Provenance>>,
+    /// The functions built during the pass. What any other holds was built before it
+    functions: RefCell<HashSet<LazyFunId>>,
+    /// What each `TLCGet` the pass ran read, named by its key's expression
+    reads: RefCell<HashMap<ExprId, Reads>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
+    /// Whether a filter let through an error it would have caught had no value's source wrapped
+    /// it, so its message is not the one the first pass met
+    escaped: Cell<bool>,
+}
+
+/// What the runs of one `TLCGet` read, and where from
+enum Reads {
+    /// Every value came from one place
+    From(Provenance),
+    /// The values read, and where each came from, unknown where one came from two places
+    Each(Vec<(Value, Provenance)>),
+}
+
+/// Where every one of `reads` came from, unknown where they differ
+fn one_source<'a>(mut reads: impl Iterator<Item = &'a (Value, Provenance)>) -> Provenance {
+    match reads.next() {
+        Some((_, from)) if reads.all(|(_, held)| held == from) => from.clone(),
+        _ => Provenance::UNKNOWN,
+    }
+}
+
+impl Reads {
+    /// The most values told apart
+    const LIMIT: usize = 64;
+
+    fn add(&mut self, value: &Value, from: Provenance) {
+        match self {
+            Self::From(held) if *held == from => {}
+            Self::From(_) => *self = Self::From(Provenance::UNKNOWN),
+            Self::Each(reads) => {
+                if let Some((_, held)) = reads.iter_mut().find(|(v, _)| value::shares(v, value)) {
+                    if *held != from {
+                        *held = Provenance::UNKNOWN;
+                    }
+                } else if reads.len() < Self::LIMIT {
+                    reads.push((value.clone(), from));
+                } else {
+                    let one = reads.iter().all(|(_, held)| *held == from);
+                    *self = Self::From(if one { from } else { Provenance::UNKNOWN });
+                }
+            }
+        }
+    }
 }
 
 /// Whether `v` is a value TLC's call-stack tool never gives a source
@@ -294,38 +417,16 @@ fn holds_no_source(v: &Value) -> bool {
     }
 }
 
-/// Whether TLC can print the value without normalizing a set or materializing a lazy value
-fn formats_without_source(v: &Value) -> bool {
-    match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| formats_without_source(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .all(|(k, x)| formats_without_source(k) && formats_without_source(x)),
-        Value::Lazy(l) => match &**l {
-            Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
-            Lazy::Seq(s) => formats_without_source(s),
-            // a set enumeration of at most one member does zero comparisons in `normalize()`
-            Lazy::Unreduced(xs, _, Origin::Enum) if xs.len() <= 1 => {
-                xs.iter().all(formats_without_source)
-            }
-            _ => false,
-        },
-        Value::LazyFun(_) => false,
-    }
-}
-
 /// The sources of `permuted`, the state SYMMETRY puts in place of the `built` one a pass holds:
 /// `permute` makes a new value, with no source, of each it changes. One that is equal may still
 /// be new, as a set of permuted members is
-pub(crate) fn permuted_sources(built: &[Value], permuted: &[Value]) -> Vec<ValueSource> {
+pub(crate) fn permuted_sources(built: &[Value], permuted: &[Value]) -> Vec<Provenance> {
     built
         .iter()
         .zip(permuted)
         .map(|(old, new)| match old == new {
-            true => ValueSource::Unknown,
-            false => ValueSource::Unsourced,
+            true => Provenance::UNKNOWN,
+            false => Provenance::of(ValueSource::Unsourced),
         })
         .collect()
 }
@@ -335,39 +436,107 @@ impl Machine<'_> {
         self.calls.pass.set(Some(pass));
         self.calls.failure.take();
         self.calls.gone_on.take();
+        self.calls.escaped.set(false);
+        self.calls.functions.borrow_mut().clear();
+        self.forget_sources();
+    }
+
+    /// Notes that a filter let `fault` through. `SetPredValue.member` catches an `EvalException`
+    /// and raises its own error, but not the `FingerprintException` a source makes of one, which
+    /// `demote_module` keeps as the evaluator's own class
+    pub(crate) fn escapes_filter(&self, fault: &Fault) {
+        if self.in_diagnostic() && matches!(fault, Fault::Sourced(_) | Fault::Eval(_)) {
+            self.calls.escaped.set(true);
+        }
+    }
+
+    /// Whether the error the pass met may print another message than the first pass's
+    pub(crate) fn error_escaped(&self) -> bool {
+        self.calls.escaped.get()
+    }
+
+    /// Forgets where the values a pass keeps came from
+    fn forget_sources(&self) {
         self.calls.built.borrow_mut().clear();
+        self.calls.registers.borrow_mut().clear();
+        self.calls.reads.borrow_mut().clear();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
         self.calls.pass.set(None);
         self.calls.gone_on.take();
-        self.calls.built.borrow_mut().clear();
+        self.forget_sources();
         self.calls.failure.take().map(|f| f.diagnostic)
     }
 
+    /// Records that the pass wrote register `to` a value from `from`
+    pub(crate) fn register_written(&self, to: Register, from: Provenance) {
+        if self.in_diagnostic() {
+            self.calls.registers.borrow_mut().insert(to, from);
+        }
+    }
+
+    /// Records that the pass read `value` from register `of` with the key `key` writes, none where
+    /// it read one from `other` instead
+    pub(crate) fn register_read(
+        &self,
+        (key, value): (&Expr, &Value),
+        of: Option<Register>,
+        other: impl FnOnce() -> Provenance,
+    ) {
+        if !self.in_diagnostic() {
+            return;
+        }
+        let from = match of {
+            Some(r) => {
+                (self.calls.registers.borrow().get(&r).cloned()).unwrap_or(Provenance::UNSOURCED)
+            }
+            None => other(),
+        };
+        (self.calls.reads.borrow_mut().entry(key.id()))
+            .or_insert_with(|| Reads::Each(Vec::new()))
+            .add(value, from);
+    }
+
+    /// Where the value the `TLCGet` of `key` read came from, which is `value` where the caller
+    /// knows it. None where the pass has run none
+    pub(crate) fn read_source(&self, key: &Expr, value: Option<&Value>) -> Option<Provenance> {
+        let reads = self.calls.reads.borrow();
+        Some(match reads.get(&key.id())? {
+            Reads::From(from) => from.clone(),
+            Reads::Each(reads) => match value {
+                Some(value) => match reads.iter().find(|(v, _)| value::shares(v, value)) {
+                    Some((_, from)) => from.clone(),
+                    None => one_source(reads.iter().filter(|(v, _)| v == value)),
+                },
+                None => one_source(reads.iter()),
+            },
+        })
+    }
+
     /// Records that the walk building the pass's state assigned variable `var` a value from
-    /// `source`, giving the source it held before, which the walk restores as it backtracks
-    pub(crate) fn hold_source(&self, var: usize, source: ValueSource) -> ValueSource {
+    /// `from`, giving what it held before, which the walk restores as it backtracks
+    pub(crate) fn hold_source(&self, var: usize, from: Provenance) -> Provenance {
         if self.calls.pass.get().is_none() {
-            return ValueSource::Unknown;
+            return Provenance::UNKNOWN;
         }
         let mut built = self.calls.built.borrow_mut();
         if built.len() <= var {
-            built.resize(var + 1, ValueSource::Unknown);
+            built.resize(var + 1, Provenance::UNKNOWN);
         }
-        std::mem::replace(&mut built[var], source)
+        std::mem::replace(&mut built[var], from)
     }
 
-    /// The source of each variable of the state the walk has built so far, which its checks
+    /// Where each variable of the state the walk has built so far came from, which its checks
     /// read once the walk has moved on ([`Self::checking_built`])
-    pub(crate) fn built_sources(&self) -> Vec<ValueSource> {
+    pub(crate) fn built_sources(&self) -> Vec<Provenance> {
         self.calls.built.borrow().clone()
     }
 
     /// Runs `check` over a state the pass built, whose variables hold values from `sources`
     pub(crate) fn checking_built<T>(
         &self,
-        sources: Vec<ValueSource>,
+        sources: Vec<Provenance>,
         check: impl FnOnce() -> T,
     ) -> T {
         let walk = self.calls.built.replace(sources);
@@ -376,20 +545,20 @@ impl Machine<'_> {
         result
     }
 
-    /// The source of the value of variable `var` read in `cx`, `primed` for a read of `x'`:
-    /// a read of the state the pass builds has the source its walk recorded, and one of the
-    /// state a step leaves, which the search built before the pass, has none
-    pub(crate) fn var_source(&self, var: usize, primed: bool, cx: &Ctx<'_>) -> ValueSource {
+    /// Where the value of variable `var` read in `cx` came from, `primed` for a read of `x'`:
+    /// a read of the state the pass builds gives what its walk recorded, and one of the state a
+    /// step leaves, which the search built before the pass, holds no source
+    pub(crate) fn var_provenance(&self, var: usize, primed: bool, cx: &Ctx<'_>) -> Provenance {
         if self.calls.pass.get().is_none() {
-            return ValueSource::Unknown;
+            return Provenance::UNKNOWN;
         }
         // with no next state the evaluation reads only the state the pass builds: Init's
         // predicate, a check of that state, or the inside of a prime
         if primed || matches!(cx.next, St::None) {
             let built = self.calls.built.borrow();
-            built.get(var).copied().unwrap_or(ValueSource::Unknown)
+            built.get(var).cloned().unwrap_or(Provenance::UNKNOWN)
         } else {
-            ValueSource::Unsourced
+            Provenance::UNSOURCED
         }
     }
 
@@ -413,6 +582,62 @@ impl Machine<'_> {
         let result = run();
         self.calls.sources.set(outer);
         result
+    }
+
+    /// Which tool makes a function or filter kept unbuilt here
+    pub(crate) fn maker(&self) -> Maker {
+        match (self.in_diagnostic(), self.untraced()) {
+            (false, _) => Maker::Search,
+            (true, true) => Maker::Plain,
+            (true, false) => Maker::CallStack,
+        }
+    }
+
+    /// Runs `run`, which evaluates the body of a function or filter TLC holds unbuilt, with the
+    /// tool that made it
+    pub(crate) fn as_made<T>(&self, maker: Maker, run: impl FnOnce() -> T) -> T {
+        match maker {
+            Maker::CallStack if self.in_diagnostic() => {
+                self.with_sources(ValueSources::Tracked, run)
+            }
+            Maker::CallStack | Maker::Search | Maker::Plain => run(),
+        }
+    }
+
+    /// Notes that a pass built the function `id`
+    pub(crate) fn built_in_pass(&self, id: LazyFunId) {
+        if self.in_diagnostic() {
+            self.calls.functions.borrow_mut().insert(id);
+        }
+    }
+
+    /// Whether the function `id` held its entries before the pass began, which then hold no source
+    pub(crate) fn built_before_pass(&self, id: LazyFunId) -> bool {
+        !self.calls.functions.borrow().contains(&id)
+    }
+
+    /// The value `v` that the pass assigns a variable, whose functions the call-stack tool made or
+    /// copied, so it evaluates what is left of them (`CallStackTool.eval`)
+    pub(crate) fn held_by_pass(&self, v: Value) -> R<Value> {
+        match self.calls.pass.get() {
+            Some(DiagnosticPass::Init) => v.with_own_functions(self.budget()),
+            Some(DiagnosticPass::Step) | None => Ok(v),
+        }
+    }
+
+    /// Whether the failure held left the closure `of` with nothing known of what it met next
+    pub(crate) fn left_closure(&self, of: Handle) -> bool {
+        (self.calls.failure.borrow().as_ref()).is_some_and(|f| f.doubt == Some(Doubt::Closure(of)))
+    }
+
+    /// Sets the failure held aside, none where the evaluation holds none
+    pub(crate) fn set_aside(&self) -> HeldFailure {
+        HeldFailure(self.calls.failure.take())
+    }
+
+    /// Holds `failure` again
+    pub(crate) fn hold_again(&self, failure: HeldFailure) {
+        self.calls.failure.replace(failure.0);
     }
 
     /// Runs `run` as TLC's `FastTool`, which gives no value a source, so no value's handler
@@ -490,7 +715,7 @@ impl Machine<'_> {
         if !crate::render::unlisted(self.prog, l) {
             return false;
         }
-        let built = self.calls.built.borrow().get(var).copied();
+        let built = self.calls.built.borrow().get(var).map(|from| from.source);
         let stack = match built {
             Some(ValueSource::Built(site)) => match self.prog.locations.get(&site.expr()) {
                 Some(source) => DiagnosticStack::State {
@@ -501,7 +726,8 @@ impl Machine<'_> {
             Some(ValueSource::Unsourced | ValueSource::Decoded) => {
                 DiagnosticStack::Nested(Vec::new())
             }
-            Some(ValueSource::Closure(_) | ValueSource::Unknown) | None => return false,
+            Some(ValueSource::Viewed(_) | ValueSource::Closure(_) | ValueSource::Unknown)
+            | None => return false,
         };
         let Ok(fault) = CheckError::raised(fault.clone()) else {
             return false;
@@ -599,13 +825,20 @@ impl Machine<'_> {
     }
 
     /// The source `Tool.setSource` gives a value TLC builds at `e`, which only its call-stack tool
-    /// does. A VIEW gives what it builds none, but a part of that value may be one the state
-    /// holds, whose own source an error can leave through
+    /// does. What a VIEW builds has none, though a part of it may be one the state holds
     pub(crate) fn built_at(&self, e: &Expr) -> ValueSource {
         match self.value_sources() {
             ValueSources::Tracked => ValueSource::Built(BuildSite(e.id())),
-            ValueSources::Inherited => ValueSource::Unknown,
-            ValueSources::None => ValueSource::Unsourced,
+            ValueSources::Inherited | ValueSources::None => ValueSource::Unsourced,
+        }
+    }
+
+    /// [`Self::built_at`], where a VIEW built it of parts that may hold a source as `holds` says,
+    /// in `order` where it is a set
+    pub(crate) fn built_of(&self, e: &Expr, holds: bool, order: Order) -> ValueSource {
+        match self.value_sources() {
+            ValueSources::Inherited => ValueSource::Viewed(Viewed { holds, order }),
+            ValueSources::Tracked | ValueSources::None => self.built_at(e),
         }
     }
 
@@ -662,10 +895,26 @@ impl Machine<'_> {
             return run();
         }
         if self.untraced() {
-            return match self.reads_no_source(e) {
-                true => self.unsourced(run),
-                false => run(),
-            };
+            if self.value_sources() != ValueSources::Inherited {
+                return run();
+            }
+            if self.reads_no_source(e) {
+                return self.unsourced(run);
+            }
+            let result = run();
+            match &result {
+                Err(f) if !raises_through_values(&e.kind) => {
+                    if let Ok(fault) = CheckError::raised(f.clone()) {
+                        (self.calls.failure.borrow_mut())
+                            .get_or_insert_with(|| self.capture(fault, None, None));
+                    }
+                }
+                Err(_) => {}
+                Ok(_) => {
+                    self.calls.failure.take();
+                }
+            }
+            return result;
         }
         if let Some(g) = self.calls.gone_on.borrow_mut().as_mut()
             && g.pushed.last().or(g.top.as_ref()) != Some(&e.id())
@@ -755,38 +1004,49 @@ impl Machine<'_> {
         &self,
         fault: CheckError,
         source: Option<ExprId>,
-        formatted: &[&Value],
+        formatted: &[Shown<'_>],
     ) {
         if self.calls.pass.get().is_some() {
-            let doubt = self.prints(source.is_some(), formatted);
+            let (source, doubt) = self.message(source, source.is_some(), formatted);
             self.calls
                 .failure
                 .replace(Some(self.capture(fault, source, doubt)));
         }
     }
 
-    /// The doubt over a message that prints `formatted`. An error printing a value inside one
-    /// the pass built (`sourced`) goes through that source too, so only whether it prints matters
-    fn prints(&self, sourced: bool, formatted: &[&Value]) -> Option<Doubt> {
-        let known = formatted
+    /// Where the error TLC raises leaves from, and the doubt over that, when its message prints
+    /// `formatted`. A value TLC fails to print raises its own error in place of the message's,
+    /// which left `source`. An operation on a value the pass built (`sourced`) wraps either
+    fn message(
+        &self,
+        source: Option<ExprId>,
+        sourced: bool,
+        formatted: &[Shown<'_>],
+    ) -> (Option<ExprId>, Option<Doubt>) {
+        let failed = formatted
             .iter()
-            .all(|v| formats_without_source(v) || sourced && tlc_prints(v, self.budget()));
-        (!known).then_some(Doubt::Message)
+            .map(|shown| self.printing(shown))
+            .find(|printing| *printing != Printing::Prints);
+        match failed.unwrap_or(Printing::Prints) {
+            Printing::Prints => (source, None),
+            Printing::Raises(site) => (site.map(BuildSite::expr).or(source), None),
+            Printing::Unknown => (source, (!sourced).then_some(Doubt::Message)),
+        }
     }
 
     /// The error `reason` TLC raises in place of an exception it caught where it is, outside
     /// any value's source. Its call stack stays frozen where the caught one unwound, if it did
-    pub(crate) fn replaces_caught(&self, formatted: &[&Value], reason: String) -> Fault {
+    pub(crate) fn replaces_caught(&self, formatted: &[Shown<'_>], reason: String) -> Fault {
         if self.calls.pass.get().is_some() {
             let fault = CheckError::Raised(TlcError::Eval(reason.clone()));
-            let doubt = self.prints(false, formatted);
+            let (source, doubt) = self.message(None, false, formatted);
             let mut failure = self.calls.failure.borrow_mut();
             match failure.as_mut() {
-                Some(held) if held.unwound => {
+                Some(held) if held.unwound && source.is_none() => {
                     held.diagnostic.fault = fault;
                     held.doubt = doubt;
                 }
-                _ => *failure = Some(self.capture(fault, None, doubt)),
+                _ => *failure = Some(self.capture(fault, source, doubt)),
             }
         }
         Fault::eval(reason)
@@ -798,7 +1058,11 @@ impl Machine<'_> {
         self.evaluator_fault_formatting(&[], reason)
     }
 
-    pub(crate) fn evaluator_fault_formatting(&self, formatted: &[&Value], reason: String) -> Fault {
+    pub(crate) fn evaluator_fault_formatting(
+        &self,
+        formatted: &[Shown<'_>],
+        reason: String,
+    ) -> Fault {
         self.freeze_formatting(
             CheckError::Raised(TlcError::Eval(reason.clone())),
             None,
@@ -809,12 +1073,8 @@ impl Machine<'_> {
 
     /// Holds `fault`, which TLC's `Tool` raises itself where it is, outside any value's source
     pub(crate) fn raised_here(&self, fault: &Fault) {
-        self.raised_here_formatting(&[], fault);
-    }
-
-    pub(crate) fn raised_here_formatting(&self, formatted: &[&Value], fault: &Fault) {
         if let Ok(fault) = CheckError::raised(fault.clone()) {
-            self.freeze_formatting(fault, None, formatted);
+            self.freeze(fault, None);
         }
     }
 
@@ -833,7 +1093,12 @@ impl Machine<'_> {
                     })
                 }
                 Lazy::Unreduced(_, _, Origin::Filter(..)) => ValueSource::Unsourced,
-                _ => ValueSource::Unknown,
+                // a held set raises through the one it lists, which has its own
+                Lazy::Held(..) => ValueSource::Unknown,
+                _ => match l.source() {
+                    SetSource::None => ValueSource::Unsourced,
+                    SetSource::Expression => ValueSource::Unknown,
+                },
             },
             _ => ValueSource::Unknown,
         }
@@ -843,44 +1108,48 @@ impl Machine<'_> {
     /// there (`if (hasSource())`) raises as a `FingerprintException` where it holds one. It
     /// owns that rule for every operation the interpreter runs on a value, whether the error
     /// arose in the operation, whose message prints `formatted`, or in an expression inside it
-    pub(crate) fn raised_on(&self, source: ValueSource, formatted: &[&Value], fault: &Fault) {
+    pub(crate) fn raised_on(&self, source: ValueSource, formatted: &[Shown<'_>], fault: &Fault) {
         if self.calls.pass.get().is_none() {
             return;
         }
         let Ok(raised) = CheckError::raised(fault.clone()) else {
             return;
         };
+        let held = self.calls.failure.borrow().is_some();
         let receiver = match (source, fault) {
             (ValueSource::Built(site), _) => {
                 Receiver::Sourced(self.prog.locations.get(&site.expr()))
             }
+            // what raised it is placed already, or is the value or one of its parts
+            (ValueSource::Viewed(v), _) if v.holds && !held => Receiver::Unknown,
+            (ValueSource::Viewed(_), _) => Receiver::Unsourced,
             (
                 ValueSource::Unsourced
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown,
                 Fault::Sourced(_),
-            ) => match self.value_sources() {
+            ) if self.value_sources() == ValueSources::Tracked => {
                 // the value itself knew it holds a source
-                ValueSources::Tracked => Receiver::Sourced(None),
-                // a value raises as if it held one here, built by the VIEW or read from the state
-                ValueSources::Inherited => Receiver::Unknown,
-                ValueSources::None => Receiver::Unsourced,
-            },
+                Receiver::Sourced(None)
+            }
+            (_, _) if self.value_sources() == ValueSources::None => Receiver::Unsourced,
             (ValueSource::Unsourced | ValueSource::Decoded, _) => Receiver::Unsourced,
             (ValueSource::Closure(id), _) => Receiver::Closure(id),
             (ValueSource::Unknown, _) => Receiver::Unknown,
         };
-        if self.calls.failure.borrow().is_none() {
-            // printing may evaluate, so it runs before the failure is held
-            let doubt = self.prints(matches!(receiver, Receiver::Sourced(_)), formatted);
+        if !held {
             let built = match source {
                 ValueSource::Built(site) => Some(site.expr()),
-                ValueSource::Unsourced
+                ValueSource::Viewed(_)
+                | ValueSource::Unsourced
                 | ValueSource::Decoded
                 | ValueSource::Closure(_)
                 | ValueSource::Unknown => None,
             };
+            // printing may evaluate, so it runs before the failure is held
+            let (built, doubt) =
+                self.message(built, matches!(receiver, Receiver::Sourced(_)), formatted);
             self.calls
                 .failure
                 .replace(Some(self.capture(raised, built, doubt)));
@@ -970,21 +1239,36 @@ impl Machine<'_> {
             Fault::Eval(why) | Fault::Undefined(why) | Fault::Sourced(why) => Fault::Method(why),
             other => other,
         };
-        if let Some(held) = self.calls.failure.borrow_mut().as_mut()
-            && let Ok(raised) = CheckError::raised(fault.clone())
-        {
-            held.diagnostic.fault = raised;
-            if matches!(held.doubt, Some(Doubt::Receiver | Doubt::Closure(_))) {
-                held.doubt = None;
-            }
-            if let DiagnosticStack::Fingerprint { frames, source, .. } = &mut held.diagnostic.stack
-            {
-                let mut frames = std::mem::take(frames);
-                frames.extend(source.take());
-                held.diagnostic.stack = DiagnosticStack::Nested(frames);
-            }
-        }
+        self.raised_in_method(&fault);
         fault
+    }
+
+    /// The result of a module's Java method on evaluated arguments, noting an error it raises
+    pub(crate) fn in_method<T>(&self, result: R<T>) -> R<T> {
+        result.inspect_err(|fault| self.raised_in_method(fault))
+    }
+
+    /// Holds `fault`, which a module's Java method raises outside any value's source, whatever it
+    /// met in the values it was given ([`Self::leaves_method`])
+    fn raised_in_method(&self, fault: &Fault) {
+        if !self.in_diagnostic() {
+            return;
+        }
+        let Ok(raised) = CheckError::raised(fault.clone()) else {
+            return;
+        };
+        if self.calls.failure.borrow().is_none() {
+            return self.freeze(raised, None);
+        }
+        let mut failure = self.calls.failure.borrow_mut();
+        let held = failure.as_mut().expect("the failure just seen");
+        held.diagnostic.fault = raised;
+        held.doubt = None;
+        if let DiagnosticStack::Fingerprint { frames, source, .. } = &mut held.diagnostic.stack {
+            let mut frames = std::mem::take(frames);
+            frames.extend(source.take());
+            held.diagnostic.stack = DiagnosticStack::Nested(frames);
+        }
     }
 
     /// Drops a failure the evaluation caught and goes on from, in the expression it is in

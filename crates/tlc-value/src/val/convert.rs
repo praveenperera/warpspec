@@ -239,10 +239,13 @@ pub fn subset_at(base: &[Value], mut i: u128) -> Value {
     Value::set_sorted(Items::small(out))
 }
 
+const UNION_UNLISTABLE: &str =
+    "Attempted to enumerate UNION(s), but some element of s is nonenumerable.";
+
 /// A lazy set listed under `budget` (enforcing TLC's `ValueVec` set bound), or Unsupported
 /// when it is infinite or too large
-pub fn materialize(l: &Lazy, budget: Budget<'_>) -> R<Value> {
-    materialize_inner(l, budget, true)
+pub fn materialize(set: &LazySet, budget: Budget<'_>) -> R<Value> {
+    materialize_inner(set, budget, true)
 }
 
 #[derive(Clone, Copy)]
@@ -303,7 +306,10 @@ fn product_repeats<'a>(
     Ok(())
 }
 
-pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
+pub(super) fn materialize_inner(set: &LazySet, budget: Budget<'_>, check_bound: bool) -> R<Value> {
+    let l: &Lazy = set;
+    // `elements()` catches what making its enumerator raises
+    let unlistable = |why: String| set.caught(Fault::eval(why), budget);
     if matches!(l, Lazy::Any) {
         return Err(Fault::eval("cannot enumerate ANY"));
     }
@@ -332,7 +338,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 None
             };
             if target.is_none_or(|t| definitely_non_enumerable(t, budget).unwrap_or(false)) {
-                return Err(Fault::Sourced(format!(
+                return Err(unlistable(format!(
                     "Attempted to enumerate the non-enumerable set {s}"
                 )));
             }
@@ -373,7 +379,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
             let mut s = String::new();
             l.write_unlisted(&mut s);
             if definitely_non_enumerable(a, budget).unwrap_or(false) {
-                return Err(Fault::Sourced(format!(
+                return Err(unlistable(format!(
                     "Attempted to enumerate the non-enumerable set {s}"
                 )));
             }
@@ -424,13 +430,8 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
         if is_unlisted(l) {
             let mut s = String::new();
             l.write_unlisted(&mut s);
-            let error =
-                Fault::Sourced(format!("Attempted to enumerate the non-enumerable set {s}"));
-            return Err(unlisted_error(
-                &Value::Lazy(LazySet::new(l.clone())),
-                error,
-                budget,
-            ));
+            let error = unlistable(format!("Attempted to enumerate the non-enumerable set {s}"));
+            return Err(unlisted_error(&Value::Lazy(set.clone()), error, budget));
         }
         // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
         // repeats included
@@ -458,19 +459,20 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
     }
     if let Lazy::Union(s) = l {
         if !walkable(s) {
-            return Err(Fault::Sourced(format!(
+            return Err(unlistable(format!(
                 "Attempted to enumerate the non-enumerable set UNION {s}"
             )));
         }
         let ms = walk(s, budget)?;
         let mut xs = Vec::new();
-        for m in ms.iter() {
+        for (at, m) in ms.iter().enumerate() {
             budget.tick()?;
             if !walkable(m) {
-                return Err(Fault::Sourced(
-                    "Attempted to enumerate UNION(s), but some element of s is nonenumerable."
-                        .into(),
-                ));
+                // the enumerator opens the first member as it is made, and any other as it steps
+                return Err(match at {
+                    0 => unlistable(UNION_UNLISTABLE.into()),
+                    _ => Fault::eval(UNION_UNLISTABLE),
+                });
             }
             let mm = walk(m, budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);
@@ -508,7 +510,7 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
     {
         return Ok(Value::empty_set());
     }
-    match lazy_len(l, budget)? {
+    match lazy_len(set, budget)? {
         Some(n) => {
             // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
             // exact size, bypassing ValueVec.ensureCapacity and therefore -maxSetSize
@@ -539,12 +541,8 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
             }
             if is_unlisted(l) {
                 let error =
-                    Fault::Sourced(format!("Attempted to enumerate the non-enumerable set {s}"));
-                return Err(unlisted_error(
-                    &Value::Lazy(LazySet::new(l.clone())),
-                    error,
-                    budget,
-                ));
+                    unlistable(format!("Attempted to enumerate the non-enumerable set {s}"));
+                return Err(unlisted_error(&Value::Lazy(set.clone()), error, budget));
             }
             return Err(Fault::unsupported(format!(
                 "listing the non-enumerable or very large set {s}"

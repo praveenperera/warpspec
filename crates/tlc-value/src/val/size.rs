@@ -12,7 +12,7 @@ use super::classify::{
 use super::convert::{materialize, materialize_inner};
 use super::identity::interval_len;
 use super::iterate::{has_element_after_init, walks_sorted};
-use super::lazy::{Lazy, Origin, Walk};
+use super::lazy::{Lazy, LazySet, Origin, Walk};
 use super::member::member;
 use super::receiver::{Raised, raise, unrecorded};
 use super::report::filter_failure;
@@ -289,8 +289,8 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
 }
 
 /// How many members a lazy set has, or None when infinite or too many to count
-pub fn lazy_len(l: &Lazy, budget: Budget<'_>) -> R<Option<u64>> {
-    Ok(match l {
+pub fn lazy_len(l: &LazySet, budget: Budget<'_>) -> R<Option<u64>> {
+    Ok(match &**l {
         Lazy::Any => None,
         Lazy::Perms(base) => (1..=tlc_size(base, budget)?).try_fold(1u64, u64::checked_mul),
         Lazy::Interval(a, b) if *a == i64::MIN && *b == i64::MAX => None,

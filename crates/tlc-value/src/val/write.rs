@@ -143,24 +143,22 @@ impl Value {
                 out.push(if record { ']' } else { ')' });
             }
             Value::LazyFun(id) => match mode {
-                Writing::Argument(budget) => {
+                // `FcnLambdaValue.toString` writes the constructor where an entry fails
+                Writing::Strict(budget) | Writing::Argument(budget) => {
                     let eval = budget.lazy_eval()?;
                     match eval.fun_for_message(*id)? {
                         Some(graph) => graph.write_as(out, mode)?,
-                        None => {
-                            out.push_str(&eval.fun_source(*id)?.unwrap_or_else(|| self.to_string()))
-                        }
+                        None => match (eval.fun_source(*id)?, mode) {
+                            (Some(source), _) => out.push_str(&source),
+                            (None, Writing::Strict(_)) => {
+                                return Err(Fault::unsupported(
+                                    "text of a function with a failing entry, whose constructor is not in the spec",
+                                ));
+                            }
+                            (None, _) => out.push_str(&self.to_string()),
+                        },
                     }
                 }
-                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
-                    Ok(v) => v.write_as(out, mode)?,
-                    Err(f @ (Fault::EffectRequired | Fault::Unsupported(_))) => return Err(f),
-                    Err(_) => {
-                        return Err(Fault::unsupported(
-                            "ToString of an infinite lazy function, which TLC writes in its AST form",
-                        ));
-                    }
-                },
                 Writing::Diagnostic => out.push_str("<function>"),
             },
             Value::Lazy(l) => match &**l {
@@ -327,7 +325,7 @@ fn write_received_lazy(
     mode: Writing<'_>,
 ) -> R<()> {
     let l = set.as_ref();
-    let listed = |out: &mut String| materialize(l, budget)?.write_as(out, mode);
+    let listed = |out: &mut String| materialize(set, budget)?.write_as(out, mode);
     // as in `Value::write_as`, the text keeps room for the delimiter after each part
     let written = |v: &Value, out: &mut String| {
         v.write_as(out, mode)?;

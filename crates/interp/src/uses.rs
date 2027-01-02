@@ -234,7 +234,7 @@ impl Analysis {
             // startup has already bound quantified property parameters to concrete values
             ExprKind::Local(slot) if env.is_some() => matches!(
                 crate::eval::lookup(env, slot).0,
-                Binding::Val(crate::value::Value::Int(_))
+                Binding::Val(crate::value::Value::Int(_), _)
             ),
             _ => false,
         };
@@ -340,8 +340,8 @@ impl<T: Summary> Walk<'_, T> {
 
     fn binding(&self, b: &Binding<'_>, seen: &mut HashSet<*const Frame<'static>>) -> T {
         match b {
-            Binding::Val(v) if warpspec_tlc_value::order::stamp(v).holds_lazy() => T::TOP,
-            Binding::Val(_) => T::default(),
+            Binding::Val(v, _) if warpspec_tlc_value::order::stamp(v).holds_lazy() => T::TOP,
+            Binding::Val(..) => T::default(),
             Binding::Thunk(e, env) | Binding::Arg(e, env, _) => {
                 (self.expr)(e).join(self.frames(env, seen))
             }

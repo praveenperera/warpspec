@@ -88,7 +88,13 @@ fn every_run(what: &str, tla: &str, cfg: &str, want: &Tlc) -> Vec<(Run, Value)> 
             Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => code == Some(1),
         };
         if declines {
-            assert_report(&at, code, report, &Tlc::Unsupported);
+            assert_eq!(report["result"], "stopped", "{at}: {report}");
+            let reason = report["error"]["reason"].as_str();
+            let typed = matches!(reason, Some("unsupported" | "unsettled"));
+            assert!(typed, "{at}: {report}");
+            for answer in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
+                assert!(report[answer].is_null(), "{answer} on {at}: {report}");
+            }
         } else {
             answered.push((run, assert_report(&at, code, report, want)));
         }
@@ -131,6 +137,26 @@ fn an_action_meets_the_error_on_a_path_of_a_stored_function() {
             &Tlc::Successor(255, "next_evaluation", &initial),
         );
         every_run(stored.name, &spec, CFG, &Tlc::Passed((3, 3, 3)));
+    }
+}
+
+/// A function passed on as an argument is one object, which a comparison inside the operator it
+/// is passed to builds for the guard after it
+#[test]
+fn a_guard_finds_an_argument_built_where_it_was_passed_on() {
+    for body in [TWO_PATHS, FAILING] {
+        let spec = r"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+R[i \in 0..1] == IF i = 0 THEN @B ELSE R[i - 1]
+Same(h) == h[1] = TRUE /\ h = h
+Step(h) == Same(h) /\ IF x < 9 THEN h[1] ELSE FALSE
+Init == x = 0
+Next == x < 2 /\ Step(R) /\ x' = x + 1
+====
+"
+        .replace("@B", body);
+        every_run("an argument", &spec, CFG, &Tlc::Passed((3, 3, 3)));
     }
 }
 
@@ -209,6 +235,29 @@ fn symmetry_builds_a_stored_function_where_its_comparison_reaches_it() {
                 &Tlc::Passed((4, generated, 4)),
             );
         }
+    }
+}
+
+/// A definition of a LET keeps its value for the state it was computed in. Reading it again in
+/// that state finds the same state, holding the same function, and compares neither
+#[test]
+fn reading_a_kept_value_again_leaves_a_stored_function_unbuilt() {
+    for guard in [
+        r"(LET z == x IN z + z) < 9 /\ f[1]",
+        r"(LET g == f IN g[1] = g[2]) /\ f[1]",
+    ] {
+        let stored = Stored { guard, ..STORED[0] };
+        let view = format!("{CFG}VIEW V\n");
+        let spec = stored.spec(TWO_PATHS);
+        every_run(guard, &spec, &view, &Tlc::Passed((3, 5, 3)));
+        every_run(guard, &spec, CFG, &Tlc::Passed((3, 3, 3)));
+        let initial = [json!({"f": {"0": true, "1": true, "2": true}, "x": 0})];
+        every_run(
+            guard,
+            &stored.spec(FAILING),
+            &view,
+            &Tlc::Successor(255, "next_evaluation", &initial),
+        );
     }
 }
 

@@ -1,5 +1,7 @@
 //! Calling definitions, operator values and functions
 
+use std::rc::Rc;
+
 use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprKind, LocalSlot, OpDef, OpId};
 use warpspec_tlc_value::{RuntimeClass, SelectMiss};
@@ -10,8 +12,9 @@ use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Closure, Env, lookup, push};
 use crate::eval::function::{Applying, Constructor, LazyFunEntry};
-use crate::eval::lazy::Callable;
+use crate::eval::lazy::{Callable, FunctionObject};
 use crate::eval::memo::Memo;
+use crate::eval::provenance::{Key, Provenance, Shown, holds_graph};
 use crate::eval::recursion::{EntryState, RecursiveFunction};
 use crate::eval::state_memo::Memoized;
 use crate::value::{ActionForm, Value};
@@ -34,10 +37,10 @@ impl<'p> Machine<'p> {
     pub(crate) fn local(&self, s: LocalSlot, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let (b, frame) = lookup(env, s);
         match b {
-            Binding::Val(v) => Ok(v.clone()),
+            Binding::Val(v, _) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                match memo.get_callable(cx, self.budget(), None) {
+                match memo.get_callable(cx, self, None) {
                     Some(Callable::Val(v, _)) => return Ok(v),
                     Some(lambda) => {
                         let v = self.held_value(lambda, cx)?;
@@ -56,7 +59,7 @@ impl<'p> Machine<'p> {
                 }
                 let keep = memo.may_keep();
                 if keep {
-                    match memo.get_callable(cx, self.budget(), Some(frame)) {
+                    match memo.get_callable(cx, self, Some(frame)) {
                         Some(Callable::Val(v, _)) => return Ok(v),
                         Some(lambda) => {
                             let v = self.held_value(lambda, cx)?;
@@ -102,12 +105,17 @@ impl<'p> Machine<'p> {
                 && let ExprKind::FuncCons(binds, body) = &op.body.kind
             {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
+                let object = match state {
+                    EntryState::Startup => FunctionObject::Definition(id),
+                    EntryState::Use | EntryState::Captured(_) => FunctionObject::made(),
+                };
                 return Ok(Callable::Lambda {
                     binds,
                     sets,
                     body,
                     env: None,
                     state,
+                    object,
                 });
             }
             let body_mode = if op.rec_fn {
@@ -217,10 +225,10 @@ impl<'p> Machine<'p> {
         Ok(result)
     }
 
-    /// Applies `target` to `args`, evaluating the body lazily under `result_mode` when `Some`
+    /// Applies `target`, what `f` gives, to `args`, evaluating the body lazily under `result_mode` when `Some`
     pub(super) fn apply_callable(
         &self,
-        target: Callable<'p>,
+        (f, target): (&'p Expr, Callable<'p>),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
@@ -241,19 +249,27 @@ impl<'p> Machine<'p> {
                     );
                     return Err(Fault::eval(reason));
                 }
-                let k = self.function_key(args, env, cx)?;
+                let key = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
                     return self
-                        .lazy_fun_apply(id, &k, cx.control)
+                        .lazy_fun_apply(id, &key, cx.control)
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
+                let Key { value: k, built } = key;
+                let of_key = || built.as_deref().cloned().unwrap_or(Provenance::UNKNOWN);
                 return fv
                     .select_placing_miss(&k, self.budget(), |miss, reason| {
                         // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
                         // on a wrong-kind key, and only the receiver on a missing index or field
-                        let formatted: &[&Value] = match miss {
-                            SelectMiss::WrongKeyKind => &[&k],
-                            SelectMiss::OutOfDomain => &[&fv],
+                        let formatted = &[match miss {
+                            SelectMiss::WrongKeyKind => Shown::new(&k, of_key()),
+                            SelectMiss::OutOfDomain => {
+                                Shown::new(&fv, self.operand(f, &fv, env, cx))
+                            }
+                        }];
+                        let source = match source {
+                            ValueSource::Unknown => self.receiver(f, &fv, env, cx),
+                            known => known,
                         };
                         match source {
                             ValueSource::Built(at) => self.freeze_formatting(
@@ -261,7 +277,8 @@ impl<'p> Machine<'p> {
                                 Some(at.expr()),
                                 formatted,
                             ),
-                            ValueSource::Unsourced
+                            ValueSource::Viewed(_)
+                            | ValueSource::Unsourced
                             | ValueSource::Decoded
                             | ValueSource::Closure(_) => self.freeze_formatting(
                                 crate::CheckError::Raised(TlcError::Eval(reason.clone())),
@@ -280,6 +297,11 @@ impl<'p> Machine<'p> {
                             && !k.needs_fingerprint_norm()
                         {
                             self.raised_on(source, &[], fault);
+                        } else if self.in_diagnostic() && holds_graph(&fv) {
+                            let built = self.operand(f, &fv, env, cx);
+                            let source = self.lookup_source(&built, &fv, &k);
+                            let formatted = [Shown::new(&fv, built), Shown::new(&k, of_key())];
+                            self.raised_on(source, &formatted, fault);
                         }
                     })
                     .map(|v| {
@@ -311,7 +333,8 @@ impl<'p> Machine<'p> {
             body,
             env: &fenv,
         };
-        let (key, inner) = self.bind_lambda_key(of, &key, Applying::Value, || {
+        let bound = |at: usize| self.bound_from((f, env, use_cx), (&binds[at], &fenv, cx));
+        let (key, inner) = self.bind_lambda_key(of, &key, Applying::Value, &bound, || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         let (body, inner) = self.bound_entry(body, &inner, &key, &sets)?;
@@ -370,7 +393,7 @@ impl<'p> Machine<'p> {
                 ExprKind::Lit(_) | ExprKind::Const(_) | ExprKind::Var(_) | ExprKind::Primed(_),
             ) => Binding::Thunk(a, env.clone()),
             (Defer::FirstUse, ExprKind::Local(s)) => match lookup(env, *s).0 {
-                Binding::Val(v) => Binding::Val(v.clone()),
+                Binding::Val(v, built) => Binding::Val(v.clone(), built.clone()),
                 _ => Binding::Arg(a, env.clone(), Memo::default()),
             },
             (Defer::FirstUse, _) => Binding::Arg(a, env.clone(), Memo::default()),
@@ -503,7 +526,7 @@ impl<'p> Machine<'p> {
 
     fn call_operator(&self, c: &Closure<'p>, args: Vec<Value>, cx: &Ctx) -> R<Value> {
         let _g = self.enter()?;
-        let slots: Vec<Binding<'p>> = args.into_iter().map(Binding::Val).collect();
+        let slots: Vec<Binding<'p>> = args.into_iter().map(Binding::value).collect();
         match c {
             Closure::Global(id) => {
                 let op = &self.prog.hir.ops[*id];
@@ -567,6 +590,7 @@ impl<'p> Machine<'p> {
                         body: entry.body,
                         env: entry.env.clone(),
                         state: EntryState::Use,
+                        object: FunctionObject::Made(Rc::new(Value::LazyFun(id).into())),
                     }
                 }
             }
@@ -580,6 +604,7 @@ impl<'p> Machine<'p> {
             env: fenv,
             // an action walks the entry on the step being built, not on the function's state
             state: _,
+            object: _,
         } = target
         else {
             if matches!(
@@ -592,7 +617,7 @@ impl<'p> Machine<'p> {
                     "an action through a stored unbuilt function without its closure",
                 ));
             }
-            let Callable::Val(v, _) = self.apply_callable(target, args, env, cx, None)? else {
+            let Callable::Val(v, _) = self.apply_callable((f, target), args, env, cx, None)? else {
                 unreachable!("a built function returns a value")
             };
             return Ok(ActionApplication::Value(v));
@@ -604,12 +629,13 @@ impl<'p> Machine<'p> {
             body,
             env: &fenv,
         };
-        let (arg, out) = self.bind_lambda_key(of, &arg, Applying::Action(f), || {
+        let bound = |at: usize| self.bound_from((f, env, cx), (&binds[at], &fenv, cx));
+        let (arg, out) = self.bind_lambda_key(of, &arg, Applying::Action(f), &bound, || {
             self.build_func_cons(binds, &sets, body, &fenv, cx)
         })?;
         // TLC walks the body even where an update replaced the entry, which drops the update
         if let Some((id, excepts)) = updated
-            && self.updates_entry(&excepts, &arg)?
+            && self.updates_entry(&excepts, &arg.value)?
         {
             return self
                 .lazy_fun_apply(id, &arg, cx.control)
@@ -625,36 +651,38 @@ impl<'p> Machine<'p> {
             binds, body, env, ..
         } = function;
         let Some(helper) = self.function_helper(body, env, binds.len()) else {
-            return is_one_step(body, &|_| false);
+            return is_one_step(body, 0, &|_, _| false);
         };
-        let itself = |call: &Expr| match (&call.kind, &body.kind) {
+        let itself = |call: &Expr, lets: u32| match (&call.kind, &body.kind) {
             (ExprKind::Call(called, _), ExprKind::Call(own, _)) => called == own,
-            // one frame holds the entry's parameters, and the next the LET defining it
+            // past the LETs around the call, one frame holds the entry's parameters, and the
+            // next the LET defining it
             (ExprKind::CallLocal(called, _), ExprKind::CallLocal(own, _)) => {
-                called.depth == 1 && called.idx == own.idx
+                called.depth == lets + 1 && called.idx == own.idx
             }
             _ => false,
         };
-        (helper.body.function_result()).is_some_and(|entry| is_one_step(entry, &itself))
+        (helper.body.function_result()).is_some_and(|entry| is_one_step(entry, 0, &itself))
     }
 }
 
 /// Whether an action through `e` takes one step where `e` is true, as testing its value does.
-/// `itself` tells a call of the function whose entry `e` is
-fn is_one_step(e: &Expr, itself: &dyn Fn(&Expr) -> bool) -> bool {
+/// `itself` tells a call of the function whose entry `e` is, under that many LETs of the entry
+fn is_one_step(e: &Expr, lets: u32, itself: &dyn Fn(&Expr, u32) -> bool) -> bool {
     use ExprKind::*;
-    let one = |e: &Expr| is_one_step(e, itself);
+    let one = |e: &Expr| is_one_step(e, lets, itself);
     match &e.kind {
         Lit(_) | Const(_) | Var(_) => true,
         Not(_) | Neq(..) | NotIn(..) => true,
         Eq(left, _) | In(left, _) => !may_name_primed(left),
         And(parts) => parts.iter().all(one),
         Label(inner) => one(inner),
+        Let(_, inner) => is_one_step(inner, lets + 1, itself),
         If(_, then, other) => one(then) && one(other),
         Case(arms, other) => {
             arms.iter().all(|(_, arm)| one(arm)) && other.as_deref().is_none_or(one)
         }
-        _ => itself(e),
+        _ => itself(e, lets),
     }
 }
 

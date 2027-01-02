@@ -1,0 +1,160 @@
+s \in {x \in {<<0>>} : x \in Any} | s[k] = 0 | - | 2/1
+s = SetToBag({<<0>>}) | s[k] = 0 | - | 1/1
+s = SetToBag({<<0>>}) | s[<<0>>][k] = 0 | - | 1/1
+s = (<<0>> :> 1) | \A x \in DOMAIN s : x[k] = 0 | - | 2/1
+s = TLCEval([i \in {1} |-> <<0>>]) | s[1][k] = 0 | - | 1/1
+s \in TLCEval({<<0>>}) | s[k] = 0 | - | 1/1
+s = <<0>> | 1 = {1, "a"} | - | 2/1
+s = 1 | s = {1, "a"} | - | 2/1
+s = 1 | {1, "a"} = s | - | 2/1
+s = 1 | <<s>> = <<{1, "a"}>> | - | 2/1
+s = 1 | s \in {{1, "a"}} | - | 2/1
+s = 1 | [a |-> {1,"a"}][1] = 1 | - | 2/1
+s = 1 | <<{1,"a"}>>[k] = 1 | - | 2/1
+s = <<{1}>> | s = <<{1,"a"}>> | - | 2/1
+s = Permutations({1,2}) | \A f \in s : f[k] = 1 | - | 1/1
+s = TLCGet(1) | s[k] = 0 | - | 1/1
+s = TLCGet(2) | s[k] = 0 | - | 1/1
+s = TLCGet(3) | s[1][k] = 0 | - | 1/1
+s = TLCGet(1) | s /= <<"a">> | - | 1/1
+TLCSet(4, <<0>>) /\ s = TLCGet(4) | s[k] = 0 | - | 2/1
+TLCSet(4, S0) /\ s = TLCGet(4) | s[k] = 0 | - | 1/1
+s = 0 | TLCSet(4, <<0>>) /\ TLCGet(4)[k] = 0 | - | 2/1
+s = 0 | TLCGet(1)[k] = 0 | - | 1/1
+s = 0 | LET x == TLCGet(1) IN x = x /\ TLCSet(1, <<0>>) /\ x[k] = 0 | - | 1/1
+s = 0 | LET x == TLCGet(1) IN TLCSet(1, <<0>>) /\ x[k] = 0 | - | 2/1
+s = <<TLCGet(1)>> | s[1][k] = 0 | - | 1/1
+s = TLCGet(1) /\ TLCSet(1, <<0>>) | s[k] = 0 | - | 1/1
+s \in {x \in {<<0>>} : TRUE} \cap Seq(Nat) | s[k] = 0 | - | 2/1
+s = SortSeq(<<<<1>>, S0>>, LAMBDA x, y : x[1] < y[1]) | s[1][k] = 0 | - | 1/1
+s = SortSeq(<<<<1>>, S0>>, LAMBDA x, y : x[1] < y[1]) | s[2][k] = 0 | - | 2/1
+s = SortSeq(<<1, 0>>, LAMBDA x, y : x < y) | s[k] = 0 | - | 1/1
+s = S0 | s[k] = 0 | SYMMETRY P | 1/1
+s = [i \in {1} |-> <<0>>] | s[1][k] = 0 | SYMMETRY P | 2/1
+s = [i \in {1} |-> S0] | s[1][k] = 0 | SYMMETRY P | 1/1
+s = [i \in {A,B} |-> <<0>>] | s[A][k] = 0 | SYMMETRY P | 2/1
+s = [i \in {A,B} |-> S0] | s[A][k] = 0 | SYMMETRY P | 1/1
+s = [i \in {A,B} |-> IF i = A THEN S0 ELSE <<0>>] | s[A][k] = 0 | SYMMETRY P | 1/1
+s = [i \in {A,B} |-> IF i = B THEN S0 ELSE <<0>>] | s[A][k] = 0 | SYMMETRY P | 2/1
+s = {<<k, 0>>, <<0, k>>} | \A x \in s : x[k] = 0 | SYMMETRY P | 2/1
+s = <<0>> | s[k] = 0 | SYMMETRY P | 2/1
+s = <<<<k, 0>>>> | s[1][k] = 0 | SYMMETRY P | 2/1
+s = ToString(<<0>>) | s[k] = 0 | - | 1/1
+s = {<<0>>, S0} | \A x \in s : x[k] = 0 | - | 2/1
+s = {S0, <<0>>} | \A x \in s : x[k] = 0 | - | 1/1
+s = <<<<0>>, S0>> | s /= <<<<0>>, <<"a">>>> | - | 2/1
+s = <<S0, <<0>>>> | s /= <<<<0>>, <<"a">>>> | - | 2/1
+s = [i \in {1, 2} |-> IF i = 1 THEN S0 ELSE <<0>>] | s /= [i \in {1, 2} |-> <<"a">>] | - | 1/1
+s = [i \in {A, B} |-> IF i = A THEN S0 ELSE <<0>>] | s /= [i \in {A, B} |-> <<"a">>] | - | 1/1
+s = {<<S0>>, <<<<1>>>>} | s /= {<<<<"a">>>>, <<<<"b">>>>} | - | 2/1
+s = {S0, <<1>>} | s /= {<<"a">>, <<"b">>} | - | 2/1
+s = {<<1>>, S0} | s /= {<<"a">>, <<"b">>} | - | 2/1
+s = {<<1>>, S0} | <<"a">> \notin s | - | 2/1
+s = {<<1>>, S0} | s \cap {<<"a">>} = {} | - | 2/1
+s = [a |-> S0, b |-> <<0>>] | s /= [a |-> <<0>>, b |-> <<"a">>] | - | 2/1
+s = 1 | [i \in {1} |-> i][k] = 1 | - | 1/1
+s = 1 | [i \in {1} |-> i] = 1 | - | 1/1
+s = 1 | 1 = [i \in {1} |-> i] | - | 1/1
+s = 1 | 1 = [i \in {1} |-> (CHOOSE x \in {} : TRUE)] | - | 2/1
+s = 1 | 1 = [i \in {1} |-> {1, "a"}] | - | 2/1
+s = 1 | 1 = [i \in {1, "a"} |-> i] | - | 2/1
+s = 1 | 1 = {{1}, {"a"}} | - | 2/1
+s = 1 | 1 = <<1, {{1}, {"a"}}>> | - | 2/1
+s = 1 | 1 = [i \in {1, 2} |-> {i, "a"}] | - | 2/1
+s = 1 | 1 = {[i \in {1} |-> Bad[i]], [i \in {1} |-> Bad[i + 1]]} | - | 2/1
+s = 1 | 1 = {x \in {1, "a"} : TRUE} | - | 2/1
+s = 1 | 1 = {Bad[x] : x \in {1, 2}} | - | 2/1
+s = 1 | 1 = ({1} \cup {"a"}) | - | 2/1
+s = 1 | 1 = UNION {{1}, {"a"}} | - | 1/1
+s = 1 | 1 = Append(<<>>, {1, "a"}) | - | 2/1
+s = 1 | 1 = [Bad EXCEPT ![1] = {1, "a"}] | - | 2/1
+s = 1 | 1 = ((1 :> {1, "a"}) @@ (2 :> 1)) | - | 2/1
+s = 1 | {1, "a"}[k] = 1 | - | 1/1
+s = 1 | {1, "a"}.a = 1 | - | 2/1
+s = 1 | <<{1, "a"}>>.a = 1 | - | 1/1
+s = 1 | [x \in {1} |-> 1][{1, "a"}] = 1 | - | 2/1
+s = 1 | [x \in 1..2 |-> 1][{1, "a"}] = 1 | - | 2/1
+s = 1 | <<1>>[{1, "a"}] = 1 | - | 2/1
+s = 1 | [a |-> 1][{1, "a"}] = 1 | - | 2/1
+s = 1 | <<{1, "a"}>>[5] = 1 | - | 2/1
+s = 1 | [<<1>> EXCEPT ![{1, "a"}] = 1] = 1 | - | 2/1
+s = 1 | {1, "a"} \in {1} | - | 2/1
+s = 1 | {1, "a"} \in {x \in {1, 2} : x = k} | - | no
+s = 1 | Len({1, "a"}) = 1 | - | 1/1
+s = 1 | {1, "a"} \cup {1} = {1} | - | 2/1
+s = 1 | {1, "a"} > 1 | - | 1/1
+s = 1 | ~{1, "a"} | - | 1/1
+s = 1 | \A x \in <<{1, "a"}>> : TRUE | - | 2/1
+s = 1 | ToString({1, "a"}) = "a" | - | 1/1
+s = {{k}, {A, B}} | \A x \in s : x = 0 | SYMMETRY P | 2/1
+s = {<<A>>, <<B>>} | \A x \in s : x[k] = 0 | SYMMETRY P | 2/1
+s = [i \in {A, B} |-> IF i = k THEN S0 ELSE <<0>>] | s[k][k] = 0 | SYMMETRY P | 1/1
+s = [i \in {A, B} |-> IF i = k THEN S0 ELSE <<0>>] | s[IF k = A THEN B ELSE A][k] = 0 | SYMMETRY P | 2/1
+s = {<<k>>, <<0>>} | \A x \in s : x[2] = 0 | SYMMETRY P | 2/1
+s = <<S0, <<k>>>> | s[1][k] = 0 | SYMMETRY P | 1/1
+s = <<S0, <<k>>>> | s[2][k] = 0 | SYMMETRY P | 2/1
+s = <<<<0>>, S0>> | s[2][k] = 0 | SYMMETRY P | 1/1
+s = [a |-> [i \in {1} |-> <<k>>], b |-> S0] | s.a[1][k] = 0 | SYMMETRY P | 2/1
+s = <<0>> | s[k] = 0 | VIEW VK | 2/1
+s = S0 | s[k] = 0 | VIEW VK | 1/1
+s = [i \in {1} |-> <<0>>] | s[1][k] = 0 | VIEW VK | 2/1
+s = [i \in {1} |-> S0] | s[1][k] = 0 | VIEW VKS | 1/1
+s = <<0>> | s = s | VIEW VS | 2/0
+s = S0 | s = s | VIEW VS | 1/0
+s = <<0>> | s = s | VIEW VB | 1/0
+s = {1} | [x \in {<<0>>, S0} |-> 1]["a"] = 1 | - | 2/1
+s = {1} | [x \in {S0, <<0>>} |-> 1]["a"] = 1 | - | 2/1
+s = {1} | [x \in {<<0>>, <<1>>} |-> 1]["a"] = 1 | - | 2/1
+s = {1} | [x \in {<<7>>, S0, <<1>>} |-> 1]["a"] = 1 | - | 2/1
+s = {1} | [x \in {S0, <<1>>, <<7>>} |-> 1]["a"] = 1 | - | 2/1
+s = {1} | [x \in {S0, <<1>>, <<7>>, <<8>>, {1}} |-> 1]["a"] = 1 | - | 2/1
+s = {1} | (S0 :> 1 @@ <<7>> :> 1)["a"] = 1 | - | 1/1
+s = {1} | (<<7>> :> 1 @@ S0 :> 1)["a"] = 1 | - | 2/1
+s = {1} | [[x \in {<<7>>, S0} |-> 1] EXCEPT !["a"] = 2] = 1 | - | 1/1
+s = [x \in {<<7>>, S0} |-> 1] | s["a"] = 1 | - | 1/1
+s = [x \in {<<7>>, <<8>>} |-> 1] | s["a"] = 1 | - | 2/1
+s = [x \in {<<7>>, S0} |-> 1] | [s EXCEPT !["a"] = 1] = s | - | 1/1
+s = {1} | 1 = {1, "a"} | - | 2/1
+s = {1} | {1, "a"} = 1 | - | 2/1
+s = {1} | 1 = <<{1, "a"}>> | - | 2/1
+s = {1} | TLCSet(1, <<0>>) /\ TLCGet(1)["a"] = 1 | - | 2/1
+s = {1} | \A i \in {1,2} : TLCSet(1, IF i = 1 THEN <<0>> ELSE S0) /\ (i = 1 \/ TLCGet(1)["a"] = 1) | - | 1/1
+s = {1} | TLCSet(1, S0) /\ TLCGet(1)["a"] = 1 | - | 1/1
+s = {1} | [x \in {<<i>> : i \in 1..40} |-> 1]["a"] = 1 | - | 2/1
+s = [x \in {<<i>> : i \in 1..40} |-> 1] | s["a"] = 1 | - | 2/1
+s = [x \in {S0} \cup {<<i>> : i \in 1..40} |-> 1] | s["a"] = 1 | - | 2/1
+s = [x \in {<<i, 0>> : i \in 1..40} |-> 1] | s[<<20, "a">>] = 1 | - | 2/1
+s = [x \in {<<7>>, S0} |-> 1] | s[<<"a">>] = 1 | - | 1/1
+s = [x \in {<<7>>, S0} |-> 1] | s[<<7, 1>>] = 1 | - | 1/1
+s = {1} | \A i \in {1,2} : TLCSet(1, IF i = 1 THEN <<7>> ELSE S0) /\ TLCGet(1)[IF i = 1 THEN 1 ELSE "a"] = 7 | - | 1/1
+s = {1} | \A i \in {1,2} : TLCSet(1, IF i = 1 THEN S0 ELSE <<7>>) /\ TLCGet(1)[IF i = 1 THEN 1 ELSE "a"] = 0 | - | 2/1
+s = {1} | {TLCGet(i) : i \in {1, 2}} = {"a"} | - | 2/1
+s = {1} | TLCSet(1, <<7>>) /\ ({TLCGet(i) : i \in {1, 2}} = {"a", "b"}) | - | 2/1
+s = [x \in {A, B} |-> <<x>>] | s[A]["a"] = 1 | SYMMETRY P | 2/1
+s = <<A, B>> | s["a"] = 1 | SYMMETRY P | 2/1
+s = <<B, A>> | s["a"] = 1 | SYMMETRY P | 2/1
+s = {<<A>>, <<B>>} | "a" \in s | SYMMETRY P | 2/1
+s = [x \in {<<A>>, <<B>>} |-> 1] | s["a"] = 1 | SYMMETRY P | 2/1
+s = [x \in {<<A>>, S0} |-> 1] | s["a"] = 1 | SYMMETRY P | 2/1
+s = [x \in {1, 2} |-> IF x = 1 THEN <<A>> ELSE S0] | s[1]["a"] = 1 | SYMMETRY P | 2/1
+s = [x \in {1, 2} |-> IF x = 1 THEN {<<A>>} ELSE {<<B>>}] | "a" \in s[1] | SYMMETRY P | 2/1
+s = {[x \in {1} |-> <<A>>], [x \in {1} |-> <<B>>]} | \A f \in s : f[1]["a"] = 1 | SYMMETRY P | 2/1
+s = {1} | TRUE | VIEW VGS | 1/0
+s = S0 | TRUE | VIEW VGS | 1/0
+s = <<1>> | TRUE | VIEW VH | 1/0
+s = {1} | TRUE | VIEW VGM | ok
+s = {S0} | TRUE | VIEW VGM | 2/0
+s = {1} | TRUE | VIEW VM | 2/0
+s = 0 | TLCSet(1, <<0>>) /\ Rd[1] = 0 /\ TLCSet(1, S0) /\ Rd["a"] = 1 | - | 1/1
+s = 0 | TLCSet(1, S0) /\ Rd[1] = 0 /\ TLCSet(1, <<0>>) /\ Rd["a"] = 1 | - | 2/1
+s = 0 | \A i \in 1..2 : TLCSet(1, IF i = 1 THEN <<0>> ELSE S0) /\ Rd[IF i = 1 THEN 1 ELSE "a"] = 0 | - | 1/1
+s = 0 | \A i \in 1..2 : TLCSet(i, IF i = 1 THEN <<0>> ELSE S0) /\ Rk(i)[IF i = 1 THEN 1 ELSE "a"] = 0 | - | 1/1
+s = <<0>> | {S0, s, <<"a">>} = {} | - | 2/1
+s = <<0>> | LET S == {S0, s} IN \A x \in S : x["a"] = 0 | - | 1/1
+s = <<0>> | LET S == {s, S0} IN \A x \in S : x["a"] = 0 | - | 2/1
+s = <<0>> | LET S == {S0} \cup {s} IN \A x \in S : x["a"] = 0 | - | 1/1
+s = <<0>> | (CHOOSE x \in {S0, s} : TRUE)["a"] = 0 | - | 1/1
+s = <<0>> | (CHOOSE x \in {s, S0} : TRUE)["a"] = 0 | - | 2/1
+s = <<0>> | (UNION {{S0}, {s}}) = {"a"} | - | 2/1
+s = <<0>> | TLCEval(s)["a"] = 0 | - | 1/1
+s = <<0>> | TLCEval([i \in {1} |-> s])[1]["a"] = 0 | - | 2/1
