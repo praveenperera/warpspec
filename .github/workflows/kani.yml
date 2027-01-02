@@ -45,15 +45,29 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      has_jobs: ${{ steps.plan.outputs.has_jobs }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
           persist-credentials: false
       - id: plan
-        run: python3 scripts/ci_tests.py kani-matrix >> "$GITHUB_OUTPUT"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$BASE" ]; then
+            out=$(python3 scripts/ci_tests.py kani-matrix --base "$BASE")
+          else
+            out=$(python3 scripts/ci_tests.py kani-matrix)
+          fi
+          echo "$out" >> "$GITHUB_OUTPUT"
+          count=$(printf '%s' "${out#matrix=}" | jq '.include | length')
+          echo "has_jobs=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   verify:
     needs: plan
+    if: needs.plan.outputs.has_jobs == 'true'
     name: verify (${{ matrix.package }})
     strategy:
       fail-fast: false

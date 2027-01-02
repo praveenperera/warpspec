@@ -27,7 +27,7 @@ on:
         required: true
       shards:
         description: Number of parallel matrix shards
-        default: "8"
+        default: "2"
         required: true
       fuzztla_ref:
         description: Stock FuzzTLA commit or ref in tlaplus/model-checker-hardening
@@ -147,7 +147,7 @@ jobs:
         id: plan
         env:
           TOTAL_ENTRIES: ${{ inputs.total_entries || '1600' }}
-          SHARDS: ${{ inputs.shards || '8' }}
+          SHARDS: ${{ inputs.shards || '2' }}
           SEED: ${{ inputs.seed || '1' }}
           WARPSPEC_TIMEOUT: ${{ inputs.warpspec_timeout || '120' }}
           FUZZTLA_SHA: ${{ steps.fuzztla.outputs.sha }}

@@ -60,6 +60,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  WARPSPEC_CARGO_PROFILE: ci-test
   # Hosted macOS splits these groups. Windows runs them separately from the generator.
   CLI_TESTS_CORE_FAST: --test alias --test cache_doctor --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test warm_traced_cache
   CLI_TESTS_CORE_SLOW: --test cache_eviction --test upgrade
@@ -193,6 +194,8 @@ jobs:
           cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-internal-ids \
             --commit-range "${BASE_SHA}..${HEAD_REF}" \
             --check-env "PR title" PR_TITLE
+          cargo run --locked --quiet --manifest-path xtask/Cargo.toml -- check-test-ratchet \
+            --base "$BASE_SHA" --head "$HEAD_REF"
 
       - name: Lockfiles match the manifests
         run: |
@@ -216,6 +219,37 @@ jobs:
 
       - name: Package check
         run: cargo run --locked --manifest-path xtask/Cargo.toml -- package-check
+
+  build-linux:
+    needs: [preflight, choose-runner]
+    runs-on: ${{ fromJSON(needs.choose-runner.outputs.runs-on) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+          shared-key: test-cli-ci-test
+
+      - name: Build warpspec and sharded Linux test binaries once
+        run: python3 scripts/ci_tests.py build-linux-bins "$RUNNER_TEMP/prebuilt"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-test-bins
+          path: ${{ runner.temp }}/prebuilt/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
 
   # the parts and shards the test jobs run, from scripts/ci_tests.py, which owns them
   test-plan:
@@ -251,7 +285,7 @@ jobs:
 
   tests:
     name: test (${{ matrix.name }})
-    needs: [preflight, test-plan, choose-runner]
+    needs: [preflight, test-plan, choose-runner, lint, build-linux]
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.test-plan.outputs.matrix) }}
@@ -286,13 +320,28 @@ jobs:
             probe
           fi
 
+      - name: Download prebuilt Linux test binaries
+        if: matrix.part == 'check' || matrix.part == 'tlc' || matrix.part == 'soundness_audit'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-bins
+          path: .
+
+      - name: Prepare prebuilt binaries
+        if: matrix.part == 'check' || matrix.part == 'tlc' || matrix.part == 'soundness_audit'
+        run: |
+          chmod +x "$(jq -r .warpspec prebuilt-manifest.json)"
+          jq -r '.suites[]' prebuilt-manifest.json | xargs -r chmod +x
+          echo "WARPSPEC_PREBUILT_MANIFEST=$GITHUB_WORKSPACE/prebuilt-manifest.json" >> "$GITHUB_ENV"
+
       # one cache per build: the warpspec suites' shards restore what the first cli shard saves
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.part != 'check' && matrix.part != 'tlc' && matrix.part != 'soundness_audit'
         with:
           workspaces: |
             . -> target
             xtask -> target
-          shared-key: test-${{ matrix.cache }}
+          shared-key: test-${{ matrix.cache }}-ci-test
           save-if: ${{ matrix.save }}
 
       - name: Report failing shell checks
@@ -351,7 +400,7 @@ jobs:
           python3 scripts/ci_tests.py audit-matrix "$RUNNER_TEMP/modules" >> "$GITHUB_OUTPUT"
 
   soundness:
-    needs: [preflight, choose-runner, audit-plan]
+    needs: [preflight, choose-runner, lint, audit-plan, build-linux]
     name: soundness (${{ matrix.shard }})
     strategy:
       fail-fast: false
@@ -369,12 +418,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      - name: Download prebuilt Linux test binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-test-bins
+          path: .
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: startsWith(matrix.shard, '1/')
         with:
           workspaces: |
             . -> target
             xtask -> target
-          shared-key: test-cli
+          shared-key: test-cli-ci-test
           save-if: false
       - name: Report failing shell checks
         run: |
@@ -383,8 +438,15 @@ jobs:
       - name: Prepare the soundness tests
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          chmod +x "$(jq -r .warpspec prebuilt-manifest.json)"
+          jq -r '.suites[]' prebuilt-manifest.json | xargs -r chmod +x
+          echo "WARPSPEC_PREBUILT_MANIFEST=$GITHUB_WORKSPACE/prebuilt-manifest.json" >> "$GITHUB_ENV"
           echo "WARPSPEC_TEST_CACHE_DIR=$RUNNER_TEMP/cli-test-cache" >> "$GITHUB_ENV"
-          cargo test --locked -p warpspec --test soundness_audit --no-run
+      - name: Check the Linux release inventory
+        if: startsWith(matrix.shard, '1/')
+        run: |
+          cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
+          diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
       - name: Fast soundness regressions
         if: startsWith(matrix.shard, '1/')
         timeout-minutes: 3
@@ -403,11 +465,6 @@ jobs:
             cargo fetch-corpus
           fi
           python3 scripts/ci_tests.py affected-audit "$RUNNER_TEMP/modules" "$SHARD"
-      - name: Check the Linux release inventory
-        if: always() && startsWith(matrix.shard, '1/')
-        run: |
-          cargo xtask release-evidence . --inventory > "$RUNNER_TEMP/inventory.json"
-          diff -u results/release-inventory.json "$RUNNER_TEMP/inventory.json"
 
   host:
     needs: [preflight, choose-runner]
@@ -434,14 +491,17 @@ jobs:
           printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
           echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
       - name: Standalone host Clippy
-        run: cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test chaos --test perf_worker_liveness -- -D warnings
+        run: |
+          cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops -- -D warnings
+          cargo clippy --locked --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi -- -D warnings
 
       - name: Host unit tests, chaos sizing and worker liveness
         env:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --lib
-          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test chaos --test perf_worker_liveness
+          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
+          cargo test --locked --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
 
   macos:
     needs: [preflight, choose-runner]
@@ -523,15 +583,19 @@ jobs:
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           if [ "$PART" = "core-fast" ]; then
-            cargo test --locked -p warpspec-gen
-            cargo test --locked -p warpspec-cachefile
-            cargo test --locked -p warpspec --bins
-            cargo test --locked -p warpspec-metal --lib -- --skip metal
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              cargo test --locked --profile ci-test -p warpspec-gen --lib
+            else
+              cargo test --locked --profile ci-test -p warpspec-gen
+            fi
+            cargo test --locked --profile ci-test -p warpspec-cachefile
+            cargo test --locked --profile ci-test -p warpspec --bins
+            cargo test --locked --profile ci-test -p warpspec-metal --lib -- --skip metal
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked -p warpspec $CLI_TESTS_CORE_FAST -- --skip metal $SKIP_SLOW
+            cargo test --locked --profile ci-test -p warpspec $CLI_TESTS_CORE_FAST -- --skip metal $SKIP_SLOW
           elif [ "$PART" = "core-slow" ]; then
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked -p warpspec $CLI_TESTS_CORE_SLOW -- --skip metal $SKIP_SLOW --test-threads=1
+            cargo test --locked --profile ci-test -p warpspec $CLI_TESTS_CORE_SLOW -- --skip metal $SKIP_SLOW --test-threads=1
           else
             python3 scripts/ci_tests.py run macos-tlc "$SHARD"
           fi
@@ -592,13 +656,18 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
-          # The generator alone took an hour on Windows. Keep the CLI build on the other runner.
+          # Linux crates-gen runs the full pure-Rust generator suite on every PR; Windows runs
+          # generator unit tests on PRs and the full suite on merge groups, master and manual runs.
           if [ "$PART" = "core-slow" ]; then
-            cargo test --locked -p warpspec-gen --no-fail-fast
-            cargo test --locked -p warpspec-cachefile --no-fail-fast
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              cargo test --locked --profile ci-test -p warpspec-gen --lib --no-fail-fast
+            else
+              cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast
+            fi
+            cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast
           elif [ "$PART" = "core-fast" ]; then
             # shellcheck disable=SC2086 # the lists are words
-            cargo test --locked -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
+            cargo test --locked --profile ci-test -p warpspec --no-fail-fast --bins $CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW
           elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             python3 scripts/ci_tests.py run windows-tlc-smoke
           else
@@ -678,11 +747,11 @@ jobs:
         run: '[ "$OUTCOME" = failure ]'
 
   ci-required:
-    needs: [preflight, choose-runner, lint, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
+    needs: [preflight, choose-runner, lint, build-linux, test-plan, tests, audit-plan, soundness, host, macos, windows, action]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 11 and all(.[]; .result == "success")' <<< "$RESULTS"
+          jq -e 'length == 12 and all(.[]; .result == "success")' <<< "$RESULTS"

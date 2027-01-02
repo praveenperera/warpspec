@@ -69,6 +69,7 @@ on:
   push:
     tags:
       - "v*"
+  merge_group:
   pull_request:
     branches:
       - master
@@ -79,11 +80,7 @@ on:
       - scripts/install.sh
       - scripts/install.ps1
       - npm/**
-      - src/**
-      - tests/**
       - build.rs
-      # the sources warpspec embeds or runs, and the rest of the published crates and xtasks
-      - crates/**
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
       - xtask/src/verify/release_record.rs

@@ -33,7 +33,8 @@ prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored
   ci_tests.py matrix --soundness-only [IDS] only audit shards, optionally by number (1,4,7)
   ci_tests.py audit-summary DIR SHA IDS     count audit results on one commit (empty IDS: all)
   ci_tests.py windows-matrix [--pull-request]  Windows jobs as `windows_matrix=<json>`
-  ci_tests.py kani-matrix                   the crates with Kani harnesses, as `matrix=<json>`
+  ci_tests.py kani-matrix [--base REF]      the crates with Kani harnesses, as `matrix=<json>`
+  ci_tests.py build-linux-bins DIR          builds warpspec and sharded Linux test binaries once
   ci_tests.py plan cli                      lists CLI suites per shard and their recorded loads
   ci_tests.py plan windows-tlc              checks coverage of the full Windows TLC suite
   ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
@@ -93,6 +94,9 @@ SHARDED_PARTS = {
     "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
     "macos-tlc": ("tlc", 2),
 }
+
+# Linux suites prebuilt once in CI and shared across shards via WARPSPEC_PREBUILT_MANIFEST
+PREBUILT_LINUX_SUITES = ("check", "tlc", "soundness_audit")
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -154,6 +158,12 @@ SUMMARY = re.compile(
 def fail(message: str) -> NoReturn:
     print(f"ci_tests.py: {message}", file=sys.stderr)
     sys.exit(2)
+
+
+def profile_args() -> list[str]:
+    """Optional Cargo profile flags from WARPSPEC_CARGO_PROFILE (e.g. `ci-test`)."""
+    profile = os.environ.get("WARPSPEC_CARGO_PROFILE", "").strip()
+    return ["--profile", profile] if profile else []
 
 
 def cargo(*args: str, capture: bool = False, env: dict[str, str] | None = None) -> str:
@@ -271,13 +281,89 @@ def validate_kani(crates: list[str], workflow: str) -> None:
             fail(f"kani.yml must list crates/{crate}/** under both paths filters")
 
 
-def kani_matrix(root: Path) -> None:
+def crate_reverse_deps(root: Path) -> dict[str, set[str]]:
+    """Map each crate directory under crates/ to workspace crates that depend on it."""
     import tomllib
 
+    by_pkg: dict[str, str] = {}
+    raw_deps: dict[str, set[str]] = {}
+    for cargo_toml in sorted((root / "crates").glob("*/Cargo.toml")):
+        crate_dir = cargo_toml.parent.name
+        data = tomllib.loads(cargo_toml.read_text())
+        by_pkg[data["package"]["name"]] = crate_dir
+        deps: set[str] = set()
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            deps.update(data.get(section, {}).keys())
+        for target in data.get("target", {}).values():
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                deps.update(target.get(section, {}).keys())
+        raw_deps[crate_dir] = deps
+    rev: dict[str, set[str]] = {c: set() for c in raw_deps}
+    for crate_dir, deps in raw_deps.items():
+        for dep in deps:
+            if dep in by_pkg:
+                rev[by_pkg[dep]].add(crate_dir)
+    return rev
+
+
+def affected_kani_crates(root: Path, changed: set[str]) -> list[str]:
+    """Kani crates directly or transitively affected by `changed` repository paths."""
+    all_kani = kani_crates(root)
+    if any(p in {".github/workflows/kani.yml", "Cargo.toml", "Cargo.lock", "scripts/ci_tests.py"}
+           for p in changed):
+        return all_kani
+    seeds = {Path(p).parts[1] for p in changed
+             if len(Path(p).parts) >= 2 and Path(p).parts[0] == "crates"}
+    if not seeds:
+        return []
+    rev = crate_reverse_deps(root)
+    reached = set(seeds)
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        for nxt in rev.get(cur, ()):
+            if nxt not in reached:
+                reached.add(nxt)
+                stack.append(nxt)
+    return [c for c in all_kani if c in reached]
+
+
+def kani_matrix(root: Path, base: str | None = None) -> None:
+    import tomllib
+
+    selected = kani_crates(root)
+    if base is not None:
+        try:
+            changed = git_paths("diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD", "--")
+        except subprocess.CalledProcessError:
+            changed = {"Cargo.toml"}
+        selected = affected_kani_crates(root, changed)
     jobs = [{"package": tomllib.loads((root / "crates" / crate / "Cargo.toml").read_text())
              ["package"]["name"], "flags": KANI_FLAGS.get(crate, "")}
-            for crate in kani_crates(root)]
+            for crate in selected]
     print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")))
+
+
+def validate_test_coverage(root: Path, ci_workflow: str) -> None:
+    """Require every integration test target in warpspec, host and xtask to be assigned to CI."""
+    warpspec_suites = {p.stem for p in (root / "tests").glob("*.rs")}
+    configured = set(ALL_SHARDED) | SEPARATE_CLI | SERIAL_CLI | GPU_ONLY_SUITES
+    missing_warpspec = sorted(configured - warpspec_suites)
+    if missing_warpspec:
+        fail(f"configured warpspec suites missing from tests/: {', '.join(missing_warpspec)}")
+
+    xtask_suites = {p.stem for p in (root / "xtask/tests").glob("*.rs")}
+    missing_xtask = sorted(XTASK_NEEDS_TLC - xtask_suites)
+    if missing_xtask:
+        fail(f"XTASK_NEEDS_TLC names missing suites: {', '.join(missing_xtask)}")
+
+    blocks = re.split(r"^  ([\w-]+):$", ci_workflow.split("\njobs:\n", 1)[-1], flags=re.M)
+    jobs = dict(zip(blocks[1::2], blocks[2::2]))
+    host_block = jobs.get("host", "")
+    host_suites = sorted(p.stem for p in (root / "crates/host/tests").glob("*.rs"))
+    unrun_host = [s for s in host_suites if not re.search(rf"--test\s+{re.escape(s)}\b", host_block)]
+    if unrun_host:
+        fail(f"crates/host/tests suites not run by ci.yml host job: {', '.join(unrun_host)}")
 
 
 def validate():
@@ -286,7 +372,9 @@ def validate():
         if not load_timings(suite):
             fail(f"missing timings for {suite}")
     validate_audit(ROOT / "tests")
-    validate_workflow((ROOT / ".github/workflows/ci.yml").read_text())
+    ci_workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    validate_workflow(ci_workflow)
+    validate_test_coverage(ROOT, ci_workflow)
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
 
 
@@ -460,16 +548,74 @@ class TestBinary:
     names: list[str]
 
 
+def build_linux_bins(out_dir: str) -> None:
+    """Compile warpspec and sharded Linux test binaries once and stage them with a manifest."""
+    import shutil
+
+    output = cargo(
+        "test", "--locked", *profile_args(), "-p", "warpspec",
+        *[arg for suite in PREBUILT_LINUX_SUITES for arg in ("--test", suite)],
+        "--no-run", "--message-format=json-render-diagnostics", capture=True,
+    )
+    suites: dict[str, Path] = {}
+    cli_bin: Path | None = None
+    for line in output.splitlines():
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact" or not msg.get("executable"):
+            continue
+        target = msg["target"]
+        exe = Path(msg["executable"])
+        if target["name"] == "warpspec" and "bin" in target["kind"]:
+            cli_bin = exe
+        elif target["name"] in PREBUILT_LINUX_SUITES and "test" in target["kind"]:
+            suites[target["name"]] = exe
+    missing = [s for s in PREBUILT_LINUX_SUITES if s not in suites]
+    if cli_bin is None or missing:
+        fail(f"build-linux-bins missing artifacts: cli={cli_bin}, missing_suites={missing}")
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    root_resolved = ROOT.resolve()
+
+    def stage(src: Path) -> str:
+        resolved = src.resolve()
+        try:
+            rel = resolved.relative_to(root_resolved)
+        except ValueError:
+            rel = Path("target/prebuilt") / src.name
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(resolved, dst)
+        return str(rel)
+
+    manifest = {
+        "warpspec": stage(cli_bin),
+        "suites": {name: stage(exe) for name, exe in sorted(suites.items())},
+    }
+    (dest / "prebuilt-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
 def listed(suite: str) -> TestBinary:
     """Compile once and use Cargo's exact artifact for both preflight and execution."""
-    output = cargo("test", "--locked", "-p", "warpspec", "--test", suite,
-                   "--no-run", "--message-format=json-render-diagnostics", capture=True)
-    artifacts = [Path(msg["executable"]) for msg in map(json.loads, output.splitlines())
-                 if msg["reason"] == "compiler-artifact" and msg.get("executable")
-                 and msg["target"]["name"] == suite and "test" in msg["target"]["kind"]]
-    if len(artifacts) != 1:
-        fail(f"expected one {suite} test binary, found {artifacts}")
-    binary = artifacts[0]
+    if manifest_env := os.environ.get("WARPSPEC_PREBUILT_MANIFEST"):
+        manifest = json.loads(Path(manifest_env).read_text())
+        rel = manifest.get("suites", {}).get(suite)
+        if rel is None:
+            fail(f"prebuilt manifest {manifest_env} lacks suite {suite}")
+        cli_rel = manifest.get("warpspec")
+        if not cli_rel or not (ROOT / cli_rel).is_file():
+            fail(f"prebuilt warpspec binary missing at {cli_rel!r}")
+        binary = (ROOT / rel).resolve()
+        if not binary.is_file():
+            fail(f"prebuilt {suite} binary missing at {binary}")
+    else:
+        output = cargo("test", "--locked", *profile_args(), "-p", "warpspec", "--test", suite,
+                       "--no-run", "--message-format=json-render-diagnostics", capture=True)
+        artifacts = [Path(msg["executable"]) for msg in map(json.loads, output.splitlines())
+                     if msg["reason"] == "compiler-artifact" and msg.get("executable")
+                     and msg["target"]["name"] == suite and "test" in msg["target"]["kind"]]
+        if len(artifacts) != 1:
+            fail(f"expected one {suite} test binary, found {artifacts}")
+        binary = artifacts[0]
 
     def inventory(*flags: str) -> list[str]:
         out = subprocess.check_output([binary, "--list", "--format", "terse", *flags],
@@ -613,14 +759,20 @@ def run_shard(part: str, shard: str | None, extra: list[str], full: bool) -> Non
     run_exact(binary, mine, extra)
 
 
+TEST_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$")
+
+
 def libtest_results(command):
     proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
                             bufsize=1)
     summaries = []
+    in_ci = os.environ.get("GITHUB_ACTIONS") == "true"
     assert proc.stdout is not None
     for line in proc.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
+        if in_ci and (failed := TEST_FAILED.match(line.strip())):
+            print(f"::error::test failed immediately: {failed.group(1)}", flush=True)
         if m := SUMMARY.match(line):
             summaries.append(tuple(int(x) for x in m.groups()))
     return proc.wait(), summaries
@@ -667,12 +819,13 @@ def run_cli(shard, extra):
     tail = ["--", *extra] if extra else []
     # cargo runs every target when it is given none
     if tests:
-        cargo("test", "--locked", "-p", "warpspec", *tests, *tail)
+        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec", *tests, *tail)
     has_threads = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
     serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
     for s in suites:
         if s in SERIAL_CLI:
-            cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
+            cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec",
+                  "--test", s, "--", *serial_extra)
 
 
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
@@ -691,11 +844,13 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
         run_fixed("tlc", WINDOWS_TLC_SMOKE, extra)
     elif part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
-        cargo("test", "--locked", "--workspace",
+        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
               *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
+        cargo("test", "--locked", "--no-fail-fast", *profile_args(), "-p", "warpspec-lir",
+              "--features", "runner", *tail)
     elif part in CRATE_JOBS:
-        cargo("test", "--locked", *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
-              *tail)
+        cargo("test", "--locked", "--no-fail-fast", *profile_args(),
+              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)), *tail)
     elif part in CLI_JOBS:
         cli_suites()
         root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
@@ -704,7 +859,7 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
             if suite in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in args):
                 args.append("--test-threads=1")
             env = dict(os.environ, WARPSPEC_TEST_CACHE_DIR=str(root.resolve() / suite))
-            cargo("test", "--locked", "-p", "warpspec", "--test", suite,
+            cargo("test", "--locked", *profile_args(), "-p", "warpspec", "--test", suite,
                   *(["--", *args] if args else []), env=env)
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
@@ -1165,6 +1320,10 @@ def dispatch(argv: list[str]) -> None:
             windows_matrix(pull_request=True)
         case ["kani-matrix"] if not extra:
             kani_matrix(ROOT)
+        case ["kani-matrix", "--base", base] if not extra:
+            kani_matrix(ROOT, base)
+        case ["build-linux-bins", out_dir] if not extra:
+            build_linux_bins(out_dir)
         case ["run", part]:
             run(part, None, extra, full)
         case ["run", part, shard]:

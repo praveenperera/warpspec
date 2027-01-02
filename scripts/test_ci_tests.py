@@ -366,7 +366,7 @@ class Preflight(unittest.TestCase):
             ("needs: [preflight, choose-runner", "needs: [choose-runner"),
             ("needs: preflight", "needs: choose-runner"),
             ("macos, windows, action]", "macos, action]"),
-            ("length == 11", "length == 10"),
+            ("length == 12", "length == 11"),
             ("fail-fast: false", "fail-fast: true"),
             ("--skip real_rustc", "--skip real_rustc --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
@@ -374,6 +374,14 @@ class Preflight(unittest.TestCase):
         ]:
             with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.validate_workflow(workflow.replace(old, new, 1))
+
+    def test_validate_test_coverage_rejects_unrun_host_suite(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        ci.validate_test_coverage(ci.ROOT, workflow)
+        broken = workflow.replace("--test spill ", "")
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            ci.validate_test_coverage(ci.ROOT, broken)
+        self.assertIn("spill", err.getvalue())
 
     def test_audit_skip_policy_includes_nested_modules_and_conditional_attributes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,6 +434,18 @@ class KaniPlan(unittest.TestCase):
                 ci.validate_kani(crates, broken)
             self.assertIn("crates/sema", err.getvalue())
 
+    def test_affected_kani_crates_follows_reverse_dependencies(self):
+        # changing warpspec-store affects store and gpu (which depends on store), not sema/tableau
+        store_affected = ci.affected_kani_crates(ci.ROOT, {"crates/store/src/lib.rs"})
+        self.assertIn("store", store_affected)
+        self.assertIn("gpu", store_affected)
+        self.assertNotIn("sema", store_affected)
+        self.assertNotIn("tableau", store_affected)
+        # changing Cargo.toml or kani.yml runs every Kani crate
+        self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"Cargo.toml"}), ci.kani_crates(ci.ROOT))
+        # unrelated files select no Kani crates
+        self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"README.md"}), [])
+
 
 class WindowsShards(unittest.TestCase):
     core = [
@@ -466,8 +486,8 @@ class WindowsShards(unittest.TestCase):
                 patch.object(ci, "cargo") as cargo:
             with redirect_stderr(io.StringIO()):
                 ci.main(["run", "cli", "1/4"])
-            cargo.assert_called_once_with("test", "--locked", "-p", "warpspec", "--bins",
-                                          "--test", "alias")
+            cargo.assert_called_once_with("test", "--locked", "--no-fail-fast", "-p", "warpspec",
+                                          "--bins", "--test", "alias")
             for job, suites in [("widen", ["widen", "cross_product"]),
                                 ("cache_eviction", ["cache_eviction", "upgrade"])]:
                 cargo.reset_mock()
@@ -516,9 +536,16 @@ class WindowsShards(unittest.TestCase):
         for job in (job for job in jobs if job["cache"] == "crates"):
             with patch.object(ci, "cargo") as cargo:
                 ci.main(["run", job["part"]])
-            cargo.assert_called_once()
-            args = list(cargo.call_args.args)
-            self.assertEqual(args[:2], ["test", "--locked"])
+            if job["part"] == "crates":
+                self.assertEqual(cargo.call_count, 2)
+                args = list(cargo.call_args_list[0].args)
+                runner_args = list(cargo.call_args_list[1].args)
+                self.assertEqual(runner_args, ["test", "--locked", "--no-fail-fast",
+                                               "-p", "warpspec-lir", "--features", "runner"])
+            else:
+                cargo.assert_called_once()
+                args = list(cargo.call_args.args)
+            self.assertEqual(args[:3], ["test", "--locked", "--no-fail-fast"])
             named = {flag: {args[i + 1] for i, arg in enumerate(args) if arg == flag}
                      for flag in ("-p", "--exclude")}
             self.assertLessEqual(named["-p"] | named["--exclude"], members)
@@ -593,9 +620,10 @@ class WindowsShards(unittest.TestCase):
             self.assertTrue(calls)
             commands.extend(calls)
         self.assertCountEqual(commands, [
-            "cargo test --locked -p warpspec-gen --no-fail-fast",
-            "cargo test --locked -p warpspec-cachefile --no-fail-fast",
-            "cargo test --locked -p warpspec --no-fail-fast --bins "
+            "cargo test --locked --profile ci-test -p warpspec-gen --lib --no-fail-fast",
+            "cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast",
+            "cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast",
+            "cargo test --locked --profile ci-test -p warpspec --no-fail-fast --bins "
             "$CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW",
         ])
 
@@ -626,7 +654,7 @@ class WindowsShards(unittest.TestCase):
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo test --locked -p warpspec-metal --lib -- --skip metal\n", workflow)
+        self.assertIn("cargo test --locked --profile ci-test -p warpspec-metal --lib -- --skip metal\n", workflow)
         self.assertIn("cargo test --locked -p warpspec-metal --lib\n", workflow)
         opens = []
         for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):
@@ -891,3 +919,30 @@ class TimingWeightedShards(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
                 ci.load_timings("check", bad)
         self.assertEqual(err.exception.code, 2)
+
+    def test_prebuilt_manifest_bypasses_cargo_build_and_profile_forwards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "target/ci-test/warpspec"
+            exe = root / "target/ci-test/deps/check-123"
+            cli.parent.mkdir(parents=True)
+            exe.parent.mkdir(parents=True)
+            cli.write_text("#!/bin/sh\n")
+            exe.write_text("#!/bin/sh\n")
+            manifest = root / "prebuilt-manifest.json"
+            manifest.write_text(json.dumps({
+                "warpspec": "target/ci-test/warpspec",
+                "suites": {"check": "target/ci-test/deps/check-123"},
+            }))
+            with patch.object(ci, "ROOT", root), \
+                    patch.dict(os.environ, WARPSPEC_PREBUILT_MANIFEST=str(manifest)), \
+                    patch.object(ci, "cargo") as cargo_mock, \
+                    patch.object(subprocess, "check_output", return_value="a: test\nb: test\n"):
+                tb = ci.listed("check")
+            cargo_mock.assert_not_called()
+            self.assertEqual(tb.names, ["a", "b"])
+            self.assertEqual(tb.executable, exe.resolve())
+        with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE="ci-test"):
+            self.assertEqual(ci.profile_args(), ["--profile", "ci-test"])
+        with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""):
+            self.assertEqual(ci.profile_args(), [])
