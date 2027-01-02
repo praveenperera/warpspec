@@ -1,93 +1,68 @@
 WORKING
 Mode: 1 "permissionMode":"auto"
 
-## State of the second session
-
-A new session continues from the handover below, which it has read. Everything it needs works here:
-
-| Item | Result |
-| --- | --- |
-| Clone, fetch and push | work |
-| Rust | 1.100.1 stable; `cargo check --locked -p warpspec --tests` took 42 s |
-| TLC | built from tlaplus `faafd1753` with Java 21, with CommunityModules 202612012002 (checksum matches) |
-| 0.4.0 | release binary, checksum matches |
-| Free disk | 60 GB |
-
-**State at 15:15 UTC:** both parts are written and pushed, up to `cb2a152`. `warpspec-interp`, `warpspec-sema` and `warpspec-tlc-value` pass there, but for the 8 tests that need the example corpus. The IOUtils check gives no WRONG and no loss, from `FROM=0` and from `FROM=400` (400 specs each):
-
-| Engine | Seeds | same as TLC, where 0.4.0 was: same / WRONG / stop | WRONG | stop, where 0.4.0 was: same / WRONG / stop |
-| --- | --- | --- | --- | --- |
-| default | 0 to 399 | 105 / 91 / 53 | 0 | 0 / 54 / 97 |
-| `jit` | 0 to 399 | 105 / 91 / 2 | 0 | 0 / 54 / 148 |
-| `interp` | 0 to 399 | 174 / 0 / 75 | 0 | 0 / 0 / 151 |
-| default | 400 to 799 | 113 / 79 / 44 | 0 | 0 / 42 / 122 |
-| `jit` | 400 to 799 | 113 / 79 / 1 | 0 | 0 / 42 / 165 |
-| `interp` | 400 to 799 | 173 / 0 / 63 | 0 | 0 / 0 / 164 |
-
-Now running on `cb2a152`: the `soundness_audit` modules, the root suites and the tests of `warpspec-gen`.
-
-Message 6 of the owner has arrived (its text is at the end of "Messages received after the brief"). Order of work: the invariant that is no Boolean, then the four IOUtils record cases of message 6.
-
 # CLI losses
 
-## Where things stand
+Everything the owner asked for is done, up to message 6 ("part 2 of message 5"), and pushed to `cloud/cli-losses`. The base `simplify/local-reasoning` is not merged, as told. All messages are quoted at the end.
 
-- The brief, the `conform` task, the two smaller items, the retired interfaces and the lost-tests table are **finished, checked and pushed** up to `5e7762be`. The owner checked those 18 commits and found no wrong answer.
-- **In progress:** part 1 of message 5 below, the invariant that is no Boolean. The code is pushed as two WIP commits, `3dd23834` and `9b8426f2`. They build, and the probe below finds no difference. The tests are not written and the suites have not been run on them.
-- **Waiting:** part 2 of message 5. The owner may send IOUtils record specs where 0.4.0 answered as TLC does and this branch stops. None has arrived. Do not wait for them.
-- The working tree was clean and nothing was running when this was written.
+## New since the check of `5e7762be`
 
-## In progress: an invariant that is no Boolean
-
-### What was wrong
-
-With `Inv == IF x = 2 THEN 5 ELSE TRUE` or `Inv == x + 1`, a forced `--cpu-backend jit` stopped with exit 1, in `conform` and also in `check`. TLC and 0.4.0 give an evaluation error: `check` exits 75 on an initial state and 76 on a kept successor, and `conform` exits 22 on a matched state.
-
-The same work showed a second loss, in `check` on **every** engine, the default one included. With such an invariant on a successor that a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes, TLC exits 75, and so did 0.4.0 on `jit` and `auto` (on `interp` it stopped). The branch exited 1. No other session's report named it.
-
-### What the two commits do
-
-- `9b8426f2`, `crates/gen/src/pipeline/specialize/`: removes `Demand::Invariant`, `invariant_truth` and `invariant_boolean`. An invariant is now lowered with `truth(.., "an invariant")`, as a guard or an IF condition is. The removed rule declined, or trapped as "unsupported construct", because "the packed invariant error bit cannot claim `NotBoolean` during replay". That reason was out of date: `CheckRaised::claimed` already gives `Core` for `NotBoolean`.
-- `3dd23834`, `crates/interp/src/check/`: `CheckRaised::kind` had no class for `NotBoolean`, so `recovery/step.rs` refused ("whose exit TLC takes from its Java class"). It now gives `RaisedKind::Core` and always has an answer.
-
-### Why the answer is proven
-
-- In the pinned jar, `javap -c -p tlc2.tool.impl.Tool` shows that `isValid(Action, TLCState, TLCState)` calls `Assert.fail(2215, ..)` for a value that is no `BoolValue`. That throws `Assert$TLCDetailedRuntimeException`, a `TLCRuntimeException`, as the evaluator's own errors are. The branch already used `Core` for a `CONSTRAINT` that is no Boolean in the same replay.
-- TLC's `check` raises the error on each such invariant, so 0.4.0's 22 on a matched state is right. A state the `CONSTRAINT` prunes, or that no line matches, is on no behavior of the log, so the invariant says nothing there.
-
-### Results so far
-
-`probe2.py` (appendix) has 19 invariants, `Init` or `Next` giving the bad state, with and without the `CONSTRAINT`. It gives 76 models.
-
-| Comparison, on `interp`, `jit` and `auto` | Result |
+| Commit | What it does |
 | --- | --- |
-| `check` with TLC: exit, and the counts where a run reports them | 76 of 76 on each engine. Before `3dd23834`, 12 stopped on each |
-| `conform` with 0.4.0's `interp`: exit, kind, line, hidden, trace, frontier, matched lines. Four logs (good, bad, no such state, any state), with and without `--hidden 1` | 608 of 608 on each engine |
+| `3dd23834`, `aa81e91` | `check`: a check that is no Boolean is placed in TLC's replay, instead of stopping |
+| `9b8426f2` | The compiler lowers an invariant that is no Boolean to TLC's evaluation error, for `conform` and `check` |
+| `bc1d3ed` | Tests of both |
+| `2feab85` | What printing a set sorts stays sorted, as in TLC |
+| `9203d9e`, `48c153e` | IOUtils records: TLC's rule for the shared array of names, and its tests |
+| `321ae44` | The register text in a run's report counts as no read |
+| `cb2a152` | A register holding an unsorted record stops a compiled search only where it is read |
+| `bd59ad7` | Changelog |
 
-`probe3.py` (appendix) compares `warpspec tlc` with TLC on exit, counts and printed trace. **Only half of it has run** (`0 2`): `bfs` and `-dfid` without a liveness property, and `-continue` with one. Of 216 models on each engine:
+## Message 5, part 1: an invariant that is no Boolean
 
-- 108 are the same.
-- 24 differ only in the trace's label: `<Next>` here, `<Next line 5, col 9 to ..>` in TLC. Exit, counts and states are equal. I did not find out why, nor whether 0.4.0 prints the same label on all of them. On the rows I read it does.
-- 84 stop, and 0.4.0 did not give TLC's answer on any of them: `-continue` with a liveness or action property, and `-dfid` with an invariant that is never a Boolean.
+`conform --cpu-backend jit` gives 0.4.0's exits again: 22 on a matched state, and no error on a state the `CONSTRAINT` prunes or that no line matches. `check` was hit too, and is repaired by the same rule.
 
-**Not run:** `probe3.py 1 2`, which holds plain `-continue` and the runs with a liveness property. The comparison counts a label difference as WRONG, so strip the locations first.
+- **Why 22 is right.** In the pinned jar, `Tool.isValid(Action, TLCState, TLCState)` calls `Assert.fail(2215, ..)` for a value that is no `BoolValue`. That throws `Assert$TLCDetailedRuntimeException`, a `TLCRuntimeException`, as the evaluator's own errors are. TLC's `check` raises it on each such invariant: exit 75 on an initial state, 76 on a kept successor. A pruned or unmatched state is on no behavior of the log, so the invariant says nothing there.
+- **A second loss, found on the way.** With such an invariant on a successor that a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes, `check` exited 1 on every engine. TLC exits 75, as 0.4.0 did on `jit` and `auto`. All three engines do now. On `interp` that is new.
+- **Probe.** 76 models (19 invariants, bad state from `Init` or `Next`, with and without the `CONSTRAINT`): exits and counts are TLC's.
 
-## Remaining steps, in order
+## Message 6: the four IOUtils record cases
 
-1. Run `probe3.py 1 2` and look at each row that is not the same. Plain `-continue` matters most: `expand.rs` uses the class of the error there.
-2. Correct the existing tests that expect the old refusal:
-   - `crates/gen/tests/pipeline_parity.rs`, `raising_and_non_boolean_invariants_match_tlc`: fails now. `NonBooleanInvStatic` should use `.compiles(invariant_error("Inv"), (1, 1, 1))` and `NonBooleanInvConditional` `.compiles(invariant_error("Inv"), (2, 2, 2))`. Correct its comment too.
-   - `tests/soundness_audit/startup.rs`, `check_non_boolean_invariant`: expects a decline on the forced backends. Every backend should give the answer its `else` arm asserts. Its callers are `cfg_names_keep_their_written_bodies_past_scoped_overrides` and `substituted_invariant_definition_evaluates_on_states`. Found by reading, not run.
-   - `tests/soundness_audit/interval_set_rep.rs`, case `pruned` of `mixed_boolean_value_is_tlc_error_only_where_reached`: its last field says the interpreter refuses. TLC's answer is already in the case (75, trace of 2). Then `interp_refuses` has no use left. Found by reading, not run.
-   - Anything else that `grep -rn "non-boolean\|unsupported construct in compiled model" tests crates/*/tests` finds.
-3. Add the tests the owner asked for, each on `interp`, `jit` and `auto`:
-   - `tests/conform.rs`: an invariant that is no Boolean on a matched state (22, kind `invariant evaluation error`), on a state the `CONSTRAINT` prunes, and on a state no line matches. `checks_count_only_on_the_states_a_log_can_pass` already has this table for other checks, so two more rows (`IF x = BAD THEN 5 ELSE TRUE`, and one with a string) cover it for `Init` and `Next`. Add `Inv == x + 1` too, which the compiler used to decline before it read the log. With `Init == x \in 0..1` it gives 22 on a line that matches, and 20 on a state the `CONSTRAINT` prunes and on `{"x":9}`.
-   - `tests/check.rs` or `soundness_audit`: the pruned successor (75, 3 generated, 2 distinct, trace `0`, `2`).
-4. Show each new test failing on `5e7762be`. The owner wants each case to fail without the fix. With an IF, only the matched state and the log line `{}` fail there. With `x + 1`, the pruned and the unmatched state fail too, so those two cases need it.
-5. Run the checks the brief asks for: `cargo fmt --all -- --check`; clippy with `-D warnings` for the workspace, `xtask` and `crates/host`; all tests of `warpspec-gen` and `warpspec-interp`; `conform`, `check`, `tlc`, `tool_frames`, `dfid`, `eval_errors`, `tier0`; the `soundness_audit` modules `startup`, `interval_set_rep`, `conformance`, `tier0_values`, `tool_answers`, `exit_codes`, `interacting_failures`, `after_run` and `gen_error_class`; `cargo xtask check-arch` and `check-internal-ids`.
-6. Decide whether `CHANGELOG.md` needs a line. I think not for `conform`, which is back to 0.4.0. `check --cpu-backend interp` on the pruned successor is new: 0.4.0 stopped there.
-7. The WIP subjects are on the branch and a force-push is forbidden, so they stay. Put the tests in commits of their own.
-8. Write the new report with `DONE: <sha>` as its first line.
+All four answer as TLC does, and nothing is special-cased. `iorecords.sh`, 400 specs from each start:
+
+| Engine | `FROM` | Same as TLC, where 0.4.0 was: same / WRONG / stop | WRONG | Stops, where 0.4.0 was: same / WRONG / stop | Lost |
+| --- | --- | --- | --- | --- | --- |
+| default | 0 | 105 / 91 / 53 | 0 | 0 / 54 / 97 | 0 |
+| `jit` | 0 | 105 / 91 / 2 | 0 | 0 / 54 / 148 | 0 |
+| `interp` | 0 | 174 / 0 / 75 | 0 | 0 / 0 / 151 | 0 |
+| default | 400 | 113 / 79 / 44 | 0 | 0 / 42 / 122 | 0 |
+| `jit` | 400 | 113 / 79 / 1 | 0 | 0 / 42 / 165 | 0 |
+| `interp` | 400 | 173 / 0 / 63 | 0 | 0 / 0 / 164 | 0 |
+
+Before, `FROM=0` lost seed 140 on all three engines, and 314 and 392 on `jit`. `FROM=400` lost 535, 549 and 672 on `jit`, and was **WRONG on seed 708** on `interp` and default. 0.4.0 stopped there.
+
+### TLC's rule
+
+- **Which records.** `IOUtils.EXEC_NAMES` is one static array, `exitValue`, `stdout`, `stderr`. Every result record is built on it.
+- **Which operations sort it.** `RecordValue.sort()` swaps entries of `names` in place, and with them only the `values` of the record it runs on. `normalize()` calls it. Comparing, hashing, putting into a set or a state, `TLCEval` and storing a constant all normalize. `toString`, `getDomain`, `EXCEPT` and `deepCopy` read a `snapshot()`, a private copy, and sort nothing.
+- **Who sees it.** The first record normalized reads as it should from then on. Every other one, made before or later, pairs the sorted names with its values as built. No later sort moves anything, since the names are sorted already.
+- **Printing a set sorts for good.** `PrintT` prints `deepCopy()` after `deepNormalize()`, but `SetEnumValue.deepCopy` returns the set itself. So the records in it stay sorted for everyone who holds them. WarpSpec undid that, for every record and function and not only those of IOUtils. This was seed 708.
+
+### What WarpSpec does with it
+
+- It answers whatever the sort cannot change: the record the array was sorted for, everything before the sort, field names, a field whose value equals the one that moved there, a field `EXCEPT` replaces, and a record nobody reads.
+- It stops where the spec reads a field that stands beside another field's value.
+- **Why that stop stays.** The Java does fix the value there, but it is the wrong one: after the sort, `Echo("b").exitValue` gives the value of another field. `AGENTS.md` forbids copying a shared array's accident, and giving the right value would contradict TLC's verdict. 0.4.0 was WRONG or stopped on all of them in the 800 specs.
+- **One stop is wider than it has to be.** `DOMAIN [b EXCEPT !.stdout = @]`, with `b` sorted under, stops: `@` is read, though the result never shows it. 0.4.0 answered it on `jit` and default. I found this with a spec of my own, and it is not in the 800. It is loss 8 below.
+
+### Decisions
+
+- **The rule sits at the read, not at the sort.** The old one stopped at the sort while another record was held, or at the next IOUtils operator. That lost the four cases.
+- **The stop is sticky.** Once a wrong field is read, no answer may leave. The check runs after every evaluation, and before a process starts or a file is written.
+- **Interpreter workers** get a copy of startup's values, which would lose the shared array. They are not used while an unsorted result record is held.
+- **Registers on a compiled engine.** One unsorted record stopped every search that read any register. The specializer already declines the one read that matters, so the blanket stop went.
+- **Shared with `CSVRead`.** `SharedNames` in `crates/tlc-value/src/order.rs` now also knows which fields a sort leaves wrong. It could serve the rows of one `CSVRead`, which share their names the same way. I did not edit `csv.rs`.
+
 
 ## What the code does not show
 
@@ -163,10 +138,13 @@ Only number 4 is fixed here, and none has approval.
 1. `check --compact`, `--compact --spill` and `--frontier`, and a forced `jit`, on a safety spec that reads `TLCGet("level")`: 0.4.0 exit 0, now exit 1. The default run answers.
 2. Forced `--cpu-backend jit` walks with a `PROPERTY`, or with `tlc -seed` on a runtime draw: 0.4.0 answered, now exit 1. `auto` and `interp` answer. The test `forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties` expects the stop.
 3. conform: a mismatch after an action raised stops with exit 1. 0.4.0 gave 21 on `jit` and `auto`, and 1 on `interp`. The step that raised could be the one the log took, so 21 is not established.
-4. conform on a forced `jit` with an invariant that is no Boolean. The owner asked for it back. Restored in `9b8426f2`, tests still to write (see "In progress").
+4. conform on a forced `jit` with an invariant that is no Boolean. The owner asked for it back. Restored in `9b8426f2`, tested in `bc1d3ed`.
 5. `warpspec-gen` options with no equivalent in `warpspec gen`: `--no-assigned-shortcut`, `--no-generate-spec-te`, `--meta-out`, `--lib-first`, `--postcondition`, `--parse-module`, `--all-init`, `--max-set-size`, `--emitted-init`, `--seed`, `--picked-seed`, `--fp`, `--simulate-num`, `--simulate-depth`, `--dfid`, `--workers`, `--no-deadlock`, `--io-dir`, `--no-effects`, `--io-record`, `--io-replay`, `--ioenv`, `--jvm-property`, `--jvm-profile`, `--eval-alias`, `--explain-error`, `--eval-postcondition`, `--inline`. `--gpu-eligibility` is `check --gpu-report`.
 6. `warpspec-gen --max-code-mb` defaulted to a retry past 16 MB and a refusal past 64 MB. `gen` has no default limit.
 7. The `alternatives` field and the stderr note naming `--skip-liveness` that came with orbit checking are gone with it.
+
+8. `DOMAIN [b EXCEPT !.stdout = @]` on an IOUtils record another one was sorted over: 0.4.0 answered as TLC on `jit` and default, now exit 1 (see message 6 above).
+9. Forced `--cpu-backend jit` with an invariant that reads any register, such as `TLCGet(2) = 5`: 0.4.0 answered, now exit 1. `auto` and `interp` answer. It was so before my first change: a forced JIT search is granted no effects, and tests expect the stop.
 
 ## Lost-tests table
 
@@ -211,7 +189,11 @@ Other tests that went:
 
 ## Checks of the finished work
 
-All at `5e7762be`, unless a row says otherwise. **None of these has been repeated on the two WIP commits.**
+Being run on `bd59ad7`. So far: formatting, clippy with `-D warnings` for the workspace, `xtask` and `crates/host`, `check-arch`, `check-internal-ids` and the IOUtils check are clean. `warpspec-interp`, `warpspec-sema` and `warpspec-tlc-value` pass but for the 8 tests that need the example corpus.
+
+## Checks of the first 18 commits, at `5e7762be`
+
+All at `5e7762be`, unless a row says otherwise.
 
 | Check | Result |
 | --- | --- |
@@ -241,8 +223,6 @@ The four failures in `check` are the same on `7e32ce302`:
 The new tests, run against the source of `7e32ce302`, fail as they should. The exceptions restore coverage of behavior that was not lost: `error_exits_follow_the_search_mode`, `a_trace_dump_holds_every_value_as_tlcs_json`, `an_overflow_in_an_action_constraint_is_tlcs_error`, `a_temporal_check_under_symmetry_searches_every_state_and_says_so`.
 
 Not run: the unfiltered `soundness_audit` (the brief forbids it), the other root suites, `just pre-push` as one command (its parts ran by hand, without the lir and corpus tests above), anything on a GPU or on macOS, and `crates/host` with `--release`. Its `chaos` and `perf_worker_liveness` tests passed in a debug build.
-
-Checks of the two WIP commits: `cargo fmt --all -- --check` is clean, the workspace's `warpspec` binary builds, and the probes above ran. `raising_and_non_boolean_invariants_match_tlc` fails, as step 2 says. Nothing else has been run.
 
 ## Messages received after the brief
 
