@@ -157,3 +157,26 @@ fn a_function_held_unbuilt_sorts_no_keys() {
         }
     }
 }
+
+/// A scalar of a set refuses a value of another kind itself, and TLC refuses a cast to an integer
+/// before it runs a value's operation
+#[test]
+fn an_error_no_source_reaches_stops_the_count() {
+    let subsets = r"{s \in SUBSET (1..3) : s /= {}}";
+    stays("two sets", subsets, r#"x = {"a"}"#, (1, 1));
+    stays("a sum", FUNCTIONS, "x + 1 = 2", (1, 1));
+    stays(
+        "an updated record",
+        "[a : 1..3]",
+        "[x EXCEPT !.a = 1] = 5",
+        (1, 1),
+    );
+}
+
+/// TLC fails printing `SUBSET f` for a function `f`, through the source of that set. The check
+/// took it for a set TLC prints and counted to the failing state
+#[test]
+fn an_error_printing_a_subset_is_refused() {
+    let inv = r"\A y \in {1} : y = SUBSET x";
+    moves("a subset of a function", "[{5} -> 1..3]", inv);
+}

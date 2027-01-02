@@ -1765,6 +1765,8 @@ fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
         ("part_lookup", "x[0][7] = 0".to_string()),
         ("part_missing", "x[7] = 0".to_string()),
         ("part_update", r#"[x EXCEPT ![0]["a"] = 1] = x"#.to_string()),
+        ("part_cast", "x + 1 = 2".to_string()),
+        ("part_set", format!("x = {{x, {wrong}}}")),
         // `\cup` returns the function itself, with a source
         ("part_returned", format!(r"({{}} \cup x) = [i \in {{0}} |-> {wrong}]")),
         // TLC sorts no keys of a function an unbuilt one holds
@@ -6862,6 +6864,8 @@ mod tests {
                     "part_lookup",
                     "part_missing",
                     "part_update",
+                    "part_cast",
+                    "part_set",
                     "part_returned",
                     "part_held",
                     "named_states",
