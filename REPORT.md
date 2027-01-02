@@ -84,10 +84,28 @@ Two rounds of adversarial comparison with TLC, about 1,600 small specs, found no
 - RecDataWalk 36 / 469, RecTreeSplit 27 / 38, RecFaultOrder exit 14 with 2 / 2: as TLC and v0.4.0.
 - DeepRecursion: still stops ("operator calls nest past 256 levels"). Its calls have constant arguments of 300 and 500; the cause is the nesting limit, not a missing bound, so the rules above do not reach it. It would need a recursion compiled as a real loop. Still a loss against v0.4.0, for the owner to decide.
 - AnomaliesCosmosDB: no longer stops on the budget. It now stops in 2.9 s with "a Java operand with an unresolved evaluation order" (v0.4.0 stopped too).
-- MCBinarySearch: passes the repeat check. It now stops on listing 488,000 initial candidates, which belongs to the branch for initial states.
+- MCBinarySearch: still stops, and v0.4.0 answered it (27,953 / 34,383 in 32 s). It passes the repeat check now. Two other rules stop it. With `MaxSeqLen` of 5 or more, the test of `SortedSeqs` on a known member is not decided at compile time ("a lazy set whose member test runs as it enumerates"). With 2 to 4 it gets past that and stops on `TypeOK`, a membership in a set whose lazy form the syntax does not tell. Membership is another session's, and the first alone would not make the model answer, so I left both.
 - LeastCircularSubstring Medium: not run to the end; listed initial states, also the other branch.
 
-These times are of a build without LTO. The final table uses the release profile.
+The times in this list are of an earlier build without LTO. The table below is the final one.
+
+# Time and memory against v0.4.0
+
+Release builds, forced JIT, two threads, the least of three alternating runs, each with an empty cache. CPU time and peak memory of the whole check, since the two versions do not split the time alike. The machine was also running tests, so CPU time is the fair measure. The base stops on all of these but the last two rows, which I did not time there.
+
+| Model | v0.4.0 | This branch | Time | Memory |
+|---|---|---|---|---|
+| LeastCircularSubstring Small | 0.52 s, 123 MB | 0.14 s, 42 MB | 0.27 | 0.34 |
+| SDP_Attack_Spec (`--seq-words 4` here) | 6.35 s, 851 MB | 2.95 s, 225 MB | 0.46 | 0.26 |
+| SDP_Attack_New_Solution_Spec (`--seq-words 8` here) | 19.96 s, 1,073 MB | 3.29 s, 234 MB | 0.16 | 0.22 |
+| BufferedRandomAccessFile | 55.09 s, 1,576 MB | 15.58 s, 261 MB | 0.28 | 0.17 |
+| RecDataWalk | 1.00 s, 148 MB | 0.23 s, 62 MB | 0.23 | 0.42 |
+| RecTreeSplit | 0.18 s, 121 MB | 0.64 s, 145 MB | **3.6** | 1.20 |
+| RecFaultOrder | 0.17 s, 121 MB | 0.03 s, 36 MB | 0.18 | 0.30 |
+| `[i \in 1..1500 \|-> (i + c) % 7]` | 1.60 s, 183 MB | 0.24 s, 68 MB | 0.15 | 0.37 |
+| `[i \in 1..4096 \|-> (i + c) % 7]` | 10.64 s, 980 MB | 0.95 s, 260 MB | 0.09 | 0.27 |
+
+Exit codes and counts were the same in every pair of runs. AnomaliesCosmosDB stops in both: 0.10 s in v0.4.0, 2.76 s and 431 MB here, because it now gets much further before it stops.
 
 # Trial merge with `cloud/jit-representation` (at 570ca77b, not pushed)
 
@@ -104,10 +122,10 @@ Conflicts and what I did with each:
 
 # Open
 
-- Functions with a fixed domain: 1,500, 2,000 and 4,096 keys `1..n` give TLC's answer in under 0.1 s, also with `--compact 1024` (v0.4.0: 1.8, 3.1 and 17.6 s). Over another domain, such as `0..4095`, a function of more than 64 keys stops here with "a function over more than 64 values of one kind": storing it needs the presence words of `cloud/jit-representation`. The loop itself covers such keys; see the trial merge.
+- Functions with a fixed domain `1..n` give TLC's answer, also at 4,096 keys and with `--compact 1024`. Over another domain, such as `0..4095`, a function of more than 64 keys stops here with "a function over more than 64 values of one kind": storing it needs the presence words of `cloud/jit-representation`. The loop itself covers such keys; see the trial merge.
 - `Append` to a stored sequence of 64 or more entries stops with `encoding_overflow` on forced JIT. TLC and v0.4.0 answer. It stopped before this work too. The room of a computed sequence belongs to `cloud/jit-representation`.
 - When the retry of `cloud/jit-representation` is merged, `interned_corpus_models_check_without_a_rust_toolchain` can drop its two `--seq-words` and expect `jit` instead of `interp` for the automatic choice.
-- Final checks and the release-profile comparison have not been run on the current commit.
+- `RecTreeSplit` compiles more slowly than in v0.4.0, see the table.
 
 # Not mine, seen on the way
 
