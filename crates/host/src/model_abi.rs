@@ -3347,7 +3347,7 @@ mod tests {
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
         unsafe { install(vt, None, P::meta().code) }.unwrap();
         let got = run(&args(None, true));
-        assert!(got.contains("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported"), "{got}");
+        assert!(got.contains(&warpspec_abi::check_order::MergedTwice.to_string()), "{got}");
     }
 
     /// Failures are settled on the ordered walk, which a table before version 21 has none of, so

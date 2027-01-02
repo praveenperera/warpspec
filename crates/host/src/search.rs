@@ -181,9 +181,10 @@ pub(crate) fn run_sized<P: Spec>(
     seen.encoding = None;
     seen.walk_fault = None;
     let route = Route::of::<P>(request, storage);
-    let direct_liveness = request.liveness && !P::meta().symmetry;
+    let numbers_graph = request.liveness
+        && P::meta().temporal_graph() == Ok(warpspec_abi::check_order::TemporalGraph::Direct);
     let numbering =
-        if direct_liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if numbers_graph || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
@@ -228,8 +229,8 @@ fn begin<P: Spec>(
     }
     let (mut live, full_states) = if request.liveness {
         use warpspec_abi::check_order::TemporalGraph;
-        match TemporalGraph::select(meta.symmetry, meta.view) {
-            Err(why) => return refused(crate::HostStop::unsupported(why).into()),
+        match meta.temporal_graph() {
+            Err(why) => return refused(crate::HostStop::unsupported(why.to_string()).into()),
             Ok(TemporalGraph::Direct) => match Recorder::<P>::new(storage.live_spill()) {
                 Ok(recorder) => (Some(recorder), false),
                 Err(e) => return refused(e),

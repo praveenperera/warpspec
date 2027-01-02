@@ -750,3 +750,96 @@ fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
         );
     }
 }
+
+/// `x` counts round 0, 1, 2 while `who` is any member of `P`, and the VIEW leaves out `noise`
+const REDUCED: &str = r"---- MODULE Reduced ----
+EXTENDS Naturals, TLC
+CONSTANTS P
+VARIABLES x, who, noise
+vars == <<x, who, noise>>
+Init == x = 0 /\ who \in P /\ noise = 0
+Next == x' = (x + 1) % 3 /\ who' \in P /\ noise' \in 0..1
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Perms == Permutations(P)
+View == <<x, who>>
+Back == []<>(x = 0)
+Stuck == <>[](x = 0)
+====
+";
+
+/// What reduces the states of [`REDUCED`]: its cfg lines, and TLC's counts, or none where its
+/// temporal answer is about cycles of orbits seen through the VIEW, which no backend gives
+struct Reduced {
+    name: &'static str,
+    cfg: &'static str,
+    counts: Option<(u64, u64, u64)>,
+}
+
+/// TLC (2026.11.28, `-workers 1 -fp 0`) passes Back and violates Stuck under all four. A SYMMETRY
+/// that moves nothing leaves the graph of views as it is, so a check under it answers
+const REDUCTIONS: [Reduced; 4] = [
+    Reduced {
+        name: "VIEW alone",
+        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View",
+        counts: Some((6, 26, 3)),
+    },
+    Reduced {
+        name: "SYMMETRY alone",
+        cfg: "CONSTANTS P = {a, b} a = a b = b\nSYMMETRY Perms",
+        counts: Some((6, 26, 4)),
+    },
+    Reduced {
+        name: "VIEW and SYMMETRY",
+        cfg: "CONSTANTS P = {a, b} a = a b = b\nVIEW View\nSYMMETRY Perms",
+        counts: None,
+    },
+    Reduced {
+        name: "VIEW and a SYMMETRY that moves nothing",
+        cfg: "CONSTANTS P = {a} a = a\nVIEW View\nSYMMETRY Perms",
+        counts: Some((3, 7, 3)),
+    },
+];
+
+#[test]
+fn only_a_symmetry_that_moves_something_stops_temporal_checks_under_a_view() {
+    for reduced in REDUCTIONS {
+        for (property, code) in [("Back", 0), ("Stuck", 13)] {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let cfg = format!(
+                "SPECIFICATION Spec\n{}\nPROPERTY {property}\nCHECK_DEADLOCK FALSE\n",
+                reduced.cfg
+            );
+            let (spec, conf) = write_spec(dir.path(), "Reduced", REDUCED, &cfg);
+            for backend in BACKENDS {
+                let args = ["check", arg(&spec), arg(&conf), "--cpu", "--json"];
+                let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
+                let v = json(&out);
+                let at = format!("{} {property} {backend}", reduced.name);
+                let Some(want) = reduced.counts else {
+                    assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
+                    for field in ["stats", "violation", "lasso_trace", "trace"] {
+                        assert!(v[field].is_null(), "{at}: {v}");
+                    }
+                    continue;
+                };
+                assert_eq!(out.status.code(), Some(code), "{at}: {v}");
+                assert_eq!(counts(&v), want, "{at}: {v}");
+                if code == 0 {
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    continue;
+                }
+                assert_eq!(v["violation"]["property"], "Stuck", "{at}: {v}");
+                let lasso = &v["lasso_trace"];
+                let walked: Vec<u64> = ["stem", "cycle"]
+                    .iter()
+                    .flat_map(|part| lasso[part].as_array().cloned().unwrap_or_default())
+                    .map(|state| state["vars"]["x"].as_u64().expect("x"))
+                    .collect();
+                assert_eq!(walked, [0, 1, 2], "{at}: {v}");
+                assert_eq!(lasso["back_to"]["state"], 1, "{at}: {v}");
+            }
+        }
+    }
+}

@@ -15,6 +15,7 @@
 
 use std::fmt;
 
+use warpspec_abi::check_order::MergedTwice;
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
@@ -144,7 +145,7 @@ pub enum DeclineReason {
     UnsupportedFeature { why: String },
     /// A GPU's liveness pass cannot make the temporal checks of a module the CPU searches run
     DeviceLiveness(ChecksRefusal),
-    /// A temporal PROPERTY under both a VIEW and a SYMMETRY, which no compiled search checks,
+    /// A temporal PROPERTY no graph answers ([`MergedTwice`]), which no compiled search checks,
     /// so a verdict without it could differ from TLC's. The name is the PROPERTY as TLC
     /// reports it
     UncompiledTemporal { name: String },
@@ -237,7 +238,7 @@ impl fmt::Display for DeclineReason {
             Self::DeviceLiveness(refusal) => write!(f, "{refusal}"),
             Self::UncompiledTemporal { name } => write!(
                 f,
-                "the compiled search does not check the temporal property {name} under both a VIEW and a SYMMETRY"
+                "the compiled search does not check the temporal property {name}: {MergedTwice}"
             ),
         }
     }

@@ -546,6 +546,13 @@ fn a_verdict_is_refused_where_an_active_check_is_not_compiled() {
         name: "Reaches".into(),
     };
     assert_eq!(decline_for(&both, RUNTIME), Some(reaches));
+    // the identity alone merges nothing, so the graph of views answers as under no SYMMETRY
+    let still = Case::new(
+        "Verdict",
+        &body.replace("Permutations({a, b})", "Permutations({a})"),
+        &cfg("VIEW Key\nSYMMETRY Sym\n"),
+    );
+    assert_eq!(decline_for(&still, RUNTIME), None);
 }
 
 #[test]
