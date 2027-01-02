@@ -6,7 +6,7 @@
 use serde_json::json;
 
 use super::built::{End, STEP, check};
-use super::{SHARED_CFG, check_conversion, check_function, shared_model};
+use super::{OPAQUE, SHARED_CFG, check_conversion, check_function, shared_model};
 use crate::evaluation_order::{Answer, Decline};
 
 const PAIRS: Decline = Decline::Generation("TLC's order cannot compare every pair of its members");
@@ -120,7 +120,7 @@ fn building_a_function_sorts_its_keys_again() {
             recursive,
             STEP,
             "F = F",
-            End::FailsOr(PAIRS, 1),
+            End::FailsOr(OPAQUE, 1),
         ),
         ("BuiltUpdate", pair, STEP, update, End::FailsOr(PAIRS, 1)),
         (
