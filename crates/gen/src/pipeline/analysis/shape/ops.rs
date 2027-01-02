@@ -1428,7 +1428,7 @@ mod tests {
         let key = proven.value(tree.int(1));
         assert_eq!(proven.builtin(BuiltinId::TlcGet, &[key]), Shapes::DYNAMIC);
         let key = guessed.value(tree.int(1));
-        let integer = guessed.int(Span::OPEN);
+        let integer = guessed.int(Span::new(-1 << 24, (1 << 24) - 1));
         assert_eq!(guessed.builtin(BuiltinId::TlcGet, &[key]), integer);
     }
 

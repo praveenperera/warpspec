@@ -38,6 +38,13 @@
       "<<\"after\", 3, 3, 3>>"
     ]
   },
+  "LevelStored": {
+    "exit": 0, "counts": [41, 41, 41],
+    "trace": [],
+    "prints": [
+
+    ]
+  },
   "PossibleCounts": {
     "exit": 0, "counts": [5, 13, 3],
     "trace": [],
