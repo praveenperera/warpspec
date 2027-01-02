@@ -51,7 +51,7 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let vs = fs
             .iter()
-            .map(|(n, x)| Ok((*n, self.value(x, env, st)?)))
+            .map(|(n, x)| Ok((*n, self.stored_value(x, env, st)?)))
             .collect::<R<Vec<_>>>()?;
         self.make_record(vs, id)
     }
@@ -213,7 +213,7 @@ impl<'a> Spec<'a> {
         let mut vs = Vec::with_capacity(ctxs.len());
         for ctx in ctxs {
             let benv = self.bind_context(binds, &ctx, env, id)?;
-            vs.push(self.value(body, &benv, st)?);
+            vs.push(self.stored_value(body, &benv, st)?);
             // ValueVec grows after evaluating the body, before deduplication.
             self.check_appended(plan, |s| s.int(vs.len()), id)?;
         }
@@ -276,7 +276,7 @@ impl<'a> Spec<'a> {
                 for j in 1..=n {
                     let inner =
                         self.push_env(env, vec![Bound::value(CoreVal::Static(self.tree.int(j)))]);
-                    xs.push(self.raising(raising, |s| s.value(body, &inner, st))?);
+                    xs.push(self.raising(raising, |s| s.stored_value(body, &inner, st))?);
                 }
                 return self.make_seq(xs, id);
             } else {
@@ -285,7 +285,7 @@ impl<'a> Spec<'a> {
                 });
                 return self.sequence_walk(upper, Room::Most(most), id, |s, i, acc| {
                     let inner = s.push_env(env, vec![Bound::value(i)]);
-                    let x = s.raising(raising, |s| s.value(body, &inner, st))?;
+                    let x = s.raising(raising, |s| s.stored_value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
                 });
             }
@@ -339,7 +339,7 @@ impl<'a> Spec<'a> {
             };
             // Sibling keys do not receive one another's results as operands.
             self.entries = base;
-            let v = self.raising(raising, |s| s.value(body, &benv, st))?;
+            let v = self.raising(raising, |s| s.stored_value(body, &benv, st))?;
             largest.join(self.entries);
             keyed.push((key, v));
         }
@@ -350,7 +350,7 @@ impl<'a> Spec<'a> {
     /// The entry `body` of a function whole. TLC may leave the function unbuilt, or build it
     /// later, so an error here stops the run instead ([`super::super::Raising::Entry`])
     fn built_entry(&mut self, body: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        self.raising(self.raising.entry(), |s| s.value(body, env, st))
+        self.raising(self.raising.entry(), |s| s.stored_value(body, env, st))
     }
 
     /// `[x \in S |-> e]` over a set known only at run time, unrolled over every key the
@@ -571,8 +571,8 @@ impl<'a> Spec<'a> {
         st: &St,
         normalize: bool,
     ) -> R<CoreVal> {
-        let dom = self.value(d, env, st)?;
-        let rng = self.value(r, env, st)?;
+        let dom = self.part_value(d, env, st)?;
+        let rng = self.part_value(r, env, st)?;
         self.func_set_on([(dom, d), (rng, r)], id, env, st, normalize)
     }
 
@@ -619,16 +619,18 @@ impl<'a> Spec<'a> {
         if self.always_sorted(&dom) && self.always_sorted(&rng) {
             return build(self, dom, rng);
         }
-        // TLC lists neither set where one of them is empty
-        let no_key = self.any_empty(std::slice::from_ref(&dom), id)?;
-        self.cond(
-            no_key,
-            |s| s.only_empty_function(id),
-            |s| {
-                let listed = rng.clone();
-                s.product_of(vec![rng], id, |s, _| build(s, dom, listed))
-            },
-        )
+        self.raising(self.described_raising(), |s| {
+            // TLC lists neither set where one of them is empty
+            let no_key = s.any_empty(std::slice::from_ref(&dom), id)?;
+            s.cond(
+                no_key,
+                |s| s.only_empty_function(id),
+                |s| {
+                    let listed = rng.clone();
+                    s.product_of(vec![rng], id, |s, _| build(s, dom, listed))
+                },
+            )
+        })
     }
 
     /// The set of the one function of no key
@@ -716,7 +718,7 @@ impl<'a> Spec<'a> {
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
             let name = self.ranked_name(self.input.program.names.text(*n))?;
-            let value = self.value(x, env, st)?;
+            let value = self.part_value(x, env, st)?;
             raw.push((name, (*n, x, value)));
         }
         // TLC evaluates the expressions as written, then checks the product in name order
@@ -773,7 +775,7 @@ impl<'a> Spec<'a> {
                 return unsupported("a product of more sets than 32-bit indices");
             };
             keys.push(self.tree.int(i));
-            sets.push(self.value(x, env, st)?);
+            sets.push(self.part_value(x, env, st)?);
         }
         self.product_of(sets, id, |s, sets| {
             let vals = s.factors(sets, xs, env, st);

@@ -51,6 +51,9 @@ enum Made {
 pub(super) enum Demand {
     /// The value as it is
     Value,
+    /// What another value or a name holds, where TLC keeps a set of functions, records, tuples
+    /// or subsets as written and may never list it
+    Kept,
     /// A set whose canonical members must preserve the assignment stream
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
@@ -71,11 +74,15 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(..), _)
             | (_, Self::Assignment | Self::Injectivity(..)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Value) => true,
+            (
+                Self::Value | Self::Kept | Self::Truth(_) | Self::Invariant,
+                Self::Value | Self::Kept,
+            ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (Self::Value | Self::Truth(_) | Self::Invariant, Self::Truth(_) | Self::Invariant) => {
-                self == needed || sorts::of(val) == Sort::Bool
-            }
+            (
+                Self::Value | Self::Kept | Self::Truth(_) | Self::Invariant,
+                Self::Truth(_) | Self::Invariant,
+            ) => self == needed || sorts::of(val) == Sort::Bool,
         }
     }
 }
@@ -84,6 +91,31 @@ impl<'a> Spec<'a> {
     /// Specializes the value of `e` in `env`, reading the state as `st` says
     pub(super) fn value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
         self.value_by(e, env, st, Demand::Value)
+    }
+
+    /// The value of `e`, which TLC keeps as part of another value, as an argument or not at all
+    pub(super) fn stored_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        self.value_by(e, env, st, Demand::Kept)
+    }
+
+    /// The value of `e`, which TLC lists where it lists the value specialized now
+    pub(super) fn part_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        self.value_by(e, env, st, self.part_demand())
+    }
+
+    pub(super) fn part_demand(&self) -> Demand {
+        match self.listing {
+            true => Demand::Value,
+            false => Demand::Kept,
+        }
+    }
+
+    /// What TLC's failure to sort a part of a set of functions, records, tuples or subsets does
+    pub(super) fn described_raising(&self) -> super::Raising {
+        match self.listing {
+            true => self.raising,
+            false => self.raising.entry(),
+        }
     }
 
     /// Specializes `e` as a Boolean, TLC's error where it is not one, naming the use `what`
@@ -146,10 +178,13 @@ impl<'a> Spec<'a> {
             return unsupported("a lazy set that may repeat members inside an assignment value");
         }
         // what is known of the values compared now says nothing of those `e` compares
-        self.holding_any(|s| match Entered::of(e, st) {
+        let outer = std::mem::replace(&mut self.listing, d != Demand::Kept);
+        let made = self.holding_any(|s| match Entered::of(e, st) {
             Some(entered) => s.entered_value(entered, e, env, st, d),
             None => s.form_value(e, env, st, d),
-        })
+        });
+        self.listing = outer;
+        made
     }
 
     /// The value of a form that has it whole, before the demand
@@ -217,7 +252,7 @@ impl<'a> Spec<'a> {
             ExprKind::Record(fs) => self.record(fs, env, st, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
             ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
-            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
+            ExprKind::FuncSet(x, y) => self.func_set(x, y, id, env, st, false),
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
             ExprKind::Product(xs) => self.product_set(xs, id, env, st),
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st),
@@ -284,7 +319,7 @@ impl<'a> Spec<'a> {
     }
 
     fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
-        xs.iter().map(|x| self.value(x, env, st)).collect()
+        xs.iter().map(|x| self.stored_value(x, env, st)).collect()
     }
 
     fn tuple_injective(
@@ -329,7 +364,7 @@ impl<'a> Spec<'a> {
     /// `v` as demand `d` asks for it
     fn demand(&mut self, v: CoreVal, d: Demand, id: Option<ExprId>) -> R<CoreVal> {
         match d {
-            Demand::Value | Demand::Assignment => Ok(v),
+            Demand::Value | Demand::Kept | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call, held) => {

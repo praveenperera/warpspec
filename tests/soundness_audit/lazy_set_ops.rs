@@ -45,7 +45,12 @@ fn check_inv_across_backends(
                 let (d, g, _) = counts(&v);
                 assert_eq!((d, g), (1, 2), "{at}");
             } else {
-                assert_eq!(v["result"], "error", "{at}");
+                let result = if want_code == 12 {
+                    "violation"
+                } else {
+                    "error"
+                };
+                assert_eq!(v["result"], result, "{at}");
             }
         }
     }
@@ -114,6 +119,44 @@ fn lazy_cup_cap_diff_and_union_emptiness_match_tlc() {
         ),
     ] {
         check_inv_across_backends(dir.path(), name, "Naturals, FiniteSets", inv, 0);
+    }
+}
+
+/// TLC keeps a set of functions, records, tuples or subsets as written. One it never lists is no
+/// error, whatever the sets it is made of, so no compiled search may report one
+#[test]
+fn a_described_set_tlc_never_lists_is_no_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (kind, set) in [
+        ("Power", r#"SUBSET {x, "a"}"#),
+        ("Powers", r#"SUBSET SUBSET {x, "a"}"#),
+        ("Values", r#"[{1} -> {x, "a"}]"#),
+        ("Keys", r#"[{x, "a"} -> {1}]"#),
+        ("Fields", r#"[a : {x, "a"}]"#),
+        ("Pairs", r#"{x, "a"} \X {1}"#),
+    ] {
+        for (place, inv) in [
+            ("Beside", format!("<<({set}), 2>>[2] = 2")),
+            ("Field", format!("[a |-> ({set}), b |-> x].b = x")),
+            (
+                "Chosen",
+                format!("Len(<<IF x = 0 THEN ({set}) ELSE {{}}>>) = 1"),
+            ),
+            ("Alone", format!("Cardinality({{({set})}}) = 1")),
+            ("Domain", format!("Len(<<[q \\in ({set}) |-> 1]>>) = 1")),
+        ] {
+            let name = format!("{kind}{place}");
+            let ext = "Naturals, FiniteSets, Sequences";
+            check_inv_across_backends(dir.path(), &name, ext, &inv, 0);
+        }
+        // listed, it is
+        let name = format!("{kind}Listed");
+        let inv = format!("({set}) # {{}}");
+        check_inv_across_backends(dir.path(), &name, "Naturals, FiniteSets", &inv, 75);
+    }
+    for (name, op, inv_code) in [("CapKept", r"\cap", 0), ("DiffKept", r"\", 12)] {
+        let inv = format!(r#"((SUBSET {{}}) {op} (SUBSET {{x, "a"}})) # {{}}"#);
+        check_inv_across_backends(dir.path(), name, "Naturals, FiniteSets", &inv, inv_code);
     }
 }
 

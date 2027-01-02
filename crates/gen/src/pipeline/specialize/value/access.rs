@@ -297,7 +297,7 @@ impl<'a> Spec<'a> {
             let listing = self.raising.entry();
             self.bind_sets_listed(c.binds, &c.env, st, Some(e.id()), listing)?;
         } else {
-            self.value(e, env, st)?;
+            self.stored_value(e, env, st)?;
         }
         Ok(())
     }
@@ -356,7 +356,7 @@ impl<'a> Spec<'a> {
                 for e in &items[..at] {
                     s.discarded(e, env, st)?;
                 }
-                let selected = s.value(items[at], env, st)?;
+                let selected = s.part_value(items[at], env, st)?;
                 for e in &items[at + 1..] {
                     s.discarded(e, env, st)?;
                 }

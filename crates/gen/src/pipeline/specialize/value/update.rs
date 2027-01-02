@@ -252,7 +252,7 @@ impl<'a> Spec<'a> {
                     vec![Bound::value(at)],
                     Source::PartOf(clause, env.clone()),
                 );
-                s.value(x, &xenv, st)?
+                s.stored_value(x, &xenv, st)?
             } else {
                 s.except_at(UpdateBase::Graph(at), clause, rest, env, st, id)?
             };

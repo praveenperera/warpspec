@@ -352,17 +352,19 @@ impl<'a> Spec<'a> {
             }
             return build(self, sets);
         }
-        let empty = self.any_empty(&sets, id)?;
-        self.cond(
-            empty,
-            |_| Ok(none),
-            |s| {
-                for set in &sets {
-                    s.enumerable(set.clone(), id)?;
-                }
-                build(s, sets)
-            },
-        )
+        self.raising(self.described_raising(), |s| {
+            let empty = s.any_empty(&sets, id)?;
+            s.cond(
+                empty,
+                |_| Ok(none),
+                |s| {
+                    for set in &sets {
+                        s.enumerable(set.clone(), id)?;
+                    }
+                    build(s, sets)
+                },
+            )
+        })
     }
 
     pub(super) fn set_members<'v>(
@@ -617,7 +619,7 @@ impl<'a> Spec<'a> {
             match kind {
                 Collect::Filter => s.truth(body, &inner, st, "a set filter's predicate"),
                 Collect::Map => {
-                    let v = s.value(body, &inner, st)?;
+                    let v = s.stored_value(body, &inner, st)?;
                     Ok(match s.needs_arena(&[&v]) {
                         true => s.whole(v, id),
                         false => v,

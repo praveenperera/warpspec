@@ -22,7 +22,11 @@ impl<'a> Spec<'a> {
         set: &CanonValue,
         id: Option<ExprId>,
     ) -> R<CanonValue> {
-        let width = self.set_members(set, id)?.len();
+        let raising = match set.node() {
+            warpspec_value::canon::Node::Unsorted(_) => self.described_raising(),
+            _ => self.raising,
+        };
+        let width = self.raising(raising, |s| s.set_members(set, id).map(<[_]>::len))?;
         if width > 16 {
             return super::super::too_large("SUBSET of a set", Some(width), id);
         }

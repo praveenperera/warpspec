@@ -365,6 +365,10 @@ pub(crate) struct Spec<'a> {
     /// Whether some value is a union TLC keeps as written and cannot sort. TLC prints it as
     /// written too, so an error that prints one is not that of a sort
     written_union: bool,
+    /// Whether TLC lists the set of functions, records, tuples or subsets written here at once.
+    /// It keeps one it need not list as written, and then an operand that it cannot sort is no
+    /// error
+    listing: bool,
     /// Which classes TLC may hold the functions of the values compared now in
     functions: Held,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
@@ -444,6 +448,7 @@ impl<'a> Spec<'a> {
             depth: 0,
             unlisted: false,
             written_union: false,
+            listing: true,
             functions: Held::ANY,
             types: ModelTypes::of(
                 models.as_deref(),

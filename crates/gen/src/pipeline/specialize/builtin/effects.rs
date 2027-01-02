@@ -47,7 +47,9 @@ impl<'a> Spec<'a> {
             self.target
         };
         let result = self.raising(self.raising.caught(), |s| {
-            s.with_target(target, |s| s.operand(operand, env, st))
+            s.with_target(target, |s| {
+                s.operand_by(operand, env, st, super::super::value::Demand::Value)
+            })
         });
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches

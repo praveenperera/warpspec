@@ -181,7 +181,15 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St,
     ) -> R<CoreVal> {
-        let xv = self.value(x, env, st)?;
+        // a listed set without members, which the value is never compared with, may hide here
+        let compared = match &s.kind {
+            ExprKind::SetEnum(items) => !items.is_empty(),
+            _ => self.form(st, s, env).reduces() == Some(false),
+        };
+        let xv = match compared {
+            true => self.value(x, env, st)?,
+            false => self.stored_value(x, env, st)?,
+        };
         self.value_member_of((x, xv), s, env, st)
     }
 

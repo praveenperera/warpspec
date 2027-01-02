@@ -122,6 +122,10 @@ impl<'a> Spec<'a> {
         for a in args {
             vals.push(if b == B::BigUnion {
                 self.union_operand(a, env, st)?
+            } else if b == B::Subset {
+                self.part_value(a, env, st)?
+            } else if stores_argument(b, vals.len()) {
+                self.stored_value(a, env, st)?
             } else {
                 self.value(a, env, st)?
             });
@@ -623,6 +627,17 @@ impl<'a> Spec<'a> {
         };
         let r = f(self, &cs);
         self.op(r, id).map(CoreVal::Static)
+    }
+}
+
+/// Whether TLC keeps argument `at` of built-in `b` as it is, without listing a set there even
+/// for the message of an error
+fn stores_argument(b: BuiltinId, at: usize) -> bool {
+    use BuiltinId as B;
+    match b {
+        B::IsFiniteSet | B::ColonGt => true,
+        B::Append | B::Assert | B::TlcSet => at == 1,
+        _ => false,
     }
 }
 

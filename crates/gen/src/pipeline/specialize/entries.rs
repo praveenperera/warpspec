@@ -736,7 +736,17 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn operand(&mut self, expr: &'a Expr, env: &Env<'a>, st: &St) -> R<Evaluated> {
-        let v = self.evaluated(expr, env, st, Demand::Value)?;
+        self.operand_by(expr, env, st, self.part_demand())
+    }
+
+    pub(super) fn operand_by(
+        &mut self,
+        expr: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+    ) -> R<Evaluated> {
+        let v = self.evaluated(expr, env, st, d)?;
         let mut v = self.with_entry_facts(v, expr, env, st);
         if matches!(v.raw, RawEntries::Unknown) {
             let bound = match &expr.kind {
@@ -866,6 +876,16 @@ impl<'a> Spec<'a> {
             let a = self.operand(left, env, st)?;
             return self.holding([left, right], env, st, |s| {
                 s.narrow_by(a, right, (left, env, st), op, id)
+            });
+        }
+        if op != SetOp::Union && [ca, cb] == [Some(false); 2] {
+            // TLC keeps the operation as written, and to list it asks the right operand, which it
+            // never lists, about each member of the left one
+            let a = self.operand(left, env, st)?;
+            let raising = self.described_raising();
+            return self.holding([left, right], env, st, |s| {
+                s.raising(raising, |s| s.narrow_by(a, right, (left, env, st), op, id))
+                    .map(|v| v.reducible(false))
             });
         }
         if op == SetOp::Intersect && !reduces[0] && reduces[1] {
@@ -1167,9 +1187,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let known = self.computed_val(st, expr, env, &base.value);
+        let ordered = known || self.one_at_most(&base.value);
         let kind = self.member_func_kind(st, expr, env);
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let result = self.order_free(known, id, |s| {
+        let result = self.order_free(ordered, id, |s| {
             s.filter_by_set_val(
                 base.value.clone(),
                 &target,

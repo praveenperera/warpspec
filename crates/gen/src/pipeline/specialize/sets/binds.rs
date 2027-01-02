@@ -73,7 +73,8 @@ impl<'a> Spec<'a> {
                 Some(_) | None => {
                     let v = match self.kept_domains.get(&b.set.id()) {
                         Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
+                        None if listing == self.raising => self.value(&b.set, env, st)?,
+                        None => self.stored_value(&b.set, env, st)?,
                     };
                     let sorts = matches!(sorts::of(&v), Sort::Set(_) | Sort::Dynamic);
                     let listing = if sorts { listing } else { self.raising };

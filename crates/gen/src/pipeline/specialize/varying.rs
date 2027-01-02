@@ -406,8 +406,14 @@ impl Spec<'_> {
 
     /// `SUBSET v` of a set held whole
     pub(super) fn whole_power(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        self.no_more_than(&v, POWER_ROOM, id)?;
-        self.on_arena(ArenaOp::Power, [v], id)
+        let raising = match self.always_sorted(&v) {
+            true => self.raising,
+            false => self.described_raising(),
+        };
+        self.raising(raising, |s| {
+            s.no_more_than(&v, POWER_ROOM, id)?;
+            s.on_arena(ArenaOp::Power, [v], id)
+        })
     }
 
     /// Whether the value `x` held whole is a model value, which TLC finds in no set of
