@@ -1898,7 +1898,23 @@ fn a_check_without_tlcs_trace_modules_reads_the_specs_own_definition() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Any\n";
     let violated = Verdict::Violated(12, "Any");
     assert_checked_as(dir, "M_TTrace_1", failing, cfg, &[], violated, None);
+    let (spec, conf) = (dir.join("M_TTrace_1.tla"), dir.join("M_TTrace_1.cfg"));
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
+        let (_, v) = crate::support::check(&spec, &conf, backend, &[]);
+        let (distinct, generated, _) = counts(&v);
+        assert_eq!((distinct, generated), (2, 2), "{backend}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        let xs: Vec<_> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
+        assert_eq!(xs, ["0", "1"], "{backend}: {v}");
+    }
     live_tlc_gives(dir, "M_TTrace_1", &[], 12, "Invariant Any is violated.");
+    live_tlc_gives(
+        dir,
+        "M_TTrace_1",
+        &[],
+        12,
+        "2 states generated, 2 distinct states found",
+    );
 
     let one = "VARIABLE x\nInit == x = 0\nNext == x' = x";
     let replaced = format!("{one}\nCONSTANT K(_)\nLen(s) == 7\nInv == x = 0 /\\ K(1) = 7");
