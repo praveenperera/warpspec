@@ -47,11 +47,17 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 | Expect the SDP answers from the JIT again | test only | `tests/check.rs` `interned_corpus_models_check_without_a_rust_toolchain` |
 | Assign a variable only some branches assigned | after an `IF`, `CASE` or `\/` where only some paths assign `y`, a later `y' = e` gives `y` a value on the others. Its range was left out, so forced JIT stopped with `encoding_overflow` where TLC and v0.4.0 answer. Not caused by this work; found with it | `crates/gen/tests/partly_assigned.rs` (11 specs, counts from TLC) |
 | Plant the narrowed field where it is kept now | test only, see below | `crates/gen/tests/step_parity_planted_faults.rs` |
+| Test a key of a long sequence by its length | `s[k]` on a sequence with room for more than 64 entries needs no set of its positions | `crates/gen/tests/fixed_domains.rs` `a_long_sequence_is_read_at_any_key` |
+| Know that an empty sequence has no key | applying a sequence that is always empty is TLC's error, whatever the sort of the entries it never has | `crates/gen/tests/recursion_ends.rs` `an_empty_sequence_has_no_key` |
+| Unfold a recursion less deep before giving up | a body that calls itself twice doubles at each level; a program over the limit is tried again with the depth the first call allows | `crates/gen/tests/recursion_ends.rs` `a_body_that_calls_itself_twice_is_unfolded_less_deep` |
+| Loop over the keys of any range or constant set | the body loop covers any integer range, listed integers and model values. A program over the limit uses it from 9 keys on | `crates/gen/tests/fixed_domains.rs` `a_heavy_body_is_compiled_once_for_keys_of_any_kind`, `a_heavy_stored_function_keeps_its_entries` |
 | Check the recursive and branching models on the JIT | test only: LeastCircularSubstring Small and BufferedRandomAccessFile | `tests/corpus_gap.rs` `recursion_and_branches_compile_within_the_limit` |
 
 `crates/gen/tests/maps.rs`: `MapZSeq` and `MapZSeqTrace` were expected to be refused for possible repeats. They now compile and agree with the interpreter and with TLC (547 / 667 depth 5; exit 12 `Bad`, 277 / 280). The assertion got stricter, from "declines" to "compiles".
 
 `crates/gen/tests/step_parity_planted_faults.rs`: the fault `NarrowMask` was planted in the mask an unchanged variable was copied through. That copy no longer exists. The same fault (the unchanged `y` loses its high bit) is now planted in the mask that clears `x` beside it, as `WideClear`. The comparison must name the same state, action, variable and values as before.
+
+The three commits before the last one repair losses of this branch's own earlier commits. An adversarial comparison of about 800 small specs with TLC found them: no wrong answer, but three specs the base answered stopped. Each is now a test that was seen failing without its fix.
 
 # Tests of v0.4.0 without a full replacement (`corpus-budget.tsv`)
 
@@ -71,16 +77,29 @@ Forced `--cpu-backend jit`, 2 threads, release build. Counts are distinct / gene
 - LeastCircularSubstring Small: TLC's 8,554 / 8,681. 0.17 s and 42 MB.
 - BufferedRandomAccessFile: TLC's 3,316 / 128,581. 9.6 s and 261 MB. It needs 228,285 of the 250,000 units, so it has little slack.
 - RecDataWalk 36 / 469, RecTreeSplit 27 / 38, RecFaultOrder exit 14 with 2 / 2: as TLC and v0.4.0.
-- DeepRecursion: still stops ("operator calls nest past 256 levels"). Its calls have constant arguments of 300 and 500; the cause is the nesting limit, not a missing bound, so the rules above do not reach it. Still a loss against v0.4.0.
+- DeepRecursion: still stops ("operator calls nest past 256 levels"). Its calls have constant arguments of 300 and 500; the cause is the nesting limit, not a missing bound, so the rules above do not reach it. It would need a recursion compiled as a real loop. Still a loss against v0.4.0, for the owner to decide.
 - AnomaliesCosmosDB: no longer stops on the budget. It now stops in 2.9 s with "a Java operand with an unresolved evaluation order" (v0.4.0 stopped too).
 - MCBinarySearch: passes the repeat check. It now stops on listing 488,000 initial candidates, which belongs to the branch for initial states.
 - LeastCircularSubstring Medium: not run to the end; listed initial states, also the other branch.
 
 These times are of a build without LTO. The final table uses the release profile.
 
+# Trial merge with `cloud/jit-representation` (at 570ca77b, not pushed)
+
+It answers every model of this task on forced JIT without `--seq-words`: both LeastCircularSubstring Small and BufferedRandomAccessFile, SDP_Attack_Spec (exit 12, 526 / 1,103), SDP_Attack_New_Solution_Spec (2,881 / 6,826), RecDataWalk, RecTreeSplit and RecFaultOrder. `[i \in 0..4095 |-> ...]` gives TLC's 4 / 4 in 4.9 s, also with `--compact 1024` (v0.4.0: 10.5 s), and `0..1000` in 0.8 s.
+
+Conflicts and what I did with each:
+
+- `crates/cranelift/src/lower.rs`: keep this branch's side; its bulk `write_into` covers the other's `init`.
+- `analysis/infer.rs`: `acted` has the type `Option<Next>`; keep the other branch's `closed` field.
+- `lower/state/read.rs`, `write.rs`: import both; `first_fit` takes the count and the room, with the room from `len.fits`. `lower/state.rs` needs `use warpspec_lir::build::state::{Leaf, read}`.
+- `lower/walk/construct.rs`: `put_at` becomes a method that takes the kind of the keys and marks the key with `self.u().present(k).add(..)` instead of one `u64`. `put` calls it with the other branch's `at`.
+- `lower/walk.rs` `entries_at`: call the new `put_at`; a function that lists its entries (`Rep::Graph`) is refused there.
+- `specialize/action.rs`, `value/build.rs`, `CHANGELOG.md`: keep both sides.
+
 # Open
 
-- Functions with a fixed domain: 1,500, 2,000 and 4,096 keys `1..n` give TLC's answer in under 0.1 s, also with `--compact 1024` (v0.4.0: 1.8, 3.1 and 17.6 s). Stored functions over another domain of more than 64 keys, such as `0..N`, need the presence words of `cloud/jit-representation` first ("a function over more than 64 values of one kind"); the loop does not cover them.
+- Functions with a fixed domain: 1,500, 2,000 and 4,096 keys `1..n` give TLC's answer in under 0.1 s, also with `--compact 1024` (v0.4.0: 1.8, 3.1 and 17.6 s). Over another domain, such as `0..4095`, a function of more than 64 keys stops here with "a function over more than 64 values of one kind": storing it needs the presence words of `cloud/jit-representation`. The loop itself covers such keys; see the trial merge.
 - `Append` to a stored sequence of 64 or more entries stops with `encoding_overflow` on forced JIT. TLC and v0.4.0 answer. It stopped before this work too. The room of a computed sequence belongs to `cloud/jit-representation`.
 - When the retry of `cloud/jit-representation` is merged, `interned_corpus_models_check_without_a_rust_toolchain` can drop its two `--seq-words` and expect `jit` instead of `interp` for the automatic choice.
 - Final checks and the release-profile comparison have not been run on the current commit.
@@ -88,3 +107,6 @@ These times are of a build without LTO. The final table uses the release profile
 # Not mine, seen on the way
 
 - `warpspec-cranelift`'s `compile_fail::a_probe_cannot_reach_a_verdict` fails on the untouched branch too (compiler wording of `probe_module_compiles_as_model.rs`).
+- `tests/check.rs` `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails. The binary built from the base stops on `RuntimeTupleModelKey` in the same way, automatic and forced.
+
+`results/release-inventory.json` needs nothing: it lists the `cross_product` and `soundness_audit` tests, and I added none there.
