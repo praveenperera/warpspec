@@ -6,6 +6,7 @@ use super::super::{PLAIN, base_meta};
 use super::MockBfsModel;
 use crate::abi::{ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL};
 use crate::bfs::{PlainConfig, run_plain};
+use crate::error::SearchError;
 
 #[test]
 fn plain_bfs_exact_and_pipelined_match_counts() {
@@ -89,6 +90,43 @@ fn plain_bfs_table_full_refill_and_fixed_stop() {
         "every growth should be a forced refill: {:?}",
         out.table_grows
     );
+}
+
+/// A search starts only on a device with room for its first buffers, takes half of a growth
+/// that does not fit, and ends with a full table once no growth fits
+#[test]
+fn device_memory_bounds_the_first_buffers_and_each_growth() {
+    // 8 slots and two frontiers of 16 states take 40 words
+    let device = |mem_words| MockBfsModel {
+        succ: |s| if s < 30 { vec![s + 1] } else { vec![s] },
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: true,
+        mem_words,
+        ..MockBfsModel::default()
+    };
+    let meta = base_meta(vec![0], vec![]);
+    let cfg = PlainConfig {
+        slots: 8,
+        max_slots: 128,
+        ..PLAIN
+    };
+    let run = |mem_words| run_plain(&device(mem_words), &meta, &cfg, Instant::now());
+
+    let refused = run(39).expect_err("the first buffers do not fit");
+    assert!(matches!(refused, SearchError::Capacity(_)), "{refused}");
+
+    // the old table and a new one of 32 slots fit side by side
+    let roomy = run(72).unwrap();
+    assert_eq!(roomy.stop, None);
+    assert_eq!(roomy.totals.distinct, 31);
+    assert_eq!(roomy.slots, 32);
+
+    let tight = run(56).unwrap();
+    assert_eq!(tight.slots, 16);
+    assert_eq!(tight.table_grows.len(), 1);
+    let stop = tight.stop.expect("a full table that cannot grow");
+    assert_ne!(stop.err & ERR_TABLE_FULL, 0);
 }
 
 #[test]

@@ -1212,6 +1212,46 @@ fn no_cache_never_evicts_what_earlier_checks_cached() {
     assert_eq!(after, before);
 }
 
+/// A check another engine answers neither refreshes the model the cache holds nor trims the
+/// cache to its limit; using that model refreshes it, and storing the next one trims
+#[test]
+fn only_a_check_that_uses_a_compiled_model_refreshes_and_trims_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let held = counter(dir.path(), "Held", 3);
+    counts_to(&held, &cache, 3, &[]);
+    let code = only_file(&cache.join("v1/code"));
+    let used = set_age(&code, 2 * DAY);
+    let stale = cache.join(format!("v1/code/{}.wscode", "1".repeat(64)));
+    let size = |path: &Path| fs::metadata(path).unwrap().len();
+    let one_model: u64 = AREAS
+        .map(|area| size(&only_file(&cache.join("v1").join(area))))
+        .iter()
+        .sum();
+    fs::copy(&code, &stale).unwrap();
+    set_age(&stale, 10 * DAY);
+
+    let next = counter(dir.path(), "Next", 4);
+    for (tla, n) in [(&held, 3), (&next, 4)] {
+        let args = ["--cpu-backend", "interp", "--cache-max", "1"];
+        let (status, report) = check_cached(tla, &cache, &args);
+        assert_eq!(status, Some(0), "{report}");
+        assert_eq!(report["stats"]["distinct"], n, "{report}");
+    }
+    assert_eq!(content_and_time(&code).1, used);
+    assert!(stale.exists());
+
+    // room for both models, and not for the stale one beside them
+    let limit = (2 * one_model + size(&code) / 2).to_string();
+    let limited = ["--cache-max", &limit];
+    let report = counts_to(&held, &cache, 3, &limited);
+    assert_eq!(report["cache"]["hit"], true, "{report}");
+    assert!(content_and_time(&code).1 > used);
+    counts_to(&next, &cache, 4, &limited);
+    assert!(!stale.exists());
+    assert!(code.exists());
+}
+
 /// A check whose cache areas are links answers on its own, and neither reads, touches nor
 /// writes the files they lead to
 #[cfg(unix)]

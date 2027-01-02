@@ -463,6 +463,14 @@ fn an_upgrade_leaves_an_old_generator_program_alone() {
         std::fs::read_to_string(&generator).unwrap(),
         "legacy generator"
     );
+
+    // the option that removed it is gone, so asking for it changes nothing
+    let exe = install(&bin);
+    let before = sha256_file(&exe);
+    let out = upgrade(&server, &exe, t.path(), &["--yes", "--remove-legacy-gen"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(sha256_file(&exe), before);
+    assert!(generator.exists());
 }
 
 #[cfg(unix)]
