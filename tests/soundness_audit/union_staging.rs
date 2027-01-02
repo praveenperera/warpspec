@@ -305,7 +305,7 @@ fn a_spec_defined_standard_name_is_not_lazy() {
         ),
     ] {
         let decline = (what == "let_seq_shadow").then_some(evaluation_order::Decline::Identity(
-            "membership in a set whose lazy TLC form the syntax does not tell",
+            "a union TLC may build of sets whose members may not compare",
         ));
         assert_union_case(what, &tla, &want, decline);
     }
@@ -329,6 +329,9 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
     ));
     let lazy = Some(evaluation_order::Decline::Generation(
         "identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell",
+    ));
+    let compared = Some(evaluation_order::Decline::Identity(
+        "a union TLC may build of sets whose members may not compare",
     ));
     let subset = Some(evaluation_order::Decline::Runner(
         "unsupported construct in compiled model",
@@ -368,14 +371,14 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
             "diff_eager_err",
             flip(r"Inv == TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {3}) \cup {TRUE})"),
             after_step,
-            lazy,
+            compared,
         ),
         // a lazy `SUBSET {2} \ {"a"}` asks `{"a"}` about `{2}` only once `SUBSET {2}` holds it
         (
             "diff_lazy_err",
             flip(r#"Inv == {2} \in (((IF x = 0 THEN SUBSET {2} ELSE {{5}}) \ {"a"}) \cup {})"#),
             at_init,
-            lazy,
+            compared,
         ),
         (
             "subseteq_runtime",

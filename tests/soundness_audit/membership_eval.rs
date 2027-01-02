@@ -577,8 +577,7 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
 #[test]
 fn a_union_through_a_conditional_let_or_name_stays_lazy() {
     let ok = Verdict::Ok(2, 3);
-    let lazy =
-        Decline::Identity("membership in a set whose lazy TLC form the syntax does not tell");
+    let lazy = Decline::Identity("a union TLC may build of sets whose members may not compare");
     for (what, extra, inv) in [
         (
             "union_if_either",
