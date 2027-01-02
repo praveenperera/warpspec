@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 
 use super::{Asked, DEPTH, Forms, FuncKind, SetClass, ShapeFrames};
 
@@ -26,13 +26,22 @@ pub(super) enum Answer {
     Holds(bool),
 }
 
-/// One call as a question meets it. Its body reads no name but its arguments, each told by the
-/// expression it stands for and the frame that is read in
+/// What tells one argument of a call from another
+#[derive(PartialEq, Eq)]
+enum Argument {
+    /// A sum or another number an operator gives. None holds a set or a function, so no
+    /// question on a call that takes one has another answer for the next
+    Number,
+    /// The expression it stands for and the frame that is read in
+    Written(ExprId, usize),
+}
+
+/// One call as a question meets it. Its body reads no name but its arguments
 #[derive(PartialEq, Eq)]
 struct Call {
     question: Question,
     target: FunctionTarget,
-    args: Vec<(ExprId, usize)>,
+    args: Vec<Argument>,
 }
 
 /// Keeps the frames a call was told by, so no later frame takes their place in memory
@@ -68,7 +77,10 @@ impl<'a> Forms<'a, '_> {
         let args = (args.iter())
             .map(|arg| {
                 let (expr, at) = named(arg, frames);
-                let told = (expr.id(), at.address());
+                if numeric(expr).is_some() {
+                    return Argument::Number;
+                }
+                let told = Argument::Written(expr.id(), at.address());
                 held.push(at);
                 told
             })
@@ -95,19 +107,46 @@ impl<'a> Forms<'a, '_> {
     }
 }
 
+/// The operands of `e` where it is arithmetic, which gives a number or an error
+fn numeric(e: &Expr) -> Option<(BuiltinId, &[Expr])> {
+    use BuiltinId as B;
+    match &e.kind {
+        ExprKind::Builtin(
+            op @ (B::Plus | B::Minus | B::Times | B::Div | B::Mod | B::Pow | B::Neg),
+            operands,
+        ) => Some((*op, operands)),
+        _ => None,
+    }
+}
+
 /// Whether `a` and `b`, written in `frames`, are one call of a definition on the same arguments
 pub(crate) fn same_call<'a, F: ShapeFrames<'a>>(a: &'a Expr, b: &'a Expr, frames: &F) -> bool {
     let (ExprKind::Call(f, xs), ExprKind::Call(g, ys)) = (&a.kind, &b.kind) else {
         return false;
     };
-    let same = |x: &'a Expr, y: &'a Expr| {
-        let ((x, at), (y, other)) = (named(x, frames), named(y, frames));
-        match (&x.kind, &y.kind) {
-            (ExprKind::Lit(x), ExprKind::Lit(y)) => x == y,
-            _ => x.id() == y.id() && at.address() == other.address(),
-        }
-    };
-    f == g && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y))
+    f == g && all_same(xs, ys, frames)
+}
+
+fn all_same<'a, F: ShapeFrames<'a>>(xs: &'a [Expr], ys: &'a [Expr], frames: &F) -> bool {
+    xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same(x, y, frames))
+}
+
+/// Whether `x` and `y` are written alike: as one literal, one name, or one sum of such. The
+/// names arithmetic reads are compared as they stand in `frames`
+fn same<'a, F: ShapeFrames<'a>>(x: &'a Expr, y: &'a Expr, frames: &F) -> bool {
+    if let (Some((f, xs)), Some((g, ys))) = (numeric(x), numeric(y)) {
+        return f == g && all_same(xs, ys, frames);
+    }
+    if let (ExprKind::Local(x), ExprKind::Local(y)) = (&x.kind, &y.kind)
+        && x == y
+    {
+        return true;
+    }
+    let ((x, at), (y, other)) = (named(x, frames), named(y, frames));
+    match (&x.kind, &y.kind) {
+        (ExprKind::Lit(x), ExprKind::Lit(y)) => x == y,
+        _ => x.id() == y.id() && at.address() == other.address(),
+    }
 }
 
 /// The expression the argument `arg` stands for, through the names that only pass it on

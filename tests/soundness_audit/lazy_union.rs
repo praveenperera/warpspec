@@ -1114,14 +1114,12 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
 #[test]
 fn a_successor_from_repeated_calls_takes_one_visit_each() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    for n in [14usize, 60, 120] {
-        let name = format!("RepeatedSuccessorCalls{n}");
+    for (n, arg) in [(14usize, "k"), (120, "k"), (14, "k + 1"), (60, "k + 1")] {
+        let name = format!("RepeatedSuccessorCalls{n}By{}", arg.len());
         let mut defs = vec!["F0(k) == {<<k, k>>, <<k, k + 1>>}".to_string()];
         for i in 1..=n {
-            let before = i - 1;
-            defs.push(format!(
-                "F{i}(k) == IF y = 0 THEN F{before}(k) ELSE F{before}(k)"
-            ));
+            let before = format!("F{}({arg})", i - 1);
+            defs.push(format!("F{i}(k) == IF y = 0 THEN {before} ELSE {before}"));
         }
         defs.push("Init == y = 0 /\\ x = <<0, 0>>".to_string());
         defs.push(format!("Next == y = 0 /\\ y' = 1 /\\ x' \\in F{n}(1)"));
