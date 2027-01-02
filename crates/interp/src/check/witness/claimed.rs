@@ -9,7 +9,7 @@ use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Expansion, Plan};
+use crate::live::{AtomFault, Expansion, Plan, Recorder};
 use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
@@ -212,28 +212,19 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
                 WitnessMismatch::ContinuedCycleHasEarlierEvents { count }
             })?;
         }
-        let full_states =
-            self.live.is_none() && matches!(self.unrecorded, Some(Unrecorded::Symmetry(_)));
+        let full_states = self.live.as_ref().is_some_and(Recorder::orbits);
         if full_states {
             // an unreduced SYMMETRY lasso walks concrete states that were not orbit
             // representatives, so safety checks do not run on them during replay
             self.checks = Checks::Temporal;
         }
-        let (verdict, states) = match (&self.live, &self.unrecorded) {
-            (Some(g), _) => {
-                let plan = &g.plan;
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, false)?
-            }
-            (None, Some(Unrecorded::Symmetry(plan))) => {
-                let plan = plan.as_ref();
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, true)?
-            }
-            _ => return Err(WitnessMismatch::MissingLivenessPlan.into_fault()),
+        let Some(g) = &self.live else {
+            return Err(WitnessMismatch::MissingLivenessPlan.into_fault());
         };
+        let (verdict, states) =
+            self.evidence
+                .0
+                .cycle(self, &g.plan, source, lasso, status, full_states)?;
         self.m.set_effects(Effects::Run);
         Ok(Explored::Lasso(verdict, states))
     }

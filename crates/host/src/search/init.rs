@@ -14,6 +14,7 @@ use warpspec_abi::wire::claim::{
 
 use super::evidence::{damaged, full, stopped};
 use super::lineage::Lineage;
+use super::orbits::OrbitSteps;
 use super::roots::Occurrences;
 use super::row::{Rows, initial_property, numbered, raised_atom, violations};
 use super::visited::{Admitted, Visited};
@@ -21,7 +22,7 @@ use super::{Discoveries, InitEvidence, is_walk};
 use crate::check_order::Item;
 use crate::generated::{Fp128, InitStop, Spec, claim_refusal as refusal};
 use crate::init_order::{ClaimRoot, claim_progress, claim_roots};
-use crate::liveness::claim::Recorder;
+use crate::liveness::claim::{Recorder, initial_atom};
 
 /// Search state mutated while admitting initial states
 pub(super) struct Target<'a, P: Spec> {
@@ -61,6 +62,7 @@ pub(super) fn admit<P: Spec>(
     evidence: InitEvidence,
     rows: &mut Rows,
     mut live: Option<&mut Recorder<P>>,
+    orbits: Option<OrbitSteps>,
 ) -> Result<Option<SearchExit>> {
     let Target { seen, table, lineage, roots } = target;
     let meta = P::meta();
@@ -185,9 +187,12 @@ pub(super) fn admit<P: Spec>(
                     continue;
                 }
             }
-            if let Some(recorder) = live.as_deref_mut()
-                && let Some(raised) = recorder.admit(&state, true)?
-            {
+            let raised = match (live.as_deref_mut(), orbits) {
+                (Some(recorder), _) => recorder.admit(&state, true)?,
+                (None, Some(OrbitSteps::Made)) => initial_atom::<P>(&state),
+                (None, Some(OrbitSteps::Undecided) | None) => None,
+            };
+            if let Some(raised) = raised {
                 return exits(match raised_atom::<P>(&raised) {
                     Ok((which, fault)) => init_failure(take(roots), take(&mut rows.events), InitFault::Check(InitialCheck::Atom { which, fault })),
                     Err(stop) => stopped(seen, stop, claim_progress::<P>(mode, ordinal + 1, seen.states.len())),

@@ -242,6 +242,18 @@ impl Found {
     }
 }
 
+/// The atom of an initial tableau node that raised on initial state `s`, which TLC evaluates
+/// before the state's invariants
+pub(crate) fn initial_atom<P: Spec>(s: &P::St) -> Option<AtomRaised<P::St>> {
+    let live = &P::meta().live;
+    let mut bits = vec![0; words(live.state_atoms)];
+    let code = P::live_state(s, true, &mut bits);
+    match live.atom_at(code, true, |a| bits[a as usize / 64] >> (a % 64) & 1 == 1) {
+        Some(AtomAt::Found) => Some(AtomRaised { code, on: AtomOn::State(*s) }),
+        Some(AtomAt::Initial | AtomAt::Expanded) | None => None,
+    }
+}
+
 /// Words that hold `atoms` bits
 fn words(atoms: usize) -> usize {
     atoms.div_ceil(64).max(1)

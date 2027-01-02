@@ -221,6 +221,331 @@ fn asymmetric_safety_checks_do_not_run_on_the_unreduced_graph() {
     }
 }
 
+/// A spec of one orbit a level: `{}`, then the sets of one of `P`, and so on, with `n` their size.
+/// `Bad` is the action of its fairness condition
+fn sets_of(name: &str, bad: &str, spec: &str, prop: &str) -> String {
+    format!(
+        "---- MODULE {name} ----
+EXTENDS TLC, Integers
+CONSTANT P
+VARIABLES x, n
+vars == <<x, n>>
+Init == x = {{}} /\\ n = 0
+Add(p) == p \\notin x /\\ x' = x \\cup {{p}} /\\ n' = n + 1
+Stay == x = P /\\ UNCHANGED vars
+Next == (\\E p \\in P : Add(p)) \\/ Stay
+Bad == {bad}
+Spec == Init /\\ [][Next]_vars /\\ {spec}
+Prop == {prop}
+Inv == n < 2
+Perms == Permutations(P)
+====
+"
+    )
+}
+
+/// What a check of [`sets_of`] gives: its exit, `counts` and the states of its trace
+type Stopped = (i32, (u64, u64, u64), usize);
+
+fn stopped_under_symmetry(name: &str, text: &str, cfg: &str, want: Stopped) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, conf) = write_spec(dir.path(), name, text, cfg);
+    let spill = dir.path().join("spill");
+    let spilling = ["--spill", arg(&spill), "--spill-ram", "1M"];
+    let runs = (BACKENDS.into_iter().chain(["interp"]).map(|b| (b, &[][..])))
+        .chain([("jit", &spilling[..]), ("auto", &spilling[..])]);
+    for (backend, storage) in runs {
+        let mut args = vec![
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        args.extend(storage);
+        let out = run(&args);
+        let v = json(&out);
+        let at = format!("{name} ({backend} {storage:?}): {v}");
+        let trace = v["trace"].as_array().map_or(0, Vec::len);
+        let got = (out.status.code().unwrap_or(-1), counts(&v), trace);
+        assert_eq!(got, want, "{at}");
+    }
+}
+
+/// TLC (2026.11.28, `-workers 1 -fp 0`) makes its liveness step on the states a SYMMETRY keeps,
+/// so an error evaluating a temporal predicate there ends its search as without the SYMMETRY:
+/// exit 255, or 14 for an Assert, with the path to the state expanded
+#[test]
+fn an_error_in_a_temporal_predicate_on_a_state_the_symmetry_keeps_is_the_answer() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANT P = {p1, p2}\nCHECK_DEADLOCK FALSE\nSYMMETRY Perms\n";
+    let wf = "WF_vars(Bad)";
+    let one = (255, (3, 4, 2), 2);
+    for (name, bad, spec, prop, want) in [
+        (
+            "WfLater",
+            "Next /\\ 1 \\div (1 - n) = 1",
+            wf,
+            "<>(x = P)",
+            one,
+        ),
+        (
+            "WfHead",
+            "Next /\\ (n = 1 => <<1>>[2] = 1)",
+            wf,
+            "<>(x = P)",
+            one,
+        ),
+        (
+            "WfAssert",
+            "Next /\\ Assert(n # 1, \"no\")",
+            wf,
+            "<>(x = P)",
+            (14, one.1, 2),
+        ),
+        (
+            "WfInit",
+            "Next /\\ 1 \\div n = 1",
+            wf,
+            "<>(x = P)",
+            (255, (2, 3, 2), 1),
+        ),
+        (
+            "WfLast",
+            "Next /\\ 1 \\div (2 - n) = 1",
+            wf,
+            "[]<>(n < 3)",
+            (255, (3, 5, 3), 3),
+        ),
+        (
+            "SfLater",
+            "Next /\\ 1 \\div (1 - n) = 1",
+            "SF_vars(Bad)",
+            "x = {} ~> x = P",
+            one,
+        ),
+        (
+            "WfGuard",
+            "1 \\div (1 - n) = 1 /\\ Next",
+            wf,
+            "[]<>(n < 3)",
+            one,
+        ),
+        (
+            "PropLater",
+            "TRUE",
+            "WF_vars(Next)",
+            "[]<>(1 \\div (1 - n) = 1)",
+            one,
+        ),
+    ] {
+        stopped_under_symmetry(name, &sets_of(name, bad, spec, prop), cfg, want);
+    }
+}
+
+/// An invariant false under a SYMMETRY is the answer beside a temporal PROPERTY too, whether
+/// TLC's liveness step on the state it stopped at passes or raises
+#[test]
+fn a_violated_invariant_beside_a_temporal_property_under_symmetry_is_the_answer() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANT P = {p1, p2}\nCHECK_DEADLOCK FALSE\n\
+               SYMMETRY Perms\nINVARIANT Inv\n";
+    for (name, bad) in [
+        ("InvOnly", "Next"),
+        ("InvAfter", "Next /\\ 1 \\div (1 - n) = 1"),
+    ] {
+        let text = sets_of(name, bad, "WF_vars(Bad)", "<>(x = P)");
+        stopped_under_symmetry(name, &text, cfg, (12, (3, 4, 3), 3));
+    }
+}
+
+/// A spec of two orbits' worth of steps a level, `x` either of two values the SYMMETRY merges
+/// and `n` the level. `Act`, `Inv` and the second part of `Next` stop it, beside `Live`
+fn two_values(name: &str, [guard, also, act, inv]: [&str; 4], live: &str) -> String {
+    format!(
+        "---- MODULE {name} ----
+EXTENDS Integers, TLC
+CONSTANTS a, b
+VARIABLES x, n
+vars == <<x, n>>
+Init == x = a /\\ n = 0
+Step == {guard} /\\ x' \\in {{a, b}} /\\ n' = n + 1
+Next == Step \\/ ({also})
+Spec == Init /\\ [][Next]_vars
+Live == {live}
+Act == [][{act}]_vars
+Inv == {inv}
+Perms == Permutations({{a, b}})
+====
+"
+    )
+}
+
+const TWO_VALUES: &str = "CONSTANTS\na = a\nb = b\nSYMMETRY Perms\nSPECIFICATION Spec\nINVARIANT Inv\n\
+                          PROPERTIES Act Live\n";
+
+/// Every way a search stops keeps its exit, counts and trace beside a temporal PROPERTY under
+/// SYMMETRY, as TLC (2026.11.28, `-workers 1 -fp 0`) gives them, whether its liveness step on
+/// the state it stopped at passes or raises an error of its own
+#[test]
+fn every_stop_beside_a_temporal_property_under_symmetry_is_the_answer() {
+    let raises = "n = 2 /\\ 1 \\div (n - 2) = 1 /\\ UNCHANGED vars";
+    let asserts = "n = 2 /\\ Assert(FALSE, \"stop\") /\\ UNCHANGED vars";
+    let last_raises = "n = 3 => 1 \\div (n - 3) = 1";
+    for (stop, spec, at, want) in [
+        (
+            "Inv",
+            ["n < 9", "FALSE", "TRUE", "n < 3"],
+            2,
+            (12, (4, 6, 4), 4),
+        ),
+        (
+            "Act",
+            ["n < 9", "FALSE", "n' # 3", "TRUE"],
+            2,
+            (13, (4, 6, 4), 4),
+        ),
+        (
+            "Dead",
+            ["n < 3", "FALSE", "TRUE", "TRUE"],
+            3,
+            (11, (4, 7, 4), 4),
+        ),
+        (
+            "Next",
+            ["n < 9", raises, "TRUE", "TRUE"],
+            2,
+            (255, (4, 7, 4), 3),
+        ),
+        (
+            "InvErr",
+            ["n < 9", "FALSE", "TRUE", last_raises],
+            2,
+            (76, (4, 6, 4), 4),
+        ),
+        (
+            "Assert",
+            ["n < 9", asserts, "TRUE", "TRUE"],
+            2,
+            (14, (4, 7, 4), 3),
+        ),
+    ] {
+        let next = at + 1;
+        for (step, live) in [
+            ("Quiet", "<>[](n >= 0)".to_owned()),
+            ("Raise", format!("<>[](n = {at} => 1 \\div (n - {at}) = 1)")),
+            ("Later", format!("[](n = 0 => [](n # {next}))")),
+            ("Lead", "n = 0 ~> n = 7".to_owned()),
+            (
+                "LeadRaise",
+                format!("n = 0 ~> (IF n = {next} THEN 1 \\div (n - {next}) = 1 ELSE n = 7)"),
+            ),
+        ] {
+            let name = format!("{stop}{step}");
+            stopped_under_symmetry(&name, &two_values(&name, spec, &live), TWO_VALUES, want);
+        }
+    }
+}
+
+/// TLC's liveness step on the state it stopped at can complete a finite counterexample through
+/// orbits, its second error. The report names it where the states the search kept violate it: in
+/// `Other` and `Merged` TLC prints a trace of kept states that satisfies the PROPERTY it names.
+/// A compiled search has no graph of orbits to tell, so it stops
+#[test]
+fn a_violation_through_orbits_after_a_stop_is_named_only_where_it_is_a_behavior() {
+    let seven = "n = 2 /\\ n' = 7 /\\ UNCHANGED x";
+    let raises = "n = 2 /\\ 1 \\div (n - 2) = 1 /\\ UNCHANGED vars";
+    let inv = ["n < 9", seven, "TRUE", "n # 7"];
+    let (low, high) = ((12, (5, 8, 4), 4), (255, (4, 7, 4), 3));
+    for (name, spec, live, want, also) in [
+        ("TwoInv", inv, "[][](n # 2)", low, Some("Live")),
+        ("TwoImp", inv, "[](n = 0 => [](n # 2))", low, Some("Live")),
+        ("TwoOther", inv, "[][](n = 2 => x = a)", low, None),
+        ("TwoMerged", inv, "[][](n = 2 => x = b)", low, Some("Live")),
+        (
+            "TwoNext",
+            ["n < 9", raises, "TRUE", "TRUE"],
+            "[][](n # 2)",
+            high,
+            Some("Live"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (tla, cfg) = write_spec(dir.path(), name, &two_values(name, spec, live), TWO_VALUES);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = support::check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} ({backend}): {v}");
+            if matches!(backend, "jit" | "rustc") {
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                continue;
+            }
+            let trace = v["trace"].as_array().map_or(0, Vec::len);
+            assert_eq!((code.unwrap_or(-1), counts(&v), trace), want, "{at}");
+            assert_eq!(v["also_violated"].as_str(), also, "{at}");
+        }
+    }
+}
+
+/// From `b` the search by orbits steps to `{p2}`, which `{p1}` stands for and was expanded
+/// before the tableau of Prop reached `b`. TLC (2026.11.28, `-workers 1 -fp 0`) expands it again
+/// as `{p2}`, where the fairness condition divides by zero, so it exits 255 before the search
+/// meets the false invariant. The interpreter keeps TLC's tableau graph and answers, and a
+/// compiled search, which has none, leaves the check to it
+#[test]
+fn an_error_on_a_merged_state_tlc_expands_again_comes_before_the_invariant() {
+    let text = "---- MODULE BackAgain ----
+EXTENDS TLC, Integers
+CONSTANTS P, p2
+VARIABLES x, n, b
+vars == <<x, n, b>>
+Init == x = {} /\\ n = 0 /\\ b = FALSE
+Add == x = {} /\\ ~b /\\ \\E p \\in P : x' = {p} /\\ UNCHANGED <<n, b>>
+Mark == x = {} /\\ ~b /\\ b' = TRUE /\\ UNCHANGED <<x, n>>
+AddOther == b /\\ b' = FALSE /\\ x' = {p2} /\\ UNCHANGED n
+Count == x # {} /\\ n < 3 /\\ n' = n + 1 /\\ UNCHANGED <<x, b>>
+Next == Add \\/ Mark \\/ AddOther \\/ Count
+Bad == Next /\\ 1 \\div (IF x = {p2} THEN 0 ELSE 1) = 1
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(Bad)
+Prop == b ~> n = 9
+Inv == n < 3
+Perms == Permutations(P)
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCONSTANTS\nP = {p1, p2}\np2 = p2\n\
+               CHECK_DEADLOCK FALSE\nSYMMETRY Perms\nINVARIANT Inv\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, conf) = write_spec(dir.path(), "BackAgain", text, cfg);
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        if backend == "jit" {
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+            assert_eq!(counts(&v), (4, 6, 3), "{backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(2),
+                "{backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Requesting listed history (`--dump-states`, `--dump-dot`, `--coverage`) on a SYMMETRY
 /// temporal check succeeds on plain `auto` via the interpreter and refuses cleanly as
 /// unsupported on forced JIT or `auto --spill` (never failing with an invalid search claim)

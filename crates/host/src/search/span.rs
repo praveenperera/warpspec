@@ -18,6 +18,7 @@ use super::claims::{Claim, MAX_ROWS, Pos, Slot, SpanClaims};
 use super::direct::Direct;
 use super::frontier::{BLOCK, Discovered, Packed};
 use super::lineage::Lineage;
+use super::orbits::{raises, scratch};
 use super::pool::Pool;
 use super::route::Quiet;
 use super::visited::{IndexStop, Room, Visited};
@@ -100,6 +101,8 @@ pub(crate) struct Checks {
     pub(crate) actions: bool,
     /// Whether equal keys are equal states, so any of them shows whether an invariant holds
     pub(crate) plain: bool,
+    /// Whether the search by orbits makes TLC's liveness step, whose atoms may raise
+    pub(crate) orbits: bool,
 }
 
 /// Rows settled from the start of what was asked for
@@ -374,7 +377,6 @@ impl<P: Spec> Spans<P> {
     }
 
     fn new_worker() -> Mutex<Worker<P>> {
-        let words = P::meta().live.step_atoms.div_ceil(64).max(1);
         Mutex::new(Worker {
             parents: Vec::new(),
             found: Vec::new(),
@@ -389,7 +391,7 @@ impl<P: Spec> Spans<P> {
             steps: Steps::default(),
             prepared: Prepared::new(),
             packer: Packer::new(P::W),
-            bits: vec![0; words],
+            bits: scratch::<P>(),
             scratch: FindScratch::default(),
             wanted: Vec::new(),
             keys: Vec::new(),
@@ -1036,7 +1038,8 @@ impl<P: Spec> Worker<P> {
                 self.sources.push(*parent);
                 self.steps.push::<P>(parent, parent);
             }
-            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect: false };
+            let suspect = shared.checks.orbits && raises::<P>(parent, parent, &mut self.bits);
+            let mut sink = Sink { worker: self, shared, parent, row, kept: 0, generated: 0, suspect };
             let n = P::successors(parent, false, &mut sink);
             let (kept, generated, suspect) = (sink.kept, sink.generated, sink.suspect);
             if suspect || self.steps.raised() || (shared.checks.deadlock && (n == 0 || generated == 0)) {
@@ -1175,6 +1178,11 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, '_, P> {
             return;
         };
         if self.shared.checks.actions && eval_action_props::<P>(self.parent, s, &mut self.worker.bits).is_some() {
+            self.suspect = true;
+            return;
+        }
+        // the states of one orbit share a key, but not their atoms
+        if self.shared.checks.orbits && raises::<P>(self.parent, s, &mut self.worker.bits) {
             self.suspect = true;
             return;
         }
@@ -1677,7 +1685,7 @@ mod tests {
         let quiet = Quiet::of::<WidePiece>().unwrap();
         let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
         let mut spans = Spans::<WidePiece>::new(2, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             let settled = spans
@@ -1927,7 +1935,7 @@ mod tests {
             parents: &Parents::Loaded(0, vec![[301]]),
             visited: &visited,
             claims: &SpanClaims::new(2, false).unwrap(),
-            checks: Checks { deadlock: false, actions: false, plain: true },
+            checks: Checks { deadlock: false, actions: false, plain: true, orbits: false },
             live: false,
             cut: &Apart(AtomicU32::new(NONE)),
         };
@@ -1963,7 +1971,7 @@ mod tests {
         }
         let quiet = Quiet::of::<FanSpike>().unwrap();
         let mut spans = Spans::<FanSpike>::new(2, &visited, None, quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(2).unwrap());
             // Call span() directly with low span_work=301 so initial SpanClaims starts at 2048
@@ -2339,7 +2347,7 @@ mod tests {
         let quiet = Quiet::of::<HighFanout>().unwrap();
         let sizes = Sizes { claims: 1 << 16, successors: 1 << 15, small: 1 << 11 };
         let mut spans = Spans::<HighFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans
@@ -2480,7 +2488,7 @@ mod tests {
         let sizes = Sizes { claims: 1 << 13, successors: 1 << 12, small: 0 };
         let mut spans = Spans::<WidePiece>::new(4, &visited, Some(sizes), quiet).unwrap();
         // non-plain forces confirm() as well as generate() and commit()
-        let checks = Checks { deadlock: false, actions: false, plain: false };
+        let checks = Checks { deadlock: false, actions: false, plain: false, orbits: false };
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans
@@ -2740,7 +2748,7 @@ mod tests {
         }
         let quiet = Quiet::of::<WideLowFanout>().unwrap();
         let mut spans = Spans::<WideLowFanout>::new(4, &visited, Some(sizes), quiet).unwrap();
-        let checks = Checks { deadlock: false, actions: false, plain: true };
+        let checks = Checks { deadlock: false, actions: false, plain: true, orbits: false };
         let (settled, ran, batches) = std::thread::scope(|scope| {
             let mut pool = Pool::start(scope, NonZeroUsize::new(4).unwrap());
             let settled = spans

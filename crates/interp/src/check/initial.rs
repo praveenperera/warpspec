@@ -570,7 +570,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     Admitted::New(id) => id,
                     Admitted::Seen(id) => {
                         if let Some(g) = &mut self.live
-                            && g.view
+                            && g.view()
                         {
                             g.check_alias(self.m, id, norm.as_ref().unwrap_or(&t))?;
                         }
@@ -578,17 +578,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                 };
                 level.push_within_capacity(id);
-                if let Some(g) = &mut self.live {
-                    let _level = self.m.at_level(1);
-                    let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;
-                    if let Some((atom, err)) = failed {
-                        let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
-                        return Ok(Initial::LiveError(InitAtomError {
-                            state: id,
-                            atom,
-                            error,
-                        }));
-                    }
+                if let Some((atom, err)) = self.liveness_init(id)? {
+                    let error = TlcError::of(err.fault()).ok_or_else(|| err.fault().clone())?;
+                    return Ok(Initial::LiveError(InitAtomError {
+                        state: id,
+                        atom,
+                        error,
+                    }));
                 }
                 (At::Kept(id), norm.unwrap_or(t))
             }

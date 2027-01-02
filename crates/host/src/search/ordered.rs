@@ -21,6 +21,7 @@ use super::evidence::{
 };
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
+use super::orbits::{self, OrbitSteps};
 use super::pool::Pool;
 use super::route::{Quiet, Route};
 use super::row::{RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
@@ -184,8 +185,9 @@ pub(super) struct Search<'a, P: Spec> {
     pub(super) storage: &'a Storage,
     pub(super) rows: Rows,
     pub(super) live: Option<Recorder<P>>,
-    /// Run a second concrete-state temporal pass after the reduced safety search passes
-    pub(super) full_states: bool,
+    /// Whether this search by orbits makes TLC's liveness step, where a second search over
+    /// every state checks the temporal PROPERTIES once it passes
+    pub(super) orbits: Option<OrbitSteps>,
     pub(super) history: History,
     pub(super) lineage: Lineage,
     pub(super) prefix: InitPrefix,
@@ -208,18 +210,19 @@ impl<P: Spec> Search<'_, P> {
                 return Ok(exit);
             }
         }
-        let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry };
+        let checks = Checks { deadlock: self.request.deadlock, actions: !self.rows.properties.action.is_empty(), plain: !meta.view && !meta.symmetry, orbits: self.orbits == Some(OrbitSteps::Made) };
         let (mut spans, mut ahead) = match route {
             Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
         let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let keep_states = keep_all || self.orbits.is_some_and(OrbitSteps::revisits::<P>);
         // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
         let can_fast_bitmap = matches!(route, Route::Parallel(_))
             && self.table.bitmap().is_some()
             && checks.plain
             && self.live.is_none()
-            && !self.full_states
+            && self.orbits.is_none()
             && !keep_all
             && self.seen.checkpoint.is_none()
             && dfid.is_none()
@@ -294,8 +297,8 @@ impl<P: Spec> Search<'_, P> {
                 self.table.start_level(cursor.end());
             }
             if boundary {
-                self.seen.states.start_level(!keep_all);
-                if !keep_all {
+                self.seen.states.start_level(!keep_states);
+                if !keep_states {
                     self.seen.states.drop_before(index)?;
                 }
                 self.seen.tally.widest = self.seen.tally.widest.max(cursor.level.width.get());
@@ -406,12 +409,17 @@ impl<P: Spec> Search<'_, P> {
             };
             let initial = (index as u64) < prefix.inserted;
             let settled = ExpansionDelta::from_visit(emitted, 0, row.inserted, VisitEnd::Settled);
+            let orbits = self.orbits;
+            let step = |live: Option<&mut Recorder<P>>| match (live, orbits) {
+                (Some(recorder), _) => liveness_step(recorder, &row.found, index, &state, initial, &row.kept).map(Some),
+                (None, Some(OrbitSteps::Made)) => orbits::step::<P>(&state, initial, &row.kept).map(Some),
+                (None, Some(OrbitSteps::Undecided) | None) => Ok(None),
+            };
             if let Some(stop) = row.stop {
                 if let RowStop::Storage(stop) = stop {
                     return full(stop);
                 }
                 ensure!(stepped.is_none(), "checker error: a row the workers passed failed in order");
-                let step = |recorder: &mut Recorder<P>| liveness_step(recorder, &row.found, index, &state, initial, &row.kept);
                 let progress = |end| {
                     let delta = ExpansionDelta::from_visit(emitted, 0, row.inserted, end).filter(|_| dfid.is_none());
                     delta.and_then(|delta| cursor.after(1, delta)).map(|(_, totals)| totals)
@@ -440,12 +448,16 @@ impl<P: Spec> Search<'_, P> {
                     RowStop::Trap(reason) => Ok(SearchExit::Stopped(EngineStop { reason, progress: Progress::Unavailable })),
                 };
             }
-            if let Some(recorder) = &mut self.live {
-                let step = stepped.unwrap_or_else(|| liveness_step(recorder, &row.found, index, &state, initial, &row.kept));
+            if let Some(step) = stepped.or_else(|| step(self.live.as_mut()).transpose()) {
                 match step {
                     Ok(Next::Passed) => {}
                     Ok(Next::Atom(raised)) => {
-                        self.seen.liveness = Some(recorder.stats());
+                        self.seen.liveness = self.live.as_ref().map(Recorder::stats);
+                        // a later solution's error comes after the earlier ones stepped from here
+                        let stepped = usize::from(meta.live.solutions.len() > 1);
+                        if let Some(exit) = self.unsettled_revisit(index + stepped)? {
+                            return Ok(exit);
+                        }
                         if self.rows.listed {
                             let raised = match raised_step::<P>(&self.history, index, &state, &raised) {
                                 Ok(raised) => raised,
@@ -516,7 +528,7 @@ impl<P: Spec> Search<'_, P> {
                 })));
             }
         }
-        if self.full_states && totals.distinct > 0 {
+        if self.orbits.is_some() && totals.distinct > 0 {
             // pre-build Pass 1's small StopPath so Pass 1's visited table, lineage, and frontier
             // can be released before Pass 2 allocates its own spill budget
             let prebuilt_stop = if !self.rows.listed
@@ -618,7 +630,7 @@ impl<P: Spec> Search<'_, P> {
         row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
         keep_all: bool,
-        step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
+        step: impl FnOnce(Option<&mut Recorder<P>>) -> Result<Option<Next<P::St>>>,
     ) -> Result<SearchExit> {
         if let ExpansionFault::Check(SuccessorCheck::Unclassified { fate: Fate::Kept, later, .. }) = &mut failure {
             *later = later_successors(&self.seen.states, self.table, state, emitted, keep_all && self.rows.listed)?;
@@ -661,14 +673,17 @@ impl<P: Spec> Search<'_, P> {
         path: Option<&StopPath>,
         index: usize,
         state: &P::St,
-        step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
+        step: impl FnOnce(Option<&mut Recorder<P>>) -> Result<Option<Next<P::St>>>,
     ) -> Result<ControlFlow<SearchExit, Option<StoppedStep>>> {
-        let Some(recorder) = &mut self.live else { return Ok(ControlFlow::Continue(None)) };
-        let next = match step(recorder) {
-            Ok(next) => next,
+        let next = match step(self.live.as_mut()) {
+            Ok(Some(next)) => next,
+            Ok(None) => return Ok(ControlFlow::Continue(None)),
             Err(e) => return refused(e).map(ControlFlow::Break),
         };
-        self.seen.liveness = Some(recorder.stats());
+        self.seen.liveness = self.live.as_ref().map(Recorder::stats);
+        if let Some(exit) = self.unsettled_revisit(index + 1)? {
+            return Ok(ControlFlow::Break(exit));
+        }
         let step = match next {
             Next::Passed => StoppedStep::Passed,
             Next::Atom(raised) => {
@@ -694,6 +709,17 @@ impl<P: Spec> Search<'_, P> {
             }
         };
         Ok(ControlFlow::Continue(Some(step)))
+    }
+
+    /// The exit of a search by orbits where TLC's liveness step may have met another error
+    /// before the one it met, as it expanded one of the first `rows` discoveries again
+    fn unsettled_revisit(&self, rows: usize) -> Result<Option<SearchExit>> {
+        if !self.orbits.is_some_and(OrbitSteps::revisits::<P>) {
+            return Ok(None);
+        }
+        let roots = usize::try_from(self.prefix.inserted)?;
+        let before = orbits::before::<P>(&self.seen.states, self.table, roots, rows)?;
+        before.map(|b| refused(crate::HostStop::unsupported(b.why()).into())).transpose()
     }
 
     /// The finite counterexample through discoveries `path` to temporal check `check`, as a claim

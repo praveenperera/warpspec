@@ -21,7 +21,7 @@ use crate::diag::sim_behavior_file;
 use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
-use crate::live::{self, Recorder};
+use crate::live::{self, Nodes, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
 use crate::value::Value;
@@ -725,7 +725,7 @@ pub(super) fn walk<'a>(
         }
 
         if let Some(plan) = temporal.take() {
-            let mut graph = Recorder::new(plan, false, &exec);
+            let mut graph = Recorder::new(plan, Nodes::States, &exec);
             if exec.temporal.observable() {
                 return Err(Stop::Unsupported("simulated liveness with effects".into()));
             }

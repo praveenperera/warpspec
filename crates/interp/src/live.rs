@@ -40,7 +40,7 @@ use warpspec_abi::finalization::{self as fin, CheckEnd, LassoClose, SearchCounts
 use warpspec_tableau::Tf;
 
 pub(crate) use formula::{Atom, Plan, PlanError};
-pub(crate) use graph::{Recorder, settled};
+pub(crate) use graph::{Nodes, Recorder, settled};
 
 /// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
 /// numbered once met
@@ -255,14 +255,14 @@ pub(crate) fn check<'p>(
         // write to its registers, and evaluates the tableau on it. Only a graph that keeps
         // TLC's schedule with a replay runs them again here; a graph of views never does, so
         // the plan must show TLC's walk changes nothing and sees what the search saw
-        let walked = !g.view && g.plan.replay.is_some() && replay.is_some();
+        let walked = !g.view() && g.plan.replay.is_some() && replay.is_some();
         if let Recovery::Rerun(exec) = recovery
             && !walked
         {
             exec.unwalked_recovery()
                 .map_err(|r| Fault::unsupported(r.to_string()))?;
         }
-        let (lasso, states, walk) = match (g.view, replay) {
+        let (lasso, states, walk) = match (g.view(), replay) {
             (false, _) => {
                 let (stem, cycle) = (out.stem, out.cycle);
                 let (lasso, states, all) = render(m, g, property, stem, cycle)?;

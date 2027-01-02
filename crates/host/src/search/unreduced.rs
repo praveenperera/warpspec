@@ -50,7 +50,7 @@ impl Drop for MuteGuard {
 
 fn unreduced_stop(what: &str) -> color_eyre::eyre::Report {
     crate::HostStop::unsupported(format!(
-        "under the SYMMETRY, the search over every state for the temporal PROPERTIES met an error on a state the search by orbits did not stand for, which TLC never reaches: {what}"
+        "under the SYMMETRY, the search over every state for the temporal PROPERTIES met an error on a state the search by orbits did not stand for: {what}"
     ))
     .into()
 }
