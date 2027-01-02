@@ -99,13 +99,14 @@ jobs:
           if [ -n "$BASE" ]; then scope=(--base "$BASE"); else scope=(--all); fi
           bin/xtask sentinel "${scope[@]}" --warpspec bin/warpspec --github-annotations
       - name: Restore TLC
-        uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         id: tlc
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           path: tools/tla2tools.jar
           key: sentinel-tlc-${{ env.TLAPLUS_REV }}
       - name: Build TLC
+        id: tlc-build
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tlc.outputs.cache-hit != 'true' }}
         env:
           ANT_URL: https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.15-bin.tar.gz
@@ -126,6 +127,13 @@ jobs:
             compile compile-test dist
           mkdir -p tools
           cp "$tools/dist/tla2tools.jar" tools/
+      # at once, as a step at the end of the job saves nothing when a test failed
+      - name: Save TLC
+        if: ${{ !cancelled() && steps.tlc-build.outcome == 'success' }}
+        uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: tools/tla2tools.jar
+          key: sentinel-tlc-${{ env.TLAPLUS_REV }}
       # the java on PATH is the runner's default, not the one TLC was built with
       - name: Compare affected adversarial families with TLC
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
