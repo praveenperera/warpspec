@@ -207,10 +207,10 @@ impl<'p> Machine<'p> {
             FunctionTarget::Reduce
         };
         match self.eval_lazy_mode(e, env, cx, mode)? {
-            Callable::Lambda { binds, sets, .. } => {
+            Callable::Lambda { sets, .. } => {
                 if sets.len() == 1 {
                     let set = sets.into_iter().next().expect("one bound");
-                    self.returned_operand(&binds[0].set, &set);
+                    self.adopt(&set);
                     Ok(set)
                 } else {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
@@ -763,14 +763,6 @@ impl<'p> Machine<'p> {
             });
         }
         self.eval(e, env, cx).map(|value| (e, value))
-    }
-
-    /// Notes that TLC returns `v`, the value of `e`, as the result of an operator it gives a
-    /// source, a `\cup` with an empty set or a `DOMAIN`, unless nothing else can reach it
-    pub(crate) fn returned_operand(&self, e: &Expr, v: &Value) {
-        if self.in_diagnostic() && !self.makes_anew(e) {
-            self.adopt(v);
-        }
     }
 
     /// Whether each evaluation of `e` makes its value anew, so nothing else shares it. TLC

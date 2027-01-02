@@ -302,8 +302,8 @@ pub(crate) struct CallStack {
     built: RefCell<Vec<ValueSource>>,
     /// The frozen stack of a pass going past its failure
     gone_on: RefCell<Option<GoneOn>>,
-    /// Values other expressions share that `\cup` with an empty set returned as its result in
-    /// this pass, which gave each a source
+    /// Values that `\cup` with an empty set or `DOMAIN` returned as its result in this pass,
+    /// which gave each a source
     adopted: RefCell<HashSet<Value>>,
 }
 
@@ -913,8 +913,9 @@ impl Machine<'_> {
         }
     }
 
-    /// Notes that the result of an operator TLC gives a source is `v` itself, a value other
-    /// expressions share, which holds that source from here on
+    /// Notes that an operator whose result TLC gives a source, a `\cup` with an empty set or a
+    /// `DOMAIN`, returned a value it did not make. Every expression `v` reaches, or already
+    /// shares it, meets that source from here on
     pub(crate) fn adopt(&self, v: &Value) {
         if self.in_diagnostic() && !self.untraced() {
             self.calls.adopted.borrow_mut().insert(v.clone());
