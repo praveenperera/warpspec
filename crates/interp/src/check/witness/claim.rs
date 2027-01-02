@@ -36,6 +36,8 @@ pub(crate) struct Lookups {
 pub(crate) struct SearchedEffects {
     /// The registers it left, where a finalizer of the run may read one
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
+    /// The registers as Init left them, none where it stopped in Init
+    pub after_init: Option<HashMap<crate::eval::Register, Value>>,
     /// What it printed, which accepting its claim prints
     pub prints: ProposedPrints,
     pub rows: ClaimedRows,

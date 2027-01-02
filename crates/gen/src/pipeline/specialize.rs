@@ -63,11 +63,11 @@ use product::kept_domains;
 use sites::Raising;
 use undo::{Changes, Trial};
 use varying::ModelTypes;
-use warpspec_abi::FaultStage;
+use warpspec_abi::{FaultStage, RunRegister};
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, VarId};
-use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
 
 use super::admission::order_sensitive;
@@ -372,10 +372,10 @@ pub(crate) struct Spec<'a> {
     unlisted: bool,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
-    regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
+    regs: Option<BTreeMap<RunRegister, RegisterValue>>,
     /// What Init and startup left in each register they set. The search writes only integers, so
     /// a register they left unset holds one once it is set
-    init_left: BTreeMap<StartupRegister, LeftByInit>,
+    init_left: BTreeMap<RunRegister, LeftByInit>,
     /// Whether Init read a register, which a run replaying Init would have to read from the
     /// registers startup left
     init_reads: bool,

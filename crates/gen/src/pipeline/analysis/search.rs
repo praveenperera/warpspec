@@ -180,13 +180,19 @@ impl<'a> PreparedPlan<'a> {
                 .chain(atoms)
                 .flat_map(|(exprs, frames)| framed(exprs, frames)),
         );
-        roots.extend(input.checks.constraints.iter().map(|c| Root::from(c.expr)));
+        roots.extend(
+            input
+                .checks
+                .constraints
+                .iter()
+                .map(|c| Root::from(c.asked())),
+        );
         roots.extend(
             input
                 .checks
                 .action_constraints
                 .iter()
-                .map(|c| Root::from(c.expr)),
+                .map(|c| Root::from(c.asked())),
         );
         // startup supplies the evaluated group, only ordinary reads need the definition
         roots.extend(plan.view.iter().map(Root::from));

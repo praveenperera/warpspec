@@ -1,8 +1,9 @@
 //! The expressions a check walks: Init, Next, the invariants, the properties and the VIEW
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use env::Env;
+use warpspec_abi::RunRegister;
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
 
@@ -11,12 +12,12 @@ use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
     Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
-    StateValue, StepAtom, action_raises,
+    StateValue, StepAtom, action_raises, run_register,
 };
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
 use super::sites::Raising;
-use super::{LeftByInit, Mode, R, Spec, St, env, static_bool};
+use super::{LeftByInit, Mode, R, RegisterValue, Spec, St, env, static_bool};
 
 /// One conjunct of a fully bound initial predicate. A short circuit can read
 /// different subsets of the slots. Index each result by exactly the inputs
@@ -75,8 +76,15 @@ impl<'a> InitTest<'a> {
 }
 
 impl<'a> Spec<'a> {
+    /// The registers startup left that a compiled search can read
+    pub(super) fn startup_registers(&self) -> BTreeMap<RunRegister, RegisterValue> {
+        (self.input.startup.registers.iter())
+            .filter_map(|(key, value)| Some((run_register(key)?, value.clone())))
+            .collect()
+    }
+
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
-        self.regs = Some(self.input.startup.registers.iter().cloned().collect());
+        self.regs = Some(self.startup_registers());
         self.phase = EffectPhase::Init;
         let st = St {
             mode: Mode::Init,

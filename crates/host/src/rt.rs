@@ -44,7 +44,7 @@ use ahead::{Ahead, By, Use};
 pub(crate) use used::Used;
 use writes::RowWrites;
 
-/// TLC's registers and their values
+/// The registers and their values, by [`warpspec_abi::RunRegister::key`]
 pub type RegisterFile = BTreeMap<i64, i64>;
 
 /// Runtime operations visible when TLC recovers a behavior
@@ -310,13 +310,14 @@ impl Owner {
     }
 
     fn proposed(self) -> ProposedEffects {
-        let Self { registers, lines: mut initial, initial: end, levels, path, .. } = self;
+        let Self { registers, start, lines: mut initial, initial: end, levels, path, .. } = self;
+        let after_init = end.map(|_| start.into_iter().collect());
         let rows = if path.is_empty() { PathRows::Unsaid } else { PathRows::Each(path) };
         let search = end.map(|end| SearchPrints {
             lines: initial.split_off(end),
             levels: levels.into_iter().map(|(depth, at)| (depth, (at - end) as u64)).collect(),
         });
-        ProposedEffects { registers: registers.into_iter().collect(), prints: ProposedPrints { initial, search }, rows }
+        ProposedEffects { registers: registers.into_iter().collect(), after_init, prints: ProposedPrints { initial, search }, rows }
     }
 
     /// Does one of Init's recorded effects, unless `mute` withholds it
@@ -1619,6 +1620,7 @@ mod tests {
         assert_eq!(result, (4, 2, 5));
         assert_eq!(finish().unwrap(), ProposedEffects {
             registers: vec![(1, 77)],
+            after_init: None,
             prints: initial(vec![vec!["4".into(), "5".into()]]),
             rows: PathRows::Unsaid,
         });
@@ -1917,6 +1919,7 @@ mod tests {
             for (depth, run) in [5, 8].into_iter().zip(runs) {
                 assert_eq!(run.join().unwrap(), ProposedEffects {
                     registers: vec![(3, depth)],
+                    after_init: None,
                     prints: initial(vec![vec![depth.to_string()]]),
                     rows: PathRows::Unsaid,
                 });

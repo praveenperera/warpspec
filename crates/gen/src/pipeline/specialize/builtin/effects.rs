@@ -1,6 +1,6 @@
 //! Operators with effects: prints, asserts and the TLC registers
 
-use warpspec_abi::FaultCause;
+use warpspec_abi::{FaultCause, RunRegister};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_sema::run_settings::{Setting, SettingError};
 use warpspec_sema::startup::StartupRegister;
@@ -16,8 +16,13 @@ use super::super::{
 };
 
 use crate::pipeline::admission::Decline;
-use crate::pipeline::core_ir::{CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Sort};
+use crate::pipeline::core_ir::{
+    CoreBinOp, CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Sort, run_register,
+};
 use crate::pipeline::types::{DeclineReason, EffectGrant, FaultSite, TrapReason};
+
+/// The register `_Possible!_Track` counts in
+const TRACKED: &str = "s:_possible";
 
 #[derive(Clone, Copy)]
 enum RegisterOp {
@@ -236,17 +241,19 @@ impl<'a> Spec<'a> {
         operator: RegisterOp,
         key: &CoreVal,
         id: Option<ExprId>,
-    ) -> R<StartupRegister> {
+    ) -> R<RunRegister> {
         let CoreVal::Static(k) = key else {
             return unsupported("a register key known only at run time");
         };
         match (static_int(key), static_str(k)) {
-            (Some(i), _) if i < 0 => self.fail(
-                operator.negative_key(),
-                format!("{} of the negative register {i}", operator.name()),
-                id,
-            ),
-            (Some(i), _) => Ok(StartupRegister::Index(i64::from(i))),
+            (Some(i), _) => match u32::try_from(i) {
+                Ok(i) => Ok(RunRegister::Index(i)),
+                Err(_) => self.fail(
+                    operator.negative_key(),
+                    format!("{} of the negative register {i}", operator.name()),
+                    id,
+                ),
+            },
             // a named register has no compiled slot; under a dynamic guard (such as a short-
             // circuited invariant or a _POSSIBLE tracker after a raising constraint) it traps
             // if reached, and otherwise declines the check
@@ -297,7 +304,7 @@ impl<'a> Spec<'a> {
             return self.fail(FaultCause::EvalError, unset(), id);
         }
         self.require_effects()?;
-        self.read_gate(&reg, mode)?;
+        self.read_gate(reg, mode)?;
         // an invariant can run on an initial state before a later one's Init sets the register
         let set_before = match self.phase {
             EffectPhase::State | EffectPhase::Step => self
@@ -305,12 +312,12 @@ impl<'a> Spec<'a> {
                 .startup
                 .registers
                 .iter()
-                .any(|(key, _)| key == &reg),
+                .any(|(key, _)| run_register(key) == Some(reg)),
             EffectPhase::Init | EffectPhase::InitCheck | EffectPhase::Successor => left.is_some(),
         };
         if !set_before {
             let site = self.effect_site();
-            let set = self.b.register_set(reg.clone(), site);
+            let set = self.b.register_set(reg, site);
             self.check(set, FaultCause::EvalError, unset(), id)?;
         }
         let site = self.effect_site();
@@ -397,19 +404,15 @@ impl<'a> Spec<'a> {
 
     /// Declines a register read where the runtime cannot read as TLC does. A check of a state
     /// reads the registers afresh each time, as TLC does, so its read needs no number
-    fn read_gate(&self, reg: &StartupRegister, mode: Mode) -> R<()> {
+    fn read_gate(&self, reg: RunRegister, mode: Mode) -> R<()> {
         self.effect_gate(mode)?;
         match self.phase {
             EffectPhase::State | EffectPhase::Step => {
                 // startup can leave a value which the integer runtime cannot represent, even
                 // when Init overwrites it before Next
-                if self
-                    .input
-                    .startup
-                    .registers
-                    .iter()
-                    .any(|(key, value)| key == reg && LeftByInit::of(value) == LeftByInit::Other)
-                {
+                if self.input.startup.registers.iter().any(|(key, value)| {
+                    run_register(key) == Some(reg) && LeftByInit::of(value) == LeftByInit::Other
+                }) {
                     return Err(Halt::from(DeclineReason::UnsupportedEffect {
                         op: None,
                         why: format!(
@@ -431,17 +434,60 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let reg = self.register(RegisterOp::Set, &key, id)?;
+        self.write_register(reg, value, st.mode)?;
+        Ok(self.bool(true))
+    }
+
+    /// Counts one more state or step in `"s:_possible"` where `predicate`, the cfg's `_POSSIBLE`
+    /// predicate at `place`, holds, as TLC's `_Possible!_Track` does
+    pub(in crate::pipeline::specialize) fn count_witness(
+        &mut self,
+        place: u32,
+        predicate: &'a Expr,
+        st: &St<'a>,
+    ) -> R<()> {
+        let startup_wrote = (self.input.startup.registers.iter())
+            .any(|(key, _)| matches!(key, StartupRegister::Named(n) if n == TRACKED));
+        if startup_wrote {
+            return Err(Halt::from(DeclineReason::UnsupportedEffect {
+                op: None,
+                why: format!("the named TLC register {TRACKED:?}, which startup sets"),
+            }));
+        }
+        let held = self.truth(predicate, &None, st, "an IF condition")?;
+        let reg = RunRegister::Witnesses(place);
+        let before = match &self.regs {
+            Some(regs) => match regs.get(&reg) {
+                Some(Ok(v)) => CoreVal::Static(v.clone()),
+                Some(Err(err)) => {
+                    return Err(super::super::admission(format!("register {reg:?}"), err));
+                }
+                None => self.int(0)?,
+            },
+            None => {
+                self.require_effects()?;
+                self.effect_gate(st.mode)?;
+                let site = self.effect_site();
+                self.b.read_register(reg, site)
+            }
+        };
+        let more = self.cond(held, |s| s.int(1), |s| s.int(0))?;
+        let count = self.arith(CoreBinOp::Add, before, more, None)?;
+        self.write_register(reg, count, st.mode)
+    }
+
+    fn write_register(&mut self, reg: RunRegister, value: CoreVal, mode: Mode) -> R<()> {
         match (&self.regs, &value) {
             (Some(_), CoreVal::Static(v)) => {
                 self.effect(
                     Effect::WriteRegister {
-                        key: reg.clone(),
+                        key: reg,
                         value: value.clone(),
                     },
-                    st.mode,
+                    mode,
                 )?;
                 let regs = self.regs.as_mut().expect("Init register write");
-                let previous = regs.insert(reg.clone(), Ok(v.clone()));
+                let previous = regs.insert(reg, Ok(v.clone()));
                 if let Some(log) = &mut self.changes {
                     log.registers.push((reg, previous));
                 }
@@ -457,9 +503,9 @@ impl<'a> Spec<'a> {
                     why: "TLCSet in Next of a value that is no integer".into(),
                 }));
             }
-            (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, st.mode)?,
+            (None, _) => self.effect(Effect::WriteRegister { key: reg, value }, mode)?,
         }
-        Ok(self.bool(true))
+        Ok(())
     }
 }
 

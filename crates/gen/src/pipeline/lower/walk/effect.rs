@@ -14,14 +14,13 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use warpspec_abi::CHECK_EFFECT;
+use warpspec_abi::{CHECK_EFFECT, RunRegister};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, HostFn, Int};
-use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
 
-use super::{Ctx, Delivery, Lowering, Role, u64v};
+use super::{Ctx, Delivery, Role, u64v};
 use crate::pipeline::core_ir::{
     CoreVal, Effect, EffectPhase, EffectSite, LevelOf, Loops, Shown, ShownPart,
 };
@@ -134,16 +133,6 @@ fn name_of(key: &CanonValue) -> Option<String> {
     }
 }
 
-impl Lowering<'_> {
-    /// The register `key` names as the runtime holds it
-    fn register(&self, key: &StartupRegister) -> LR<i64> {
-        match key {
-            StartupRegister::Index(i) => Ok(*i),
-            StartupRegister::Named(_) => self.no_effect("a named TLC register"),
-        }
-    }
-}
-
 impl Ctx<'_> {
     /// What the runtime knows the print, register write or register read at `site` by: its number,
     /// marked with [`CHECK_EFFECT`] in a constraint, and its place in the loops around it where a
@@ -217,7 +206,7 @@ impl Ctx<'_> {
         let name = self.effect_name(b, site)?;
         match e {
             Effect::WriteRegister { key, value } => {
-                let i = self.l.register(key)?;
+                let i = key.key();
                 let v = self.operand(value, &Rep::Int)?;
                 let [fx, at] = name;
                 Ok(b.host_stmt(
@@ -233,22 +222,22 @@ impl Ctx<'_> {
     pub(super) fn read_register(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        key: &StartupRegister,
+        key: &RunRegister,
         site: &EffectSite,
     ) -> LR<StagedVal> {
         let [fx, at] = self.effect_name(b, site)?;
-        let i = StagedVal::i64(self.l.register(key)?);
+        let i = StagedVal::i64(key.key());
         Ok(StagedVal::host(HostFn::RegGet, vec![fx, at, i])?)
     }
 
     pub(super) fn register_set(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        key: &StartupRegister,
+        key: &RunRegister,
         site: &EffectSite,
     ) -> LR<StagedVal> {
         let [fx, at] = self.effect_name(b, site)?;
-        let i = StagedVal::i64(self.l.register(key)?);
+        let i = StagedVal::i64(key.key());
         Ok(StagedVal::host(HostFn::RegHas, vec![fx, at, i])?)
     }
 

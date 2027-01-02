@@ -31,7 +31,7 @@ use std::fmt;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
-use warpspec_sema::startup::{CompilerInput, TemporalPlan};
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput, TemporalPlan};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use self::callgraph::CallGraph;
@@ -528,8 +528,8 @@ fn constrained_sequences(input: &CompilerInput<'_>) -> BTreeSet<VarId> {
     }
     let mut out = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    for c in &input.checks.constraints {
-        walk(input, c.expr, &mut seen, &mut out);
+    for kept in (input.checks.constraints.iter()).filter_map(ActiveConstraint::kept_where) {
+        walk(input, kept, &mut seen, &mut out);
     }
     out
 }

@@ -561,7 +561,7 @@ fn module(
         // verification runs the original predicate and constraints, not the fold
         let facts = core.layout().program();
         meta.init_replay = if std::iter::once(facts.search.init)
-            .chain(input.checks.constraints.iter().map(|c| c.expr))
+            .chain(input.checks.constraints.iter().map(|c| c.asked()))
             .any(|e| facts.effects.at(e.id()).reads_registers)
         {
             InitReplay::LiveRegisters

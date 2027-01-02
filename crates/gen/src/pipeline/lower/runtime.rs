@@ -3,12 +3,12 @@
 use warpspec_abi::InitEffect;
 use warpspec_lir::build::{BuildResult, ModuleBuilder, StagedVal};
 use warpspec_lir::ir::{HostFn, Int, Particle, RecoveryEffects, Revisits, Tableau, Ty};
-use warpspec_sema::startup::{CompilerInput, StartupRegister};
+use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node, Reader, write_tlc};
 
 use super::super::core_ir::{
     CoreProgram, Effect, InitAction, Shown, ShownPart, Stmt, action_needs_runtime,
-    checks_with_effects, each_search_stmt, needs_runtime,
+    checks_with_effects, each_search_stmt, needs_runtime, run_register,
 };
 use super::super::types::DeclineReason;
 use super::walk::write_text;
@@ -64,10 +64,6 @@ pub(in crate::pipeline) fn runtime_plan(
         | Node::Rec(_)
         | Node::Fun(_) => None,
     };
-    let index = |k: &StartupRegister| match k {
-        StartupRegister::Index(i) => Some(*i),
-        StartupRegister::Named(_) => None,
-    };
     // the search starts from the registers startup left; one holding no integer is never
     // read as the search runs (the specializer declines that read), so it is left out
     let mut start: Vec<(InitEffect, StartEffect)> = input
@@ -76,7 +72,10 @@ pub(in crate::pipeline) fn runtime_plan(
         .iter()
         .filter_map(|(k, v)| {
             let v = v.as_ref().ok().and_then(int)?;
-            Some((InitEffect::Own(0), StartEffect::Set(index(k)?, v)))
+            Some((
+                InitEffect::Own(0),
+                StartEffect::Set(run_register(k)?.key(), v),
+            ))
         })
         .collect();
     let seeds = start.len();
@@ -84,9 +83,9 @@ pub(in crate::pipeline) fn runtime_plan(
         start.push((
             *at,
             match e {
-                InitAction::WriteRegister { key: k, value: v } => match (index(k), int(v)) {
-                    (Some(i), Some(v)) => StartEffect::Set(i, v),
-                    (Some(_) | None, Some(_) | None) => {
+                InitAction::WriteRegister { key, value } => match int(value) {
+                    Some(v) => StartEffect::Set(key.key(), v),
+                    None => {
                         return Err(DeclineReason::UnsupportedEffect {
                             op: None,
                             why: "an Init that sets a register to no integer, which the run \

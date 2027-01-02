@@ -96,11 +96,12 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use warpspec_abi::RunRegister;
 use warpspec_abi::search_counts::ClosingTotals;
 use warpspec_abi::wire::{PathRows, ProposedEffects, ProposedPrints, claim};
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::{Expr, ExprKind, Literal};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 use warpspec_syntax::ReadPolicy;
 use warpspec_value::canon::{CanonValue, MadeStrings};
@@ -122,7 +123,7 @@ use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use crate::startup::{Begun, Started, StartupMode, run_startup};
-use crate::value::{Cutoff, Value};
+use crate::value::{Cutoff, Dom, Value};
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
 /// so two runs' brands never unify and nothing branded by one is accepted by another
@@ -954,6 +955,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 let mut stats = stats.install(&self.m);
                 if let Some(regs) = lookups.done.registers {
                     *self.m.registers.values.borrow_mut() = regs;
+                    *self.m.registers.after_init.borrow_mut() = lookups.done.after_init;
                 }
                 if let SeenInput::Supplied(seen) = lookups.seen {
                     *self.m.seen_states.borrow_mut() = seen;
@@ -1340,6 +1342,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     ) -> Result<SearchedEffects, Stop> {
         let ProposedEffects {
             registers: written,
+            after_init,
             prints,
             rows,
         } = effects;
@@ -1378,15 +1381,22 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 Some(map)
             }
         };
-        // the search numbers the registers it wrote, over those startup set
+        // the registers the search wrote, over those startup set
         let over = |startup: &HashMap<Register, Value>, written: Vec<(i64, i64)>| {
             let mut all = startup.clone();
-            all.extend(
-                written
-                    .into_iter()
-                    .map(|(i, v)| (Register::Index(i), Value::Int(v))),
-            );
-            all
+            let mut counts = Vec::new();
+            for (key, v) in written {
+                match RunRegister::of(key).ok_or_else(|| self.rejected())? {
+                    RunRegister::Index(i) => {
+                        all.insert(Register::Index(i64::from(i)), Value::Int(v));
+                    }
+                    RunRegister::Witnesses(place) => counts.push((place, v)),
+                }
+            }
+            if let Some(counts) = self.witness_counts(counts)? {
+                all.insert(self.possible_register(), counts);
+            }
+            Ok::<_, Stop>(all)
         };
         let startup = self.m.registers.values.borrow().clone();
         let rows = match rows {
@@ -1394,14 +1404,21 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             PathRows::Alike => ClaimedRows::Alike,
             PathRows::Each(rows) => ClaimedRows::Each(
                 rows.into_iter()
-                    .map(|row| ClaimedRow {
-                        registers: over(&startup, row.registers),
-                        earlier: row.earlier,
+                    .map(|row| {
+                        Ok(ClaimedRow {
+                            registers: over(&startup, row.registers)?,
+                            earlier: row.earlier,
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<_, Stop>>()?,
             ),
         };
-        let registers = registers.map(|startup| over(&startup, written));
+        let after_init = after_init
+            .map(|written| over(&startup, written))
+            .transpose()?;
+        let registers = registers
+            .map(|startup| over(&startup, written))
+            .transpose()?;
         let impure = crate::par::search_uses_impure(&self.m);
         if !impure && !prints.is_empty() {
             return Err(self.rejected());
@@ -1412,20 +1429,45 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             }
             // the first predicate counted writes the register, so a search that stopped before
             // it leaves none
-            if self.prog.possible
-                && counts_witness
-                && !regs.contains_key(&Register::Named(
-                    self.prog.interner.atom(crate::check::POSSIBLE_REGISTER),
-                ))
+            if self.prog.possible && counts_witness && !regs.contains_key(&self.possible_register())
             {
                 return Err(self.rejected());
             }
         }
         Ok(SearchedEffects {
             registers,
+            after_init,
             prints,
             rows,
         })
+    }
+
+    fn possible_register(&self) -> Register {
+        Register::Named(self.prog.interner.atom(crate::check::POSSIBLE_REGISTER))
+    }
+
+    /// What `_Possible!_Track` leaves in its register once it counted `counts`, each by its
+    /// predicate's place in the cfg, none where it counted nothing
+    fn witness_counts(&self, counts: Vec<(u32, i64)>) -> Result<Option<Value>, Stop> {
+        if counts.is_empty() {
+            return Ok(None);
+        }
+        let preds = self.prog.possible_checks.as_ref().map(|p| &p.preds);
+        let entries = counts
+            .into_iter()
+            .map(|(place, n)| {
+                let pred = preds.and_then(|preds| preds.get(usize::try_from(place).ok()?));
+                match pred.map(|p| &p.literal.kind) {
+                    Some(ExprKind::Lit(Literal::Str(name))) if n >= 0 => {
+                        Ok((Value::Str(name.clone()), Value::Int(n)))
+                    }
+                    Some(_) | None => Err(self.rejected()),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Value::fun(entries, Dom::Listed, self.m.budget())
+            .map(Some)
+            .map_err(stop)
     }
 }
 

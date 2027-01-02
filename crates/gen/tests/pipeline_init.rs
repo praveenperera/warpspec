@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
+use warpspec_abi::RunRegister;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
 use warpspec_gen::pipeline::core_ir::{
     Action, Block, CoreExpr, Def, End as CoreEnd, InitAction, SetOp, SetSource, Stmt, verify_core,
@@ -30,7 +31,6 @@ use warpspec_lir::ModelMeta;
 use warpspec_lir::interp::{Interp, Value as LirValue};
 use warpspec_lir::ir::Int;
 use warpspec_lir::meta::{InitCutoff, InitError, InitItem, InitStop, Stop};
-use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{Reader, ops::as_int};
 
 /// Both targets a verdict compiles for: each must give the same evidence
@@ -297,7 +297,7 @@ Next == UNCHANGED x",
             .iter()
             .map(|(place, action)| {
                 let InitAction::WriteRegister {
-                    key: StartupRegister::Index(i),
+                    key: RunRegister::Index(i),
                     value,
                 } = action
                 else {
@@ -1280,7 +1280,7 @@ Next == UNCHANGED x",
             (
                 write,
                 InitAction::WriteRegister {
-                    key: StartupRegister::Index(1),
+                    key: RunRegister::Index(1),
                     value,
                 },
             ),

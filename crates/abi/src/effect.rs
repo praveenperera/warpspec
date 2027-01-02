@@ -39,6 +39,34 @@ impl From<EffectEvent> for DeniedEffect {
 /// itself stays below it
 pub const CHECK_EFFECT: u64 = 1 << 32;
 
+/// A register of a compiled search. Its runtime keeps every kind in one file, by [`Self::key`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RunRegister {
+    /// The register `TLCSet` and `TLCGet` name by this number
+    Index(u32),
+    /// How often the `_POSSIBLE` predicate at this place in the cfg held, which TLC keeps in its
+    /// register `"s:_possible"`. It is unset until TLC evaluates the predicate
+    Witnesses(u32),
+}
+
+impl RunRegister {
+    /// The number the runtime keeps it under
+    pub const fn key(self) -> i64 {
+        match self {
+            Self::Index(i) => i as i64,
+            Self::Witnesses(place) => !(place as i64),
+        }
+    }
+
+    /// The register kept under `key`, none where no register is
+    pub fn of(key: i64) -> Option<Self> {
+        match u32::try_from(key) {
+            Ok(i) => Some(Self::Index(i)),
+            Err(_) => u32::try_from(!key).ok().map(Self::Witnesses),
+        }
+    }
+}
+
 /// Why no engine uses a register under `-dfid` before the search expands a state: TLC creates the
 /// worker that holds the registers only once it has checked the initial states, and raises a
 /// `NullPointerException` where one of them needs it
@@ -87,7 +115,23 @@ impl InitEffect {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHECK_EFFECT, InitEffect};
+    use super::{CHECK_EFFECT, InitEffect, RunRegister};
+
+    #[test]
+    fn a_count_of_witnesses_shares_no_key_with_a_numbered_register() {
+        for (register, key) in [
+            (RunRegister::Index(0), 0),
+            (RunRegister::Index(u32::MAX), 0xffff_ffff),
+            (RunRegister::Witnesses(0), -1),
+            (RunRegister::Witnesses(u32::MAX), -0x1_0000_0000),
+        ] {
+            assert_eq!(register.key(), key);
+            assert_eq!(RunRegister::of(key), Some(register));
+        }
+        for key in [0x1_0000_0000, -0x1_0000_0001, i64::MIN, i64::MAX] {
+            assert_eq!(RunRegister::of(key), None);
+        }
+    }
 
     #[test]
     fn an_init_effect_number_keeps_its_place_and_sets_checks_apart() {

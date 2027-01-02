@@ -17,10 +17,10 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
-use warpspec_abi::{CHECK_EFFECT, FaultStage};
+use warpspec_abi::{CHECK_EFFECT, FaultStage, RunRegister};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{
-    ActiveCheck, CompilerInput, Compound, ModelPurpose, StartupRegister, TemporalAtom, TemporalTest,
+    ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
 };
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 
@@ -230,12 +230,12 @@ type V<T = ()> = Result<T, CoreVerifyError>;
 
 /// What a successor effect does, which every walk that gives its number again must do too
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NumberedEffect<'p> {
+enum NumberedEffect {
     Print,
     PrintT,
-    Write(&'p StartupRegister),
-    Read(&'p StartupRegister),
-    IsSet(&'p StartupRegister),
+    Write(RunRegister),
+    Read(RunRegister),
+    IsSet(RunRegister),
 }
 
 struct Verifier<'p> {
@@ -246,7 +246,7 @@ struct Verifier<'p> {
     scopes: Vec<HashSet<TempId>>,
     /// Each successor effect in walk order, by number from 1, with how many loops tell its
     /// occurrences apart
-    effects: Vec<(NumberedEffect<'p>, u32)>,
+    effects: Vec<(NumberedEffect, u32)>,
     /// How many of them come before the slot being walked
     slot_effects: usize,
     /// Whether the region is inside the search for a witness, which generates nothing
@@ -679,7 +679,7 @@ impl<'p> Verifier<'p> {
         }
     }
 
-    fn effect_site(&mut self, site: EffectSite, effect: NumberedEffect<'p>, r: Region) -> V {
+    fn effect_site(&mut self, site: EffectSite, effect: NumberedEffect, r: Region) -> V {
         if site.phase != r.phase() {
             return Err(CoreVerifyError::WrongPhase {
                 expected: r.phase(),
@@ -745,12 +745,12 @@ impl<'p> Verifier<'p> {
                         }
                         Def::ReadRegister { key, site } => {
                             self.calls_runtime(r)?;
-                            self.effect_site(*site, NumberedEffect::Read(key), r)?;
+                            self.effect_site(*site, NumberedEffect::Read(*key), r)?;
                             runtime_sort(*dst, sort, Sort::Int)?;
                         }
                         Def::RegisterSet { key, site } => {
                             self.calls_runtime(r)?;
-                            self.effect_site(*site, NumberedEffect::IsSet(key), r)?;
+                            self.effect_site(*site, NumberedEffect::IsSet(*key), r)?;
                             runtime_sort(*dst, sort, Sort::Bool)?;
                         }
                         Def::ReadLevel(of) => {
@@ -786,7 +786,7 @@ impl<'p> Verifier<'p> {
                         }
                         super::Effect::WriteRegister { key, value } => {
                             self.operand(value)?;
-                            NumberedEffect::Write(key)
+                            NumberedEffect::Write(*key)
                         }
                     };
                     self.effect_site(*site, numbered, r)?;

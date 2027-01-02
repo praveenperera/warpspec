@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use warpspec_sema::hir::{self, ExprId};
 use warpspec_sema::startup::{
     ActionArgs, ActiveCheck, ActiveChecks, ActiveConstraint, CanonStartup, CapturedBinding,
-    CapturedScope, CheckerOptions, CompileRequest, CompilerView, DeferredBinding, Permutation,
-    StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest, UnderSymmetry,
+    CapturedScope, CheckerOptions, CompileRequest, CompilerView, ConstraintUse, DeferredBinding,
+    Permutation, StartupAction, TemporalAtom, TemporalPlan, TemporalReplay, TemporalTest,
+    UnderSymmetry,
 };
 use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
@@ -375,7 +376,18 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 
     fn active_constraint(&mut self, c: &ActiveConstraint<'_>) {
-        self.opt_str(c.name);
+        self.bytes(c.name.as_bytes());
+        match c.asks {
+            ConstraintUse::Prunes => self.tag(0),
+            ConstraintUse::Counts {
+                place,
+                predicate: _,
+            } => {
+                self.tag(1);
+                self.num(u64::from(place));
+            }
+            ConstraintUse::Tracks => self.tag(2),
+        }
         self.expr(c.expr);
     }
 

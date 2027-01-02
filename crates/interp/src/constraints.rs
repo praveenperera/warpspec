@@ -8,17 +8,46 @@
 
 use std::sync::Arc;
 
-use warpspec_sema::hir::{Expr, OpDef};
-use warpspec_sema::startup::ActiveConstraint;
+use warpspec_sema::hir::{Expr, ExprKind, OpDef};
+use warpspec_sema::startup::{ActiveConstraint, ConstraintUse};
 
 use crate::early::{self, Conjunct};
 use crate::eval::Machine;
 
 /// A constraint the loader lowered, apart from whether startup keeps it
 struct Written {
-    /// The cfg's name, none for a predicate that `_POSSIBLE` tracks
-    name: Option<String>,
+    /// The cfg's name for it or for the `_POSSIBLE` predicate it tracks
+    name: String,
+    source: Source,
     expr: Expr,
+}
+
+/// Which field of the cfg a constraint comes from
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Constraint,
+    /// `_POSSIBLE`, whose predicate has this place there. None where `_Track` does not read
+    /// what its module wrote
+    Possible(Option<u32>),
+}
+
+impl Written {
+    fn tracks(&self) -> bool {
+        matches!(self.source, Source::Possible(_))
+    }
+
+    fn asks(&self) -> ConstraintUse<'_> {
+        match (self.source, &self.expr.kind) {
+            (Source::Constraint, _) => ConstraintUse::Prunes,
+            (Source::Possible(Some(place)), ExprKind::Call(_, args)) if !args.is_empty() => {
+                ConstraintUse::Counts {
+                    place,
+                    predicate: &args[0],
+                }
+            }
+            (Source::Possible(_), _) => ConstraintUse::Tracks,
+        }
+    }
 }
 
 /// The constraints of one kind the loader lowered, those the cfg names before those that
@@ -29,21 +58,26 @@ pub(crate) struct WrittenField(Vec<Written>);
 impl WrittenField {
     /// Adds the body of the cfg's `name`, giving its place for the startup step that reads it
     pub(crate) fn cfg(&mut self, name: &str, expr: Expr) -> usize {
-        self.push(Some(name.to_owned()), expr)
+        self.push(name, Source::Constraint, expr)
     }
 
-    /// Adds a predicate that tracks a `_POSSIBLE` name, active whenever startup completes
-    pub(crate) fn tracking(&mut self, expr: Expr) {
-        self.push(None, expr);
+    /// Adds the call that tracks the `_POSSIBLE` name `name`, active whenever startup completes.
+    /// `place` is the name's in the cfg, where `_Track` reads what its module wrote
+    pub(crate) fn tracking(&mut self, name: &str, place: Option<u32>, expr: Expr) {
+        self.push(name, Source::Possible(place), expr);
     }
 
     /// Whether any predicate here tracks a `_POSSIBLE` name
     pub(crate) fn tracks(&self) -> bool {
-        self.0.iter().any(|w| w.name.is_none())
+        self.0.iter().any(Written::tracks)
     }
 
-    fn push(&mut self, name: Option<String>, expr: Expr) -> usize {
-        self.0.push(Written { name, expr });
+    fn push(&mut self, name: &str, source: Source, expr: Expr) -> usize {
+        self.0.push(Written {
+            name: name.to_owned(),
+            source,
+            expr,
+        });
         self.0.len() - 1
     }
 
@@ -86,7 +120,7 @@ struct ActiveField {
 impl ActiveField {
     fn new(written: &WrittenField, mut at: Vec<usize>) -> Self {
         let cfg = at.len();
-        at.extend((0..written.0.len()).filter(|&i| written.0[i].name.is_none()));
+        at.extend((0..written.0.len()).filter(|&i| written.0[i].tracks()));
         Self { at, cfg }
     }
 
@@ -105,8 +139,9 @@ impl ActiveField {
     fn project<'s>(&self, written: &'s WrittenField) -> Vec<ActiveConstraint<'s>> {
         self.asked(written, Asked::All)
             .map(|w| ActiveConstraint {
-                name: w.name.as_deref(),
+                name: &w.name,
                 expr: &w.expr,
+                asks: w.asks(),
             })
             .collect()
     }

@@ -18,6 +18,17 @@ pub(super) use warpspec_sema::shadow::POSSIBLE_MODULE;
 /// The operator of [`POSSIBLE_MODULE`] that counts where a predicate held
 const POSSIBLE_TRACK: &str = "_Track";
 
+/// The names [`POSSIBLE_TRACK`] reads, itself among them, which a cfg can bind to something else
+const POSSIBLE_TRACK_READS: [&str; 7] = [
+    POSSIBLE_TRACK,
+    "_Update",
+    "TLCSet",
+    "TLCGetOrDefault",
+    "@@",
+    ":>",
+    "+",
+];
+
 /// The operator of [`POSSIBLE_MODULE`] that checks a predicate held somewhere
 const POSSIBLE_CHECK: &str = "_CheckName";
 
@@ -182,6 +193,17 @@ impl Loader<'_> {
         }
         let track = possible_op(POSSIBLE_TRACK).expect("checked in POSSIBLE_EXPORTS");
         let check = possible_op(POSSIBLE_CHECK).expect("checked in POSSIBLE_EXPORTS");
+        let own = POSSIBLE_TRACK_READS.iter().all(|name| {
+            let site = LookupSite::Occurrence {
+                module: POSSIBLE_MODULE,
+                name,
+            };
+            let r = self.plan.lookup(site);
+            matches!(
+                (r.source, r.meaning),
+                (Source::Written, _) | (Source::Body(_), Meaning::Native(_))
+            )
+        });
         let mut preds = Vec::with_capacity(possible.len());
         for (i, entry) in possible.iter().enumerate() {
             let n = &entry.name;
@@ -200,9 +222,10 @@ impl Loader<'_> {
                 ExprKind::Call(track, vec![pred, name()]),
                 warpspec_sema::hir::Reference::direct(),
             );
+            let place = own.then(|| u32::try_from(i).ok()).flatten();
             match entry.level {
-                Level::Constant | Level::State => constraints.state.tracking(tracked),
-                Level::Action => constraints.action.tracking(tracked),
+                Level::Constant | Level::State => constraints.state.tracking(n, place, tracked),
+                Level::Action => constraints.action.tracking(n, place, tracked),
                 Level::Temporal => unreachable!("temporal name rejected during validation"),
             }
             let at = self

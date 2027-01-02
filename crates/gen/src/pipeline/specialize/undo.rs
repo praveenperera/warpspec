@@ -1,7 +1,7 @@
 //! Walks that may be given up, and what undoing one restores
 
+use warpspec_abi::RunRegister;
 use warpspec_sema::hir::ExprId;
-use warpspec_sema::startup::StartupRegister;
 
 use super::super::analysis::ShapeId;
 use super::super::core_ir::{Mark, TempId};
@@ -13,7 +13,7 @@ use super::{InitExpansion, R, RegisterValue, Spec, env};
 #[derive(Default)]
 pub(super) struct Changes {
     pub(super) arguments: Vec<env::ArgumentChange>,
-    pub(super) registers: Vec<(StartupRegister, Option<RegisterValue>)>,
+    pub(super) registers: Vec<(RunRegister, Option<RegisterValue>)>,
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
     pub(super) branches: Vec<ExprId>,
@@ -188,8 +188,8 @@ mod tests {
     use crate::pipeline::core_ir::Action;
     use crate::pipeline::specialize::{Halt, InitExpansion, Mode, Spec, St};
     use crate::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant, schema};
+    use warpspec_abi::RunRegister;
     use warpspec_interp::{Limits, Options, RunConfig, StartupOutcome, startup};
-    use warpspec_sema::startup::StartupRegister;
     use warpspec_value::canon::Node;
 
     #[test]
@@ -235,7 +235,7 @@ Inv == x = 1
             let control = Polling::new(&control::Unbounded, &polls);
             let facts = layout.program();
             let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
-            s.regs = Some(input.startup.registers.iter().cloned().collect());
+            s.regs = Some(s.startup_registers());
             let before = s.regs.clone();
             let st = St {
                 mode: Mode::Init,
@@ -255,7 +255,7 @@ Inv == x = 1
                         assert!(kept.is_some() && s.init_reads);
                         let regs = s.regs.as_ref().unwrap();
                         for index in [1, 2] {
-                            let value = regs[&StartupRegister::Index(index)].as_ref().unwrap();
+                            let value = regs[&RunRegister::Index(index)].as_ref().unwrap();
                             assert!(matches!(value.node(), Node::Int(1)));
                         }
                         Ok(None::<Action>)

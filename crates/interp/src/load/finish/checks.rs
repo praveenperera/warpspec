@@ -810,7 +810,7 @@ impl<'a> Resolved<'a> {
                 (tracking.action, &mut constraints.action),
             ] {
                 if source.tracks() {
-                    target.tracking(Expr::unsupported("the cfg's _POSSIBLE"));
+                    target.tracking("_POSSIBLE", None, Expr::unsupported("the cfg's _POSSIBLE"));
                 }
             }
             result.map(|_| None)

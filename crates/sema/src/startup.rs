@@ -296,7 +296,14 @@ impl<'s> CompilerInput<'s> {
     /// Names of the active state and action constraints in the order they are asked, `None`
     /// for one that tracks a `_POSSIBLE` predicate
     pub fn constraint_names(&self) -> (Vec<Option<&str>>, Vec<Option<&str>>) {
-        let names = |cs: &[ActiveConstraint<'s>]| cs.iter().map(|c| c.name).collect();
+        let names = |cs: &[ActiveConstraint<'s>]| {
+            cs.iter()
+                .map(|c| match c.asks {
+                    ConstraintUse::Prunes => Some(c.name),
+                    ConstraintUse::Counts { .. } | ConstraintUse::Tracks => None,
+                })
+                .collect()
+        };
         (
             names(&self.checks.constraints),
             names(&self.checks.action_constraints),
@@ -496,10 +503,45 @@ pub struct ActiveCheck<'s> {
 /// One constraint startup left as a definition. TLC drops one its startup replaced with TRUE
 #[derive(Clone, Copy, Debug)]
 pub struct ActiveConstraint<'s> {
-    /// The cfg's name for it, none for one that tracks a `_POSSIBLE` predicate
-    pub name: Option<&'s str>,
-    /// The predicate to ask
+    /// The cfg's name for it or for the `_POSSIBLE` predicate it tracks
+    pub name: &'s str,
+    /// The expression TLC asks
     pub expr: &'s Expr,
+    pub asks: ConstraintUse<'s>,
+}
+
+/// What TLC asks a constraint for
+#[derive(Clone, Copy, Debug)]
+pub enum ConstraintUse<'s> {
+    /// Whether to keep the state or step
+    Prunes,
+    /// TLC's `_Possible!_Track` as its module writes it, which keeps every state and step and
+    /// counts those where `predicate` held
+    Counts {
+        /// The predicate's place among the cfg's `_POSSIBLE` names
+        place: u32,
+        predicate: &'s Expr,
+    },
+    /// `_Possible!_Track` where the cfg binds a name its module reads to something else
+    Tracks,
+}
+
+impl<'s> ActiveConstraint<'s> {
+    /// The expression of the spec that TLC evaluates, without the counting of what it gives
+    pub fn asked(&self) -> &'s Expr {
+        match self.asks {
+            ConstraintUse::Counts { predicate, .. } => predicate,
+            ConstraintUse::Prunes | ConstraintUse::Tracks => self.expr,
+        }
+    }
+
+    /// The expression that holds on every state or step kept, none where it tells nothing
+    pub fn kept_where(&self) -> Option<&'s Expr> {
+        match self.asks {
+            ConstraintUse::Prunes => Some(self.expr),
+            ConstraintUse::Counts { .. } | ConstraintUse::Tracks => None,
+        }
+    }
 }
 
 /// The checks startup made active, each set in TLC's order (`SpecProcessor.processConfigProps`):

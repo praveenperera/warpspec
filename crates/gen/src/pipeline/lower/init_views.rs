@@ -301,13 +301,10 @@ pub(in crate::pipeline) fn initial_evidence(
                         let Some(predicate) = input.checks.constraints.get(*index) else {
                             return bug("initial constraint outside the active checks");
                         };
-                        let Some(name) = predicate.name else {
-                            return Err(unsupported("a raising initial _POSSIBLE tracker").into());
-                        };
                         let which = Check {
                             index: u32::try_from(*index)
                                 .map_err(|_| unsupported("too many initial constraints"))?,
-                            name: name
+                            name: (predicate.name)
                                 .to_owned()
                                 .try_into()
                                 .map_err(|_| Stop::Bug("empty constraint name".into()))?,

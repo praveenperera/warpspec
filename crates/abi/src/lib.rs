@@ -69,7 +69,7 @@ pub mod walk;
 pub mod wire;
 
 pub use check_order::{InitPropCheck, check_init_props};
-pub use effect::{CHECK_EFFECT, DeniedEffect, InitEffect};
+pub use effect::{CHECK_EFFECT, DeniedEffect, InitEffect, RunRegister};
 pub use effect_gate::{
     AfterSearch, EffectGate, EffectGateError, FirstOwner, LiveExecutionPhase, ProbeLedger,
     ReuseBlockedReason, SpeculativeLedger, SpeculativeReuseProof, SpeculativeRun, StartupPhase,

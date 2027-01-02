@@ -3271,7 +3271,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                 vec![
                     Stmt::Effect {
                         effect: Effect::WriteRegister {
-                            key: warpspec_sema::startup::StartupRegister::Index(1),
+                            key: warpspec_abi::RunRegister::Index(1),
                             value: x.clone(),
                         },
                         site: successor(Some(1)),
@@ -3326,7 +3326,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
         again: false,
         loops: Loops::default(),
     };
-    let register = || warpspec_sema::startup::StartupRegister::Index(1);
+    let register = || warpspec_abi::RunRegister::Index(1);
     let invariant = |stmts: Vec<Stmt>| {
         let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
         p.invariants

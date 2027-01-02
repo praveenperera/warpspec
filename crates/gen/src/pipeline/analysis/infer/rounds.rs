@@ -1,7 +1,7 @@
 //! The rounds that grow each variable's shape to a fixed point, widen it, and narrow it again
 
 use warpspec_sema::hir::{Expr, ExprKind, Literal};
-use warpspec_sema::startup::{CompilerInput, ExpansionPolicy, ModelPurpose};
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput, ExpansionPolicy, ModelPurpose};
 use warpspec_value::canon::Node;
 
 use super::super::search::SearchPlan;
@@ -142,7 +142,7 @@ impl<'a> Infer<'a, '_> {
             next: made,
             init: true,
         };
-        let kept = checks.constraints.iter().map(|c| c.expr);
+        let kept = (checks.constraints.iter()).filter_map(ActiveConstraint::kept_where);
         let stopping = match (self.input.config.expansion, self.input.request.purpose()) {
             (ExpansionPolicy::StopOnViolation, ModelPurpose::VerdictReady) => {
                 checks.invariants.as_slice()
@@ -161,8 +161,8 @@ impl<'a> Infer<'a, '_> {
             next: cx.next,
             init: false,
         };
-        for c in &checks.action_constraints {
-            match self.assume(c.expr, true, step, 0) {
+        for kept in (checks.action_constraints.iter()).filter_map(ActiveConstraint::kept_where) {
+            match self.assume(kept, true, step, 0) {
                 Some(within) => step = within,
                 None => return made,
             }

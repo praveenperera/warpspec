@@ -52,6 +52,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use warpspec_abi::RunRegister;
 use warpspec_lir::ir::CheckUses;
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
@@ -192,6 +193,14 @@ impl<V> Shown<V> {
     }
 }
 
+/// The register startup left under `key`, none for a name or a number no compiled search reads
+pub fn run_register(key: &StartupRegister) -> Option<RunRegister> {
+    match key {
+        StartupRegister::Index(i) => u32::try_from(*i).ok().map(RunRegister::Index),
+        StartupRegister::Named(_) => None,
+    }
+}
+
 /// An ordered effect with no result, over Core operands or their frozen values
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Effect<V = CoreVal> {
@@ -200,7 +209,7 @@ pub enum Effect<V = CoreVal> {
     /// `PrintT(value)`
     PrintT { value: Shown<V> },
     /// `TLCSet(key, value)`
-    WriteRegister { key: StartupRegister, value: V },
+    WriteRegister { key: RunRegister, value: V },
 }
 
 /// What a [`Stmt::Let`] binds
@@ -210,16 +219,11 @@ pub enum Def {
     /// `Head`, `Tail`) follows the check that guards it or is total on its operands
     Expr(CoreExpr),
     /// `TLCGet(key)` of an integer register: an effect whose result binds like any other. It
-    /// follows a check of [`Def::RegisterSet`] unless every run sets the register before it
-    ReadRegister {
-        key: StartupRegister,
-        site: EffectSite,
-    },
+    /// follows a check of [`Def::RegisterSet`] unless every run sets the register before it. A
+    /// count of witnesses is 0 until it is set, and needs no check
+    ReadRegister { key: RunRegister, site: EffectSite },
     /// Whether register `key` is set, read where the walk stands
-    RegisterSet {
-        key: StartupRegister,
-        site: EffectSite,
-    },
+    RegisterSet { key: RunRegister, site: EffectSite },
     /// `TLCGet("level")`, which no effect changes during one expansion
     ReadLevel(LevelOf),
 }
@@ -1402,7 +1406,7 @@ impl CoreBuilder {
     }
 
     /// Binds a read of integer register `key`, never shared with another read
-    pub fn read_register(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+    pub fn read_register(&mut self, key: RunRegister, site: EffectSite) -> CoreVal {
         let dst = self.fresh_temp(Sort::Int);
         self.push(Stmt::Let {
             dst,
@@ -1413,7 +1417,7 @@ impl CoreBuilder {
     }
 
     /// Binds whether register `key` is set, never shared with another read
-    pub fn register_set(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+    pub fn register_set(&mut self, key: RunRegister, site: EffectSite) -> CoreVal {
         let dst = self.fresh_temp(Sort::Bool);
         self.push(Stmt::Let {
             dst,
@@ -1858,7 +1862,7 @@ mod tests {
             again: false,
             loops: Loops::default(),
         };
-        let r = StartupRegister::Index(0);
+        let r = RunRegister::Index(0);
         assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
     }
 

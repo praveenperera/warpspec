@@ -346,7 +346,7 @@ impl Evidence for Claimed {
         let (constraints, _) = m.constraints().project(&m.prog.written_constraints);
         check(
             which.index as usize == index
-                && constraints.get(index).and_then(|c| c.name) == Some(which.name.as_str())
+                && constraints.get(index).map(|c| c.name) == Some(which.name.as_str())
                 && raised.may_be_claimed(fault.raised),
             mismatch,
         )?;

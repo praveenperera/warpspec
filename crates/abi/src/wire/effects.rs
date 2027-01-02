@@ -34,8 +34,12 @@ pub struct SearchPrints {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposedEffects {
-    /// The value the search left in each numbered register it knows, in ascending order
+    /// The value the search left in each register it knows, by [`crate::RunRegister::key`] in
+    /// ascending order
     pub registers: Vec<(i64, i64)>,
+    /// The registers as Init left them, which every one of TLC's workers starts from, none for a
+    /// search that stopped in Init
+    pub after_init: Option<Vec<(i64, i64)>>,
     pub prints: ProposedPrints,
     pub rows: PathRows,
 }
@@ -58,7 +62,7 @@ pub enum PathRows {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RowInputs {
-    /// The value of each numbered register the search knows
+    /// The value of each register the search knows, by [`crate::RunRegister::key`]
     pub registers: Vec<(i64, i64)>,
     /// The kept successors that the row found first and that come before the path's own, whose
     /// invariants TLC checked in between

@@ -3,6 +3,8 @@
 
 use std::rc::Rc;
 
+use warpspec_sema::startup::{ActiveConstraint, ConstraintUse};
+
 use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::{Action, CoreParts, invariant_writes_registers};
 use super::super::schema::Layout;
@@ -23,9 +25,12 @@ pub(in crate::pipeline) fn unrolled<'i, 's, T>(
     let mut large = None;
     let mut used = usize::MAX;
     let facts = layout.program();
+    let constraints = &layout.input().checks.constraints;
+    let counts = |c: &ActiveConstraint<'_>| !matches!(c.asks, ConstraintUse::Prunes);
     let mut expansion = if std::iter::once(facts.search.init)
-        .chain(layout.input().checks.constraints.iter().map(|c| c.expr))
+        .chain(constraints.iter().map(ActiveConstraint::asked))
         .any(|e| facts.effects.at(e.id()).any())
+        || constraints.iter().any(counts)
     {
         InitExpansion::UnrollOnly
     } else {

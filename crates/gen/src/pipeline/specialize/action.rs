@@ -33,7 +33,7 @@ use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
     Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
 };
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput, ConstraintUse};
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
@@ -240,7 +240,7 @@ impl<'a> Cont<'a> {
             .checks
             .constraints
             .iter()
-            .map(|c| c.expr)
+            .map(|c| c.asked())
             .collect();
         let mut rest = self;
         while let Self::Then(e, _, next) = rest {
@@ -1771,10 +1771,10 @@ impl<'a> Spec<'a> {
             .collect();
         let stmts = self.close();
         let checks = &self.input.checks;
-        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = checks
+        let mut cs: Vec<(ActiveConstraint<'a>, FaultStage, Mode)> = checks
             .constraints
             .iter()
-            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
+            .map(|c| (*c, FaultStage::Constraint, Mode::Candidate))
             .collect();
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
@@ -1793,7 +1793,7 @@ impl<'a> Spec<'a> {
                     checks
                         .action_constraints
                         .iter()
-                        .map(|c| (c.expr, FaultStage::ActionConstraint, Mode::Step)),
+                        .map(|c| (*c, FaultStage::ActionConstraint, Mode::Step)),
                 );
                 EffectPhase::Successor
             }
@@ -1812,7 +1812,11 @@ impl<'a> Spec<'a> {
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
+    fn judge(
+        &mut self,
+        cs: &[(ActiveConstraint<'a>, FaultStage, Mode)],
+        state: &[CoreVal],
+    ) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return Ok(Judge::Keep);
         };
@@ -1828,7 +1832,15 @@ impl<'a> Spec<'a> {
         self.open();
         let before = std::mem::replace(&mut self.stage, *stage);
         // a path that stops belongs to the constraint's stage, so its site is made in it
-        let r = match self.truth(c, &None, &st, "a constraint") {
+        let held = match c.asks {
+            ConstraintUse::Prunes | ConstraintUse::Tracks => {
+                self.truth(c.expr, &None, &st, "a constraint")
+            }
+            ConstraintUse::Counts { place, predicate } => (self)
+                .count_witness(place, predicate, &st)
+                .map(|()| self.bool(true)),
+        };
+        let r = match held {
             Ok(v) => Ok(v),
             Err(h) => Err(self.closed(h)),
         };
