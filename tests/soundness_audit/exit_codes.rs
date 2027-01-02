@@ -9,7 +9,7 @@
 
 use tempfile::tempdir;
 
-use crate::evaluation_order::{Answer, assert_answer};
+use crate::evaluation_order::{Answer, assert_answer, leaves_initial_open};
 use crate::harness::{AUTO_COLD, SelectCpu, closing, json, run, stdout, tier0};
 use crate::support::{BACKENDS, arg, left_to_interpreter, write_spec};
 
@@ -279,17 +279,19 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     let out = run(&args);
     let v = json(&out);
     let what = format!("{:?} {:?} {backend} {mode:?}", case.site, case.raise);
-    // simulation and DFID need a complete initial vector
+    // simulation and DFID need a complete initial vector. Where the search declines one that
+    // an initial state's CONSTRAINT stops, the interpreter finds that error
     let interpreter_only = match mode {
         Mode::Bfs | Mode::Compact | Mode::Spill => false,
         Mode::Simulate => matches!(
             case.site,
             Site::ActionProperty | Site::InitConstraint { .. }
         ),
-        Mode::Dfid => matches!(
-            case.site,
-            Site::Constraint | Site::ActionConstraint | Site::InitConstraint { .. }
-        ),
+        Mode::Dfid => match case.site {
+            Site::Constraint | Site::ActionConstraint => true,
+            Site::InitConstraint { .. } => !leaves_initial_open(&v),
+            _ => false,
+        },
     };
     if left_to_interpreter(
         &what,

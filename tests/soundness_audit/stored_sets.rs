@@ -5,6 +5,8 @@
 //! one (a false pass), took an equality in an invariant for a write and lost a set field in
 //! a sparse membership (a false violation), and kept a stored filter lazy (a false error)
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
@@ -31,6 +33,17 @@ fn module(name: &str, body: &str) -> String {
 /// An EXCEPT whose key's test depends on how TLC holds the function's domain
 const UNBUILT: Decline = Decline::Runner("unsupported construct in compiled model");
 
+/// Asserts every backend and storage mode gives TLC's `want`
+fn answered(dir: &Path, name: &str, tla: &str, want: Answer) {
+    check_every_mode(dir, name, tla, CFG, |at, code, v| {
+        assert_answer(at, code, v, &want);
+    });
+}
+
+/// A stored set whose empty value does not show the parts TLC may keep it by
+const LOST_PARTS: Decline =
+    Decline::Identity("membership in a set TLC may keep by parts an empty set does not show");
+
 /// Asserts `v` reports no error with TLC's `(distinct, generated, depth)`
 fn holds(at: &str, code: Option<i32>, v: &Value, want: (u64, u64, u64)) {
     assert_eq!(code, Some(0), "{at}: {v}");
@@ -53,7 +66,7 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f";
         json!({"v": "1", "f": "{{2}}"}),
     ];
     let want = Answer::violated("Inv", (2, 2, 2), &trace);
-    check_all_modes_declined(dir.path(), name, &module(name, body), CFG, MIXED, want);
+    answered(dir.path(), name, &module(name, body), want);
 }
 
 /// TLC 2.19: no error, 2 distinct states, 2 generated, depth 2. `t.payload = cur` in the
@@ -100,14 +113,9 @@ Inv == IF v = 0 THEN TRUE ELSE ({1} \in f) /\ m \notin f",
         ),
     ];
     for (name, body) in cases {
-        check_all_modes_declined(
-            dir.path(),
-            name,
-            &module(name, body),
-            CFG,
-            MIXED,
-            Answer::passed((2, 2, 2)),
-        );
+        check_every_mode(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+            assert_answer(at, code, v, &Answer::passed((2, 2, 2)));
+        });
     }
 }
 
@@ -148,7 +156,9 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f",
             json!({"v": "1", "f": "{{2}}"}),
         ];
         let want = Answer::violated("Inv", (2, 2, 2), &trace);
-        check_all_modes_declined(dir.path(), name, &tla, cfg, MIXED, want);
+        check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_answer(at, code, v, &want);
+        });
     }
 }
 
@@ -173,11 +183,13 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
     ] {
         let tla = tla.replace("MODULE LazyDiffSparse", &format!("MODULE {name}"));
         let want = Answer::passed(want);
-        let v = check_all_modes_declined(dir.path(), name, &tla, &cfg, MIXED, want);
-        assert!(
-            !v["notes"].to_string().contains("held as handles"),
-            "{name}: {v}"
-        );
+        check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
+            assert_answer(at, code, v, &want);
+            assert!(
+                !v["notes"].to_string().contains("held as handles"),
+                "{at}: {v}"
+            );
+        });
     }
 }
 
@@ -735,7 +747,12 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
         );
         let trace = [json!({"v": "0", "f": first}), json!({"v": "1", "f": last})];
         let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
-        check_all_modes_declined(dir.path(), name, &tla, unknown_cfg, MIXED, want);
+        let why = if inv == r"{} \notin f" {
+            LOST_PARTS
+        } else {
+            MIXED
+        };
+        check_all_modes_declined(dir.path(), name, &tla, unknown_cfg, why, want);
     }
 
     // function application returning an interval vs a listed set
@@ -777,27 +794,24 @@ fn a_stored_interval_on_the_right_of_a_union_is_compared() {
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
-            Decline::SetOrder,
         ),
         (
             "StoredIntervalUnionLeft",
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE Cardinality(f \cup {TRUE}) = 3",
-            Decline::SetOrder,
         ),
         (
             "StoredIntervalUnionDynamic",
             r"Init == v = 0 /\ f = 1..2
 Next == v = 0 /\ v' = 1 /\ f' = 1..(v + 2)
 Inv == IF v = 0 THEN TRUE ELSE Cardinality({TRUE} \cup f) = 3",
-            Decline::RuntimeReceiver(r"\cup"),
         ),
     ];
     let trace = ["0", "1"].map(|v| json!({"v": v, "f": "1..2"}));
-    for (name, body, why) in cases {
+    for (name, body) in cases {
         let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
-        check_all_modes_declined(dir.path(), name, &module(name, body), CFG, why, want);
+        answered(dir.path(), name, &module(name, body), want);
     }
     let name = "StoredIntervalUnionNext";
     let body = r"Init == v = 0 /\ f = 1..2
@@ -805,8 +819,7 @@ Next == v = 0 /\ v' = Cardinality({TRUE} \cup f) /\ UNCHANGED f
 Inv == TRUE";
     let trace = [json!({"v": "0", "f": "1..2"})];
     let want = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
-    let tla = module(name, body);
-    check_all_modes_declined(dir.path(), name, &tla, CFG, Decline::SetOrder, want);
+    answered(dir.path(), name, &module(name, body), want);
 }
 
 /// TLC 2026.11.28 keeps `SUBSET {1}` a `SubsetValue` wherever a state stores it, so testing
@@ -887,7 +900,7 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]";
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a";
     let passed = Answer::passed((2, 2, 2));
-    check_all_modes_declined(dir.path(), name, &module(name, body), CFG, MIXED, passed);
+    answered(dir.path(), name, &module(name, body), passed);
     let name = "NestedSubsetRuntimeKey";
     let body = r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
 Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f
@@ -923,18 +936,28 @@ fn a_listed_write_joins_the_lazy_set_it_replaces() {
         json!({"v": "0", "f": "[a |-> {{}}]"}),
         json!({"v": "1", "f": "[a |-> {{2}}]"}),
     ];
-    check_all_modes_declined(
+    let violated = Answer::violated("Inv", (2, 2, 2), &trace);
+    check_every_mode(
         dir.path(),
         name,
         &module(name, &body),
         CFG,
-        MIXED,
-        Answer::violated("Inv", (2, 2, 2), &trace),
+        |at, code, v| {
+            assert_answer(at, code, v, &violated);
+        },
     );
     let name = "NestedListedOverDiffHolds";
     let body = format!("{diff}Inv == IF v = 1 THEN {{2}} \\in f.a ELSE TRUE");
     let passed = Answer::passed((2, 2, 2));
-    check_all_modes_declined(dir.path(), name, &module(name, &body), CFG, MIXED, passed);
+    check_every_mode(
+        dir.path(),
+        name,
+        &module(name, &body),
+        CFG,
+        |at, code, v| {
+            assert_answer(at, code, v, &passed);
+        },
+    );
     let name = "NestedListedOverSubset";
     let body = r"Init == v = 0 /\ f = [a |-> SUBSET {1}]
 Next == v = 0 /\ v' = 1 /\ f' = [a |-> {{2}}]
@@ -951,13 +974,11 @@ Inv == IF v = 1 THEN m \notin f.a ELSE TRUE";
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == /\ f \in [a : SUBSET [{1} -> {1, 2, 3}]]
        /\ IF v = 1 THEN [x \in {1} |-> 3] \notin f.a ELSE TRUE";
-    check_all_modes(dir.path(), name, &module(name, body), CFG, |at, code, v| {
-        if !tier0_on(at) {
-            return assert_declined(at, code, v, MIXED);
-        }
-        // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of
-        // 3 generated
-        let trace = ["0", "1"].map(|v| json!({"v": v, "f": "[a |-> {<<3>>}]"}));
-        assert_answer(at, code, v, &Answer::violated("Inv", (3, 3, 2), &trace));
+    // TLC 2026.11.28 (-workers 1) finds Inv violated on the second state, 3 distinct of 3
+    // generated
+    let trace = ["0", "1"].map(|v| json!({"v": v, "f": "[a |-> {<<3>>}]"}));
+    let violated = Answer::violated("Inv", (3, 3, 2), &trace);
+    check_every_mode(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_answer(at, code, v, &violated);
     });
 }

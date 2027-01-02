@@ -412,10 +412,10 @@ macro_rules! models {
                     // the build Next makes first is the one the search met
                     let cuts = checks == $crate::trace::PrunedChecks::Checked;
                     $name::trace::overflows(s, cuts, |slot, code, site, _| {
-                        let fault = $crate::generated::Fault::from_code(code).unwrap_or($crate::generated::Fault::Overflow);
+                        let (fault, stage) = $crate::generated::Fault::and_stage(code);
                         // the model's NO_SITE, for a check that names none such as the VIEW's
                         let site = (site != u64::MAX).then_some(site);
-                        first.get_or_insert((slot, fault, site, $crate::generated::Stage::of_code(code)));
+                        first.get_or_insert((slot, fault, site, stage));
                     });
                     first.map(|(slot, fault, site, stage)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage })
                 }
@@ -424,10 +424,10 @@ macro_rules! models {
                     let mut first: Option<(u32, $crate::generated::Fault, Option<u64>)> = None;
                     let cuts = checks == $crate::trace::PrunedChecks::Checked;
                     $name::trace::overflows(s, cuts, |slot, code, site, _| {
-                        if $crate::generated::Stage::of_code(code).is_pruning() {
+                        let (fault, stage) = $crate::generated::Fault::and_stage(code);
+                        if stage.on_successor() {
                             return;
                         }
-                        let fault = $crate::generated::Fault::from_code(code).unwrap_or($crate::generated::Fault::Overflow);
                         let site = (site != u64::MAX).then_some(site);
                         first.get_or_insert((slot, fault, site));
                     });
@@ -449,7 +449,7 @@ macro_rules! models {
                         first.get_or_insert_with(|| (slot, code, it.to_vec()));
                     });
                     match first {
-                        Some((slot, code, it)) if $crate::generated::Stage::of_code(code).is_pruning() => {
+                        Some((slot, code, it)) if $crate::generated::ConstraintKind::of($crate::generated::Fault::and_stage(code).1).is_some() => {
                             Self::decode_pruned_var(s, slot, &it, i)
                         }
                         _ => Err($crate::ModelError::msg("no CONSTRAINT or ACTION_CONSTRAINT check stopped a successor Next built from the state")),

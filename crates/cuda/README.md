@@ -31,6 +31,8 @@ refuses.
     a context, and `driver/module.rs`, `driver/buffer.rs` and `driver/launch.rs`
     what lives in it. `driver/error.rs` is what a call fails with.
 - `crates/cuda/src/nvrtc.rs`: the NVRTC library.
+- `crates/cuda/src/planted.rs`, with the `planted` feature: kernels with a planted
+  fault, which `cargo xtask verify gpu` runs to see that its tools find them.
 - `crates/cuda/cu/prelude.cuh`, `crates/cuda/cu/bfs.cuh` and
   `crates/cuda/cu/sim.cuh`: the CUDA C++ kernels. `ws_key` in
   `crates/cuda/cu/bfs.cuh` is the only caller of the model's `fingerprint`.

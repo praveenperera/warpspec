@@ -54,7 +54,7 @@ pub(super) fn diagnostic<P: Spec>(p: &Path<P::St>, t: TraceArgs, checks: PrunedC
         // first, discarding all its checks if expansion fails. The failing slot
         // itself sends generated before overflow; disabled slots send neither
         if let Some(OverflowAction::Slot { slot, stage, .. }) = fault
-            && (stage.is_pruning() || sink.generated != 1)
+            && (stage.on_successor() || sink.generated != 1)
         {
             let i = slot as usize;
             let ids = meta.tlc_action_ids;

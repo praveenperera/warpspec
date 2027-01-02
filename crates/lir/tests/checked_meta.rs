@@ -4,11 +4,9 @@
 #[path = "../../cranelift/tests/support/ir.rs"]
 mod fixtures;
 
-use std::collections::BTreeMap;
-
 use warpspec_lir::gpu::Kind;
-use warpspec_lir::ir::{Int, Liveness, Module, Table, Ty};
-use warpspec_lir::meta::{self, Atom, Literal};
+use warpspec_lir::ir::{Int, Liveness, Module, Ty};
+use warpspec_lir::meta::{self, Atom, Check, Literal, LiveMeta, Node};
 use warpspec_lir::verify::{MODULE, MetaFault};
 use warpspec_lir::{
     Dialect, GpuModule, VerifyError, lower_cpu_module, lower_module, verify, verify_probe, wire,
@@ -18,26 +16,25 @@ fn live() -> Module {
     fixtures::live_increment().into_module()
 }
 
-fn tables(m: &mut Module) -> &mut BTreeMap<String, Table> {
+fn tables(m: &mut Module) -> &mut LiveMeta {
     let Liveness::Lowered(live) = &mut m.live else {
         panic!("a liveness pass");
     };
     &mut live.tables
 }
 
-fn list(xs: impl IntoIterator<Item = Table>) -> Table {
-    Table::List(xs.into_iter().collect())
-}
-
-fn ints(xs: &[u64]) -> Table {
-    list(xs.iter().map(|&x| Table::Int(x)))
-}
-
 /// One check whose tableau is a single node of literals `lits` and successors `succ`
-fn check(lits: &[u64], succ: &[u64]) -> Table {
-    let node = list([Table::Bool(true), ints(lits), ints(succ)]);
-    let accept = list([ints(&[0])]);
-    list([list([Table::Str("P".into()), list([node]), accept])])
+fn check(lits: &[u32], succ: &[u32]) -> Vec<Check> {
+    let node = Node {
+        init: true,
+        lits: lits.to_vec(),
+        succ: succ.to_vec(),
+    };
+    vec![Check {
+        property: "P".into(),
+        nodes: vec![node],
+        accept: vec![vec![0]],
+    }]
 }
 
 fn tables_fault(reason: &str) -> VerifyError {
@@ -150,23 +147,17 @@ fn corruptions() -> Vec<Corruption> {
         ),
         (
             "an atom without a name",
-            |m| {
-                tables(m).insert("atom_names".into(), list([]));
-            },
+            |m| tables(m).atom_names.clear(),
             tables_fault("0 atom names for 1 state and 1 step atoms"),
         ),
         (
             "a literal of no state atom",
-            |m| {
-                tables(m).insert("checks".into(), check(&[1 << 2 | 1], &[0]));
-            },
+            |m| tables(m).checks = check(&[1 << 2 | 1], &[0]),
             tables_fault("P names state atom 1 of 1"),
         ),
         (
             "a successor of no node",
-            |m| {
-                tables(m).insert("checks".into(), check(&[1], &[1]));
-            },
+            |m| tables(m).checks = check(&[1], &[1]),
             tables_fault("P names node 1 of 1"),
         ),
         (
@@ -210,8 +201,11 @@ fn corrupt_files_are_refused() {
         ("/meta/init", serde_json::json!([])),
         ("/meta/init/0", "0".into()),
         ("/meta/tlc_action_ids/0", (1u64 << 32).into()),
-        ("/meta/dropped_checks", true.into()),
-        ("/live/Lowered/state_atoms", 2.into()),
+        (
+            "/meta/checks",
+            serde_json::json!({ "Incomplete": { "Configured": "NotNeeded" } }),
+        ),
+        ("/live/Lowered/tables/state_atoms", 2.into()),
         ("/live/Lowered/funcs/0/ret", "Bool".into()),
     ];
     let mut kept = 0;
@@ -228,6 +222,16 @@ fn corrupt_files_are_refused() {
         }
     }
     assert_eq!(kept, 1);
+
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let tables = file.pointer("/live/Lowered/tables").unwrap();
+    for table in tables.as_object().unwrap().keys() {
+        let mut without = file.clone();
+        let tables = without.pointer_mut("/live/Lowered/tables").unwrap();
+        tables.as_object_mut().unwrap().remove(table);
+        let why = wire::from_str(&without.to_string(), "src").unwrap_err();
+        assert!(why.contains(&format!("missing field `{table}`")), "{why}");
+    }
 }
 
 #[test]
@@ -236,7 +240,7 @@ fn checked_metadata_reads_back_as_typed_indices() {
     raw.meta.init = vec![4, 9];
     raw.meta.init_generated = 2;
     raw.meta.invariant_names = vec!["A".into(), "B".into()];
-    tables(&mut raw).insert("checks".into(), check(&[1, 2], &[0]));
+    tables(&mut raw).checks = check(&[1, 2], &[0]);
     let verified = verify(raw).unwrap();
     let m = verified.checked();
     assert_eq!(m.state_words().unwrap().get(), 1);
@@ -279,7 +283,24 @@ fn a_pass_without_an_entry_point_reaches_no_backend() {
     live.funcs.pop();
     let m = verify(raw).unwrap();
     assert_eq!(m.checked().temporal(), None);
-    let cpu = lower_cpu_module(m.clone(), "model").unwrap_err();
+    let cpu = lower_cpu_module(&m, "model").unwrap_err();
     let gpu = lower_module(m, "model", Dialect::Msl).unwrap_err();
     assert_eq!((cpu.kind, gpu.kind), (Kind::Liveness, Kind::Liveness));
+}
+
+#[test]
+fn a_module_without_its_liveness_has_its_own_digest() {
+    let whole = verify(live()).unwrap();
+    let copy = whole.clone();
+    let digest = whole.digest().unwrap().to_owned();
+    assert_eq!(digest, wire::module_digest(whole.module()).unwrap());
+    assert_eq!(copy.digest().unwrap(), digest);
+
+    let safety = copy.without_liveness("the backend runs no atoms".into());
+    assert_eq!(
+        safety.digest().unwrap(),
+        wire::module_digest(safety.module()).unwrap()
+    );
+    assert_ne!(safety.digest().unwrap(), digest);
+    assert_eq!(whole.digest().unwrap(), digest);
 }

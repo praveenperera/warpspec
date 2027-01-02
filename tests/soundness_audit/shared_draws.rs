@@ -7,6 +7,7 @@
 //! draws from an interval without listing it, so one past -maxSetSize, which warpspec
 //! refused, is drawn from
 
+use crate::evaluation_order::leaves_initial_open;
 use crate::gen_error_class::{Answer, forced};
 use crate::support::{
     BACKENDS, Expect, Tlc, assert_every_redrawn_run, assert_every_run, assert_report, check,
@@ -72,7 +73,7 @@ fn each_call_reads_its_argument_anew() {
 /// changes the register: TLC reads the value it cached at the first read where `x = 0`, and
 /// finds the invariant violated in the initial state (exit 12, TLC 2026.11.28), while a
 /// fresh read there gives the new register. The compiled checks, which cannot carry the
-/// first read across the branch, refuse it, and tier 0 gives TLC's violation
+/// first read across the branch, decline it, and the interpreter gives TLC's violation
 #[test]
 fn an_argument_read_in_a_branch_keeps_its_first_value() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -89,10 +90,11 @@ fn an_argument_read_in_a_branch_keeps_its_first_value() {
     let initial = [serde_json::json!({"x": 0})];
     for backend in ["interp"].into_iter().chain(BACKENDS) {
         let (code, v) = check(&spec, &conf, backend, &[]);
-        let want = match backend {
-            "jit" | "rustc" => Tlc::Refused,
-            _ => Tlc::Violated("Inv", &initial),
-        };
+        assert!(
+            !forced(backend) || leaves_initial_open(&v),
+            "BranchArg on {backend}: {v}"
+        );
+        let want = Tlc::Violated("Inv", &initial);
         assert_report(&format!("BranchArg on {backend}"), code, v, &want);
     }
 }
@@ -101,7 +103,8 @@ fn an_argument_read_in_a_branch_keeps_its_first_value() {
 /// arm's condition after `TLCSet`: TLC reuses the `0` it cached in the `THEN` arm and finds
 /// the invariant violated in the initial state (exit 12, TLC 2026.11.28). Staging the `ELSE`
 /// arm replaced the `THEN` arm's cached read, so the last read could take the new register
-/// and pass; every guarded read stays on record, and the compiled checks refuse it
+/// and pass; every guarded read stays on record, and where the compiled checks decline it the
+/// interpreter finds the violation
 #[test]
 fn an_argument_read_in_both_arms_keeps_the_first_value() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -119,10 +122,11 @@ fn an_argument_read_in_both_arms_keeps_the_first_value() {
     let initial = [serde_json::json!({"x": 0})];
     for backend in ["interp"].into_iter().chain(BACKENDS) {
         let (code, v) = check(&spec, &conf, backend, &[]);
-        let want = match backend {
-            "jit" | "rustc" => Tlc::Refused,
-            _ => Tlc::Violated("Inv", &initial),
-        };
+        assert!(
+            !forced(backend) || leaves_initial_open(&v),
+            "ArmsArg on {backend}: {v}"
+        );
+        let want = Tlc::Violated("Inv", &initial);
         assert_report(&format!("ArmsArg on {backend}"), code, v, &want);
     }
 }

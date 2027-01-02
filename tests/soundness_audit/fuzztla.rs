@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined, forces_compiled,
+    Answer, Decline as CompiledDecline, assert_answer, assert_verdict_declined,
+    assert_verdict_everywhere, forces_compiled,
 };
 use crate::gen_error_class::transcript;
 use crate::harness::{AUTO_COLD, counts, json, run};
@@ -127,8 +128,7 @@ fn assert_declined(at: &str, code: Option<i32>, v: &Value, why: Decline) {
         Decline::PrintedText => (
             "runner",
             "unsettled",
-            "result depends on TLC's Java set enumeration order: a print of a value holding a \
-             set, which TLC prints in its Java form",
+            "result depends on TLC's Java set enumeration order",
         ),
     };
     assert_eq!(code, Some(1), "{at}: {v}");
@@ -578,8 +578,8 @@ fn an_initial_value_outside_its_invariants_set_fails_the_invariant() {
     ]);
 }
 
-/// The compiler cannot represent the initial function with 101 keys
-const LIMIT: &str = "EXTENDS Naturals, Sequences
+/// The initial function has 101 keys
+const LONG: &str = "EXTENDS Naturals, Sequences
 VARIABLE s
 TypeOK == s \\in Seq(0..1023)
 Init == s = [i \\in 1..101 |-> 1023]
@@ -587,19 +587,39 @@ Next == s' = Append(s, 1023)
 Bound == Len(s) <= 101
 Inv == Len(s) <= 101";
 
-const LIMIT_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCONSTRAINT Bound\nCHECK_DEADLOCK FALSE\n";
+const LONG_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCONSTRAINT Bound\nCHECK_DEADLOCK FALSE\n";
+
+/// Every engine reaches the violation on the pruned successor
+#[test]
+fn a_function_over_101_keys_grows_by_one() {
+    let state = |len| json!({"s":format!("<<{}>>", vec!["1023"; len].join(", "))});
+    let want = [state(101), state(102)];
+    let want = Answer::violated("Inv", (1, 2, 1), &want);
+    assert_verdict_everywhere("101 keys", &module(LONG), LONG_CFG, want);
+}
+
+/// Each step nests the tuple once more, so no layout of the compiler holds every value
+const LIMIT: &str = "EXTENDS Naturals
+VARIABLE s
+Init == s = <<>>
+Next == s' = <<s>>
+Bound == s # <<<<<<<<>>>>>>>>
+Inv == s # <<<<<<<<>>>>>>>>";
+
+const LIMIT_CFG: &str =
+    "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Bound\nCHECK_DEADLOCK FALSE\n";
 
 /// Automatic selection and the interpreter reach the violation on the pruned successor
 #[test]
 fn an_encoding_limit_stops_with_exit_1() {
-    const REASON: &str = "unsupported feature: a function over more than 64 values of one kind";
-    let state = |len| json!({"s":format!("<<{}>>", vec!["1023"; len].join(", "))});
+    const REASON: &str = "layout limit: bit width overflow multiplying ";
+    let state = |depth| json!({"s": "<<".repeat(depth) + &">>".repeat(depth)});
     assert_verdict_declined(
         "encoding limit",
         &module(LIMIT),
         LIMIT_CFG,
         CompiledDecline::Generation(REASON),
-        Answer::violated("Inv", (1, 2, 1), &[state(101), state(102)]),
+        Answer::violated("Inv", (3, 4, 3), &[1, 2, 3, 4].map(state)),
     );
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, cfg) = write_spec(dir.path(), "M", &module(LIMIT), LIMIT_CFG);

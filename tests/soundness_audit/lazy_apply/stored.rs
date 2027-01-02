@@ -624,7 +624,7 @@ Next == y < 2 /\ y' = y + 1 /\ x' = [s \in SUBSET {1} |-> y]
 Con == [x EXCEPT ![m] = 5] = x \/ TRUE"#,
         "CONSTRAINT Con",
         &[],
-        Interpreted(Search(75, (0, 1, 1), path(&[ZERO]))),
+        All(Search(75, (0, 1, 1), path(&[ZERO]))),
     );
     exercise(
         r#"VARIABLES x, y
@@ -668,7 +668,7 @@ Init == y = 0 /\ x = [s \in SUBSET {1} |-> 0] /\ [x EXCEPT ![m] = 5] = x
 Next == y < 2 /\ y' = y + 1 /\ x' = x"#,
         "",
         &[],
-        Interpreted(Search(75, (0, 0, 0), vec![])),
+        All(Search(75, (0, 0, 0), vec![])),
     );
     exercise(
         r#"VARIABLES x, y
@@ -832,7 +832,7 @@ Init == Apply([i \in {1} |-> x = 0 \/ x = 1])
 Next == UNCHANGED x"#,
         "",
         &[],
-        Interpreted(Search(75, (0, 0, 0), vec![])),
+        All(Search(75, (0, 0, 0), vec![])),
     );
 }
 
@@ -1012,7 +1012,7 @@ Next == y < 3 /\ y' = y + 1 /\ x' = x
 Inv == [x EXCEPT ![m] = 1] = x"#,
         "VIEW W\nINVARIANT Inv",
         &[],
-        Interpreted(Search(75, (1, 1, 1), path(&[ZERO]))),
+        All(Search(75, (1, 1, 1), path(&[ZERO]))),
     );
     exercise(
         r#"VARIABLES x, y

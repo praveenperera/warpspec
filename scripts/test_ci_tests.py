@@ -1169,6 +1169,67 @@ class Preflight(unittest.TestCase):
                 self.assertIn("case.rs", err.getvalue())
 
 
+class WorkflowTestNames(unittest.TestCase):
+    """A planted crate, and commands that do and do not name its tests"""
+
+    SOURCES = {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+        "crates/one/Cargo.toml": '[package]\nname = "one"\n',
+        "crates/one/src/lib.rs": "#[cfg(test)]\nmod tests;\n",
+        "crates/one/src/tests.rs": "#[test]\nfn kept() {}\n\n// fn gone()\nfn helper() {}\n",
+        "crates/one/tests/outer.rs": "#[test]\nfn outside() {}\n",
+    }
+
+    def wrong(self, command: str) -> str | None:
+        """What `validate` says of a workflow that runs `command`, or None when it passes"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in self.SOURCES.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            try:
+                with redirect_stderr(io.StringIO()) as err:
+                    ci.validate_test_names(root, {"planted.yml": f"      - run: |\n          {command}\n"})
+            except SystemExit:
+                return err.getvalue()
+        return None
+
+    def test_a_command_that_names_a_test_that_exists_passes(self):
+        for command in [
+            "cargo miri test -p one --lib -- tests::ke",
+            "cargo miri test --locked --manifest-path crates/one/Cargo.toml --lib -- --exact tests::kept",
+            "MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p one -- --test-threads 1 outside # why",
+            "cargo miri test -p one --test outer",
+            "cargo miri test -p one --lib -- \\\n            --skip tests::kept",
+            "cargo test -p one --test outer -- --exact outside",
+            # a plain run's filter is not checked
+            "cargo test -p one -- metal",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.wrong(command))
+
+    def test_a_command_that_names_no_test_fails(self):
+        for command, name in [
+            ("cargo miri test -p one --lib -- tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- tests::kept tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- --exact tests::ke", "tests::ke"),
+            ("cargo miri test -p one --lib -- --exact tests::helper", "tests::helper"),
+            ("cargo miri test -p one --lib -- outside", "outside"),
+            ("cargo miri test -p one --lib -- --skip tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- \\\n            tests::gone", "tests::gone"),
+            ("cargo miri test -p one --test missing", "missing.rs"),
+            ("cargo miri test -p two --lib -- tests::kept", "two"),
+            ("cargo test -p one --lib -- --exact $NAME", "$NAME"),
+            ("cargo test -p one --lib -- --exact", "no name"),
+            ("cargo test --workspace -- --exact tests::kept", "more than one package"),
+        ]:
+            with self.subTest(command=command):
+                message = self.wrong(command)
+                self.assertIsNotNone(message)
+                self.assertIn("planted.yml", message)
+                self.assertIn(name, message)
+
+
 def package_names():
     """Each package's directory and name, read without the planner's model"""
     manifests = [*ci.ROOT.glob("crates/*/Cargo.toml"), ci.ROOT / "xtask/Cargo.toml",
@@ -1592,22 +1653,27 @@ class RustcComparison(unittest.TestCase):
     def test_each_system_compares_the_suites_it_compared_before(self):
         moved = ("alias", "conform", "io_replay", "parallel_cdot_count_parity", "pipeline_cli", "progress",
                  "small_shapes_cli", "symmetry")
-        for system, suites, skips in (("macos", (*moved, "tlc"), ["metal"]),
-                                      ("windows", moved, [])):
+        for system, suites, skips in (("macos", (*moved, "tlc"), ["real_rustc", "metal"]),
+                                      ("windows", moved, ["real_rustc"])):
             ran = []
             with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
                     patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
                 ci.main(["run", f"{system}-rustc"])
             self.assertEqual([on for on, _ in ran], ["1", "1"])
             build, tests = (args for _, args in ran)
-            self.assertEqual(build, (*(tests[:tests.index("--")] if "--" in tests else tests), "--no-run"))
+            self.assertEqual(build, (*tests[:tests.index("--")], "--no-run"))
             self.assertEqual(re.findall(r"--test (\S+)", " ".join(tests)), sorted(suites))
-            self.assertNotIn("--bins", build)
+            self.assertIn("--bins", build)
             self.assertEqual(re.findall(r"--skip (\S+)", " ".join(tests)), skips)
 
-    def test_the_unit_tests_of_the_command_start_no_rustc(self):
-        self.assertNotIn(ci.command_target(ci.UNIT_TESTS), self.workspace.gated_by(ci.TEST_RUSTC))
-        self.assertNotIn(ci.UNIT_TESTS, sum(ci.rustc_cli_shards(self.workspace), []))
+    def test_a_shard_runs_the_unit_tests_with_the_comparison(self):
+        plan = ci.rustc_cli_shards(self.workspace)
+        [k] = [k for k, suites in enumerate(plan, 1) if ci.UNIT_TESTS in suites]
+        ran = []
+        with patch.dict(os.environ, {ci.TEST_RUSTC: "", "WARPSPEC_CARGO_PROFILE": ""}), \
+                patch.object(ci, "cargo", lambda *args, **_: ran.append((os.environ[ci.TEST_RUSTC], args))):
+            ci.main(["run", "rustc-cli", f"{k}/{len(plan)}"])
+        self.assertEqual([on for on, args in ran if "--bins" in args], ["1"])
 
     def test_a_system_without_the_comparison_is_refused(self):
         audit, nightly = self.workflows["soundness-audit.yml"], self.workflows["nightly-soundness.yml"]
@@ -1940,14 +2006,14 @@ class KeptSinceRelease(unittest.TestCase):
 
     def test_nightly_and_release_run_each_check(self):
         ci.validate_kept(self.workflows)
-        for name, scope, weaker_scope in [("nightly-soundness", "full", "engines"), ("release", "release", "full")]:
+        for name in ("nightly-soundness", "release"):
             source = self.workflows[f"{name}.yml"]
             for job in ci.KEPT_JOBS:
                 message = f"{name}.yml needs a job {job} that can fail"
                 self.rejected(ci.validate_kept, message, **{name: source.replace(f"\n  {job}:\n", "\n  other:\n")})
                 self.rejected(ci.validate_kept, message, **{
                     name: source.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n")})
-            for command, weaker in [("check --release", "list"), (f"      scope: {scope}", f"      scope: {weaker_scope}"),
+            for command, weaker in [("check --release", "list"), ("      scope: full", "      scope: engines"),
                                     ('history --base "$base"', "history --help")]:
                 self.assertIn(command, source)
                 self.rejected(ci.validate_kept, f"{name}.yml needs a job", **{name: source.replace(command, weaker)})
@@ -2240,6 +2306,7 @@ class JobShards(unittest.TestCase):
                     self.assertEqual("--skip metal" in command, system == "macos", command)
                     self.assertEqual("--test-threads=1" in command,
                                      bool(serial) and "cache_eviction" in command)
+                    self.assertEqual("--skip real_rustc" in command, "--lib" not in command)
                     units += re.findall(r"--test (\w+)|(--bins|-p warpspec-metal --lib)", command)
             self.assertEqual(sorted(map(str, units)), sorted(map(str, [
                 *((suite, "") for suite in ci.PLATFORM_CLI), ("", "--bins"),
@@ -2443,7 +2510,7 @@ class JobShards(unittest.TestCase):
 
     def test_macos_runs_every_eligible_tlc_test_once(self):
         names = list("abcdefg")
-        full = [*names, "metal_case"]
+        full = [*names, "metal_case", "cold_real_rustc"]
         tests = binary("tlc", full)
         with patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run:
             for shard in ("1/2", "2/2"):

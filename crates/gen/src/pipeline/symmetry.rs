@@ -257,8 +257,11 @@ impl Group {
     }
 
     /// Declines a state of `values` whose factors may not be taken one after another
-    pub fn judge(&self, values: &[CanonValue]) -> Result<(), DeclineReason> {
-        let supports = values.iter().map(|v| self.support_of(v));
+    pub fn judge<'v>(
+        &self,
+        values: impl IntoIterator<Item = &'v CanonValue>,
+    ) -> Result<(), DeclineReason> {
+        let supports = values.into_iter().map(|v| self.support_of(v));
         match FactorSupport::product(supports).is_separable() {
             true => Ok(()),
             false => Err(symmetry_decline(self.group.coupled().to_string())),
@@ -274,7 +277,9 @@ impl Group {
                     f(i);
                 }
             }
-            Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| self.held(x, f)),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+                xs.iter().for_each(|x| self.held(x, f))
+            }
             Node::Rec(fs) => fs.iter().for_each(|(_, x)| self.held(x, f)),
             Node::Fun(kv) => {
                 for (k, x) in kv.iter() {
@@ -365,7 +370,7 @@ impl Group {
                 let at = self.at.get(v);
                 at.is_some_and(|&i| f.is_none_or(|f| self.factor[i] == f))
             }
-            Node::Set(xs) | Node::Seq(xs) => in_any(xs),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => in_any(xs),
             Node::Rec(fs) => fs.iter().any(|(_, x)| self.touches(x, f)),
             Node::Fun(kv) => {
                 let in_entry = |(k, x): &(_, _)| self.touches(k, f) || self.touches(x, f);
@@ -401,7 +406,7 @@ impl Group {
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => Ok(v.clone()),
             Node::Model(_) => Ok(self.atom(m, v)),
-            Node::Set(xs) => tree.set(all(xs)?).map_err(unbuilt),
+            Node::Set(xs) | Node::Unsorted(xs) => tree.set(all(xs)?).map_err(unbuilt),
             Node::Seq(xs) => tree.seq(all(xs)?).map_err(unbuilt),
             Node::Rec(fs) => {
                 let fields = fs

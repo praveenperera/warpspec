@@ -14,20 +14,68 @@ pub(crate) enum StateWords {
     /// One word per variable: a sign-extended TLC integer, or a high half of 1 (Boolean), 2
     /// (string) or 3 (model value) over a low half of 0/1 or the atom's startup rank
     Scalar(Vec<Atom>),
-    /// Packed in the compiled layout: every state the claim carries, decoded once when the
-    /// claim was bound
-    Packed(HashMap<Vec<u64>, Vec<Value>>),
+    /// Packed in the compiled layout
+    Packed(PackedWords),
+}
+
+pub(crate) struct PackedWords {
+    /// Every state the claim carries, decoded once when the claim was bound
+    pub(crate) states: HashMap<Vec<u64>, Vec<Value>>,
+    /// The variables whose words say nothing in a state the constraints drop or raise on
+    pub(crate) unbuilt: Vec<u32>,
+}
+
+/// What became of a state once the constraints judged it
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Judged {
+    Kept,
+    /// Dropped, or raised on, which leaves the sets it holds as they are
+    Left,
+}
+
+impl Judged {
+    pub(super) fn of(admission: &claim::Admission) -> Self {
+        match admission {
+            claim::Admission::New | claim::Admission::Seen { .. } | claim::Admission::Visited => {
+                Self::Kept
+            }
+            claim::Admission::Pruned | claim::Admission::BeforeInsertion => Self::Left,
+        }
+    }
 }
 
 impl StateWords {
     pub(super) fn decode(&self, words: &[u64]) -> R<Vec<Value>> {
         match self {
             Self::Scalar(atoms) => words.iter().map(|&w| word_value(atoms, w)).collect(),
-            Self::Packed(table) => table
+            Self::Packed(packed) => (packed.states)
                 .get(words)
                 .cloned()
                 .ok_or_else(|| WitnessMismatch::UnknownPackedState.into_fault()),
         }
+    }
+
+    /// Whether `values` are the complete state `words`, which was `judged`
+    pub(super) fn matches<'a>(
+        &self,
+        budget: Budget<'_>,
+        values: impl Iterator<Item = &'a Value>,
+        words: &[u64],
+        judged: Judged,
+    ) -> R<bool> {
+        let unbuilt = match (self, judged) {
+            (Self::Packed(packed), Judged::Left) => packed.unbuilt.as_slice(),
+            (Self::Scalar(_), _) | (_, Judged::Kept) => &[],
+        };
+        let says = |i: usize| !unbuilt.iter().any(|&u| u as usize == i);
+        let decoded = self.decode(words)?;
+        let mut count = 0;
+        let values = (values.enumerate())
+            .inspect(|_| count += 1)
+            .filter_map(|(i, v)| says(i).then_some(v));
+        let told = (decoded.iter().enumerate()).filter_map(|(i, v)| says(i).then_some(v));
+        let same = matches_each(budget, values, told)?;
+        Ok(same && count == decoded.len())
     }
 
     /// Whether `values`, some unassigned, are the incomplete state `state`: word by word for
@@ -50,11 +98,11 @@ impl StateWords {
                 }
                 Ok(true)
             }
-            Self::Packed(table) => {
+            Self::Packed(packed) => {
                 let Some(words) = state.words.iter().copied().collect::<Option<Vec<u64>>>() else {
                     return Ok(false);
                 };
-                let Some(row) = table.get(&words) else {
+                let Some(row) = packed.states.get(&words) else {
                     return Ok(false);
                 };
                 let Some(values) = values
@@ -101,8 +149,16 @@ fn word_value(atoms: &[Atom], word: u64) -> R<Value> {
 /// comparison's own message rather than passing as a mismatch
 pub(crate) fn replay_matches<'a>(
     budget: Budget<'_>,
-    mut values: impl Iterator<Item = &'a Value>,
+    values: impl Iterator<Item = &'a Value>,
     decoded: &[Value],
+) -> R<bool> {
+    matches_each(budget, values, decoded.iter())
+}
+
+fn matches_each<'a, 'd>(
+    budget: Budget<'_>,
+    mut values: impl Iterator<Item = &'a Value>,
+    decoded: impl Iterator<Item = &'d Value>,
 ) -> R<bool> {
     for expected in decoded {
         let Some(actual) = values.next() else {
@@ -211,7 +267,10 @@ mod tests {
         let b = Budget::TLC32_TEST;
         let tuple = |i| Value::seq(vec![Value::Int(i)], b).unwrap();
         let listed = |i| Value::set(vec![tuple(1), tuple(i)], b, true).unwrap();
-        let words = super::StateWords::Packed(HashMap::from([(vec![7u64], vec![listed(2)])]));
+        let words = super::StateWords::Packed(PackedWords {
+            states: HashMap::from([(vec![7u64], vec![listed(2)])]),
+            unbuilt: Vec::new(),
+        });
         let state = |w: Option<u64>| super::claim::PartialState { words: vec![w] };
         let actual = Value::enumeration(vec![tuple(2), tuple(1), tuple(2)], b).unwrap();
         assert_ne!(actual, listed(2));

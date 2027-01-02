@@ -19,8 +19,14 @@ mod conformance;
 #[path = "soundness_audit/evaluation_order.rs"]
 mod evaluation_order;
 
+#[path = "soundness_audit/fixed_lengths.rs"]
+mod fixed_lengths;
+
 #[path = "soundness_audit/value_order.rs"]
 mod value_order;
+
+#[path = "soundness_audit/unlike_values.rs"]
+mod unlike_values;
 
 #[path = "soundness_audit/made_strings.rs"]
 mod made_strings;
@@ -36,6 +42,9 @@ mod local_instance;
 
 #[path = "soundness_audit/multiplicity.rs"]
 mod multiplicity;
+
+#[path = "soundness_audit/nested_parts.rs"]
+mod nested_parts;
 
 #[path = "soundness_audit/shadowing.rs"]
 mod shadowing;
@@ -224,6 +233,12 @@ mod stored_sets;
 #[path = "soundness_audit/print_order.rs"]
 mod print_order;
 
+#[path = "soundness_audit/keyed_masks.rs"]
+mod keyed_masks;
+
+#[path = "soundness_audit/product_keys.rs"]
+mod product_keys;
+
 #[path = "soundness_audit/symmetry_storage.rs"]
 mod symmetry_storage;
 
@@ -292,6 +307,8 @@ mod pruned_invariant;
 
 #[path = "soundness_audit/composition.rs"]
 mod composition;
+#[path = "soundness_audit/composition_places.rs"]
+mod composition_places;
 
 #[path = "soundness_audit/property_names.rs"]
 mod property_names;
@@ -367,6 +384,8 @@ mod tier0_race;
 
 #[path = "soundness_audit/instance_enabled.rs"]
 mod instance_enabled;
+#[path = "soundness_audit/parameterized_enabled.rs"]
+mod parameterized_enabled;
 
 #[path = "soundness_audit/trace_validation.rs"]
 mod trace_validation;
@@ -455,3 +474,9 @@ mod lazy_state_text;
 
 #[path = "soundness_audit/warm_cache.rs"]
 mod warm_cache;
+
+#[path = "soundness_audit/runtime_kinds.rs"]
+mod runtime_kinds;
+
+#[path = "soundness_audit/known_sets.rs"]
+mod known_sets;

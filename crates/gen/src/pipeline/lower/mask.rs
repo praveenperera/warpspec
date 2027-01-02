@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use warpspec_lir::build::{
-    BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedLocal, StagedVal, TypedVal,
+    BlockBuilder, BuildError, BuildResult, ModuleBuilder, StagedLocal, StagedPlace, StagedVal,
+    TypedVal,
 };
 use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
@@ -22,7 +23,7 @@ use super::walk::u64v;
 use crate::pipeline::core_ir::Sort;
 
 /// The members one word holds
-const WORD: usize = 64;
+pub(super) const WORD: usize = 64;
 /// The most scalar parts a member may have for its universe to keep a column of each
 const MAX_LEAVES: usize = 512;
 /// The most codes a table indexed by a scalar's value lists
@@ -31,6 +32,9 @@ const MAX_CODES: i128 = 4096;
 const MAX_RANKS: u64 = 1 << 16;
 /// A table entry that names no position
 const NONE: u32 = u32::MAX;
+
+/// The first id of a table, whose set is walked and searched and never held as bits
+pub(super) const TABLES: u32 = 1 << 31;
 
 /// The place of a listed universe among the model's
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +74,14 @@ impl Leaf {
         }
     }
 
+    /// The constant `code` as the word a table holds
+    fn raw(self, code: i128) -> BuildResult<StagedVal> {
+        match self {
+            Leaf::Bool => Ok(StagedVal::u32(u32::from(code != 0))),
+            Leaf::Int | Leaf::Index | Leaf::Bits => self.literal(code),
+        }
+    }
+
     fn literal(self, code: i128) -> BuildResult<StagedVal> {
         let past = || BuildError::InvalidLayout(format!("{code} is no {self:?} part"));
         Ok(match self {
@@ -97,10 +109,10 @@ impl Rep {
                 rows.iter().for_each(|x| x.leaves(u, out));
             }
             Rep::Fun(k, r) => {
-                out.push(Leaf::Bits);
+                out.extend(vec![Leaf::Bits; u.present(*k).words()]);
                 (0..u.keys(*k).len()).for_each(|_| r.leaves(u, out));
             }
-            Rep::Members(e, cap) => {
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => {
                 out.push(Leaf::Bits);
                 (0..*cap).for_each(|_| e.leaves(u, out));
             }
@@ -114,15 +126,15 @@ impl Rep {
         }
     }
 
-    fn width(&self, u: &Universes) -> usize {
+    pub(super) fn width(&self, u: &Universes) -> usize {
         match self {
             Rep::Handle | Rep::Atom(_) | Rep::Bool | Rep::Int | Rep::Set(_) => 1,
             Rep::Mask(id) => words(u.universe(*id).len()),
             Rep::Tuple(xs) => xs.iter().map(|x| x.width(u)).sum(),
             Rep::Record(fs) => fs.iter().map(|(_, x)| x.width(u)).sum(),
             Rep::Variants(rows) => 1 + rows.iter().map(|x| x.width(u)).sum::<usize>(),
-            Rep::Fun(k, r) => 1 + u.keys(*k).len() * r.width(u),
-            Rep::Members(e, cap) => 1 + *cap as usize * e.width(u),
+            Rep::Fun(k, r) => u.present(*k).words() + u.keys(*k).len() * r.width(u),
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => 1 + *cap as usize * e.width(u),
             Rep::Seq(e, spec) => match spec.pack {
                 Some(id) => u.seq_pack(id).leaf_count(),
                 None => 1 + spec.cap as usize * e.width(u),
@@ -231,12 +243,36 @@ impl Rep {
                 }
                 return Ok(true);
             }
+            (Rep::Graph(k, entry, cap), _) => {
+                let (Some(graph), Some((key, range))) = (graph(v, u), Rep::entry(entry)) else {
+                    return Ok(false);
+                };
+                if graph.len() > *cap as usize {
+                    return Ok(false);
+                }
+                let (n, mut entries) = (graph.len(), Vec::with_capacity(graph.len()));
+                for (x, value) in graph {
+                    let Some(at) = u.key_index(*k, &x) else {
+                        return Ok(false);
+                    };
+                    let mut part = Vec::new();
+                    if !key.codes(&x, u, &mut part)? || !range.codes(&value, u, &mut part)? {
+                        return Ok(false);
+                    }
+                    entries.push((at, part));
+                }
+                entries.sort_by_key(|(at, _)| *at);
+                out.push(n as i128);
+                entries.iter().for_each(|(_, part)| out.extend(part));
+                zeros(out, (*cap as usize - n) * entry.width(u));
+                return Ok(true);
+            }
             (Rep::Fun(k, r), _) => {
                 let Some(graph) = graph(v, u) else {
                     return Ok(false);
                 };
                 let (n, width) = (u.keys(*k).len(), r.width(u));
-                let mut mask = 0u64;
+                let mut held = Vec::new();
                 let mut vals = vec![0; n * width];
                 for (key, x) in graph {
                     let Some(i) = u.key_index(*k, &key) else {
@@ -246,10 +282,11 @@ impl Rep {
                     if !r.codes(&x, u, &mut part)? {
                         return Ok(false);
                     }
-                    mask |= 1 << i;
+                    held.push(i);
                     vals[i * width..(i + 1) * width].copy_from_slice(&part);
                 }
-                out.push(i128::from(mask));
+                let words = positions(held.into_iter(), u.present(*k).words());
+                out.extend(words.into_iter().map(i128::from));
                 out.append(&mut vals);
                 return Ok(true);
             }
@@ -299,7 +336,11 @@ impl Rep {
                 Ok(StagedVal::tuple(parts))
             }
             Rep::Fun(k, r) => {
-                let first = part(Leaf::Bits)?;
+                let present = u.present(*k);
+                let words = (0..present.words())
+                    .map(|_| part(Leaf::Bits))
+                    .collect::<BuildResult<_>>()?;
+                let first = present.held(words)?;
                 let n = u.keys(*k).len();
                 if n == 0 {
                     Ok(StagedVal::tuple(vec![
@@ -310,7 +351,7 @@ impl Rep {
                     run(r, n, first, part)
                 }
             }
-            Rep::Members(e, cap) => {
+            Rep::Members(e, cap) | Rep::Graph(_, e, cap) => {
                 let first = part(Leaf::Bits)?;
                 let n = *cap as usize;
                 if n == 0 {
@@ -362,7 +403,12 @@ impl Rep {
             }
             Rep::Tuple(xs) => xs.iter().collect(),
             Rep::Record(fs) => fs.iter().map(|(_, r)| r).collect(),
-            Rep::Mask(_) | Rep::Variants(_) | Rep::Fun(..) | Rep::Members(..) | Rep::Seq(..) => {
+            Rep::Mask(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Graph(..)
+            | Rep::Members(..)
+            | Rep::Seq(..) => {
                 return Ok(false);
             }
         };
@@ -393,6 +439,8 @@ impl Rep {
 enum Column {
     /// Every member has this one
     Same(i128),
+    /// The position's distance from the first is the part's from this one
+    Counted(i128),
     /// The part at each position
     Table(usize),
 }
@@ -405,8 +453,19 @@ enum RowPlan {
         digits: Vec<Digit>,
         positions: usize,
     },
+    /// By a binary search of the scalar parts from column `from` on, in the order of `rows`
+    Sorted { from: usize, rows: Rows },
     /// By comparing it with every member
     Scan,
+}
+
+/// The members of one form in the order of their scalar parts
+#[derive(Clone, Copy)]
+struct Rows {
+    /// How many there are
+    len: usize,
+    /// The position of each, none where they are the whole universe in its own order
+    table: Option<usize>,
 }
 
 /// One scalar part of a rank
@@ -432,6 +491,7 @@ pub struct Universe {
     sort: Sort,
     rep: Rep,
     values: Rc<[CanonValue]>,
+    places: HashMap<CanonValue, usize>,
     columns: Vec<(Leaf, Column)>,
     fields: BTreeMap<String, Shared>,
     rows: Vec<RowPlan>,
@@ -456,7 +516,40 @@ impl Tables {
     fn column(&mut self, leaf: Leaf, xs: Vec<i128>) -> Column {
         match xs.first() {
             Some(&x) if xs.iter().all(|y| *y == x) => Column::Same(x),
+            Some(&x) if leaf != Leaf::Bool && xs.iter().zip(x..).all(|(y, n)| *y == n) => {
+                Column::Counted(x)
+            }
             _ => Column::Table(self.add(leaf.int(), xs)),
+        }
+    }
+
+    /// The plan finding the members at `at` by the scalar parts `rows` gives them, which start
+    /// at column `from`. A table has too many members to compare with each
+    fn find(
+        &mut self,
+        id: UniverseId,
+        (leaves, from): (&[Leaf], usize),
+        at: &[usize],
+        rows: &[&[i128]],
+    ) -> RowPlan {
+        let ranked = self.rank(leaves, at, rows);
+        if !matches!(ranked, RowPlan::Scan) || id.0 < TABLES {
+            return ranked;
+        }
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_unstable_by_key(|&i| rows[i]);
+        let own = at.len() == at.last().map_or(0, |last| last + 1)
+            && order.iter().enumerate().all(|(i, x)| i == *x);
+        let table = (!own).then(|| {
+            let positions = order.iter().map(|&i| at[i] as i128);
+            self.add(Int::U32, positions.collect())
+        });
+        RowPlan::Sorted {
+            from,
+            rows: Rows {
+                len: at.len(),
+                table,
+            },
         }
     }
 
@@ -474,7 +567,7 @@ impl Tables {
             let (span, Ok(low)) = (hi - lo + 1, i64::try_from(lo)) else {
                 return RowPlan::Scan;
             };
-            if span > MAX_CODES {
+            if span > MAX_CODES.max(rows.len() as i128) {
                 return RowPlan::Scan;
             }
             let table = (held.len() as i128 != span).then(|| {
@@ -491,7 +584,7 @@ impl Tables {
                 stride,
             });
             stride = stride.saturating_mul(held.len() as u64);
-            if stride > MAX_RANKS {
+            if stride > MAX_RANKS.max(rows.len() as u64) {
                 return RowPlan::Scan;
             }
         }
@@ -554,7 +647,7 @@ impl Universe {
                         .collect();
                     let part: Vec<&[i128]> = at.iter().map(|&i| &codes[i][from..to]).collect();
                     plans.push(match form.splits() {
-                        true => tables.rank(&leaves[from..to], &at, &part),
+                        true => tables.find(id, (&leaves[from..to], from), &at, &part),
                         false => RowPlan::Scan,
                     });
                     starts.push(from);
@@ -566,7 +659,7 @@ impl Universe {
                 let at: Vec<usize> = (0..codes.len()).collect();
                 let part: Vec<&[i128]> = codes.iter().map(Vec::as_slice).collect();
                 let plan = match form.splits() {
-                    true => tables.rank(&leaves, &at, &part),
+                    true => tables.find(id, (&leaves, 0), &at, &part),
                     false => RowPlan::Scan,
                 };
                 let one = std::slice::from_ref(form);
@@ -577,6 +670,7 @@ impl Universe {
             id,
             sort,
             rep,
+            places: values.iter().cloned().zip(0..).collect(),
             values: values.into(),
             columns,
             fields,
@@ -607,11 +701,14 @@ impl Universe {
 
     /// The position of `v`, none for no member
     pub fn position(&self, v: &CanonValue) -> Option<usize> {
-        super::rep::join::rank(&self.values, v)
+        self.places.get(v).copied()
     }
 
     fn table(&self, i: usize) -> String {
-        format!("u{}_{i}", self.id.0)
+        match self.id.0.checked_sub(TABLES) {
+            Some(id) => format!("t{id}_{i}"),
+            None => format!("u{}_{i}", self.id.0),
+        }
     }
 
     /// Adds the universe's tables to the module that reads them
@@ -632,7 +729,21 @@ impl Universe {
     ) -> BuildResult<StagedVal> {
         match column {
             Column::Same(code) => leaf.literal(code),
-            Column::Table(t) => leaf.held(b.const_val(&self.table(t))?.index(at.clone())?),
+            Column::Counted(_) | Column::Table(_) => leaf.held(self.word(b, (leaf, column), at)?),
+        }
+    }
+
+    /// A part of the member at position `at` as the word a table holds
+    fn word(
+        &self,
+        b: &BlockBuilder<'_, '_>,
+        (leaf, column): (Leaf, Column),
+        at: &StagedVal,
+    ) -> BuildResult<StagedVal> {
+        match column {
+            Column::Same(code) => leaf.raw(code),
+            Column::Counted(first) => (at.clone().cast(leaf.int())?).wrapping_add(leaf.raw(first)?),
+            Column::Table(t) => b.const_val(&self.table(t))?.index(at.clone()),
         }
     }
 
@@ -731,6 +842,14 @@ impl Universe {
         u: &Universes,
     ) -> BuildResult<(StagedVal, StagedVal)> {
         let mut parts = Vec::new();
+        if let RowPlan::Sorted { from, rows } = &self.rows[tag] {
+            if !form.split(x, &mut parts)? {
+                return Err(BuildError::InvalidLayout(
+                    "a sorted form with an array".into(),
+                ));
+            }
+            return self.search(b, *from, *rows, parts);
+        }
         let RowPlan::Ranked { digits, positions } = &self.rows[tag] else {
             let x = match &self.rep {
                 Rep::Variants(rows) if rows.get(tag) == Some(form) => {
@@ -790,6 +909,59 @@ impl Universe {
         Ok((found, b.share("at", at)?))
     }
 
+    /// Whether a row of `rows` has the scalar parts `parts` from column `from` on, and its
+    /// position
+    fn search(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        from: usize,
+        rows: Rows,
+        parts: Vec<StagedVal>,
+    ) -> BuildResult<(StagedVal, StagedVal)> {
+        let columns = &self.columns[from..from + parts.len()];
+        let mut sought = Vec::with_capacity(parts.len());
+        for ((leaf, _), part) in columns.iter().zip(parts) {
+            let part = match leaf {
+                Leaf::Bool => StagedVal::select(part, StagedVal::u32(1), StagedVal::u32(0))?,
+                Leaf::Int | Leaf::Index | Leaf::Bits => part,
+            };
+            sought.push((*leaf, b.share("part", part)?));
+        }
+        let found = b.let_val("found", StagedVal::bool(false))?;
+        let at = b.let_val("at", u64v(0))?;
+        let lo = b.let_val("lo", u64v(0))?;
+        let hi = b.let_val("hi", u64v(rows.len as u64))?;
+        b.while_loop(lo.get().lt(hi.get())?, |b| {
+            let sum = lo.get().wrapping_add(hi.get())?;
+            let mid = b.let_val("mid", sum.shift_right(u64v(1))?)?;
+            let here = match rows.table {
+                Some(t) => b
+                    .const_val(&self.table(t))?
+                    .index(mid.get())?
+                    .cast(Int::U64)?,
+                None => mid.get(),
+            };
+            let here = b.let_val("row", here)?;
+            let (mut less, mut equal) = (StagedVal::bool(false), StagedVal::bool(true));
+            for ((_, column), (leaf, part)) in columns.iter().zip(&sought).rev() {
+                let held = b.share("held", self.word(b, (*leaf, *column), &here.get())?)?;
+                let same = b.share("same", held.clone().eq(part.clone())?)?;
+                less = held.lt(part.clone())?.or(same.clone().and(less)?)?;
+                equal = same.and(equal)?;
+            }
+            b.if_then(equal, |b| {
+                b.assign_local(&found, StagedVal::bool(true))?;
+                b.assign_local(&at, here.get())?;
+                b.break_loop()
+            })?;
+            let less = b.share("less", less)?;
+            let above = mid.get().wrapping_add(u64v(1))?;
+            b.assign_local(&lo, StagedVal::select(less.clone(), above, lo.get())?)?;
+            b.assign_local(&hi, StagedVal::select(less, hi.get(), mid.get())?)
+        })?;
+        Ok((found.get(), at.get()))
+    }
+
     fn scan(
         &self,
         b: &mut BlockBuilder<'_, '_>,
@@ -818,9 +990,12 @@ impl Rep {
             Rep::Handle | Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) => true,
             Rep::Tuple(xs) => xs.iter().all(Rep::splits),
             Rep::Record(fs) => fs.iter().all(|(_, r)| r.splits()),
-            Rep::Mask(_) | Rep::Variants(_) | Rep::Fun(..) | Rep::Members(..) | Rep::Seq(..) => {
-                false
-            }
+            Rep::Mask(_)
+            | Rep::Variants(_)
+            | Rep::Fun(..)
+            | Rep::Graph(..)
+            | Rep::Members(..)
+            | Rep::Seq(..) => false,
         }
     }
 }
@@ -835,7 +1010,9 @@ fn holds_handle(r: &Rep) -> bool {
         Rep::Bool | Rep::Int | Rep::Atom(_) | Rep::Set(_) | Rep::Mask(_) => false,
         Rep::Tuple(xs) | Rep::Variants(xs) => xs.iter().any(holds_handle),
         Rep::Record(fs) => fs.iter().any(|(_, x)| holds_handle(x)),
-        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) => holds_handle(e),
+        Rep::Members(e, _) | Rep::Seq(e, _) | Rep::Fun(_, e) | Rep::Graph(_, e, _) => {
+            holds_handle(e)
+        }
     }
 }
 
@@ -917,6 +1094,7 @@ impl Bits {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => None,
         })
     }
@@ -1007,21 +1185,148 @@ impl Bits {
     }
 }
 
-/// The word holding position `at` of the set `x`, and the place of its bit there
-fn word_of(rep: &Rep, x: StagedVal, at: &StagedVal) -> BuildResult<(StagedVal, StagedVal)> {
-    match rep {
-        Rep::Mask(_) => Ok((
+/// Which of a list of keys a function register has: a bit each, in one word up to 64 keys and in
+/// an array of words past them. Only this type reads or writes those words
+#[derive(Clone, Copy, Debug)]
+pub struct Present {
+    keys: usize,
+}
+
+impl Present {
+    pub(super) fn of(keys: usize) -> Self {
+        Self { keys }
+    }
+
+    fn wide(self) -> bool {
+        self.keys > WORD
+    }
+
+    pub fn words(self) -> usize {
+        words(self.keys)
+    }
+
+    pub fn ty(self) -> Ty {
+        match self.wide() {
+            true => Ty::Array(Box::new(Ty::Int(Int::U64)), self.words() as u64),
+            false => Ty::Int(Int::U64),
+        }
+    }
+
+    /// The register of `words`, the first keys' first
+    pub fn held(self, words: Vec<StagedVal>) -> BuildResult<StagedVal> {
+        Bits {
+            words,
+            wide: self.wide(),
+        }
+        .held()
+    }
+
+    /// The register with the keys at `positions` and no other
+    pub fn only(self, positions: impl Iterator<Item = usize>) -> BuildResult<StagedVal> {
+        self.held(self.listed(positions).into_iter().map(u64v).collect())
+    }
+
+    fn listed(self, at: impl Iterator<Item = usize>) -> Vec<u64> {
+        positions(at, self.words())
+    }
+
+    /// The words of the register `x`. Each reads `x` again, so share it first
+    pub fn bits(self, x: &StagedVal) -> BuildResult<Bits> {
+        let words = match self.wide() {
+            true => (0..self.words())
+                .map(|i| x.clone().index(u64v(i as u64)))
+                .collect::<BuildResult<_>>()?,
+            false => vec![x.clone()],
+        };
+        Ok(Bits {
+            words,
+            wide: self.wide(),
+        })
+    }
+
+    /// Whether the register `x` has the key at `at`
+    pub fn has(self, x: StagedVal, at: &StagedVal) -> BuildResult<StagedVal> {
+        bit_at(self.wide(), x, at)
+    }
+
+    /// Gives the register at `place`, which holds `x`, the key at `at`
+    pub fn add(
+        self,
+        b: &mut BlockBuilder<'_, '_>,
+        place: StagedPlace,
+        x: StagedVal,
+        at: &StagedVal,
+    ) -> BuildResult<()> {
+        let (word, bit) = word_of(self.wide(), x, at)?;
+        let word = word.bit_or(u64v(1).shift_left(bit)?)?;
+        let place = match self.wide() {
+            true => place.index(at.clone().shift_right(u64v(6))?)?,
+            false => place,
+        };
+        b.assign(place, word)
+    }
+
+    /// Whether the registers `x` and `y` have the same keys
+    pub fn same(self, x: &StagedVal, y: &StagedVal) -> BuildResult<StagedVal> {
+        let pairs = self.bits(x)?.words.into_iter().zip(self.bits(y)?.words);
+        let mut all: Option<StagedVal> = None;
+        for (x, y) in pairs {
+            let same = x.eq(y)?;
+            all = Some(match all {
+                Some(all) => all.and(same)?,
+                None => same,
+            });
+        }
+        Ok(all.unwrap_or_else(|| StagedVal::bool(true)))
+    }
+
+    /// Whether the register `x` has exactly the keys at `positions`
+    pub fn is(
+        self,
+        x: &StagedVal,
+        positions: impl Iterator<Item = usize>,
+    ) -> BuildResult<StagedVal> {
+        self.same(x, &self.only(positions)?)
+    }
+
+    /// Whether the register `x` has no key but those at `positions`
+    pub fn within(
+        self,
+        x: &StagedVal,
+        positions: impl Iterator<Item = usize>,
+    ) -> BuildResult<StagedVal> {
+        let mut outside: Option<StagedVal> = None;
+        for (w, allowed) in (self.bits(x)?.words.into_iter()).zip(self.listed(positions)) {
+            let more = w.bit_and(u64v(!allowed))?;
+            outside = Some(match outside {
+                Some(seen) => seen.bit_or(more)?,
+                None => more,
+            });
+        }
+        outside.unwrap_or_else(|| u64v(0)).eq(u64v(0))
+    }
+}
+
+/// The word holding position `at` of the bits `x`, one word or a `wide` array of them, and the
+/// place of its bit there
+fn word_of(wide: bool, x: StagedVal, at: &StagedVal) -> BuildResult<(StagedVal, StagedVal)> {
+    match wide {
+        true => Ok((
             x.index(at.clone().shift_right(u64v(6))?)?,
             at.clone().bit_and(u64v(63))?,
         )),
-        _ => Ok((x, at.clone())),
+        false => Ok((x, at.clone())),
     }
+}
+
+fn bit_at(wide: bool, x: StagedVal, at: &StagedVal) -> BuildResult<StagedVal> {
+    let (word, bit) = word_of(wide, x, at)?;
+    word.shift_right(bit)?.bit_and(u64v(1))?.ne(u64v(0))
 }
 
 /// Whether the set of bits `x` holds the member at `at`
 pub fn has(rep: &Rep, x: StagedVal, at: &StagedVal) -> BuildResult<StagedVal> {
-    let (word, bit) = word_of(rep, x, at)?;
-    word.shift_right(bit)?.bit_and(u64v(1))?.ne(u64v(0))
+    bit_at(matches!(rep, Rep::Mask(_)), x, at)
 }
 
 /// Adds the member at `at` to the set of bits `set`
@@ -1031,7 +1336,7 @@ pub fn add(
     set: &StagedLocal,
     at: &StagedVal,
 ) -> BuildResult<()> {
-    let (word, bit) = word_of(rep, set.get(), at)?;
+    let (word, bit) = word_of(matches!(rep, Rep::Mask(_)), set.get(), at)?;
     let word = word.bit_or(u64v(1).shift_left(bit)?)?;
     match rep {
         Rep::Mask(_) => {
@@ -1042,31 +1347,51 @@ pub fn add(
     }
 }
 
-/// Runs `body` with the position of each member of the bits `x`, in order, until `go` no
-/// longer holds
+/// Which way [`each`] goes over the members, and how far
+pub enum Way {
+    /// From the lowest to the highest
+    Up,
+    /// Up until the condition no longer holds
+    While(StagedVal),
+    /// From the highest to the lowest
+    Down,
+}
+
+/// Runs `body` with the position of each member of the bits `x`, in the order of `way`
 pub fn each(
     b: &mut BlockBuilder<'_, '_>,
     bits: &Bits,
-    go: Option<&StagedVal>,
+    way: &Way,
     x: &StagedVal,
     body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
 ) -> BuildResult<()> {
     let mut word = |b: &mut BlockBuilder<'_, '_>, w: StagedVal, from: Option<StagedVal>| {
         let rest = b.let_val("rest", w)?;
         let more = rest.get().ne(u64v(0))?;
-        let more = match go {
-            Some(go) => more.and(go.clone())?,
-            None => more,
+        let more = match way {
+            Way::While(go) => more.and(go.clone())?,
+            Way::Up | Way::Down => more,
         };
         b.while_loop(more, |b| {
-            let zeros = TypedVal::<u64>::from_val(rest.get())?.trailing_zeros();
-            let pos = zeros.into_val().cast(Int::U64)?;
+            let left = TypedVal::<u64>::from_val(rest.get())?;
+            let pos = match way {
+                Way::Up | Way::While(_) => left.trailing_zeros().into_val().cast(Int::U64)?,
+                Way::Down => {
+                    u64v(63).wrapping_sub(left.leading_zeros().into_val().cast(Int::U64)?)?
+                }
+            };
             let at = match &from {
                 Some(from) => pos.wrapping_add(from.clone())?,
                 None => pos,
             };
             let at = b.let_val("at", at)?;
-            let next = rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?;
+            let next = match way {
+                Way::Up | Way::While(_) => rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?,
+                Way::Down => {
+                    let place = at.get().bit_and(u64v(63))?;
+                    rest.get().bit_xor(u64v(1).shift_left(place)?)?
+                }
+            };
             b.assign_local(&rest, next)?;
             body(b, at.get())
         })
@@ -1077,12 +1402,15 @@ pub fn each(
             b.if_then(any, |b| {
                 let idx = b.let_val("w", u64v(0))?;
                 let cont = idx.get().lt(u64v(words.len() as u64))?;
-                let cont = match go {
-                    Some(go) => cont.and(go.clone())?,
-                    None => cont,
+                let cont = match way {
+                    Way::While(go) => cont.and(go.clone())?,
+                    Way::Up | Way::Down => cont,
                 };
                 b.while_loop(cont, |b| {
-                    let i = idx.get();
+                    let i = match way {
+                        Way::Up | Way::While(_) => idx.get(),
+                        Way::Down => u64v(words.len() as u64 - 1).wrapping_sub(idx.get())?,
+                    };
                     let from = b.share("base", i.clone().shift_left(u64v(6))?)?;
                     word(b, x.clone().index(i)?, Some(from))?;
                     b.assign_local(&idx, idx.get().wrapping_add(u64v(1))?)

@@ -72,9 +72,11 @@ impl Captured {
             Source::MemberOf(set) if is_closed(set.expr) => {
                 Self::MemberOf(set.expr.id(), slot.idx, v.value)
             }
-            Source::MemberOf(_) | Source::Unknown | Source::Startup | Source::PartOf(..) => {
-                Self::Bound(frame.id()?, slot.idx)
-            }
+            Source::MemberOf(_)
+            | Source::ValueOf(_)
+            | Source::Unknown
+            | Source::Startup
+            | Source::PartOf(..) => Self::Bound(frame.id()?, slot.idx),
         })
     }
 }
@@ -82,6 +84,12 @@ impl Captured {
 /// The body's value at each member of a probe's universe, none where one of them is known only
 /// at run time
 pub(super) type Values = Option<Rc<[CanonValue]>>;
+
+/// What a run alone tells of the scalars a body reads
+pub(super) struct Unknowns<'a> {
+    pub scalars: Vec<(CoreVal, Vec<LocalSlot>)>,
+    pub passed: Vec<LazyArgument<'a>>,
+}
 
 struct Answer {
     key: Key,
@@ -108,13 +116,8 @@ impl Probes {
         stage: FaultStage,
         raising: Raising,
     ) -> Option<Probe<'a>> {
-        let free = self.free.entry(body.id()).or_insert_with(|| {
-            let mut slots = Vec::new();
-            free_slots(body, 1, &mut slots);
-            slots.into()
-        });
         let mut passed = Vec::new();
-        let captured = free
+        let captured = (self.free(body))
             .iter()
             .map(|slot| Captured::at(env, *slot, &mut passed))
             .collect::<Option<Vec<_>>>()?;
@@ -133,6 +136,34 @@ impl Probes {
             },
             passed,
         })
+    }
+
+    /// The scalars `body` reads that only a run tells, each with the slots that name it, and the
+    /// arguments it reads them through. None where [`Self::probe`] gives none
+    pub(super) fn unknowns<'a>(&mut self, body: &'a Expr, env: &Env<'a>) -> Option<Unknowns<'a>> {
+        let mut passed = Vec::new();
+        let mut scalars: Vec<(CoreVal, Vec<LocalSlot>)> = Vec::new();
+        for slot in self.free(body).iter() {
+            let Captured::Scalar(v @ CoreVal::Dynamic(..)) = Captured::at(env, *slot, &mut passed)?
+            else {
+                continue;
+            };
+            match scalars.iter_mut().find(|(known, _)| *known == v) {
+                Some((_, slots)) => slots.push(*slot),
+                None => scalars.push((v, vec![*slot])),
+            }
+        }
+        (!passed.iter().any(LazyArgument::walked_in_loop)).then_some(Unknowns { scalars, passed })
+    }
+
+    /// The slots `body` reads past the frame a member of its set opens
+    fn free(&mut self, body: &Expr) -> Rc<[LocalSlot]> {
+        let free = self.free.entry(body.id()).or_insert_with(|| {
+            let mut slots = Vec::new();
+            free_slots(body, 1, &mut slots);
+            slots.into()
+        });
+        free.clone()
     }
 
     fn answer(&self, probe: &Probe<'_>, universe: &[CanonValue]) -> Option<&Answer> {
@@ -180,7 +211,7 @@ fn is_scalar(v: &CoreVal) -> bool {
     match v {
         CoreVal::Static(v) => match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => true,
-            Node::Set(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
+            Node::Set(_) | Node::Unsorted(_) | Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => false,
         },
         CoreVal::Dynamic(_, sort) => match sort {
             Sort::Bool | Sort::Int | Sort::Str | Sort::Model | Sort::Symbol => true,
@@ -198,7 +229,7 @@ fn is_scalar(v: &CoreVal) -> bool {
 
 /// The slots `e` reads past the `depth` frames opened around it, as the frames outside them
 /// number them
-fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
+pub(super) fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
     let mut read = |slot: &LocalSlot| {
         if let Some(outside) = slot.depth.checked_sub(depth) {
             let slot = LocalSlot {
@@ -249,6 +280,13 @@ fn free_slots(e: &Expr, depth: u32, out: &mut Vec<LocalSlot>) {
         }
         _ => e.each_child(&mut |child| free_slots(child, depth, out)),
     }
+}
+
+/// Whether `e` reads `slot`, as the frames around it number the slots
+pub(super) fn reads_slot(e: &Expr, slot: LocalSlot) -> bool {
+    let mut slots = Vec::new();
+    free_slots(e, 0, &mut slots);
+    slots.contains(&slot)
 }
 
 fn is_closed(e: &Expr) -> bool {

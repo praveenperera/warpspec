@@ -4,7 +4,8 @@ use crate::pipeline::DeclineRule;
 use std::collections::HashMap;
 
 use env::Env;
-use warpspec_sema::hir::Expr;
+use warpspec_abi::FaultStage;
+use warpspec_sema::hir::{Expr, ExprKind};
 use warpspec_sema::startup::{ActiveCheck, TemporalAtom, TemporalTest};
 use warpspec_value::canon::Node;
 
@@ -13,7 +14,7 @@ use super::super::analysis::{Scoped, SearchPlan};
 use super::super::control::ControlledError;
 use super::super::core_ir::{
     Action, AtomEval, AtomSource, Block, EffectPhase, End, Invariant, LiveProgram, Slot, StateAtom,
-    StateValue, StepAtom, action_raises,
+    StateValue, StepAtom, action_raises, holds_unsorted,
 };
 use super::super::types::{CoreVal, DeclineReason};
 use super::outcome::{Fails, refused, unsupported};
@@ -83,10 +84,7 @@ impl<'a> Spec<'a> {
     pub(super) fn init(&mut self, init: &'a Expr) -> Result<Action, ControlledError> {
         self.regs = Some(self.input.startup.registers.iter().cloned().collect());
         self.phase = EffectPhase::Init;
-        let st = St {
-            mode: Mode::Init,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(Mode::Init, vec![None; self.vars()]);
         let r = self.action_root(init, &None, st).map_err(refused);
         let left = self.regs.take().unwrap_or_default();
         self.int_registers = left
@@ -111,11 +109,10 @@ impl<'a> Spec<'a> {
                 var: None,
                 why: "a TLC action index past the ABI's range".into(),
             })?;
-            let st = St {
-                mode: Mode::Next,
-                primed: vec![None; self.vars()],
-            };
-            let env = self.captured(&action.frames, env::Evaluation::ActionLet);
+            let st = St::new(Mode::Next, vec![None; self.vars()]);
+            let env = self
+                .captured(&action.frames, env::Evaluation::ActionLet)
+                .map_err(refused)?;
             let body = if !can_expand {
                 Action::Disabled
             } else if can_raise {
@@ -147,8 +144,10 @@ impl<'a> Spec<'a> {
         let mut out = Vec::with_capacity(search.invariants.len());
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
-            let env = self.environment(&check.frames);
-            let body = self.atom(Mode::State, |s, st| s.invariant_truth(c.expr, &env, st))?;
+            let env = self.environment(&check.frames).map_err(refused)?;
+            let body = self.atom(Mode::State, |s, st| {
+                s.truth(c.expr, &env, st, "an invariant")
+            })?;
             out.push(Invariant {
                 index,
                 name: c.source.name.clone(),
@@ -232,7 +231,7 @@ impl<'a> Spec<'a> {
         mode: Mode,
     ) -> Result<AtomEval, ControlledError> {
         let e = check.root.expr;
-        let env = self.environment(&check.frames);
+        let env = self.environment(&check.frames).map_err(refused)?;
         Ok(AtomEval {
             source: AtomSource::Property(e.id()),
             body: self.atom(mode, |s, st| s.truth(e, &env, st, "a property"))?,
@@ -247,7 +246,7 @@ impl<'a> Spec<'a> {
         atom: &Scoped<'a, TemporalAtom<'a>>,
         mode: Mode,
     ) -> Result<AtomEval, ControlledError> {
-        let env = self.environment(&atom.frames);
+        let env = self.environment(&atom.frames).map_err(refused)?;
         let (source, body) = match atom.root.test {
             TemporalTest::Pred(p) => (
                 TemporalTest::Pred(p.id()),
@@ -258,7 +257,7 @@ impl<'a> Spec<'a> {
                     act: act.id(),
                     sub: sub.id(),
                 },
-                self.atom(mode, |s, _| s.enabled(act, Some(sub), &env))?,
+                self.atom(mode, |s, st| s.enabled(act, Some(sub), &env, &st.before))?,
             ),
             TemporalTest::Angle { act, sub, enabled } => (
                 TemporalTest::Angle {
@@ -303,10 +302,7 @@ impl<'a> Spec<'a> {
         mode: Mode,
         f: impl FnOnce(&mut Self, &St<'a>) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
-        let st = St {
-            mode,
-            primed: vec![None; self.vars()],
-        };
+        let st = St::new(mode, vec![None; self.vars()]);
         let block = self.block(|s| {
             let outer = s.b.lift_block();
             let v = f(s, &st);
@@ -323,15 +319,13 @@ impl<'a> Spec<'a> {
             return Ok(None);
         };
         self.phase = EffectPhase::State;
-        let st = St {
-            mode: Mode::View,
-            primed: vec![None; self.vars()],
-        };
-        let block = self
-            .raising(Raising::Fingerprint, |s| {
-                s.block(|s| s.value(e, &None, &st))
-            })
-            .map_err(refused)?;
+        let st = St::new(Mode::View, vec![None; self.vars()]);
+        let before = std::mem::replace(&mut self.stage, FaultStage::Fingerprint);
+        let block = self.raising(Raising::Fingerprint, |s| {
+            s.block(|s| s.view_key(e, &None, &st))
+        });
+        self.stage = before;
+        let block = block.map_err(refused)?;
         if super::super::core_ir::block_needs_runtime(&block) {
             return Err(DeclineReason::UnsupportedEffect {
                 op: None,
@@ -340,6 +334,28 @@ impl<'a> Spec<'a> {
             .into());
         }
         Ok(Some(block))
+    }
+
+    /// The value of the VIEW `e`, sorted as TLC sorts it to fingerprint the state. TLC sorted the
+    /// state before, and a set the VIEW builds has members that compare, so only a constant can
+    /// hold one it fails to sort
+    fn view_key(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+        if let Some((within, at)) = self.unwrap_set_tracked(st, e, env)
+            && let ExprKind::If(c, a, b) = &within.kind
+        {
+            let c = self.truth(c, &at, st, "an IF condition")?;
+            return self.cond(c, |s| s.view_key(a, &at, st), |s| s.view_key(b, &at, st));
+        }
+        self.open();
+        let key = self.value(e, env, st);
+        let stmts = self.close();
+        let unsorted = holds_unsorted(&stmts, key.as_ref().ok());
+        stmts.into_iter().for_each(|stmt| self.b.push(stmt));
+        let key = key?;
+        if unsorted {
+            self.sort_whole(&key)?;
+        }
+        Ok(key)
     }
 
     /// Runs `f` in a scope of its own, giving the block of what it wrote and how it ended

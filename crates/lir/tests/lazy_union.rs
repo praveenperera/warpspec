@@ -85,25 +85,23 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
 
     // Init: {<<0,0>>, <<2,2>>} \cup ((0..0) \X (0..0)) generates 3 initial states, 2 distinct
     assert_eq!(m.meta.init_generated, 3);
-    assert_eq!(m.meta.init, [2, 74, 2]);
+    assert_eq!(m.meta.init, [0, 18, 0]);
 
     let it = Interp::new(&m).expect("interpreter");
     let state = |w: u64| Value::Array(vec![Value::int(Int::U64, i128::from(w))]);
 
-    // The interpreter short-circuits the lazy ENABLED filter. The compiled invariant
-    // hands off this operation with the exact Unsupported trap and invariant index.
-    let enabled_trap = INV_OVERFLOW | TrapReason::Unsupported.to_inv_bits() | 1;
-    for init_word in [2u64, 74] {
+    // ENABLED stops at its first witness, before the member whose test fails
+    for init_word in [0u64, 18] {
         let code = it
             .call("invariants_hold", &mut [state(init_word)], None)
             .expect("invariants_hold")
             .bits()
             .expect("u32");
-        assert_eq!(code, u128::from(enabled_trap), "initial state {init_word}");
+        assert_eq!(code, 0, "initial state {init_word}");
     }
 
     // Next from <<0,0>>: built {<<1,1>>, <<5,5>>} precedes lazy (5..5) \X (5..5), so <<1,1>>
-    // (word 38) comes first and fails Inv (code 1), and <<5,5>> (word 182) repeats twice
+    // (word 9) comes first and fails Inv (code 1), and <<5,5>> (word 45) repeats twice
     let mut cap0 = Capture {
         generated: 0,
         kept: Vec::new(),
@@ -111,14 +109,14 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
         builds: Vec::new(),
     };
     let n0 = it
-        .call("successors", &mut [state(2)], Some(&mut cap0))
+        .call("successors", &mut [state(0)], Some(&mut cap0))
         .expect("successors from <<0,0>>")
         .bits()
         .expect("u32");
     assert!(!cap0.overflowed);
     assert_eq!(n0, 3);
     assert_eq!(cap0.generated, 3);
-    assert_eq!(cap0.kept, [38, 182, 182]);
+    assert_eq!(cap0.kept, [9, 45, 45]);
     let fail_code = it
         .call("invariants_hold", &mut [state(cap0.kept[0])], None)
         .expect("invariants_hold on <<1,1>>")
@@ -130,13 +128,9 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
         .expect("invariants_hold on <<5,5>>")
         .bits()
         .expect("u32");
-    assert_eq!(
-        ok_code,
-        u128::from(enabled_trap),
-        "successor <<5,5>> reaches ENABLED"
-    );
+    assert_eq!(ok_code, 0, "successor <<5,5>> reaches ENABLED");
 
-    // Next from <<2,2>>: {<<2,2>>} \cup ((2..2) \X (2..2)) generates <<2,2>> (word 74) twice
+    // Next from <<2,2>>: {<<2,2>>} \cup ((2..2) \X (2..2)) generates <<2,2>> (word 18) twice
     let mut cap2 = Capture {
         generated: 0,
         kept: Vec::new(),
@@ -144,21 +138,21 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
         builds: Vec::new(),
     };
     let n2 = it
-        .call("successors", &mut [state(74)], Some(&mut cap2))
+        .call("successors", &mut [state(18)], Some(&mut cap2))
         .expect("successors from <<2,2>>")
         .bits()
         .expect("u32");
     assert!(!cap2.overflowed);
     assert_eq!(n2, 2);
     assert_eq!(cap2.generated, 2);
-    assert_eq!(cap2.kept, [74, 74]);
+    assert_eq!(cap2.kept, [18, 18]);
 
     // Both GPU dialects (MSL for Metal, CUDA C++ for NVRTC) lower and keep init_generated = 3
     for dialect in [Dialect::Msl, Dialect::Cuda] {
         let low = warpspec_lir::lower_module(m.clone(), "LazyUnion", dialect)
             .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
         assert_eq!(low.meta().init_generated, 3, "{dialect:?}");
-        assert_eq!(low.meta().init, [2, 74, 2], "{dialect:?}");
+        assert_eq!(low.meta().init, [0, 18, 0], "{dialect:?}");
     }
 }
 
@@ -173,7 +167,6 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
     let stats = report.stats;
     assert_eq!((stats.generated, stats.distinct, stats.depth), (4, 2, 2));
 
-    // The search must hand off rather than force TLC's lazy intersection.
     let it = Interp::new(&m).expect("interpreter");
     let mut cap = Capture {
         generated: 0,
@@ -190,11 +183,12 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
         .expect("successors from x = 0")
         .bits()
         .expect("u32");
-    assert!(cap.overflowed);
-    assert_eq!(n, 0);
-    assert_eq!(cap.generated, 0);
-    assert!(cap.kept.is_empty());
+    assert!(!cap.overflowed);
+    assert_eq!(n, 3);
+    assert_eq!(cap.generated, 3);
+    assert_eq!(cap.kept, [2]);
 
+    cap.kept.clear();
     let n = it
         .call(
             TraceWalk::Ordered.name(),
@@ -205,15 +199,11 @@ fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
         .bits()
         .expect("u32");
     assert_eq!(n, 3);
-    let mixed_kinds = Outcome::Failed {
-        fault: FaultKind::Trap(TrapReason::MixedKinds).to_code(),
-        site: NO_SITE,
-    };
     assert_eq!(
         cap.builds,
         [
-            (0, 1, mixed_kinds),
-            (1, 1, mixed_kinds),
+            (0, 1, Outcome::Pruned),
+            (1, 1, Outcome::Pruned),
             (2, 1, Outcome::Kept)
         ]
     );

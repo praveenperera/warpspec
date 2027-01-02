@@ -1321,8 +1321,9 @@ mod compiled {
     use super::*;
     use warpspec_abi::wire::claim::{
         Acceptance, Admission, BfsExit, Candidate, Check, ContinueExit, Edge, Emission, ExitClaim,
-        Expansion, FinishedCounts, History, InitExit, InitFault, InitTail, InitialCheck, Lasso,
-        LassoExit, Node, Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
+        Expansion, FinishedCounts, History, InitExit, InitFault, InitGeneration,
+        InitGenerationStage, InitTail, InitialCheck, Lasso, LassoExit, LassoStates, Node,
+        Occurrence, Predicate, SearchExit, TemporalStatus, Visit,
     };
     use warpspec_interp::{
         CompileRequest, CompileTarget, CompiledRegisters, CompiledSeenStates, CompilerInput,
@@ -1624,6 +1625,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                                 name: "Live".to_owned().try_into().unwrap(),
                             },
                             initial: 0,
+                            states: LassoStates::Found,
                             nodes,
                             close_to: 0,
                             acceptance: if check.accept.is_empty() {
@@ -1776,6 +1778,7 @@ Show == [n |-> x]"#,
                                 name: "Live".to_owned().try_into().unwrap(),
                             },
                             initial: 0,
+                            states: LassoStates::Found,
                             nodes: vec![Node {
                                 state: vec![0],
                                 tableau: if change == "tableau" {
@@ -1965,9 +1968,12 @@ Show == [n |-> x]"#,
                 SearchExit::Bfs(BfsExit::InitFailure(InitExit {
                     checked: vec![root(1)],
                     tail: InitTail::Immediate,
-                    failure: InitFault::Generation(Fault {
-                        site: 0,
-                        raised: RaisedKind::Module,
+                    failure: InitFault::Generation(InitGeneration {
+                        fault: Fault {
+                            site: 0,
+                            raised: RaisedKind::Module,
+                        },
+                        stage: InitGenerationStage::Init,
                     }),
                 }))
             },

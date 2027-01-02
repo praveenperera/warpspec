@@ -3,10 +3,12 @@
 //! - [`SharedLayout`]: entries may be read, and nothing is removed meanwhile
 //! - [`PublishPermit`]: one entry may be staged, and nobody else publishes meanwhile
 //! - [`StagedEntry`]: that entry is written, unseen, and may be published
+//! - [`ArtifactLease`]: a complete runner entry stays in place while it runs, though the layout
+//!   is free for others to trim
 //! - [`Released`]: a writer gave up its hold, so the cache it wrote to may be trimmed
-//! - [`ExclusiveLayout`]: entries may be removed, except one [`is_leased`]
+//! - [`ExclusiveLayout`]: entries may be removed, except a leased one
 
-use super::entry::Encoded;
+use super::{entry::Encoded, runner::CompleteRunner};
 use color_eyre::eyre::{Result, eyre};
 use std::{
     io,
@@ -17,7 +19,8 @@ use warpspec_cachefile::{CacheDir, ExclusiveLock, Replace, SharedLock, StagedFil
 const LAYOUT: &str = "v1";
 const LAYOUT_LOCK: &str = "cache.lock";
 const PUBLISH_LOCK: &str = "publish.lock";
-/// The file in a runner's directory whose shared lock a release before 0.5.0 holds while it runs
+const TARGETS_LOCK: &str = "targets.lock";
+/// The file in an entry's own directory whose shared lock is the lease
 const LEASE: &str = ".warpspec-lease";
 
 /// A shared hold on the cache layout: no entry is removed until it is dropped
@@ -47,6 +50,11 @@ impl SharedLayout {
             _hold: CacheDir::under(&self.root, LAYOUT).lock_exclusive(PUBLISH_LOCK)?,
             layout: self,
         })
+    }
+
+    /// Waits for every other check that is creating a build directory, and keeps them waiting
+    pub(super) fn creating_target(&self) -> Result<ExclusiveLock> {
+        Ok(CacheDir::under(&self.root, LAYOUT).lock_exclusive(TARGETS_LOCK)?)
     }
 
     pub(super) fn release(self) -> Released {
@@ -89,6 +97,20 @@ impl<'l> PublishPermit<'l> {
             permit: self,
         })
     }
+
+    /// Takes the files of a runner entry, already written beside where they belong
+    pub(super) fn stage_runner(self, files: RunnerFiles) -> StagedEntry<'l> {
+        StagedEntry {
+            files: StagedFiles::Runner(files),
+            permit: self,
+        }
+    }
+}
+
+pub(super) struct RunnerFiles {
+    pub(super) exe: StagedFile,
+    /// Names the bytes of `exe`, so a runner without its stamp is never run
+    pub(super) stamp: StagedFile,
 }
 
 enum StagedFiles {
@@ -97,6 +119,7 @@ enum StagedFiles {
         image: StagedFile,
         meta: Option<StagedFile>,
     },
+    Runner(RunnerFiles),
 }
 
 /// A whole entry written but not yet visible to any reader, with the permit to publish it.
@@ -136,17 +159,46 @@ impl StagedEntry<'_> {
                     Some(Err(_)) | None => Published::ImageOnly,
                 })
             }
+            StagedFiles::Runner(RunnerFiles { exe, stamp }) => {
+                exe.publish(Replace::Any)?;
+                stamp.publish(Replace::Any)?;
+                Ok(Published::Whole)
+            }
         }
     }
 }
 
-/// Whether a release before 0.5.0 is running the runner in `entry`
-pub(super) fn is_leased(entry: &CacheDir) -> io::Result<bool> {
-    entry.is_locked(LEASE)
+/// A hold on one runner entry, kept while the runner runs. Eviction skips the entry until every
+/// lease on it is released or dropped
+pub(crate) struct ArtifactLease {
+    root: PathBuf,
+    _hold: SharedLock,
 }
 
-/// A cache this check wrote to and now holds nothing of, which is what a trim needs: it skips
-/// the whole cache while anyone holds the layout
+impl ArtifactLease {
+    /// `runner` borrows the layout hold it was found complete under, which keeps eviction from
+    /// removing it before the lease, and may be dropped after
+    pub(super) fn take(runner: &CompleteRunner<'_>) -> Result<Self> {
+        Ok(Self {
+            root: runner.layout().root.clone(),
+            _hold: runner.dir().lock_shared(LEASE)?,
+        })
+    }
+
+    /// Whether anyone leases `entry`
+    pub(super) fn is_held(entry: &CacheDir) -> io::Result<bool> {
+        entry.is_locked(LEASE)
+    }
+
+    pub(super) fn release(self) -> Released {
+        let Self { root, _hold } = self;
+        drop(_hold);
+        Released { root }
+    }
+}
+
+/// A cache this check wrote to and now holds nothing of, which is what a trim needs: it skips a
+/// leased entry, and the whole cache while anyone holds the layout
 #[must_use = "a cache that was written to is trimmed"]
 pub(super) struct Released {
     root: PathBuf,

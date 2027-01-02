@@ -1135,6 +1135,7 @@ dependencies = [
  "libloading",
  "serde_json",
  "sha2",
+ "warpspec-abi",
  "warpspec-cachefile",
  "warpspec-gpu",
  "warpspec-lir",
@@ -1186,6 +1187,7 @@ version = "0.5.0"
 dependencies = [
  "eyre",
  "serde_json",
+ "warpspec-abi",
 ]
 
 [[package]]

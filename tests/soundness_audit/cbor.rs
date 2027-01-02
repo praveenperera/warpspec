@@ -1,13 +1,17 @@
 //! CommunityModules CBOR decoding across CPU engines and storage modes
+use crate::evaluation_order::leaves_initial_open;
 use crate::gen_error_class::{
     Answer, Decline, EVERY_BACKEND, assert_verdict_declined, forced_run, transcript,
 };
-use crate::support::{Verdict, assert_verdict_past, check_all_modes, check_modes, write_spec};
+use crate::support::{
+    Verdict, assert_default_verdict, assert_run, assert_verdict, check_all_modes, check_modes,
+    write_spec,
+};
 use serde_json::Value;
 
 /// TLC rejects the first incomparable pair while checking the initial invariant, and names no
-/// state for an error its CBOR decoder raises. The compiled
-/// search has no proven operand order for the Java decoder, so asked for by name it declines
+/// state for an error its CBOR decoder raises. The compiled search has no proven operand order
+/// for the Java decoder, so asked for by name it declines, and the interpreter finds the error
 #[test]
 fn incomparable_elements_at_the_timsort_boundary() {
     let tla = "---- MODULE M ----
@@ -25,7 +29,7 @@ Inv == FromCBOR(<<217,1,2,152,32,0,1,245,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,1
         &[],
         Decline::JavaMethod("CBOR!FromCBOR"),
         Verdict::Error(75),
-        &Answer::new(75, (1, 1, 1)),
+        &Answer::new(75, (1, 1, 1)).raised_initially(),
     );
 
     // the decoder fills a complete array even past TLC's ValueVec growth limit
@@ -170,11 +174,6 @@ Inv == x # 0 \/ {comparison}
             r"[k \in {[a |-> 1, b |-> 2], <<1>>} |-> 0] = [i \in {1} |-> 0]",
             Verdict::Violated(12, "Inv"),
         ),
-        (
-            "reversed enumeration",
-            r"[k \in {<<1>>, [a |-> 1, b |-> 2]} |-> 0] = [i \in {1} |-> 0]",
-            Verdict::Error(75),
-        ),
         // these overrides put the record first, so their normalization must fail
         (
             "unsorted override",
@@ -205,6 +204,14 @@ Inv == x # 0 \/ {comparison}
     ] {
         assert_interpreted(case, &module(comparison), cfg, verdict);
     }
+    // the record compares itself with the tuple as TLC sorts the domain, which every engine knows
+    assert_verdict(
+        "reversed enumeration",
+        &module(r"[k \in {<<1>>, [a |-> 1, b |-> 2]} |-> 0] = [i \in {1} |-> 0]"),
+        cfg,
+        &[],
+        Verdict::Error(75),
+    );
     for (arg, status, prints) in [
         ("Bad @@ <<>>", 75, serde_json::json!([])),
         (
@@ -216,7 +223,7 @@ Inv == x # 0 \/ {comparison}
         let dir = tempfile::tempdir().unwrap();
         let tla = module(&format!(r"(PrintT({arg}) /\ FALSE)"));
         check_all_modes(dir.path(), "M", &tla, cfg, |at, code, v| {
-            if forced_run(at) {
+            if forced_run(at) && !leaves_initial_open(v) {
                 assert_no_answer(&format!("{arg} {at}"), code, v);
                 return;
             }
@@ -228,12 +235,18 @@ Inv == x # 0 \/ {comparison}
 
 /// Asserts checking module `M` gives `want` on the default cold check, and that a compiled
 /// search, which knows neither how the decoder orders its keys nor which key TLC's lookup asks
-/// first, stops with no part of an answer
+/// first, stops with no part of an answer, or gives `want` too where an initial state fails
 fn assert_interpreted(what: &str, tla: &str, cfg: &str, want: Verdict) {
-    assert_verdict_past(what, tla, cfg, &[], Verdict::Refused, want);
+    assert_default_verdict(what, tla, cfg, &[], want);
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
-            assert_no_answer(&format!("{what} on {at}"), code, &v);
+            let at = format!("{what} on {at}");
+            match want {
+                Verdict::Error(_) | Verdict::Violated(..) if leaves_initial_open(&v) => {
+                    assert_run(&at, code, &v, want);
+                }
+                _ => assert_no_answer(&at, code, &v),
+            }
         }
     }
 }

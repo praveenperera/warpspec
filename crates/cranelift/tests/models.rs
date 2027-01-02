@@ -282,8 +282,12 @@ fn violated_invariant_is_found() {
 fn pruned_state_checks_stop_the_search() {
     for (name, init_pruned) in [("trace_pruned", vec![]), ("trace_pruned_init", vec![1])] {
         let m = CompiledModel::compile(&model(name)).expect("compiles");
-        assert!(m.meta().pruned_checks && m.meta().pruned_lowered, "{name}");
-        assert_eq!(m.meta().init_pruned, init_pruned, "{name}");
+        let codes = m
+            .meta()
+            .checks
+            .pruned_codes()
+            .expect("lowered pruned checks");
+        assert_eq!(codes.init, init_pruned, "{name}");
         assert_eq!(bfs::search(&m).stop, Some(Stop::Pruned(1)), "{name}");
     }
     check_probe_rejection("trace_pruned");

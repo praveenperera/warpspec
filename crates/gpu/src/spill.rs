@@ -10,7 +10,8 @@ use std::fmt;
 
 use eyre::{Result, bail};
 use serde_json::Value;
-use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
+use warpspec_lir::admission::{Admitted, Compact};
+use warpspec_lir::meta::Stop;
 use warpspec_store::cset;
 use warpspec_store::spill::{
     self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, Shape,
@@ -466,14 +467,12 @@ impl std::error::Error for SpillStop {}
 /// Runs the spilling compact search (`--spill`) on `adapter` via `warpspec_store::spill::search`.
 pub fn run_spill<D: SpillDevice>(
     adapter: &mut SpillAdapter<D>,
-    meta: &ModelMeta,
+    admitted: Admitted<'_, Compact>,
     cfg: &Config,
     threads: usize,
     levels: bool,
 ) -> Result<SpillOutcome> {
-    crate::search_checks(meta).map_err(|e| eyre::eyre!("{e}"))?;
-    meta.refuse_under_view(ViewMode::Compact)
-        .map_err(|why| eyre::eyre!(why))?;
+    let meta = admitted.meta();
     adapter.claim_run(meta.symmetry, true)?;
     let threads = threads.max(1);
     let check = |err: u64, inv: u32| -> Result<()> {

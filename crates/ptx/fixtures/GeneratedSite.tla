@@ -2,9 +2,8 @@
 \* In TLC, each action's error occurs after generating its successor: from x = 0, A's y' is a
 \* heterogeneous lazy \cap that fails to fingerprint; from x = 1, CONSTRAINT Keep indexes <<1>>
 \* at 3; from x = 2, Keep accepts x' = 4 and ACTION_CONSTRAINT Act indexes <<1>> at 4.
-\* In compiled LIR/PTX, A lowers as Trap(MixedKinds) with NO_SITE for interpreter handoff, B
-\* (x = 1) fails CONSTRAINT Keep with GENERATED_SITE, and C (x = 2) fails ACTION_CONSTRAINT Act
-\* with GENERATED_SITE.
+\* In compiled LIR/PTX, each names GENERATED_SITE: A (x = 0) at the fingerprint, B (x = 1) in
+\* CONSTRAINT Keep and C (x = 2) in ACTION_CONSTRAINT Act.
 EXTENDS Integers
 VARIABLES x, y
 Init == x \in 0..2 /\ y = {}

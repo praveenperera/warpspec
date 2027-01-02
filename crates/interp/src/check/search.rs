@@ -83,7 +83,8 @@ pub(super) struct Search<'m, 'p, E> {
 pub(crate) enum SearchInput<T> {
     Full,
     Dfid(std::num::NonZeroU32),
-    /// Check Init in order, then stop at the boundary the selected backend cannot cross
+    /// Check Init as the run's own traversal does, whole first where it deepens iteratively,
+    /// then stop at the boundary the selected backend cannot cross
     InitialOnly,
     Compiled(T),
 }
@@ -127,7 +128,11 @@ impl TraceRequest {
                 Some(warpspec_abi::dfid::Traversal::new(n.get().into())),
                 false,
             ),
-            SearchInput::InitialOnly => (None, true),
+            SearchInput::InitialOnly => (
+                prog.dfid
+                    .map(|n| warpspec_abi::dfid::Traversal::new(n.get().into())),
+                true,
+            ),
             SearchInput::Compiled(claim) => {
                 let dispatch = claim.claim.dispatch();
                 let run = Run {
@@ -223,16 +228,12 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         perms,
     } = started;
     m.scope_predicate_closures(&props);
-    use warpspec_abi::check_order::{Reductions, TemporalGraph};
+    use warpspec_abi::check_order::TemporalGraph;
     let (live, unreduced) = match plan {
         None => (None, None),
         Some(p) => {
-            let reductions = Reductions {
-                view: prog.plan.view.is_some(),
-                permutes: !perms.is_empty(),
-            };
-            match TemporalGraph::select(reductions)
-                .map_err(|why| Stop::Unsupported(why.to_string()))?
+            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
+                .map_err(|why| Stop::Unsupported(why.into()))?
             {
                 TemporalGraph::Direct => (
                     Some(Recorder::new(p, prog.plan.view.is_some(), &exec)),
@@ -357,7 +358,9 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         });
     if let (Verdict::Passed, Some(g)) = (&verdict, &s.live) {
         let rp = ViewReplay::new(&s);
-        if let Some(found) = live::check_finished(m, g, Some(&rp), &s.exec).map_err(stop)? {
+        if let Some(found) =
+            live::check(m, g, Some(&rp), live::Recovery::Rerun(&s.exec)).map_err(stop)?
+        {
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);

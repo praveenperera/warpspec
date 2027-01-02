@@ -19,10 +19,7 @@ fn a_part_whose_size_overflows_is_tlcs_error_before_any_shortcut() {
         assert_every_run(
             module,
             &["--tlc-ints"],
-            &Expect {
-                tier0: Tlc::Evaluation,
-                ..Expect::everywhere(Tlc::TooLarge)
-            },
+            &Expect::everywhere(Tlc::Evaluation),
         );
         let args = ["--cpu-backend", crate::harness::AUTO_COLD, "--tlc-ints"].map(String::from);
         let (code, v) = check_fixture_env(module, &args, &[("WARPSPEC_TIER0_MAX_STATES", "0")]);

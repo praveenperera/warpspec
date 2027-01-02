@@ -2,8 +2,8 @@
 use super::policy::{FallbackDecision, Policy};
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CPU_REQUEST, CheckEffects, CpuOnly, ExecModel, Fallback, FallbackKind, MayInterpret, Path,
-    Prepared, Route, Run, Source, TraceWalks, TrapStage, cpu_plan, eligibility, report,
+    CPU_REQUEST, CheckEffects, CpuOnly, Engine, ExecModel, Fallback, FallbackKind, MayInterpret,
+    Path, Route, Run, Source, TraceWalks, TrapStage, eligibility, report,
 };
 use crate::cache::{WarmJit, WarmLookup};
 use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
@@ -125,6 +125,7 @@ fn execute(
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);
     };
+    let engine = policy.engine();
     let retry =
         |ready: ReadyRun<'_, LiveEffects>, fallback: Fallback, output: &mut report::Output| {
             output.record_fallback(fallback.kind);
@@ -167,13 +168,10 @@ fn execute(
             return retry(ready, Fallback::startup(&e), output);
         }
     };
-    let compilation = cpu_plan(opts);
-    let cache_key = crate::engine::input_key(cache, &ready, &input, opts);
-    let image_key = cache_key.as_ref().map(|key| key.key().clone());
-    let source = match cache_key
-        .as_ref()
-        .map_or(WarmLookup::Miss, |key| key.warm_jit(&input, opts))
-    {
+    let compilation = engine.compilation(opts);
+    let cache_key = engine.input_key(cache, &ready, &input, opts);
+    let image_key = engine.image(cache_key.as_ref());
+    let source = match engine.warm(cache_key.as_ref(), &input, opts) {
         // multi-action walks run `TraceWalk::Ordered`; upgrade a BFS-only cache entry once so
         // subsequent warm simulations load precompiled trace walks directly
         WarmLookup::Hit(warm)
@@ -230,7 +228,7 @@ fn execute(
             } = *warm;
             let ran =
                 super::prepare_cached_jit(&model, artifact, code, &request, &snap, compilation)
-                    .and_then(|prepared| prepared.run(&storage, cache, None, output));
+                    .and_then(|prepared| super::run(prepared, &storage, cache, None, output));
             (ExecModel::Cached(Box::new(model)), ran)
         }
         Source::Generated(package) => {
@@ -241,12 +239,23 @@ fn execute(
                 }
                 Some(_) | None => TraceWalks::OnDemand,
             };
-            let warm = keyed.as_ref().and_then(|keyed| match traces {
-                TraceWalks::InImage => keyed.cached_with_traced(),
-                TraceWalks::OnDemand => keyed.cached(),
-            });
-            let ran = Prepared::of(&package, &request, warm, keyed.as_ref(), traces, output)
-                .and_then(|prepared| prepared.run(&storage, cache, keyed.as_ref(), output));
+            let warm = match engine {
+                Engine::Jit => keyed.as_ref().and_then(|keyed| match traces {
+                    TraceWalks::InImage => keyed.cached_with_traced(),
+                    TraceWalks::OnDemand => keyed.cached(),
+                }),
+                Engine::Rustc => None,
+            };
+            let ran = super::prepare(
+                engine,
+                &package,
+                &request,
+                warm,
+                keyed.as_ref(),
+                traces,
+                output,
+            )
+            .and_then(|prepared| super::run(prepared, &storage, cache, keyed.as_ref(), output));
             drop(keyed);
             (ExecModel::Compiled(package), ran)
         }
@@ -255,6 +264,7 @@ fn execute(
         Ok(ran) => ran.exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
+        Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
     };
     if let Some(fault) = exit.walk_fault() {
         let names = match &exec_model {
@@ -298,7 +308,7 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(&stop.reason, exec_model.places(), output)?;
+        let reason = super::claim_decline(engine, &stop.reason, output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
@@ -314,19 +324,19 @@ fn execute(
         && let WalkEnd::Init(WalkInit::Check {
             failure:
                 InitialCheck::Invariant {
-                    which,
                     predicate: Predicate::EncodingOverflow { reason },
                     ..
                 },
             ..
         }) = &exit.end
     {
-        let stage = Some(TrapStage::Invariant);
-        let trap = reason.map(|trap| exec_model.places().trap(trap, stage));
-        let why = report::invariant_overflow(which.name.as_str(), trap.as_ref());
+        let why = "initial invariant outside the compiled encoding".into();
         return retry(
             ready,
-            Fallback::new(FallbackKind::encoding(*reason, stage), why),
+            Fallback::new(
+                FallbackKind::encoding(*reason, Some(TrapStage::Invariant)),
+                why,
+            ),
             output,
         );
     }

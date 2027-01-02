@@ -48,6 +48,18 @@ pub struct LetGroup {
     pub defs: Vec<LetDef>,
 }
 
+impl LetGroup {
+    /// The definition each slot of the LET's frame binds, in order, where `walked` tells
+    /// whether Init, Next or a temporal formula enters the LET as it is enumerated rather than
+    /// evaluated ([`LetDef::evaluated_as`])
+    pub fn bound(&self, walked: bool) -> impl Iterator<Item = &LetDef> {
+        self.defs.iter().map(move |d| match d.evaluated_as {
+            Some(of) if !walked => &self.defs[of as usize],
+            Some(_) | None => d,
+        })
+    }
+}
+
 /// One LET definition
 #[derive(Debug)]
 pub struct LetDef {
@@ -66,6 +78,19 @@ pub struct LetDef {
     pub recursive: bool,
     /// How the enclosing instance binds this definition
     pub instance: warpspec_syntax::lower::InstanceRole,
+    /// The definition of the group this one is a copy of, read as an ENABLED around its uses
+    /// primes variables apart, where the group's frame binds the original in its place when
+    /// the LET is evaluated. TLC keeps a definition without parameters in the context of a LET
+    /// it evaluates, and reads one of a LET it enumerates where it is used
+    pub evaluated_as: Option<u32>,
+}
+
+impl LetDef {
+    /// Whether the definition's name stands for its body wherever it is read: it takes no
+    /// parameters, does not reach itself and is the one definition its slot binds
+    pub fn names_one_expression(&self) -> bool {
+        self.params.is_empty() && !self.recursive && self.evaluated_as.is_none()
+    }
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument
@@ -124,8 +149,9 @@ pub enum Entry {
 pub struct Reference {
     /// Whether this reference crosses a `SubstInNode` boundary
     pub entry: Entry,
-    /// Leading arguments added by lowering (such as `$use` or instance parameters) that were not
-    /// written at the call site
+    /// Arguments that were not written at the call site: the leading ones added by lowering (such
+    /// as `$use` or instance parameters), and the trailing ones that repeat an operator argument
+    /// as an ENABLED reads it
     pub synthetic_args: u32,
 }
 
@@ -327,7 +353,51 @@ pub enum ExprKind {
     /// `A \cdot B`
     Compose(Box<Expr>, Box<Expr>),
     Enabled(Box<Expr>),
+    /// A WF or SF is read through [`Expr::fair`], which tells what its operands are
     Temporal(Temporal, Vec<Expr>),
+}
+
+/// The `v` and `A` of `WF_v(A)` or `SF_v(A)`, as one of its two parts reads them
+#[derive(Clone, Copy, Debug)]
+pub struct FairOperands<'e> {
+    pub sub: &'e Expr,
+    pub act: &'e Expr,
+}
+
+/// `WF_v(A)` or `SF_v(A)`
+#[derive(Clone, Copy, Debug)]
+pub struct Fair<'e> {
+    pub strong: bool,
+    /// As its `ENABLED <<A>>_v` reads them
+    pub enabled: FairOperands<'e>,
+    /// As a step `<<A>>_v` of the behavior does, outside that ENABLED
+    pub step: FairOperands<'e>,
+}
+
+impl Expr {
+    /// The WF or SF this is. Its operands are written once where both parts read them alike,
+    /// and again for the step where an ENABLED primes an instance's variables apart
+    pub fn fair(&self) -> Option<Fair<'_>> {
+        let ExprKind::Temporal(kind @ (Temporal::Wf | Temporal::Sf), xs) = &self.kind else {
+            return None;
+        };
+        let (enabled, step) = match xs.as_slice() {
+            [sub, act] => (FairOperands { sub, act }, FairOperands { sub, act }),
+            [sub, act, step_sub, step_act] => (
+                FairOperands { sub, act },
+                FairOperands {
+                    sub: step_sub,
+                    act: step_act,
+                },
+            ),
+            _ => return None,
+        };
+        Some(Fair {
+            strong: *kind == Temporal::Sf,
+            enabled,
+            step,
+        })
+    }
 }
 
 #[cfg(test)]

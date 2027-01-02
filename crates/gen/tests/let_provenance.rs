@@ -83,6 +83,8 @@ TypeOK == y \in {0, 1}",
     .compiles(End::Pass, (2, 3, 2));
 }
 
+/// TLC sorts `{f, m, <<1>>}` whatever `f` holds, as the domains differ in size, and builds `f`
+/// doing so. Only then does `f` refuse the extra argument, which the run cannot tell
 #[test]
 fn a_lazy_function_some_branch_normalizes_stops() {
     Case::new(
@@ -97,7 +99,7 @@ Inv == IF v = 0 THEN TRUE ELSE
   IN (\E n \in {f, m, <<1>>} : TRUE) /\ f[<<{}, 1, 2>>] = 0",
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n",
     )
-    .stops(End::Refused, None, Some(TrapReason::SetOrder));
+    .stops(End::Refused, None, Some(TrapReason::Unsupported));
 }
 
 /// TLC evaluates only the key applied, so the key that divides by zero is never reached

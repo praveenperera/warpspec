@@ -26,7 +26,7 @@ use warpspec_value::text::is_name;
 
 use super::mask;
 use super::rep::{Keys, Kind, Rep, index};
-use super::state::Field;
+use super::state::{Field, Length};
 use super::stop::{LR, bug, carry};
 use super::walk::{Lowering, u64v};
 use super::{ExecutableSlot, U32, words_ty};
@@ -108,7 +108,7 @@ fn constant(v: &CanonValue) -> Val {
         Node::Bool(b) => Val::Bool(b),
         Node::Str(_) => Val::Str(atom_text(v)),
         Node::Model(_) => Val::Model(atom_text(v)),
-        Node::Set(xs) => Val::Set(xs.iter().map(constant).collect()),
+        Node::Set(xs) | Node::Unsorted(xs) => Val::Set(xs.iter().map(constant).collect()),
         Node::Seq(xs) => Val::Seq(xs.iter().map(constant).collect()),
         Node::Rec([]) => Val::Seq(Vec::new()),
         Node::Rec(fs) if fs.iter().all(|(n, _)| is_name(n.as_str())) => Val::Rec(
@@ -293,14 +293,20 @@ impl Decoder<'_, '_> {
                             .collect(),
                         val,
                     },
-                    chunks: vec![pos(*present)?],
+                    chunks: present.iter().map(|l| pos(Some(*l))).collect::<LR<_>>()?,
                     vals,
                 })
             }
-            (Field::Seq { len, elems }, Rep::Seq(r, _)) => Ok(Lay::Sequence {
-                len: pos(*len)?,
-                elems: elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?,
-            }),
+            (Field::Seq { len, elems }, Rep::Seq(r, _)) => {
+                let elems = elems.iter().map(|x| self.field(x, r)).collect::<LR<_>>()?;
+                Ok(match len {
+                    Length::Stored(leaf) => Lay::Sequence {
+                        len: pos(Some(*leaf))?,
+                        elems,
+                    },
+                    Length::Fixed(_) => Lay::Map(Map::Seq(elems)),
+                })
+            }
             (Field::Sparse { count, elems }, Rep::Members(r, _)) => {
                 // the slots are sorted among themselves, and comparing two elements may compare
                 // the strings or model values any of them holds, however deep
@@ -353,22 +359,47 @@ fn atom_text(v: &CanonValue) -> String {
     }
 }
 
+/// Why a model has no decoders of its pruned states
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Withheld {
+    /// Rebuilding a pruned successor would do its effects again
+    Runtime,
+    /// A pruned state may hold a set TLC never built, whose bits say nothing
+    Unbuilt,
+}
+
+impl std::fmt::Display for Withheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Runtime => {
+                "a pruned successor of a model that calls the checker's runtime, which rebuilding \
+                 it would call again"
+            }
+            Self::Unbuilt => "a pruned state holding a set TLC has not built",
+        })
+    }
+}
+
 /// The decoders of the model's pruned states: `init` gives the values of each pruned initial
-/// state in `meta.init_pruned`'s order. A model calling the checker's runtime has none, as
-/// rebuilding its pruned successor would do its effects again
-pub fn pruned_trace(
+/// state in `PrunedCodes::init`'s order
+pub(super) fn pruned_trace(
     out: &mut ModuleBuilder,
     l: &Lowering<'_>,
     words: u64,
-    runtime: bool,
-    init: &[&[CanonValue]],
+    withheld: Option<Withheld>,
+    init: &[&[Option<CanonValue>]],
 ) -> LR<Result<PrunedTrace, String>> {
-    if runtime {
-        return Ok(Err(
-            "a pruned successor of a model that calls the checker's runtime, which rebuilding \
-             it would call again"
-                .into(),
-        ));
+    let init = init
+        .iter()
+        .map(|vals| vals.iter().map(Option::as_ref).collect());
+    let init: Option<Vec<Vec<&CanonValue>>> = init.collect();
+    let (init, why) = match (init, withheld) {
+        (Some(init), None) => (init, None),
+        (None, _) => (Vec::new(), Some(Withheld::Unbuilt)),
+        (Some(_), why) => (Vec::new(), why),
+    };
+    if let Some(why) = why {
+        return Ok(Err(why.to_string()));
     }
     let mut strings = Strings::default();
     for k in [Kind::Str, Kind::Model] {
@@ -453,7 +484,9 @@ fn field_names(r: &Rep, out: &mut Strings) -> LR<()> {
             out.add(n.clone())?;
             field_names(x, out)
         }),
-        Rep::Members(x, _) | Rep::Fun(_, x) | Rep::Seq(x, _) => field_names(x, out),
+        Rep::Members(x, _) | Rep::Fun(_, x) | Rep::Graph(_, x, _) | Rep::Seq(x, _) => {
+            field_names(x, out)
+        }
     }
 }
 
@@ -462,7 +495,9 @@ fn constant_names(v: &CanonValue, out: &mut Strings) -> LR<()> {
     match v.node() {
         Node::Bool(_) | Node::Int(_) => Ok(()),
         Node::Str(_) | Node::Model(_) => out.add(atom_text(v)),
-        Node::Set(xs) | Node::Seq(xs) => xs.iter().try_for_each(|x| constant_names(x, out)),
+        Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+            xs.iter().try_for_each(|x| constant_names(x, out))
+        }
         Node::Rec(fs) => fs.iter().try_for_each(|(n, x)| {
             out.add(n.as_str().to_owned())?;
             constant_names(x, out)
@@ -713,6 +748,8 @@ impl Visit<'_> {
                 Self::close(b)
             }
             Rep::Fun(k, r) => self.function(b, x, *k, r),
+            // a state keeps a place for each key, so only a computed function is listed
+            Rep::Graph(..) => bug("a listed function in a state"),
         }
     }
 
@@ -722,7 +759,8 @@ impl Visit<'_> {
     fn function(&self, b: &mut BlockBuilder<'_, '_>, x: StagedVal, k: Keys, r: &Rep) -> LR<()> {
         let u = self.l.u;
         let keys = u.keys(k);
-        let mask = b.let_val("keys", x.clone().field(0)?)?;
+        let present = u.present(k);
+        let held = b.share("keys", x.clone().field(0)?)?;
         let range = b.let_val("range", x.field(1)?)?;
         let elem = |j: usize| -> LR<StagedVal> { Ok(range.get().index(u64v(j as u64))?) };
         // the universe positions of 1, 2, ... while each is in the universe
@@ -733,16 +771,19 @@ impl Visit<'_> {
             Keys::Scalar(Kind::Bool | Kind::Str | Kind::Model | Kind::Symbol)
             | Keys::Compound(_) => Vec::new(),
         };
-        let mut seq = mask.get().eq(u64v(0))?;
-        let mut prefix = 0u64;
-        for &g in &ones {
-            prefix |= 1 << g;
-            seq = seq.or(mask.get().eq(u64v(prefix))?)?;
+        // the keys are `1..n` for some `n` where each of them is followed by no gap and no other
+        // key is present
+        let mut seq = present.within(&held, ones.iter().copied())?;
+        for pair in ones.windows(2) {
+            let (before, after) = (u64v(pair[0] as u64), u64v(pair[1] as u64));
+            let gap = (present.has(held.clone(), &before)?.logical_not()?)
+                .and(present.has(held.clone(), &after)?)?;
+            seq = b.share("sequence", seq.and(gap.logical_not()?)?)?;
         }
         let as_seq = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
             Self::open(b, warpspec_abi::KIND_SEQ)?;
             for &g in &ones {
-                let on = Self::bit(&mask.get(), g)?;
+                let on = present.has(held.clone(), &u64v(g as u64))?;
                 let v = elem(g)?;
                 carry(|held| b.if_then(on, |b| held.hold(self.rep(b, v, r))))?;
             }
@@ -758,7 +799,7 @@ impl Visit<'_> {
                 },
             )?;
             for (j, key) in keys.iter().enumerate() {
-                let on = Self::bit(&mask.get(), j)?;
+                let on = present.has(held.clone(), &u64v(j as u64))?;
                 let v = elem(j)?;
                 carry(|held| {
                     b.if_then(on, |b| {
@@ -775,21 +816,17 @@ impl Visit<'_> {
             Self::close(b)
         };
         let named = k == Keys::Scalar(Kind::Str);
-        let non_name_mask: u64 = if named {
-            keys.iter()
-                .enumerate()
-                .filter(|(_, key)| !is_name(&atom_text(key)))
-                .fold(0u64, |acc, (j, _)| acc | (1u64 << j))
-        } else {
-            0
-        };
+        let names: Vec<usize> = (keys.iter().enumerate())
+            .filter(|(_, key)| named && is_name(&atom_text(key)))
+            .map(|(j, _)| j)
+            .collect();
         let as_keyed = |b: &mut BlockBuilder<'_, '_>| -> LR<()> {
             if !named {
                 emit_keyed(b, false)
-            } else if non_name_mask == 0 {
+            } else if names.len() == keys.len() {
                 emit_keyed(b, true)
             } else {
-                let all_names = mask.get().bit_and(u64v(non_name_mask))?.eq(u64v(0))?;
+                let all_names = present.within(&held, names.iter().copied())?;
                 carry(|held| {
                     b.if_else(
                         all_names,

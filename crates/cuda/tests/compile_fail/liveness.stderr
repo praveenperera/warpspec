@@ -1,0 +1,49 @@
+error[E0308]: mismatched types
+ --> tests/compile_fail/liveness.rs:4:22
+  |
+4 |     let _ = run(dev, kernels.model().meta(), opts);
+  |             ---      ^^^^^^^^^^^^^^^^^^^^^^ expected `Admitted<'_, Live>`, found `&ModelMeta`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `warpspec_lir::admission::Admitted<'_, warpspec_lir::admission::Live>`
+          found reference `&ModelMeta`
+note: function defined here
+ --> src/live.rs
+  |
+  | pub fn run<D: Device>(dev: &D, admitted: Admitted<'_, Live>, opts: &Options) -> R<Outcome> {
+  |        ^^^
+
+error[E0308]: mismatched types
+ --> tests/compile_fail/liveness.rs:5:22
+  |
+5 |     let _ = run_cuda(kernels, opts);
+  |             -------- ^^^^^^^ expected `Admitted<'_, Live, LiveKernels>`, found `&LiveKernels`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `warpspec_lir::admission::Admitted<'_, warpspec_lir::admission::Live, LiveKernels>`
+          found reference `&LiveKernels`
+note: function defined here
+ --> src/live.rs
+  |
+  | pub fn run_cuda(admitted: Admitted<'_, Live, LiveKernels>, opts: &Options) -> R<Outcome> {
+  |        ^^^^^^^^
+
+error[E0308]: mismatched types
+ --> tests/compile_fail/liveness.rs:6:24
+  |
+6 |     let _ = Cuda::open(kernels, 0);
+  |             ---------- ^^^^^^^ expected `Admitted<'_, Live, LiveKernels>`, found `&LiveKernels`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `warpspec_lir::admission::Admitted<'_, warpspec_lir::admission::Live, LiveKernels>`
+          found reference `&LiveKernels`
+note: associated function defined here
+ --> src/live.rs
+  |
+  | impl<'k> Cuda<'k> {
+  |     /// Opens CUDA device `device` and loads the admitted module, every kernel of its checks
+  |     pub fn open(admitted: Admitted<'k, Live, LiveKernels>, device: usize) -> R<Self> {
+  |            ^^^^

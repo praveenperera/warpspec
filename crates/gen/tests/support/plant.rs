@@ -31,7 +31,7 @@ pub fn plant(
     }
     assert_eq!(changed, count, "the nodes the fault changes");
     let verified = |m: Module| verify(m).expect("a planted module is well typed");
-    let optimized = optimize_lowered(&m);
+    let optimized = optimize_lowered(m.clone());
     [verified(m), verified(optimized)]
 }
 

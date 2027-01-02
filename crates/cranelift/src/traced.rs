@@ -16,7 +16,7 @@ use warpspec_lir::traced::{Event, Outcome, TRACE_FAULT_FN, TraceWalk};
 use warpspec_lir::{VerifiedModule, opt};
 
 use crate::Error;
-use crate::image::{Code, Export, Image, Reader};
+use crate::image::{Code, Image, Reader};
 
 type WalkFn = unsafe extern "C" fn(*const u64, *mut TraceSink) -> u32;
 type FaultFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
@@ -30,7 +30,7 @@ pub enum FirstFailure {
     /// The build left the state encoding or raised an error: the `FAULT_*` code the model's
     /// `fault` gives (encoding limit for a model without it), the overflow site its failed check left,
     /// and the cursor its slot started from (empty for a slot without one), from which the
-    /// model's `pruned_var` decodes the successor a `FAULT_PRUNING` check stopped on
+    /// model's `pruned_var` decodes the successor a `FAULT_ON_SUCCESSOR` check stopped on
     Overflow {
         slot: u32,
         fault: FaultKind,
@@ -235,8 +235,10 @@ impl TracedImage {
                 "the model has no slot functions for a trace walk to call",
             )
         })?;
-        let module_digest = warpspec_lir::wire::module_digest(m.module())
-            .map_err(|reason| Error::new("module", reason))?;
+        let module_digest = m
+            .digest()
+            .map_err(|reason| Error::new("module", reason))?
+            .to_owned();
         let shape = TracedShape {
             words: shape.words,
             famw: shape.famw,
@@ -244,8 +246,8 @@ impl TracedImage {
             pruned: shape.pruned,
         };
         let with = opt::optimize(m);
-        let [full, builds, ordered] = TraceWalk::ALL.map(|walk| Export::plain(walk.name()));
-        let exports = [full, builds, ordered, Export::plain(TRACE_FAULT_FN)];
+        let [full, builds, ordered] = TraceWalk::ALL.map(|walk| walk.name());
+        let exports = [full, builds, ordered, TRACE_FAULT_FN];
         let image = Image::compile(&with, &exports, runtime)?;
         Ok(TracedImage {
             image,
@@ -454,7 +456,7 @@ impl TracedModel {
     }
 
     /// As [`Self::first_failure`], skipping any build whose `fault` code carries a bit in
-    /// `skip_fault_mask` (such as `FAULT_PRUNING`, for checks TLC does not run when
+    /// `skip_fault_mask` (such as `FAULT_ON_SUCCESSOR`, for checks TLC does not run when
     /// rebuilding a trace's last step)
     pub fn first_failure_skipping(
         &self,
@@ -465,7 +467,7 @@ impl TracedModel {
         // only a pruned code asked for runs `pruned`
         let which = match pruned_code {
             Some(_) if self.shape.pruned => TraceWalk::Full,
-            _ => TraceWalk::Builds,
+            Some(_) | None => TraceWalk::Builds,
         };
         let mut found = None;
         self.walk(which, s, &mut |ev| {

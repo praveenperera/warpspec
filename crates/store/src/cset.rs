@@ -21,25 +21,18 @@
 //! probe chain: an entry is placed past a bucket only when that bucket was full, and counts
 //! never fall.
 
-/// Words in a bucket
-pub const WORDS: usize = 8;
-/// Furthest an entry may land past its home bucket
-pub const MAX_D: u64 = 7;
+use warpspec_abi::kernel::{
+    CSET_ENTRY_BITS as ENTRY_BITS, CSET_MIX_1 as MIX_1, CSET_MIX_2 as MIX_2,
+    CSET_PER_WORD as PER_WORD,
+};
+pub use warpspec_abi::kernel::{
+    CSET_COUNT_SHIFT as COUNT_SHIFT, CSET_MAX_D as MAX_D, CSET_WIDE_BITS as WIDE_BITS,
+    CSET_WIDE_NB as WIDE_NB, CSET_WORDS as WORDS,
+};
+
 /// Fewest buckets: below 16 an entry would need more than 64 bits, and `step` assumes
 /// MAX_D < nb
 pub const MIN_NB: u64 = 16;
-/// Bit where the count byte starts in word 7
-pub const COUNT_SHIFT: u32 = 56;
-
-/// Entry width of the layout every table of at least `WIDE_NB` buckets uses
-pub const WIDE_BITS: u32 = 40;
-/// Smallest bucket count with the 40-bit layout; its 36-bit remainder field is at least the
-/// 64 - k bits exactness needs
-pub const WIDE_NB: u64 = 1 << 28;
-/// Bits below the count byte, where entries go
-const ENTRY_BITS: u32 = 7 * 64 + COUNT_SHIFT;
-/// Most entries that start in one word: every layout's entries are at least WIDE_BITS wide
-const PER_WORD: u32 = 64_u32.div_ceil(WIDE_BITS);
 
 /// Sizes derived from the bucket count
 #[derive(Clone, Copy, Debug)]
@@ -278,9 +271,9 @@ fn mask(bits: u32) -> u64 {
 #[inline(always)]
 fn mix(mut x: u64) -> u64 {
     x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x = x.wrapping_mul(MIX_1);
     x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x = x.wrapping_mul(MIX_2);
     x ^ (x >> 33)
 }
 

@@ -2,23 +2,24 @@
 
 The canonical value core: immutable TLA+ values in their one normalized form, TLC's order
 and equality where they are proven to be TLC's, printing, and TLC's operators. It has no
-dependencies, so the search drivers link this crate and nothing else of warpspec's values. `warpspec-intern` builds its arena on it; the TLC
+dependencies, so every runner a check compiles embeds this crate's own sources and manifest,
+and nothing else of warpspec's values. `warpspec-intern` builds its arena on it; the TLC
 object model (`warpspec-tlc-value`) builds on it too and reaches it through
 `Value::to_canon`.
 
 - A value proves its representation valid. Compound values are built only from checked
   collections (`CheckedSet`, `CheckedSeq`, `CheckedFields`, `CheckedGraph`), whose members or
-  keys are strictly ordered, unique and of one sort across the whole collection. A store's
+  keys are strictly ordered and unique. A set TLC fails to sort is a value too
+  (`Node::Unsorted`), since TLC raises nothing for a set it never sorts. A store's
   constructors for compound values take a `Sealed` token that only the core makes.
-- A comparison proves its operands comparable. `cmp` and `eq` take a `ComparablePair`, made
-  only where the operands' sorts join; there they agree with TLC's `compareTo` and `equals`
-  whichever operand is the receiver. A pair of kinds TLC never compares, a Boolean, integer
-  or string against a value of another kind, is TLC's error whichever is the receiver
-  (`OpFault::KindClash`, from `Sorts::clash`); so is a probe of such a kind into a set or a
-  function's keys. Any other pair is declined (`Decline`), never reported as TLC's error.
-  Sequences, records and other functions keep apart in their sorts and meet only at the
-  empty function, so a set holding a tuple and a function on other keys is declined even
-  where TLC sorts it, and so is a set of two kinds, which TLC may search in insertion order.
+- One function compares. `compare(store, receiver, arg)` walks two values as TLC's `equals`
+  and `compareTo` do and returns `Compared`: `Less`, `Equal`, `Greater`, `Fails` (TLC's error)
+  or `Unfixed`, where the answer depends on the Java class TLC holds a value in. Only `Unfixed`
+  lets a caller decline (`Decline`). Where the sorts of the two values join, the answer is the
+  same whichever is the receiver.
+- A set sorts only where its members compare. Two neighbours that never compare fail every
+  sort. Where only a pair further apart fails, or a pair fails for one receiver, the order the
+  members were written in decides, and the operator declines.
 - `EXCEPT` declines a key wherever the classes TLC may hold the function in part on it: an
   untyped model value on a sequence or record, and any non-integer key on
   `<<>>`. TLC fails there on a

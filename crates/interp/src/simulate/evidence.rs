@@ -139,7 +139,9 @@ impl Evidence {
                         predicate: Predicate::Violated {},
                         ..
                     }) if !successors.is_empty() => Claimed::Invariant(which.clone()),
-                    _ => return Err(invalid()),
+                    ExpansionFault::SuccessorUnassigned { .. }
+                    | ExpansionFault::Fingerprint { .. }
+                    | ExpansionFault::Check(_) => return Err(invalid()),
                 };
                 (
                     &path.initial,

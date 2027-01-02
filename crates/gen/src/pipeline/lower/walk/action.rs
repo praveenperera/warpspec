@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use warpspec_abi::{BuildOutcome, TrapReason};
+use warpspec_abi::{BuildOutcome, FaultCause, FaultKind, FaultStage};
 use warpspec_lir::build::abi::saturating_add_u32;
 use warpspec_lir::build::{
     BlockBuilder, BuildResult, StagedLocal, StagedVal, TypedLocal, TypedVal,
@@ -13,16 +13,19 @@ use warpspec_sema::hir::VarId;
 use warpspec_value::canon::CanonValue;
 
 use super::super::edge::Side;
-use super::super::parts::Part;
+use super::super::parts::{Part, Place};
 use super::super::rep::Rep;
-use super::super::state::Field;
+use super::super::state::Entry;
 use super::super::stop::{LR, bug, carry};
 use super::super::symmetry;
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
-use super::{At, Ctx, Ending, Lowering, Making, Room, u64v};
+use super::{Course, Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
-use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
+use crate::pipeline::core_ir::{
+    Action, CoreExpr, CoreVal, Def, Generated, Judge, Late, MANY, Stmt, TempId,
+};
+use crate::pipeline::schema::ROW_SITE;
 use crate::pipeline::types::Sort;
 
 /// A slot has exactly one consumer. Measurement always has a meter,
@@ -174,9 +177,81 @@ pub(super) type Then<'k, 'm> =
 impl<'m> Ctx<'m> {
     /// Lowers the action region `a`
     pub fn action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
+        let Role::Slot(Delivery::Build(cursor)) = &self.role else {
+            return self.whole_action(b, a);
+        };
+        if !self.interns_successor(a) {
+            return self.whole_action(b, a);
+        }
+        // a build walks from the start of its row, and only the successor it is for is kept
+        let (at, want) = (cursor.at.clone(), cursor.want.get());
+        let passed = at.get().lt(want)?;
+        let (past, mut here) = (self.clone(), self.clone());
+        carry(|k| {
+            b.if_else(
+                passed,
+                |b| {
+                    k.hold(past.charge(b, true, TypedVal::lit(1u64)))?;
+                    b.assign_local(&at, at.get().wrapping_add(u64v(1))?)
+                },
+                |b| k.hold(here.whole_action(b, a)),
+            )
+        })
+    }
+
+    /// Whether `a` does nothing but make one successor whose values are interned. No step of it
+    /// is one TLC can fail at: only the encoding or the arena can stop there
+    fn interns_successor(&self, a: &Action) -> bool {
+        let mut interned = false;
+        let mut rest = a;
+        while let Action::Do(stmts, next) = rest {
+            for s in stmts {
+                let Stmt::Let {
+                    def: Def::Expr(expr),
+                    ..
+                } = s
+                else {
+                    return false;
+                };
+                match expr {
+                    CoreExpr::Convert { .. } => interned = true,
+                    CoreExpr::Val(_)
+                    | CoreExpr::ReadVar(_)
+                    | CoreExpr::MakeSeq(_)
+                    | CoreExpr::MakeRecord(_) => {}
+                    CoreExpr::ReadPrime(_)
+                    | CoreExpr::Unary(..)
+                    | CoreExpr::Binary(..)
+                    | CoreExpr::Select { .. }
+                    | CoreExpr::Set(_)
+                    | CoreExpr::First(_)
+                    | CoreExpr::Except { .. }
+                    | CoreExpr::Put { .. }
+                    | CoreExpr::Insert { .. }
+                    | CoreExpr::Arena { .. } => return false,
+                }
+            }
+            rest = next;
+        }
+        let Action::Generate(Generated::Complete {
+            state,
+            judge: Judge::Keep(late),
+        }) = rest
+        else {
+            return false;
+        };
+        late.is_empty()
+            && (interned
+                || (state.iter().zip(self.l.var_reps)).any(|(v, rep)| {
+                    *rep == Rep::Handle
+                        && matches!(v, Some(CoreVal::Dynamic(_, sort)) if *sort != Sort::Dynamic)
+                }))
+    }
+
+    fn whole_action(&mut self, b: &mut BlockBuilder<'_, '_>, a: &Action) -> LR<()> {
         match a {
             Action::Disabled => Ok(()),
-            Action::Raise(site) => self.fail(b, At::Check(*site)),
+            Action::Raise(site) => self.fail(b, Some(*site)),
             Action::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.action(b, rest)
@@ -221,8 +296,8 @@ impl<'m> Ctx<'m> {
                     None
                 };
                 match self.tagged_domain(b, plan, guard)? {
-                    Some(domain) => self.nest(b, &[domain], None, &step),
-                    None => self.plan(b, &plan.bounds, None, &step),
+                    Some(domain) => self.nest(b, &[domain], Course::Whole, &step),
+                    None => self.plan(b, &plan.bounds, Course::Whole, &step),
                 }
             }
             Action::Found => match &self.found {
@@ -245,10 +320,10 @@ impl<'m> Ctx<'m> {
                 // An incomplete successor counts as generated. Its site tells the host
                 // that this encoding fault is TLC's unassigned-variable error.
                 self.count_generated(b)?;
-                self.fail_incomplete(b)
+                self.fail_at(b, FaultKind::EncodingLimit, warpspec_abi::INCOMPLETE_SITE)
             }
             Action::Generate(Generated::Complete { state, judge }) => {
-                self.complete(b, state)?;
+                self.complete(b, state.iter().map(Option::as_ref))?;
                 self.judge(b, judge)
             }
         }
@@ -268,55 +343,68 @@ impl<'m> Ctx<'m> {
     }
 
     /// Stores the complete successor `state` in `t`, each value checked to fit its layout, and
-    /// counts it as generated
-    pub(super) fn complete(&mut self, b: &mut BlockBuilder<'_, '_>, state: &[CoreVal]) -> LR<()> {
-        let t = self.delivery()?.1;
+    /// counts it as generated. A variable left unbuilt has the bits of the current state, which
+    /// no check of the successor reads before its judge replaces them
+    pub(super) fn complete<'v>(
+        &mut self,
+        b: &mut BlockBuilder<'_, '_>,
+        state: impl ExactSizeIterator<Item = Option<&'v CoreVal>> + Clone,
+    ) -> LR<()> {
         if state.len() != self.l.fields.len() {
             return bug("a successor of another number of variables than the layout's");
         }
-        for (i, ((v, field), rep)) in state
-            .iter()
-            .zip(self.l.fields)
-            .zip(self.l.var_reps)
-            .enumerate()
-        {
-            let var = VarId::from_index(i);
-            match v {
-                CoreVal::Dynamic(id, _) if self.updated(b, t, *id, i)? => continue,
-                CoreVal::Static(c) => {
-                    if let Some(words) = self.l.vars().packed(var, c) {
-                        for w in words {
-                            w.store(b, t, self.l.words)?;
-                        }
-                        continue;
-                    }
-                }
-                CoreVal::Dynamic(..) => {}
-            }
-            self.assign(b, t, (var, None), (field, rep), v)?;
+        // every store below replaces only the bits of its part, so one copy of the whole state
+        // settles each variable that stays as it was
+        if self.l.parts.keeps_any(state.clone()) {
+            b.assign_local(self.delivery()?.1, self.state()?.get())?;
         }
-        self.count_generated(b)?;
-        self.generated = true;
-        Ok(())
+        for (i, v) in state.enumerate() {
+            if let Some(v) = v {
+                self.store_var(b, VarId::from_index(i), v)?;
+            }
+        }
+        self.count_generated(b)
     }
 
-    /// Checks that `v` fits the part `at` of the successor `t` and stores it there
+    fn build_late(&self, b: &mut BlockBuilder<'_, '_>, late: &Late) -> LR<()> {
+        late.iter()
+            .try_for_each(|(var, v)| self.store_var(b, *var, v))
+    }
+
+    /// Stores `v` as variable `var` of the successor, checked to fit its layout
+    fn store_var(&self, b: &mut BlockBuilder<'_, '_>, var: VarId, v: &CoreVal) -> LR<()> {
+        let t = self.delivery()?.1;
+        let i = var.index();
+        let place = Place::from(var);
+        if let CoreVal::Dynamic(id, _) = v
+            && self.updated(b, t, *id, &place)?
+        {
+            return Ok(());
+        }
+        let part = Entry::always(&self.l.fields[i], &self.l.var_reps[i]);
+        self.assign(b, t, &place, &part, v)
+    }
+
+    /// Checks that `v` fits the part at `place` of the successor `t` and stores it there. A
+    /// constant that fits is written as the bits it packs to
     pub(super) fn assign(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
-        at: (VarId, Option<&CanonValue>),
-        part: (&Field, &Rep),
+        place: &Place,
+        part: &Entry<'_>,
         v: &CoreVal,
     ) -> LR<()> {
-        self.making(self.l.made.stored(at.0, v), || {
-            let val = self.operand_in(b, v, part.1)?;
-            let x = b.let_val(&format!("x{}", at.0.index()), val)?;
-            let misfit = |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| {
-                carry(|k| b.guard(fits, |b| k.hold(self.unfit(b, &x.get(), part))))
-            };
-            (self.l.codecs).store(b, (t, &x), at, part, self.u(), &misfit)
-        })
+        if let CoreVal::Static(c) = v
+            && let Some(words) = self.l.vars().packed(place, c)
+        {
+            return Ok(words.iter().try_for_each(|w| w.store(b, t, self.l.words))?);
+        }
+        let val = self.operand_in(b, v, part.rep)?;
+        let x = b.let_val(&format!("x{}", place.var().index()), val)?;
+        let misfit =
+            |b: &mut BlockBuilder<'_, '_>, fits: StagedVal| self.guard_store(b, fits, place.var());
+        (self.l.codecs).store(b, (t, &x), place, part, self.u(), &misfit)
     }
 
     /// Visit just the selected packed slot. An absent key selects none; the Core check
@@ -339,71 +427,57 @@ impl<'m> Ctx<'m> {
         Ok(())
     }
 
-    /// Writes variable `i` of the successor `t` where the temporary `v` is that variable as it
-    /// was, whose bits need no check, or with some entries replaced, which alone are checked
+    /// Writes what changed of the part at `at` in the successor `t`, a copy of the state, where
+    /// the temporary `v` is that part as it was, whose bits need no check, or with some entries
+    /// replaced, which alone are checked
     pub(super) fn updated(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         t: &StagedLocal,
         v: TempId,
-        i: usize,
+        at: &Place,
     ) -> LR<bool> {
         match self.l.parts.def(v) {
             Some(Part::Read {
-                var,
+                place,
                 side: Side::Current,
-            }) if var.index() == i => {
-                self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
-                Ok(true)
-            }
+            }) if place == at => Ok(true),
             Some(Part::Update {
-                var,
+                place,
                 base,
                 key,
                 value,
-            }) if var.index() == i => {
-                if let Some((keys, _)) = self.l.vars().fixed(*var, key) {
+            }) if place == at => {
+                let replace = |b: &mut BlockBuilder<'_, '_>, key: &CanonValue| {
+                    let place = at.at(key);
+                    let Some(entry) = self.l.vars().entry(&place) else {
+                        return bug("an update of an entry its variable does not pack");
+                    };
+                    self.replace(b, t, v, &place, &entry, value)
+                };
+                match key {
+                    CoreVal::Static(key) => {
+                        if !self.updated(b, t, *base, at)? {
+                            return bug("an update of another part");
+                        }
+                        let held = match self.l.vars().entry(&at.at(key)) {
+                            Some(entry) => entry.held(&t.get())?,
+                            None => None,
+                        };
+                        match held {
+                            // a key outside the domain leaves the function as it is
+                            Some(held) => carry(|k| b.if_then(held, |b| k.hold(replace(b, key))))?,
+                            None => replace(b, key)?,
+                        }
+                    }
                     // every preceding update in this chain replaced this same entry. Its
                     // RHS ran at the original statement, but only the final value must fit
-                    self.l.fields[i].copy(b, &t.place(), &self.state()?.get())?;
-                    self.selected(b, key, keys, |b, k| {
-                        let Some(entry) = self.l.vars().entry(*var, k) else {
-                            return bug("missing fixed entry");
+                    CoreVal::Dynamic(..) => {
+                        let Some((keys, _)) = self.l.vars().fixed(at, key) else {
+                            return bug("a dynamic update without its fixed domain");
                         };
-                        if let CoreVal::Dynamic(id, _) = value
-                            && let Some(col) = self.l.parts.column(*id)
-                        {
-                            let Some(cell) = entry.field.entry(entry.rep, col) else {
-                                return bug("missing fixed column");
-                            };
-                            let x = self.operand_in(b, value, cell.rep)?;
-                            let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
-                            self.making(self.l.made.stored(*var, value), || {
-                                let part = (cell.field, cell.rep);
-                                carry(|held| b.guard(fits, |b| held.hold(self.unfit(b, &x, part))))
-                            })?;
-                            return cell.field.store(b, &t.place(), x, cell.rep, self.u());
-                        }
-                        self.assign(b, t, (*var, Some(k)), (entry.field, entry.rep), value)
-                    })?;
-                    return Ok(true);
-                }
-                let CoreVal::Static(key) = key else {
-                    return bug("a dynamic update without its fixed domain");
-                };
-                let Some(entry) = self.l.vars().entry(*var, key) else {
-                    return bug("an update of an entry its variable does not pack");
-                };
-                if !self.updated(b, t, *base, i)? {
-                    return bug("an update of another variable");
-                }
-                let assign = |b: &mut BlockBuilder<'_, '_>| {
-                    self.assign(b, t, (*var, Some(key)), (entry.field, entry.rep), value)
-                };
-                match entry.held(&t.get())? {
-                    // a key outside the domain leaves the function as it is
-                    Some(held) => carry(|k| b.if_then(held, |b| k.hold(assign(b))))?,
-                    None => assign(b)?,
+                        self.selected(b, key, keys, replace)?;
+                    }
                 }
                 Ok(true)
             }
@@ -411,13 +485,54 @@ impl<'m> Ctx<'m> {
         }
     }
 
+    /// Writes `value` over the entry at `place` that the update `v` replaces
+    fn replace(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        t: &StagedLocal,
+        v: TempId,
+        place: &Place,
+        entry: &Entry<'_>,
+        value: &CoreVal,
+    ) -> LR<()> {
+        if let Some((within, x)) = self.l.parts.replaced_within(v) {
+            return match within == *place && self.updated(b, t, x, place)? {
+                true => Ok(()),
+                false => bug("an update of another entry"),
+            };
+        }
+        if let CoreVal::Dynamic(id, _) = value
+            && let Some(col) = self.l.parts.column(*id)
+        {
+            let Some(cell) = entry.field.entry(entry.rep, col) else {
+                return bug("missing fixed column");
+            };
+            let x = self.operand_in(b, value, cell.rep)?;
+            let fits = cell.field.fits(b, &x, cell.rep, self.u())?;
+            self.guard_store(b, fits, place.var())?;
+            return cell.field.store(b, &t.place(), x, cell.rep, self.u());
+        }
+        self.assign(b, t, place, entry, value)
+    }
+
     /// The constraints on a generated successor
     pub(super) fn judge(&mut self, b: &mut BlockBuilder<'_, '_>, j: &Judge) -> LR<()> {
         match j {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
-            Judge::Keep => self.emission(b, BuildOutcome::Built),
-            Judge::Prune => self.emission(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, At::Check(*site)),
+            Judge::Fingerprint(build) => {
+                let mut cx = self.clone();
+                cx.stage = FaultStage::Fingerprint;
+                cx.judge(b, build)
+            }
+            Judge::Keep(late) => {
+                self.build_late(b, late)?;
+                self.emission(b, BuildOutcome::Built)
+            }
+            Judge::Prune(late) => {
+                self.build_late(b, late)?;
+                self.emission(b, BuildOutcome::Constrained)
+            }
+            Judge::Raise(site) => self.fail(b, Some(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.judge(b, rest)
@@ -428,6 +543,17 @@ impl<'m> Ctx<'m> {
                 carry(|k| b.if_else(c, |b| k.hold(x.judge(b, then)), |b| k.hold(y.judge(b, els))))
             }
         }
+    }
+
+    pub(in crate::pipeline::lower) fn batch_stop(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
+        if let Delivery::Measure(meter) = self.delivery()?.0 {
+            return Ok(b.ret(meter.measured(Measurement::Full))?);
+        }
+        let kind = FaultKind::new(
+            FaultCause::Trap(warpspec_abi::TrapReason::Capacity),
+            FaultStage::Next,
+        );
+        self.fail_at(b, kind, ROW_SITE)
     }
 
     pub(super) fn charge(
@@ -522,11 +648,9 @@ impl<'m> Ctx<'m> {
         let Some(ok) = symmetry::judged(b, mode, t)? else {
             return Ok(());
         };
-        carry(|k| {
-            b.guard(ok, |b| {
-                k.hold(self.unsited_trap(b, TrapReason::CoupledSymmetry))
-            })
-        })
+        let cause = FaultCause::Trap(warpspec_abi::TrapReason::CoupledSymmetry);
+        let kind = FaultKind::new(cause, FaultStage::Next);
+        carry(|k| b.guard(ok, |b| k.hold(self.fail_kind(b, kind))))
     }
 
     /// The VIEW's checks on the successor, and that its value fits the key
@@ -535,7 +659,7 @@ impl<'m> Ctx<'m> {
             return Ok(());
         };
         let mut cx = self.clone();
-        cx.generated = true;
+        cx.stage = FaultStage::Fingerprint;
         cx.temps.clear();
         carry(|k| {
             b.block(|b| {
@@ -553,7 +677,7 @@ impl<'m> Ctx<'m> {
         };
         self.block_then(b, view.body, &|cx, b, v| {
             let Some(view) = &view.shape else {
-                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
+                return cx.fail(b, None);
             };
             let x = cx.operand_in(b, v, &view.rep)?;
             let h = match view.alternatives {
@@ -576,7 +700,7 @@ impl<'m> Ctx<'m> {
         };
         let store = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let Some(view) = &view.shape else {
-                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
+                return cx.fail(b, None);
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
@@ -593,19 +717,15 @@ impl<'m> Ctx<'m> {
         };
         let fits = |cx: &mut Ctx<'m>, b: &mut BlockBuilder<'_, '_>, v: &CoreVal| {
             let Some(view) = &view.shape else {
-                return cx.making(Making::View, || cx.fail(b, At::Room(Room::Forms)));
+                return cx.fail(b, None);
             };
             let val = cx.operand_in(b, v, &view.rep)?;
             let x = b.let_val("view_value", val)?;
-            let ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
-            let Some(values) = view.alternatives else {
-                return cx.making(Making::View, || {
-                    let part = (&view.field, &view.rep);
-                    carry(|k| b.guard(ok, |b| k.hold(cx.unfit(b, &x.get(), part))))
-                });
-            };
-            let ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
-            cx.making(Making::View, || cx.guard_fail(b, ok, At::Room(Room::Forms)))
+            let mut ok = view.field.fits(b, &x.get(), &view.rep, cx.u())?;
+            if let Some(values) = view.alternatives {
+                ok = ok.and(view.match_value(b, &x.get(), cx.u(), values, None)?)?;
+            }
+            cx.guard_fail(b, ok, None)
         };
         self.block_then(b, view.body, &fits)
     }

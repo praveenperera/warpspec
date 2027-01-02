@@ -24,19 +24,57 @@ const COMPILED: &[&str] = &[
     "CutInvLive_Inv",
     "CutInvLive_Pruned",
     "CutOrd_NextRuntimeGuardConj_NoCon",
+    "MixedBool_AC",
+    "MixedBool_Con",
+    "MixedBool_CutAC",
+    "MixedBool_CutCon",
+    "MixedBool_CutGuard",
     "MixedBool_CutInv",
+    "MixedBool_CutLive",
     "MixedBool_Guard",
     "MixedBool_InitCon",
+    "MixedBool_Inv",
+    "MixedBool_Live",
     "MixedCondition_Assert",
+    "MixedCondition_AssertGrow",
+    "MixedCondition_CaseInv",
+    "MixedCondition_CaseNext",
+    "MixedCondition_CaseReach",
     "MixedCondition_Choose",
+    "MixedCondition_ChooseGrow",
     "MixedCondition_DomainCase",
+    "MixedCondition_DomainCaseGrow",
     "MixedCondition_DomainIf",
     "MixedCondition_DomainIfDiv",
+    "MixedCondition_DomainIfGrow",
+    "MixedCondition_ExceptCase",
+    "MixedCondition_ExceptCaseGrow",
+    "MixedCondition_ExceptCaseNever",
+    "MixedCondition_ExceptIf",
+    "MixedCondition_ExceptIfGrow",
+    "MixedCondition_ExceptIfNever",
     "MixedCondition_Filter",
+    "MixedCondition_FoldCase",
+    "MixedCondition_FoldCaseGrow",
+    "MixedCondition_FoldIf",
+    "MixedCondition_FoldIfGrow",
     "MixedCondition_FoldImplies",
     "MixedCondition_FoldImpliesGrow",
+    "MixedCondition_IfNext",
+    "MixedCondition_IfReach",
+    "MixedCondition_IffInv",
+    "MixedCondition_IffNever",
+    "MixedCondition_PickCase",
+    "MixedCondition_PickCaseGrow",
+    "MixedCondition_PickIf",
+    "MixedCondition_PickIfGrow",
+    "MixedCondition_PickNever",
     "MixedCondition_Quant",
+    "MixedCondition_QuantGrow",
     "MixedCondition_UnreachedArm",
+    "MixedSet_HeldCase",
+    "MixedSet_HeldIf",
+    "MixedSet_HeldIfGrow",
 ];
 
 /// Whether forced backend `backend` stopped `case` without an answer. Such a stop is either a
@@ -83,15 +121,15 @@ fn refused(at: &str, code: Option<i32>, v: &serde_json::Value) {
     assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
 }
 
-/// Checks that TLC exits with `code` on the spec at `tla`
+/// TLC's exit on the spec at `tla`, where `WARPSPEC_LIVE_TLC` asks for the pinned jar
 fn tlc_exits(tla: &std::path::Path, code: i32) {
-    let Some(jar) = crate::support::live_tlc::jar() else {
+    if std::env::var_os("WARPSPEC_LIVE_TLC").is_none() {
         return;
-    };
+    }
     let out = std::process::Command::new("java")
         .current_dir(tla.parent().expect("a directory"))
         .arg("-cp")
-        .arg(jar)
+        .arg(crate::harness::repo().join("tools/tla2tools.jar"))
         .args(["tlc2.TLC", "-workers", "1", "-cleanup", "-noGenerateSpecTE"])
         .arg(tla.file_stem().expect("a module name"))
         .output()

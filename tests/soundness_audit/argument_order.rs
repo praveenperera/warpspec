@@ -18,11 +18,6 @@ fn every_eager_operand_is_evaluated_before_tlc_checks_its_kind() {
         assert_every_run(spec, &[], &Expect::everywhere(assert));
         assert_promoted(spec, &assert);
     }
-    let tier0 = |want| Expect {
-        tier0: want,
-        compiled: Tlc::Refused,
-        compact: Tlc::Refused,
-    };
     let raised = Tlc::Successor(75, "next_evaluation", &init);
     let module = Tlc::Successor(255, "next_evaluation", &init);
     for (spec, want) in [
@@ -32,10 +27,9 @@ fn every_eager_operand_is_evaluated_before_tlc_checks_its_kind() {
         ("EquivNotBool", raised),
         ("ArgOrderEquiv", assert),
         ("ArgOrderCastLt", module),
+        ("ArgOrderApp", raised),
     ] {
         assert_every_run(spec, &[], &Expect::everywhere(want));
         assert_promoted(spec, &want);
     }
-    assert_every_run("ArgOrderApp", &[], &tier0(raised));
-    assert_promoted("ArgOrderApp", &raised);
 }

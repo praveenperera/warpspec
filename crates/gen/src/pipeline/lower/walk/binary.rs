@@ -55,7 +55,7 @@ impl<'m> Ctx<'m> {
                     if let CoreVal::Dynamic(id, _) = operand
                         && let Some(edit) = self.l.parts.edits.get(id)
                     {
-                        let Some(entry) = self.l.vars().entry(edit.var, &edit.key) else {
+                        let Some(entry) = self.l.vars().entry(&edit.entry) else {
                             return bug("missing compared sequence entry");
                         };
                         let value = if *id == edit.update {
@@ -74,7 +74,7 @@ impl<'m> Ctx<'m> {
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
                 if let Some(same) = match self.l.parts.compared(self.l.vars(), x, y) {
-                    Some(c) => Some(c.emit(b, &self.states, self.l.words)?),
+                    Some(c) => Some(c.emit(b, &self.states, self.l.used)?),
                     None => self.same_member(x, y)?,
                 } {
                     return Ok(match op == O::Eq {
@@ -199,6 +199,12 @@ impl<'m> Ctx<'m> {
                     && let Some(f) = self.domains.get(t)
                 {
                     return self.has_key(b, f, x);
+                }
+                if let CoreVal::Static(set) = y
+                    && let Some(table) = self.u().table(set)
+                {
+                    let (found, _) = self.place(b, x, &Rep::Mask(table))?;
+                    return Ok(found.unwrap_or_else(|| StagedVal::bool(true)));
                 }
                 let r = self.rep_of(y)?;
                 if let (Rep::Mask(id), Some((held, at))) = (&r, self.member_of(x))

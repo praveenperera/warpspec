@@ -4,16 +4,17 @@ use std::cell::OnceCell;
 
 use warpspec_lir::build::state::{Leaf, read};
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal, TypedVal};
-use warpspec_lir::ir::Int;
+use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::compare::eq;
 use super::super::mask;
-use super::super::rep::{Keys, Kind, MAX_UNIVERSE, Rep, Universes};
+use super::super::rep::{Keys, Kind, Rep, Universes};
 use super::super::stop::{LR, bug, carry};
 use super::super::walk::u64v;
 use super::Field;
 use super::plan::distinct;
+use crate::pipeline::schema::WORD_MEMBERS;
 
 /// An enumeration's values: at least one, no two equal, so each index names one value
 #[derive(Clone, Debug)]
@@ -81,6 +82,11 @@ pub(super) fn key_position(u: &Universes, k: Keys, v: &CanonValue) -> LR<usize> 
     placed(u.key_index(k, v), v)
 }
 
+/// [`key_position`] of each of `keys`
+pub(super) fn key_positions(u: &Universes, k: Keys, keys: &[CanonValue]) -> LR<Vec<usize>> {
+    keys.iter().map(|v| key_position(u, k, v)).collect()
+}
+
 pub(super) fn placed(at: Option<usize>, v: &CanonValue) -> LR<usize> {
     match at {
         Some(g) => Ok(g),
@@ -116,7 +122,16 @@ pub(super) enum Live {
     Present(Leaf, u64),
 }
 
-impl Entry<'_> {
+impl<'f> Entry<'f> {
+    /// A part every state has
+    pub fn always(field: &'f Field, rep: &'f Rep) -> Self {
+        Self {
+            field,
+            rep,
+            live: Live::Always,
+        }
+    }
+
     /// Whether `state` holds the entry, none where every state does
     pub fn held(&self, state: &StagedVal) -> BuildResult<Option<StagedVal>> {
         Ok(match self.live {
@@ -199,18 +214,8 @@ pub(super) fn unmatched<T>() -> LR<T> {
     bug("a layout part used in a form the check proved it agrees with")
 }
 
-/// Expand a small closed domain in the layout's canonical order
-pub fn expand_mask(
-    b: &mut BlockBuilder<'_, '_>,
-    mask: StagedVal,
-    universe: &[CanonValue],
-    rep: &Rep,
-    u: &Universes,
-) -> LR<StagedVal> {
-    expand_words(b, &[mask], universe, rep, u)
-}
-
-pub(super) fn expand_words(
+/// The members of `universe` whose bits are set in `words`, listed in its order
+pub(in crate::pipeline::lower) fn expand_words(
     b: &mut BlockBuilder<'_, '_>,
     words: &[StagedVal],
     universe: &[CanonValue],
@@ -220,15 +225,34 @@ pub(super) fn expand_words(
     let Rep::Members(elem, cap) = rep else {
         return unmatched();
     };
-    if universe.len() > *cap as usize || universe.len().div_ceil(MAX_UNIVERSE) > words.len() {
+    if universe.len() > *cap as usize || universe.len().div_ceil(WORD_MEMBERS) > words.len() {
         return bug("mask wider than its temporary");
     }
     let out = b.let_val("ordered", rep.zero(u)?)?;
+    // a walk over the bits takes a few instructions for any number of integers
+    if words.len() > 1
+        && matches!(**elem, Rep::Int)
+        && let Some((min, _)) = interval(universe)
+    {
+        for (word, first) in words.iter().zip((min..).step_by(WORD_MEMBERS)) {
+            let left = b.let_val("left", word.clone())?;
+            b.while_loop(left.get().ne(StagedVal::u64(0))?, |b| {
+                let bit = TypedVal::<u64>::from_val(left.get())?.trailing_zeros();
+                let x = (bit.into_val().cast(Int::I64)?).wrapping_add(StagedVal::i64(first))?;
+                let n = b.share("n", out.get().field(0)?)?;
+                b.assign(out.place().field(1)?.index(n.clone())?, x)?;
+                b.assign(out.place().field(0)?, n.wrapping_add(StagedVal::u64(1))?)?;
+                let rest = left.get().wrapping_sub(StagedVal::u64(1))?;
+                b.assign_local(&left, left.get().bit_and(rest)?)
+            })?;
+        }
+        return Ok(out.get());
+    }
     for (j, x) in universe.iter().enumerate() {
         let v = konst(elem, x, u)?;
-        let live = words[j / MAX_UNIVERSE]
+        let live = words[j / WORD_MEMBERS]
             .clone()
-            .bit_and(StagedVal::u64(1u64 << (j % MAX_UNIVERSE)))?
+            .bit_and(StagedVal::u64(1u64 << (j % WORD_MEMBERS)))?
             .ne(StagedVal::u64(0))?;
         b.if_then(live, |b| {
             let n = out.get().field(0)?;
@@ -239,14 +263,82 @@ pub(super) fn expand_words(
     Ok(out.get())
 }
 
-pub(super) fn encode_mask(
+/// Whether every member of the sorted list `set` is in `universe`
+pub(super) fn listed_within(
     b: &mut BlockBuilder<'_, '_>,
     set: &StagedVal,
     universe: &[CanonValue],
     elem: &Rep,
     u: &Universes,
 ) -> LR<StagedVal> {
-    if universe.len() > MAX_UNIVERSE {
+    let n = b.share("len", set.clone().field(0)?)?;
+    if let Some((min, max)) = interval(universe) {
+        // the members are in order, so the least and the greatest tell of the rest
+        let at = |i: StagedVal| set.clone().field(1)?.index(i);
+        let last = StagedVal::select(
+            n.clone().eq(u64v(0))?,
+            u64v(0),
+            n.clone().wrapping_sub(u64v(1))?,
+        )?;
+        let within =
+            (at(u64v(0))?.ge(StagedVal::i64(min))?).and(at(last)?.le(StagedVal::i64(max))?)?;
+        return Ok(n.eq(u64v(0))?.or(within)?);
+    }
+    let mut count = u64v(0);
+    for word in encode_words(b, set, universe, elem, u)? {
+        let ones = TypedVal::<u64>::from_val(word)?.count_ones();
+        count = count.wrapping_add(ones.cast::<u64>().into_val())?;
+    }
+    Ok(count.eq(n)?)
+}
+
+/// The sorted list `set` as one bit for each of `universe`, 64 to a word. A member that is not
+/// one of them has no bit
+pub(super) fn encode_words(
+    b: &mut BlockBuilder<'_, '_>,
+    set: &StagedVal,
+    universe: &[CanonValue],
+    elem: &Rep,
+    u: &Universes,
+) -> LR<Vec<StagedVal>> {
+    let count = universe.len().div_ceil(WORD_MEMBERS);
+    if count > 1
+        && let Some((min, max)) = interval(universe)
+    {
+        let words = b.let_val(
+            "bits",
+            StagedVal::array(Ty::Int(Int::U64), vec![u64v(0); count])?,
+        )?;
+        b.for_range_val("j", u64v(0), set.clone().field(0)?, |b, j| {
+            let x = b.share("member", set.clone().field(1)?.index(j)?)?;
+            let within =
+                (x.clone().ge(StagedVal::i64(min))?).and(x.clone().le(StagedVal::i64(max))?)?;
+            b.if_then(within, |b| {
+                let at = x.wrapping_sub(StagedVal::i64(min))?.cast(Int::U64)?;
+                let at = b.share("at", at)?;
+                let word = b.share("word", at.clone().shift_right(u64v(6))?)?;
+                let bit = u64v(1).shift_left(at.bit_and(u64v(63))?)?;
+                let held = words.get().index(word.clone())?.bit_or(bit)?;
+                b.assign(words.place().index(word)?, held)
+            })
+        })?;
+        return (0..count)
+            .map(|i| Ok(words.get().index(u64v(i as u64))?))
+            .collect();
+    }
+    (universe.chunks(WORD_MEMBERS))
+        .map(|chunk| encode_mask(b, set, chunk, elem, u))
+        .collect()
+}
+
+fn encode_mask(
+    b: &mut BlockBuilder<'_, '_>,
+    set: &StagedVal,
+    universe: &[CanonValue],
+    elem: &Rep,
+    u: &Universes,
+) -> LR<StagedVal> {
+    if universe.len() > WORD_MEMBERS {
         return bug("a bitset word holds too many members");
     }
     let mask = b.let_val("bits", StagedVal::u64(0))?;

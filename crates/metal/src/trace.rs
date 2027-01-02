@@ -6,6 +6,7 @@ use std::time::Instant;
 use eyre::{Result, eyre};
 use warpspec_gpu::SearchError;
 use warpspec_gpu::trace::{OrderedRecords, TraceCounts, TraceDevice, Tracer as SharedTracer};
+use warpspec_lir::admission::{Admitted, Trace};
 use warpspec_trace::twopass::{Emitted, Offsets, OrderedOffsets};
 use warpspec_trace::{Candidate, Expand, Expansion, Row, States};
 
@@ -245,19 +246,18 @@ pub struct Tracer {
 }
 
 impl Tracer {
-    /// Compiles `model` with the trace kernels
-    pub fn new(model: &Model) -> Result<Self> {
-        Self::with_run(model, MAX_RUN)
+    /// Compiles the admitted model with the trace kernels
+    pub fn new(admitted: Admitted<'_, Trace, Model>) -> Result<Self> {
+        Self::with_run(admitted, MAX_RUN)
     }
 
     /// `new`, expanding at most `max_run` states at once. A failure keeps its typed source
     /// for downcasting: `runtime::CompileError` for MSL or a pipeline Metal refused,
     /// `runtime::AllocError` for a buffer it could not give, else a [`SearchError`]
-    pub fn with_run(model: &Model, max_run: usize) -> Result<Self> {
-        warpspec_gpu::checks_pruned(model.meta()).map_err(eyre::Report::new)?;
+    pub fn with_run(admitted: Admitted<'_, Trace, Model>, max_run: usize) -> Result<Self> {
         let gpu = Gpu::new().map_err(|e| eyre::Report::new(SearchError::Device(e.to_string())))?;
         let t = Instant::now();
-        let lib = gpu.compile_cached(&model.trace_source(), model.pipeline_cache())?;
+        let lib = crate::load(&gpu, admitted, ())?;
         let dev = MetalTraceDev {
             count: gpu.kernel(&lib, "ws_tr_count")?,
             emit: gpu.kernel(&lib, "ws_tr_emit")?,
@@ -267,17 +267,16 @@ impl Tracer {
             gpu_s: 0.0,
         };
         Ok(Self {
-            inner: SharedTracer::new(dev, model.meta(), max_run)?,
+            inner: SharedTracer::new(dev, admitted.model(), max_run)?,
             compile_s: t.elapsed().as_secs_f64(),
             gpu_s: 0.0,
         })
     }
 
-    /// `with_run`, with why it failed typed as the device boundary settles it: a model whose
-    /// metadata cannot support a verdict, no device, kernels that would not load, a buffer
+    /// `with_run`, with why it failed typed as the device boundary settles it: no device, kernels that would not load, a buffer
     /// that did not fit, or a tracer that refused the model's Init evidence
-    pub fn open(model: &Model, max_run: usize) -> Result<Self, SearchError> {
-        Self::with_run(model, max_run).map_err(crate::bfs::search_error)
+    pub fn open(admitted: Admitted<'_, Trace, Model>, max_run: usize) -> Result<Self, SearchError> {
+        Self::with_run(admitted, max_run).map_err(crate::bfs::search_error)
     }
 }
 

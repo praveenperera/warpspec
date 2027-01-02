@@ -56,7 +56,7 @@ pub(crate) use verdict::CheckRaised;
 pub(crate) use witness::claim::{BoundEvidence, Lookups, MatchedClaim, SeenInput, WireReplay};
 pub(crate) use witness::cursor::Cursor;
 pub(crate) use witness::mismatch;
-pub(crate) use witness::words::{StateWords, replay_matches};
+pub(crate) use witness::words::{PackedWords, StateWords, replay_matches};
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
 pub(crate) fn run<'p, F: FnMut(Progress)>(

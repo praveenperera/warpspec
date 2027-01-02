@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 13;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -263,8 +263,17 @@ impl Discovery {
     }
 }
 
+/// Whether a claim's occurrences name the model's actions and slots
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Naming {
+    #[default]
+    Named,
+    Unnamed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct HistoryIndex {
+    naming: Naming,
     /// The discoveries the claim carries, in ascending order
     origins: Vec<(u64, Discovery)>,
     slots: BTreeSet<(u32, u32, usize)>,
@@ -295,8 +304,20 @@ pub enum TrapStage {
     Next,
     Constraint,
     ActionConstraint,
+    Fingerprint,
     Property,
     Invariant,
+}
+
+impl From<crate::FaultStage> for TrapStage {
+    fn from(stage: crate::FaultStage) -> Self {
+        match stage {
+            crate::FaultStage::Next => Self::Next,
+            crate::FaultStage::Constraint => Self::Constraint,
+            crate::FaultStage::ActionConstraint => Self::ActionConstraint,
+            crate::FaultStage::Fingerprint => Self::Fingerprint,
+        }
+    }
 }
 
 /// Why the engine stopped without a TLC answer
@@ -454,10 +475,10 @@ pub enum ConstraintKind {
 }
 
 impl ConstraintKind {
-    /// The constraint a build's failed check belongs to, `None` for a check Next made
+    /// The constraint a build's failed check belongs to, `None` for a check of another stage
     pub fn of(stage: crate::FaultStage) -> Option<Self> {
         match stage {
-            crate::FaultStage::Next => None,
+            crate::FaultStage::Next | crate::FaultStage::Fingerprint => None,
             crate::FaultStage::Constraint => Some(Self::State),
             crate::FaultStage::ActionConstraint => Some(Self::Action),
         }
@@ -692,6 +713,17 @@ pub enum Acceptance {
     Sets { witnesses: Vec<u64> },
 }
 
+/// Which states a temporal counterexample passes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LassoStates {
+    /// States the search found, each step one it expanded
+    Found,
+    /// States Next reaches from the first one under a VIEW, of each of which the search may
+    /// have found only another state with the same view
+    Replayed,
+}
+
 /// A temporal counterexample, without a duplicate copy of the closing state
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,6 +733,8 @@ pub struct Lasso {
     pub property: Check,
     /// Zero-based Init occurrence of the first node
     pub initial: u64,
+    /// Whether the search itself found the nodes' states
+    pub states: LassoStates,
     /// Stem followed by one complete turn of the cycle
     #[serde(deserialize_with = "objects")]
     pub nodes: Vec<Node>,
@@ -758,10 +792,15 @@ impl Fault {
 
 impl Occurrence {
     fn admit(&self, index: &mut HistoryIndex) -> Result<(), ClaimError> {
-        if self.action == crate::NO_SLOT
-            || self.slot == crate::NO_SLOT
-            || self.copy >= crate::MULT_MAX
-        {
+        let placed = match index.naming {
+            Naming::Named => self.action != crate::NO_SLOT && self.slot != crate::NO_SLOT,
+            Naming::Unnamed => {
+                self.action == crate::NO_SLOT
+                    && self.slot == crate::NO_SLOT
+                    && self.cursor.len() == 1
+            }
+        };
+        if !placed || self.copy >= crate::MULT_MAX {
             return Err(ClaimError::Evidence);
         }
         index
@@ -1522,12 +1561,31 @@ pub struct InitExit {
     rename_all = "snake_case"
 )]
 pub enum InitFault {
-    /// Raised before the next occurrence
-    Generation(Fault),
+    /// Raised on no checked occurrence
+    Generation(InitGeneration),
     /// Unassigned variables
     Incomplete(PartialState),
     /// Last checked occurrence
     Check(InitialCheck),
+}
+/// A fault of Init that no listed state holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitGeneration {
+    /// What raised
+    pub fault: Fault,
+    /// Whether the state it raised on was generated
+    pub stage: InitGenerationStage,
+}
+/// How far Init got with the state it raised on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitGenerationStage {
+    /// Evaluating Init, before its next state
+    Init,
+    /// Fingerprinting the next state, which TLC has counted. It holds a set TLC cannot list,
+    /// so it has no words
+    Fingerprint,
 }
 /// Incomplete concrete state
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1614,6 +1672,13 @@ pub enum ExpansionFault {
         constraint: ConstraintKind,
         fault: Fault,
     },
+    /// Fingerprinting raised on the state this occurrence generated, which the constraints
+    /// keep and no emission lists: it holds a value TLC leaves unbuilt, which has no words.
+    /// Where the state has words the emission lists it, as [`SuccessorCheck::View`] does
+    Fingerprint {
+        occurrence: Occurrence,
+        fault: Fault,
+    },
     /// Last complete emission failed
     Check(SuccessorCheck),
     /// No emissions
@@ -1621,6 +1686,17 @@ pub enum ExpansionFault {
 }
 
 impl ExpansionFault {
+    /// Whether TLC counts a successor as generated that no emission of the row lists
+    pub fn counts_unlisted(&self) -> bool {
+        match self {
+            Self::Constraint { .. } | Self::Fingerprint { .. } => true,
+            Self::Next { .. }
+            | Self::SuccessorUnassigned { .. }
+            | Self::Check(_)
+            | Self::Deadlock => false,
+        }
+    }
+
     /// The VIEW raised on the `state` that `occurrence` generated: the emission the row
     /// ends with, and the failure, which holds of no other emission
     pub fn view(occurrence: Occurrence, state: Vec<u64>, fault: Fault) -> (Emission, Self) {
@@ -1829,7 +1905,19 @@ impl ExitClaim {
 
     /// Admits native evidence under the same rules as JSON
     pub fn new(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
-        let (totals, index) = admission::admit(&request, &outcome)?;
+        Self::admit(request, outcome, Naming::Named)
+    }
+
+    /// Admits the exit of a model that cannot tell its actions apart, for the process that
+    /// searched it. Every occurrence has [`NO_SLOT`](crate::NO_SLOT) for its action and slot,
+    /// and its build's place among the state's builds for its cursor. Such a claim matches no
+    /// model's slots, and [`Self::decode`] refuses it
+    pub fn unnamed(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
+        Self::admit(request, outcome, Naming::Unnamed)
+    }
+
+    fn admit(request: Request, outcome: SearchExit, naming: Naming) -> Result<Self, ClaimError> {
+        let (totals, index) = admission::admit(&request, &outcome, naming)?;
         Ok(Self(
             Record {
                 version: VERSION,

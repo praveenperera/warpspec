@@ -1,5 +1,8 @@
 //! Walks that may be given up, and what undoing one restores
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::startup::StartupRegister;
 
@@ -12,31 +15,39 @@ use super::{InitExpansion, R, RegisterValue, Spec, env};
 #[derive(Default)]
 pub(super) struct Changes {
     pub(super) arguments: Vec<env::ArgumentChange>,
+    pub(super) built: Vec<Rc<Cell<bool>>>,
     pub(super) registers: Vec<(StartupRegister, Option<RegisterValue>)>,
     pub(super) held: Vec<(TempId, Option<ShapeId>)>,
     pub(super) narrowed: Vec<TempId>,
+    pub(super) fingerprinted: Vec<TempId>,
     pub(super) branches: Vec<ExprId>,
+    pub(super) unjoined: Vec<ExprId>,
 }
 
 #[must_use]
 pub(super) struct SpecMark {
     core: Mark,
     outer: Option<usize>,
+    built: usize,
     registers: usize,
     held: usize,
     narrowed: usize,
+    fingerprinted: usize,
     branches: usize,
+    unjoined: usize,
     joined: u32,
+    overflows: usize,
     init_reads: bool,
     init_expansion: InitExpansion,
     primed: Option<env::ReadMark>,
 }
 
 /// A proof describes a walk that will run separately. A folded result
-/// replaces the walk, so its argument reads still count
+/// replaces the walk, so its argument reads still count. A kept walk is the evaluation itself
 pub(super) enum Trial<T> {
     Proof(T),
     Folded(T),
+    Kept(T),
 }
 
 impl<'a> Spec<'a> {
@@ -61,9 +72,11 @@ impl<'a> Spec<'a> {
         let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
         self.open();
         let r = f(self);
-        self.names.truncate(names);
-        self.levels.truncate(levels);
-        self.entries = entries;
+        if !matches!(r, Ok(Trial::Kept(_))) {
+            self.names.truncate(names);
+            self.levels.truncate(levels);
+            self.entries = entries;
+        }
         match r {
             Ok(Trial::Folded(value)) => {
                 self.discard_code(mark);
@@ -73,11 +86,51 @@ impl<'a> Spec<'a> {
                 self.forget(mark);
                 Ok(value)
             }
+            Ok(Trial::Kept(value)) => {
+                self.keep(mark);
+                self.merge_scope();
+                Ok(value)
+            }
             Err(h) => {
                 self.forget(mark);
                 Err(h)
             }
         }
+    }
+
+    /// What `f` gives, none where it declines, with its code taken back so that the caller can do
+    /// the same another way. A caller that has none runs `f` again: what TLC checks before the
+    /// point that declines must still come before it
+    pub(super) fn or_declined<T>(&mut self, f: impl Fn(&mut Self) -> R<T>) -> R<Option<T>> {
+        match self.probe(|s| f(s).map(Trial::Kept)) {
+            Ok(v) => Ok(Some(v)),
+            Err(Halt::Decline(_)) => Ok(None),
+            // the trial took its fault sites back with it
+            Err(Halt::Fails(_)) => f(self).map(Some),
+            Err(h @ Halt::Halted(_)) => Err(h),
+        }
+    }
+
+    /// Runs `f` on the current path, and takes back what it did where `undo` says so
+    pub(super) fn attempt_unless<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R<T>,
+        undo: impl FnOnce(&mut Self, &R<T>) -> bool,
+    ) -> Option<R<T>> {
+        let (names, levels, entries) = (self.names.len(), self.levels.len(), self.entries);
+        let mark = self.mark();
+        self.open();
+        let value = f(self);
+        if undo(self, &value) {
+            self.names.truncate(names);
+            self.levels.truncate(levels);
+            self.entries = entries;
+            self.forget(mark);
+            return None;
+        }
+        self.merge_scope();
+        self.keep(mark);
+        Some(value)
     }
 
     /// Keep a shared Init body only if it can run for every member. Charge the
@@ -112,11 +165,15 @@ impl<'a> Spec<'a> {
         SpecMark {
             core: self.b.mark(),
             outer,
+            built: log.built.len(),
             registers: log.registers.len(),
             held: log.held.len(),
             narrowed: log.narrowed.len(),
+            fingerprinted: log.fingerprinted.len(),
             branches: log.branches.len(),
+            unjoined: log.unjoined.len(),
             joined: self.joined,
+            overflows: self.overflows.len(),
             init_reads: self.init_reads,
             init_expansion: self.init_expansion,
             primed: self.primed_reads.last().map(env::PrimedReads::mark),
@@ -134,6 +191,7 @@ impl<'a> Spec<'a> {
     pub(super) fn discard_code(&mut self, mark: SpecMark) {
         self.b.rewind(mark.core);
         self.joined = mark.joined;
+        self.overflows.truncate(mark.overflows);
         self.init_expansion = mark.init_expansion;
         let log = self.changes.as_mut().expect("active mark");
         for (key, previous) in log.registers.drain(mark.registers..).rev() {
@@ -154,8 +212,14 @@ impl<'a> Spec<'a> {
         for t in log.narrowed.drain(mark.narrowed..) {
             self.narrowed.remove(&t);
         }
+        for t in log.fingerprinted.drain(mark.fingerprinted..) {
+            self.fingerprinted.remove(&t);
+        }
         for id in log.branches.drain(mark.branches..) {
             self.branching.remove(&id);
+        }
+        for id in log.unjoined.drain(mark.unjoined..) {
+            self.unjoined.remove(&id);
         }
         self.keep(mark);
     }
@@ -172,6 +236,9 @@ impl<'a> Spec<'a> {
         let log = self.changes.as_mut().expect("active mark");
         for change in log.arguments.drain(mark.outer.unwrap_or(0)..).rev() {
             change.undo();
+        }
+        for set in log.built.drain(mark.built..) {
+            set.set(false);
         }
         self.discard_code(mark);
     }
@@ -233,10 +300,7 @@ Inv == x = 1
             let mut s = Spec::new(facts, layout.plan(), InitExpansion::Standard, control);
             s.regs = Some(input.startup.registers.iter().cloned().collect());
             let before = s.regs.clone();
-            let st = St {
-                mode: Mode::Init,
-                primed: vec![None],
-            };
+            let st = St::new(Mode::Init, vec![None]);
             if grant == EffectGrant::Denied {
                 assert!(matches!(
                     s.action_root(facts.search.init, &None, st),

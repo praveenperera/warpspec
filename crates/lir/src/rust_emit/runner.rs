@@ -1,4 +1,4 @@
-//! The generated model file `gen --target rust` writes and `crates/reference` compiles: a
+//! The generated model file a `--cpu-backend rustc` runner compiles and `--out` writes: a
 //! verdict module emitted as Rust under the API the host's `models!` macro compiles against
 //!
 //! The module's own items sit in a private `lir` module, emitted as [`super::emit_rust_with`]
@@ -73,7 +73,11 @@ fn runner(m: &Module, shape: &SlotShape, src: &RunnerSource<'_>) -> R<EmittedRus
         return Err("the layout and action map disagree on the slot count".into());
     }
     if let Some(Ok(trace)) = &m.pruned_trace {
-        let expected = (0..m.meta.init_pruned.len())
+        let expected = (0..m
+            .meta
+            .checks
+            .pruned_codes()
+            .map_or(0, |codes| codes.init.len()))
             .flat_map(|j| (0..src.layout.var_names().count()).map(move |i| (j, i)));
         if !trace.init.iter().map(|(key, _)| *key).eq(expected) {
             return Err("incomplete pruned initial state decoding table".into());
@@ -350,7 +354,7 @@ fn meta(m: &Module, layout: &Layout, o: &mut String) -> R<()> {
     };
     emit_meta_consts(m, &have, Some(&runner), o)?;
     if let Some(crate::ir::InitStop::Generation { fault, .. }) = &m.meta.init_stop {
-        writeln!(o, "pub const INIT_GENERATION: Option<warpspec_abi::wire::claim::Fault> = Some(warpspec_abi::wire::claim::Fault {{ site: {}, raised: warpspec_abi::RaisedKind::{:?} }});", fault.site, fault.raised).unwrap();
+        writeln!(o, "pub const INIT_GENERATION: Option<warpspec_abi::wire::claim::InitGeneration> = Some(warpspec_abi::wire::claim::InitGeneration {{ fault: warpspec_abi::wire::claim::Fault {{ site: {}, raised: warpspec_abi::RaisedKind::{:?} }}, stage: warpspec_abi::wire::claim::InitGenerationStage::{:?} }});", fault.fault.site, fault.fault.raised, fault.stage).unwrap();
     }
     if !m.meta.unkeyed_init.is_empty() {
         use warpspec_abi::wire::claim::UnkeyedInit;
@@ -579,7 +583,12 @@ fn trace(
         .replace("@FAMW@", &shape.famw.to_string())
         .replace("@FAMILY@", &shape.family.to_string())
         .replace("@PRUNED_WALK@", &shape.pruned.to_string())
-        .replace("@PRUNED_TRUNCATED@", &m.meta.pruned_truncated.to_string())
+        .replace(
+            "@PRUNED_TRUNCATED@",
+            &(m.meta.checks.pruned_codes())
+                .map_or(0, |codes| codes.truncated)
+                .to_string(),
+        )
         .replace(
             "@FAULT_OVERFLOW@",
             &warpspec_abi::FAULT_OVERFLOW.to_string(),
@@ -917,7 +926,7 @@ impl<F: FnMut(u32, u32, u64, &[u64])> super::TraceSink for WsOverflows<'_, F> {
 /// slot, the `FAULT_*` code of the check that failed, the overflow site it left (0 for an
 /// error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count past
 /// MULT_MAX) and the cursor its slot started from, which `pruned_var` decodes the successor of
-/// when the code is flagged FAULT_PRUNING; with `cuts`, also each pruned successor whose
+/// when the code is flagged FAULT_ON_SUCCESSOR; with `cuts`, also each pruned successor whose
 /// sequence its slot cut short, as FAULT_OVERFLOW at TRUNCATED_SITE
 pub fn overflows<F: FnMut(u32, u32, u64, &[u64])>(s: &State, cuts: bool, mut f: F) {
     let mut sink = WsOverflows { s, cuts, f: &mut f };

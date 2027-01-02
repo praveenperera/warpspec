@@ -242,6 +242,12 @@ impl PackedModel for CompiledPackage {
     fn words(&self) -> u64 {
         self.plan.schema.state_words
     }
+    fn unbuilt(&self) -> &[u32] {
+        match &self.artifact {
+            CompiledArtifact::Verdict(m) => &m.module().meta.unbuilt,
+            CompiledArtifact::Probe(m) => &m.module().meta.unbuilt,
+        }
+    }
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
         self.layout()
             .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
@@ -312,15 +318,12 @@ mod tests {
             schema: StateSchema::of(Vec::new()),
             view: None,
             has_symmetry: false,
-            has_constraints: false,
-            has_action_constraints: false,
-            has_pruned_checks: false,
             has_liveness: false,
         };
         let decoder = super::Layout::new(1, vec![], vec!["Step".into()], vec![]).unwrap();
         let mut m = width(1).into_module();
         m.meta.layout = Some(super::LayoutId::of(&decoder));
-        let pure = verify(warpspec_lir::opt::optimize_lowered(&m)).unwrap();
+        let pure = verify(warpspec_lir::opt::optimize_lowered(m)).unwrap();
         assert!(!pure.meta.runtime);
         let mut m = pure.clone().into_module();
         m.meta.runtime = true;

@@ -286,7 +286,7 @@ pub fn bag_union(set: &Value, b: Budget<'_>) -> R<Value> {
         return Ok(first.clone());
     }
     let snapshot = |x: &Value| {
-        x.fcn_entries(b)?.ok_or_else(|| match set.to_tla_string(b) {
+        x.fcn_entries(b)?.ok_or_else(|| match set.argument_text(b) {
             Ok(text) => Fault::module(format!("Attempted to apply BagUnion to the following set, whose\nelement is not a bag:\n{}",crate::formats::ppr(&text))),
             Err(f) => f,
         })

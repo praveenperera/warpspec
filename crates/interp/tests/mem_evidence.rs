@@ -14,8 +14,8 @@ use warpspec_abi::search_counts::BfsFrontier;
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, ArtifactId, BfsExit, Candidate, Check, ConstraintKind, DfidExit, Edge,
     Emission, ExitClaim, Expansion, ExpansionFault, ExpansionStop, Fault, FiniteTemporalStop,
-    InitExit, InitFault, InitTail, Initial, InitialCheck, Lasso, LassoStop, Later, Node,
-    Occurrence, Passed, Path, PathStep, Predicate, SearchExit, Standing, Step, StopPath,
+    InitExit, InitFault, InitTail, Initial, InitialCheck, Lasso, LassoStates, LassoStop, Later,
+    Node, Occurrence, Passed, Path, PathStep, Predicate, SearchExit, Standing, Step, StopPath,
     SuccessorCheck, TemporalStatus, Visit,
 };
 use warpspec_interp::{
@@ -69,6 +69,9 @@ impl PackedModel for Words<'_> {
     }
     fn words(&self) -> u64 {
         1
+    }
+    fn unbuilt(&self) -> &[u32] {
+        &[]
     }
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
         Ok((self.decode)(tree, state[0]))
@@ -517,6 +520,7 @@ fn stop_path_verifies_finite_temporal_and_lasso_exits() {
                 name: "Live".to_owned().try_into().unwrap(),
             },
             initial: 0,
+            states: LassoStates::Found,
             nodes: vec![
                 Node {
                     state: vec![0],

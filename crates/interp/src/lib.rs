@@ -101,8 +101,8 @@ pub use host::CommandRunner;
 pub use java::{EffectObserver, HeldUpdate, HeldWrite, PendingWrites, StartupWrite};
 pub use load::SpecLoc;
 pub use load::{
-    AfterAssigned, CycleSearch, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, SourceDeps,
-    ViewTraceOption, WorkerChoice,
+    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, SourceDeps, ViewTraceOption,
+    WorkerChoice,
 };
 pub use render::ShownState;
 pub use run::{
@@ -114,8 +114,7 @@ pub use run::{
 pub use simulate::{SimOptions, SimReport, SimStats, Simulation, WalkKind, WalkPlan};
 pub use snapshot::{
     CanonStartup, CheckerOptions, CompileDecline, CompileRequest, CompileTarget, CompilerInput,
-    EffectGrant, OpaqueHolder, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
-    WholeReader,
+    EffectGrant, ProbePlatform, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use warpspec_sema::hir::IdSpace;
 pub use warpspec_sema::plan::{ConfigError, ConfigFault};

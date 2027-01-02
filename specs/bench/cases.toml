@@ -264,24 +264,6 @@ result = "ok"
 exit_code = 0
 totals = { distinct = 32293, generated = 63082, depth = 13 }
 
-# Action composition
-
-[[jit_exception]]
-cfg = "specs/regress/AcCdot.cfg"
-reason = "The interpreter carries the intermediate state between composed actions"
-
-[[jit_exception]]
-cfg = "specs/regress/AcCdotMemo.cfg"
-reason = "The interpreter carries the intermediate state between composed actions"
-
-[[jit_exception]]
-cfg = "specs/regress/Compose.cfg"
-reason = "The interpreter carries the intermediate state between composed actions"
-
-[[jit_exception]]
-cfg = "specs/regress/ComposeGhost.cfg"
-reason = "The interpreter carries the intermediate state between composed actions"
-
 # Mixed values and enumeration order
 
 [[jit_exception]]

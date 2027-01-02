@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{
-    Answer, Decline, Refusals, assert_answer, assert_declined, check_all_modes_declined,
+    Answer, Decline, Refusals, assert_answer, assert_declined, assert_declined_from,
     forces_compiled,
 };
 use crate::harness::{counts, json, run};
@@ -36,11 +36,12 @@ const SHARED_WIDTH: Refusals = Refusals {
     compiled: OPAQUE,
 };
 
-/// Check the exact interpreter answer even when a forced search cannot use the same keys
+/// Check the exact interpreter answer even when a forced search cannot use the same keys. A
+/// forced run that declines gives that answer too where an initial state fails
 fn check_conversion(dir: &Path, name: &str, tla: &str, cfg: &str, why: Decline, want: Answer) {
     crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
         if crate::gen_error_class::forced_run(at) {
-            assert_declined(at, code, v, why);
+            assert_declined_from(at, code, v, why, &want);
         } else {
             assert_answer(at, code, v, &want);
         }
@@ -65,7 +66,6 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
             | "ApplyLazyRecordFcnKey"
             | "NestedExceptDiscarded"
             | "NestedExceptAtOneKey" => UNBUILT,
-            "ApplyLazyMultiComparability" => Decline::RuntimeSort,
             _ => {
                 steps_follow_tlc(dir, &[case]);
                 continue;
@@ -212,6 +212,141 @@ fn an_empty_graph_does_not_change_the_number_of_arguments() {
     }
 }
 
+/// A function the run chooses, or one another function, a tuple, a record or a set holds, may
+/// have a domain with an empty part that TLC keeps, which fails on a key of another kind though
+/// the keys show none of it
+#[test]
+fn an_except_key_is_tested_against_an_empty_part_of_the_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace: Vec<_> = (0..=2).map(|x| json!({"x":x.to_string()})).collect();
+    let error = Answer::invariant_error(76, "Inv", (3, 3, 3), &trace);
+    let pass = Answer::passed((3, 3, 3));
+    let empty = r"(({1} \X {2}) \ ({1} \X {2}))";
+    let part = format!(r"({{1}} \cup {empty})");
+    let chosen = |domain: &str, body: &str, key: &str| {
+        format!(
+            r"[IF x = 2 THEN [s \in {domain} |-> {body}] ELSE [s \in {{1}} |-> {body}] EXCEPT ![{key}] = 5] # <<99>>"
+        )
+    };
+    let held =
+        |outer: &str, path: &str, other: &str| format!("[{outer} EXCEPT {path} = 5] # {other}");
+    let inner = format!(r"[s \in {part} |-> 0]");
+    let by_function = format!(r"[k \in {{1}} |-> {inner}]");
+    let read = |holder: &str| format!("[{holder} EXCEPT ![1][2] = 5][1][1] = 0");
+    for (name, test, want, decline) in [
+        ("ChosenDiff", chosen(empty, "0", "1"), error, Some(UNBUILT)),
+        (
+            "ChosenDiffRead",
+            chosen(empty, "x", "1"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "ChosenDiffPair",
+            chosen(empty, "0", "<<1,2>>"),
+            pass,
+            Some(UNBUILT),
+        ),
+        ("ChosenEmpty", chosen("{}", "0", "1"), pass, None),
+        ("ChosenPart", chosen(&part, "0", "2"), error, Some(UNBUILT)),
+        (
+            "HeldByFunction",
+            held(&by_function, "![1][2]", "<<<<99>>>>"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByTuple",
+            held(&format!("<<{inner}>>"), "![1][2]", "<<<<99>>>>"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByRecord",
+            held(&format!("[a |-> {inner}]"), "!.a[2]", "[a |-> <<99>>]"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldAndRead",
+            format!("[{by_function} EXCEPT ![1] = [@ EXCEPT ![2] = 5]] # <<<<99>>>>"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByPair",
+            read(&format!("(1 :> {inner})")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByMerge",
+            read(&format!("((1 :> {inner}) @@ (2 :> {inner}))")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByAppend",
+            read(&format!("Append(<<>>, {inner})")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByTail",
+            read(&format!("Tail(<<0, {inner}>>)")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByMember",
+            format!(r"\A g \in {{<<{inner}>>}} : {}", read("g")),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "MemberOfUnion",
+            format!(r"\A g \in UNION {{{{{inner}}}}} : [g EXCEPT ![2] = 5][1] = 0"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "MemberChosen",
+            format!(r"[(CHOOSE g \in UNION {{{{{inner}}}}} : TRUE) EXCEPT ![2] = 5][1] = 0"),
+            error,
+            Some(UNBUILT),
+        ),
+        (
+            "MemberPlain",
+            format!(r"\A g \in {{<<[s \in {{1}} |-> 0]>>}} : {}", read("g")),
+            pass,
+            None,
+        ),
+        (
+            "MergePlain",
+            read(r"((1 :> [s \in {1} |-> 0]) @@ (2 :> [s \in {1} |-> 0]))"),
+            pass,
+            None,
+        ),
+        (
+            "HeldPlain",
+            held(
+                r"[k \in {1} |-> [s \in {1} |-> 0]]",
+                "![1][2]",
+                "<<<<99>>>>",
+            ),
+            pass,
+            None,
+        ),
+    ] {
+        let inv = format!(r"x < 2 \/ {test}");
+        let tla = shared_model(name, "", "x = 0", r"x < 2 /\ x' = x + 1", &inv);
+        match decline {
+            Some(why) => check_conversion(dir.path(), name, &tla, SHARED_CFG, why, want),
+            None => check_function(dir.path(), name, &tla, want),
+        }
+    }
+}
+
 #[test]
 fn an_empty_lazy_domain_still_tests_the_except_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,7 +458,12 @@ fn shared_model(name: &str, defs: &str, init: &str, next: &str, inv: &str) -> St
 }
 
 fn check_function(dir: &Path, name: &str, tla: &str, want: Answer) {
-    crate::gen_error_class::check_every_mode(dir, name, tla, SHARED_CFG, |at, code, v| {
+    check_function_with(dir, name, tla, SHARED_CFG, want);
+}
+
+/// Asserts every backend and storage mode gives TLC's `want`
+fn check_function_with(dir: &Path, name: &str, tla: &str, cfg: &str, want: Answer) {
+    crate::gen_error_class::check_every_mode(dir, name, tla, cfg, |at, code, v| {
         assert_answer(at, code, v, &want);
     });
 }
@@ -366,6 +506,11 @@ fn function_domains_survive_the_switch_to_compiled_search() {
         (
             "StaticNestedNonEmptyLazy5k",
             format!(r"[[k \in {{1}} |-> [s \in {union} |-> 0]] EXCEPT ![1][2] = 5][1][1] = 0"),
+            Some(UNBUILT),
+        ),
+        (
+            "HeldByAppend5k",
+            format!(r"[Append(<<>>, [s \in {union} |-> 0]) EXCEPT ![1][2] = 5][1][1] = 0"),
             Some(UNBUILT),
         ),
         (
@@ -1488,16 +1633,11 @@ fn cardinality_forces_mixed_literals_in_invariants() {
             assert_eq!(code, Some(75), "{case}");
             assert_eq!(v["result"], "error", "{case}");
             assert!(v["stats"].is_null(), "{case}");
-            if v["cpu_backend"] == "interp" {
-                assert_eq!(v["error"]["kind"], "evaluation", "{case}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{case}");
-                if names_state {
-                    assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
-                } else {
-                    assert!(v["trace"].is_null(), "{case}");
-                }
+            assert_eq!(v["error"]["kind"], "evaluation", "{case}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{case}");
+            if names_state {
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{case}");
             } else {
-                assert_eq!(v["error"]["kind"], "init_evaluation", "{case}");
                 assert!(v["trace"].is_null(), "{case}");
             }
         }
@@ -1758,11 +1898,7 @@ fn a_constructor_chosen_or_with_several_bounds_is_applied_at_the_key() {
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (name, init, defs, want) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
-            if matches!(name, "ByIf" | "ByCase") && forces_compiled(b) {
-                assert_declined(name, code, &v, UNBUILT);
-            } else {
-                assert_answer(name, code, &v, &Answer::passed(want));
-            }
+            assert_answer(name, code, &v, &Answer::passed(want));
         }
     }
 }
@@ -1790,17 +1926,13 @@ fn an_error_at_the_applied_key_is_still_raised() {
         for (name, init, defs, state) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
             if name == "TakenArm" {
-                if forces_compiled(b) {
-                    assert_declined(name, code, &v, UNBUILT);
-                } else {
-                    // division fails before TLC attaches the initial state
-                    assert_answer(
-                        name,
-                        code,
-                        &v,
-                        &Answer::invariant_error(75, "Inv", (2, 2, 1), &[]),
-                    );
-                }
+                // division fails before TLC attaches the initial state
+                assert_answer(
+                    name,
+                    code,
+                    &v,
+                    &Answer::invariant_error(75, "Inv", (2, 2, 1), &[]),
+                );
             } else {
                 assert_answer(
                     name,
@@ -1881,17 +2013,6 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
         ),
     ];
     for (name, defs) in &passing {
-        if *name == "WideIf" {
-            check_all_modes_declined(
-                dir.path(),
-                name,
-                &module(name, defs),
-                cfg,
-                FAILING_ENTRY,
-                Answer::passed((1, 2, 1)),
-            );
-            continue;
-        }
         check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(v["result"], "ok", "{at}: {v}");
@@ -1910,12 +2031,12 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
     ];
     for (name, defs) in &outside {
         if *name == "WideIfOutside" {
-            check_all_modes_declined(
+            // division fails before TLC attaches the initial state
+            check_function_with(
                 dir.path(),
                 name,
                 &module(name, defs),
                 cfg,
-                FAILING_ENTRY,
                 Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
             );
             continue;
@@ -1936,21 +2057,19 @@ fn lazy_apply_mixed_domain_follows_written_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let pass_tla = "---- MODULE LazyMixedDom ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {1, TRUE} |-> i][1] = v\n====\n";
-    check_all_modes_declined(
+    check_function_with(
         dir.path(),
         "LazyMixedDom",
         pass_tla,
         cfg,
-        Decline::Incomparable,
         Answer::passed((1, 2, 1)),
     );
     let err_tla = "---- MODULE LazyMixedDomRev ----\nEXTENDS Naturals\nVARIABLE v\nInit == v = 1\nNext == UNCHANGED v\nInv == [i \\in {TRUE, 1} |-> i][1] = v\n====\n";
-    check_all_modes_declined(
+    check_function_with(
         dir.path(),
         "LazyMixedDomRev",
         err_tla,
         cfg,
-        Decline::Incomparable,
         Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"v": "1"})]),
     );
 }
@@ -2530,7 +2649,6 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         let (why, prints): (_, &[&str]) = match name {
             "PrintReturn" => (Decline::SetOrder, &["TRUE  ({} :> 0 @@ {1} :> 0)"]),
             "PrintTArgLazy" => (Decline::SetOrder, &["({} :> 0 @@ {1} :> 0)"]),
-            "FuncDomainNorm" | "SubsetFirstHitNorm" => (Decline::SetOrder, &[]),
             _ => (UNBUILT, &[]),
         };
         let trace = [json!({"v":"0"}), json!({"v":"1"})];
@@ -2648,7 +2766,7 @@ Next == Print({1, "a"}, PrintT("first")) /\ x' = x
         let (code, v) =
             crate::support::check(&spec, &config, backend, &["--threads".into(), "1".into()]);
         if forces_compiled(backend) {
-            assert_declined(backend, code, &v, Decline::Incomparable);
+            assert_declined(backend, code, &v, Decline::Effects);
         } else {
             assert_answer(
                 backend,
@@ -2732,14 +2850,7 @@ fn sorting_a_literal_normalizes_the_functions_it_compares() {
         ("SortFnTupleAfter", "{f, <<1>>}"),
         ("SortFnModelThenTuple", "{f, m, <<1>>}"),
     ] {
-        let why = match name {
-            "SortFnTupleAfter" | "SortFnModelThenTuple" => Refusals {
-                compiled: Decline::SetOrder,
-                ..WRONG_WIDTH
-            },
-            _ => WRONG_WIDTH,
-        };
-        why.check(dir.path(), name, &module(name, set), cfg);
+        WRONG_WIDTH.check(dir.path(), name, &module(name, set), cfg);
     }
 }
 
@@ -3008,11 +3119,7 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
         (r"~(f = [i \in {} |-> 1])", 75, merge),
         (r"~(f = [i \in {j \in {1, 2}: j <= x} |-> 0])", 75, merge),
         ("PrintT(([a |-> 1] :> x) @@ (<<1, 2>> :> 1))", 75, merge),
-        (
-            r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#,
-            0,
-            Some(Decline::Receiver("check equality of")),
-        ),
+        (r#"~((<<1, 2>> :> x) = (<<2, "a">> :> 1))"#, 0, None),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Naturals\nVARIABLE x\nf == ([a |-> 1] :> 2) @@ (<<1, 2>> :> 1)\nInit == x = 1\nNext == x' = x\nInv == {inv}\n===="
@@ -3022,17 +3129,12 @@ fn mixed_domains_stay_lazy_until_a_function_is_listed() {
             let at = format!("{inv} {run:?}");
             use crate::support::Run;
             if let Some(why) = decline {
+                let trace = [json!({"x":"1"})];
+                let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
                 if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
-                    assert_declined(&at, code, &v, why);
-                } else if exit == 75 {
-                    assert_answer(
-                        &at,
-                        code,
-                        &v,
-                        &Answer::invariant_error(75, "Inv", (1, 1, 1), &[json!({"x":"1"})]),
-                    );
+                    assert_declined_from(&at, code, &v, why, &want);
                 } else {
-                    assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
+                    assert_answer(&at, code, &v, &want);
                 }
                 continue;
             }
@@ -3177,10 +3279,6 @@ Inv == /\ <<DOMAIN [x \in {0, "a"} |-> 1], 2>>[2] = 2
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in BACKENDS.into_iter().chain(["interp"]) {
         for (at, (code, v)) in crate::support::check_modes(tla, cfg, &[], b) {
-            if forces_compiled(b) {
-                assert_declined(&at, code, &v, Decline::Incomparable);
-                continue;
-            }
             assert_answer(&at, code, &v, &Answer::passed((1, 2, 1)));
         }
     }
@@ -3227,10 +3325,6 @@ Inv == {inv}
         for b in BACKENDS.into_iter().chain(["interp"]) {
             for (at, (code, v)) in crate::support::check_modes(&tla, cfg, &[], b) {
                 let at = format!("{inv} on {at}");
-                if forces_compiled(b) {
-                    assert_declined(&at, code, &v, Decline::Incomparable);
-                    continue;
-                }
                 let trace = [json!({"x": "0"})];
                 let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
                 assert_answer(&at, code, &v, &want);
@@ -3309,19 +3403,13 @@ Inv == Len(q) = 0 \/ Push(MkSeq(1), 7)[2] = 7
     }
 }
 
-// the interpreter checks Inv on the initial state. A constant failure during
-// generation precedes the search and cannot carry a trace
+// every engine checks Inv on the initial state and names both
 fn initial_invariant_error(at: &str, v: &Value) {
     assert!(v["stats"].is_null(), "{at}: {v}");
-    if v["cpu_backend"] == "interp" {
-        assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
-        assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
-    } else {
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-        assert!(v["trace"].is_null(), "{at}: {v}");
-    }
+    assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+    assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{at}: {v}");
+    assert_eq!(v["trace"][0]["vars"], json!({"x": 0}), "{at}: {v}");
 }
 
 /// A tuple needs every entry on 1..n, even when the caller reads only the appended value
@@ -3340,21 +3428,17 @@ fn lazy_tuple_conversion_checks_the_domain_and_each_selected_body() {
             for (at, (code, v)) in
                 crate::support::check_modes(&tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n", &[], b)
             {
-                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
-                    assert_declined(&at, code, &v, why);
+                let state = [json!({"x":"0"})];
+                let trace = if matches!(decline, Some(Decline::InfiniteSet)) {
+                    &state[..]
                 } else {
-                    let state = [json!({"x":"0"})];
-                    let trace = if matches!(decline, Some(Decline::InfiniteSet)) {
-                        &state[..]
-                    } else {
-                        &[]
-                    };
-                    assert_answer(
-                        &at,
-                        code,
-                        &v,
-                        &Answer::invariant_error(75, "Inv", (1, 1, 1), trace),
-                    );
+                    &[]
+                };
+                let want = Answer::invariant_error(75, "Inv", (1, 1, 1), trace);
+                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
+                    assert_declined_from(&at, code, &v, why, &want);
+                } else {
+                    assert_answer(&at, code, &v, &want);
                 }
             }
         }
@@ -3486,14 +3570,14 @@ Inv == Wrap(Pass([i \in 0..1 |-> v \div (1 - i)]))[{key}] = v"
                 &defs,
                 backend,
             );
-            if forces_compiled(backend) {
-                assert_declined(backend, code, &report, FAILING_ENTRY);
+            let want = if key == 0 {
+                Answer::passed((1, 2, 1))
             } else {
-                let want = if key == 0 {
-                    Answer::passed((1, 2, 1))
-                } else {
-                    Answer::invariant_error(75, "Inv", (1, 1, 1), &[])
-                };
+                Answer::invariant_error(75, "Inv", (1, 1, 1), &[])
+            };
+            if forces_compiled(backend) {
+                assert_declined_from(backend, code, &report, FAILING_ENTRY, &want);
+            } else {
                 assert_answer(backend, code, &report, &want);
             }
         }

@@ -6,8 +6,8 @@
 //! clamps an amount past 64, which the formulas below lean on), and comparisons from the
 //! high halves, typed by signedness, then the low halves, unsigned. Division and remainder
 //! call [`Helper`] functions, written into the module only when a model divides 128-bit
-//! values. Every operation keeps Rust's release semantics: results wrap, and what Rust panics
-//! on traps at the call site, before the helper runs
+//! values. Every operation keeps Rust's release semantics: results wrap, and where Rust panics
+//! the call site branches to the `trap` label before the helper runs
 
 use std::collections::BTreeSet;
 
@@ -318,14 +318,15 @@ pub(crate) fn ctz(b: &mut Body, x: Wide) -> Reg {
     b.selp(It::U32, h, l, z)
 }
 
-/// `x` by `y`, trapping on what [`Division::trap_tests`] gives. The quotient and remainder come
-/// from a helper function, added to `helpers` for the module to write
+/// `x` by `y`, going to the label `trap` on what [`Division::trap_tests`] gives. The quotient
+/// and remainder come from a helper function, added to `helpers` for the module to write
 pub(crate) fn divide(
     b: &mut Body,
     helpers: &mut BTreeSet<Helper>,
     division: Division,
     x: Wide,
     y: Wide,
+    trap: u32,
 ) -> Wide {
     for test in division.trap_tests() {
         let dividend = test.dividend.map(|dividend| equals(b, x, dividend));
@@ -334,7 +335,7 @@ pub(crate) fn divide(
             Some(dividend) => b.plogic(PLogic::And, dividend, divisor),
             None => divisor,
         };
-        b.push(Inst::TrapIf { p });
+        b.branch(p, true, trap);
     }
     let signed = division.int.signed();
     helpers.insert(Helper::DivmodU128);

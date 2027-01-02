@@ -6,10 +6,10 @@
 //! A block may stand where a value is wanted ([`ExprKind::Block`]); a backend without
 //! expression blocks hoists it into statements first
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
+use crate::coverage::CheckCoverage;
+use crate::meta::LiveMeta;
 use crate::walk::{Node, Walk};
 
 /// An integer type
@@ -225,13 +225,13 @@ pub struct Func {
     pub body: Block,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
 }
 
 /// A place a value can be stored to
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Place {
     Local(Local),
     /// An element, whose index follows the rule of [`ExprKind::Index`]
@@ -239,7 +239,7 @@ pub enum Place {
     Field(Box<Place>, u32),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Stmt {
     /// A new local holding `init`
     Let {
@@ -297,14 +297,14 @@ pub enum Stmt {
 }
 
 /// A switch arm: the values it takes, `default` for the rest
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Arm {
     pub cases: Vec<i128>,
     pub default: bool,
     pub body: Block,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnOp {
     /// Logical not of a bool
     Not,
@@ -503,7 +503,7 @@ impl HostFn {
 /// `gm::FAILED` fails in turn. A handle is a `u32`
 ///
 /// Compiled code calls each through one native signature,
-/// `extern "C" fn(ctx: *const c_void, a: u64, b: u64, c: u64) -> u64`, its arguments in
+/// `extern "C" fn(ctx: *const c_void, a: u64, b: u64, c: u64, d: u64) -> u64`, its arguments in
 /// order, each extended to 64 bits (a bool is 0 or 1, a signed integer sign-extended) and the
 /// unused ones 0. A function that can fail packs its value's low 32 bits (a handle, a count,
 /// a bool as 0 or 1, a 32-bit integer's two's complement, which the caller sign-extends) with
@@ -520,15 +520,17 @@ pub enum ArenaFn {
     GetInt,
     /// `get_bool(x: u32) -> (bool, bool)`
     GetBool,
-    /// `eq(x: u32, y: u32) -> (bool, bool)`
+    /// `eq(x: u32, y: u32, held: u32) -> (bool, bool)`
     Eq,
-    /// `mem(x: u32, s: u32) -> (bool, bool)`
+    /// `mem(x: u32, s: u32, held: u32) -> (bool, bool)`
     Mem,
     Union,
     Inter,
     Diff,
-    /// `subseteq(x: u32, y: u32) -> (bool, bool)`
+    /// `subseteq(x: u32, y: u32, held: u32) -> (bool, bool)`
     Subseteq,
+    /// `Functions!IsInjective`
+    IsInjective,
     /// `card(s: u32) -> (i64, bool)`
     Card,
     BigUnion,
@@ -546,7 +548,7 @@ pub enum ArenaFn {
     Apply,
     /// `field(r: u32, name: u32) -> (u32, bool)`, the name a seeded string id
     Field,
-    /// `except(f: u32, x: u32, v: u32) -> (u32, bool)`
+    /// `except(f: u32, x: u32, v: u32, held: u32) -> (u32, bool)`
     Except,
     Range,
     Domain,
@@ -578,12 +580,12 @@ pub enum ArenaFn {
     VecPush,
     /// `vec_push2(v: u64, x: u32, y: u32)`: a pair, for a record's or function's buffer
     VecPush2,
-    /// `set_of_vec(v: u64) -> (u32, bool)`: the set of the buffer's handles, consuming it
+    /// `set_of_vec(v: u64, held: u32) -> (u32, bool)`: the set of the buffer's handles, consuming it
     SetOfVec,
     SeqOfVec,
     /// `rec_of_vec(v: u64) -> (u32, bool)`: the record of the buffer's (field id, value) pairs
     RecOfVec,
-    /// `fun_of_vec(v: u64) -> (u32, bool)`: the function of the buffer's (key, value) pairs
+    /// `fun_of_vec(v: u64, held: u32) -> (u32, bool)`: the function of the buffer's (key, value) pairs
     FunOfVec,
     /// `is_a_bag(x: u32) -> (bool, bool)`
     IsABag,
@@ -593,7 +595,7 @@ impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 44] = [
+    pub const ALL: [ArenaFn; 45] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -605,6 +607,7 @@ impl ArenaFn {
         ArenaFn::Inter,
         ArenaFn::Diff,
         ArenaFn::Subseteq,
+        ArenaFn::IsInjective,
         ArenaFn::Card,
         ArenaFn::BigUnion,
         ArenaFn::Powerset,
@@ -655,6 +658,7 @@ impl ArenaFn {
             ArenaFn::Inter => "inter",
             ArenaFn::Diff => "diff",
             ArenaFn::Subseteq => "subseteq",
+            ArenaFn::IsInjective => "is_injective",
             ArenaFn::Card => "card",
             ArenaFn::BigUnion => "big_union",
             ArenaFn::Powerset => "powerset",
@@ -691,8 +695,38 @@ impl ArenaFn {
         }
     }
 
+    /// Whether its answer may turn on how TLC holds the values it compares. Its last operand is
+    /// then the bits of what is known of that
+    pub const fn compares(self) -> bool {
+        matches!(
+            self,
+            ArenaFn::Eq
+                | ArenaFn::Mem
+                | ArenaFn::Union
+                | ArenaFn::Inter
+                | ArenaFn::Diff
+                | ArenaFn::Subseteq
+                | ArenaFn::IsInjective
+                | ArenaFn::BigUnion
+                | ArenaFn::Apply
+                | ArenaFn::Except
+                | ArenaFn::Range
+                | ArenaFn::FuncMerge
+                | ArenaFn::SetOfVec
+                | ArenaFn::FunOfVec
+        )
+    }
+
     /// Its parameter types and result type
     pub fn sig(self) -> (Vec<Ty>, Ty) {
+        let (mut params, ret) = self.operands();
+        if self.compares() {
+            params.push(Ty::Int(Int::U32));
+        }
+        (params, ret)
+    }
+
+    fn operands(self) -> (Vec<Ty>, Ty) {
         let (b, i, h, u) = (
             Ty::Bool,
             Ty::Int(Int::I64),
@@ -706,7 +740,7 @@ impl ArenaFn {
             ArenaFn::Int => (vec![i], ok(h)),
             ArenaFn::Interval => (vec![i.clone(), i], ok(h)),
             ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len => (vec![h], ok(i)),
-            ArenaFn::GetBool | ArenaFn::IsABag => (vec![h], ok(b)),
+            ArenaFn::GetBool | ArenaFn::IsABag | ArenaFn::IsInjective => (vec![h], ok(b)),
             ArenaFn::Eq | ArenaFn::Mem | ArenaFn::Subseteq => (vec![h.clone(), h], ok(b)),
             ArenaFn::MemLazy | ArenaFn::SubseteqLazy => (vec![h.clone(), h], ok(b)),
             ArenaFn::Union
@@ -754,7 +788,7 @@ impl ArenaFn {
 }
 
 /// A call of the sink
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum SinkCall {
     /// One successor produced by Next, before the state constraint
     Generated,
@@ -817,7 +851,7 @@ pub enum SinkProtocol {
 
 /// What a trace walk reports of one build of a state's successors, in the order `successors`
 /// makes the builds ([`crate::traced`]). Each operand is evaluated in field order
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum TraceEvent {
     /// `trace_kept(slot: u32, copies: u32, state: &State)`: a successor slot `slot` built and
     /// the CONSTRAINT keeps, with the copies of it TLC counts, each of which `successors` emits
@@ -949,20 +983,20 @@ impl TraceEvent {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Ty,
 }
 
 /// An argument of a call: by reference only where the parameter is
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum Arg {
     Value(Expr),
     Place(Place),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ExprKind {
     /// An integer of the expression's type (u128 above i128::MAX as its two's-complement twin)
     Int(i128),
@@ -1126,9 +1160,9 @@ pub enum InitStop {
     /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
     /// initial states before stopping on it
     Constraint(InitMessage),
-    /// Init raised before emitting its next state, with a fault the CPU can replay
+    /// Init raised on a state it lists no words of, with a fault the CPU can replay
     Generation {
-        fault: warpspec_abi::wire::claim::Fault,
+        fault: warpspec_abi::wire::claim::InitGeneration,
         message: InitMessage,
     },
 }
@@ -1145,8 +1179,7 @@ impl InitStop {
     }
 }
 
-/// A check that can stop a run: Core's own in source order, kept even when optimization removes
-/// one, then the lowering's, each of a value that may not fit
+/// A Core fault site, indexed in source order even when optimization removes a check
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultSite {
     /// Original index in the program's site table
@@ -1157,168 +1190,8 @@ pub struct FaultSite {
     /// Description attached to the check
     pub label: String,
     /// Source expression identity, when the check has one
+    #[serde(deserialize_with = "Option::deserialize")]
     pub expr: Option<std::num::NonZeroU64>,
-    /// The value that may not fit, which an encoding limit has and no other check does
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub misfit: Option<Misfit>,
-}
-
-/// Where the model stops a run with one trap's fault code
-///
-/// The code gives the trap's reason and stage but not its place, so the lowering works the place
-/// out from every trap it emitted ([`TrapPlaces::of`])
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrapPlaces {
-    #[serde(with = "fault_code")]
-    fault: warpspec_abi::FaultKind,
-    place: TrapPlace,
-}
-
-/// What a model can say of the place a trap stopped a run at
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TrapPlace {
-    /// Every trap with the code is this check
-    Known(String),
-    /// The trap is one of these checks, or one the model emitted without a site. Empty where
-    /// it emitted no other
-    Possible(Vec<String>),
-}
-
-impl TrapPlaces {
-    /// The places of every trap of a model that records `sites` and emitted the traps in
-    /// `unsited` with no site of their own. Statements that share one function keep each of
-    /// their sites, so a trap there is known only where one check stands for all of them
-    pub fn of(sites: &[FaultSite], unsited: &[warpspec_abi::FaultKind]) -> Vec<Self> {
-        let mut traps: Vec<(warpspec_abi::FaultKind, Vec<String>)> = Vec::new();
-        for (fault, label) in (sites.iter().map(|s| (s.fault, Some(&s.label))))
-            .chain(unsited.iter().map(|fault| (*fault, None)))
-            .filter(|(fault, _)| fault.trap_reason().is_some())
-        {
-            let at = traps
-                .iter()
-                .position(|(f, _)| *f == fault)
-                .unwrap_or_else(|| {
-                    traps.push((fault, Vec::new()));
-                    traps.len() - 1
-                });
-            let labels = &mut traps[at].1;
-            if let Some(label) = label
-                && !labels.contains(label)
-            {
-                labels.push(label.clone());
-            }
-        }
-        traps
-            .into_iter()
-            .map(|(fault, mut labels)| {
-                let place = match labels.pop() {
-                    Some(only) if labels.is_empty() && !unsited.contains(&fault) => {
-                        TrapPlace::Known(only)
-                    }
-                    last => {
-                        labels.extend(last);
-                        TrapPlace::Possible(labels)
-                    }
-                };
-                Self { fault, place }
-            })
-            .collect()
-    }
-
-    /// The reason and stage of the trap
-    pub fn fault(&self) -> warpspec_abi::FaultKind {
-        self.fault
-    }
-
-    pub fn place(&self) -> &TrapPlace {
-        &self.place
-    }
-}
-
-/// The number of a [`FaultSite`], its place in [`Meta::sites`] from 1, which a failed build
-/// leaves in the successor's first word and a claim carries as `SiteRef::Table`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SiteNumber(std::num::NonZeroU32);
-
-impl SiteNumber {
-    /// The number of the site at `index`, none past what an id holds
-    pub fn at(index: usize) -> Option<Self> {
-        let number = u32::try_from(index).ok()?.checked_add(1)?;
-        std::num::NonZeroU32::new(number).map(Self)
-    }
-
-    /// The number `site` gives, none where it is no number of a table
-    pub fn of(site: warpspec_abi::SiteRef) -> Option<Self> {
-        let warpspec_abi::SiteRef::Table(number) = site else {
-            return None;
-        };
-        let number = u32::try_from(number).ok()?;
-        std::num::NonZeroU32::new(number).map(Self)
-    }
-
-    /// The site's place in the table
-    pub fn index(self) -> usize {
-        self.0.get() as usize - 1
-    }
-
-    pub fn site(self) -> warpspec_abi::SiteRef {
-        warpspec_abi::SiteRef::Table(self.0.get().into())
-    }
-}
-
-impl Meta {
-    /// The value the build that left `site` could not fit, none where it names no such value
-    pub fn misfit(&self, site: warpspec_abi::SiteRef) -> Option<&Misfit> {
-        self.sites
-            .get(SiteNumber::of(site)?.index())?
-            .misfit
-            .as_ref()
-    }
-}
-
-/// A value a step of Next makes that its place in the state or a register cannot hold
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Misfit {
-    pub kind: MisfitKind,
-    /// The state variable the value was for, or the operator that made it
-    pub at: String,
-    /// What fits there, such as `at most 92 elements`
-    pub detail: String,
-    /// The index of the state variable whose storage was too small, none for a value that outgrew
-    /// a register before any variable was given it
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub stored: Option<u32>,
-}
-
-/// What about a value did not fit
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MisfitKind {
-    /// An integer outside the range
-    Int,
-    /// A sequence longer than there is room for
-    SeqLen,
-    /// A set with more members than there is room for
-    SetCap,
-    /// A value the form has no code for
-    Value,
-}
-
-impl std::fmt::Display for MisfitKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Int => "an integer",
-            Self::SeqLen => "a sequence",
-            Self::SetCap => "a set",
-            Self::Value => "a value",
-        })
-    }
-}
-
-impl std::fmt::Display for Misfit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} in {} ({})", self.kind, self.at, self.detail)
-    }
 }
 
 mod fault_code {
@@ -1336,17 +1209,16 @@ mod fault_code {
 }
 
 /// What verifying a witness needs when it runs the initial predicate again
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitReplay {
     /// The initial walk is independent of TLC registers
     Independent,
     /// The verifier cannot defer register reads, or independence is unproven
-    #[default]
     LiveRegisters,
 }
 
 /// What the host needs besides the code
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
     /// u64 words per state
@@ -1364,62 +1236,35 @@ pub struct Meta {
     pub symmetry: bool,
     /// Whether the cfg's VIEW fingerprints the states (`fingerprint` hashes the view), so one
     /// fingerprint can stand for several states
-    #[serde(default)]
     pub view: bool,
     /// Initial occurrences the search must replay without consulting the fingerprint table
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
+    /// The variables that a state the constraints drop, or raise on, may hold as a set TLC has
+    /// not built. Their words in such a state say nothing
+    pub unbuilt: Vec<u32>,
     /// The first error after the initial states already generated
+    #[serde(deserialize_with = "Option::deserialize")]
     pub init_stop: Option<InitStop>,
     /// A compiled pass needs no replay, but a witness must repeat Init
-    #[serde(default)]
     pub init_replay: InitReplay,
     /// Whether `invariants_hold` fails with one code only (the generated model's
     /// `INV_ONE_CODE`), so the lowest code a level reports is the first TLC meets
-    #[serde(default)]
     pub inv_one_code: bool,
     /// Used bits of the one packed word that is each state's own key (the generated model's
     /// `DENSE_KEY_BITS`): its fingerprint mixes the word as it is, so a dense bitmap over the
     /// word holds what a fingerprint table would. 0 for every other model
-    #[serde(default)]
     pub dense_key_bits: u32,
-    /// Whether the lowering left out an INVARIANT or PROPERTY TLC checks, as only a probe's may:
-    /// no verdict comes from the module
-    pub dropped_checks: bool,
-    /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
-    /// A verdict backend must retain these checks
-    pub pruned_checks: bool,
-    /// Whether the module contains those checks: the
-    /// slots' `pruned_<k>`, their [`SinkCall::Pruned`] calls and `init_pruned`
-    #[serde(default)]
-    pub pruned_lowered: bool,
-    /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one code
-    /// each as `Sink::pruned` takes it, when the lowering kept the checks
-    #[serde(default)]
-    pub init_pruned: Vec<u32>,
-    /// The place in Init's order of each of `init`'s states, then of each `init_pruned` entry:
-    /// how many initial states Init generated before its state. Empty when they are the
-    /// kept states' own indices with none pruned, and for a model from a generator before it,
-    /// whose kept states come first
-    #[serde(default)]
+    /// Which of the checks TLC makes the code holds
+    pub checks: CheckCoverage,
+    /// The place in Init's order of each of `init`'s states, then of each failing pruned
+    /// state ([`PrunedCodes::init`](crate::coverage::PrunedCodes::init)): how many initial
+    /// states Init generated before its state. Empty when the places are the entries' own
+    /// indices
     pub init_at: Vec<u32>,
     /// Fault sites in Core order, including checks optimized away
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites: Vec<FaultSite>,
-    /// Where each trap the code emits can have stopped a run
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trap_places: Vec<TrapPlaces>,
     /// Ordered TLC action index per executable slot
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlc_action_ids: Vec<u32>,
-    /// The flag set in a pruned state's code when it fails a `[][A]_v` or initial `[]P`
-    /// property rather than an invariant, when the lowering kept the checks
-    #[serde(default)]
-    pub pruned_property: u32,
-    /// The code of a pruned successor whose sequence its slot cut short, when the lowering
-    /// kept the checks
-    #[serde(default)]
-    pub pruned_truncated: u32,
     /// Whether the model calls the checker's runtime ([`HostFn`]), with `rt_start` replaying
     /// what Init printed and set
     pub runtime: bool,
@@ -1428,18 +1273,16 @@ pub struct Meta {
     pub one_worker: bool,
     /// Whether the search prints with Print or PrintT, so one worker checks in TLC's order;
     /// Init's prints alone, which `rt_start` replays, leave it false
-    #[serde(default)]
     pub prints: bool,
     /// Effects evaluated again when TLC recovers a behavior
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub recovery: Option<RecoveryEffects>,
     /// Whether the functions and liveness atoms are [`crate::opt::optimize`]d already
     /// ([`crate::opt::optimize_lowered`]), so a backend compiles them as they are
-    #[serde(default)]
     pub optimized: bool,
     /// The state layout a counterexample trace decodes this module's states by, for a verdict
     /// module lowered with one: the Rust runner pairs the module with that layout only
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub layout: Option<LayoutId>,
 }
 
@@ -1469,6 +1312,39 @@ impl LayoutId {
 }
 
 impl Meta {
+    /// The metadata of a module with no states, properties or reductions, holding `checks`.
+    /// Everything but `checks` says the module has nothing of the kind, so a lowering sets each
+    /// one it has
+    pub fn empty(checks: CheckCoverage) -> Self {
+        Self {
+            words: 0,
+            init: Vec::new(),
+            init_generated: 0,
+            check_deadlock: false,
+            invariant_names: Vec::new(),
+            inv_eval_error: warpspec_abi::INV_EVAL_ERROR,
+            inv_overflow: warpspec_abi::INV_OVERFLOW,
+            symmetry: false,
+            view: false,
+            unkeyed_init: Vec::new(),
+            unbuilt: Vec::new(),
+            init_stop: None,
+            init_replay: InitReplay::LiveRegisters,
+            inv_one_code: false,
+            dense_key_bits: 0,
+            checks,
+            init_at: Vec::new(),
+            sites: Vec::new(),
+            tlc_action_ids: Vec::new(),
+            runtime: false,
+            one_worker: false,
+            prints: false,
+            recovery: None,
+            optimized: false,
+            layout: None,
+        }
+    }
+
     /// Whether the initial VIEW stops the search
     pub fn view_init_error(&self) -> bool {
         self.init_stop == Some(InitStop::View)
@@ -1480,7 +1356,7 @@ impl Meta {
         !self.view
             && !self.init.is_empty()
             && self.init_stop.is_none()
-            && self.init_pruned.is_empty()
+            && (self.checks.pruned_codes()).is_none_or(|codes| codes.init.is_empty())
             && self.init_generated.checked_mul(self.words) == Some(self.init.len() as u64)
     }
 }
@@ -1498,59 +1374,35 @@ pub enum Liveness {
     Unsupported(String),
 }
 
-/// The `live` module of a model whose atoms lowered; it serializes as the metadata the
-/// liveness kernels' host reads ([`crate::meta::LiveMeta`]), its tables flattened in
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// The `live` module of a model whose atoms lowered
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Live {
-    /// Atoms over one state, then atoms over a step
-    pub state_atoms: u64,
-    pub step_atoms: u64,
+    /// The atoms, the property conjuncts, fairness and tableaux over them
+    pub tables: LiveMeta,
     /// `live_state(s, init, out)` and `live_step(s, t, real, out)`, which set atom bits in
     /// `out` and return 0, or the 1-based atom whose evaluation failed
-    #[serde(skip)]
     pub funcs: Vec<Func>,
-    /// The module's tables (atom names, fairness, property conjuncts and tableaux), by the
-    /// snake_case form of each constant's name
-    #[serde(flatten)]
-    pub tables: BTreeMap<String, Table>,
 }
 
 impl Live {
     /// The tables as the liveness pass's hosts read them, every index in range
-    pub fn meta(&self) -> Result<crate::meta::LiveMeta, String> {
-        let m = serde_json::to_value(self)
-            .and_then(serde_json::from_value::<crate::meta::LiveMeta>)
-            .map_err(|e| format!("the liveness tables do not parse: {e}"))?;
-        if (u64::from(m.state_atoms), u64::from(m.step_atoms))
-            != (self.state_atoms, self.step_atoms)
-        {
-            return Err("the liveness tables' atom counts are not the module's".into());
-        }
-        m.check()
+    pub fn meta(&self) -> Result<&LiveMeta, String> {
+        self.tables
+            .check()
             .map_err(|e| format!("the liveness tables are inconsistent: {e}"))?;
-        Ok(m)
+        Ok(&self.tables)
     }
 
     /// u64 words of state atom bits, one at least so every buffer has a word
     pub fn state_words(&self) -> u64 {
-        self.state_atoms.div_ceil(64).max(1)
+        self.tables.state_words() as u64
     }
 
     /// u64 words of step atom bits, one at least
     pub fn step_words(&self) -> u64 {
-        self.step_atoms.div_ceil(64).max(1)
+        self.tables.step_words() as u64
     }
-}
-
-/// A constant table of the `live` module: nested slices and tuples of strings, integers and
-/// bools, serialized as JSON arrays
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Table {
-    Int(u64),
-    Bool(bool),
-    Str(String),
-    List(Vec<Table>),
 }
 
 /// A lowered model: its constants and functions, with `successors`, `invariants_hold` and
@@ -1564,7 +1416,7 @@ pub struct Module {
     /// still writes the safety search
     pub live: Liveness,
     /// How a counterexample trace prints a state CONSTRAINT or ACTION_CONSTRAINT prunes, for a
-    /// module lowered with those checks ([`Meta::pruned_lowered`]): the decoders, or why they
+    /// module lowered with those checks: the decoders, or why they
     /// are outside the subset, which leaves the search's checks intact
     pub pruned_trace: Option<Result<PrunedTrace, String>>,
     /// The interned-value arena the code's [`ExprKind::Arena`] calls reach, for a model whose
@@ -1632,7 +1484,7 @@ pub struct PrunedTrace {
     /// The strings the visitor calls name, by index
     pub strings: Vec<String>,
     /// `init_pruned_var`: the visitor calls that decode variable `i` of the initial state at
-    /// index `j` of [`Meta::init_pruned`], by `(j, i)`
+    /// index `j` of [`PrunedCodes::init`](crate::coverage::PrunedCodes::init), by `(j, i)`
     pub init: Vec<((usize, usize), Vec<VisitOp>)>,
 }
 

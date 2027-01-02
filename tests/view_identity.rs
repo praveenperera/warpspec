@@ -22,6 +22,26 @@ fn check_with(backend: &str, body: &str, config: &str, exit: i32, extra: &[&str]
 }
 
 fn check_module(backend: &str, module: &str, config: &str, exit: i32, extra: &[&str]) -> Value {
+    let report = report_of(backend, module, config, exit, extra);
+    if backend != AUTO_COLD && exit != 1 {
+        assert_eq!(report["cpu_backend"], backend, "{report}");
+    }
+    report
+}
+
+/// Checks a model whose initial states fail where a forced compiler declines it: the interpreter
+/// checks those states and gives TLC's answer
+fn check_initially(backend: &str, body: &str, config: &str, exit: i32) -> Value {
+    let module = format!("EXTENDS Integers, Sequences, TLC\nVARIABLES x, y\n{body}");
+    let report = report_of(backend, &module, &format!("VIEW V\n{config}"), exit, &[]);
+    if matches!(backend, "jit" | "rustc") {
+        assert!(report["cpu_backend"].is_null(), "{report}");
+        assert_eq!(report["compile"]["outcome"], "declined", "{report}");
+    }
+    report
+}
+
+fn report_of(backend: &str, module: &str, config: &str, exit: i32, extra: &[&str]) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Projected.tla");
     fs::write(
@@ -51,9 +71,6 @@ fn check_module(backend: &str, module: &str, config: &str, exit: i32, extra: &[&
         "{backend}: {module}: {report}"
     );
     assert_eq!(report["exit_code"], exit);
-    if backend != AUTO_COLD && exit != 1 {
-        assert_eq!(report["cpu_backend"], backend, "{report}");
-    }
     report
 }
 
@@ -83,10 +100,8 @@ enum Storage {
 enum Compiled {
     Answers,
     Declines,
-    /// Declines because the answer turns on the order in which TLC lists a set of mixed kinds
-    Unsettled,
 }
-use Compiled::{Answers, Declines, Unsettled};
+use Compiled::{Answers, Declines};
 
 /// Runs `module`, which TLC ends with `tlc_exit` after two states, on every backend in every
 /// storage mode it has. `interpreted` is the interpreter's exit, and `auto`'s where nothing
@@ -120,19 +135,7 @@ fn answers_as_tlc_or_stops(
                     };
                     let report = check_module(backend, module, config, exit, extra);
                     if exit == 1 {
-                        let searches = match (backend, storage) {
-                            (AUTO_COLD, Storage::Exact) | ("interp", _) => false,
-                            (_, Storage::Compact) => !viewed,
-                            _ => true,
-                        };
-                        stops_for(
-                            if searches && compiled == Unsettled {
-                                "unsettled"
-                            } else {
-                                "unsupported"
-                            },
-                            &report,
-                        );
+                        stops_for("unsupported", &report);
                     } else {
                         assert_eq!(
                             counts(&report),
@@ -266,24 +269,18 @@ Inv == x # 1"#;
 }
 
 fn fault_order(backend: &str) {
-    // the compiled backends decline a VIEW that asserts
-    let interpreted = matches!(backend, AUTO_COLD | "interp");
-    let report = check(
+    let report = check_initially(
         backend,
         r#"Init == x \in 0..2 /\ y = 9
 Next == UNCHANGED <<x,y>>
 V == IF x = 1 THEN Assert(FALSE, "bad") ELSE x
 Keep == x # 0"#,
         "CONSTRAINT Keep",
-        if interpreted { 75 } else { 1 },
+        75,
     );
-    if interpreted {
-        assert_eq!(counts(&report), (0, 2, 1));
-        assert_eq!(closing(&report)["queue"], 0);
-        assert_eq!(report["error"]["kind"], "init_evaluation");
-    } else {
-        stops_unsupported(&report);
-    }
+    assert_eq!(counts(&report), (0, 2, 1));
+    assert_eq!(closing(&report)["queue"], 0);
+    assert_eq!(report["error"]["kind"], "init_evaluation");
 
     let report = check(
         backend,
@@ -545,18 +542,17 @@ fn a_projection_cannot_repeat_effects() {
 
 #[test]
 fn ambiguous_handle_equality_has_no_compiled_verdict() {
-    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        let report = check(
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
+        let report = check_initially(
             backend,
             r#"Init == (x = 0 \/ x = TRUE) /\ y = 0
 Next == UNCHANGED x /\ y' = 1
 V == x = 0"#,
             "",
-            1,
+            75,
         );
-        assert_eq!(report["result"], "stopped");
-        assert_eq!(report["error"]["reason"], "unsupported");
-        assert!(report["stats"].is_null() && report["trace"].is_null());
+        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(counts(&report), (1, 2, 1));
     }
 }
 
@@ -565,9 +561,9 @@ fn a_stored_filter_answers_where_tlc_has_listed_it_or_the_candidate_is_known() {
     for view in ["<<x,y>>", "x"] {
         // TLC passes with the pair and exits 76 with x alone, where the interpreter stops
         let (model_value, interpreted) = if view == "x" { (76, 1) } else { (0, 0) };
-        for (test, tlc_exit, interpreted) in [
-            (r"{1} \in y", 0, 0),
-            (r"m \notin y", model_value, interpreted),
+        for (test, tlc_exit, interpreted, compiled) in [
+            (r"{1} \in y", 0, 0, Answers),
+            (r"m \notin y", model_value, interpreted, Declines),
         ] {
             answers_as_tlc_or_stops(
                 &format!(
@@ -582,7 +578,7 @@ V == {view}"
                 "INVARIANT Inv\nCHECK_DEADLOCK FALSE\nVIEW V\nCONSTANT m = m",
                 tlc_exit,
                 interpreted,
-                Declines,
+                compiled,
             );
         }
     }
@@ -600,7 +596,7 @@ fn stored_powersets_keep_their_membership_errors() {
         (power, "", member, 76, Answers),
         (union, "x", member, 76, Answers),
         (union, "", member, 76, Answers),
-        (power, "", r#"{"a", 2} \notin y"#, 76, Unsettled),
+        (power, "", r#"{"a", 2} \notin y"#, 76, Answers),
         (power, "x", r"~({m} \subseteq y)", 76, Answers),
         ("{{}, {1}}", "x", member, 0, Answers),
         (filter, "<<x,y>>", member, 0, Declines),
@@ -755,8 +751,8 @@ Inv == p \in Node \X SUBSET Node"
 }
 
 /// Each candidate meets a powerset TLC keeps lazily. A compiled backend declines a stored filter
-/// or `UNION` and a set of mixed kinds, and the interpreter stops where TLC's answer turns on
-/// whether it has listed a stored filter. The exits are TLC 2026.11.28's
+/// whose listing does not show the kinds of the members it drops, and the interpreter stops where
+/// TLC's answer turns on whether it has listed a stored filter. The exits are TLC 2026.11.28's
 #[test]
 fn powerset_candidates_answer_as_tlc_or_stop() {
     let power = "SUBSET {1}";
@@ -777,7 +773,7 @@ fn powerset_candidates_answer_as_tlc_or_stop() {
         (nested, r"{{m}} \notin y", 0, Answers),
         (pairs, r"<<1, {1}>> \in y", 0, Answers),
         (pairs, r"<<1, m>> \notin y", 76, Answers),
-        (pairs, r#"<<1, {"a", 2}>> \notin y"#, 76, Unsettled),
+        (pairs, r#"<<1, {"a", 2}>> \notin y"#, 76, Answers),
         (kept_empty, r"{m} \notin y", 0, Declines),
         (kept_empty, r#"{"a"} \notin y"#, 76, Declines),
         // a filter written in the test is never listed first either
@@ -785,12 +781,12 @@ fn powerset_candidates_answer_as_tlc_or_stop() {
             "{}",
             r#"{"a"} \notin {Q \in SUBSET {1, 2} : Q = {}}"#,
             76,
-            Unsettled,
+            Answers,
         ),
         (r"(SUBSET {1}) \X {}", r"<<m, 1>> \notin y", 76, Answers),
         (hidden_base, r"{1} \in y", 76, Declines),
-        (r"UNION {SUBSET {1}, {{2}}}", r"{1} \in y", 0, Declines),
-        (r"UNION {SUBSET {1}, {{2}}}", r"m \notin y", 76, Declines),
+        (r"UNION {SUBSET {1}, {{2}}}", r"{1} \in y", 0, Answers),
+        (r"UNION {SUBSET {1}, {{2}}}", r"m \notin y", 76, Answers),
     ] {
         let module = format!(
             r"EXTENDS Integers
@@ -814,18 +810,30 @@ V == x"
 /// TLC tests membership in a set it keeps lazily through the sets it was built from, which the
 /// listed members may hide: a filter, `\cap` or `\` drops some, and an empty factor drops them
 /// all. Comparing the candidate with a hidden member can be TLC's error. A compiled backend
-/// raises it for a set with an empty factor and declines a stored filter, `\cap` or `\`. The
-/// exits and counts are TLC 2026.11.28's
+/// raises it for a set with an empty factor and declines a stored filter, `\cap` or `\` whose
+/// listing does not show the kinds of what it drops. The exits and counts are TLC 2026.11.28's
 #[test]
 fn sets_hiding_members_answer_as_tlc_or_stop() {
     let every = ["x"].as_slice();
     let both = ["x", ""].as_slice();
     let listed = ["x", "<<x, y>>"].as_slice();
-    let all = ["x", "<<x, y>>", ""].as_slice();
+    let unviewed = [""].as_slice();
     let kept_model = r#"{p \in {m, "a"} \X {1} : p[1] = m}"#;
     let kept_none = r"{p \in {1} \X {1} : p[1] = 2}";
     let kept_function = r#"{f \in [{1} -> {m, "a"}] : f[1] = m}"#;
     let no_edges = r"{e \in {1, 2} \X {1, 2} : FALSE}";
+    // listings that show a set with no members, or members of one kind out of several
+    let kept_empty = r"{Q \in SUBSET {1, 2} : Q = {}}";
+    let kinds = r#"({1} \X {1}) \cup ({2} \X {"a"})"#;
+    let kept_kind = format!("{{p \\in {kinds} : p[1] = 1}}");
+    let kept_united = r#"{p \in UNION {{1} \X {1}, {2} \X {"a"}} : p[1] = 1}"#;
+    let without_kind = format!("({kinds}) \\ {{<<2, \"a\">>}}");
+    let common_kind = format!("({kinds}) \\cap ({{1}} \\X {{1, 2}})");
+    let (kept_kind, without_kind, common_kind) = (
+        kept_kind.as_str(),
+        without_kind.as_str(),
+        common_kind.as_str(),
+    );
     // the interpreter stops on a stored filter whose answer turns on whether TLC has listed it
     let stops = 1;
     for (set, test, views, tlc_exit, interpreted, compiled) in [
@@ -920,6 +928,65 @@ fn sets_hiding_members_answer_as_tlc_or_stop() {
             Declines,
         ),
         (
+            kept_empty,
+            r#"{{"a"}} \cap y = {}"#,
+            every,
+            76,
+            stops,
+            Declines,
+        ),
+        (
+            kept_empty,
+            r#"~({{"a"}} \subseteq y)"#,
+            every,
+            76,
+            stops,
+            Declines,
+        ),
+        (
+            r"{Q \in SUBSET {1, 2} : Q = {}} \cup {{}}",
+            r#"{"a"} \notin y"#,
+            every,
+            76,
+            stops,
+            Declines,
+        ),
+        (
+            r"(SUBSET {1, 2}) \ {{1}, {2}, {1, 2}}",
+            r#"{"a"} \notin y"#,
+            every,
+            76,
+            76,
+            Declines,
+        ),
+        (
+            r"{p \in {1, 2} \X SUBSET {1} : p[2] = {}}",
+            r#"<<1, {"a"}>> \notin y"#,
+            every,
+            76,
+            stops,
+            Declines,
+        ),
+        (
+            r"{f \in [{1} -> SUBSET {1}] : f[1] = {}}",
+            r#"<<{"a"}>> \notin y"#,
+            every,
+            76,
+            stops,
+            Declines,
+        ),
+        (kept_kind, r"<<2, 1>> \notin y", every, 76, stops, Declines),
+        (
+            kept_united,
+            r"<<2, 1>> \notin y",
+            every,
+            76,
+            stops,
+            Declines,
+        ),
+        (without_kind, r"<<2, 1>> \notin y", every, 76, 76, Declines),
+        (common_kind, r"<<2, 1>> \notin y", every, 76, 76, Declines),
+        (
             r"{1} \X {}",
             r#"<<"a", 1>> \notin y"#,
             both,
@@ -959,7 +1026,7 @@ fn sets_hiding_members_answer_as_tlc_or_stop() {
             listed,
             0,
             0,
-            Declines,
+            Answers,
         ),
         (
             r"{i \in SUBSET {1} : TRUE}",
@@ -967,10 +1034,12 @@ fn sets_hiding_members_answer_as_tlc_or_stop() {
             listed,
             0,
             0,
-            Declines,
+            Answers,
         ),
-        // the sets behind an empty listing hold pairs of the candidate's own sort
-        (no_edges, r"<<1, 2>> \notin y", all, 0, 0, Declines),
+        // the sets behind an empty listing hold pairs of the candidate's own sort, which only
+        // the run without a VIEW, having listed the set, does not ask
+        (no_edges, r"<<1, 2>> \notin y", listed, 0, 0, Declines),
+        (no_edges, r"<<1, 2>> \notin y", unviewed, 0, 0, Answers),
         (r"{1, 2} \X {}", r"<<1, 2>> \notin y", both, 0, 0, Answers),
         (
             r"({1} \X {2}) \cup ({3} \X {})",
@@ -1035,9 +1104,9 @@ Inv == IF x = 0 THEN TRUE ELSE {test}"
 }
 
 /// A variable's steps may hide members of different sorts, which TLC compares a candidate with
-/// only while the filter is unlisted. The interpreter answers wherever TLC does, and no compiled
-/// backend answers from a stored filter. The exits are TLC 2026.11.28's, every one with its two
-/// states generated and distinct
+/// only while the filter is unlisted. The interpreter answers wherever TLC does, and a compiled
+/// backend answers from a stored filter only once a fingerprint has listed it. The exits are TLC
+/// 2026.11.28's, every one with its two states generated and distinct
 #[test]
 fn steps_hiding_joinable_members_answer_as_tlc_or_stop() {
     let ints = r"{1} \X {1}";
@@ -1075,10 +1144,11 @@ Next == x = 0 /\ x' = 1 /\ y' = {{p \in {second} : FALSE}}
 Inv == {guard}{test}
 V == x"
         );
+        let compiled = if view { Declines } else { Answers };
         let view = if view { "\nVIEW V" } else { "" };
         let cfg = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m{view}");
         // the interpreter stops on a stored filter whose answer turns on whether TLC has listed it
         let interpreted = if tlc_exit == 0 { 0 } else { 1 };
-        answers_as_tlc_or_stops(&module, &cfg, tlc_exit, interpreted, Declines);
+        answers_as_tlc_or_stops(&module, &cfg, tlc_exit, interpreted, compiled);
     }
 }

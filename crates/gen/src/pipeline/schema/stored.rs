@@ -114,12 +114,10 @@ impl<'l> Stored<'l> {
             (
                 Sort::Seq(elem),
                 VarRepr::Seq {
-                    max_len,
-                    elem: repr,
-                    ..
+                    len, elem: repr, ..
                 },
             ) => StoredForm::Seq {
-                max_len: *max_len,
+                max_len: len.most(),
                 elem: part(elem, repr)?,
             },
             (Sort::Tuple(sorts), VarRepr::Tuple(reprs)) if sorts.len() == reprs.len() => {
@@ -142,10 +140,16 @@ impl<'l> Stored<'l> {
                         .collect::<Result<_, _>>()?,
                 )
             }
+            (Sort::Function { dom, range }, VarRepr::Function { keys, range: repr }) => {
+                StoredForm::Function {
+                    dom,
+                    keys,
+                    range: part(range, repr)?,
+                }
+            }
             (
                 Sort::Function { dom, range },
-                VarRepr::Function { keys, range: repr }
-                | VarRepr::Map {
+                VarRepr::Map {
                     universe: keys,
                     range: repr,
                 },
@@ -366,7 +370,7 @@ mod tests {
 
     use super::{AtomCounts, SetForm, Stored, StoredForm};
     use crate::pipeline::schema::{
-        Bounds, LayoutDecision, LayoutPlan, Sort, StateSchema, VarRepr, Width,
+        Bounds, LayoutDecision, LayoutPlan, SeqLength, Slots, Sort, StateSchema, VarRepr, Width,
     };
 
     const FEW: AtomCounts = AtomCounts {
@@ -423,9 +427,6 @@ mod tests {
             schema: schema(vars),
             view: view.map(|v| schema(vec![v])),
             has_symmetry: false,
-            has_constraints: false,
-            has_action_constraints: false,
-            has_pruned_checks: false,
             has_liveness: false,
         }
     }
@@ -445,7 +446,7 @@ mod tests {
                 pair(),
                 VarRepr::Function {
                     keys: Vec::new(),
-                    range: Box::new(int()),
+                    range: Slots::alike(int()),
                 },
             ),
             (record, VarRepr::Record(vec![("b".into(), int())])),
@@ -490,8 +491,8 @@ mod tests {
         let nested = (
             Sort::Seq(Box::new(as_list.0.clone())),
             VarRepr::Seq {
-                max_len: 1,
-                elem: Box::new(as_list.1.clone()),
+                len: SeqLength::AtMost(1),
+                elem: Slots::alike(as_list.1.clone()),
                 word_bits: Width::new(10),
             },
         );

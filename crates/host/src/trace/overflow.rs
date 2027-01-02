@@ -4,6 +4,7 @@
 use super::*;
 use super::value::MissingValue;
 use color_eyre::eyre::Result;
+use warpspec_abi::wire::claim::ConstraintKind;
 use crate::generated::{Failed, Fault, OverflowAction, Spec};
 
 /// The action that overflows from `last`, the `n`th state of a behavior, expanded again at
@@ -31,7 +32,7 @@ pub(super) fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: Pr
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let action = P::overflow_action(last, checks);
-    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, stage, .. }) if stage.is_pruning());
+    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, stage, .. }) if ConstraintKind::of(stage).is_some());
     let vals = (successor && raised_in_pruning).then(|| {
         let mut values = Vec::new();
         for (i, &var) in P::meta().var_names.iter().enumerate() {

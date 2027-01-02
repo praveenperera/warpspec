@@ -150,9 +150,9 @@ fn separate_tag_spaces() {
                 site: NO_SITE
             })
     );
-    assert!(TraceSlots::from_model(true, true, false).is_err());
+    assert!(TraceSlots::from_model(true, false).is_err());
     assert!(matches!(
-        TraceSlots::from_model(true, true, true),
+        TraceSlots::from_model(true, true),
         Ok(TraceSlots::WithPruned)
     ));
 }
@@ -287,7 +287,12 @@ fn init_tail_counts() {
         CheckMode::Generate,
         CheckMode::Conform,
     ];
-    let ends = [InitEnd::Generation, InitEnd::Incomplete, InitEnd::Check];
+    let ends = [
+        InitEnd::Generation,
+        InitEnd::Incomplete,
+        InitEnd::Fingerprint,
+        InitEnd::Check,
+    ];
     let mode = modes[kani::any::<usize>() % modes.len()];
     let end = ends[kani::any::<usize>() % ends.len()];
     let checked: u64 = kani::any();
@@ -301,7 +306,8 @@ fn init_tail_counts() {
     };
     let result = tail.close(mode, checked, inserted, end);
 
-    let emitted = u128::from(checked) + u128::from(end == InitEnd::Incomplete);
+    let emitted =
+        u128::from(checked) + u128::from(matches!(end, InitEnd::Incomplete | InitEnd::Fingerprint));
     let total = emitted + if batch { u128::from(remaining) } else { 0 };
     let stream = !batch && matches!(mode, CheckMode::Bfs | CheckMode::Continue);
     let vector = batch && mode == CheckMode::Dfid;
@@ -478,14 +484,14 @@ fn pruned_host_bit() {
 #[kani::proof]
 fn fault_kind_trap_round_trip() {
     use crate::fault::{
-        FAULT_KIND_MASK, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
+        FAULT_KIND_MASK, FAULT_ON_SUCCESSOR, FAULT_OVERFLOW, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
         FAULT_VALID_MASK, FaultCause, FaultKind, NextFault, TrapReason,
     };
 
     let code: u32 = kani::any();
     if let Some(kind) = FaultKind::from_code(code) {
         assert!(code & !FAULT_VALID_MASK == 0);
-        assert!(code & FAULT_PRUNING != FAULT_PRUNING);
+        assert!((code & FAULT_ON_SUCCESSOR).count_ones() <= 1);
         assert!(kind.to_code() == code);
         let trap_id = (code & FAULT_TRAP_MASK) >> FAULT_TRAP_SHIFT;
         if trap_id != 0 {

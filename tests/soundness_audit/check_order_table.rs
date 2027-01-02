@@ -9,7 +9,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
+use crate::evaluation_order::{
+    Decline, assert_decline_noted, assert_declined, forces_compiled, leaves_initial_open,
+};
 use crate::harness::AUTO_COLD;
 use crate::support::{check, check_all_modes, stopped_counts, tlc, write_spec};
 
@@ -85,6 +87,11 @@ enum Tlc {
 }
 
 impl Tlc {
+    /// Whether an initial state fails, which the interpreter finds where the compiler declines
+    fn fails_initially(self) -> bool {
+        matches!(self, Self::InitError(..) | Self::Violated(12, _, &[_]))
+    }
+
     fn code(self) -> i32 {
         match self {
             Self::Ok => 0,
@@ -499,7 +506,7 @@ OkP == [][x' > 0]_x
     });
 }
 
-/// The packed set cannot tell how TLC checks membership of a lazy product
+/// The property asks a held product for its member in a step the CONSTRAINT prunes
 #[test]
 fn pruned_action_property_trap_is_not_a_tlc_error() {
     use crate::support::{Tlc as Report, assert_report};
@@ -513,13 +520,8 @@ P == [][x' # 3 \/ <<1, 2>> \in f']_x
 ====
 "#;
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nPROPERTY P\n";
-    pruned_runs(tla, cfg, |at, compiled, code, v| {
-        let want = if compiled {
-            Report::Unsupported
-        } else {
-            Report::Passed((3, 4, 3))
-        };
-        assert_report(at, code, v.clone(), &want);
+    pruned_runs(tla, cfg, |at, _, code, v| {
+        assert_report(at, code, v.clone(), &Report::Passed((3, 4, 3)));
     });
 }
 
@@ -638,12 +640,15 @@ fn check_case(case: Case) {
             }
             let extra: Vec<String> = mode.check_args().iter().map(|a| a.to_string()).collect();
             let (code, v) = check(&p, &c, backend, &extra);
-            if forces_compiled(backend)
-                && let Some(why) = decline
-            {
-                assert_declined(&at, code, &v, why);
-            } else {
-                assert_tlc(&at, mode, case.tlc[m], &case, code, &v);
+            let why = decline.filter(|_| forces_compiled(backend));
+            let answered = case.tlc[m].fails_initially() && leaves_initial_open(&v);
+            match why {
+                Some(why) if !answered => assert_declined(&at, code, &v, why),
+                Some(why) => {
+                    assert_tlc(&at, mode, case.tlc[m], &case, code, &v);
+                    assert_decline_noted(&at, &v, why);
+                }
+                None => assert_tlc(&at, mode, case.tlc[m], &case, code, &v),
             }
         }
     }

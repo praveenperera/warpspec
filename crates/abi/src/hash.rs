@@ -2,26 +2,28 @@
 //! schema tags automatically move cache and contract fingerprints without manual version bumps.
 
 use crate::fault::{
-    FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_TRAP_MASK, FAULT_TRAP_SHIFT,
-    FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultStage, RaisedKind,
-    TrapReason, ViolationKind,
+    FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_FINGERPRINT,
+    FAULT_KIND_MASK, FAULT_MODULE, FAULT_ON_SUCCESSOR, FAULT_OVERFLOW, FAULT_TRAP_MASK,
+    FAULT_TRAP_SHIFT, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK, FaultCause, FaultStage,
+    RaisedKind, TrapReason, ViolationKind,
+};
+use crate::kernel::{
+    ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT,
+    ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL, NEED_DISABLED,
 };
 use crate::packed::{
-    BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_EDGES_FULL,
-    ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT, ERR_SET_FULL, ERR_STATES_FULL,
-    ERR_TABLE_FULL, FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR,
-    INV_OVERFLOW, INV_TRAP_MASK, INV_TRAP_SHIFT, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ,
-    KIND_SET, MULT_MAX, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY,
-    PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, SATURATED, SUCC_CONSTRAINED, SUCC_KEPT,
-    SUCC_OVERFLOW, SUCC_PRUNED, TRUNCATED_SITE,
+    BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, FORK_SITE, GENERATED_SITE,
+    INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW, INV_TRAP_MASK, INV_TRAP_SHIFT,
+    InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, MULT_MAX, NO_SITE, NO_SLOT,
+    OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED,
+    SATURATED, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, TRUNCATED_SITE,
 };
 use crate::stop::{
     CapacityKind, CheckerCauseKind, GenHintKind, RaisedOn, StopKind, StopReason,
     TemporalFailureKind,
 };
 use crate::trace_recovery::TracedBuild;
-use crate::{ABI_VERSION, ENTRY_SYMBOL, MAX_WORDS, MIN_ABI_VERSION, WIDTHS};
+use crate::{ABI_VERSION, ENTRY_SYMBOL, MAX_WORDS, WIDTHS};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -141,7 +143,6 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
         .write_bytes(b"warpspec-abi")
         .write_bytes(b"runner-wire-2")
         .write_u32(ABI_VERSION)
-        .write_u32(MIN_ABI_VERSION)
         .write_bytes(ENTRY_SYMBOL.as_bytes())
         .write_u64(MAX_WORDS as u64),
     WIDTHS,
@@ -189,14 +190,15 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_u64(ERR_STATES_FULL)
 .write_u64(ERR_EDGES_FULL)
 .write_u64(ERR_INIT)
-.write_u64(NEED_DISABLED)
+.write_u64(NEED_DISABLED as u64)
 .write_u32(FAULT_KIND_MASK)
 .write_u32(FAULT_OVERFLOW)
 .write_u32(FAULT_EVAL)
 .write_u32(FAULT_ASSERT)
 .write_u32(FAULT_CONSTRAINT)
 .write_u32(FAULT_ACTION_CONSTRAINT)
-.write_u32(FAULT_PRUNING)
+.write_u32(FAULT_FINGERPRINT)
+.write_u32(FAULT_ON_SUCCESSOR)
 .write_u32(FAULT_MODULE)
 .write_u32(FAULT_UNDEFINED)
 .write_u32(FAULT_UNKNOWN)
@@ -267,6 +269,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(FaultStage::Next.as_wire().as_bytes())
 .write_bytes(FaultStage::Constraint.as_wire().as_bytes())
 .write_bytes(FaultStage::ActionConstraint.as_wire().as_bytes())
+.write_bytes(FaultStage::Fingerprint.as_wire().as_bytes())
 .write_bytes(FaultCause::EncodingLimit.violation_kind().as_bytes())
 .write_bytes(FaultCause::EvalError.violation_kind().as_bytes())
 .write_bytes(FaultCause::AssertFalse.violation_kind().as_bytes())

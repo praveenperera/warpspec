@@ -28,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 use crate::gpu::{Blocker, Kind, PRUNED_HINT};
 use crate::ir::{
@@ -143,15 +144,41 @@ impl Purpose for VerdictReady {
     const VERDICT: bool = true;
 }
 
+/// What was verified and the digest computed from it alone, one for every copy of a [`Verified`]
+#[derive(Debug)]
+struct Executable {
+    module: Module,
+    digest: OnceLock<String>,
+}
+
+impl Executable {
+    fn new(module: Module) -> Arc<Self> {
+        Arc::new(Self {
+            module,
+            digest: OnceLock::new(),
+        })
+    }
+
+    fn into_module(self: Arc<Self>) -> Module {
+        Arc::try_unwrap(self).map_or_else(|shared| shared.module.clone(), |owned| owned.module)
+    }
+}
+
+impl PartialEq for Executable {
+    fn eq(&self, other: &Self) -> bool {
+        self.module == other.module
+    }
+}
+
 /// A module [`verify`] or [`verify_probe`] checked, with its trace walks; read-only, so what
-/// was verified is what runs
+/// was verified is what runs, and a copy shares it
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verified<P: Purpose> {
     origin: Option<(
         warpspec_abi::wire::claim::StartupId,
         warpspec_abi::wire::claim::ArtifactId,
     )>,
-    module: Module,
+    executable: Arc<Executable>,
     facts: Facts,
     entries: Entries,
     purpose: PhantomData<P>,
@@ -186,7 +213,7 @@ impl<P: Purpose> Deref for Verified<P> {
     type Target = Module;
 
     fn deref(&self) -> &Module {
-        &self.module
+        &self.executable.module
     }
 }
 
@@ -196,12 +223,19 @@ impl<P: Purpose> Verified<P> {
         mut self,
         id: warpspec_abi::wire::claim::StartupId,
     ) -> Result<Self, String> {
-        let digest = crate::wire::module_digest(&self.module)?;
-        self.origin = Some((
-            id,
-            warpspec_abi::wire::claim::ArtifactId::from_hex(&digest)?,
-        ));
+        let artifact = warpspec_abi::wire::claim::ArtifactId::from_hex(self.digest()?)?;
+        self.origin = Some((id, artifact));
         Ok(self)
+    }
+
+    /// The module's [`crate::wire::module_digest`], computed once for it and all its copies
+    pub fn digest(&self) -> Result<&str, String> {
+        let digest = &self.executable.digest;
+        if let Some(known) = digest.get() {
+            return Ok(known);
+        }
+        let computed = crate::wire::module_digest(self.module())?;
+        Ok(digest.get_or_init(|| computed))
     }
 
     /// Origin of this executable, absent for standalone IR
@@ -216,7 +250,7 @@ impl<P: Purpose> Verified<P> {
 
     /// The module, its trace walks among its functions
     pub fn module(&self) -> &Module {
-        &self.module
+        &self.executable.module
     }
 
     /// The shape of its slot functions, for a model that has them; its trace walks are over
@@ -231,14 +265,14 @@ impl<P: Purpose> Verified<P> {
     /// The module as it was before verification, its trace walks taken out, for a caller that
     /// changes it and verifies it again
     pub fn into_module(self) -> Module {
-        let mut m = self.module;
+        let mut m = self.executable.into_module();
         m.funcs.retain(|f| !traced::is_generated(&f.name));
         m
     }
 
     /// The module, trace walks and all, for a backend that owns its copy
     pub fn into_executable(self) -> Module {
-        self.module
+        self.executable.into_module()
     }
 
     /// The module with its liveness pass dropped for the reason `why`: a backend that cannot
@@ -246,7 +280,9 @@ impl<P: Purpose> Verified<P> {
     pub fn without_liveness(mut self, why: String) -> Self {
         self.origin = None;
         self.facts.drop_liveness(why.clone());
-        self.module.live = Liveness::Unsupported(why);
+        let mut module = self.executable.into_module();
+        module.live = Liveness::Unsupported(why);
+        self.executable = Executable::new(module);
         self
     }
 }
@@ -255,7 +291,7 @@ impl From<VerifiedModule> for ProbeModule {
     fn from(m: VerifiedModule) -> Self {
         Verified {
             origin: m.origin,
-            module: m.module,
+            executable: m.executable,
             facts: m.facts,
             entries: m.entries,
             purpose: PhantomData,
@@ -305,7 +341,7 @@ fn verify_as<P: Purpose>(mut m: Module) -> Result<Verified<P>, VerifyError> {
     };
     Ok(Verified {
         origin: None,
-        module: m,
+        executable: Executable::new(m),
         facts,
         entries,
         purpose: PhantomData,
@@ -1061,7 +1097,7 @@ mod tests {
     fn runtime_metadata_declares_each_call_it_schedules_by() {
         // `successors` makes the module a model whose runtime calls the host schedules
         let module = |at: &str, f: HostFn, args: Vec<V>, one_worker: bool, prints: bool| {
-            let mut b = ModuleBuilder::new();
+            let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
             for name in ["successors", "rt_start"] {
                 b.func(name, Ty::Int(Int::U32), false, |func| {
                     let mut body = func.body();
@@ -1120,7 +1156,7 @@ mod tests {
         // `rt_start` writes and prints without `one_worker` or `prints`, so a call from the
         // search or a helper it runs would hide those effects from the host's schedule
         let module = |caller: &str, callee: &str| {
-            let mut b = ModuleBuilder::new();
+            let mut b = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
             for name in ["rt_start", "replay", "helper", "successors"] {
                 b.func(name, Ty::Int(Int::U32), false, |func| {
                     let mut body = func.body();
@@ -1149,7 +1185,7 @@ mod tests {
 
     #[test]
     fn executable_slots_require_an_ordered_action_map() {
-        let mut builder = ModuleBuilder::new();
+        let mut builder = ModuleBuilder::new(crate::CheckCoverage::UNPRUNED);
         builder.add_u64_const("SLOTS", 2).unwrap();
         builder
             .func("instruction", Ty::Unit, false, |f| f.body().ret_unit())

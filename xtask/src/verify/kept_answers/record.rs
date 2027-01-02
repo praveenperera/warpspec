@@ -545,15 +545,7 @@ impl Panel {
 }
 
 impl Record {
-    /// The record, for models that are all as TLC answered them
     pub fn load(root: &Path) -> Result<Self> {
-        let record = Self::read(root)?;
-        record.ensure_inputs(root, |_| true)?;
-        Ok(record)
-    }
-
-    /// The record alone, whose rows agree with the panel and the option lists. It reads no model
-    pub fn read(root: &Path) -> Result<Self> {
         let panel = Panel::load(root)?;
         let lists = option_lists(root)?;
         let record = Self {
@@ -564,12 +556,7 @@ impl Record {
             })?,
         };
         record.check(&lists)?;
-        Ok(record)
-    }
-
-    /// The models of the cases that `of` picks are as TLC answered them
-    pub fn ensure_inputs(&self, root: &Path, of: impl Fn(&Case) -> bool) -> Result<()> {
-        for row in self.rows.values().filter(|row| of(&row.case)) {
+        for row in record.rows.values() {
             let now = inputs(root, &row.case)?;
             ensure!(
                 now.digests() == row.inputs,
@@ -577,14 +564,14 @@ impl Record {
                 row.case.id
             );
         }
-        for row in self.options.values().filter(|row| of(&row.list.case())) {
+        for row in record.options.values() {
             ensure!(
                 row.list.inputs(root)?.digests() == row.inputs,
                 "{}: its model changed since TLC answered",
                 row.list.id
             );
         }
-        Ok(())
+        Ok(record)
     }
 
     fn check(&self, lists: &[List]) -> Result<()> {
@@ -784,7 +771,9 @@ impl Case {
             TlcBug::LazyExcept
             | TlcBug::UnicodeFingerprint
             | TlcBug::TemporalDnfLimit
-            | TlcBug::NonPermutationSymmetry => true,
+            | TlcBug::NonPermutationSymmetry
+            | TlcBug::InstanceComposition
+            | TlcBug::EnabledVariableNames => true,
         };
         affected.then_some(bug)
     }

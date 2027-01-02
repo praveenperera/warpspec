@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use eyre::Result;
 use serde_json::{Value, json};
-use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
+use warpspec_lir::admission::{Admitted, Compact};
+use warpspec_lir::meta::{ModelMeta, Stop};
 use warpspec_store::spill::{Counts, Expanded, Faults, Misses, batch_len, grow_span, par_sort};
 
 use crate::abi::ERR_SET_FULL;
@@ -122,13 +123,11 @@ struct HostCompact<'a, D: SpillDevice> {
 /// with [`Limit::Span`].
 pub fn run_host_compact<D: SpillDevice>(
     adapter: &mut SpillAdapter<D>,
-    meta: &ModelMeta,
+    admitted: Admitted<'_, Compact>,
     threads: usize,
     levels: bool,
 ) -> Result<HostCompactOutcome> {
-    crate::search_checks(meta).map_err(|e| eyre::eyre!("{e}"))?;
-    meta.refuse_under_view(ViewMode::Compact)
-        .map_err(|why| eyre::eyre!(why))?;
+    let meta = admitted.meta();
     adapter.claim_run(meta.symmetry, false)?;
     let w = adapter.dev().words();
     let chunk = adapter.dev().chunk().max(1);

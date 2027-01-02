@@ -22,6 +22,11 @@ const UNBUILT: Decline = Decline::Identity(
 );
 const SHARED: Decline =
     Decline::Identity("walking a constant definition whose set may repeat members");
+/// A repeating set TLC shares between its uses, which the first use may have built in place
+const USED: Decline =
+    Decline::Identity("walking an assigned set that may repeat members after another use of it");
+const USED_ARGUMENT: Decline =
+    Decline::Identity("walking an argument whose set may repeat members after another use of it");
 const RUNTIME: Decline = Decline::Runner("unsupported builtin in compiled model");
 
 const SHARED_S: Decline = Decline::Runner(
@@ -314,11 +319,10 @@ fn unshared_unions_preserve_operand_order_and_multiplicity() {
         let pair = [json!({"x":"<<0, 0>>","s":"{<<5, 5>>}"})];
         let (why, answer) = match name {
             "CupVarBesideBuilt" => (Some(Decline::SetOrder), Answer::passed((3, 4, 2))),
-            "FcnUnion" | "RecurUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
-            "FunctionWitness" | "RecursiveWitness" => (
-                Some(UNBUILT),
-                Answer::invariant_error(75, "Inv", (1, 1, 1), &single),
-            ),
+            "FcnUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
+            "RecurUnion" => (None, Answer::passed((2, 3, 2))),
+            "FunctionWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &single)),
+            "RecursiveWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &single)),
             "NestedWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &pair)),
             "EnCupLazyUnknown" => (None, Answer::passed((1, 2, 1))),
             _ => unreachable!(),
@@ -455,9 +459,7 @@ fn a_shared_union_only_enumerated_keeps_tlcs_repeats() {
                     ),
                 },
             ),
-            "ProdUnion" | "NamedSeqSet" | "MixedIfApart" => {
-                verify(&tla, &cfg, Some(SHARED), Answer::passed(want))
-            }
+            "ProdUnion" => verify(&tla, &cfg, Some(SHARED), Answer::passed(want)),
             _ => verify(&tla, &cfg, None, Answer::passed(want)),
         }
     }
@@ -744,14 +746,7 @@ fn a_wrapped_unbuilt_union_keeps_its_repeats() {
             &spec(name, vars, &defs),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = match name {
-            "UnionIf" | "ProductUnion" | "DeepUnion" | "UnknownPrimed" | "VariableDirect" => {
-                Some(Decline::SetOrder)
-            }
-            "UnknownInit" => Some(LAZY_UNION),
-            _ => None,
-        };
-        verify(&tla, &cfg, why, Answer::passed(want));
+        verify(&tla, &cfg, None, Answer::passed(want));
     }
 }
 
@@ -845,39 +840,37 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessCopy",
             r"s' = U /\ x' = s' /\ y' \in x'",
-            Some(UNBUILT),
+            None,
             error,
         ),
         (
             "WitnessFilter",
             r"s' = U /\ y' \in {t \in s' : TRUE}",
-            Some(Decline::Identity(
-                "an assignment from a set TLC may or may not keep lazily",
-            )),
+            None,
             error,
         ),
         (
             "WitnessUnion",
             r"s' = U /\ y' \in (s' \cup {<<7,7>>})",
-            Some(LAZY_UNION),
+            None,
             error,
         ),
         (
             "WitnessConditional",
             r"s' = (IF x = <<0,0>> THEN U ELSE {}) /\ y' \in s'",
-            Some(UNBUILT),
+            None,
             error,
         ),
         (
             "WitnessDifference",
             r"s' = U \ {<<9,9>>} /\ y' \in s'",
-            Some(UNBUILT),
+            None,
             error,
         ),
         (
             "WitnessCase",
             r"s' = (CASE x = <<0,0>> -> U [] OTHER -> {}) /\ y' \in s'",
-            Some(UNBUILT),
+            None,
             error,
         ),
         (
@@ -891,25 +884,19 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessObserved",
             r"s' = {<<5,5>>} \cup ((0..0) \X (0..0)) /\ x' \in s' /\ y' \in s'",
-            Some(Decline::Generation(
-                "enumerating a lazy union after another use of the witness",
-            )),
+            None,
             error,
         ),
         (
             "WitnessMembership",
             r"s' = U /\ <<5,5>> \in s' /\ y' \in s'",
-            Some(Decline::Identity(
-                "membership in a set whose lazy TLC form the syntax does not tell",
-            )),
+            None,
             error,
         ),
         (
             "WitnessMembershipPrimed",
             r"s' = U /\ (<<5,5>> \in s)' /\ y' \in s'",
-            Some(Decline::Identity(
-                "membership in a set whose lazy TLC form the syntax does not tell",
-            )),
+            None,
             error,
         ),
         ("WitnessDirect", r"s' = U /\ y' \in s'", None, error),
@@ -922,9 +909,7 @@ fn enabled_uses_the_forms_assigned_on_its_own_path() {
         (
             "WitnessCompared",
             r"s' = U /\ s' # {} /\ y' \in s'",
-            Some(Decline::Generation(
-                "enumerating a lazy union after another use of the witness",
-            )),
+            Some(USED),
             Answer::passed((1, 2, 1)),
         ),
         (
@@ -963,9 +948,7 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
     verify(
         &tla,
         &cfg,
-        Some(Decline::Identity(
-            "an assignment from a union whose lazy left operand has effects that may interleave with enumerating the right operand",
-        )),
+        None,
         Answer::violated_initially("Inv", &[json!({"x":"<<0, 0>>"})]),
     );
 
@@ -1010,14 +993,7 @@ fn a_lazy_filter_stops_at_the_first_witness() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a lazy set whose member test fails as it enumerates",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]
@@ -1088,12 +1064,7 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
             &spec(&name, "x", &defs.join("\n")),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::SetOrder),
-            Answer::passed((2, 2, 2)),
-        );
+        verify(&tla, &cfg, None, Answer::passed((2, 2, 2)));
     }
 
     // `y = 0` is not syntactically constant, so shape analysis walks both arms of all 28 IFs
@@ -1115,7 +1086,32 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
         &spec(name, "x, y", &defs.join("\n")),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(&tla, &cfg, Some(UNBUILT), Answer::passed((1, 2, 1)));
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
+}
+
+/// Each definition names the one before it in both arms of an `IF` only a run decides, so a
+/// path visits `2^n` calls. The form of the set, its enumeration and the code for it each take
+/// one visit a definition
+#[test]
+fn a_successor_from_repeated_calls_takes_one_visit_each() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (n, arg) in [(14usize, "k"), (120, "k"), (14, "k + 1"), (60, "k + 1")] {
+        let name = format!("RepeatedSuccessorCalls{n}By{}", arg.len());
+        let mut defs = vec!["F0(k) == {<<k, k>>, <<k, k + 1>>}".to_string()];
+        for i in 1..=n {
+            let before = format!("F{}({arg})", i - 1);
+            defs.push(format!("F{i}(k) == IF y = 0 THEN {before} ELSE {before}"));
+        }
+        defs.push("Init == y = 0 /\\ x = <<0, 0>>".to_string());
+        defs.push(format!("Next == y = 0 /\\ y' = 1 /\\ x' \\in F{n}(1)"));
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            &name,
+            &spec(&name, "x, y", &defs.join("\n")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        verify(&tla, &cfg, None, Answer::passed((3, 3, 2)));
+    }
 }
 
 /// `UNION` follows `UnionValue.union`: a `SetEnumValue` of `SetEnumValue`s (or empty `{}`)
@@ -1280,7 +1276,7 @@ fn a_non_tuple_tested_in_a_product_is_tlcs_error() {
 fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let rec = "RECURSIVE R(_, _)\nR(n, S) == IF n = 0 THEN S ELSE R(n - 1, {2} \\X {0})\n";
-    let refused = [
+    let cases = [
         (
             "RecursiveSet",
             format!("{rec}Init == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in (R(1, {{<<2,0>>}}) \\cup {{<<2,0>>}})"),
@@ -1292,13 +1288,13 @@ fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         ),
     ];
-    for (name, defs, cfg_src) in refused {
+    for (name, defs, cfg_src) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, &spec_tlc(name, "x", &defs), cfg_src);
         if name == "RecursiveWitness" {
             verify(
                 &tla,
                 &cfg,
-                Some(LAZY_UNION),
+                None,
                 Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
             );
         } else {
@@ -1321,12 +1317,7 @@ fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::SetOrder),
-        Answer::passed((3, 4, 2)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((3, 4, 2)));
 }
 
 /// TLC holds one set object for `s'`, its alias `a' = s'` and every disjunct after the
@@ -1338,7 +1329,7 @@ fn a_recursive_set_proof_needs_recursive_arguments_of_the_assumed_form() {
 #[test]
 fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let refused = [
+    let cases = [
         (
             "AssignedPlainAlias",
             "a, s, x",
@@ -1357,19 +1348,14 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
             "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLES {vars}\n{defs}\n====\n"
         )
     };
-    for (name, vars, defs, tlc_counts) in refused {
+    for (name, vars, defs, tlc_counts) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
             &with_sets(name, vars, defs),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::SetOrder),
-            Answer::passed(tlc_counts),
-        );
+        verify(&tla, &cfg, Some(USED), Answer::passed(tlc_counts));
     }
     let name = "PlainAlias";
     let (tla, cfg) = write_spec(
@@ -1382,12 +1368,81 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::SetOrder),
-        Answer::passed((2, 3, 2)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((2, 3, 2)));
+}
+
+/// TLC evaluates an operator's argument once, so its uses share one set, which the first use
+/// that builds it strips of its repeats. A `LET` in an action is evaluated at each use
+#[test]
+fn the_uses_of_an_argument_share_its_repeats() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let set = "({<<1,1>>} \\cup ((1..1) \\X (1..1)))";
+    let called = |op: &str| format!("Op(S) == {op}\nNext == x = <<0,0>> /\\ Op({set})");
+    let next = |body: &str| format!("Next == x = <<0,0>> /\\ {body}");
+    for (name, defs, why, want) in [
+        (
+            "ArgCard",
+            called("Cardinality(S) = 1 /\\ x' \\in S /\\ UNCHANGED <<s,z>>"),
+            Some(Decline::SetOrder),
+            (2, 2, 2),
+        ),
+        (
+            "ArgFork",
+            called("s' = S /\\ UNCHANGED z /\\ (x' \\in S \\/ x' \\in S)"),
+            Some(Decline::SetOrder),
+            (2, 4, 2),
+        ),
+        (
+            "ArgForkOut",
+            called("UNCHANGED z /\\ ((s' = S /\\ x' = <<1,1>>) \\/ (x' \\in S /\\ UNCHANGED s))"),
+            Some(Decline::SetOrder),
+            (3, 3, 2),
+        ),
+        (
+            "ArgLoop",
+            called("s' = S /\\ \\E i \\in {1,2}: z' = i /\\ x' \\in S"),
+            Some(Decline::SetOrder),
+            (3, 4, 2),
+        ),
+        (
+            "ArgPlain",
+            called("x' \\in S /\\ UNCHANGED <<s,z>>"),
+            None,
+            (2, 3, 2),
+        ),
+        (
+            "ArgThenAnother",
+            called("x' \\in S /\\ z' \\in {0,1} /\\ UNCHANGED s"),
+            None,
+            (3, 5, 2),
+        ),
+        (
+            "LetCard",
+            next(&format!(
+                "LET S == {set} IN Cardinality(S) = 1 /\\ UNCHANGED <<s,z>> /\\ x' \\in S"
+            )),
+            None,
+            (2, 3, 2),
+        ),
+        (
+            "LetFork",
+            next(&format!(
+                "LET S == {set} IN s' = S /\\ UNCHANGED z /\\ (x' \\in S \\/ x' \\in S)"
+            )),
+            None,
+            (2, 5, 2),
+        ),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLES x, s, z\nInit == x = <<0,0>> /\\ s = {{}} /\\ z = 0\n{defs}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        verify(&tla, &cfg, why, Answer::passed(want));
+    }
 }
 
 /// TLC's `SetEnumValue.cap` and `SetEnumValue.diff` iterate `this.elems` in stored `ValueVec`
@@ -1528,17 +1583,7 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
     ];
     for (name, vars, defs, cfg_src, want) in passing {
         let (tla, cfg) = write_spec(dir.path(), name, &spec(name, vars, defs), cfg_src);
-        let op = if name == "UnusedLazyDiff" {
-            r"\"
-        } else {
-            r"\cap"
-        };
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::Receiver(op)),
-            Answer::passed(want),
-        );
+        verify(&tla, &cfg, Some(Decline::MemberOrder), Answer::passed(want));
     }
 
     let failing_75 = [
@@ -1574,7 +1619,7 @@ fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
         let x = [json!({"x":"{}"})];
         let xy = [json!({"x":"{}","y":"0"})];
         let init = [json!({"x":r"{{}, {0}} \cap {<<0, 0>>}"})];
-        let why = (name != "BuiltCapDeadGuarded").then_some(Decline::Receiver(r"\cap"));
+        let why = name.starts_with("Kept").then_some(Decline::MemberOrder);
         let answer = match name {
             "InitLazyCap" => Answer::error(75, "init_evaluation", (0, 1, 1), &init),
             "BuiltCapDeadGuarded" => Answer::error(75, "next_evaluation", (1, 1, 1), &xy),
@@ -1617,18 +1662,12 @@ fn a_cap_with_an_unenumerable_left_operand_lists_the_right() {
             &with_ints(name, init),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let why = if name == "CapRightRanges" {
-            Decline::Identity(
-                "an assignment from a set TLC may or may not keep lazily over a set that repeats members",
-            )
-        } else {
-            Decline::InfiniteSet
-        };
+        let why = want.map(|_| Decline::InfiniteSet);
         let answer = want.map_or_else(
             || Answer::error(75, "init_evaluation", (0, 0, 0), &[]),
             Answer::passed,
         );
-        verify(&tla, &cfg, Some(why), answer);
+        verify(&tla, &cfg, why, answer);
     }
 }
 
@@ -2323,10 +2362,9 @@ fn except_preserves_the_bound_sets_repeated_keys() {
 /// A state set reads as its assignment built it only where nothing TLC does to it later can
 /// change what a walk meets: `UNION` of two enumerations a state holds is built at once and
 /// so lists its members before a lazy operand, on every backend. A lazy union a state holds
-/// lists as TLC's fingerprint of the state cached it, alone or as a receiver of another
-/// union, which the compiled backends do not follow, so they refuse before searching where
-/// the default check gives TLC 2026.11.28's answer. A lazy union a written record, a set
-/// literal or a chosen member holds stays lazy too
+/// lists as TLC 2026.11.28's fingerprint of the state cached it, alone or as a receiver of
+/// another union. A lazy union a written record, a set literal or a chosen member holds stays
+/// lazy too, and every engine stops
 #[test]
 fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -2363,7 +2401,7 @@ fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
             format!("{p}Init == u = P \\cup P /\\ x = {{}}\nNext == UNCHANGED u /\\ x' \\in u"),
             no_inv,
             Ends::Passes(4, 17, 2),
-            Ends::Stops,
+            Ends::Passes(4, 17, 2),
         ),
         (
             "HeldUnionReceiver",
@@ -2374,7 +2412,7 @@ fn a_state_set_reads_as_built_only_where_tlc_cannot_change_it() {
             ),
             no_inv,
             Ends::Passes(4, 21, 2),
-            Ends::Stops,
+            Ends::Passes(4, 21, 2),
         ),
         // a record field holds the lazy union as written: TLC generates 33 and finds 4
         (
@@ -2487,11 +2525,11 @@ fn a_powerset_test_walks_an_unbuilt_union_in_tlcs_raw_order() {
     for (name, sets, inv, tlc) in cases {
         // the constant form's compiled backends give TLC's answer where the startup
         // evaluation settles the invariant, and the state form's refuse. Both leave an error
-        // in the initial state to the interpreter, which answers it
+        // or a violation in the initial state to the interpreter, which answers it
         let (constant, state) = match tlc {
             Ends::Passes(..) => (tlc, Ends::Stops),
-            Ends::Raises(..) => (tlc, tlc),
-            Ends::Fails { .. } | Ends::Violates | Ends::Stops => (Ends::Stops, Ends::Stops),
+            Ends::Raises(..) | Ends::Violates => (tlc, tlc),
+            Ends::Fails { .. } | Ends::Stops => (Ends::Stops, Ends::Stops),
         };
         for (form, v, compiled) in [("Const", "0", constant), ("State", "x", state)] {
             let name = format!("{name}{form}");
@@ -2559,7 +2597,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval({y, \"a\"}))".into(),
             boolean_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         (
             "RecSetRepeat",
@@ -2687,7 +2725,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = (1 \\in TLCEval({1, \"a\"}))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         // an uncached walk TLC never sorts keeps members that do not compare
         (
@@ -2695,14 +2733,14 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval(UNION (({1..y}) \\cup (SUBSET {1..y}))))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "RecSetIncomparable",
             "x = FALSE".into(),
             "x' = ([a |-> 1] \\in TLCEval([a : UNION (({1..y}) \\cup (SUBSET {1..y}))]))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "CupIncomparable",
@@ -2716,14 +2754,14 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = (<<1, 1>> \\in TLCEval((1..y) \\X (UNION (({1..y}) \\cup (SUBSET {1..y})))))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "FunSetRangeIncomparable",
             "x = FALSE".into(),
             "x' = ([i \\in {1} |-> 1] \\in TLCEval([{1} -> UNION (({1..y}) \\cup (SUBSET {1..y}))]))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "DiffIncomparableEmpty",
@@ -2737,7 +2775,7 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval({e \\in ((1..y) \\cup (SUBSET {y})) : TRUE}))".into(),
             Answer::passed((2, 3, 2)),
-            Some(Decline::MemberOrder),
+            None,
         ),
         // a function set's domain, a powerset's base and an enumeration TLC walks are
         // normalized, so members there that do not compare are TLC's error
@@ -2746,28 +2784,28 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = FALSE".into(),
             "x' = ([i \\in {1} |-> 1] \\in TLCEval([(UNION (({1..y}) \\cup (SUBSET {1..y}))) -> {1}]))".into(),
             boolean_error,
-            Some(Decline::Receiver(r"\cup")),
+            Some(Decline::Incomparable),
         ),
         (
             "SubsetIncomparable",
             "x = FALSE".into(),
             "x' = ({1} \\in TLCEval(SUBSET ((1..y) \\cup (SUBSET {y}))))".into(),
             boolean_error,
-            Some(Decline::MemberOrder),
+            None,
         ),
         (
             "EnumInnerIncomparable",
             "x = FALSE".into(),
             "x' = ({2} \\in TLCEval({{1, {y}}} \\cup {{2}}))".into(),
             boolean_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         (
             "EnumOuterIncomparable",
             "x = FALSE".into(),
             "x' = (1 \\in TLCEval({{1, {y}}, 1}))".into(),
             boolean_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         // a cached conversion is normalized, which fails on members that do not compare
         (
@@ -2775,42 +2813,42 @@ fn tlceval_converts_as_tlc_does_where_it_caches() {
             "x = (1 \\in TLCEval(UNION (({1..1}) \\cup (SUBSET {1..1}))))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            None,
         ),
         (
             "CachedCupIncomparable",
             "x = (1 \\in TLCEval((1..1) \\cup (SUBSET {1})))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            None,
         ),
         (
             "CachedEnumIncomparable",
             "x = (1 \\in TLCEval({1, {1}}))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Incomparable),
+            None,
         ),
         (
             "CachedRecSetIncomparable",
             "x = ([a |-> 1] \\in TLCEval([a : UNION (({1..1}) \\cup (SUBSET {1..1}))]))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            None,
         ),
         (
             "CachedProductIncomparable",
             "x = (<<1, 1>> \\in TLCEval((1..1) \\X UNION (({1..1}) \\cup (SUBSET {1..1}))))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            None,
         ),
         (
             "CachedFunSetIncomparable",
             "x = ([i \\in {1} |-> 1] \\in TLCEval([{1} -> UNION (({1..1}) \\cup (SUBSET {1..1}))]))".into(),
             "UNCHANGED x".into(),
             init_error,
-            Some(Decline::Receiver(r"\cup")),
+            None,
         ),
         // TLC lists `S \\ T` and `S \\cap T` only when it must, where its membership test meets
         // members that do not compare (exit 75); the interpreter lists them as it builds them

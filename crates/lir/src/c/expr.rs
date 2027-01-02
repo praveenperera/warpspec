@@ -245,7 +245,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     cs.push(SINK.into());
                 }
-                cs.extend(self.d.trap_arg());
+                cs.push(TRAP.into());
                 format!("m_{func}({})", cs.join(", "))
             }
             // the generator refuses such a model with an InternedHandle blocker before lowering
@@ -280,10 +280,7 @@ impl<'a> FnEmitter<'a> {
                             .map(|x| self.expr(x))
                             .collect::<R<Vec<_>>>()?;
                         let call = format!("{SINK}.{}({})", ev.name(), xs.join(", "));
-                        match self.d {
-                            Dialect::Msl => format!("({TRAP} == 0u && {call})"),
-                            Dialect::Cuda => call,
-                        }
+                        format!("({TRAP} == 0u && {call})")
                     }
                 }
             }

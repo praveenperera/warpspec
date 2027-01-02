@@ -12,13 +12,12 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
 use warpspec_abi::{CHECK_EFFECT, FaultStage};
-use warpspec_sema::hir::Expr;
+use warpspec_sema::hir::{Expr, VarId};
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
 };
@@ -26,8 +25,8 @@ use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 
 use super::{
     Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
-    Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
-    Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
+    Domain, EffectPhase, EffectSite, End, EntryKeys, FaultSiteId, FoldPlan, FoldSource, Generated,
+    IterPlan, Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
@@ -140,10 +139,11 @@ impl VerifiedProgram {
     /// candidate widths and fault sites for every branch
     pub(crate) fn init_events(
         &self,
+        tree: &super::Tree,
         control: super::Polling<'_>,
         emit: impl FnMut(super::InitEvent) -> Result<(), super::DeclineReason>,
     ) -> Result<(), super::ControlledError> {
-        super::init_events(&self.program.init, control, emit)
+        super::init_events(&self.program.init, tree, control, emit)
     }
 
     /// The number of the last successor effect through each slot, in slot order, 0 before
@@ -160,20 +160,51 @@ enum Region {
     InitJudge(Option<usize>),
     NextBody,
     NextJudge,
+    /// Building what an initial or a successor state left unbuilt, to fingerprint it
+    InitFingerprint,
+    NextFingerprint,
     State,
+    /// The VIEW of a state, which TLC evaluates to fingerprint it
+    View,
     /// A liveness atom over a step, which reads both its states
     Edge,
-    /// The search for an ENABLED's witness from the current state
-    Witness,
+    /// The search for an ENABLED's witness, met in a region of this kind
+    Witness(Searched),
+}
+
+/// What an ENABLED's search takes from the region it is met in: the stage its faults are raised
+/// in, and whether there is a stored state to read
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Searched {
+    Init,
+    InitConstraint,
+    Stored,
+    Constraint,
+    InitFingerprint,
+    Fingerprint,
 }
 
 impl Region {
+    fn witness(self) -> Region {
+        Region::Witness(match self {
+            Region::InitBody => Searched::Init,
+            Region::InitJudge(_) => Searched::InitConstraint,
+            Region::NextBody | Region::State | Region::Edge => Searched::Stored,
+            Region::NextJudge => Searched::Constraint,
+            Region::InitFingerprint => Searched::InitFingerprint,
+            Region::NextFingerprint | Region::View => Searched::Fingerprint,
+            Region::Witness(from) => from,
+        })
+    }
+
     fn phase(self) -> EffectPhase {
         match self {
             Region::InitBody => EffectPhase::Init,
-            Region::InitJudge(_) => EffectPhase::InitCheck,
-            Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::State | Region::Edge | Region::Witness => EffectPhase::State,
+            Region::InitJudge(_) | Region::InitFingerprint => EffectPhase::InitCheck,
+            Region::NextBody | Region::NextJudge | Region::NextFingerprint => {
+                EffectPhase::Successor
+            }
+            Region::State | Region::View | Region::Edge | Region::Witness(_) => EffectPhase::State,
         }
     }
 
@@ -183,9 +214,16 @@ impl Region {
             | Region::NextBody
             | Region::State
             | Region::Edge
-            | Region::Witness => stage == FaultStage::Next,
+            | Region::Witness(Searched::Init | Searched::Stored) => stage == FaultStage::Next,
+            Region::View
+            | Region::InitFingerprint
+            | Region::NextFingerprint
+            | Region::Witness(Searched::InitFingerprint | Searched::Fingerprint) => {
+                stage == FaultStage::Fingerprint
+            }
             Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
-            Region::NextJudge => {
+            Region::Witness(Searched::InitConstraint) => stage == FaultStage::Constraint,
+            Region::NextJudge | Region::Witness(Searched::Constraint) => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
             }
         }
@@ -193,23 +231,36 @@ impl Region {
 
     fn reads_state(self) -> bool {
         match self {
-            Region::InitBody | Region::InitJudge(_) => false,
+            Region::InitBody
+            | Region::InitJudge(_)
+            | Region::InitFingerprint
+            | Region::Witness(
+                Searched::Init | Searched::InitConstraint | Searched::InitFingerprint,
+            ) => false,
             Region::NextBody
             | Region::NextJudge
+            | Region::NextFingerprint
             | Region::State
+            | Region::View
             | Region::Edge
-            | Region::Witness => true,
+            | Region::Witness(Searched::Stored | Searched::Constraint | Searched::Fingerprint) => {
+                true
+            }
         }
     }
 
     fn judge(self) -> Region {
         match self {
-            Region::InitBody | Region::InitJudge(_) => Region::InitJudge(None),
+            Region::InitBody | Region::InitJudge(_) | Region::InitFingerprint => {
+                Region::InitJudge(None)
+            }
             Region::NextBody
             | Region::NextJudge
+            | Region::NextFingerprint
             | Region::State
+            | Region::View
             | Region::Edge
-            | Region::Witness => Region::NextJudge,
+            | Region::Witness(_) => Region::NextJudge,
         }
     }
 }
@@ -226,6 +277,9 @@ struct Verifier<'p> {
     effects: u64,
     /// How many run-time loops enclose the point
     loops: u32,
+
+    /// The variables the candidate being judged left unbuilt, in order
+    unbuilt: Vec<VarId>,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -248,6 +302,8 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         scopes: vec![HashSet::new()],
         effects: 0,
         loops: 0,
+
+        unbuilt: Vec::new(),
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -271,7 +327,7 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::State))?;
     }
     if let Some(view) = &p.view {
-        v.scoped(|v| v.block_any(view, Region::State))?;
+        v.scoped(|v| v.block_any(view, Region::View))?;
     }
     if let Some(live) = &p.live {
         // an atom's 1-based number is the code its error returns, and a pruned state's
@@ -501,16 +557,18 @@ impl CoreProgram {
     }
 }
 
-/// Whether every listed universe within `repr` is strictly ascending in TLC's order, which a
-/// walk over a set's bits relies on
+/// Whether every listed universe within `repr` holds its values once each in canonical order,
+/// which a walk over a set's bits relies on. That is TLC's order on every two values TLC orders
 fn ordered_universes(repr: &VarRepr, tree: &Tree) -> bool {
     match repr {
-        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => universe
-            .windows(2)
-            .all(|w| tree.cmp(&w[0], &w[1]) == Ok(Ordering::Less)),
-        VarRepr::SparseSet { elem, .. }
-        | VarRepr::Seq { elem, .. }
-        | VarRepr::Function { range: elem, .. } => ordered_universes(elem, tree),
+        VarRepr::BitSet { universe, .. } | VarRepr::Map { universe, .. } => {
+            tree.listed(universe) == *universe
+        }
+        VarRepr::SparseSet { elem, .. } => ordered_universes(elem, tree),
+        VarRepr::Seq { elem: slots, .. } | VarRepr::Function { range: slots, .. } => {
+            let own = slots.own().unwrap_or_default();
+            ordered_universes(slots, tree) && own.iter().all(|r| ordered_universes(r, tree))
+        }
         VarRepr::Tuple(parts) => parts.iter().all(|r| ordered_universes(r, tree)),
         VarRepr::Record(fields) => fields.iter().all(|(_, r)| ordered_universes(r, tree)),
         VarRepr::Bool | VarRepr::Int { .. } | VarRepr::Enum { .. } | VarRepr::Interned => true,
@@ -732,7 +790,7 @@ impl Verifier<'_> {
                     self.define(*join, sort)?;
                 }
                 Stmt::Fold { acc, plan, body } => {
-                    let sort = self.scoped(|v| {
+                    self.scoped(|v| {
                         let sort = match plan {
                             FoldPlan::Quantifier { plan, .. } => {
                                 v.plan(plan)?;
@@ -747,7 +805,9 @@ impl Verifier<'_> {
                                     });
                                 }
                                 match source {
-                                    FoldSource::Members(plan) => v.plan(plan)?,
+                                    FoldSource::Members(plan) | FoldSource::Backward(plan) => {
+                                        v.plan(plan)?
+                                    }
                                     FoldSource::Copies { count, invalid } => {
                                         if v.operand(count)? != Sort::Int {
                                             return Err(CoreVerifyError::Plan(
@@ -756,22 +816,57 @@ impl Verifier<'_> {
                                         }
                                         v.site(*invalid, r)?;
                                     }
+                                    FoldSource::While { .. } => {
+                                        let holds = matches!(
+                                            sort,
+                                            Sort::Tuple(parts) if parts.first() == Some(&Sort::Bool)
+                                        );
+                                        if !holds {
+                                            return Err(CoreVerifyError::Plan(
+                                                "a loop without its test".into(),
+                                            ));
+                                        }
+                                    }
                                 }
                                 // only the body can read the current value before the fold
                                 // defines the final result in the enclosing scope
                                 v.scopes.last_mut().expect("fold scope").insert(*acc);
                                 sort
                             }
+                            FoldPlan::Entries { elem, at, keys } => {
+                                let wrong = |why: &str| Err(CoreVerifyError::Plan(why.into()));
+                                let sort = keys.sort();
+                                match keys {
+                                    EntryKeys::Positions(len) if *len == 0 => {
+                                        return wrong("a sequence of no entries");
+                                    }
+                                    EntryKeys::Positions(_) => {}
+                                    EntryKeys::Listed(keys) => {
+                                        if !matches!(sort, Sort::Int | Sort::Model) {
+                                            return wrong("entries at keys of no listed kind");
+                                        }
+                                        if keys.iter().any(|k| sorts::of_value(k) != sort) {
+                                            return wrong("entries at keys of two kinds");
+                                        }
+                                        let once: HashSet<_> = keys.iter().collect();
+                                        if once.len() != keys.len() {
+                                            return wrong("two entries at one key");
+                                        }
+                                    }
+                                }
+                                v.define(*at, &sort)?;
+                                elem
+                            }
                         };
                         v.loops += 1;
                         let res = v.block(body, sort, r);
                         v.loops -= 1;
-                        res.map(|()| sort)
+                        res
                     })?;
-                    self.define(*acc, sort)?;
+                    self.define(*acc, &plan.sort())?;
                 }
                 Stmt::Witness { dst, search } => {
-                    self.scoped(|v| v.action(&search.body, Region::Witness))?;
+                    self.scoped(|v| v.action(&search.body, r.witness()))?;
                     self.define(*dst, &search.seek.sort())?;
                 }
             }
@@ -821,6 +916,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => false,
         }
@@ -883,7 +979,8 @@ impl Verifier<'_> {
                         | Node::Int(_)
                         | Node::Str(_)
                         | Node::Model(_)
-                        | Node::Set(_) => false,
+                        | Node::Set(_)
+                        | Node::Unsorted(_) => false,
                     };
                 }
                 match sorts::of(f) {
@@ -969,10 +1066,14 @@ impl Verifier<'_> {
                             })
                     }
                     SetSource::Comprehension { kind, plan, body } => {
-                        let want = match kind {
-                            Collect::Map => member,
-                            Collect::Filter => {
-                                if !matches!(plan.bounds.as_slice(), [b] if b.sort == *member) {
+                        // a set held whole takes members of any form
+                        let held = *member == Sort::Dynamic;
+                        let want = match (kind, &body.end) {
+                            (Collect::Map, End::Yield(x)) if held => &sorts::of(x),
+                            (Collect::Map, _) => member,
+                            (Collect::Filter, _) => {
+                                if !matches!(plan.bounds.as_slice(), [b] if held || b.sort == *member)
+                                {
                                     return Err(bad());
                                 }
                                 &Sort::Bool
@@ -1013,6 +1114,17 @@ impl Verifier<'_> {
                 }
                 true
             }
+            CoreExpr::Put {
+                base, key, value, ..
+            } => {
+                let Sort::Function { dom, range } = sort else {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                };
+                if !fits(base, sort) || !fits(key, dom) || !fits(value, range) {
+                    return Err(CoreVerifyError::InvalidMap(dst));
+                }
+                true
+            }
             CoreExpr::Val(_)
             | CoreExpr::ReadVar(_)
             | CoreExpr::ReadPrime(_)
@@ -1026,7 +1138,7 @@ impl Verifier<'_> {
                 self.site(*site, r)?;
                 sorts::has_dynamic(sort) || sorts::has_dynamic(&sorts::of(value))
             }
-            CoreExpr::Arena { op, args, site } => {
+            CoreExpr::Arena { op, args, site, .. } => {
                 self.site(*site, r)?;
                 let (want, result) = op.sorts();
                 *sort == result
@@ -1055,6 +1167,7 @@ impl Verifier<'_> {
             | CoreExpr::MakeRecord(_)
             | CoreExpr::Except { .. }
             | CoreExpr::Insert { .. }
+            | CoreExpr::Put { .. }
             | CoreExpr::Convert { .. }
             | CoreExpr::Arena { .. } => {}
         }
@@ -1146,8 +1259,8 @@ impl Verifier<'_> {
     fn action(&mut self, a: &Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
-            Action::Found if r == Region::Witness => Ok(()),
-            Action::Generate(_) if r == Region::Witness => Err(CoreVerifyError::Witness),
+            Action::Found if matches!(r, Region::Witness(_)) => Ok(()),
+            Action::Generate(_) if matches!(r, Region::Witness(_)) => Err(CoreVerifyError::Witness),
             Action::Found => Err(CoreVerifyError::Witness),
             Action::Raise(site) => self.site(*site, r),
             Action::Do(stmts, rest) => {
@@ -1201,9 +1314,11 @@ impl Verifier<'_> {
                         self.p.vars
                     )));
                 }
-                for x in state {
+                for x in state.iter().flatten() {
                     self.operand(x)?;
                 }
+                let unbuilt = state.iter().enumerate().filter(|(_, x)| x.is_none());
+                self.unbuilt = unbuilt.map(|(i, _)| VarId::from_index(i)).collect();
                 self.judge(judge, r.judge())
             }
         }
@@ -1218,7 +1333,44 @@ impl Verifier<'_> {
                 }
                 self.judge(check, Region::InitJudge(Some(*index)))
             }
-            Judge::Keep | Judge::Prune => Ok(()),
+            Judge::Fingerprint(build) => {
+                let r = match r {
+                    Region::InitJudge(_) => Region::InitFingerprint,
+                    Region::NextJudge => Region::NextFingerprint,
+                    Region::InitBody
+                    | Region::InitFingerprint
+                    | Region::NextBody
+                    | Region::NextFingerprint
+                    | Region::State
+                    | Region::View
+                    | Region::Edge
+                    | Region::Witness(_) => {
+                        return Err(CoreVerifyError::Candidate(format!(
+                            "a candidate fingerprinted in {r:?}"
+                        )));
+                    }
+                };
+                self.judge(build, r)
+            }
+            Judge::Keep(late) => {
+                if !late.iter().map(|(v, _)| v).eq(&self.unbuilt) {
+                    return Err(CoreVerifyError::Candidate(format!(
+                        "a candidate kept with {} variables built of {} unbuilt",
+                        late.len(),
+                        self.unbuilt.len()
+                    )));
+                }
+                late.iter().try_for_each(|(_, x)| self.operand(x).map(drop))
+            }
+            Judge::Prune(late) => {
+                let mut left = self.unbuilt.iter();
+                if !late.iter().all(|(v, _)| left.any(|u| u == v)) {
+                    return Err(CoreVerifyError::Candidate(
+                        "a dropped candidate with a variable built twice".into(),
+                    ));
+                }
+                late.iter().try_for_each(|(_, x)| self.operand(x).map(drop))
+            }
             Judge::Raise(site) => self.site(*site, r),
             Judge::Do(stmts, rest) => {
                 self.stmts(stmts, r)?;
@@ -1260,6 +1412,7 @@ fn known_bool(v: &CoreVal) -> Option<bool> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -1285,6 +1438,7 @@ fn partial(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
     }
@@ -1299,6 +1453,7 @@ fn static_int(v: &CoreVal) -> Option<i32> {
             | Node::Str(_)
             | Node::Model(_)
             | Node::Set(_)
+            | Node::Unsorted(_)
             | Node::Seq(_)
             | Node::Rec(_)
             | Node::Fun(_) => None,
@@ -1321,6 +1476,7 @@ fn total_on(e: &CoreExpr) -> bool {
                 | Node::Int(_)
                 | Node::Model(_)
                 | Node::Set(_)
+                | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
                 | Node::Fun(_) => false,
@@ -1342,6 +1498,7 @@ fn total_on(e: &CoreExpr) -> bool {
         | CoreExpr::MakeRecord(_)
         | CoreExpr::Except { .. }
         | CoreExpr::Insert { .. }
+        | CoreExpr::Put { .. }
         | CoreExpr::Convert { .. }
         | CoreExpr::Arena { .. } => false,
     }
@@ -1379,8 +1536,8 @@ mod tests {
                         }],
                     }),
                     body: Box::new(Action::Generate(Generated::Complete {
-                        state: vec![value],
-                        judge: Judge::Keep,
+                        state: vec![Some(value)],
+                        judge: Judge::Keep(Vec::new()),
                     })),
                 },
             }],

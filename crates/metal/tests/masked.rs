@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use warpspec_lir::build::{BlockBuilder, BuildResult as R, StagedVal as V};
 use warpspec_lir::ir::{Int, Pass, Ty};
-use warpspec_lir::{Dialect, GpuModule, emit, verify_probe};
+use warpspec_lir::{Dialect, GpuModule, emit, program_head, verify_probe};
 use warpspec_metal::PRELUDE;
 use warpspec_metal::runtime::{Arg, Gpu};
 
@@ -103,26 +103,7 @@ impl Case {
                 }
                 s.default(|_| Ok(V::bool(false)))
             })?,
-            Form::SwitchInLoop => {
-                let x = block.let_val("x", masked)?;
-                block.expr_block(Ty::Bool, |body, label| {
-                    let i = body.let_val("i", V::u64(0))?;
-                    body.while_loop(i.get().lt(V::u64(2))?, |step| {
-                        step.if_then(i.get().eq(V::u64(1))?, |last| {
-                            last.switch(x.get(), |s| {
-                                for v in accepted {
-                                    s.arm(&[i128::from(v)], |arm| {
-                                        arm.exit_val(label, V::bool(true))
-                                    })?;
-                                }
-                                s.default(|arm| arm.exit_val(label, V::bool(false)))
-                            })
-                        })?;
-                        step.assign_local(&i, i.get().wrapping_add(V::u64(1))?)
-                    })?;
-                    body.exit_val(label, V::bool(false))
-                })?
-            }
+            Form::SwitchInLoop => switch_in_loop(block, masked, accepted)?,
             Form::Array => {
                 let x = block.let_val("x", V::array(word.clone(), vec![masked])?)?;
                 any(accepted.map(|v| x.get().eq(V::array(word.clone(), vec![V::u64(v)])?)))?
@@ -142,6 +123,26 @@ impl Case {
         };
         block.ret(hit)
     }
+}
+
+/// Whether a switch in a loop's second pass finds `masked` among `accepted`
+fn switch_in_loop(block: &mut BlockBuilder<'_, '_>, masked: V, accepted: [u64; 3]) -> R<V> {
+    let x = block.let_val("x", masked)?;
+    block.expr_block(Ty::Bool, |body, label| {
+        let i = body.let_val("i", V::u64(0))?;
+        body.while_loop(i.get().lt(V::u64(2))?, |step| {
+            step.if_then(i.get().eq(V::u64(1))?, |last| {
+                last.switch(x.get(), |s| {
+                    for v in accepted {
+                        s.arm(&[i128::from(v)], |arm| arm.exit_val(label, V::bool(true)))?;
+                    }
+                    s.default(|arm| arm.exit_val(label, V::bool(false)))
+                })
+            })?;
+            step.assign_local(&i, i.get().wrapping_add(V::u64(1))?)
+        })?;
+        body.exit_val(label, V::bool(false))
+    })
 }
 
 /// Every form of test, over masks that end on each side of the word's middle and top
@@ -232,7 +233,11 @@ fn a_branch_on_a_masked_word_compiles_and_selects_the_right_rows() {
     let verified = verify_probe(builder.finish().unwrap()).expect("a verified module");
     let module = GpuModule::try_from(verified).expect("a GPU module");
     let code = emit(&module, Dialect::Msl).unwrap_or_else(|b| panic!("{b}"));
-    let program = format!("#define WS_W 1\n{PRELUDE}\n{code}\n{}", kernels(&cases));
+    let program = format!(
+        "{}{PRELUDE}\n{code}\n{}",
+        program_head(1, Dialect::Msl),
+        kernels(&cases)
+    );
 
     let gpu = Gpu::new().expect("a Metal device");
     let lib = gpu

@@ -587,20 +587,51 @@ fn every_kind_of_report_matches_the_schema() {
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
     assert_eq!(harness::counts(&widened), (101, 101, 101));
     assert!(pass["auto_widen"].is_null());
-    for spec in ["OpenIntLimit", "OpenSeqLimit"] {
-        let spec = format!("tests/specs/{spec}.tla");
-        let args = [
-            &spec,
+    // a check that widened its layout, and one whose widening was refused
+    let jit = ["--cpu", "--cpu-backend", "jit"];
+    let widened = check(
+        &v,
+        &[&["tests/specs/tier0/Runaway.tla"][..], &jit].concat(),
+        12,
+        "violation",
+    );
+    let step = &widened["auto_widen"]["steps"][0];
+    assert!(step["cause"]["kind"].is_string(), "{widened}");
+    assert!(widened["auto_widen"]["refused"].is_null(), "{widened}");
+    let refused = check(
+        &v,
+        &[&["tests/specs/tier0/PastRoom.tla"][..], &jit].concat(),
+        1,
+        "stopped",
+    );
+    assert!(refused["auto_widen"]["refused"].is_string(), "{refused}");
+    let overflow = check(
+        &v,
+        &[
+            "tests/specs/WidenCount.tla",
             "--cpu",
-            "--cpu-backend",
-            "jit",
+            "--int-bits",
+            "6",
+            "--no-auto-widen",
+        ],
+        1,
+        "stopped",
+    );
+    assert_eq!(overflow["error"]["kind"], "encoding_overflow");
+    assert_eq!(overflow["error"]["cause"]["kind"], "int");
+    let sequence = check(
+        &v,
+        &[
+            "tests/specs/PrunedTruncatedWide.tla",
+            "--cpu",
             "--seq-words",
             "1",
             "--no-auto-widen",
-        ];
-        let overflow = check(&v, &args, 1, "stopped");
-        assert_eq!(overflow["error"]["kind"], "encoding_overflow");
-    }
+        ],
+        1,
+        "stopped",
+    );
+    assert_eq!(sequence["error"]["cause"]["kind"], "seq_len");
     let fallback = check(&v, &["tests/specs/SeqLimit.tla", "--cpu"], 12, "violation");
     assert_eq!(fallback["violation"]["property"], "Safe");
     assert_eq!(fallback["trace"][1]["vars"]["s"][100], 1023);
@@ -810,17 +841,25 @@ Next == x < 3 /\ x' = x + 1 + Down(x - 2)",
     let interval = write_model(
         dir.path(),
         "Interval",
-        r"EXTENDS Integers, FiniteSets
+        // the layout holds `y` whole, and no fact bounds its length
+        r"EXTENDS Integers, Sequences
 VARIABLES x, y
-Init == x = 0 /\ y = 1
-Next == x < 14 /\ x' = x + 1 /\ y' = (y * 7) % 100003
-Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
+Init == x = 0 /\ y = 0
+Next == x < 14 /\ x' = x + 1 /\ y' = (IF x = 0 THEN <<>> ELSE Append(y, x))
+Inv == x < 10 \/ (1 .. Len(y) * 30) \cup {0} # {}",
         &format!("{cfg}INVARIANT Inv\n"),
     );
-    let mixed = [
-        "specs/regress/EnumExceptKinds.tla".into(),
-        "specs/regress/EnumExceptKinds.cfg".into(),
-    ];
+    let mixed = write_model(
+        dir.path(),
+        "Mixed",
+        // no fact tells whether the empty function rebuilt from `f` is a record
+        r"EXTENDS Integers, Sequences
+VARIABLE f
+Init == f \in {[a |-> 1], [b |-> 5]}
+Next == f' \in {f, [i \in {} |-> 4]}
+Inv == [i \in DOMAIN f |-> f[i]] \notin [a : {2}]",
+        &format!("{cfg}INVARIANT Inv\n"),
+    );
     let cache = dir.path().join("cache");
     for ([spec, cfg], trap, stage, bits, actions, counts) in [
         (order, TrapReason::SetOrder, "next", 5, 1, (10, 14, 2)),
@@ -837,11 +876,11 @@ Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
             interval,
             TrapReason::IntervalRoom,
             "invariant",
-            21,
+            36,
             1,
             (15, 15, 15),
         ),
-        (mixed, TrapReason::MixedKinds, "invariant", 34, 2, (3, 7, 2)),
+        (mixed, TrapReason::MixedKinds, "invariant", 8, 1, (3, 7, 2)),
     ] {
         let run = |backend, exit, result| {
             let args = [

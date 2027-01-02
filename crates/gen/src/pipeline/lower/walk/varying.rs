@@ -8,13 +8,20 @@
 use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, BuildError, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, LazySet};
+use warpspec_value::canon::Held;
 
-use super::{At, CoreVal, Ctx, FaultSiteId, LR, Role, Room, bug, carry, u64v};
+use super::graph::Graph;
+use super::iterate::mirrored;
+use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
 use crate::pipeline::lower::arena::discard_buffer;
 use crate::pipeline::lower::compare::same_handle;
 use crate::pipeline::lower::mask::Bits;
 use crate::pipeline::lower::rep::{Keys, Kind, Rep, index};
+
+/// Where a conversion or an operation that fails stops: the site of the check it is, none for a
+/// value no form holds
+pub(super) type At = Option<FaultSiteId>;
 
 impl Ctx<'_> {
     /// The answer of an arena operation, stopping at `site` where it has none
@@ -57,14 +64,14 @@ impl Ctx<'_> {
     pub(super) fn on_arena(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        op: ArenaOp,
+        (op, held): (ArenaOp, Held),
         args: &[CoreVal],
         site: FaultSiteId,
     ) -> LR<StagedVal> {
         let mut xs = (args.iter().zip(op.sorts().0))
             .map(|(v, sort)| self.operand_in(b, v, &Rep::of(sort, self.u())?))
             .collect::<LR<Vec<_>>>()?;
-        let site = At::Check(site);
+        let site = Some(site);
         let mut membership = |set| -> LR<ArenaFn> {
             let Some(seed) = &self.u().seed else {
                 return bug("lazy membership without an arena");
@@ -73,13 +80,15 @@ impl Ctx<'_> {
             Ok(ArenaFn::MemLazy)
         };
         let f = match op {
-            ArenaOp::Eq => {
+            ArenaOp::Eq { reflexive: false } => ArenaFn::Eq,
+            ArenaOp::Eq { reflexive: true } => {
                 let x = b.share("left_handle", xs[0].clone())?;
                 let y = b.share("right_handle", xs[1].clone())?;
                 let equal = b.let_val("equal", same_handle(&x, &y)?)?;
+                let xs = vec![x, y, StagedVal::u32(held.bits())];
                 carry(|held| {
                     b.if_then(equal.get().logical_not()?, |b| {
-                        let checked = held.hold(self.arena(b, ArenaFn::Eq, vec![x, y], site))?;
+                        let checked = held.hold(self.arena(b, ArenaFn::Eq, xs, site))?;
                         b.assign_local(&equal, checked)
                     })
                 })?;
@@ -91,15 +100,21 @@ impl Ctx<'_> {
             ArenaOp::IsABag => ArenaFn::IsABag,
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
+            ArenaOp::IsInjective => ArenaFn::IsInjective,
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,
             ArenaOp::Combine(SetOp::Intersect) => ArenaFn::Inter,
             ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,
+            ArenaOp::Interval => ArenaFn::Interval,
             ArenaOp::Flatten => ArenaFn::BigUnion,
             ArenaOp::Power => ArenaFn::Powerset,
             ArenaOp::SetSize | ArenaOp::Card => ArenaFn::Card,
             ArenaOp::IsEmptySet => {
                 self.needs_arena()?;
                 return Ok(xs[0].clone().eq(xs[1].clone())?);
+            }
+            ArenaOp::IsSet => {
+                self.needs_arena()?;
+                return Ok(StagedVal::arena(ArenaFn::Card, xs)?.field(1)?);
             }
             ArenaOp::First => {
                 let set = self.arena(b, ArenaFn::Members, xs, site)?;
@@ -122,6 +137,9 @@ impl Ctx<'_> {
             ArenaOp::Single => ArenaFn::Single,
             ArenaOp::Merge => ArenaFn::FuncMerge,
         };
+        if f.compares() {
+            xs.push(StagedVal::u32(held.bits()));
+        }
         self.arena(b, f, xs, site)
     }
 
@@ -138,7 +156,7 @@ impl Ctx<'_> {
             CoreVal::Dynamic(..) => {
                 let from = self.rep_of(v)?;
                 let x = self.operand(v, &from)?;
-                self.recast(b, &from, x, to, At::Check(site))
+                self.recast(b, &from, x, to, Some(site))
             }
         }
     }
@@ -188,11 +206,11 @@ impl Ctx<'_> {
             (Rep::Members(fr, fcap), Rep::Members(tr, tcap)) => {
                 let len = b.share("len", x.clone().field(0)?)?;
                 if *fcap > *tcap {
-                    self.guard_fail(
-                        b,
-                        len.clone().le(u64v(u64::from(*tcap)))?,
-                        At::Room(Room::Members(*tcap)),
-                    )?;
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(*tcap)))?, None)?;
+                }
+                // a form of no members has none in any form
+                if *fcap == 0 || *tcap == 0 {
+                    return Ok(to.zero(self.u())?);
                 }
                 let out = b.let_val("set_dst", to.zero(self.u())?)?;
                 b.assign(out.place().field(0)?, len.clone())?;
@@ -212,11 +230,7 @@ impl Ctx<'_> {
                     None => b.share("len", x.clone().field(0)?)?,
                 };
                 if fspec.cap > tspec.cap {
-                    self.guard_fail(
-                        b,
-                        len.clone().le(u64v(u64::from(tspec.cap)))?,
-                        At::Room(self.u().seq_room(*tspec)),
-                    )?;
+                    self.guard_fail(b, len.clone().le(u64v(u64::from(tspec.cap)))?, None)?;
                 }
                 let out = b.let_val("seq_dst", to.zero(u)?)?;
                 if let Some(tid) = tspec.pack {
@@ -230,8 +244,7 @@ impl Ctx<'_> {
                             let item = held.hold(self.recast(b, fe, item, te, site))?;
                             if !tpack.elem.always_fits() {
                                 let ok = tpack.elem.fits(&item)?;
-                                let room = tpack.elem.room();
-                                held.hold(self.guard_fail(b, ok, At::Room(room)))?;
+                                held.hold(self.guard_fail(b, ok, None))?;
                             }
                             let code = tpack.elem.encode(&item)?;
                             let updated = tpack.push_raw(b, &out.get(), &i, code)?;
@@ -277,11 +290,15 @@ impl Ctx<'_> {
                     parts.push(self.recast(b, r, item, e, site)?);
                 }
                 match spec.pack {
-                    Some(id) => self.u().seq_pack(id).pack_elems(b, &parts, &|b, ok, room| {
-                        self.guard_fail(b, ok, At::Room(room))
-                    }),
+                    Some(id) => self
+                        .u()
+                        .seq_pack(id)
+                        .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
                     None => Ok(Rep::seq(e, spec.cap, parts, self.u())?),
                 }
+            }
+            (Rep::Fun(keys, r), Rep::Fun(to_keys, t)) if keys == to_keys => {
+                self.recast_entries(b, &x, *keys, (r, t), site)
             }
             _ => {
                 let whole = self.interned(b, from, x)?;
@@ -418,9 +435,8 @@ impl Ctx<'_> {
                 if let Some(table) = u.handles(*k) {
                     carry(|held| {
                         b.for_range_val("i", u64v(0), u64v(n as u64), |b, i| {
-                            let mask = x.clone().field(0)?;
-                            let has = mask.shift_right(i.clone())?.bit_and(u64v(1))?;
-                            b.if_then(has.ne(u64v(0))?, |b| {
+                            let has = u.present(*k).has(x.clone().field(0)?, &i)?;
+                            b.if_then(has, |b| {
                                 let key = b.const_val(&table)?.index(i.clone())?;
                                 let part = x.clone().field(1)?.index(i)?;
                                 let part = held.hold(self.intern_part(b, r, part, &active))?;
@@ -429,6 +445,25 @@ impl Ctx<'_> {
                         })
                     })?;
                 }
+                self.intern_call(b, ArenaFn::FunOfVec, out.get(), parents)
+            }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let x = b.share("fun", x)?;
+                let out = self.buffer(b)?;
+                let active = with_buffer(&out);
+                carry(|held| {
+                    b.for_range_val("i", u64v(0), x.clone().field(0)?, |b, i| {
+                        let key = held.hold(Graph::key_at(&x, i.clone()))?;
+                        let key = held.hold(self.intern_part(b, graph.key, key, &active))?;
+                        let key = b.share("handle", key)?;
+                        let part = held.hold(Graph::value_at(&x, i))?;
+                        let part = held.hold(self.intern_part(b, graph.range, part, &active))?;
+                        b.arena_stmt(ArenaFn::VecPush2, vec![out.get(), key, part])
+                    })
+                })?;
                 self.intern_call(b, ArenaFn::FunOfVec, out.get(), parents)
             }
         }
@@ -449,6 +484,7 @@ impl Ctx<'_> {
             | Rep::Record(_)
             | Rep::Variants(_)
             | Rep::Fun(..)
+            | Rep::Graph(..)
             | Rep::Seq(..) => return Ok(None),
         };
         let Some(seed) = &u.seed else {
@@ -482,16 +518,21 @@ impl Ctx<'_> {
         arg: StagedVal,
         parents: &[StagedLocal],
     ) -> LR<StagedVal> {
-        if parents.is_empty() {
-            return self.arena(b, op, vec![arg], At::Room(Room::Forms));
+        let mut args = vec![arg];
+        // a register form lists its parts in order, each comparable with the next
+        if op.compares() {
+            args.push(StagedVal::u32(Held::ANY.bits()));
         }
-        let result = b.let_val("arena", StagedVal::arena(op, vec![arg])?)?;
+        if parents.is_empty() {
+            return self.arena(b, op, args, None);
+        }
+        let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
         carry(|held| {
             b.guard(result.get().field(1)?, |b| {
                 for parent in parents.iter().rev() {
                     discard_buffer(b, parent.get())?;
                 }
-                held.hold(self.fail(b, At::Room(Room::Forms)))
+                held.hold(self.fail(b, None))
             })
         })?;
         Ok(result.get().field(0)?)
@@ -535,17 +576,13 @@ impl Ctx<'_> {
                 let out = b.let_val("seq", rep.zero(u)?)?;
                 let xs = self.arena(b, ArenaFn::Elems, vec![x], site)?;
                 let n = xs.clone().field(1)?;
-                self.guard_fail(
-                    b,
-                    n.clone().le(u64v(u64::from(spec.cap)))?,
-                    At::Room(self.u().seq_room(*spec)),
-                )?;
+                self.guard_fail(b, n.clone().le(u64v(u64::from(spec.cap)))?, None)?;
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
-                    self.each_at(b, xs, &|b, i, x| {
+                    self.each_at(b, xs, false, &|b, i, x| {
                         let x = self.typed(b, x, e, site)?;
                         if !pack.elem.always_fits() {
-                            self.guard_fail(b, pack.elem.fits(&x)?, At::Room(pack.elem.room()))?;
+                            self.guard_fail(b, pack.elem.fits(&x)?, None)?;
                         }
                         let code = pack.elem.encode(&x)?;
                         let updated = pack.push_raw(b, &out.get(), &i, code)?;
@@ -553,7 +590,7 @@ impl Ctx<'_> {
                     })?;
                 } else {
                     b.assign(out.place().field(0)?, n)?;
-                    self.each_at(b, xs, &|b, i, x| {
+                    self.each_at(b, xs, false, &|b, i, x| {
                         let x = self.typed(b, x, e, site)?;
                         Ok(b.assign(out.place().field(1)?.index(i)?, x)?)
                     })?;
@@ -597,16 +634,33 @@ impl Ctx<'_> {
                 self.guard_fail(b, found.get(), site)?;
                 Ok(out.get())
             }
+            Rep::Graph(..) => {
+                let Some(graph) = Graph::of(rep) else {
+                    return bug("a listed function without entries");
+                };
+                let out = b.let_val("fun", rep.zero(u)?)?;
+                let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
+                self.each_whole(b, ArenaFn::Members, dom, site, &|b, _, key| {
+                    let any = StagedVal::u32(Held::ANY.bits());
+                    let apply = vec![x.clone(), key.clone(), any];
+                    let part = self.arena(b, ArenaFn::Apply, apply, site)?;
+                    let key = self.typed(b, key, graph.key, site)?;
+                    let part = self.typed(b, part, graph.range, site)?;
+                    self.enter(b, graph, &out, key, part)
+                })?;
+                Ok(out.get())
+            }
             Rep::Fun(k, r) => {
                 let out = b.let_val("fun", rep.zero(u)?)?;
                 let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
                 self.each_whole(b, ArenaFn::Members, dom, site, &|b, _, key| {
                     let at = self.known(b, key.clone(), *k, site)?;
-                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key], site)?;
+                    let any = StagedVal::u32(Held::ANY.bits());
+                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key, any], site)?;
                     let part = self.typed(b, part, r, site)?;
                     b.assign(out.place().field(1)?.index(at.clone())?, part)?;
-                    let keys = out.get().field(0)?.bit_or(u64v(1).shift_left(at)?)?;
-                    Ok(b.assign(out.place().field(0)?, keys)?)
+                    let (place, held) = (out.place().field(0)?, out.get().field(0)?);
+                    Ok(u.present(*k).add(b, place, held, &at)?)
                 })?;
                 Ok(out.get())
             }
@@ -677,18 +731,22 @@ impl Ctx<'_> {
         body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> LR<()>,
     ) -> LR<()> {
         let xs = self.arena(b, list, vec![x], site)?;
-        self.each_at(b, xs, body)
+        self.each_at(b, xs, false, body)
     }
 
-    /// Runs `body` on the place and handle of each part in the slice `xs`
+    /// Runs `body` on the place and handle of each part in the slice `xs`, from the last one
+    /// where `back` is set
     pub(super) fn each_at(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         xs: StagedVal,
+        back: bool,
         body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> LR<()>,
     ) -> LR<()> {
         carry(|held| {
-            b.for_range_val("i", u64v(0), xs.clone().field(1)?, |b, i| {
+            let len = xs.clone().field(1)?;
+            b.for_range_val("i", u64v(0), len.clone(), |b, i| {
+                let i = if back { mirrored(len, i)? } else { i };
                 let x = StagedVal::arena(ArenaFn::At, vec![xs.field(0)?, i.clone()])?;
                 let x = b.share("whole", x)?;
                 held.hold(body(b, i, x))
@@ -713,7 +771,7 @@ impl Ctx<'_> {
         for (here, r, x) in alternatives {
             carry(|held| {
                 b.if_then(here, |b| {
-                    let x = held.hold(self.recast(b, r, x, rep, At::Room(Room::Forms)))?;
+                    let x = held.hold(self.recast(b, r, x, rep, None))?;
                     b.assign_local(&out, x)
                 })
             })?;

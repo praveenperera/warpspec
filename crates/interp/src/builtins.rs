@@ -36,6 +36,7 @@ use warpspec_value::integer::Division;
 
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Env, Machine};
+use crate::java::Taken;
 use crate::value::{Dom, Items, Lazy, Value};
 
 pub(crate) use sets::{Keeps, subset_of};
@@ -72,7 +73,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         if let BuiltinId::Java(op) = bi {
-            return self.java_call(op, args, env, cx);
+            return self.java_call(op, args, env, cx, Taken::Whole);
         }
         self.admit_builtin(bi, args, env, cx)?;
         let ev = |i: usize| self.eval(&args[i], env, cx);
@@ -115,11 +116,11 @@ impl<'p> Machine<'p> {
             BuiltinId::SetMinus => self.set_minus(args, env, cx),
             BuiltinId::Intersect => {
                 let (a, b) = both()?;
-                let sources = [
-                    self.receiver(&args[0], &a, env, cx),
-                    self.receiver(&args[1], &b, env, cx),
+                let built = [
+                    self.operand(&args[0], &a, env, cx),
+                    self.operand(&args[1], &b, env, cx),
                 ];
-                self.builtin_intersect_vals(a, b, sources)
+                self.builtin_intersect_vals(a, b, built)
             }
             BuiltinId::Subseteq => {
                 let (a, b) = both()?;
@@ -127,6 +128,7 @@ impl<'p> Machine<'p> {
                     self.receiver(&args[0], &a, env, cx),
                     self.receiver(&args[1], &b, env, cx),
                 ];
+                let b = self.tested_here(&args[1], b, env, cx)?;
                 self.subseteq(&a, &b, sources).map(Value::Bool)
             }
             BuiltinId::Subset => subset_of(ev(0)?),

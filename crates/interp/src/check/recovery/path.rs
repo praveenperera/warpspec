@@ -335,11 +335,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 &mut evidence.prefix
             };
             if matched.is_none() {
+                let from_initial = plan.exhausted_actions(RecoveryPhase::FinalActionRebuild)
+                    == tr::RecoveryFailureKind::NullSuccessor;
+                if incomparable && !from_initial {
+                    return Err(recovery(
+                        "a failing successor, past the first step, holding a set TLC cannot build,",
+                    ));
+                }
                 if incomparable
                     && counterexample.is_none()
                     && printer.is_some()
-                    && plan.exhausted_actions(RecoveryPhase::FinalActionRebuild)
-                        == tr::RecoveryFailureKind::NullSuccessor
                     && let Some(finalizing) = &self.finalizing
                 {
                     // The comparison did not recover this row. The diagnostic
@@ -352,10 +357,24 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::NoMatchingTransition);
                 return Ok(evidence);
             }
-            *step = StepEvidence::Clean;
             if let Some(p) = printer.as_deref_mut() {
+                // StatePrinter fingerprints a state before it prints it. An ALIAS is printed
+                // in the state's place, and a VIEW with effects has no place in the walk
+                if let Some((to, _, true, _)) = next
+                    && prog.plan.alias.is_none()
+                    && fingerprint::view_uses(prog).is_none_or(|uses| !uses.observable())
+                    && let Err(fault) = self.key_and_state(to, depth + 1)
+                {
+                    let Some(kind) = CheckRaised::of(&fault).and_then(CheckRaised::kind) else {
+                        return Err(fault);
+                    };
+                    notes.raised = TlcError::of(&fault);
+                    *step = StepEvidence::FailsLikeTlc(tr::RecoveryFailureKind::EvalFault(kind));
+                    return Ok(evidence);
+                }
                 p.reached(m, j + 1)?;
             }
+            *step = StepEvidence::Clean;
         }
         Ok(evidence)
     }

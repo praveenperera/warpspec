@@ -3,7 +3,8 @@
 use super::*;
 use warpspec_abi::trace_recovery::{self as tr, ExpandedState, TraceFailure, EvalErrorSite, RecoveryPhase, StepEvidence, RecoveryFailureKind};
 use warpspec_abi::check_order::CheckMode;
-use crate::generated::{TraceArgs, TraceRebuild, GenSink, InitReplay, InvFailure, NextOverflow, OverflowAction, Raised, Spec};
+use warpspec_abi::wire::claim::ConstraintKind;
+use crate::generated::{TraceArgs, TraceRebuild, GenSink, InitReplay, InvFailure, NextOverflow, OverflowAction, Raised, Spec, SpecMeta};
 use super::effects::{diagnostic, replay};
 use super::overflow::overflow_from;
 
@@ -62,18 +63,34 @@ impl Reach {
     }
 }
 
+/// What the first build that fails does to TLC's rebuild of the action of slot `k`, `None` where
+/// TLC stops before it
+fn failure_reached(meta: &SpecMeta, first: NextOverflow, k: u32, cap: u64) -> Option<StepEvidence> {
+    let unknown = Some(StepEvidence::Undetermined(tr::Uncertainty::RaisedClass));
+    match first {
+        NextOverflow::None => None,
+        NextOverflow::Unknown { slot } => match Reach::in_model(meta, slot, k) {
+            Reach::Skipped => None,
+            Reach::Built | Reach::Unknown => unknown,
+        },
+        NextOverflow::Action(OverflowAction::Unnamed) => unknown,
+        NextOverflow::Action(OverflowAction::Slot { slot, fault, site, .. }) => match Reach::in_model(meta, slot, k) {
+            Reach::Skipped => None,
+            reach if reach.exceeds_cap(site, cap) => Some(StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates)),
+            // the action TLC builds raises before it has its successors
+            Reach::Built if let Some(raised) = Raised::of(Some(fault)) => {
+                Some(StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault(raised.kind())))
+            }
+            Reach::Built | Reach::Unknown => unknown,
+        },
+    }
+}
+
 pub(super) fn action_fits<P: Spec>(from: &P::St, regs: &ExpandFrom, k: u32, cap: u64) -> StepEvidence {
     let names = P::meta().slot_names;
-    match regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked)) {
-        NextOverflow::None => {}
-        NextOverflow::Action(OverflowAction::Slot { slot, .. }) if Reach::in_model(P::meta(), slot, k) == Reach::Skipped => {}
-        NextOverflow::Action(OverflowAction::Slot { slot, site, .. }) if Reach::in_model(P::meta(), slot, k).exceeds_cap(site, cap) =>
-            return StepEvidence::FailsLikeTlc(RecoveryFailureKind::TooManyNextStates),
-        // the action TLC builds raises before it has its successors
-        NextOverflow::Action(OverflowAction::Slot { slot, fault, .. })
-            if Reach::in_model(P::meta(), slot, k) == Reach::Built && let Some(raised) = Raised::of(Some(fault)) =>
-            return StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault(raised.kind())),
-        NextOverflow::Action(_) | NextOverflow::Unknown => return StepEvidence::Undetermined(tr::Uncertainty::RaisedClass),
+    let first = regs.again(|| P::next_overflow_action(from, PrunedChecks::Checked));
+    if let Some(evidence) = failure_reached(P::meta(), first, k, cap) {
+        return evidence;
     }
     #[derive(Default)]
     struct Count {
@@ -156,7 +173,7 @@ fn final_action<P: Spec>(p: &Path<P::St>, cap: u64, overflow: Option<OverflowAct
             p.states.last().map_or(missing, |from| check(from, p.states.len() as u64, *slot))
         }
         (None, Target::Overflow) => match (p.states.last(), overflow) {
-            (Some(from), Some(OverflowAction::Slot { slot, stage, .. })) if stage.is_pruning() =>
+            (Some(from), Some(OverflowAction::Slot { slot, stage, .. })) if ConstraintKind::of(stage).is_some() =>
                 check(from, p.states.len() as u64, slot),
             _ => missing,
         },
@@ -256,7 +273,7 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
     let expanded = if p.fingerprint_steps().is_empty() { ExpandedState::Initial } else { ExpandedState::Reached };
     let failure = match p.target {
         Target::Deadlock => TraceFailure::Deadlock(expanded),
-        Target::Overflow if matches!(overflow, Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning()) => {
+        Target::Overflow if matches!(overflow, Some(OverflowAction::Slot { stage, .. }) if ConstraintKind::of(stage).is_some()) => {
             TraceFailure::EvalError(EvalErrorSite::SuccessorConstraint(expanded))
         }
         Target::Overflow if matches!(overflow, Some(OverflowAction::Slot { site: Some(warpspec_abi::INCOMPLETE_SITE), .. })) => {
@@ -330,4 +347,33 @@ fn decide_path<P: Spec>(p: &Path<P::St>, inv: Option<InvFailure>, t: TraceArgs, 
         _ => tr::EffectEvidence::NoEffects,
     };
     decide(pass, second, effects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generated::{self, Fault, Stage};
+
+    #[test]
+    fn a_failure_past_the_rebuilt_action_is_not_reached() {
+        let meta = generated::trace_diehard::Params::meta();
+        let last = meta.slot_names.len() as u32 - 1;
+        assert_eq!(Reach::in_model(meta, last, 0), Reach::Skipped);
+        let next = |slot| {
+            NextOverflow::Action(OverflowAction::Slot { slot, fault: Fault::Eval, site: None, stage: Stage::Next })
+        };
+        let unknown = Some(StepEvidence::Undetermined(tr::Uncertainty::RaisedClass));
+        let raised = Some(StepEvidence::FailsLikeTlc(RecoveryFailureKind::EvalFault(warpspec_abi::RaisedKind::Core)));
+        for (first, rebuilt, want) in [
+            (NextOverflow::Unknown { slot: last }, 0, None),
+            (NextOverflow::Unknown { slot: last }, last, unknown),
+            (NextOverflow::Unknown { slot: 0 }, last, unknown),
+            (next(last), 0, None),
+            (next(last), last, raised),
+            (NextOverflow::Action(OverflowAction::Unnamed), last, unknown),
+            (NextOverflow::None, last, None),
+        ] {
+            assert_eq!(failure_reached(meta, first, rebuilt, 1000), want, "{first:?} rebuilding {rebuilt}");
+        }
+    }
 }

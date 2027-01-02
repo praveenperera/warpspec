@@ -18,7 +18,7 @@ use crate::{Dialect, GpuModule, ModelMeta, Purpose, VerdictReady, c, meta, trace
 
 /// The hint of a [`Kind::PrunedChecks`] blocker for a backend that skips the checks on pruned
 /// states
-pub const PRUNED_HINT: &str = "check it on the CPU (--cpu), where the Cranelift JIT checks the states a constraint prunes, as TLC does";
+pub const PRUNED_HINT: &str = "check it on the CPU (--cpu), where the Cranelift JIT and the rustc runner check the states a constraint prunes, as TLC does";
 
 /// One reason a model cannot run on a GPU backend
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,11 +26,13 @@ pub struct Blocker {
     #[serde(flatten)]
     pub kind: Kind,
     /// The TLA+ variable, operator or property, or the flag or setting, it concerns
-    #[serde(default)]
+    // an explicit deserializer, since serde reads a missing Option field as None
+    #[serde(deserialize_with = "Option::deserialize")]
     pub subject: Option<Subject>,
     /// Where the subject is declared or defined in the spec (boxed, as most blockers have none
     /// and every `Result` that carries one stays small)
-    #[serde(default)]
+    // an explicit deserializer, since serde reads a missing Option field as None
+    #[serde(deserialize_with = "Option::deserialize")]
     pub location: Option<Box<Location>>,
     /// What blocks the GPU run, as a sentence that names the subject
     pub reason: String,
@@ -156,7 +158,7 @@ impl Blocker {
                  the properties, and the {backend} liveness pass does not check them"
             ),
             "rerun with --skip-liveness to check safety on the GPU, or check on the CPU (--cpu), \
-             where the Cranelift JIT checks the states a constraint prunes",
+             where the Cranelift JIT and the rustc runner check the states a constraint prunes",
         )
     }
 
@@ -571,6 +573,13 @@ mod tests {
             b.to_string(),
             "variable `box` packs into 124 bits (Spec.tla:4:11)"
         );
+
+        for missing in ["subject", "location"] {
+            let mut without: serde_json::Value = serde_json::from_str(&json).unwrap();
+            without.as_object_mut().unwrap().remove(missing);
+            let why = serde_json::from_value::<Blocker>(without).unwrap_err();
+            assert_eq!(why.to_string(), format!("missing field `{missing}`"));
+        }
 
         let bare: Blocker = serde_json::from_str(
             r#"{"kind":"liveness","reason":"r","hint":"h","subject":null,"location":null}"#,

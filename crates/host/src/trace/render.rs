@@ -247,7 +247,7 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                             RenderOutcome::Unprintable(e) => return Ok(RenderOutcome::Unprintable(e)),
                         }
                     }
-                    if raised_class.is_some() || st.is_pruning() {
+                    if raised_class.is_some() || st.on_successor() {
                         stage = Some(st);
                     }
                     let head = match (fault, st) {
@@ -259,6 +259,8 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                         (Fault::Assert, Stage::Constraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on the successor of state {n} that action {a} built"),
                         (Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, Stage::Constraint) => format!("Error: Evaluating the CONSTRAINT failed on the successor of state {n} that action {a} built"),
                         (Fault::Assert, Stage::ActionConstraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on the successor of state {n} that action {a} built"),
+                        (Fault::Assert, Stage::Fingerprint) => format!("Error: The first argument of Assert evaluated to FALSE fingerprinting the successor of state {n} that action {a} built"),
+                        (Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, Stage::Fingerprint) => format!("Error: Fingerprinting the successor of state {n} that action {a} built failed"),
                         (Fault::Eval | Fault::Module | Fault::Undefined | Fault::Unknown, Stage::ActionConstraint) => format!("Error: Evaluating the ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
                     };
                     (fault.kind(), Some(a), head)
@@ -310,7 +312,7 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
     let violation = ViolationDetail {
         kind, name: name.map(str::to_owned), site,
         raised: raised_class.map(crate::generated::Raised::kind),
-        stage: stage.map(|s| warpspec_abi::FaultStage::of_code(s.flag())),
+        stage,
     };
     Ok(RenderOutcome::Rendered(Rendered { text, json: serde_json::to_value(warpspec_abi::wire::FailureTrace { violation, trace: steps })? }))
 }

@@ -1437,23 +1437,12 @@ Inv == x # 0
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for (run, code, v) in check_every_run(spec, cfg, &[], &["--continue", "--threads", "1"]) {
         let at = format!("{run:?}: {v}");
-        if !compiled(run) {
-            assert_eq!(code, Some(255), "{at}");
-            let vs = v["violations"].as_array().expect("violations array");
-            assert_eq!(vs.len(), 2, "{at}");
-            assert_eq!(vs[0]["kind"], "invariant", "{at}");
-            assert_eq!(vs[0]["name"], "Inv", "{at}");
-            assert_eq!(vs[1]["kind"], "init_evaluation", "{at}");
-        } else {
-            assert_stop(
-                &at,
-                code,
-                &v,
-                "generation",
-                "unsupported feature: an Init that stops with an error",
-                false,
-            );
-        }
+        assert_eq!(code, Some(255), "{at}");
+        let vs = v["violations"].as_array().expect("violations array");
+        assert_eq!(vs.len(), 2, "{at}");
+        assert_eq!(vs[0]["kind"], "invariant", "{at}");
+        assert_eq!(vs[0]["name"], "Inv", "{at}");
+        assert_eq!(vs[1]["kind"], "init_evaluation", "{at}");
     }
     let dir = tempfile::tempdir().expect("temp dir");
     write_spec(dir.path(), "M", spec, cfg);
@@ -1490,9 +1479,7 @@ Post == PrintT(<<"INIT-POST", TLCGet("stats").distinct>>)
     ] {
         for (run, code, v) in check_every_run(post_spec, post_cfg, &[], extra) {
             let at = format!("{extra:?} on {run:?}: {v}");
-            if compiled(run) {
-                assert_unsupported(&at, code, &v, "generation");
-            } else if extra.contains(&"--continue") {
+            if extra.contains(&"--continue") {
                 assert_finalizer_unsupported(&at, code, &v, INCOMPLETE_INIT_POST);
             } else {
                 // Without --continue, the false initial invariant Inv stops before the
@@ -1535,7 +1522,7 @@ P == x = 0
         for extra in flags {
             for (run, code, v) in check_every_run(s, c, &[], extra) {
                 let at = format!("{label} {extra:?} on {run:?}: {v}");
-                if compiled(run) {
+                if compiled(run) && label == "_POSSIBLE" {
                     assert_unsupported(&at, code, &v, "generation");
                 } else {
                     assert_finalizer_unsupported(&at, code, &v, INCOMPLETE_INIT_POST);
@@ -2113,8 +2100,6 @@ struct InitialCheckError {
     expr: &'static str,
     names_state: bool,
     totals: [u64; 3],
-    /// Whether the compiled backends answer it too
-    compiles: bool,
 }
 
 const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
@@ -2124,7 +2109,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "1 \\div x = 1",
         names_state: false,
         totals: [1, 1, 1],
-        compiles: true,
     },
     InitialCheckError {
         what: "a module's error in a filter's predicate",
@@ -2132,7 +2116,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "1 \\in {y \\in {1} : 1 \\div x = 1}",
         names_state: false,
         totals: [1, 1, 1],
-        compiles: true,
     },
     InitialCheckError {
         what: "a module's error in a function a product tests",
@@ -2140,7 +2123,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "[y \\in {1} |-> 1 \\div x] \\in {1} \\X {2}",
         names_state: false,
         totals: [1, 2, 1],
-        compiles: true,
     },
     InitialCheckError {
         what: "module sets sorted as members",
@@ -2148,7 +2130,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "{Nat, STRING} = {}",
         names_state: false,
         totals: [1, 2, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "module sets compared inside tuples",
@@ -2156,7 +2137,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "<<Nat>> = <<STRING>>",
         names_state: false,
         totals: [1, 2, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "a module set against a value of another kind",
@@ -2164,7 +2144,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "{<<1>>, STRING} = {}",
         names_state: true,
         totals: [1, 2, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "members of two kinds",
@@ -2172,7 +2151,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "{1, \"a\"} = {}",
         names_state: true,
         totals: [1, 2, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "module sets TLCEval sorts, whose errors it replaces with its own",
@@ -2180,7 +2158,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "TLCEval({Nat, STRING}) = {}",
         names_state: true,
         totals: [1, 1, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "module sets ToString sorts, whose errors it lets through",
@@ -2188,7 +2165,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "ToString({Nat, STRING}) = \"a\"",
         names_state: false,
         totals: [1, 1, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "module sets in a property",
@@ -2196,7 +2172,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "{Nat, STRING} = {}",
         names_state: false,
         totals: [1, 2, 1],
-        compiles: false,
     },
     InitialCheckError {
         what: "module sets in a constraint",
@@ -2204,7 +2179,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "{Nat, STRING} = {}",
         names_state: false,
         totals: [0, 2, 0],
-        compiles: false,
     },
     InitialCheckError {
         what: "a module's error in a function a constraint compares",
@@ -2212,7 +2186,6 @@ const INITIAL_CHECK_ERRORS: &[InitialCheckError] = &[
         expr: "[y \\in {x} |-> 1 \\div y] = [y \\in {x} |-> 2]",
         names_state: false,
         totals: [0, 2, 0],
-        compiles: true,
     },
 ];
 
@@ -2245,12 +2218,6 @@ fn an_initial_check_error_names_its_state_only_where_tlc_does() {
             };
             for (run, code, v) in check_every_run(&tla, &cfg, &[], flags) {
                 let at = format!("{} under {flags:?} on {run:?}: {v}", c.what);
-                if compiled(run) && !c.compiles {
-                    assert_eq!(code, Some(1), "{at}");
-                    assert_eq!(v["result"], "stopped", "{at}");
-                    assert!(v["trace"].is_null(), "{at}");
-                    continue;
-                }
                 assert_eq!(code, Some(75), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert_eq!(totals(&at, &v), c.totals, "{at}");
@@ -2271,51 +2238,29 @@ fn a_continued_initial_error_names_its_state_as_a_first_one_does() {
         expr: &'static str,
         names_state: bool,
         totals: [u64; 3],
-        compiles: bool,
     }
-    let case = |check, expr, names_state, totals, compiles| Case {
+    let case = |check, expr, names_state, totals| Case {
         check,
         expr,
         names_state,
         totals,
-        compiles,
     };
     for c in [
-        case(
-            "CONSTRAINT",
-            "x = 0 \\/ {1, \"a\"} = {}",
-            true,
-            [1, 2, 1],
-            false,
-        ),
-        case(
-            "CONSTRAINT",
-            "IF x = 0 THEN TRUE ELSE 7",
-            true,
-            [1, 2, 1],
-            true,
-        ),
+        case("CONSTRAINT", "x = 0 \\/ {1, \"a\"} = {}", true, [1, 2, 1]),
+        case("CONSTRAINT", "IF x = 0 THEN TRUE ELSE 7", true, [1, 2, 1]),
         case(
             "CONSTRAINT",
             "x = 0 \\/ {Nat, STRING} = {}",
             false,
             [1, 2, 1],
-            false,
         ),
         case(
             "CONSTRAINT",
             "x = 0 \\/ 1 \\div (x - 1) = 1",
             false,
             [1, 2, 1],
-            true,
         ),
-        case(
-            "INVARIANT",
-            "x = 0 \\/ {1, \"a\"} = {}",
-            true,
-            [2, 2, 2],
-            false,
-        ),
+        case("INVARIANT", "x = 0 \\/ {1, \"a\"} = {}", true, [2, 2, 2]),
     ] {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nFirst == x # 0\nChecked == {}\n====\n",
@@ -2327,11 +2272,6 @@ fn a_continued_initial_error_names_its_state_as_a_first_one_does() {
         );
         for (run, code, v) in check_every_run(&tla, &cfg, &[], &["--threads", "1", "--continue"]) {
             let at = format!("{} {} on {run:?}: {v}", c.check, c.expr);
-            if compiled(run) && !c.compiles {
-                assert_eq!(code, Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                continue;
-            }
             assert_eq!(code, Some(75), "{at}");
             assert_eq!(totals(&at, &v), c.totals, "{at}");
             let found = v["violations"].as_array().expect("violations");
@@ -2371,8 +2311,7 @@ fn a_lazy_filter_over_a_failing_base_raises_only_when_listed() {
     }
 }
 
-/// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised. The
-/// compiled backends leave it to the interpreter
+/// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised
 #[test]
 fn a_depth_first_constraint_error_names_its_initial_state() {
     for expr in ["1 \\div x = 1", "{Nat, STRING} = {}", "{1, \"a\"} = {}"] {
@@ -2382,7 +2321,6 @@ fn a_depth_first_constraint_error_names_its_initial_state() {
             expr,
             names_state: true,
             totals: [0, 2, 0],
-            compiles: false,
         };
         let (tla, cfg) = case.model();
         for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
@@ -2401,12 +2339,6 @@ fn a_depth_first_constraint_error_names_its_initial_state() {
             ]);
             let v = parse(&out);
             let at = format!("{expr} on {backend}: {v}");
-            if matches!(backend, "jit" | "rustc") {
-                assert_eq!(out.status.code(), Some(1), "{at}");
-                assert_eq!(v["result"], "stopped", "{at}");
-                assert!(v["trace"].is_null(), "{at}");
-                continue;
-            }
             assert_eq!(out.status.code(), Some(75), "{at}");
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(trace(&v), Some(vec![json!({ "x": 0 })]), "{at}");

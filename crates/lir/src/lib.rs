@@ -5,10 +5,12 @@
 //! and [`opt`] prepares it for Cranelift and PTX. The crate's README maps each rule to the module
 //! that owns it and the tests that check it
 
+pub mod admission;
 pub mod analysis;
 pub mod budget;
 pub mod build;
 pub mod c;
+pub mod coverage;
 pub mod cpu;
 pub mod gpu;
 pub mod interp;
@@ -23,8 +25,9 @@ mod walk;
 pub mod wire;
 
 pub use analysis::Division;
-pub use c::{Dialect, emit};
-pub use cpu::{CpuLowered, lower_cpu_module};
+pub use c::{Dialect, define_constants, emit, kernel_constants, program_head};
+pub use coverage::{CheckCoverage, MissingChecks, PrunedChecks, PrunedCodes};
+pub use cpu::lower_cpu_module;
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
 pub use rust_emit::{

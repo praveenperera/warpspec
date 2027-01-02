@@ -8,7 +8,7 @@ pub trait WithModel {
     fn run<P: Spec>(self) -> Self::Out;
 }
 
-pub use warpspec_abi::wire::claim::{Fault as InitGeneration, UnkeyedInit};
+pub use warpspec_abi::wire::claim::{ConstraintKind, InitGeneration, UnkeyedInit};
 
 /// The generated models a runner compiles in, which [`models!`] lists
 pub trait Registry {
@@ -26,16 +26,12 @@ pub fn unknown_model(name: &str, names: &[&str]) -> Report {
 #[derive(clap::Args, Clone)]
 pub struct GenArgs {
     /// Generated model name (model/gen/<name>.rs)
-    #[arg(long, required_unless_present_any = ["lib", "installed"], conflicts_with_all = ["lib", "installed"])]
+    #[arg(long, required_unless_present = "lib", conflicts_with = "lib")]
     pub model: Option<String>,
     /// A model library to load instead (`model_abi`): a shared library exporting
     /// `warpspec_model_vtable`, which runs on the CPU only
-    #[arg(long, value_name = "PATH", conflicts_with = "installed")]
+    #[arg(long, value_name = "PATH")]
     pub lib: Option<std::path::PathBuf>,
-    /// Run the model the embedding process installed through `model_abi::install` before
-    /// calling [`crate::main_from`], such as one a JIT compiled in that process
-    #[arg(long, hide = true)]
-    pub installed: bool,
     /// Ablation: emit code inlined at every action (`successors_inline`), not the mask loop
     #[arg(long)]
     pub inline: bool,
@@ -67,8 +63,6 @@ pub enum Source<'a> {
     Compiled(&'a str),
     /// A model library loaded through the model ABI
     Library(&'a std::path::Path),
-    /// A model the embedding process installed through the model ABI
-    Installed,
 }
 
 impl GenArgs {
@@ -76,8 +70,7 @@ impl GenArgs {
         match (&self.model, &self.lib) {
             (_, Some(lib)) => Source::Library(lib),
             (Some(m), None) => Source::Compiled(m),
-            (None, None) if self.installed => Source::Installed,
-            (None, None) => unreachable!("clap requires --model, --lib or --installed"),
+            (None, None) => unreachable!("clap requires --model or --lib"),
         }
     }
 
@@ -87,11 +80,16 @@ impl GenArgs {
     }
 }
 
-/// A driver's result, which a run whose arena left an operation unanswered gives up
+/// A driver's result, which a run that could not make TLC's checks gives up
 pub trait Answer {
     /// The result of a run that met an operation its arena could neither answer nor raise
     /// as TLC's error, `why`
     fn unanswered(self, why: ArenaUnanswered) -> Self;
+    /// The result of a run with no verdict, for the reason `why`
+    fn withheld(self, why: Report) -> Self;
+    /// This result, saying `advice` where it gives no verdict because the model leaves out a
+    /// fact TLC's answer hangs on
+    fn advised(self, advice: &str) -> Self;
 }
 
 impl<T> Answer for Result<T> {
@@ -106,6 +104,21 @@ impl<T> Answer for Result<T> {
                 "the compiled model hit an invalid arena handle: {why}"
             )),
         }
+    }
+
+    fn withheld(self, why: Report) -> Self {
+        Err(why)
+    }
+
+    fn advised(self, advice: &str) -> Self {
+        self.map_err(|mut e| {
+            if let Some(stop) = e.downcast_mut::<crate::HostStop>()
+                && stop.untold
+            {
+                stop.message.push_str(advice);
+            }
+            e
+        })
     }
 }
 
@@ -125,25 +138,17 @@ impl<F: WithModel<Out: Answer>> WithModel for Settled<F> {
     }
 }
 
-/// Runs `f` with the model `args` names, installing the model library first when it names
-/// one (`model_abi`)
+/// Runs `f` with the model `args` names, keyed on 128-bit fingerprints under `--fp128`
 pub fn with_spec<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
-    load_library(args)?;
-    with_installed::<M, F>(args, f)
-}
-
-/// Installs the model library `args` names, when it names one
-fn load_library(args: &GenArgs) -> Result<()> {
+    if !args.fp128 {
+        return with_plain_spec::<M, F>(args, f);
+    }
     match args.source() {
+        Source::Compiled(m) => M::with(m, Widened(Settled(f))),
         #[cfg(feature = "dynamic")]
-        Source::Library(path) => crate::model_abi::load(path),
+        Source::Library(lib) => crate::model_abi::run_wide(lib, args, Settled(f)),
         #[cfg(not(feature = "dynamic"))]
-        Source::Library(lib) => bail!("this runner was built without the dynamic feature, so it cannot load the model library {}", lib.display()),
-        #[cfg(feature = "dynamic")]
-        Source::Installed => Ok(()),
-        #[cfg(not(feature = "dynamic"))]
-        Source::Installed => bail!("this runner was built without the dynamic feature, so no model can be installed in it"),
-        Source::Compiled(_) => Ok(()),
+        Source::Library(lib) => Err(no_libraries(lib)),
     }
 }
 
@@ -159,20 +164,19 @@ pub fn with_spec_64<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F
 /// Runs `f` with the model `args` names as the model itself, whatever `--fp128` says, for a
 /// driver that keeps its keys at either width
 pub(crate) fn with_plain_spec<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
-    load_library(args)?;
-    with_plain_installed::<M, F>(args, f)
+    match args.source() {
+        Source::Compiled(m) => M::with(m, Settled(f)),
+        #[cfg(feature = "dynamic")]
+        Source::Library(lib) => crate::model_abi::run(lib, args, Settled(f)),
+        #[cfg(not(feature = "dynamic"))]
+        Source::Library(lib) => Err(no_libraries(lib)),
+    }
 }
 
-/// [`with_plain_spec`] for a model library already installed
-pub(crate) fn with_plain_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
-    let f = Settled(f);
-    match args.source() {
-        Source::Compiled(m) => M::with(m, f),
-        #[cfg(feature = "dynamic")]
-        Source::Library(_) | Source::Installed => Ok(crate::model_abi::with_dynamic!(P, f.run::<P>())),
-        #[cfg(not(feature = "dynamic"))]
-        Source::Library(_) | Source::Installed => bail!("this runner was built without the dynamic feature, so it runs no model library"),
-    }
+/// The error of a runner that loads no model library
+#[cfg(not(feature = "dynamic"))]
+fn no_libraries(lib: &std::path::Path) -> Report {
+    eyre!("this runner was built without the dynamic feature, so it cannot load the model library {}", lib.display())
 }
 
 /// `f` run with the model keyed on 128-bit fingerprints ([`Wide`])
@@ -183,21 +187,5 @@ impl<F: WithModel> WithModel for Widened<F> {
 
     fn run<P: Spec>(self) -> F::Out {
         self.0.run::<Wide<P>>()
-    }
-}
-
-/// Runs `f` with the model `args` names: one `M` compiles in, or the installed model library
-/// at its width, keyed on 128-bit fingerprints under `--fp128`
-pub(crate) fn with_installed<M: Registry, F: WithModel<Out: Answer>>(args: &GenArgs, f: F) -> Result<F::Out> {
-    if !args.fp128 {
-        return with_plain_installed::<M, F>(args, f);
-    }
-    let f = Settled(f);
-    match args.source() {
-        Source::Compiled(m) => M::with(m, Widened(f)),
-        #[cfg(feature = "dynamic")]
-        Source::Library(_) | Source::Installed => crate::model_abi::with_wide_dynamic!(P, f.run::<Wide<P>>()),
-        #[cfg(not(feature = "dynamic"))]
-        Source::Library(_) | Source::Installed => bail!("this runner was built without the dynamic feature, so it runs no model library"),
     }
 }

@@ -93,13 +93,8 @@ fn enumerated_tuple_bounds_require_actual_tuples() {
     ] {
         for backend in CPU {
             invariant(expr, "<<1,2>>", backend, 0);
-            let exit = if matches!(backend, "jit" | "rustc") {
-                1
-            } else {
-                75
-            };
-            invariant(expr, FUNCTION, backend, exit);
-            invariant(expr, r#"[i \in {"a","b"} |-> i]"#, backend, exit);
+            invariant(expr, FUNCTION, backend, 75);
+            invariant(expr, r#"[i \in {"a","b"} |-> i]"#, backend, 75);
         }
     }
 }

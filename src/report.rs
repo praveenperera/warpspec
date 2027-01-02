@@ -19,6 +19,7 @@ mod simulate;
 mod stop;
 mod totals;
 pub(crate) mod transcript;
+mod widened;
 use crate::dispatch::{CheckEffects, Path};
 
 use crate::progress::{self, Deepening, Human, Reporter};
@@ -34,17 +35,15 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-pub(crate) use stop::{
-    OverflowEnd, OverflowPath, fork_overflow, invariant_overflow, overflow, usage,
-};
+pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
 use transcript::OrderedTranscript;
 use warpspec_abi::{
-    CapacityKind,
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+pub(crate) use widened::{Cause, Room, Step, Widened};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -62,24 +61,21 @@ pub(crate) enum Completion {
     /// The search was saved here before it ended
     Paused(CheckpointReport),
     RunnerFault(String),
+    /// The rustc runner cannot be compiled for want of cargo
+    NoCargo,
     Answer(Answer, Box<SearchEvidence>),
     Overflow(stop::Overflow),
+    Encoding {
+        name: String,
+        limit: warpspec_gen::pipeline::types::EncodingLimit,
+    },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding {
         message: String,
-        cause: EncodingCause,
+        reason: Option<warpspec_abi::TrapReason>,
     },
     /// The compiler declined the spec and nothing else could answer
     Declined(Declined),
-}
-
-/// What a compiled runner says of the value that left its encoding
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum EncodingCause {
-    /// Nothing that names one value
-    Unnamed,
-    Trap(warpspec_abi::TrapReason),
-    Misfit(warpspec_lir::ir::Misfit),
 }
 
 /// Why no engine answered a spec the compiler declined
@@ -143,7 +139,7 @@ struct Started {
 }
 
 /// What `tier0` says beside its outcome
-enum Cause<'a> {
+enum Told<'a> {
     /// The interpreter answered in place of the compiled pipeline, with a typed class
     TookOver(&'a Fallback),
     /// Why its probe or its own run gave no answer
@@ -160,7 +156,7 @@ enum Answerer {
 
 enum CompileStop {
     Cause(FallbackKind),
-    Capacity(CapacityKind),
+    Capacity(warpspec_abi::CapacityKind),
 }
 
 #[derive(Default)]
@@ -172,6 +168,8 @@ pub(crate) struct Output {
     /// The model the check compiled last
     model: Option<model::Model>,
     compile_stop: Option<CompileStop>,
+    /// The wider layouts the check went on to
+    pub(crate) widened: Widened,
     no_deadlock: bool,
     stage: Stage,
     path: Option<Started>,
@@ -262,7 +260,7 @@ impl Output {
     /// Starts the run that answers the check; a new path drops any cache entry an earlier
     /// path recorded, since that path's code answers nothing
     pub(crate) fn start(&mut self, path: Path) {
-        path.search_starts();
+        path.search_starts(self.widened.reason());
         self.ran(path, Instant::now());
     }
 
@@ -273,7 +271,7 @@ impl Output {
 
     /// The check adopted tier 0's probe, which took `path` from `started`
     pub(crate) fn adopt_at(&mut self, path: Path, started: Instant) {
-        path.search_starts();
+        path.search_starts(None);
         self.answered_by(path, started, Answerer::Tier0Probe);
     }
 
@@ -341,7 +339,7 @@ impl Output {
                 None,
             ) => (
                 "fallback",
-                Some(Cause::TookOver(fallback)),
+                Some(Told::TookOver(fallback)),
                 at.elapsed().as_secs_f64(),
             ),
             (
@@ -351,7 +349,7 @@ impl Output {
                     ..
                 }),
                 Some(Halt::Unsupported(stop)),
-            ) => ("refused", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
+            ) => ("refused", Some(Told::Unanswered(stop)), at.elapsed().as_secs_f64()),
             (
                 Some(Started {
                     path: Path::Interpreter,
@@ -368,7 +366,7 @@ impl Output {
                     by: Answerer::Tier0Probe,
                 }),
                 Some(Halt::Other(stop)),
-            ) => ("declined", Some(Cause::Unanswered(stop)), at.elapsed().as_secs_f64()),
+            ) => ("declined", Some(Told::Unanswered(stop)), at.elapsed().as_secs_f64()),
             // the interpreter's own run stopped the check, so the stop's reason is its own
             (
                 Some(Started {
@@ -389,20 +387,20 @@ impl Output {
             )
             | (
                 Some(Started {
-                    path: Path::Compiled | Path::Device(..) | Path::InitialStates(_),
+                    path: Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_),
                     ..
                 })
                 | None,
                 _,
             ) => match self.outrun.as_ref()? {
-                (Outrun::Promoted(why), s) => ("promoted", Some(Cause::Unanswered(why)), *s),
-                (Outrun::Declined(why), s) => ("declined", Some(Cause::Unanswered(why)), *s),
+                (Outrun::Promoted(why), s) => ("promoted", Some(Told::Unanswered(why)), *s),
+                (Outrun::Declined(why), s) => ("declined", Some(Told::Unanswered(why)), *s),
             },
         };
         let mut tier0 = json!({"outcome":outcome,"seconds":seconds});
         match cause {
-            Some(Cause::TookOver(fallback)) => fallback.describe(&mut tier0),
-            Some(Cause::Unanswered(why)) => tier0["reason"] = json!(why),
+            Some(Told::TookOver(fallback)) => fallback.describe(&mut tier0),
+            Some(Told::Unanswered(why)) => tier0["reason"] = json!(why),
             None => {}
         }
         if let Some(policy) = self.race_policy {
@@ -454,18 +452,8 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: CapacityKind) -> Stop {
+    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
-        // a full table's hint depends on whether it could grow, which the caller knows
-        match limit {
-            CapacityKind::TableFull => {}
-            CapacityKind::CompactSetFull => self.hint = Some("Increase --compact"),
-            CapacityKind::FrontierFull
-            | CapacityKind::FrontierOverflow
-            | CapacityKind::CandidateOverflow => {
-                self.hint = Some("Increase --frontier or leave it out");
-            }
-        }
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
@@ -512,10 +500,14 @@ impl Output {
 
     /// Ends the live reports, so nothing they show comes after the answer begins
     fn end_progress(&mut self) {
-        let note = (!self.json && !self.quiet && self.tlc.is_none())
-            .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
-            .flatten()
-            .map(|d| d.note());
+        let mut notes = vec![];
+        if !self.json && !self.quiet && self.tlc.is_none() {
+            notes.extend(
+                (self.decline.as_ref().filter(|d| d.is_fallback())).map(|d| d.note().to_string()),
+            );
+            notes.extend(self.widened.notes());
+        }
+        let note = (!notes.is_empty()).then(|| notes.join("\n"));
         match (self.progress.take(), note) {
             (Some(reporter), Some(note)) => reporter.note(note),
             (None, Some(note)) => eprintln!("{note}"),
@@ -553,7 +545,8 @@ impl Output {
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
             Cpu::Interp => "interp",
-            Cpu::Jit => crate::engine::NAME,
+            Cpu::Jit => "jit",
+            Cpu::Rustc => "rustc",
         };
         let requested = match r.backend {
             Backend::Automatic { cpu, .. } => format!("auto (CPU: {})", cpu_name(cpu)),
@@ -566,6 +559,7 @@ impl Output {
             progress: None,
             model: None,
             compile_stop: None,
+            widened: Widened::default(),
             no_deadlock: r.options.no_deadlock,
             stage: Stage::Options,
             path: None,
@@ -622,12 +616,16 @@ impl Output {
                 ExitCode::from(3)
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
+            Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
                 self.settle(answer, &evidence, &startup, effects, state_dump)
             }
             Ok(Completion::Overflow(overflow)) => overflow.publish(&self, &startup),
-            Ok(Completion::RunnerEncoding { message, cause }) => {
-                stop::runner_encoding(&self, &startup, &message, &cause)
+            Ok(Completion::Encoding { name, limit }) => {
+                stop::encoding(&self, &startup, &name, limit)
+            }
+            Ok(Completion::RunnerEncoding { message, reason }) => {
+                stop::runner_encoding(&self, &startup, &message, reason)
             }
             Ok(Completion::Declined(declined)) => stop::declined(&self, declined, &startup),
             Err(stop) => stop::show(&self, &stop, &startup),
@@ -884,10 +882,10 @@ mod tests {
                 let why = "the probe passed its limit".into();
                 output.outrun(Outrun::Promoted(why), Instant::now());
             }
-            let path = Path::Fallback(Fallback::new(
-                FallbackKind::Declined(Decline::Runner),
-                "no compiler".into(),
-            ));
+            let path = Path::Fallback(Fallback {
+                kind: FallbackKind::Declined(Decline::Runner),
+                why: "no compiler".into(),
+            });
             if name == "adopted" {
                 // stands until the check adopts the probe's answer, and must not outlive that
                 let why = "the check could not adopt the probe's answer".into();

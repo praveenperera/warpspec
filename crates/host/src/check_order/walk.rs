@@ -11,14 +11,14 @@ use std::sync::{Mutex, PoisonError};
 use super::CheckMode;
 use crate::generated::{BuildOutcome, GenSink, OrderedWalk, Spec, claim_refusal, claim_unsettled};
 use crate::search::pool::Pool;
-use crate::search::row::{EncodingOrigin, RowStop, failed_build, invariant_check, pruned_failure, violations};
+use crate::search::row::{RowStop, failed_build, invariant_check, pruned_failure, violations};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::FaultKind;
 use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{
-    ConstraintKind, ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
+    ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
     Stop, SuccessorCheck, TrapStage, WalkEnd, WalkRequest,
 };
 
@@ -81,12 +81,29 @@ fn undrawable<St>(candidates: &[Candidate<St>]) -> bool {
         match fault.filter(|kind| kind.raised().is_some()) {
             None => true,
             // the slot's walk ends here, but TLC still draws from the successors past it
-            Some(kind) if ConstraintKind::of(kind.stage()).is_some() => true,
+            Some(kind) if kind.on_successor() => true,
             // the replay ends the action here, but the action's later slots were still walked
             Some(_) => candidates[i + 1..]
                 .iter()
                 .any(|later| later.step.occurrence.action == c.step.occurrence.action),
         }
+    })
+}
+
+/// The value that left the layout in one of `candidates`, which a wider layout may hold. The choice
+/// of an action or a successor needs them all, so the walk stops here whichever it would draw
+fn outgrown<St>(candidates: &[Candidate<St>]) -> Option<Stop> {
+    candidates.iter().find_map(|c| match c.outcome {
+        BuildOutcome::Failed { fault, site } => match failed_build(fault, site, c.step.occurrence.clone()) {
+            RowStop::Encoding { site, stage, reason } => Some(Stop::from_trap_at(site, reason, Some(stage))),
+            RowStop::Storage(_)
+            | RowStop::Fault(_)
+            | RowStop::Unchecked
+            | RowStop::Damaged(_)
+            | RowStop::Refusal(_)
+            | RowStop::Trap(_) => None,
+        },
+        BuildOutcome::Intermediate | BuildOutcome::Kept | BuildOutcome::Pruned { .. } | BuildOutcome::Fork => None,
     })
 }
 
@@ -130,10 +147,11 @@ fn behavior<P: Spec>(
                 ));
             }
             if undrawable(&candidates) {
-                return Ok((
-                    generated,
-                    End::Declined("generation where a failed build leaves the choices incomplete"),
-                ));
+                let end = match outgrown(&candidates) {
+                    Some(stop) => End::Trap(stop),
+                    None => End::Declined("generation where a failed build leaves the choices incomplete"),
+                };
+                return Ok((generated, end));
             }
             StepRule::Successor
         } else {
@@ -144,10 +162,11 @@ fn behavior<P: Spec>(
                     .iter()
                     .any(|c| matches!(c.outcome, BuildOutcome::Failed { .. } | BuildOutcome::Fork))
             {
-                return Ok((
-                    generated,
-                    End::Declined("multi-action simulation fault requires per-action evaluation"),
-                ));
+                let end = match outgrown(&candidates) {
+                    Some(stop) => End::Trap(stop),
+                    None => End::Declined("multi-action simulation fault requires per-action evaluation"),
+                };
+                return Ok((generated, end));
             }
             StepRule::Action { actions: w.actions }
         };
@@ -196,27 +215,24 @@ fn behavior<P: Spec>(
                         Some(failed_build(fault, site, c.step.occurrence))
                     }
                     BuildOutcome::Fork => {
-                        Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next, None))
+                        Some(RowStop::Refusal("walk exceeds the compiled encoding"))
                     }
                 };
                 if let Some(stop) = stop {
                     let end = match stop {
                         RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow { reason: Some(trap) },
+                            predicate: Predicate::EncodingOverflow { reason },
                             ..
                         })) => End::Trap(Stop::from_trap_at(
                             std::num::NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
-                            Some(trap), Some(TrapStage::Invariant),
+                            reason,
+                            Some(TrapStage::Invariant),
                         )),
-                        RowStop::Encoding { site, reason: Some(trap), stage } => {
-                            End::Trap(Stop::from_trap_at(site, Some(trap), Some(stage)))
+                        RowStop::Encoding { site, reason, stage } => {
+                            End::Trap(Stop::from_trap_at(site, reason, Some(stage)))
                         }
-                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow { reason: None }, ..
-                        })) | RowStop::Encoding { reason: None, .. } => End::Declined("walk exceeds the compiled encoding"),
                         RowStop::Fault(failure) => {
-                            // TLC counts the successor a constraint raised on
-                            let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
+                            let raised = u64::from(failure.counts_unlisted());
                             generated = generated
                                 .checked_add(successors.len() as u64 + raised)
                                 .ok_or_else(|| eyre!("simulation count overflow"))?;
@@ -397,8 +413,7 @@ fn behavior_lean<P: Spec>(
     let single_action_fast = !generate
         && actions == 1
         && !tlc_actions.is_empty()
-        && tlc_actions.iter().all(|&a| a == 0)
-        && P::ordered_support().is_ok();
+        && tlc_actions.iter().all(|&a| a == 0);
     let mono_actions = !generate
         && actions > 1
         && tlc_actions.iter().all(|&a| a < w.actions)
@@ -1029,8 +1044,9 @@ mod tests {
 
     /// Two-action 7-state model; when `FAIL_AT != 0`, triggers an invariant violation once a
     /// walk reaches `x == FAIL_AT` (rare on a deep random walk so failures occur late in a
-    /// multi-worker batch)
-    struct SimModel<const FAIL_AT: u64>;
+    /// multi-worker batch). When `WIDE_AT != 0`, the second action of `x == WIDE_AT` stores a value
+    /// past the layout of variable 1
+    struct SimModel<const FAIL_AT: u64, const WIDE_AT: u64 = 0>;
 
     const fn empty_live() -> LiveMeta {
         LiveMeta {
@@ -1048,7 +1064,7 @@ mod tests {
         }
     }
 
-    impl<const FAIL_AT: u64> Spec for SimModel<FAIL_AT> {
+    impl<const FAIL_AT: u64, const WIDE_AT: u64> Spec for SimModel<FAIL_AT, WIDE_AT> {
         const W: usize = 1;
         type St = [u64; 1];
         type Fp = u64;
@@ -1218,7 +1234,10 @@ mod tests {
                     slot,
                     cursor: &cursor,
                     copies: 1,
-                    outcome: BuildOutcome::Kept,
+                    outcome: match WIDE_AT != 0 && x == WIDE_AT && slot == 1 {
+                        true => BuildOutcome::Failed { fault: FaultKind::EncodingLimit.to_code(), site: 1 },
+                        false => BuildOutcome::Kept,
+                    },
                     state: &st,
                 }) {
                     return OrderedWalk::Walked(i as u32 + 1);
@@ -1263,6 +1282,19 @@ mod tests {
         for workers in [4u32, 8] {
             let par = search::<SimModel<14>>(&walk_req(5000, 40, workers), CheckMode::Simulate, true, &mut None).unwrap();
             assert_eq!(par, one, "late failure workers={workers}");
+        }
+    }
+
+    /// A caller can search again with a wider layout only where the stop names what outgrew it
+    #[test]
+    fn a_value_past_the_layout_stops_either_walk_at_its_variable() {
+        for mode in [CheckMode::Simulate, CheckMode::Generate] {
+            let (generated, end) = behavior::<SimModel<0, 3>>(0, &walk_req(1, 200, 1), mode, true).unwrap();
+            let End::Trap(Stop::Encoding { site, reason: None, stage: Some(TrapStage::Next) }) = end else {
+                panic!("{mode:?}: no encoding stop");
+            };
+            assert_eq!(site.get(), 1, "{mode:?}");
+            assert!(generated > 0, "{mode:?}");
         }
     }
 

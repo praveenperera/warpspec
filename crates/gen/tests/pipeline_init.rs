@@ -490,9 +490,12 @@ fn a_late_init_fault_keeps_its_ordinal_and_the_states_before_it() {
             assert!(matches!(
                 m.meta.init_stop,
                 Some(warpspec_lir::ir::InitStop::Generation {
-                    fault: warpspec_abi::wire::claim::Fault {
-                        site: 0,
-                        raised: warpspec_abi::RaisedKind::Module
+                    fault: warpspec_abi::wire::claim::InitGeneration {
+                        fault: warpspec_abi::wire::claim::Fault {
+                            site: 0,
+                            raised: warpspec_abi::RaisedKind::Module
+                        },
+                        stage: warpspec_abi::wire::claim::InitGenerationStage::Init,
                     },
                     ..
                 })
@@ -633,7 +636,7 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         let m = meta(&pkg);
         let lowered = &pkg.lir().unwrap().meta;
         assert_eq!(lowered.init_at, [1, 3, 2]);
-        assert_eq!(lowered.init_pruned, [1]);
+        assert_eq!(lowered.checks.pruned_codes().unwrap().init, [1]);
         if !target.is_gpu() {
             use warpspec_abi::wire::claim::UnkeyedInit;
             assert_eq!(
