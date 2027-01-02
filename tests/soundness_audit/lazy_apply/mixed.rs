@@ -3,8 +3,11 @@
 //! not. TLC sorts the domain at startup and finds a key by halving, so the key alone decides
 //! whether the lookup raises. Where the sort raises, TLC keeps nothing and each use asks every
 //! member in turn. TLC 2026.11.28 gives each answer here
+use serde_json::json;
+
 use super::built::{End, STEP, check};
-use crate::evaluation_order::Decline;
+use super::{SHARED_CFG, check_conversion, check_function, shared_model};
+use crate::evaluation_order::{Answer, Decline};
 
 const PAIRS: Decline = Decline::Generation("TLC's order cannot compare every pair of its members");
 
@@ -138,4 +141,63 @@ fn building_a_function_sorts_its_keys_again() {
             End::FailsOr(PAIRS, 1),
         ),
     ]);
+}
+
+/// A key the pass built raises through its own source, which TLC goes past when it checks the
+/// initial states again, so it counts both. It stops at once where the key has no source
+#[test]
+fn a_failed_lookup_counts_the_initial_states_by_the_source_of_its_key() {
+    let single = r"F[k \in {[a |-> 0], <<1, 2>>}] == IF k = <<1, 2>> THEN 0 ELSE F[<<1, 2>>]";
+    let bounds =
+        r"F[j \in {1}, k \in {[a |-> 0], <<1, 2>>}] == IF k = <<1, 2>> THEN 0 ELSE F[1, <<1, 2>>]";
+    let constant = format!("{single}\nR == [a |-> 0]");
+    let update = format!("{single}\nG == [F EXCEPT ![<<1, 2>>] = 4]");
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [json!({"x":"1"})];
+    for (name, defs, inv, generated) in [
+        ("SourceBuilt", single, "F[[a |-> 0]] = 0", 2),
+        ("SourceBound", bounds, "F[1, [a |-> 0]] = 0", 2),
+        ("SourceTuple", bounds, "F[<<1, [a |-> 0]>>] = 0", 2),
+        (
+            "SourceBranch",
+            single,
+            "F[IF x = 1 THEN [a |-> 0] ELSE <<1, 2>>] = 0",
+            2,
+        ),
+        ("SourceConstant", &constant, "F[R] = 0", 1),
+        ("SourceOutside", single, "F[<<7, 2>>] = 0", 1),
+    ] {
+        let tla = shared_model(name, defs, r"x \in {1, 2}", "UNCHANGED x", inv);
+        let want = Answer::invariant_error(75, "Inv", (1, generated, 1), &trace);
+        check_conversion(dir.path(), name, &tla, SHARED_CFG, PAIRS, want);
+    }
+    for (name, defs, inv) in [
+        ("SourceBounds", bounds, "F[1, <<1, 2>>] = 0"),
+        ("SourceUpdate", update.as_str(), "G[<<1, 2>>] = 4"),
+    ] {
+        let tla = shared_model(name, defs, r"x \in {1, 2}", "UNCHANGED x", inv);
+        check_function(dir.path(), name, &tla, Answer::passed((2, 4, 1)));
+    }
+}
+
+/// `DOMAIN` gives the set startup sorted, which stays sorted under the source a failed check gives
+/// it, and a union with the empty set gives its other side or a new set as written
+#[test]
+fn a_set_an_operator_returns_keeps_its_order() {
+    let pair = "S == {[a |-> 0], <<1, 2>>}\n\
+                F[k \\in {[a |-> 0], <<1, 2>>}] == IF TRUE THEN 0 ELSE F[<<1, 2>>]";
+    let dir = tempfile::tempdir().unwrap();
+    let trace = [json!({"x":"0"})];
+    for (name, inv) in [
+        ("KeptDomain", r"[a |-> x] \in DOMAIN F"),
+        ("KeptDomainLet", r"LET D == DOMAIN F IN [a |-> x] \in D"),
+        ("KeptUnion", r"[a |-> x] \in ({} \cup S)"),
+    ] {
+        let tla = shared_model(name, pair, r"x \in {0, 1}", "UNCHANGED x", inv);
+        let want = Answer::invariant_error(75, "Inv", (1, 2, 1), &trace);
+        check_conversion(dir.path(), name, &tla, SHARED_CFG, PAIRS, want);
+    }
+    let inv = r"<<1, 2>> \in DOMAIN F";
+    let tla = shared_model("KeptTuple", pair, r"x \in {0, 1}", "UNCHANGED x", inv);
+    check_function(dir.path(), "KeptTuple", &tla, Answer::passed((2, 4, 1)));
 }

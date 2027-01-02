@@ -85,6 +85,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A filter over a value that is no set fails only where something lists it, as in TLC, so `{} \cap {i \in 1 : TRUE} = {}` holds. `IsFiniteSet` is true of a filter over a function or a tuple, and of `SUBSET <<1, 2>>`. 0.4.0 exited 75 for these. A forced compiled run stops with exit 1 where such a filter reads the state.
 - In a step, `x' \subseteq S` with `x'` already assigned fails as TLC's membership test in `SUBSET S` does.
 - A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state. An entry that reads the state is an evaluation error (exit 75).
+- The domain of a constant recursive function is sorted once at startup and a key is found by halving, as in TLC. `F[<<1, 2>>]` over `{[a |-> 0], <<1, 2>>}` has an answer, and `F[[a |-> 0]]` is an evaluation error (exit 75). 0.4.0 compared the key with each member as written and ended `F[<<1, 2>>]` with exit 75.
 - A `PROPERTY` that folds to `FALSE`, such as `IF FALSE THEN <>FALSE ELSE FALSE`, is violated on the first state with exit 12. One that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct.
 - `--cpu-backend interp` answers an invariant that is no Boolean on a successor the `CONSTRAINT` leaves out with TLC's error and exit 75. It stopped with exit 1 before.
 - Temporal properties with deeply nested `~>` and `[]<>` start without a long expansion before `Init`.
