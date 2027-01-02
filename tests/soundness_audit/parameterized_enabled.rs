@@ -1097,3 +1097,46 @@ Inv == P(x)!Pair"
         assert_eq!(code, Some(75), "{backend}: {v}");
     }
 }
+
+/// TLC names a box of a PROPERTY by the operator it unfolded to reach it: the instance's own
+/// name for the operator the property uses (`I!T`), and the name as written inside the instance for
+/// one reached from there (`Q`). WarpSpec cut the first to `T`, and did not unfold the
+/// second through an instance with parameters. Each fails in the initial state (exit 12)
+#[test]
+fn a_property_an_instance_states_is_named_as_tlc_names_it() {
+    let d = r"VARIABLES c, d
+Box == [](c = 7)
+Within == LET v == 7 IN [](c = v)
+Q == c = 7
+Uses == []Q
+Passes == Box
+Takes(a) == [](c = a)
+Literal == []FALSE";
+    for (instance, name, outer) in [
+        ("I == INSTANCE D WITH c <- x, d <- x", "I", "I"),
+        (PARAM.trim_end(), "P(x)", "P"),
+    ] {
+        for (used, reported) in [
+            ("Box", format!("{outer}!Box")),
+            ("Within", format!("{outer}!Within")),
+            ("Takes(7)", format!("{outer}!Takes")),
+            ("Uses", "Q".to_owned()),
+            ("Passes", "Box".to_owned()),
+            ("Literal", "FALSE".to_owned()),
+        ] {
+            let main = format!("{COUNT}{instance}\nProp == {name}!{used}");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let cfg = format!("{STEPS}PROPERTY Prop\n");
+            let (tla, cfg) = spec(dir.path(), &main, &cfg, &[("D", d)]);
+            for &backend in JIT {
+                let (code, v) = check(&tla, &cfg, backend, &[]);
+                assert_eq!(code, Some(12), "{name}!{used} on {backend}: {v}");
+                let at = format!("{name}!{used} on {backend}: {v}");
+                assert_eq!(v["violation"]["property"], reported, "{at}");
+                let trace = v["trace"].as_array().expect("a trace");
+                assert_eq!(trace.len(), 1, "{at}");
+                assert_eq!(trace[0]["tla"]["x"], "0", "{at}");
+            }
+        }
+    }
+}
