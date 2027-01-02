@@ -176,7 +176,7 @@ Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {3, 4} |-> k]
         )
         .compiles(End::Pass, (4, 8, 4));
 
-        // a record fails on the key even where the function of an unknown form is empty
+        // the key is outside the empty function that replaces the record
         Case::new(
             "RecordForm",
             r#"EXTENDS Integers
@@ -186,7 +186,7 @@ Next == \/ x = 0 /\ x' = 1 /\ f' = [k \in {y \in {"a"} : x > 0} |-> 1]
         \/ x = 1 /\ UNCHANGED x /\ f' = [f EXCEPT ![x] = 7]"#,
             cfg,
         )
-        .stops(End::Pass, Some((2, 3, 2)), Some(TrapReason::MixedKinds));
+        .compiles(End::Pass, (2, 3, 2));
     });
 }
 
