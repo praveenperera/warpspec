@@ -116,6 +116,19 @@ Conflicts and what I did with each:
 
 `results/release-inventory.json` needs nothing: it lists the `cross_product` and `soundness_audit` tests, and I added none there.
 
+# Tests in `tests/check.rs` whose expectation changed
+
+Each expected a stop on the JIT. None lost an assertion about an answer.
+
+| Test | Before | Now |
+|---|---|---|
+| `a_function_too_wide_to_compile_is_answered_as_tlc`, now `a_wide_function_is_answered_as_tlc` | `WideTrace` (140 keys) stopped on `jit` and `rustc` | both give TLC's 7 / 8 / 4, exit 12 and trace, and 9 / 13 / 5 without the invariant. `WideMax` still has to stop |
+| `a_wide_frontier_spills_within_a_byte_budget` | `WideFan` (1,024 keys) stopped | searched whole and with `--spill` on `jit`, as v0.4.0's test did, 20,001 / 20,001 / 2. `WideSpan` is still checked too |
+| `generator_limits_are_flags_that_key_the_model` | 400 values passed 1 MB of code | they fit in 1 MB now and answer. The limit is checked with 600 values (TLC: 1,002 / 1,602 / 3) |
+| `wide_inits_and_runtime_permutations_match_tlc` | `PermsOfRuntime` refused as `identity-sensitive` in `Init` | still refused, for what really stops it: the functions over a run-time domain in `Next`. The old reason was wrong: that `Init` repeats no member, and alone it now gives TLC's 120 / 240 |
+
+Two tests of that file fail on the base too, with the same stop, and I left them alone: `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties`.
+
 # Found beside the task: v0.4.0 answered, the base and this branch stop (forced JIT only)
 
 Automatic selection answers the five of these that were tried. I repaired none of them.
