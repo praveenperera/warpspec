@@ -1,4 +1,4 @@
-READY: f3cb1c83eabdbac367e108d80766828bb62123ae
+READY: ce562e2211ebe36df64d81e6167697a315f0b697
 Mode:  1 "permissionMode":"auto" 
 
 # For the integration owner
@@ -9,6 +9,10 @@ Mode:  1 "permissionMode":"auto"
   said "a value in f". It now gives the limit found inside the entry or element, `seq_len` of `Append`, as v0.4.0 does. Four new cases in `trap_reasons` fail without it, and the backend fixture has such a variable.
 - **Checks that ran:** see "Checks so far". On `f3cb1c83`: `trap_reasons`, `warpspec-gen --lib`, the fixture in the JIT, the LIR interpreter, host-compiled MSL and CUDA C++ and the PTX simulator, `cranelift` `models`,
   `cargo fmt`, and clippy of the four crates changed. The long suites ran on `fee4afb15`.
+- **Two `soundness_audit` tests are red, and I left their expectations as they are.** Neither comes from this work, and default mode and the interpreter answer both models as TLC does.
+  - `startup_checks::a_state_level_replacement_outside_the_root_runs_only_where_it_is_used`: forced `jit` stops with "the compilation is granted no effects". It fails the same way on the base and needs the effects work.
+  - `startup_checks::only_a_writer_that_runs_makes_a_replacement_that_reads_its_file_refuse` (added on this branch by `a5e17e1d`) had never passed: it wrote a module inside a module. `ce562e22` mends the input. It now
+    stops at its forced `jit` row, where `JsonDeserialize` is not compiled. v0.4.0's forced `jit` stops on this model too. The operator belongs to `cloud/jit-library`.
 - **Still missing:** part of the root suites and of the filtered `soundness_audit` modules, which are running. No GPU and no Mac.
 - **Conflicts:** `cloud/jit-representation` touches the same code. Use "How to merge" below. That merge also answers four of the ten configs v0.4.0 answers and this branch does not.
 - **No wrong answer and no new loss is known.** All ten lost configs stop the same way on the base.
@@ -125,6 +129,9 @@ MCDieHardest: v0.4.0 calls an assumption false (10), this branch finds the viola
 | root `schema` 26, `eval_errors` 11, `compiled_stop` 1, `dispatch_soundness` 11, `widen` 9, `sparse_limits` 9, `dispatch_faults` 4, `tool_frames` 72, `tier0_io` 16 | `fee4afb15` | all pass |
 | root `tier0` | `fee4afb15` | 41 pass. `a_search_past_the_memory_it_may_hold_stops_with_a_report` failed under load, where the machine allowed 886 MiB, and passed alone |
 | `soundness_audit` `same_level` 6, `full_table` 3 | `fee4afb15` | all pass |
+| `soundness_audit` `startup_checks` | `fee4afb15` | 15 passed, 2 failed, see the top |
+| root `tlc_ints`, `tier0_liveness`, `warm_traced_cache`, `varying_maps`, `instance` | `fee4afb15` | all pass |
+| `warpspec-cranelift`, all but `compile_fail` | `f3cb1c83` | all pass |
 | clippy `-D warnings`, workspace, all targets | `cbdcdeae` | clean |
 | clippy `xtask`, library and binaries; `check-arch`; `check-internal-ids` | `cbdcdeae` | clean |
 | clippy and tests of `xtask`, all targets | `cbdcdeae` | do not compile: `xtask/src/sentinel.rs:518` needs a type with rustc 1.100.1. This branch does not touch `xtask` |
