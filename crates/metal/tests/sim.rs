@@ -3,7 +3,7 @@
 //! are those `warpspec check --simulate` gives on the CPU, whatever the chunk size
 #![cfg(target_os = "macos")]
 
-use warpspec_lir::admission::Admitted;
+use warpspec_lir::admission::{Admitted, Refusal, Simulate};
 use warpspec_metal::sim::{CHUNK, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, Simulator};
 use warpspec_metal::trace::Tracer;
 use warpspec_metal::{Model, StepRule};
@@ -214,15 +214,8 @@ fn no_initial_state_walks_nothing() {
         .expect("Metal lower")
         .into_runnable();
     let model = Model::from_runnable(&runnable).expect("sealed Metal model");
-    let sim = Simulator::new(Admitted::check(&model).unwrap(), by_action(&model)).unwrap();
-    let o = opts(&model, 10, 5, 1);
-    let Err(run) = sim.run(&o) else {
-        panic!("a walk from no initial state")
-    };
-    let Err(replay) = sim.replay(&o, 0, 5) else {
-        panic!("a replay from no initial state")
-    };
-    for e in [run, replay] {
-        assert!(format!("{e}").contains("no initial state"), "{e:#}");
-    }
+    assert_eq!(
+        Admitted::<Simulate, _>::check(&model).unwrap_err(),
+        Refusal::NoInitialState
+    );
 }
