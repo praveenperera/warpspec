@@ -81,3 +81,7 @@ warpspec-metal = { workspace = true, optional = true }
 # names this build's sources by their hash (build.rs)
 [build-dependencies]
 sha2 = "0.10"
+
+# as the tests of src/runner.rs need it, which tests/units.rs mounts
+[dev-dependencies]
+warpspec-gen = { workspace = true, features = ["fixtures"] }

@@ -280,31 +280,24 @@ fn built_runner(spec: &str) -> (PathBuf, String) {
     found
 }
 
-/// The rustc runner is compiled only into the cache, so with the cache off `--build-only`
-/// says it built nothing, while the JIT compiles without one and a kept runner is usable
+/// With the cache off `--build-only` still compiles the model on the JIT, and the reference
+/// keeps a usable runner
 #[test]
-fn a_build_with_the_cache_off_never_claims_a_rustc_runner() {
+fn a_build_with_the_cache_off_compiles_the_model() {
     let spec = "tests/specs/WidenCount.tla";
-    let build = |backend: &str| {
-        let out = run(&[
-            "check",
-            spec,
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--build-only",
-            "--cache-max",
-            "0",
-            "--json",
-        ]);
-        (out.status.code(), json(&out))
-    };
-    let (code, v) = build("rustc");
-    assert_eq!(code, Some(1), "{v}");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    let (code, v) = build("jit");
-    assert_eq!(code, Some(0), "{v}");
+    let out = run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--build-only",
+        "--cache-max",
+        "0",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["result"], "built", "{v}");
     let (runner, model) = built_runner(spec);
     assert!(runner.is_file(), "{}", runner.display());
@@ -1730,80 +1723,6 @@ fn deadlock_exits_11() {
     let human = run(&["check", "tests/specs/Countdown.tla", "--cpu"]);
     assert_eq!(human.status.code(), Some(11));
     assert!(stdout(&human).contains("Error: Deadlock reached."));
-}
-
-/// A runtime tree missing some of its files, as a CI cache's cleanup of `target/` can leave
-/// it, is refused rather than built from, and one removed whole is written again safely even
-/// when concurrent checks race on the same pruned cache
-#[test]
-fn a_pruned_runtime_tree_is_rewritten() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let check = |spec: &str, backend: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        cmd.env("WARPSPEC_TIER0", "off");
-        cmd.args(["check", spec, "--cpu", "--json"])
-            .cpu_backend_arg(backend)
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .current_dir(repo());
-        json(&cmd.output().expect("run warpspec"))
-    };
-
-    // only a rustc build reads the tree, so a JIT check never writes it
-    let targets = cache.path().join("v1/targets");
-    let jit = check("tests/specs/Jugs.tla", "jit");
-    assert_eq!(jit["result"], "violation", "{jit}");
-    assert!(!targets.exists());
-
-    // another spec builds the tree, so the racing Jugs checks below each build a runner
-    let first = check("tests/specs/Countdown.tla", "rustc");
-    assert_eq!(first["result"], "deadlock", "{first}");
-    // the tree sits beside the target directory of the toolchain that builds it
-    let trees: Vec<PathBuf> = std::fs::read_dir(&targets)
-        .expect("a targets directory")
-        .map(|e| e.expect("an entry").path().join("runtime"))
-        .flat_map(|runtime| std::fs::read_dir(runtime).expect("a runtime directory"))
-        .map(|e| e.expect("an entry").path())
-        .collect();
-    assert_eq!(trees.len(), 1, "{trees:?}");
-    let tree = &trees[0];
-    std::fs::remove_dir_all(tree.join("host")).expect("the host sources");
-    let partial = check("tests/specs/Jugs.tla", "rustc");
-    assert_eq!(partial["result"], "stopped", "{partial}");
-    assert_eq!(partial["exit_code"], 1, "{partial}");
-    assert!(
-        partial["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("holds other files than this warpspec embeds")),
-        "{partial}"
-    );
-    std::fs::remove_dir_all(tree).expect("the whole tree");
-
-    // four concurrent rustc checks race to write the tree again: each invokes cargo against
-    // runtime/<hash>/host, so a second process moving the first's tree aside would fail cargo
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-    let handles: Vec<_> = (0..4)
-        .map(|_| {
-            let barrier = barrier.clone();
-            let cache_dir = cache.path().to_path_buf();
-            std::thread::spawn(move || {
-                let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-                cmd.env("WARPSPEC_TIER0", "off");
-                cmd.args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
-                    .cpu_backend_arg("rustc")
-                    .arg("--cache-dir")
-                    .arg(&cache_dir)
-                    .current_dir(repo());
-                barrier.wait();
-                json(&cmd.output().expect("run warpspec"))
-            })
-        })
-        .collect();
-    for handle in handles {
-        let v = handle.join().expect("worker panicked");
-        assert_eq!(v["result"], "violation", "{v}");
-    }
-    assert!(tree.join("host/Cargo.toml").is_file());
 }
 
 /// Bag keys holding a token whose q each pass adds a count to, with no TypeOK, settle at the
@@ -7556,10 +7475,10 @@ fn usage_error_with_json_prints_one_object() {
     );
 }
 
-/// A cargo config's build.target moves the runner under target/<triple>/, which must not
-/// leave warpspec copying a missing or stale binary
+/// A cargo build.target moves the reference's runner under target/<triple>/, which must not
+/// leave it copying a missing or stale binary, nor running one built without the setting
 #[test]
-fn cargo_build_target_config_still_runs_this_spec() {
+fn a_cargo_build_target_still_runs_this_spec_on_the_reference() {
     let host = Command::new("rustc")
         .arg("-vV")
         .output()
@@ -7568,46 +7487,24 @@ fn cargo_build_target_config_still_runs_this_spec() {
         .lines()
         .find_map(|l| l.strip_prefix("host: ").map(str::to_string))
         .expect("rustc reports its host");
-    let cache = harness::cache_dir().with_file_name("cli-test-cache-build-target");
-    // the cache outlives the test: another warpspec build left its own target directory, and a
-    // runner kept from an earlier run would build nothing
-    match std::fs::remove_dir_all(cache.join("v1")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("clear the cache: {e}"),
-        _ => {}
-    }
-    std::fs::create_dir_all(cache.join(".cargo")).expect("create the cache's .cargo");
-    std::fs::write(
-        cache.join(".cargo/config.toml"),
-        format!("[build]\ntarget = \"{host}\"\n"),
-    )
-    .expect("write the cargo config");
-
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .env("WARPSPEC_TIER0", "off")
-        .args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
-        .cpu_backend_arg("rustc")
-        .arg("--cache-dir")
-        .arg(&cache)
-        .env_remove("WARPSPEC_CACHE_DIR")
-        .current_dir(repo())
-        .output()
-        .expect("run warpspec");
-    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
-    assert_eq!(json(&out)["violation"]["property"], "NotSolved");
-    // one runtime, so one target directory, keyed by its hash
-    let targets: Vec<PathBuf> = std::fs::read_dir(cache.join("v1/targets"))
-        .expect("read targets/")
-        .map(|e| e.expect("directory entry").path())
-        .collect();
-    assert_eq!(targets.len(), 1, "{targets:?}");
-    assert!(
-        targets[0]
-            .join("target")
-            .join(&host)
-            .join("release")
-            .is_dir(),
-        "the config moved the build under targets/<hash>/target/{host}"
-    );
+    let check = |target: Option<&str>| {
+        let mut cmd = Command::new(harness::program("rustc"));
+        cmd.env_remove("CARGO_BUILD_TARGET").current_dir(repo());
+        if let Some(target) = target {
+            cmd.env("CARGO_BUILD_TARGET", target);
+        }
+        let args = ["check", "tests/specs/Jugs.tla", "--cpu", "--json"];
+        let out = cmd
+            .args(args)
+            .args(["--cpu-backend", "rustc"])
+            .output()
+            .expect("run the reference");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
+        v["cache"]["key"].clone()
+    };
+    assert_ne!(check(Some(&host)), check(None));
 }
 
 #[test]
@@ -13353,8 +13250,7 @@ fn path_without_cargo() -> std::ffi::OsString {
     std::env::join_paths(kept).expect("a PATH")
 }
 
-/// With no cargo on PATH a check runs on the JIT, and a model only rustc can run stops with
-/// what to install, rather than a cargo error
+/// With no cargo on PATH a check runs on the JIT
 #[test]
 fn checks_run_without_cargo_on_path() {
     let path = path_without_cargo();
@@ -13431,32 +13327,6 @@ fn checks_run_without_cargo_on_path() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
-
-    // asked for, the rustc runner needs cargo
-    let out = check(&[
-        "check",
-        "specs/regress/InternActionNest.tla",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert_eq!(v["error"]["kind"], "build", "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(msg.contains("cargo is not on PATH"), "{v}");
-    assert!(
-        msg.contains("--cpu-backend rustc"),
-        "says why rustc was needed: {v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("rustup")),
-        "{v}"
-    );
 }
 
 /// `--simulate --replay N` walks one behavior of a simulation again, with no cargo on PATH: the
@@ -13561,7 +13431,7 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert!(
         v["error"]["message"]
             .as_str()
-            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"c\": expected auto, jit, rustc or interp"),
+            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"c\": expected auto, jit or interp"),
         "{v}"
     );
 
@@ -13572,9 +13442,9 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert!(
-        v["error"]["message"].as_str().is_some_and(
-            |m| m == "WARPSPEC_CPU_BACKEND=\"llvm\": expected auto, jit, rustc or interp"
-        ),
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m == "WARPSPEC_CPU_BACKEND=\"llvm\": expected auto, jit or interp"),
         "{v}"
     );
     // the variable picks the backend when the flag does not
@@ -13584,11 +13454,11 @@ fn cpu_backend_choice_falls_back_or_refuses() {
         "--cpu",
         "--json",
     ])
-    .env("WARPSPEC_CPU_BACKEND", "rustc")
+    .env("WARPSPEC_CPU_BACKEND", "interp")
     .output()
     .expect("run warpspec");
     let v = json(&out);
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), (158, 727, 8), "{v}");
 }
 
@@ -14243,7 +14113,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
 
 /// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, or
 /// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
-/// flag quietly builds the rustc runner with cargo
+/// flag needs cargo
 #[test]
 fn auto_runs_every_mode_without_cargo() {
     let dir = tempfile::tempdir_in(target()).expect("temp dir");

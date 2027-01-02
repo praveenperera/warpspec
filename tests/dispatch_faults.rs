@@ -4,46 +4,10 @@
 #[path = "support/harness.rs"]
 mod harness;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
 
-/// The cargo a check finds for the rustc runner
-enum Cargo {
-    Missing,
-    Fails,
-}
-
-impl Cargo {
-    fn install(&self, dir: &Path) -> PathBuf {
-        match self {
-            Self::Missing => dir.join("cargo"),
-            Self::Fails => failing_program(dir),
-        }
-    }
-}
-
-#[cfg(unix)]
-fn failing_program(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
-    let program = dir.join("cargo");
-    fs::write(&program, "#!/bin/sh\nexit 101\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    program
-}
-
-#[cfg(windows)]
-fn failing_program(dir: &Path) -> PathBuf {
-    let program = dir.join("cargo.cmd");
-    fs::write(&program, "@exit /b 101\r\n").unwrap();
-    program
-}
-
+/// A check that finds no cargo, so none of its answers wait for a rustc build
 fn check(source: &str, config: &str, backend: &str, exit: i32) -> Value {
-    check_with_cargo(Cargo::Missing, source, config, backend, exit)
-}
-
-fn check_with_cargo(cargo: Cargo, source: &str, config: &str, backend: &str, exit: i32) -> Value {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("M.tla"),
@@ -63,7 +27,7 @@ fn check_with_cargo(cargo: Cargo, source: &str, config: &str, backend: &str, exi
             "--cache-dir",
             "cache",
         ])
-        .env("CARGO", cargo.install(dir.path()))
+        .env("CARGO", dir.path().join("cargo"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(exit), "{out:?}");
@@ -73,22 +37,6 @@ fn check_with_cargo(cargo: Cargo, source: &str, config: &str, backend: &str, exi
         assert!(report[key].is_null(), "{report}");
     }
     report
-}
-
-#[test]
-fn a_failed_runner_build_is_not_a_refusal() {
-    let (source, cfg) = ("Next == UNCHANGED x", "INIT Init NEXT Next");
-    let missing = check(source, cfg, "rustc", 1);
-    assert_eq!(missing["result"], "stopped", "{missing}");
-    assert_eq!(missing["error"]["kind"], "build", "{missing}");
-    assert!(missing["error"]["reason"].is_null(), "{missing}");
-    assert!(missing["error"]["hint"].is_string(), "{missing}");
-
-    let failed = check_with_cargo(Cargo::Fails, source, cfg, "rustc", 1);
-    assert_eq!(failed["result"], "stopped", "{failed}");
-    assert_eq!(failed["error"]["kind"], "runner", "{failed}");
-    assert_eq!(failed["error"]["reason"], "fault", "{failed}");
-    assert_eq!(failed["cpu_backend"], "rustc", "{failed}");
 }
 
 #[test]

@@ -696,7 +696,6 @@ fn backend_environment_and_precedence() {
         ("   ", "auto"),
         ("auto", "auto"),
         ("cranelift", "jit"),
-        ("rust", "rustc"),
         (" Tier0 ", "interp"),
         ("INTERPRETER", "interp"),
         ("interp", "interp"),

@@ -117,7 +117,7 @@ fn counts(v: &Value) -> (u64, u64, u64) {
 fn single_binary_without_cargo_or_path_checks_all_modes() {
     let iso = Isolated::new();
 
-    // 0. doctor reports ready with built-in JIT/runtime and no Rust toolchain
+    // 0. doctor reports ready with the built-in JIT and no Rust toolchain
     let doc_out = iso
         .cmd(&["doctor", "--json"])
         .output()
@@ -126,10 +126,6 @@ fn single_binary_without_cargo_or_path_checks_all_modes() {
     let doc = parse_json(&doc_out);
     assert_eq!(doc["ok"], true, "{doc}");
     assert_eq!(doc["jit"]["available"], true, "{doc}");
-    assert_eq!(doc["runtime"]["available"], true, "{doc}");
-    assert_eq!(doc["rust"]["cargo"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["rustc"], Value::Null, "{doc}");
-    assert_eq!(doc["rust"]["available"], false, "{doc}");
 
     // 1. JIT basic safety violation + trace
     let basic = iso.write_spec(

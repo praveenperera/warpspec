@@ -1220,58 +1220,57 @@ fn check_lock(exe: &Path, work: &Path) {
 
 /// A warpspec binary reinstalled with the same bytes (a new inode and times) still answers a
 /// check whose model it finds in the cache: the cache key names the binary by its bytes, so
-/// the warm retry's ALIAS trace matches the cold run's on both CPU backends
+/// the warm retry's ALIAS trace matches the cold run's
 #[cfg(unix)]
 #[test]
 fn byte_identical_reinstall_keeps_warm_alias_checks() {
     let t = tmp();
     let spec = harness::repo().join("tests/specs/AliasTraceLen.tla");
-    for backend in ["jit", "rustc"] {
-        let work = t.path().join(format!("work-{backend}"));
-        let bindir = work.join("bin");
-        let exe = install_alone(&bindir);
-        let cache = work.join("cache");
-        let check = || {
-            let out = output_cmd(
-                Command::new(&exe)
-                    .arg("check")
-                    .arg(&spec)
-                    .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
-                    .args(["--json", "--cache-dir"])
-                    .arg(&cache),
-            )
-            .unwrap();
-            let report: serde_json::Value = serde_json::from_slice(&out.stdout)
-                .unwrap_or_else(|e| panic!("{backend}: {e}: {}", text(&out)));
-            (out, report)
-        };
-        let (cold_out, cold) = check();
+    let backend = "jit";
+    let work = t.path().join(format!("work-{backend}"));
+    let bindir = work.join("bin");
+    let exe = install_alone(&bindir);
+    let cache = work.join("cache");
+    let check = || {
+        let out = output_cmd(
+            Command::new(&exe)
+                .arg("check")
+                .arg(&spec)
+                .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
+                .args(["--json", "--cache-dir"])
+                .arg(&cache),
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{backend}: {e}: {}", text(&out)));
+        (out, report)
+    };
+    let (cold_out, cold) = check();
+    assert_eq!(
+        cold_out.status.code(),
+        Some(12),
+        "{backend}: {}",
+        text(&cold_out)
+    );
+    assert_eq!(cold["result"], "violation", "{backend}: {cold}");
+    assert_ne!(cold["alias"], serde_json::Value::Null, "{backend}: {cold}");
+
+    // reinstall the same bytes through a rename, as an installer does
+    let staged = bindir.join("warpspec.new");
+    copy_exe(&staged);
+    std::fs::rename(&staged, &exe).unwrap();
+
+    for attempt in 0..2 {
+        let (out, warm) = check();
         assert_eq!(
-            cold_out.status.code(),
+            out.status.code(),
             Some(12),
-            "{backend}: {}",
-            text(&cold_out)
+            "{backend} retry {attempt}: {}",
+            text(&out)
         );
-        assert_eq!(cold["result"], "violation", "{backend}: {cold}");
-        assert_ne!(cold["alias"], serde_json::Value::Null, "{backend}: {cold}");
-
-        // reinstall the same bytes through a rename, as an installer does
-        let staged = bindir.join("warpspec.new");
-        copy_exe(&staged);
-        std::fs::rename(&staged, &exe).unwrap();
-
-        for attempt in 0..2 {
-            let (out, warm) = check();
-            assert_eq!(
-                out.status.code(),
-                Some(12),
-                "{backend} retry {attempt}: {}",
-                text(&out)
-            );
-            assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
-            for field in ["result", "trace", "alias"] {
-                assert_eq!(warm[field], cold[field], "{backend} {field}: {warm}");
-            }
+        assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
+        for field in ["result", "trace", "alias"] {
+            assert_eq!(warm[field], cold[field], "{backend} {field}: {warm}");
         }
     }
 }

@@ -2110,34 +2110,30 @@ fn pick_successor_and_possible_are_refused_on_every_backend() {
     }
 }
 
-/// A rustc runner conform builds is kept as a cached runner and reused, and under a cache
-/// limit of 0 nothing is left in the cache directory
+/// The JIT code conform compiles is kept as an image and reused, and under a cache limit of 0
+/// nothing is left in the cache directory
 #[test]
-fn rustc_runners_follow_the_cache_policy() {
+fn compiled_matchers_follow_the_cache_policy() {
     let dir = tempfile::tempdir().unwrap();
     let twos = log(dir.path(), "twos.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
     let kept = dir.path().join("kept");
     let kept_arg = kept.to_str().unwrap();
-    let runners = || -> Vec<PathBuf> {
-        std::fs::read_dir(kept.join("v1/models"))
+    let images = || -> Vec<PathBuf> {
+        std::fs::read_dir(kept.join("v1/code"))
             .map(|entries| {
                 entries
-                    .map(|e| {
-                        e.unwrap()
-                            .path()
-                            .join(format!("runner{}", std::env::consts::EXE_SUFFIX))
-                    })
-                    .filter(|p| p.is_file())
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.extension().is_some_and(|e| e == "wscode"))
                     .collect()
             })
             .unwrap_or_default()
     };
-    let flags = ["--skip-liveness", "--cpu-backend", "rustc", "--cache-dir"];
+    let flags = ["--skip-liveness", "--cpu-backend", "jit", "--cache-dir"];
     for _ in 0..2 {
         let (code, v) = conform_json(ACT_FIRST, &twos, &[&flags[..], &[kept_arg]].concat());
         assert_eq!(code, Some(0), "{v}");
         assert_eq!(v["verdict"], "conforms");
-        assert_eq!(runners().len(), 1, "{:?}", runners());
+        assert_eq!(images().len(), 1, "{:?}", images());
     }
 
     let empty = dir.path().join("empty");
@@ -2149,7 +2145,5 @@ fn rustc_runners_follow_the_cache_policy() {
     );
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["verdict"], "conforms");
-    for area in ["v1/targets", "v1/models"] {
-        assert!(!empty.join(area).exists(), "{area} left behind");
-    }
+    assert!(!empty.join("v1/code").exists());
 }
