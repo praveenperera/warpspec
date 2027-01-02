@@ -622,21 +622,17 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
-                let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
-                if prefix.is_empty() {
-                    let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
-                    let origins_in: HashMap<&str, &str> = x
-                        .origins
-                        .iter()
-                        .map(|(n, (om, _))| (n.as_str(), om.as_str()))
-                        .collect();
-                    for d in x.defs.iter().skip(subs) {
-                        let owner = wrapped
-                            .get(&d.name)
-                            .and_then(|v| v.last())
-                            .map(String::as_str)
-                            .or_else(|| origins_in.get(d.name.as_str()).copied())
-                            .unwrap_or(&inst.module);
+                let mut defs = x.defs;
+                for d in defs.iter_mut().skip(subs) {
+                    let Some(copied) = &d.origin else {
+                        return Err(Stop::Fault(format!(
+                            "the copy of {} that {} made records no origin",
+                            d.name, m.name
+                        )));
+                    };
+                    let mut origin = (**copied).clone();
+                    if prefix.is_empty() {
+                        let owner = origin.wrapped_by.last().unwrap_or(&origin.module);
                         let wraps = substitutes
                             && parameterized_with(
                                 |name| match (scope.sources.get(name), scope.standard.get(name)) {
@@ -653,31 +649,25 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                                 .plan
                                 .symbol(&inst.module, &d.name)
                                 .is_some_and(|s| s.is_exported());
-                        if local {
+                        // what a named INSTANCE copied in turn is known there by another name,
+                        // and `m` reads its own definition of a name, or an earlier copy
+                        let read = || m.defs.iter().all(|own| own.name != d.name);
+                        if local && origin.name == d.name && read() {
                             imported.push(d.name.clone());
                         }
                         if wraps || local {
-                            m.copied_by.insert(d.name.clone(), m.name.clone());
-                        } else if let Some(by) = copied_in.get(&d.name) {
-                            m.copied_by.insert(d.name.clone(), by.clone());
+                            origin.copied_by = Some(m.name.clone());
                         }
                         if wraps {
-                            wrapped
-                                .entry(d.name.clone())
-                                .or_default()
-                                .push(m.name.clone());
+                            origin.wrapped_by.push(m.name.clone());
                         }
+                    } else {
+                        origin.named = true;
                     }
-                } else {
-                    m.copied_by.extend(x.copied_by);
-                    m.named_copies
-                        .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
+                    *d = Arc::new(d.copied_from(origin));
                 }
-                m.wrapped_by.extend(wrapped);
-                m.internal_refs.extend(x.internal_refs);
-                m.record_instance_order(instance_index, &group, &x.defs, &prefix);
-                m.defs.extend(x.defs);
-                m.origins.extend(x.origins);
+                m.record_instance_order(instance_index, &group, &defs, &prefix);
+                m.defs.extend(defs);
             }
             Err(_) => {
                 scope.scoping.skipped.insert(key);

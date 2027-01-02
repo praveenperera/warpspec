@@ -70,6 +70,9 @@ mod temporal_shape;
 #[path = "soundness_audit/operator_scope.rs"]
 mod operator_scope;
 
+#[path = "soundness_audit/copied_operators.rs"]
+mod copied_operators;
+
 #[path = "soundness_audit/check_order.rs"]
 mod check_order;
 

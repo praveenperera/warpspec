@@ -170,6 +170,9 @@ impl<'a> Indexed<'a> {
                         true,
                     ) {
                         Some(body) => body,
+                        None if let Some(n) = loader.unloaded.get(&OpId::from_index(id)) => {
+                            Expr::unsupported(distinct_declarations(n))
+                        }
                         None => {
                             let mut c = match apart {
                                 Some(f) => Resolver::primed_apart(globals, f),
@@ -371,28 +374,33 @@ impl Loader<'_> {
             ambiguous: &either,
             ..*g
         };
-        let compile = |d: &Def, om: &str, on: &str| {
+        let compile = |g: &Globals<'_>, d: &Def, om: &str, on: &str| {
             let params: Vec<u32> = d.op_arity.iter().map(|&n| n as u32).collect();
             warpspec_sema::resolve::java_def_body(g.library, om, on, &params, true)
-                .or_else(|| Resolver::new(&g).def(d).ok())
+                .or_else(|| Resolver::new(g).def(d).ok())
         };
         // the kept definitions using such a name were compiled to a refusal
         let recompiled: HashMap<usize, Option<Expr>> = self
             .defs
             .iter()
             .enumerate()
-            .filter(|(_, d)| self.dropped.iter().any(|(_, x)| mentions(&d.body, &x.name)))
+            .filter(|(_, d)| self.dropped.iter().any(|x| mentions(&d.body, &x.def.name)))
             .map(|(i, d)| {
                 let (om, on) = &self.origins[i];
-                (i, compile(d, om, on))
+                (i, compile(&g, d, om, on))
             })
             .collect();
         let dropped: Vec<(&Def, Option<Expr>)> = self
             .dropped
             .iter()
-            .map(|(mi, d)| {
-                let (om, on) = warpspec_sema::scoped::written_as(&self.modules[*mi], d);
-                (&**d, compile(d, &om, &on))
+            .zip(&self.dropped_references)
+            .map(|(d, reads)| {
+                let (om, on) = &d.origin;
+                let body = reads.as_ref().and_then(|references| {
+                    let own = Globals { references, ..g };
+                    compile(&own, &d.def, om, on)
+                });
+                (&*d.def, body)
             })
             .collect();
         let mut hit = vec![false; ops.len()];
@@ -427,14 +435,14 @@ impl Loader<'_> {
                 break;
             }
         }
-        match self.dropped.iter().find(|(mi, d)| {
-            d.params.is_empty()
-                && shown.contains(d.name.as_str())
-                && !self.is_statement(&self.modules[*mi], d)
+        match self.dropped.iter().find(|d| {
+            d.def.params.is_empty()
+                && shown.contains(d.def.name.as_str())
+                && !self.is_statement(&self.modules[d.home], &d.def)
         }) {
-            Some((_, d)) => Err(unsupported(format!(
+            Some(d) => Err(unsupported(format!(
                 "{}, one of which may show what startup computes of it",
-                distinct_declarations(&d.name)
+                distinct_declarations(&d.def.name)
             ))),
             None => Ok(()),
         }

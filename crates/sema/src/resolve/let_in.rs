@@ -15,7 +15,8 @@ impl<'a> Resolver<'a> {
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let wrapped = d.is_wrapped();
-            let (entry, override_body) = match &d.origin {
+            let origin = d.origin.as_ref().map(|from| (&from.module, &from.name));
+            let (entry, override_body) = match origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
                         || self
