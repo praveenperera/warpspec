@@ -15,7 +15,7 @@
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
-use crate::gen_error_class::{self, Answer};
+use crate::gen_error_class::Answer;
 use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,

@@ -162,6 +162,7 @@ Keep == {keep}
 fn recorded(value: i64) -> Registers {
     Registers::Recorded(ProposedEffects {
         registers: vec![(1, value)],
+        after_init: None,
         prints: ProposedPrints {
             initial: Vec::new(),
             search: Some(Default::default()),

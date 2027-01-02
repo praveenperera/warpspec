@@ -236,16 +236,6 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
         (self.sink)(&n.to_le_bytes());
     }
 
-    fn opt_str(&mut self, s: Option<&str>) {
-        match s {
-            None => self.tag(0),
-            Some(s) => {
-                self.tag(1);
-                self.bytes(s.as_bytes());
-            }
-        }
-    }
-
     fn canon_name(&mut self, name: &warpspec_value::canon::Name) {
         self.num(u64::from(name.rank()));
         self.bytes(name.as_str().as_bytes());
