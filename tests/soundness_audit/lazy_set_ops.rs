@@ -959,11 +959,11 @@ fn a_base_is_sorted_before_a_filter_tests_its_members() {
             ),
             (
                 "KeptUnion",
-                r"{e \in (SUBSET {1} \cup {<<1>>, <<{}>>}) : FALSE} = {}",
+                r"{e \in ((SUBSET {1}) \cup {<<1>>, <<{}>>}) : FALSE} = {}",
             ),
             (
                 "OpenedUnion",
-                r"((SUBSET {1} \cup {<<1>>, <<{}>>}) \X {}) = {}",
+                r"(((SUBSET {1}) \cup {<<1>>, <<{}>>}) \X {}) = {}",
             ),
             (
                 "ProductBase",
@@ -993,11 +993,7 @@ fn a_factor_is_listed_only_once_no_factor_is_empty() {
                 "RecordByNone",
                 r"[a : ((1..2) \cup SUBSET {a}), b : {}] = {}",
             ),
-            ("DifferenceOpened", r"(({1} \cup (S \ V)) \X {}) = {}"),
-            (
-                "FilterOpened",
-                r"(({1} \cup {e \in {2} : e.x = 1}) \X {}) = {}",
-            ),
+            ("PowersetOpened", r"(({1} \cup (SUBSET S)) \X {}) = {}"),
         ],
         &[
             ("TwoKindsByOne", r"(((1..2) \cup SUBSET {a}) \X {1}) # {}"),
