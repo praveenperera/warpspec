@@ -241,6 +241,19 @@ impl<'a, 'v> Forms<'a, 'v> {
             ExprKind::Builtin(B::TlcEval, args) if args.len() == 1 => {
                 self.func_kind(&args[0], frames, next)
             }
+            ExprKind::Builtin(B::TlcGet, args) if args.len() == 1 => {
+                match self
+                    .static_string(&args[0], frames, next)
+                    .as_deref()
+                    .and_then(warpspec_sema::run_constants::classify_tlc_get_key)
+                {
+                    Some(warpspec_sema::run_constants::RunConstantKey::Config) => FuncKind::Record,
+                    Some(warpspec_sema::run_constants::RunConstantKey::JvmProperty) => {
+                        FuncKind::NotFunction
+                    }
+                    None => FuncKind::Unknown,
+                }
+            }
             // the Java methods list the domain of the bag they build, even one of an interval
             ExprKind::Builtin(B::BagMethod(check), _) => match check {
                 BagCheck::Set | BagCheck::Image | BagCheck::Difference => FuncKind::Listed,
@@ -579,6 +592,33 @@ impl<'a, 'v> Forms<'a, 'v> {
                 _,
             ) => true,
             _ => self.settled_as(Asked::Built, e, frames, next),
+        }
+    }
+
+    fn static_string<F: ShapeFrames<'a>>(
+        &self,
+        e: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> Option<String> {
+        let next = self.next(depth)?;
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.static_string(body, &inner, next);
+        }
+        match &e.kind {
+            ExprKind::Lit(Literal::Str(name)) => {
+                Some(self.input.program.names.text(*name).to_string())
+            }
+            ExprKind::Label(inner) => self.static_string(inner, frames, next),
+            ExprKind::Builtin(BuiltinId::Concat, args) => {
+                let [a, b] = args.as_slice() else {
+                    return None;
+                };
+                let left = self.static_string(a, frames, next)?;
+                let right = self.static_string(b, frames, next)?;
+                Some(format!("{left}{right}"))
+            }
+            _ => None,
         }
     }
 
