@@ -1069,8 +1069,16 @@ fn walk_within(m: &VerifiedModule, engine: Engine, limit: usize) -> Walk {
                     && !m.meta.runtime
                     && m.intern.is_none()
                 {
+                    // the build that fails ends the search, which reaches no slot after it, and a
+                    // trace names that build
+                    let last = traced.first_failure(s, None).map(|f| f.slot());
+                    assert_eq!(last.is_some(), buf.overflowed(), "both stop, or neither");
                     let mut edges = Vec::new();
-                    traced.traced_successors(s, &mut |_, t| edges.push(t.to_vec()));
+                    traced.traced_successors(s, &mut |slot, t| {
+                        if last.is_none_or(|last| slot <= last) {
+                            edges.push(t.to_vec());
+                        }
+                    });
                     assert_eq!(
                         edges, kept,
                         "the trace walk replays the search's successors"
