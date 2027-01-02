@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ci_impact import CLI, XTASK, Workspace
-from ci_tests import ALL_SHARDED, Check, fail, profile_args, run_checks, workspace_at
+from ci_tests import Check, fail, profile_args, run_checks, workspace_at
 from ci_timings import ANSI, LINE, github
 
 # past this many, the full jobs report as soon as these would
@@ -32,7 +32,9 @@ RUNS = 8
 TEST = re.compile(r"^test ([\w:]+)(?: - should panic)? \.\.\. FAILED$")
 TOTAL = re.compile(r"^test result: FAILED\.")
 RERUN = re.compile(r"^error: test failed, to rerun pass `(?:-p ([\w-]+) )?(?:--test (\w+)|(--lib|--bins?\b.*))`$")
-JOB = re.compile(r"^(?:test \(([\w-]+)(?: \d+/\d+)?\)|(soundness) \(\d+/\d+\)|(host|quick-gate))$")
+# the line of ci_tests.py for a binary it runs without cargo
+DIRECT = re.compile(r"^\+ \S*/(\w+)-[0-9a-f]{16}(?: |$)")
+JOB = re.compile(r"^(?:test \([\w-]+(?: \d+/\d+)?\)|soundness \(\d+/\d+\)|host(?: \(\w+\))?|quick-gate)$")
 HOST = "warpspec-host"
 
 
@@ -44,27 +46,23 @@ class Failure:
     test: str
 
 
-def suite_of(job: str) -> str | None:
-    """The one suite a job runs by test name, without cargo"""
-    part = (found := JOB.match(job)) and (found[1] or found[2])
-    return "soundness_audit" if part == "soundness" else part if part in ALL_SHARDED else None
-
-
 def failures(job: str, log: str) -> list[Failure]:
     """The failed tests of a job's log that name their target"""
-    blocks, reruns, block = [], [], []
+    blocks, reruns, block, direct = [], [], [], None
     for raw in log.splitlines():
         text = found[3] if (found := LINE.match(ANSI.sub("", raw))) else raw
         if found := TEST.match(text):
             block.append(found[1])
+        elif text.startswith("+ "):
+            direct = found[1] if (found := DIRECT.match(text)) else None
         elif TOTAL.match(text):
             blocks.append(block)
             block = []
+            if direct:
+                reruns.append((CLI, None if direct == CLI else direct))
         elif found := RERUN.match(text):
-            alone = HOST if job == "host" else XTASK
+            alone = HOST if job.startswith("host") else XTASK
             reruns.append((found[1] or alone, found[2]))
-    if suite := suite_of(job):
-        reruns = [(CLI, suite)] * len(blocks)
     if len(blocks) != len(reruns):
         print(f"{job}: {len(blocks)} failed binaries but {len(reruns)} named targets",
               file=sys.stderr)

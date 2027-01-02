@@ -29,17 +29,21 @@ class Logs(unittest.TestCase):
         self.assertEqual(last.failures("test (cli 2/4)", CARGO),
                          [ALIAS, last.Failure("warpspec-gen", None, "three")])
 
-    def test_a_job_that_runs_one_suite_by_name_needs_no_target(self):
-        text = log("test m::case ... FAILED", "test result: FAILED. 0 passed; 1 failed;")
-        for job, suite in [("soundness (3/18)", "soundness_audit"), ("test (check 1/8)", "check"),
-                           ("test (tlc 2/3)", "tlc")]:
-            self.assertEqual(last.failures(job, text), [last.Failure("warpspec", suite, "m::case")])
+    def test_a_binary_run_without_cargo_names_its_suite(self):
+        ran = "+ /w/target/ci-test/build/warpspec/0123456789abcdef/out/{}-0123456789abcdef{}"
+        failed = ("test m::case ... FAILED", "test result: FAILED. 0 passed; 1 failed;")
+        text = log("+ cargo metadata --locked", ran.format("alias", ""), "test result: ok. 9 passed;",
+                   ran.format("warpspec", ""), *failed, ran.format("tlc", " --exact <5 tests> "), *failed)
+        self.assertEqual(last.failures("test (cli 1/4)", text),
+                         [last.Failure("warpspec", None, "m::case"), last.Failure("warpspec", "tlc", "m::case")])
 
     def test_the_host_builds_apart_from_the_workspace(self):
         text = log("test m::case ... FAILED", "test result: FAILED. 0 passed; 1 failed;",
                    "error: test failed, to rerun pass `--lib`")
-        found = last.failures("host", text)
-        self.assertEqual(found, [last.Failure("warpspec-host", None, "m::case")])
+        for job in ("host (unit)", "host (suites)"):
+            self.assertTrue(last.JOB.match(job))
+            found = last.failures(job, text)
+            self.assertEqual(found, [last.Failure("warpspec-host", None, "m::case")])
         self.assertIn("crates/host/Cargo.toml", last.checks(found)[0].command)
         self.assertEqual(last.failures("quick-gate", text),
                          [last.Failure("xtask", None, "m::case")])
