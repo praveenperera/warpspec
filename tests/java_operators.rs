@@ -476,6 +476,19 @@ fn dyadic_rationals_answer() {
                 0,
                 (7, 15, 3),
             ),
+            (r#"Half([num |-> "a", den |-> x]) # 1"#, 75, (1, 1, 1)),
+            (r"Half([num |-> x, den |-> x = 1]).den # x", 75, (1, 1, 1)),
+            (r"Half([num |-> TRUE, den |-> 0]) # 1", 75, (1, 1, 1)),
+            (
+                r"Half([num |-> x - 2, den |-> x - 2]).num # 7",
+                75,
+                (5, 4, 3),
+            ),
+            (
+                r#"Half([num |-> IF x = 1 THEN "a" ELSE x, den |-> 2]).den # 7"#,
+                75,
+                (3, 2, 2),
+            ),
         ],
     );
 }

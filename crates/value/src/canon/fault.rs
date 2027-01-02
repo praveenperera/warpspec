@@ -74,6 +74,11 @@ pub enum OpFault {
     },
     /// A record with a field twice, or a function graph with one key mapped to two values
     DuplicateKey { key: String },
+    /// An exception of Java's own that left a method, which TLC reports as an evaluation error
+    Thrown {
+        op: &'static str,
+        message: &'static str,
+    },
     /// Two values of kinds TLC never compares, whichever is the receiver
     /// ([`super::Sorts::clash`])
     KindClash {
@@ -95,6 +100,7 @@ impl OpFault {
             OpFault::ChooseEmpty
             | OpFault::NotInDomain { .. }
             | OpFault::DuplicateKey { .. }
+            | OpFault::Thrown { .. }
             | OpFault::KindClash { .. } => OpErrorClass::Core,
             OpFault::TypeMismatch { class, .. } => *class,
         }
@@ -139,6 +145,7 @@ impl fmt::Display for OpFault {
                 write!(f, "{op} expects {expected}, but got {got}")
             }
             OpFault::DuplicateKey { key } => write!(f, "{key} is given twice"),
+            OpFault::Thrown { op, message } => write!(f, "{op} failed: {message}"),
             OpFault::KindClash { op, a, b } => {
                 write!(f, "attempted to {op} {a} with {b}, a value of another kind")
             }

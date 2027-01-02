@@ -4,7 +4,9 @@
 use std::num::IntErrorKind;
 
 use warpspec_sema::hir::JavaNative;
+use warpspec_sema::overrides::call::Fails;
 use warpspec_tlc_value::bags;
+use warpspec_tlc_value::java_call::{check_values, rejected};
 use warpspec_tlc_value::stdlib::{self, Bitwise};
 
 use super::Call;
@@ -134,15 +136,15 @@ impl Call<'_> {
     }
 
     /// DyadicRationals!Reduce as its Java computes it: `p` itself when `gcd(p.num, p.den)` is
-    /// 1, else `[den |-> p.den / gcd, num |-> p.num / gcd]`. What the Java throws on (no
-    /// record, a field missing or no integer, a gcd of 0 or past 2^31 - 1) TLC reports in
-    /// words tier 0 does not give, so it declines those
+    /// 1, else `[den |-> p.den / gcd, num |-> p.num / gcd]`. Only the module's own operators
+    /// call it, each with a record of both fields
     fn dyadic_reduce(&self, p: &Value) -> R<Value> {
         let decline = |why: &str| {
             Err(Fault::unsupported(format!(
-                "DyadicRationals!Reduce of {p}, {why}, which TLC's Java reports in its own words"
+                "DyadicRationals!Reduce of {p}, {why}"
             )))
         };
+        let call = check_values(self.op().id(), &[p], self.budget)?;
         let Value::Rec(fs, _) = p else {
             return decline("no record");
         };
@@ -153,9 +155,18 @@ impl Call<'_> {
             return decline("a record without den and num");
         };
         let field = |a: &Atom| fs.iter().find(|(k, _)| k == a).map(|(_, v)| v);
-        let (Some(&Value::Int(d)), Some(&Value::Int(n))) = (field(&den), field(&num)) else {
-            return decline("whose den or num is missing or no integer");
+        let integer = |name: &Atom| match field(name) {
+            Some(&Value::Int(i)) => Ok(i),
+            Some(v) => Err(rejected(
+                call,
+                Fails::Cast { to: "IntValue" },
+                v,
+                self.budget,
+            )),
+            None => decline("a record without den and num").map(|_| 0),
         };
+        // the Java casts den first
+        let (d, n) = (integer(&den)?, integer(&num)?);
         let (Ok(d32), Ok(n32)) = (i32::try_from(d), i32::try_from(n)) else {
             return decline("whose den or num is past TLC's 32-bit integers");
         };
@@ -164,8 +175,11 @@ impl Call<'_> {
         if gcd == 1 {
             return Ok(p.clone());
         }
-        if gcd == 0 || gcd > i32::MAX as u64 {
-            return decline("whose gcd Java cannot divide by or hold");
+        if gcd == 0 {
+            return Err(Fault::eval(call.exception("/ by zero")));
+        }
+        if gcd > i32::MAX as u64 {
+            return decline("whose gcd no Java integer holds");
         }
         let g = gcd as i64;
         // the Java builds the result unnormalized, den before num

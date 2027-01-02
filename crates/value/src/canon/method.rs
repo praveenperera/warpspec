@@ -282,8 +282,15 @@ fn reduce<'s, S: Build + ?Sized>(s: &'s S, p: S::Ref<'s>) -> Made<'s, S> {
     if a == 1 {
         return Ok(s.own(p));
     }
-    // dividing by 0, and a divisor of 2^31, which no Java int holds
-    let gcd = i32::try_from(a).ok().filter(|n| *n != 0).ok_or_else(|| {
+    if a == 0 {
+        return Err(OpFault::Thrown {
+            op: "Reduce",
+            message: "/ by zero",
+        }
+        .into());
+    }
+    // a divisor of 2^31, which no Java int holds
+    let gcd = i32::try_from(a).map_err(|_| {
         refused(format!(
             "Reduce of {}, whose Java divides by {a}",
             to_tlc_string(s, p)
