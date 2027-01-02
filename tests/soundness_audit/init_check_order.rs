@@ -305,21 +305,6 @@ fn assert_walk_declined(b: &str, code: Option<i32>, v: &Value, why: Decline) {
     );
 }
 
-fn assert_unsupported(b: &str, code: Option<i32>, v: &Value) {
-    assert_eq!(code, Some(1), "{b}: {v}");
-    assert_eq!(v["result"], "stopped", "{b}: {v}");
-    assert_eq!(
-        v["error"]["kind"],
-        crate::harness::refusal_kind(v),
-        "{b}: {v}"
-    );
-    assert_eq!(v["error"]["reason"], "unsupported", "{b}: {v}");
-    assert_eq!(v["prints"], serde_json::json!([]), "{b}: {v}");
-    for field in ["stats", "simulation", "violation", "trace"] {
-        assert!(v[field].is_null(), "{b} {field}: {v}");
-    }
-}
-
 /// The CONSTRAINT keeps x = 0 and x = 1, which fail B and A, before x = 2's Assert: TLC
 /// 2.19 reports B, the first failure, with trace x = 0 (exit 12), in every mode and in
 /// simulation

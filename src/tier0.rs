@@ -912,7 +912,9 @@ impl VerdictKey {
             Verdict::LivenessError { atom, .. } => Self::LivenessError(atom.clone()),
             Verdict::InitError { .. } => Self::InitError,
             Verdict::Assumption { .. } => Self::Assumption,
-            Verdict::LivenessViolated { property, .. } => Self::LivenessViolated(property.clone()),
+            Verdict::LivenessViolated { properties, .. } => {
+                Self::LivenessViolated(properties.first().to_owned())
+            }
             Verdict::InitPropertyError { atom, .. } => Self::InitPropertyError(atom.clone()),
             Verdict::InitTemporalError { atom, .. } => Self::InitTemporalError(atom.clone()),
             Verdict::ActionPropertyError { property, .. } => {
@@ -987,6 +989,7 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         Stop::Limit(_)
         | Stop::Memory(_)
         | Stop::Unsupported(_)
+        | Stop::Recovery { .. }
         | Stop::TableFull(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
@@ -1006,7 +1009,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-        Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
+        Stop::Unsupported(_) | Stop::Recovery { .. } => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology
