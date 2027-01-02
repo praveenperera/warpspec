@@ -1,0 +1,257 @@
+//! Prints and register writes of a compiled search: each line once, where TLC prints it,
+//! whatever backend and storage ran the search, whatever it fell back from or explored again, and
+//! however often it was paused, killed and recovered. TLC 2026.12.01's answers with one worker are
+//! in `specs/effects/tlc.json`
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json as value};
+
+use crate::gen_error_class::Answer;
+use crate::harness::{AUTO_COLD, json, repo, tier0, warpspec};
+use crate::support::{arg, write_spec};
+
+/// What TLC answered for one spec of `specs/effects`
+#[derive(Deserialize)]
+struct Recorded {
+    exit: i32,
+    /// Distinct and generated states and depth
+    counts: (u64, u64, u64),
+    trace: Vec<String>,
+    prints: Vec<String>,
+}
+
+impl Recorded {
+    fn assert(&self, at: &str, code: Option<i32>, v: &Value) {
+        let prints: Vec<&str> = self.prints.iter().map(String::as_str).collect();
+        let trace: Vec<&str> = self.trace.iter().map(String::as_str).collect();
+        Answer::new(self.exit, self.counts)
+            .prints(&prints)
+            .trace(&trace)
+            .assert(at, code, v);
+    }
+}
+
+fn recorded() -> BTreeMap<String, Recorded> {
+    let text = std::fs::read_to_string(repo().join("specs/effects/tlc.json"));
+    serde_json::from_str(&text.expect("TLC's answers")).expect("TLC's answers")
+}
+
+/// The arguments of a check of `name` in `specs/effects`
+fn arguments<'a>(files: &'a [String; 2], args: &[&'a str]) -> Vec<&'a str> {
+    let files = ["check", &files[0], &files[1], "--cpu", "--json"];
+    [&files[..], args].concat()
+}
+
+fn files(name: &str) -> [String; 2] {
+    ["tla", "cfg"].map(|e| format!("specs/effects/{name}.{e}"))
+}
+
+fn report(cmd: &mut Command) -> (Option<i32>, Value) {
+    let out = cmd.output().expect("run warpspec");
+    (out.status.code(), json(&out))
+}
+
+/// Asserts a check with `args` of every spec answers as TLC does
+fn answers_as_tlc(args: &[&str]) {
+    for (name, tlc) in recorded() {
+        let (code, v) = report(&mut tier0(&arguments(&files(&name), args)));
+        tlc.assert(&format!("{name} {args:?}"), code, &v);
+    }
+}
+
+#[test]
+fn the_interpreter_prints_as_tlc_does() {
+    answers_as_tlc(&["--cpu-backend", "interp"]);
+}
+
+/// Tier 0's probe gives up at the first print, so the check prints that line itself
+#[test]
+fn the_default_check_prints_as_tlc_does() {
+    answers_as_tlc(&["--cpu-backend", AUTO_COLD]);
+}
+
+#[test]
+fn the_jit_prints_as_tlc_does_on_any_number_of_threads() {
+    for threads in ["1", "8"] {
+        answers_as_tlc(&["--cpu-backend", "jit", "--threads", threads]);
+    }
+}
+
+#[test]
+fn the_rustc_runner_prints_as_tlc_does() {
+    answers_as_tlc(&["--cpu-backend", "rustc"]);
+}
+
+#[test]
+fn compact_and_spill_storage_print_as_tlc_does() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    answers_as_tlc(&["--cpu-backend", "jit", "--compact", "1024"]);
+    answers_as_tlc(&[
+        "--cpu-backend",
+        "jit",
+        "--compact",
+        "1024",
+        "--spill",
+        arg(dir.path()),
+    ]);
+}
+
+/// A chain of states whose every step prints and adds to a register
+const CHAIN: &str = r#"---- MODULE Chain ----
+EXTENDS Naturals, TLC
+CONSTANT Last
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 0) /\ PrintT("init")
+Next ==
+  /\ x < Last
+  /\ TLCSet(1, TLCGet(1) + 1)
+  /\ PrintT(<<"step", x, TLCGet(1)>>)
+  /\ x' = x + 1
+Inv == TLCGet(1) = x
+====
+"#;
+
+/// The spec and cfg of a [`CHAIN`] of `last` steps in `dir`
+fn chain(dir: &Path, last: u64) -> [String; 2] {
+    let cfg = format!(
+        "CONSTANT Last = {last}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"
+    );
+    let (tla, cfg) = write_spec(dir, "Chain", CHAIN, &cfg);
+    [tla, cfg].map(|p| arg(&p).to_owned())
+}
+
+/// Asserts `v` is the whole answer to a [`chain`] of `last` steps
+fn assert_whole_chain(at: &str, last: u64, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(0), "{at}: {v}");
+    let steps = (0..last).map(|x| format!("<<\"step\", {x}, {}>>", x + 1));
+    let lines: Vec<String> = std::iter::once("\"init\"".to_owned())
+        .chain(steps)
+        .collect();
+    assert_eq!(v["prints"], value!(lines), "{at}");
+    let counts = ["distinct", "generated", "depth"].map(|k| v["stats"][k].as_u64());
+    assert_eq!(counts, [Some(last + 1); 3], "{at}: {v}");
+}
+
+/// A search paused at a checkpoint shows none of its lines. The one that recovers it shows them
+/// all, once, and reads the registers it left
+#[test]
+fn a_recovered_search_prints_what_the_paused_one_held() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let files = chain(dir.path(), 20);
+    for backend in ["jit", "rustc"] {
+        for depth in ["1", "2", "11", "21"] {
+            let saved = dir.path().join(format!("{backend}-{depth}"));
+            let backend = ["--cpu-backend", backend];
+            let save = ["--checkpoint", arg(&saved), "--checkpoint-interval", "0"];
+            let at = format!("{backend:?} paused at depth {depth}");
+            let (code, v) = report(
+                warpspec(&arguments(&files, &[&backend[..], &save].concat()))
+                    .env("TLAGPU_PAUSE_AT_DEPTH", depth),
+            );
+            assert_eq!(
+                (code, v["result"].as_str()),
+                (Some(3), Some("paused")),
+                "{at}: {v}"
+            );
+            assert_eq!(v["prints"], value!([]), "{at}: {v}");
+
+            let recover = [&backend[..], &["--recover", arg(&saved)]].concat();
+            let (code, v) = report(&mut warpspec(&arguments(&files, &recover)));
+            assert_whole_chain(&at, 20, code, &v);
+        }
+    }
+}
+
+/// Runs a check of `files` that saves to `saved`, going on from what it holds, and kills it once
+/// `until` holds. Gives whether it was still running
+fn killed(files: &[String; 2], saved: &Path, until: impl Fn() -> bool) -> bool {
+    let mut args = vec!["--cpu-backend", "jit", "--checkpoint-interval", "0"];
+    args.extend(["--checkpoint", arg(saved)]);
+    if saved_depth(saved).is_some() {
+        args.extend(["--recover", arg(saved)]);
+    }
+    let mut child = warpspec(&arguments(files, &args))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run warpspec");
+    let start = Instant::now();
+    while !until() {
+        assert!(
+            start.elapsed() < Duration::from_secs(300),
+            "the check made no progress"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let running = child.try_wait().expect("the check's status").is_none();
+    child.kill().expect("kill the check");
+    child.wait().expect("the check's end");
+    running
+}
+
+/// The depth of the checkpoint in `saved`, if it holds one
+fn saved_depth(saved: &Path) -> Option<u64> {
+    let manifest = std::fs::read(saved.join("manifest.json")).ok()?;
+    let manifest: Value = serde_json::from_slice(&manifest).ok()?;
+    manifest["totals"]["depth"].as_u64()
+}
+
+/// A search killed at any time loses only the lines since its last checkpoint, which the one
+/// that recovers it prints
+#[test]
+fn a_killed_search_loses_and_repeats_no_line() {
+    const LAST: u64 = 3000;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let files = chain(dir.path(), LAST);
+    let recover = |saved: &Path| {
+        let args = ["--cpu-backend", "jit", "--recover", arg(saved)];
+        report(&mut warpspec(&arguments(&files, &args)))
+    };
+
+    let early = dir.path().join("early");
+    assert!(killed(&files, &early, || true));
+    assert_eq!(saved_depth(&early), None);
+    let (code, v) = recover(&early);
+    assert_eq!(
+        (code, v["result"].as_str()),
+        (Some(1), Some("stopped")),
+        "{v}"
+    );
+    assert_eq!(v["prints"], value!([]), "{v}");
+
+    let saved = dir.path().join("between");
+    for depth in [2, 300, 900] {
+        let running = killed(&files, &saved, || {
+            saved_depth(&saved).is_some_and(|d| d >= depth)
+        });
+        assert!(running, "the check ended before depth {depth}");
+    }
+    let (code, v) = recover(&saved);
+    assert_whole_chain("killed between two checkpoints", LAST, code, &v);
+}
+
+/// A check stopped by a signal without a checkpoint gives no part of an answer
+#[cfg(unix)]
+#[test]
+fn an_interrupted_search_prints_nothing() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let files = chain(dir.path(), 50_000_000);
+    let child = warpspec(&arguments(&files, &["--cpu-backend", "jit"]))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("run warpspec");
+    std::thread::sleep(Duration::from_secs(3));
+    // SAFETY: a plain system call on a child not yet waited for
+    let sent = unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) };
+    assert_eq!(sent, 0);
+    let out = child.wait_with_output().expect("wait for warpspec");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(!text.contains("step"), "{text}");
+}
