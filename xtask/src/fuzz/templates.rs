@@ -1750,6 +1750,44 @@ Inv == x <= Width + 2",
     )
 }
 
+/// An error on an initial state from comparing, looking up or updating a function, whose scalar
+/// parts hold no source in TLC's second pass and whose tuples may, in a set named or not
+fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
+    let (part, value) = *rng.pick(&[
+        ("scalar_part", "k"),
+        ("tuple_part", "<<k>>"),
+        ("function_part", r"[j \in {0} |-> k]"),
+    ]);
+    let wrong = value.replace('k', "\"a\"");
+    let states = format!(r"{{[i \in {{0}} |-> {value}] : k \in 1..N}}");
+    let operations = [
+        ("part_compare", format!(r"x = [i \in {{0}} |-> {wrong}]")),
+        ("part_lookup", "x[0][7] = 0".to_string()),
+        ("part_missing", "x[7] = 0".to_string()),
+        ("part_update", r#"[x EXCEPT ![0]["a"] = 1] = x"#.to_string()),
+    ];
+    let (operation, test) = rng.pick(&operations);
+    let (written, set) = match rng.chance(1, 2) {
+        true => ("named_states", "States"),
+        false => ("states_in_place", states.as_str()),
+    };
+    let mut spec = small_case(
+        "",
+        format!(
+            r"N == {n}
+States == {states}
+Init == x \in {set}
+Next == UNCHANGED x
+Inv == {test}"
+        ),
+        "INVARIANT Inv\n",
+        false,
+        operation,
+    );
+    spec.features.extend([part, written]);
+    spec
+}
+
 fn init_order(rng: &mut Rng) -> TextSpec {
     if draw_boundary(rng) {
         // more than one full worker window, without VIEW, symmetry or a time bound
@@ -1776,6 +1814,7 @@ Inv == x > 0"#
     }
     let n = rng.range(2, 12);
     let (feature, init, check, config) = match rng.below(8) {
+        0 if rng.chance(1, 2) => return init_part_error(rng, n),
         0 => (
             "late_init",
             r"x \in 0..N \/ x = 1 \div 0",
@@ -6809,6 +6848,15 @@ mod tests {
                     "init_composition",
                     "init_unchanged",
                     "late_init",
+                    "scalar_part",
+                    "tuple_part",
+                    "function_part",
+                    "part_compare",
+                    "part_lookup",
+                    "part_missing",
+                    "part_update",
+                    "named_states",
+                    "states_in_place",
                     "eval_init",
                     "pruned_invariant",
                     "pruned_property",

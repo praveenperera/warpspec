@@ -1,7 +1,7 @@
 --------------------------- MODULE MapSortShapes ----------------------------
 \* TLC sorts a function's domain before it keeps the state: a record taking a tuple as a
 \* record stops it whatever their sizes, while the tuple taking the record first finds
-\* them of two sizes, so which way the sort compares them decides, which the run does not
+\* them of two sizes, so which way the sort compares them decides, which the JIT does not
 \* know; tuples of two lengths sort apart either way
 EXTENDS Integers
 VARIABLE f
