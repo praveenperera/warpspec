@@ -18,7 +18,7 @@ use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
-use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
+use super::{Halt, MAX_UNFOLD, R, Spec, St, static_bool, unsupported};
 use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -356,6 +356,9 @@ impl<'a> Spec<'a> {
         };
         if let Some(why) = extra {
             let fits = self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?;
+            if static_bool(&fits) == Some(false) && matches!(usage, TupleUse::Unsettled) {
+                return unsupported(DeclineRule::LazyValue, why);
+            }
             self.trap_unless(
                 fits,
                 crate::pipeline::types::TrapReason::Unsupported,
