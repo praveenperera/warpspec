@@ -16701,3 +16701,127 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
         }
     }
 }
+
+/// Init's second branch divides by zero after `x = 0` passes `Inv`, so TLC stops with exit 75
+/// and `(1, 1, 1)`; spilling Init's level (with or without `--checkpoint`) must keep that stop
+#[test]
+fn init_fault_stops_when_init_spills_with_or_without_checkpoint() {
+    let spec = "tests/specs/tlc/InitFaultPasses.tla";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{backend}: {v}");
+        assert_eq!(totals["distinct"], 1, "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sp1 = dir.path().join("spill-1");
+    let sp2 = dir.path().join("spill-2");
+    let ck = dir.path().join("ck");
+    let (sp1_s, sp2_s, ck_s) = (
+        sp1.to_str().unwrap(),
+        sp2.to_str().unwrap(),
+        ck.to_str().unwrap(),
+    );
+    for (label, extra, ck_mode) in [
+        ("auto-ram-0", vec!["--auto-ram", "0"], None),
+        (
+            "spill-ram-0",
+            vec!["--spill", sp1_s, "--spill-ram", "0"],
+            None,
+        ),
+        (
+            "spill-checkpoint",
+            vec!["--spill", sp2_s, "--spill-ram", "0", "--checkpoint", ck_s],
+            Some("spill"),
+        ),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend(extra);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{label}: {v}");
+        assert_eq!(v["result"], "error", "{label}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{label}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{label}: {v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill", "{label}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{label}: {v}");
+        assert_eq!(totals["distinct"], 1, "{label}: {v}");
+        assert!(v["trace"].is_null(), "{label}: {v}");
+        if let Some(mode) = ck_mode {
+            assert_eq!(v["checkpoint"]["mode"], mode, "{label}: {v}");
+        }
+    }
+}
+
+/// Under `--continue`, `ContinueKinds` meets `Boom`'s Assert expanding `x = 1` before `Inv`'s
+/// evaluation error on `x = 3`, so TLC stops with exit 14 (`Boom`); spilling under `--auto-ram 0`
+/// must preserve that exact stop order rather than falling back to the evaluation error
+#[test]
+fn spilled_continue_keeps_tlc_stop_order_on_continue_kinds() {
+    let spec = "tests/specs/tlc/ContinueKinds.tla";
+    for (backend, extra, expect_spill) in [
+        (AUTO_COLD, &[][..], false),
+        ("interp", &[][..], false),
+        ("jit", &[][..], false),
+        ("jit", &["--auto-ram", "0"][..], true),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--continue",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        let v = json(&out);
+        let at = format!("{backend} {extra:?}");
+        assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
+        assert_eq!(v["error"]["action"], "Boom", "{at}: {v}");
+        assert_eq!(trace_xs(&v), [0, 1], "{at}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 3, "{at}: {v}");
+        assert_eq!(totals["distinct"], 3, "{at}: {v}");
+        assert_eq!(totals["depth"], 2, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+        if expect_spill {
+            assert_eq!(v["runner"]["index"]["kind"], "spill", "{at}: {v}");
+        }
+    }
+}
