@@ -127,6 +127,7 @@ impl<'a> Spec<'a> {
                     Finite::of_operation(op, a, b)
                 }
                 LazySet::Filter { base, .. } => self.finite(base, st)?.of_filter(),
+                LazySet::BigUnion { .. } => Finite::Unknown,
             },
             // a product of sets asks each, and whether it is empty, which an operation that
             // tests its members may fail to tell

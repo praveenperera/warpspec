@@ -777,6 +777,22 @@ impl<'a, 'v> Forms<'a, 'v> {
         })
     }
 
+    /// Whether TLC computes `UNION {x1, ..., xn}` at once only where each of `xs` is a set, as
+    /// one of them may be none
+    pub(super) fn may_keep_union<F: ShapeFrames<'a>>(
+        &self,
+        xs: &'a [Expr],
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        let classes: Vec<_> = xs
+            .iter()
+            .map(|x| self.value_class(x, frames, depth))
+            .collect();
+        classes.iter().all(|x| x.class.reduces() == Some(true))
+            && !classes.iter().all(|x| x.always_reduces())
+    }
+
     /// Whether the literal of `xs` writes no member twice
     pub(super) fn distinct_entries(&self, xs: &'a [Expr]) -> bool {
         if xs.len() <= 1 {

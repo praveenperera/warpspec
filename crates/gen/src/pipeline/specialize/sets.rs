@@ -909,6 +909,11 @@ impl<'a> Spec<'a> {
                 };
                 return Ok((set, at_once));
             }
+            LazySet::BigUnion {
+                sets,
+                parts,
+                frames,
+            } => return self.lazy_big_union(sets, parts, &frames, id, st),
             LazySet::Operation(op, [a, b]) => (op, self.form_val(a, st)?, self.form_val(b, st)?),
         };
         let [left, right] = [self.reducible(&a, id)?, self.reducible(&b, id)?];
@@ -926,6 +931,32 @@ impl<'a> Spec<'a> {
             }
             SetOp::Intersect => SetVal::Intersect(Box::new(a), Box::new(b)),
             SetOp::Difference => SetVal::Difference(Box::new(a), Box::new(b)),
+        };
+        Ok((set, at_once))
+    }
+
+    /// [`Self::lazy_val`] of `UNION sets`, which TLC keeps lazily where one of them is no set
+    fn lazy_big_union(
+        &mut self,
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, Env<'a>>>,
+        env: &Env<'a>,
+        id: Option<ExprId>,
+        st: &St,
+    ) -> R<(SetVal<'a>, CoreVal)> {
+        let mut held = Vec::with_capacity(sets.len());
+        let mut at_once = self.bool(true);
+        for set in sets {
+            let form = self.inspected(set, env, st);
+            let set = self.form_val(form, st)?;
+            let reducible = self.reducible(&set, id)?;
+            at_once = self.connect(true, at_once, reducible);
+            held.push(set);
+        }
+        let set = match static_bool(&at_once) {
+            Some(true) => SetVal::Opaque,
+            Some(false) => self.union_parts(sets, parts, env, st)?,
+            None => union(None, held),
         };
         Ok((set, at_once))
     }

@@ -125,6 +125,12 @@ pub(crate) enum LazySet<'a, F> {
         pred: &'a Expr,
         frames: F,
     },
+    /// `UNION {S1, ..., Sn}`
+    BigUnion {
+        sets: &'a [Expr],
+        parts: Vec<SetForm<'a, F>>,
+        frames: F,
+    },
 }
 
 impl<'a, F> LazySet<'a, F> {
@@ -132,6 +138,7 @@ impl<'a, F> LazySet<'a, F> {
         match self {
             Self::Operation(_, parts) => parts,
             Self::Filter { base, .. } => std::slice::from_ref(base),
+            Self::BigUnion { parts, .. } => parts,
         }
     }
 }
@@ -204,8 +211,9 @@ impl<'a, F> SetForm<'a, F> {
             }
             Self::IfSets(form) => {
                 form.lazy.parts().iter().for_each(|p| p.for_each_frame(f));
-                if let LazySet::Filter { frames, .. } = &form.lazy {
-                    f(frames);
+                match &form.lazy {
+                    LazySet::Operation(..) => {}
+                    LazySet::Filter { frames, .. } | LazySet::BigUnion { frames, .. } => f(frames),
                 }
                 f(&form.frames);
             }
@@ -914,17 +922,32 @@ impl<'a, 'v> Forms<'a, 'v> {
                     if let ExprKind::SetEnum(xs) = &arg.kind
                         && xs.len() > 1
                         && !effects.at(e.id()).any()
-                        && self.keeps_union(arg, &arg_env, next)
                     {
-                        let parts = xs
-                            .iter()
-                            .map(|x| self.inspect(x, effects, &arg_env, false, next))
-                            .collect();
-                        return sourced(SetForm::BigUnion {
-                            sets: xs,
-                            parts,
-                            frames: arg_env,
-                        });
+                        let parts = |s: &Self| {
+                            xs.iter()
+                                .map(|x| s.inspect(x, effects, &arg_env, false, next))
+                                .collect()
+                        };
+                        if self.keeps_union(arg, &arg_env, next) {
+                            return sourced(SetForm::BigUnion {
+                                sets: xs,
+                                parts: parts(self),
+                                frames: arg_env,
+                            });
+                        }
+                        if self.may_keep_union(xs, &arg_env, next) {
+                            return SetForm::IfSets(Box::new(IfSets {
+                                lazy: LazySet::BigUnion {
+                                    sets: xs,
+                                    parts: parts(self),
+                                    frames: arg_env,
+                                },
+                                expr: e,
+                                frames: frames.clone(),
+                                class: self.class(e, frames, next),
+                                fresh,
+                            }));
+                        }
                     }
                     if self.is_big_union_of_products(arg, &arg_env, next) {
                         return SetForm::BigUnionProduct {
