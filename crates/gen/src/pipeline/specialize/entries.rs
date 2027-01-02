@@ -1168,7 +1168,7 @@ impl<'a> Spec<'a> {
                 |s| s.narrow_by(base, no, at, op, id),
             );
         }
-        let target = self.tested_set(other, env, st)?;
+        let target = self.tested_set(other, env, st, true)?;
         self.narrow_receiver(base, (target, acts), at, op, id)
     }
 

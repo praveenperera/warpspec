@@ -14,7 +14,7 @@ use super::super::{
     unsupported,
 };
 use super::SetVal;
-use super::arms::Tested;
+use super::arms::{Tested, Walked};
 use super::filter::stmts_pure;
 use super::stream::{Members, Stream};
 use super::structure::RecordNames;
@@ -37,15 +37,33 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let left_val = self.value(left, env, st)?;
-        let known = self.computed_val(st, left, env, &left_val);
-        let elem_kind = self.member_func_kind(st, left, env);
-        let target = self.tested_set(right, env, st)?;
+        let value = self.value(left, env, st)?;
+        let walked = Walked {
+            known: self.computed_val(st, left, env, &value),
+            elem_kind: self.member_func_kind(st, left, env),
+            value,
+        };
+        self.subset_by_arms(&walked, right, env, st, id)
+    }
+
+    /// Whether `target` holds each member of `walked`
+    pub(super) fn subset_in(
+        &mut self,
+        walked: &Walked,
+        target: &SetVal<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let Walked {
+            value,
+            elem_kind,
+            known,
+        } = walked;
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let r = self.order_free(known, id, |s| {
+        let r = self.order_free(*known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
             s.raising(s.raising.source_demoted(), |s| {
-                s.all_members(left_val, &target, elem_kind, st, id)
+                s.all_members(value.clone(), target, *elem_kind, st, id)
             })
         });
         self.unlisted = outer;

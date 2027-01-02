@@ -11,7 +11,7 @@ use super::super::env::{Bound, Callable, Env, lookup, track_env};
 use super::super::{Mode, R, Spec, St, sorts};
 use super::SetVal;
 use super::union::may_be_set;
-use crate::pipeline::analysis::{ShapeFrames, UnionForm};
+use crate::pipeline::analysis::{FuncKind, ShapeFrames, UnionForm};
 use crate::pipeline::core_ir::{CoreVal, SetOp};
 
 /// How many names and unions the search for a condition visits
@@ -22,6 +22,22 @@ pub(super) struct Tested<'e, 'a> {
     pub expr: &'a Expr,
     pub env: &'e Env<'a>,
     pub value: CoreVal,
+}
+
+/// The set on the left of a `\subseteq`, evaluated before the set it is tested against
+pub(super) struct Walked {
+    pub value: CoreVal,
+    pub elem_kind: FuncKind,
+    /// Whether the order TLC lists it in is known
+    pub known: bool,
+}
+
+/// What a test asks of the set an arm gives
+struct Tests<'t, 'a> {
+    /// Of an expression no condition picks the form of, evaluated `fresh` or not
+    settled: &'t dyn Fn(&mut Spec<'a>, &'a Expr, &Env<'a>, bool) -> R<CoreVal>,
+    /// Of a union with an operand whose form a condition picked
+    united: &'t dyn Fn(&mut Spec<'a>, &'a Expr, Operand<'a>) -> R<CoreVal>,
 }
 
 /// What a name or label stands for, where evaluating it evaluates `body` in `env`
@@ -111,21 +127,57 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         fresh: bool,
     ) -> R<CoreVal> {
+        let tests = Tests {
+            settled: &|sp, s, env, fresh| sp.settled_member_of(member, s, env, st, fresh),
+            united: &|sp, s, set| {
+                let tests_subsets = set.tests_subsets();
+                sp.tested_in(member, &set.into_set(), tests_subsets, st, Some(s.id()))
+            },
+        };
+        self.by_form(s, env, st, fresh, &tests)
+    }
+
+    /// Whether the set `s` denotes holds each member of `walked`, tested in the arm each
+    /// condition takes
+    pub(super) fn subset_by_arms(
+        &mut self,
+        walked: &Walked,
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let tests = Tests {
+            settled: &|sp, s, env, fresh| {
+                let target = sp.tested_set(s, env, st, fresh)?;
+                sp.subset_in(walked, &target, st, id)
+            },
+            united: &|sp, _, set| sp.subset_in(walked, &set.into_set(), st, id),
+        };
+        self.by_form(s, env, st, true, &tests)
+    }
+
+    /// The answer `tests` gives for the set `s` in each arm its conditions may take
+    fn by_form(
+        &mut self,
+        s: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+        fresh: bool,
+        tests: &Tests<'_, 'a>,
+    ) -> R<CoreVal> {
         if !self.picks_form(s, env, st) {
-            return self.settled_member_of(member, s, env, st, fresh);
+            return (tests.settled)(self, s, env, fresh);
         }
         if let Some(Named { body, env, kept }) = self.entered_name(s, env, st)? {
-            return self.member_by_arms(member, body, &env, st, fresh && !kept);
+            return self.by_form(body, &env, st, fresh && !kept, tests);
         }
         if let Some(arms) = Arms::of(s) {
             return self.by_arm(arms, s, env, st, &|sp, arm| {
-                sp.member_by_arms(member, arm, env, st, fresh)
+                sp.by_form(arm, env, st, fresh, tests)
             });
         }
-        self.by_operand(s, env, st, fresh, &|sp, set| {
-            let tests_subsets = set.tests_subsets();
-            sp.tested_in(member, &set.into_set(), tests_subsets, st, Some(s.id()))
-        })
+        self.by_operand(s, env, st, fresh, &|sp, set| (tests.united)(sp, s, set))
     }
 
     /// The answer `then` gives for the arm the conditional `e` takes

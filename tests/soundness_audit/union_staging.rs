@@ -487,6 +487,67 @@ fn a_member_of_the_left_operand_hides_no_comparison() {
     }
 }
 
+/// TLC builds the union below wherever it stands, and raises on comparing `0` with `TRUE` as it
+/// does (exit 76), so a test that finds its member in the left operand must not pass. A
+/// compiled search asked for by name may decline the forms it holds lazily around the union
+#[test]
+fn a_nested_union_hides_no_comparison() {
+    let flip = |body: &str| {
+        spec("x' = 1 - x", body).replace("EXTENDS Naturals", "EXTENDS Naturals, Sequences")
+    };
+    let step = [state_json!({"x": "0"}), state_json!({"x": "1"})];
+    let pass = evaluation_order::Answer::passed((2, 3, 2));
+    let error = evaluation_order::Answer::invariant_error(76, "Inv", (2, 2, 2), &step);
+    let untold = Some(evaluation_order::Decline::Identity(
+        "a union TLC may build of sets whose members may not compare",
+    ));
+    for (what, test, want, decline) in [
+        ("subset", r"{0} \subseteq ({0} \cup F(x))", error, None),
+        ("empty_subset", r"{} \subseteq ({0} \cup F(x))", error, None),
+        (
+            "conditional_subset",
+            r"{0} \subseteq ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))",
+            error,
+            None,
+        ),
+        (
+            "case_subset",
+            r"{0} \subseteq ({0} \cup (CASE x = 0 -> SUBSET {x} [] OTHER -> {TRUE}))",
+            error,
+            None,
+        ),
+        (
+            "printing_subset",
+            r"{0} \subseteq ({0} \cup (IF PrintT(x) /\ x = 0 THEN SUBSET {x} ELSE {2}))",
+            pass.printing(&["0", "1"]),
+            None,
+        ),
+        (
+            "third_operand",
+            r"0 \in (({0} \cup F(x)) \cup {5})",
+            error,
+            None,
+        ),
+        ("powerset", r"{0} \in SUBSET ({0} \cup F(x))", error, untold),
+        ("sequences", r"<<0>> \in Seq({0} \cup F(x))", error, untold),
+        (
+            "functions",
+            r"[i \in {1} |-> 0] \in [{1} -> {0} \cup F(x)]",
+            error,
+            untold,
+        ),
+        (
+            "records",
+            r"[a |-> 0] \in [a : {0} \cup F(x)]",
+            error,
+            untold,
+        ),
+    ] {
+        let body = format!("F(y) == IF y = 0 THEN SUBSET {{y}} ELSE {{TRUE}}\nInv == {test}");
+        assert_union_case(what, &flip(&body), &want, decline);
+    }
+}
+
 /// `\cap` of a conditional TLC holds differently in its arms is refused, as TLC compares
 /// each member of the listed arm with the other operand's, which the generator does not
 /// model there: TLC stops on `FALSE \in SUBSET {3}` (exit 76), as tier 0 does past the refusal

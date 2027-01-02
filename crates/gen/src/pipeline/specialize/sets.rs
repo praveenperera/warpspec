@@ -543,13 +543,20 @@ impl<'a> Spec<'a> {
 
     /// [`Self::set_val`] of the set a `\cap`, `\` or `\subseteq` tests members against. TLC
     /// compares each with the members of a written set in their order, so it need not sort them
-    pub(super) fn tested_set(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
+    pub(super) fn tested_set(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+        fresh: bool,
+    ) -> R<SetVal<'a>> {
         if let ExprKind::SetEnum(members) = &e.kind
             && self.never_sorts(e, env, st)?
         {
             return Ok(SetVal::Listed(self.each_value(members, env, st)?));
         }
-        self.set_val(e, env, st)
+        let form = self.inspected(e, env, st, fresh);
+        self.form_val(form, st)
     }
 
     /// Whether `e` writes out members no order of TLC's compares, such as a number and a string
