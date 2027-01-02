@@ -982,22 +982,31 @@ impl Machine<'_> {
     /// a function, though its parts may hold one, or to a filter or a function TLC keeps lazy,
     /// which `CallStackTool` copies without its source
     pub(crate) fn source_of(&self, v: &Value) -> ValueSource {
+        match Self::closure_source(v) {
+            Some(closure) => closure,
+            None if self.adopted(v) => ValueSource::Unknown,
+            None if is_scalar(v) => ValueSource::Unsourced,
+            None if is_built_function(v) => ValueSource::Parts,
+            None => ValueSource::Unknown,
+        }
+    }
+
+    /// The source of a filter or a function TLC keeps lazy. Each evaluation that gives one copies
+    /// it, so not even a `\cup` that returned it leaves it a source
+    fn closure_source(v: &Value) -> Option<ValueSource> {
         match v {
-            v if self.adopted(v) => ValueSource::Unknown,
-            v if is_scalar(v) => ValueSource::Unsourced,
-            v if is_built_function(v) => ValueSource::Parts,
-            Value::LazyFun(id) => ValueSource::Closure(Handle::Function(*id)),
+            Value::LazyFun(id) => Some(ValueSource::Closure(Handle::Function(*id))),
             Value::Lazy(l) => match &**l {
-                Lazy::Filter(id) => ValueSource::Closure(Handle::Filter(*id)),
+                Lazy::Filter(id) => Some(ValueSource::Closure(Handle::Filter(*id))),
                 Lazy::FailedFilter(_, _, failure) => {
-                    failure.filter().map_or(ValueSource::Unsourced, |id| {
+                    Some(failure.filter().map_or(ValueSource::Unsourced, |id| {
                         ValueSource::Closure(Handle::Filter(id))
-                    })
+                    }))
                 }
-                Lazy::Unreduced(_, _, Origin::Filter(..)) => ValueSource::Unsourced,
-                _ => ValueSource::Unknown,
+                Lazy::Unreduced(_, _, Origin::Filter(..)) => Some(ValueSource::Unsourced),
+                _ => None,
             },
-            _ => ValueSource::Unknown,
+            _ => None,
         }
     }
 

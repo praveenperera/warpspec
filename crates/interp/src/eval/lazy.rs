@@ -706,6 +706,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> ValueSource {
         match (self.source_of(v), self.built_by(e, env, cx)) {
+            (closure @ ValueSource::Closure(_), _) => closure,
             (ValueSource::Unknown, ValueSource::Unknown)
                 if !self.adopted(v) && self.made(e, env, cx).unsourced() =>
             {

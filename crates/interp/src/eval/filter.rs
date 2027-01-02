@@ -118,8 +118,10 @@ impl<'p> FilterSite<'_, 'p> {
         let reducible = value::is_reducible(&set);
         // TLC keeps these predicates unevaluated until a later operation needs
         // their members. In particular, a discarded successor does not run them.
+        // A value that is no set is refused there too.
         if !reducible
-            && (matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
+            && (!set.is_set()
+                || matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
                 || expr_has_effects(self.body))
         {
             return self.keep_lazy(m, set);

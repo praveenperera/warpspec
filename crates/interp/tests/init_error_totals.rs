@@ -25,7 +25,7 @@ fn run(set: &str, inv: &str, named: bool) -> Result<Report, Stop> {
         false => (String::new(), set),
     };
     let text = format!(
-        "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences\nVARIABLE x\n\
+        "---- MODULE M ----\nEXTENDS Integers, TLC, Sequences, FiniteSets\nVARIABLE x\n\
          K == {{<<1>>, <<2>>}}\nD == 5..6\n{definition}\
          Init == x \\in {init}\nNext == UNCHANGED x\nInv == {inv}\n====\n"
     );
@@ -656,4 +656,55 @@ fn a_value_an_update_makes_holds_no_source() {
         "[x EXCEPT ![1] = 7][9] = 5",
         (1, 1),
     );
+}
+
+/// TLC keeps a filter over a value that is no set unevaluated, so an operation that needs none
+/// of its members passes. Checks failed there, where the filter is written
+#[test]
+fn a_filter_over_no_set_fails_only_where_it_is_listed() {
+    for (kind, set) in [
+        ("a number", "1..3"),
+        ("a function", r"{[i \in {5} |-> k] : k \in 1..3}"),
+    ] {
+        for inv in [
+            r"{} \cap {i \in x : i = 1} = {}",
+            r"{} \ {i \in x : i = 1} = {}",
+            r"<<1, {i \in x : i = 1}>> # <<2, {1}>>",
+            r"LET F == {i \in x : i = 1} IN x \in {x}",
+        ] {
+            passes(&format!("{inv} of {kind}"), set, inv, (3, 6));
+        }
+        for inv in [
+            r"{i \in x : i = 1} = {9}",
+            r"{i \in x : i = 1} \cup {} = {}",
+            r"1 \in {i \in x : i = 1}",
+            r"{i \in x : i = 1}[9] = 1",
+            r"\A j \in {i \in x : i = 1} : TRUE",
+        ] {
+            stays(&format!("{inv} of {kind}"), set, inv, (1, 1));
+        }
+        // the error leaves through the other operand, a set the pass builds each time
+        for inv in [
+            r"{9} = {i \in x : i = 1}",
+            r"{1} \cap {i \in x : i = 1} = {}",
+            r"<<{i \in x : i = 1}>> = <<{1}>>",
+        ] {
+            stays(&format!("{inv} of {kind}"), set, inv, (1, 3));
+        }
+    }
+}
+
+/// TLC's `isFinite` is true of a function, and a filter asks it of the value it filters
+#[test]
+fn a_filter_over_a_function_is_finite() {
+    let functions = r"{[i \in {5} |-> k] : k \in 1..3}";
+    for inv in [
+        r"IsFiniteSet({i \in x : i = 1})",
+        "IsFiniteSet(SUBSET x)",
+        "IsFiniteSet(UNION {x})",
+    ] {
+        passes(inv, functions, inv, (3, 6));
+    }
+    let number = r"IsFiniteSet({i \in x : i = 1})";
+    stays("a number", "1..3", number, (1, 1));
 }
