@@ -1,47 +1,145 @@
-READY: c20785814f07f5ce7d4dcce6e206cabbfb506b69
+READY: 0fb9e91d70b99707d312a24f419939161d57a6b5
 Mode:       1 "permissionMode":"auto" 
 
 # Current state
 
-`READY` names the tip that may be merged now. It contains `cloud/jit-comparisons` up to `a7e7521c` (one merge commit, `4a8edf65`, made
-because the review asked for it) and nothing else from other branches.
+`READY` names the tip that may be merged now. It contains `cloud/jit-comparisons` up to `a7e7521c` (merge commit `4a8edf65`) and nothing
+else from other branches. Since the last READY it gained two commits that change tests only.
+
+**Eligible was not the same as correct.** Point 11 is now done for this tip. Of the 44 newly eligible configs of the brief, 33 answer as TLC does,
+**10 compile but stop without an answer**, and 1 is too large for the LIR interpreter. All 26 register configs answer. Of the interned list,
+`GrowingDomains` answers and `PrunedSeqMaps` stops. No config gives a wrong answer. Until the next READY, count those 11 as open. They need values of several kinds in one register, which is the work in progress.
 
 ## What this tip closes
 | Part | Result |
 | --- | --- |
-| Functions built a key at a time, functions of varying domain | pack in registers on the CPU and the GPU. 44 of the brief's 168 configs eligible (0 at the base) |
-| Registers after the search | all 4 configs of the brief and 22 of the 28 new ones found in the repository are eligible |
-| A wrong comparison that came with `cloud/jit-comparisons` | two record sets with different field names answered FALSE before their shared fields were compared. TLC fails on `K0x0`. Fixed in `3007fc7a` (`specialize/value/compare.rs`), named here because that file's rule belongs to that branch |
+| Functions built a key at a time, functions of varying domain | pack in registers on the CPU and the GPU. 33 of the brief's 168 configs answer on a GPU package (0 at the base) |
+| Registers after the search | the 4 configs of the brief and 22 of the new ones answer |
+| A wrong comparison that came with `cloud/jit-comparisons` | two record sets with different field names answered FALSE before their shared fields were compared. Fixed in `3007fc7a`. Test `record_sets_that_share_a_field` in `crates/gen/tests/gpu_answers.rs` (`c820dbdc`): both ways round, and three neighbours that hold. TLC's answers were probed. Without the fix the test gives Pass where TLC fails |
 
 **Registers, how it is decided.** The LIR verifier refuses a register call in any module that does not declare a runtime (`meta.runtime`),
 so a GPU package without one cannot have set a register, and the finalizers read startup's. `startup_registers` in `src/dispatch.rs`
-supplies them after a CPU and a GPU search. `replays_registers` there decides which witnesses run an `Init` that reads a register, for both.
+supplies them after a CPU and a GPU search.
 
-**Still refused in the new register list**, each to be worked on after the interned values:
-| Config | Why |
+Left to other branches, as told: `FpMode`, `ModeSim`, `JavaEffects`, `RuntimeRegisterNegative`, `CdotConstraintLevel`. Open here: `AliasCfgValued`, whose
+finalizers read the seen states, which a GPU run does not return.
+
+## Point 11: every newly eligible config
+Each was compiled for the GPU, and that package searched in the LIR interpreter and in Cranelift. Both must agree state by state. The PTX and the Metal
+form are written from this one LIR module, so there is one form to run. Both dialects accept every module listed as answering.
+ALIAS and POSTCONDITION run on the host after the search. For those configs the search was compared here, and the finalizers' exit code on forced `jit`, which uses the same code.
+
+| Config | LIR interpreter on the GPU package | Verdict; TLC exit; generated/distinct/depth against TLC; trace |
+| --- | --- | --- |
+| `specs/regress/CopyBagRoom` | answers | Pass; exit 0; 11/7/3 same |
+| `specs/regress/CopySelect` | answers | Pass; exit 0; 32/24/5 same |
+| `specs/regress/FunMerge` | answers | Pass; exit 0; 41/41/4 same |
+| `specs/regress/FunMergeOver` | answers | Pass; exit 0; 16/10/3 same |
+| `specs/regress/MapApplyErr` | answers | NextError; exit 75; 4/4/2 same; trace of 2 same |
+| `specs/regress/MapApplyInv` | answers | InvariantError; exit 75; 1/1/1, one state. The reference interpreter refuses this one, so TLC alone was compared (test `functions_tlc_fails_on`) |
+| `specs/regress/MapBound` | answers | Violated; exit 12; 12/9/4 same; trace of 4 same |
+| `specs/regress/MapClashCmpBool` | answers | InvariantError; exit 75; 4/1/1 same; trace of 1 same |
+| `specs/regress/MapClashExceptKey` | **stops** | Some(MixedKinds); TLC exit 75 3/3/1 |
+| `specs/regress/MapClashInInt` | answers | InvariantError; exit 75; 4/1/1 same; trace of 1 same |
+| `specs/regress/MapClashInValues` | answers | InvariantError; exit 75; 4/3/1 same; trace of 1 same |
+| `specs/regress/MapCmpErrCmpInt` | answers | InvariantError; exit 75; 2/1/1 same; trace of 1 same |
+| `specs/regress/MapCmpErrInNat` | answers | InvariantError; exit 75; 1/1/1 same; trace 1, TLC prints no state with this error |
+| `specs/regress/MapCmpErrInRec` | answers | InvariantError; exit 75; 2/2/1 same; trace of 1 same |
+| `specs/regress/MapEmptyBag` | answers | Pass; exit 0; 41/16/7 same |
+| `specs/regress/MapExceptAbsentHolds` | answers | Pass; exit 0; 4/2/1 same |
+| `specs/regress/MapExceptAbsentPresent` | answers | InvariantError; exit 75; 2/2/1 same; trace of 1 same |
+| `specs/regress/MapExceptKeyHolds` | **stops** | Some(MixedKinds); TLC exit 0 4/2/1 |
+| `specs/regress/MapExceptKeyInner` | **stops** | Some(MixedKinds); TLC exit 75 2/2/1 |
+| `specs/regress/MapExceptSetKey` | answers | Pass; exit 0; 8/4/1 same |
+| `specs/regress/MapLiteralFirstHolds` | answers | Pass; exit 0; 4/2/1 same |
+| `specs/regress/MapLiteralFirstLate` | **stops** | Some(MixedKinds); TLC exit 75 2/2/1 |
+| `specs/regress/MapLiteralNestedHolds` | answers | Pass; exit 0; 4/2/1 same |
+| `specs/regress/MapLiteralNestedLate` | **stops** | Some(MixedKinds); TLC exit 75 2/1/1 |
+| `specs/regress/MapSortIntervalInt` | answers | Pass; exit 0; 5/3/2 same |
+| `specs/regress/MapSortShapesTuple` | answers | Pass; exit 0; 6/4/2 same |
+| `specs/regress/MapStopExceptEmpty` | **stops** | Some(MixedKinds); TLC exit 75 3/1/1 |
+| `specs/regress/MapStopUnion` | answers | Pass; exit 0; 6/3/1 same |
+| `specs/regress/MapStopUnionStop` | answers | InvariantError; exit 75; 3/2/1 same; trace 1, TLC prints no state with this error |
+| `specs/regress/MapStoreMixedHolds` | answers | Pass; exit 0; 6/4/2 same |
+| `specs/regress/MapZeroBit` | answers | Pass; exit 0; 5/3/2 same |
+| `specs/regress/BagRuntimeRtFun` | answers | Pass; exit 0; 4/2/1 same |
+| `specs/regress/BagSparse` | answers | Pass; exit 0; 4/2/1 same |
+| `specs/regress/LazyApply` | **stops** | Some(Unsupported); TLC exit 0 10/4/2 |
+| `specs/regress/MapDomRange` | answers | InvariantError; exit 76; 2/2/2 same; trace of 2 same |
+| `specs/regress/MapLazyHolds` | **stops** | Some(Unsupported); TLC exit 0 8/4/1 |
+| `specs/regress/MapOrderHolds` | **stops** | Some(Unsupported); TLC exit 0 12/6/1 |
+| `specs/regress/RecordKeyExcept` | answers | Pass; exit 0; 4/2/1 same |
+| `specs/regress/RecordPackedSequenceKey` | answers | Pass; exit 0; 3/2/2 same |
+| `specs/regress/RuntimeFcn` | **stops** | Some(MixedKinds); TLC exit 0 32604/5566/13 |
+| `specs/regress/RuntimeFcnTrace` | answers | Violated; exit 12; 24/24/3 same; trace of 3 same |
+| `GameOfLife/GameOfLife` | answers | Pass; exit 0; 131072/65536/1 same |
+| `PaxosHowToWinATuringAward/MCPaxosSmall` | not run to its end | 185,369 states are past what the LIR interpreter walks here. Forced `jit`: 1,361,380/185,369, no error. TLC without the proof modules cannot parse it |
+| `PaxosHowToWinATuringAward/MCPaxosTiny` | answers | Pass; 23563/3921/17, same as forced `jit` and the interpreter. TLC without the proof modules cannot parse it |
+| `specs/regress/AliasLevel` | answers | Violated; exit 12; counts and states same. TLC shows the ALIAS values, which the finalizers add; forced `jit` exit same |
+| `specs/regress/AliasLevelNext` | answers | Violated; exit 12; counts and states same. TLC shows the ALIAS values, which the finalizers add; forced `jit` exit same |
+| `DiningPhilosophers/DiningPhilosophers_anim` | answers | Pass; exit 0; 174/58/6 same |
+| `tower_of_hanoi/Hanoi_anim` | answers | Violated; exit 12. The reference interpreter refuses in the test harness, so the counts were compared on forced `jit`: 80/25, same as TLC |
+| `tests/specs/AliasCfgValued` | not eligible | finalizers need the seen states; the search itself gives TLC's verdict, counts and trace |
+| `tests/specs/AliasShapesLaterRefused` | answers | Violated; exit 12; counts and states same. TLC shows the ALIAS values, which the finalizers add; forced `jit` exit same |
+| `tests/specs/tlc/AllPruned` | answers | Pass; exit 0; 4/0/1 same |
+| `tests/specs/tlc/FingerprintShow` | answers | Pass; exit 0; 2/1/1 same |
+| `specs/regress/JavaEffects` | not eligible | the program refuses it, and its package stops at `TLCSet`. Belongs to another branch |
+| `tests/specs/tlc/NamedWorkerRange` | answers | Pass; exit 10; 2/1/1 same |
+| `tests/specs/tlc/PossibleSeedShow` | answers | Pass; exit 0; 2/1/1 same |
+| `specs/sentinel/Post` | answers | Violated; exit 12; 3/3/3 same; trace of 3 same |
+| `tests/specs/tlc/Post` | answers | Pass; exit 0; 4/4/4 same |
+| `tests/specs/tlc/PostConfig` | answers | Pass; exit 0; 4/4/4 same |
+| `tests/specs/tlc/PostConfigFields` | answers | Pass; exit 0; 4/4/4 same |
+| `tests/specs/tlc/PostContinue` | answers | Violated; exit 12; 3/3/3 same; trace of 3 same |
+| `tests/specs/tlc/PostFailed` | answers | Pass; exit 10; 4/4/4 same |
+| `tests/specs/tlc/PostFalse` | answers | Pass; exit 10; 4/4/4 same |
+| `tests/specs/tlc/PostLiveStats` | answers | LivenessViolated; exit 13; 3/2/2 same |
+| `tests/specs/tlc/PostMode` | answers | Pass; exit 0; 2/1/1 same |
+| `tests/specs/tlc/PostNamed` | answers | Pass; exit 10; 2/2/2 same |
+| `tests/specs/tlc/PostNamedHelper` | answers | Pass; exit 0; 3/3/3 same |
+| `tests/specs/tlc/PostNamedRead` | answers | Pass; exit 0; 2/1/1 same |
+| `tests/specs/tlc/PostSimFields` | answers | Pass; exit 10; 4/4/4 same |
+| `specs/regress/RuntimeRegisterNegative` | not eligible | the program refuses it. Belongs to another branch |
+| `tests/specs/tlc/SimWalkStats` | answers | Deadlock; exit 11; 3/3/2 same; trace of 2 same |
+| `tests/specs/tlc/SimWorkerActual` | answers | Pass; exit 10; 2/1/1 same |
+| `tests/specs/TraceLogMatched` | answers | Pass; exit 0; 6/5/5 same |
+| `tests/specs/TraceLogUnmatched` | answers | Pass; exit 10; 4/3/3 same |
+| `tests/specs/tier0/GrowingDomains` | answers | Pass; exit 0; 58/28/4 same |
+| `tests/specs/PrunedSeqMaps` | **stops** | trap "a sequence of values of varying shape" at the first `Append`; TLC exit 12 3/2/2. The CPU `jit` answers as TLC does |
+
+**Why the 11 stop.** `MixedKinds` and `Unsupported` are arms the compiler could not give a register form on a GPU, so it put a trap there. The run reaches
+that arm, so these are not the other thread's cause (a trap of an arm that is not taken). `gpu-report` still says yes for them, because it only asks whether the package compiles.
+
+## The 13 points of the review
+| Point | State |
 | --- | --- |
-| `FpMode`, `ModeSim` | `TLCGet("config").mode` in `Init` has no compiled form. The CPU `jit` refuses it too |
-| `JavaEffects` | `TLCSet("exit", FALSE)` in `Next` counts as a register write. Same on `jit` |
-| `RuntimeRegisterNegative` | `TLCSet(-1, 0)` must be TLC's error in `Next`. Same on `jit` |
-| `CdotConstraintLevel` | a level read inside an action composition. Same on `jit` |
-| `AliasCfgValued` | the finalizers read the seen states, which the GPU does not return. v0.4.0 stopped there without counts |
-| `ReadReg` | a name inside `tests/tlc.rs`, or not in the repository. Not found as a config |
+| 1. One owner for what a pair of kinds gives | partly. `compare` in `order.rs` is the only rule the compiled code asks (`4a8edf65`, `3007fc7a`). The pairs of a split are in work |
+| 2. Typed model values | open. They have a sort of their own in the work in progress. Tests not written |
+| 3. No value in two sorts | open. Written for the sorts, tests not run |
+| 4. `Sort::Symbol` and its GPU test | open. The GPU test is gone in the work in progress |
+| 5. The split is the only way to a payload; a dead side never counts | open. In work, fixture not written |
+| 6. No config of the brief among accepted stops | open. 168 minus the 33 above |
+| 7. VIEW of a function of varying domain; the hash has the kind | open. v0.4.0's answer not checked yet |
+| 8. SYMMETRY | open. Maps stay whole under SYMMETRY |
+| 9. Limit on register width | open. A limit exists in the work in progress. Not measured |
+| 10. Registers decided from the package | done, `c2078581` |
+| 11. Every eligible config run against TLC | done for this tip, above. Repeated for each later part |
+| 12. Who owns what | followed. The rows left for other branches are named once the split is in |
+| 13. Fuzz templates and `soundness_audit` | open |
 
-`CcBad`, `CcOk`, `F17`, `F18`, `X17nosub`, `X18eq`, `X18nosub`, `X18small` of the second list are not in this repository or in
-`tlaplus/Examples` under those names. I need their files to check them. Of the other 17, 2 are eligible at this tip.
-
-## In work, not in this tip
-Values of several kinds in one place (a number or a model value, records beside a model value, and so on) get a register form of their own,
-an index and one payload for each kind. It compiles. A first sweep with it gave 51 eligible configs of the 168 before its bounds are kept.
-Most of the remaining 124 configs wait for it, the 17 interned ones of the new list too.
+## Interned list
+Read from `origin/simplify/local-reasoning` with `git show`: `CcBad`, `CcOk`, `F17`, `F18`, `X17nosub`, `X18eq`, `X18nosub`, `X18small`, `ReadReg`. They are in the next sweep.
 
 ## Checks on this tip
 | Check | Result |
 | --- | --- |
-| All 43 test binaries of `warpspec-gen` | pass, except `pipeline_init::bitmask_filter_and_subset_folding_preserve_semantics_and_faults`, which fails at the base commit too. `perf_builtins` ran past 550 s beside other jobs and has no result |
+| `warpspec-gen`, all 43 test binaries (run on `c2078581`) | pass, except `pipeline_init::bitmask_filter_and_subset_folding_preserve_semantics_and_faults`, which fails at the base commit too. `perf_builtins` ran past 550 s and has no result |
+| `warpspec-value`, `-interp`, `-intern`, `-lir`, 54 binaries (run on `c2078581`) | pass, except `lazy_union` (fails at the base commit too) and `rust_emit::emitted_rust_host_arena_visitor_and_features`. That one broke with the `jit-comparisons` merge, whose `eq` takes one more operand. The test is brought up to date in `0fb9e91d`. `cuda_host` and `diff_fuzz` passed 500 s beside other jobs and then passed alone |
+| `warpspec-ptx` | its one large binary passed 500 s and runs again alone. No result yet |
+| Clippy, workspace, all targets, Rust 1.101 | no finding in code of this branch. **14 findings in code from `cloud/jit-comparisons`** stop it under `-D warnings` (`operation.rs`, `ops.rs`, `entries.rs`, `sets.rs`, `members.rs`, `injective.rs`, `access.rs`, `action.rs`). The two in `warpspec-value` are fixed on that branch's tip. I did not check the others there, and did not touch them |
 | Root tests `gpu_report`, `pruned_init`, `alias`, and those of `check` about registers, GPU, interned values, POSTCONDITION and finalizers | pass |
-| `cargo fmt --check`, `check-arch`, `check-internal-ids` | pass |
-| Not run | `warpspec-value`, `-interp`, `-intern`, `-lir`, `-ptx` suites on the merge, clippy on the merge, the other root suites, `soundness_audit`, NVRTC and Metal sweeps, CPU timing |
+| `cargo fmt --check`, `check-arch`, `check-internal-ids` (on `c2078581`) | pass |
+| Not run | clippy for `xtask`, the other root suites, `soundness_audit`, CPU timing |
 
 Three test expectations changed with the merge, because TLC's answer is now given or the reason for a stop changed: `SymOtherType`
 (TLC's 3/13/2, was declined), `InternActionBadDom` (TLC's exit 75, was a stop), `ProductSymmetry` (answered on the GPU, was declined).
@@ -55,6 +153,7 @@ Three test expectations changed with the merge, because TLC's answer is now give
 ## Other notes
 - No GPU is in this machine. Nothing here ran on one.
 - `/arms.py` in this container is a stray file of mine. Removing it was refused, so it stays.
+
 
 # Earlier notes
 
