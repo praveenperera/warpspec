@@ -841,11 +841,12 @@ Next == x < 3 /\ x' = x + 1 + Down(x - 2)",
     let interval = write_model(
         dir.path(),
         "Interval",
-        r"EXTENDS Integers, FiniteSets
+        // the layout holds `y` whole, and no fact bounds its length
+        r"EXTENDS Integers, Sequences
 VARIABLES x, y
-Init == x = 0 /\ y = 1
-Next == x < 14 /\ x' = x + 1 /\ y' = (y * 7) % 100003
-Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
+Init == x = 0 /\ y = 0
+Next == x < 14 /\ x' = x + 1 /\ y' = (IF x = 0 THEN <<>> ELSE Append(y, x))
+Inv == x < 10 \/ (1 .. Len(y) * 30) \cup {0} # {}",
         &format!("{cfg}INVARIANT Inv\n"),
     );
     let mixed = [
@@ -868,7 +869,7 @@ Inv == x < 10 \/ Cardinality(1 .. y) >= 0",
             interval,
             TrapReason::IntervalRoom,
             "invariant",
-            21,
+            36,
             1,
             (15, 15, 15),
         ),
