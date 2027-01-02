@@ -39,6 +39,7 @@ is published, and `src/cache.rs` holds compiled code between checks.
 | Which cold pass a later check may replay | `Candidate` in `src/dispatch/warm/keep.rs` |
 | Where the trace walks of a run come from | `TraceWalks` in `src/dispatch.rs` |
 | Which entry may be seen, published or removed | `src/cache/lease.rs` |
+| Whether warpspec wrote a file or directory in the cache | `src/cache/entry.rs` |
 | What a stopped report may carry | `StopCause` in `src/report/stop.rs` |
 | What a compiled search used | `SearchEvidence` in `src/report.rs`, held by its answer |
 | Which fields a report has | `Kind` in `src/report/draft.rs` |
