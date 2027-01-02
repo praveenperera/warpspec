@@ -264,6 +264,12 @@ impl<'p> Machine<'p> {
                     return Err(Fault::eval(reason));
                 }
                 let k = self.function_key(args, env, cx)?;
+                // evaluating the key can give `fv` a source
+                let source = match source {
+                    ValueSource::Built(_) => source,
+                    _ if self.adopted(&fv) => ValueSource::Unknown,
+                    _ => source,
+                };
                 if let Value::LazyFun(id) = fv {
                     return self
                         .lazy_fun_apply(id, &k, cx.control)

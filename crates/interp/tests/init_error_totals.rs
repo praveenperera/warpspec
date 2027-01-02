@@ -368,6 +368,8 @@ fn a_value_a_union_returns_holds_a_source() {
     moves("shared", PAIRS, r"({} \cup x) = x /\ x[9] = 1");
     let named = r"LET f == [i \in {5, 6} |-> x] IN ({} \cup f) = f /\ f[9] = 1";
     moves("shared by a LET", "1..3", named);
+    let late = r"[x EXCEPT ![(x \cup {})] = 1] = x";
+    moves("given by the key of an update", "1..3", late);
     let on_d = r"{[i \in D |-> k] : k \in 1..3}";
     moves("a shared domain", on_d, r#"DOMAIN x = {5, 6} /\ "a" \in D"#);
     stays("a domain", on_d, r#""a" \in DOMAIN x"#, (1, 3));

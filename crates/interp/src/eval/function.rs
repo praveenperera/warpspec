@@ -290,9 +290,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         let mut v = self.eval(f, env, cx)?;
-        // an update makes a new value, which holds no source
-        let mut own = self.own_source(f, &v, env, cx);
-        for (path, x) in ups {
+        for (i, (path, x)) in ups.iter().enumerate() {
             let keys = path
                 .iter()
                 .map(|el| match el {
@@ -313,9 +311,13 @@ impl<'p> Machine<'p> {
             // TLC applies the update through the function it changes, `takeExcept`
             v = self.except(&v, &keys, x, env, cx).inspect_err(|fault| {
                 let key_source = |key: &Value| self.key_source(f, key, env, cx);
+                // evaluating a key can give `v` a source, and an update makes a new value
+                let own = match i {
+                    0 => self.own_source(f, &v, env, cx),
+                    _ => self.source_of(&v),
+                };
                 self.raised_by_update((&v, &keys), own, key_source, fault)
             })?;
-            own = self.source_of(&v);
         }
         Ok(v)
     }

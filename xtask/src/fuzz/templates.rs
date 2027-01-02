@@ -1765,6 +1765,13 @@ fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
         ("part_lookup", "x[0][7] = 0".to_string()),
         ("part_missing", "x[7] = 0".to_string()),
         ("part_update", r#"[x EXCEPT ![0]["a"] = 1] = x"#.to_string()),
+        // `\cup` returns the function itself, with a source
+        ("part_returned", format!(r"({{}} \cup x) = [i \in {{0}} |-> {wrong}]")),
+        // TLC sorts no keys of a function an unbuilt one holds
+        (
+            "part_held",
+            r"LET h[i \in {1, 2}] == IF i = 1 THEN [j \in {[a |-> 0], <<1, 2>>} |-> x] ELSE h[1] IN h # <<>>".to_string(),
+        ),
     ];
     let (operation, test) = rng.pick(&operations);
     let (written, set) = match rng.chance(1, 2) {
@@ -6855,6 +6862,8 @@ mod tests {
                     "part_lookup",
                     "part_missing",
                     "part_update",
+                    "part_returned",
+                    "part_held",
                     "named_states",
                     "states_in_place",
                     "eval_init",
