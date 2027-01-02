@@ -159,7 +159,10 @@ fn a_check_sweeps_old_entries_after_a_week() {
     }
     let status = cache.ok(&["status"]);
     assert_eq!(status["legacy_expired_bytes"], 0, "{status}");
-    assert_eq!(cache.removed(&["clean", "--old"]), [fresh.clone()]);
+    assert_eq!(
+        cache.removed(&["clean", "--old"]),
+        std::slice::from_ref(fresh)
+    );
     let status = cache.ok(&["status"]);
     assert_eq!(status["legacy_fresh_until"], serde_json::Value::Null);
 }

@@ -392,3 +392,23 @@ fn prune_refuses_ages_and_sizes_it_cannot_read() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(model.exists());
 }
+
+/// What killed writers staged goes from `prune` at any limit, and entries that fit it stay
+#[test]
+fn prune_below_its_limit_still_removes_staged_files() {
+    for limit in [["--max-bytes", "10G"], ["--max-age", "3650"]] {
+        let cache = Cache::new();
+        let key = "b".repeat(64);
+        let kept: Vec<_> = cache.fill_layout().into_iter().map(|(_, p)| p).collect();
+        let mut staged = vec![
+            cache.put(&format!("v1/code/{key}.wscode.partial-1-0"), "WS"),
+            cache.put(&format!("v1/meta/{key}.wsmeta.partial-1-0"), ""),
+            cache.put(&format!("v1/ptx/{key}.ptx.partial-1-0"), ptx()),
+        ];
+        staged.sort();
+        let foreign = cache.put(&format!("v1/ptx/{key}.cubin.partial-1-0"), "my notes");
+        assert_eq!(cache.removed(&[&["prune"][..], &limit].concat()), staged);
+        assert!(foreign.exists());
+        assert_eq!(exist(&kept), vec![true; kept.len()]);
+    }
+}

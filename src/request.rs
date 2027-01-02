@@ -846,6 +846,31 @@ pub(crate) struct Features {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sizes_and_limits_parse() {
+        for (text, bytes) in [
+            ("0", 0),
+            ("1500", 1500),
+            ("2K", 2048),
+            ("1_024K", 1 << 20),
+            ("3MiB", 3 << 20),
+            ("128M", 128 << 20),
+            ("1g", 1 << 30),
+            ("2GiB", 2 << 30),
+        ] {
+            assert_eq!(parse_bytes(text), Ok(bytes), "{text}");
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Bytes(bytes)), "{text}");
+        }
+        for text in ["unlimited", "UNLIMITED"] {
+            assert_eq!(parse_limit(text), Ok(CacheLimit::Unlimited));
+            assert!(parse_bytes(text).is_err());
+        }
+        for text in ["", "-1", "5Q", "lots", "99999999999T"] {
+            assert!(parse_bytes(text).is_err(), "{text}");
+            assert!(parse_limit(text).is_err(), "{text}");
+        }
+    }
+
     fn try_request(args: &[&str], vars: &[(&str, OsString)]) -> Result<Request, UsageError> {
         let cli = Cli::try_parse_from(
             ["warpspec", "check", "Ring.tla"]

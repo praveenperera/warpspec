@@ -281,3 +281,40 @@ fn symlinks_are_never_followed_or_removed() {
     assert_eq!(status["managed_bytes"], 0, "{status}");
     survive_every_cleanup(&cache, &links);
 }
+
+/// A module a check loads from inside the cache, beside what an old release built there, is the
+/// module it checks: without it the next one on the path would turn the violation into a pass
+#[test]
+fn a_module_in_an_old_build_directory_is_the_one_a_check_loads() {
+    for old in ["v1/target", "target"] {
+        let cache = Cache::new();
+        cache.put(&format!("{old}/CACHEDIR.TAG"), "x");
+        cache.put(&format!("{old}/release/tla-gpu-host"), "x");
+        let limits = |bound| format!("---- MODULE Limits ----\nBound == {bound}\n====\n");
+        let inside = cache.put(&format!("{old}/release/Limits.tla"), limits(1));
+        let fallback = cache.outside("fallback");
+        fs::create_dir(&fallback).unwrap();
+        fs::write(fallback.join("Limits.tla"), limits(4)).unwrap();
+        let spec = cache.outside("Mixed.tla");
+        let text = "---- MODULE Mixed ----\nEXTENDS Naturals, Limits\nVARIABLE x\n\
+                    Init == x = 0\nNext == x' = (x + 1) % 4\nInv == x < Bound\n====\n";
+        fs::write(&spec, text).unwrap();
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        fs::write(spec.with_extension("cfg"), cfg).unwrap();
+        for max in ["128M", "1", "0"] {
+            let (code, report) = report(
+                cache
+                    .command(&["check", "--cpu", "--json", "--cache-max", max])
+                    .arg(&spec)
+                    .arg("--lib")
+                    .arg(inside.parent().unwrap())
+                    .arg("--lib")
+                    .arg(&fallback),
+            );
+            assert_eq!(code, Some(12), "{max}: {report}");
+            assert_eq!(report["violation"]["property"], "Inv", "{report}");
+            assert_eq!(report["trace"].as_array().unwrap().len(), 2, "{report}");
+            assert!(inside.exists(), "{max}");
+        }
+    }
+}
