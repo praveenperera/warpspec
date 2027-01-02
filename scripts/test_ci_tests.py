@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -54,6 +56,48 @@ class Annotations(unittest.TestCase):
             self.assertTrue(self.unguarded(source), source)
             self.assertFalse(self.unguarded(f"{self.IMPORT}\n{source}"), source)
         self.assertFalse(self.unguarded("def run(check): ...\n"))
+
+
+class WorkflowCommands(unittest.TestCase):
+    """Each ci_tests.py command of a workflow is one the script accepts"""
+
+    HANDLERS = ("validate", "audit_matrix", "run_fixed", "audit", "matrix", "audit_summary",
+                "emit_pr_plan", "quick_pr", "kani_matrix", "build_linux_bins", "run")
+
+    def commands(self):
+        for path in sorted((ci.ROOT / ".github/workflows").glob("*.yml")):
+            for line in path.read_text().splitlines():
+                if found := re.match(r"(?:- )?(?:run: )?(?:out=\$\()?python3 scripts/ci_tests\.py ([^|>]+)",
+                                     line.strip()):
+                    yield path.name, found[1].strip().removesuffix(")")
+
+    def test_every_command_of_a_workflow_has_a_handler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "modules").write_text("alias\n")
+            values = {"RUNNER_TEMP": tmp, "PART": "cli", "SHARD": "1/2"}
+            seen = set()
+            for workflow, command in self.commands():
+                argv = shlex.split(re.sub(r"\$(\w+)", lambda name: values.get(name[1], name[1]), command))
+                with contextlib.ExitStack() as stack, redirect_stderr(io.StringIO()) as err:
+                    handlers = [stack.enter_context(patch.object(ci, name)) for name in self.HANDLERS]
+                    try:
+                        ci.dispatch(argv)
+                    except SystemExit:
+                        self.fail(f"{workflow}: {command}: {err.getvalue()}")
+                self.assertEqual(sum(handler.call_count for handler in handlers), 1, command)
+                seen.add(argv[0])
+        self.assertLessEqual({"validate", "pr-plan", "run", "affected-audit", "audit-summary",
+                              "kani-matrix", "build-linux-bins", "quick-pr", "matrix"}, seen)
+
+    def test_a_full_batch_is_planned_with_and_without_the_audit(self):
+        for extra, audits in (([], 0), (["--include-soundness"], ci.ALL_SHARDED["soundness_audit"])):
+            with redirect_stdout(io.StringIO()) as out:
+                ci.main(["pr-plan", "--full", *extra])
+            plan = dict(line.split("=", 1) for line in out.getvalue().splitlines())
+            self.assertEqual(plan["scope"], "full")
+            jobs = [job["part"] for job in json.loads(plan["matrix"])["include"]]
+            self.assertEqual(jobs.count("soundness_audit"), audits)
+            self.assertIn("crates-gen", jobs)
 
 
 class FastLocal(unittest.TestCase):

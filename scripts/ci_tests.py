@@ -1779,7 +1779,8 @@ def dispatch(argv: list[str]) -> None:
     if "--" in argv:
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
-    full = args[-1:] == ["--full"]
+    # a plan's --full asks for every job, not for audits above the local limit
+    full = args[-1:] == ["--full"] and args[0] != "pr-plan"
     if full:
         if args[0] not in AUDIT_COMMANDS and args[:2] != ["run", "soundness_audit"]:
             fail("--full applies only to audit runs")
