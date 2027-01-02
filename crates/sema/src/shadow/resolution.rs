@@ -171,10 +171,12 @@ impl ModuleResolutions {
     }
 }
 
-/// Whether some module's catalog entry has this name. A skipped proof module's definition of
-/// it would leave its uses to be read as that entry's operator
-fn is_native_op(op: &str) -> bool {
-    crate::overrides::JavaOverride::is_catalog_name(op)
+/// Whether the engines natively compute a catalog entry of this name. A skipped proof
+/// module's definition of it would leave its uses to be read as that entry's operator
+pub(super) fn is_native_op(op: &str) -> bool {
+    crate::overrides::JavaOverride::ALL
+        .iter()
+        .any(|id| id.operator().name == op && id.computed_natively())
 }
 
 /// The loaded files, judged by what TLC's Java classes bind in them

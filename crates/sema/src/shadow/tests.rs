@@ -57,7 +57,7 @@ fn modified_proof_module_with_assume_or_shadow_is_refused() {
 fn proof_module_symbols_and_identifiers_are_refused_apart() {
     let why = |def: &str| {
         let file = checked_file("TLAPS", &format!("---- MODULE TLAPS ----\n{def}\n====\n"));
-        match Loaded::of(&file, crate::overrides::JavaOverride::is_catalog_name) {
+        match Loaded::of(&file, resolution::is_native_op) {
             Loaded::Ignored(ignored) => ignored.why,
             _ => panic!("{def} is refused"),
         }

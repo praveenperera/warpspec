@@ -663,10 +663,14 @@ impl JavaOverride {
         }
     }
 
-    /// Whether some module's catalog entry has this identifier as its name, for a definition
-    /// whose uses would be read by spelling alone
-    pub fn is_catalog_name(name: &str) -> bool {
-        canonical_name(name).is_none() && Self::ALL.iter().any(|id| id.operator().name == name)
+    /// Whether the engines compute this entry natively, so that a skipped definition of the
+    /// same identifier would leave its uses to be read as this entry's operator
+    pub fn computed_natively(self) -> bool {
+        canonical_name(self.operator().name).is_none()
+            && (self.standard()
+                || self == Self::Range
+                || crate::hir::JavaNative::implements(self)
+                || crate::resolve::is_java_override(self))
     }
 
     /// Whether this declaration belongs to a standard module with a Java class

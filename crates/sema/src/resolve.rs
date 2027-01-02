@@ -14,6 +14,7 @@ mod reads;
 mod references;
 
 pub use fresh::{DefScope, FreshScopes, Scope};
+pub(crate) use java::is_java_override;
 pub use java::java_def_body;
 pub use reads::{read_once, written_operands};
 pub use references::{

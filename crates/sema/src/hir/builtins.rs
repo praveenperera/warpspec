@@ -272,6 +272,11 @@ macro_rules! implemented {
             $op,)*
         }
         impl JavaNative {
+    /// Whether a native operation computes the catalog entry `id`
+    pub(crate) fn implements(id: JavaOverride) -> bool {
+        Self::implementation(id).is_some()
+    }
+
             /// The catalog entry this operation computes
             pub fn id(self) -> JavaOverride {
                 match self {
