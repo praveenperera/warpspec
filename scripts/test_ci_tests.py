@@ -393,6 +393,67 @@ class Preflight(unittest.TestCase):
                 self.assertIn("case.rs", err.getvalue())
 
 
+class WorkflowTestNames(unittest.TestCase):
+    """A planted crate, and commands that do and do not name its tests"""
+
+    SOURCES = {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+        "crates/one/Cargo.toml": '[package]\nname = "one"\n',
+        "crates/one/src/lib.rs": "#[cfg(test)]\nmod tests;\n",
+        "crates/one/src/tests.rs": "#[test]\nfn kept() {}\n\n// fn gone()\nfn helper() {}\n",
+        "crates/one/tests/outer.rs": "#[test]\nfn outside() {}\n",
+    }
+
+    def wrong(self, command: str) -> str | None:
+        """What `validate` says of a workflow that runs `command`, or None when it passes"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in self.SOURCES.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            try:
+                with redirect_stderr(io.StringIO()) as err:
+                    ci.validate_test_names(root, {"planted.yml": f"      - run: |\n          {command}\n"})
+            except SystemExit:
+                return err.getvalue()
+        return None
+
+    def test_a_command_that_names_a_test_that_exists_passes(self):
+        for command in [
+            "cargo miri test -p one --lib -- tests::ke",
+            "cargo miri test --locked --manifest-path crates/one/Cargo.toml --lib -- --exact tests::kept",
+            "MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p one -- --test-threads 1 outside # why",
+            "cargo miri test -p one --test outer",
+            "cargo miri test -p one --lib -- \\\n            --skip tests::kept",
+            "cargo test -p one --test outer -- --exact outside",
+            # a plain run's filter is not checked
+            "cargo test -p one -- metal",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(self.wrong(command))
+
+    def test_a_command_that_names_no_test_fails(self):
+        for command, name in [
+            ("cargo miri test -p one --lib -- tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- tests::kept tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- --exact tests::ke", "tests::ke"),
+            ("cargo miri test -p one --lib -- --exact tests::helper", "tests::helper"),
+            ("cargo miri test -p one --lib -- outside", "outside"),
+            ("cargo miri test -p one --lib -- --skip tests::gone", "tests::gone"),
+            ("cargo miri test -p one --lib -- \\\n            tests::gone", "tests::gone"),
+            ("cargo miri test -p one --test missing", "missing.rs"),
+            ("cargo miri test -p two --lib -- tests::kept", "two"),
+            ("cargo test -p one --lib -- --exact $NAME", "$NAME"),
+            ("cargo test -p one --lib -- --exact", "no name"),
+            ("cargo test --workspace -- --exact tests::kept", "more than one package"),
+        ]:
+            with self.subTest(command=command):
+                message = self.wrong(command)
+                self.assertIsNotNone(message)
+                self.assertIn("planted.yml", message)
+                self.assertIn(name, message)
+
+
 class KaniPlan(unittest.TestCase):
     def test_a_first_harness_gets_a_job_and_a_mention_does_not(self):
         with tempfile.TemporaryDirectory() as tmp:

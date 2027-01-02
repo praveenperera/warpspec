@@ -26,7 +26,8 @@ fails the job, and refuses libtest arguments that could change which tests run (
 to SHARDED, RELEASE_ONLY_SHARDED, CLI_JOBS, or GPU_ONLY_SUITES. The GPU queue runs the
 prebuilt GPU suites separately (`cargo test --locked --test <suite> -- --ignored --test-threads=1`).
 
-  ci_tests.py validate                      checks CI wiring, timings and audit skip policy
+  ci_tests.py validate                      checks CI wiring, timings, audit skip policy
+                                            and the tests workflows name
   ci_tests.py fast-local [--base REF] [--paths PATH ...] [--dry-run] [--force]
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
   ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
@@ -64,6 +65,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
+
+import workflow_tests
 
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
@@ -253,6 +256,12 @@ def validate_audit(root: Path) -> None:
                 fail(f"{path}:{line}: remove #[ignore] from {suite}")
 
 
+def validate_test_names(root: Path, workflows: dict[str, str]) -> None:
+    """A workflow may name only tests that exist, as a filter that matches nothing passes"""
+    if wrong := workflow_tests.check(root, workflows):
+        fail("\n".join(wrong))
+
+
 def kani_crates(root: Path) -> list[str]:
     """The directories under crates/ with a Kani harness, each of which kani.yml must cover"""
     harness = re.compile(r"^\s*#\[kani::proof", re.M)
@@ -288,6 +297,8 @@ def validate():
     validate_audit(ROOT / "tests")
     validate_workflow((ROOT / ".github/workflows/ci.yml").read_text())
     validate_kani(kani_crates(ROOT), (ROOT / ".github/workflows/kani.yml").read_text())
+    validate_test_names(ROOT, {path.name: path.read_text()
+                               for path in sorted((ROOT / ".github/workflows").glob("*.yml"))})
 
 
 def cli_suites():
