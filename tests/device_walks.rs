@@ -38,8 +38,8 @@ use warpspec_gpu::SearchError;
 use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, WALK_DONE, WALK_FAILED};
 use warpspec_gpu::sim::{Failed, SimOptions, SimOutcome, Totals, Walk, Walker};
 use warpspec_interp::{
-    Limits, Options, RunConfig, SimOptions as WalkOptions, StartupOutcome, Stop, Verdict, WalkKind,
-    WalkPlan, startup_walk,
+    InitCount, Limits, Options, RunConfig, SimOptions as WalkOptions, StartupOutcome, Stop,
+    Verdict, WalkKind, WalkPlan, startup_walk,
 };
 use warpspec_lir::Dialect;
 use warpspec_lir::traced::{Event, Outcome, TraceWalk};
@@ -230,10 +230,18 @@ fn with_case(
             cpu: &cpu,
         });
         let Some(claim) = claim else { return Ok(None) };
-        let init_generated = package.lir().unwrap().meta.init_generated;
+        let (generated, distinct) = package.lir().unwrap().meta.init_counts();
         Ok(Some(
             ready
-                .accept_walk(&bound, &package, init_generated, claim)
+                .accept_walk(
+                    &bound,
+                    &package,
+                    InitCount {
+                        generated,
+                        distinct,
+                    },
+                    claim,
+                )
                 .map(|done| {
                     let stats = done.simulation.expect("walks").stats;
                     (done.report.verdict, stats.states_generated)
