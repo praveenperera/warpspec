@@ -18,6 +18,7 @@ mod variables;
 use std::cell::Cell;
 
 use frozen::ConstProps;
+pub(super) use frozen::is_closed_const_expr;
 use scope::{Holders, Slots};
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;

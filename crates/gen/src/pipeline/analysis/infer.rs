@@ -76,6 +76,8 @@ pub(super) struct Infer<'a, 'c> {
     env_ids: HashMap<(EnvId, BinderSite, Vec<SlotKey>), EnvId>,
     memo: HashMap<(ExprId, Cx), ShapeId>,
     acted: HashMap<(ExprId, Cx), Option<ShapeId>>,
+    /// Sets closed over constants with more members than a round reads one at a time
+    closed: HashMap<ExprId, ShapeId>,
     /// The keys of `memo` in the order they were added, so a round of a recursion can be undone
     log: Vec<(ExprId, Cx)>,
     /// Bodies being read, each with the result its recursive uses are given
@@ -110,6 +112,7 @@ pub(super) fn infer<'a>(
         env_ids: HashMap::new(),
         memo: HashMap::new(),
         acted: HashMap::new(),
+        closed: HashMap::new(),
         log: Vec::new(),
         active: HashMap::new(),
         univ: Vec::new(),

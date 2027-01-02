@@ -2196,7 +2196,7 @@ fn misguess_context_operator_parity() {
         ("QuantCommaExists_LenValid", [DL, AM, AM, AU]),
         ("QuantCommaExists_SetCupCapDiff", [DL, AM, AM, AU]),
         ("ViewMerge_AndShortCircuit", [DL, AM, DF, AM]),
-        ("ViewMerge_ArithValid", [DL, DF, DF, AM]),
+        ("ViewMerge_ArithValid", [DL, SM, DF, AM]),
         ("ViewMerge_DivByZero", [DL, AM, AM, AU]),
         ("ViewMerge_FnApplyOutOfDomain", [DL, AM, AM, AM]),
         ("ViewMerge_HeadEmpty", [DL, AM, AM, AM]),

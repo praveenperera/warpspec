@@ -399,6 +399,7 @@ mod tests {
             }],
             env_ids: HashMap::new(),
             memo: HashMap::new(),
+            closed: HashMap::new(),
             acted: HashMap::new(),
             log: Vec::new(),
             active: HashMap::new(),

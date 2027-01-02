@@ -144,7 +144,11 @@ fn lazy_state_walk(input: &CompilerInput<'_>, e: &Expr, seen: &mut HashSet<OpId>
 }
 
 /// Whether `e` reads no state variable and no free local slot outside its own binders
-fn is_closed_const_expr(input: &CompilerInput<'_>, e: &Expr, local_depth: u32) -> bool {
+pub(in crate::pipeline::analysis) fn is_closed_const_expr(
+    input: &CompilerInput<'_>,
+    e: &Expr,
+    local_depth: u32,
+) -> bool {
     let mut seen = HashSet::new();
     closed_walk(input, e, local_depth, &mut seen)
 }

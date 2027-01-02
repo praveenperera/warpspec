@@ -6,14 +6,15 @@ use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, PathE
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::callgraph::kept;
+use super::super::forms::is_closed_const_expr;
 use super::super::shape::{MAX_SET_BITS, Shape, ShapeId, Shapes, Span};
 use super::super::{BagCall, BagQuery, BagScan, FoldMethod};
 use super::frames::{BinderSite, Callee, Scoped, Slot};
 use super::rounds::{EXACT_ROUNDS, STEP_ROUNDS};
-use super::{Cx, EnvId, Infer, ROOT};
+use super::{Cx, EnvId, Infer, ROOT, strip_label};
 
-/// Members of a known set a body is run for one at a time
-const EACH_MEMBER: usize = 256;
+/// Members of a known set a body is run for one at a time, in every round
+pub(super) const EACH_MEMBER: usize = 256;
 
 impl<'a> Infer<'a, '_> {
     pub(super) fn eval(&mut self, e: &'a Expr, cx: Cx) -> ShapeId {
@@ -164,15 +165,21 @@ impl<'a> Infer<'a, '_> {
                 let xs: Vec<ShapeId> = xs.iter().map(|x| self.eval(x, cx)).collect();
                 self.enumeration(xs)
             }
-            ExprKind::SetFilter(b, p) => self.filter(b, p, cx, e.id()),
+            ExprKind::SetFilter(b, p) => self.filter(b, p, cx, e),
             ExprKind::SetMap(body, binds) => {
-                match self.contexts(binds, cx, |i| BinderSite::SetMap(e.id(), i)) {
+                if let Some(known) = self.closed.get(&e.id()) {
+                    return *known;
+                }
+                let (most, closed) = self.members_read(e, binds, cx);
+                let envs = self.contexts(binds, cx, most, |i| BinderSite::SetMap(e.id(), i));
+                match envs {
                     Some(envs) => {
                         let xs = envs
                             .into_iter()
                             .map(|env| self.eval(body, Cx { env, ..cx }))
                             .collect();
-                        self.enumeration(xs)
+                        let set = self.enumeration(xs);
+                        self.keep_closed(closed, set)
                     }
                     None => {
                         let env = self.bind(binds, cx, |i| BinderSite::SetMap(e.id(), i));
@@ -228,7 +235,7 @@ impl<'a> Infer<'a, '_> {
             }
             ExprKind::Product(xs) => {
                 let sets: Vec<_> = xs.iter().map(|x| self.eval(x, cx)).collect();
-                if let Some(product) = self.known_product(&sets) {
+                if let Some(product) = self.known_product(&sets, |row| self.s.tree.seq(row)) {
                     return self.s.value(product);
                 }
                 let parts = sets.into_iter().map(|set| self.s.elem(set)).collect();
@@ -246,7 +253,13 @@ impl<'a> Infer<'a, '_> {
         }
     }
 
-    fn known_product(&self, sets: &[ShapeId]) -> Option<CanonValue> {
+    /// The product of known sets with each row made a `member`, where it has no more of them than
+    /// a set or a function's domain may list
+    fn known_product<E>(
+        &self,
+        sets: &[ShapeId],
+        member: impl Fn(Vec<CanonValue>) -> Result<CanonValue, E>,
+    ) -> Option<CanonValue> {
         let factors = sets
             .iter()
             .map(|&set| match self.s.known(set)?.node() {
@@ -256,14 +269,11 @@ impl<'a> Infer<'a, '_> {
             .collect::<Option<Vec<_>>>()?;
         let rows = warpspec_value::canon::ops::product_rows(
             factors,
-            EACH_MEMBER,
+            MAX_SET_BITS,
             "constant product in layout inference",
         )
         .ok()?;
-        let members = rows
-            .map(|row| self.s.tree.seq(row))
-            .collect::<Result<_, _>>()
-            .ok()?;
+        let members = rows.map(member).collect::<Result<_, _>>().ok()?;
         self.s.tree.set(members).ok()
     }
 
@@ -283,9 +293,19 @@ impl<'a> Infer<'a, '_> {
     }
 
     pub(super) fn record(&mut self, fields: Vec<(warpspec_sema::hir::Name, ShapeId)>) -> ShapeId {
+        let names = &self.input.program.names;
+        let known = fields.iter().map(|(n, s)| {
+            let name = self.s.tree.names().get(names.text(*n))?;
+            Some((name, self.s.known(*s)?.clone()))
+        });
+        if let Some(known) = known.collect::<Option<Vec<_>>>()
+            && let Ok(v) = self.s.tree.record(known)
+        {
+            return self.s.value(v);
+        }
         let row = fields
             .into_iter()
-            .map(|(n, s)| (Rc::from(self.input.program.names.text(n)), s))
+            .map(|(n, s)| (Rc::from(names.text(n)), s))
             .collect();
         self.s.record(row)
     }
@@ -355,11 +375,13 @@ impl<'a> Infer<'a, '_> {
         self.maybe(known.then_some(and))
     }
 
-    /// The frames of each context of `binds`, where every domain is known and small
+    /// The frames of each context of `binds`, where every domain is known and they are no more
+    /// than `most`
     pub(super) fn contexts(
         &mut self,
         binds: &'a [Bind],
         cx: Cx,
+        most: usize,
         site: impl Fn(u32) -> BinderSite,
     ) -> Option<Vec<EnvId>> {
         let mut envs = vec![cx.env];
@@ -374,7 +396,7 @@ impl<'a> Infer<'a, '_> {
                 return None;
             };
             let xs = xs.to_vec();
-            if envs.len().saturating_mul(xs.len()) > EACH_MEMBER {
+            if envs.len().saturating_mul(xs.len()) > most {
                 return None;
             }
             let bind_site = site(u32::try_from(idx).unwrap_or(u32::MAX));
@@ -432,7 +454,8 @@ impl<'a> Infer<'a, '_> {
         cx: Cx,
         expr_id: ExprId,
     ) -> ShapeId {
-        let Some(envs) = self.contexts(binds, cx, |i| BinderSite::Quant(expr_id, i)) else {
+        let Some(envs) = self.contexts(binds, cx, EACH_MEMBER, |i| BinderSite::Quant(expr_id, i))
+        else {
             return self.s.booleans();
         };
         let mut known = true;
@@ -503,11 +526,48 @@ impl<'a> Infer<'a, '_> {
             .map_or(Shapes::BOTTOM, |(x, _)| x)
     }
 
-    pub(super) fn filter(&mut self, b: &'a Bind, p: &'a Expr, cx: Cx, expr_id: ExprId) -> ShapeId {
-        let site = BinderSite::SetFilter(expr_id);
+    /// How many members of `binds`' sets the set `e` is read from one at a time, and its key where
+    /// it is closed over constants: that one is the same in every round, so it is read once
+    fn members_read(&mut self, e: &Expr, binds: &'a [Bind], cx: Cx) -> (usize, Option<ExprId>) {
+        let contexts = binds.iter().try_fold(1usize, |n, b| {
+            let set = self.eval(&b.set, cx);
+            match self.s.known(set)?.node() {
+                Node::Set(xs) => n.checked_mul(xs.len()),
+                _ => None,
+            }
+        });
+        match contexts {
+            Some(n)
+                if n > EACH_MEMBER
+                    && n <= MAX_SET_BITS
+                    && is_closed_const_expr(self.input, e, 0) =>
+            {
+                (MAX_SET_BITS, Some(e.id()))
+            }
+            _ => (EACH_MEMBER, None),
+        }
+    }
+
+    /// Keeps the value `set` of the closed set `id` for the rounds to come
+    fn keep_closed(&mut self, id: Option<ExprId>, set: ShapeId) -> ShapeId {
+        if let Some(id) = id
+            && self.halted.is_none()
+            && self.s.known(set).is_some()
+        {
+            self.closed.insert(id, set);
+        }
+        set
+    }
+
+    pub(super) fn filter(&mut self, b: &'a Bind, p: &'a Expr, cx: Cx, e: &Expr) -> ShapeId {
+        if let Some(known) = self.closed.get(&e.id()) {
+            return *known;
+        }
+        let (most, closed) = self.members_read(e, std::slice::from_ref(b), cx);
+        let site = BinderSite::SetFilter(e.id());
         let set = self.eval(&b.set, cx);
         if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node)
-            && xs.len() <= EACH_MEMBER
+            && xs.len() <= most
         {
             let xs = xs.to_vec();
             let (mut held, mut all_sure) = (Vec::new(), true);
@@ -519,7 +579,8 @@ impl<'a> Infer<'a, '_> {
                 }
             }
             if all_sure {
-                return self.enumeration(held);
+                let set = self.enumeration(held);
+                return self.keep_closed(closed, set);
             }
             let card = u32::try_from(held.len()).ok();
             let elem = self.s.join_all(held);
@@ -545,7 +606,7 @@ impl<'a> Infer<'a, '_> {
         expr_id: ExprId,
     ) -> ShapeId {
         let site = |i| BinderSite::FuncCons(expr_id, i);
-        if let Some(envs) = self.contexts(binds, cx, site) {
+        if let Some(envs) = self.contexts(binds, cx, EACH_MEMBER, site) {
             let keys = self.keys(binds, cx);
             let vals: Vec<ShapeId> = envs
                 .into_iter()
@@ -558,10 +619,7 @@ impl<'a> Infer<'a, '_> {
         }
         let env = self.bind(binds, cx, site);
         let val = self.eval(body, Cx { env, ..cx });
-        let fixed = binds.iter().all(|b| {
-            let set = self.eval(&b.set, cx);
-            self.s.known(set).is_some()
-        });
+        let fixed = binds.iter().all(|b| self.domain(&b.set, cx).is_some());
         let keys = self.keys(binds, cx);
         if fixed && let Some(keys) = keys {
             let vals = vec![val; keys.len()];
@@ -587,11 +645,48 @@ impl<'a> Infer<'a, '_> {
 
     /// The keys of a constructor over `binds`, the first bound varying slowest as
     /// [`Self::contexts`] lists them
+    /// The members of the domain `e` where every state gives it the same ones. A record set is one
+    /// of those, though its shape says only what each field holds
+    fn domain(&mut self, e: &'a Expr, cx: Cx) -> Option<Vec<CanonValue>> {
+        let set = self.eval(e, cx);
+        if let Some(Node::Set(xs)) = self.s.known(set).map(CanonValue::node) {
+            return Some(xs.to_vec());
+        }
+        match &strip_label(e).kind {
+            ExprKind::RecordSet(fs) => {
+                let sets: Vec<_> = fs.iter().map(|(_, x)| self.eval(x, cx)).collect();
+                let tree = self.s.tree;
+                let names = (fs.iter())
+                    .map(|(n, _)| tree.names().get(self.input.program.names.text(*n)))
+                    .collect::<Option<Vec<_>>>()?;
+                let set = self.known_product(&sets, |row| {
+                    tree.record(names.iter().cloned().zip(row).collect())
+                })?;
+                match set.node() {
+                    Node::Set(xs) => Some(xs.to_vec()),
+                    _ => None,
+                }
+            }
+            ExprKind::Call(op, args)
+                if args.is_empty() && !self.input.program.ops[*op].recursive =>
+            {
+                let (body, cx) = self.enter(Callee::Global(*op), args, cx)?;
+                self.domain(body, cx)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn keys(&mut self, binds: &'a [Bind], cx: Cx) -> Option<Vec<CanonValue>> {
         let mut rows: Vec<Vec<CanonValue>> = vec![Vec::new()];
         for b in binds {
-            let set = self.eval(&b.set, cx);
-            let xs = self.members(set)?;
+            let xs = match self.domain(&b.set, cx) {
+                Some(keys) => keys,
+                None => {
+                    let set = self.eval(&b.set, cx);
+                    self.members(set)?
+                }
+            };
             if rows.len().saturating_mul(xs.len()) > MAX_SET_BITS {
                 return None;
             }

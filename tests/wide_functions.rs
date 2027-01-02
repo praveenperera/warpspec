@@ -180,3 +180,62 @@ fn a_function_answers_at_any_number_of_keys() {
         }
     }
 }
+
+/// A domain is the same fixed set however a constant expression writes it
+#[test]
+fn a_fixed_domain_is_known_in_every_form() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, keys, at) in [
+        (
+            "Product",
+            "(0..3) \\X (1..250)",
+            ["<<0, 1>>", "<<3, 250>>", "<<2, 2>>"],
+        ),
+        (
+            "Swapped",
+            "(1..250) \\X (0..3)",
+            ["<<1, 0>>", "<<250, 3>>", "<<2, 2>>"],
+        ),
+        (
+            "Mapped",
+            "{<<i % 4, i>> : i \\in 1..1000}",
+            ["<<1, 1>>", "<<0, 1000>>", "<<2, 2>>"],
+        ),
+        (
+            "Filtered",
+            "{k \\in (0..3) \\X (1..1000) : k[2] % 4 = k[1]}",
+            ["<<1, 1>>", "<<0, 1000>>", "<<2, 2>>"],
+        ),
+        (
+            "Records",
+            "[a : 0..3, b : 1..250]",
+            [
+                "[a |-> 0, b |-> 1]",
+                "[a |-> 3, b |-> 250]",
+                "[a |-> 2, b |-> 2]",
+            ],
+        ),
+        (
+            "MappedRecords",
+            "{[a |-> i % 4, b |-> i] : i \\in 1..1000}",
+            [
+                "[a |-> 1, b |-> 1]",
+                "[a |-> 0, b |-> 1000]",
+                "[a |-> 2, b |-> 2]",
+            ],
+        ),
+        ("Most", "0..4095", ["0", "4095", "64"]),
+    ] {
+        let body = format!(
+            "K == {keys}\nInit == x = [k \\in K |-> 0] /\\ n = 0\n\
+             Next == n < 4 /\\ n' = n + 1 /\\ \\E k \\in {{{}}} : x' = [x EXCEPT ![k] = @ + n]\n\
+             Inv == x[{}] + x[{}] < 20\n",
+            at.join(", "),
+            at[0],
+            at[1],
+        );
+        let spec = write(dir.path(), name, 1_000, "", &body, "");
+        answers(&spec, "jit", &[], (0, (38, 43, 5)));
+        answers(&spec, "interp", &[], (0, (38, 43, 5)));
+    }
+}

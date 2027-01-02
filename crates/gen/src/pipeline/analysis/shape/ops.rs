@@ -801,6 +801,13 @@ fn arithmetic(b: BuiltinId, xs: &[Span]) -> Span {
             },
             checked_div_floor,
         ),
+        (B::Mod, [x, y])
+            if let (Some(a), Some(b)) = (x.one(), y.one())
+                && b > 0 =>
+        {
+            let left = a.rem_euclid(b);
+            Span::new(left, left)
+        }
         (B::Mod, [_, y]) if y.hi.is_some_and(|h| h > 0) => Span {
             lo: Some(0),
             hi: y.hi.and_then(|h| h.checked_sub(1)),
