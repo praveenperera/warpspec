@@ -291,9 +291,7 @@ impl Scheduled<'_> {
             let walk = init.iter().chain(&next).chain(&view).any(observed);
             // the worker evaluates the ALIAS on its counterexample even with no POSTCONDITION;
             // without any named finalizer or printing walk, nothing observes the witness walk
-            // and coverage counts what every walk generates
-            let finalizer = opts.coverage
-                || (finalizes && (named || !command_checks.is_empty()))
+            let finalizer = (finalizes && (named || !command_checks.is_empty()))
                 || (mode != LoadMode::Finalized && opts.counterexample);
             warpspec_abi::trace_recovery::WorkerObservers::from_sources(finalizer, walk)
         };

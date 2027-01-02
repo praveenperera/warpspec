@@ -21,6 +21,18 @@ use crate::check::search::Search;
 use crate::check::verdict::CheckRaised;
 use crate::check::witness::Evidence;
 
+/// What a walk of a counterexample is made for
+#[derive(Clone, Copy)]
+pub(super) enum WalkFor {
+    /// TLC's printer recovers the trace
+    Printer,
+    /// TLC's worker builds it again for what follows
+    Worker(tr::CounterexampleRecovery),
+    /// The worker builds it again with nothing to follow, so only what it generates counts.
+    /// TLC takes the first state that fingerprints like the path's, whichever it is
+    Count(tr::CounterexampleRecovery),
+}
+
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// The states from an initial one to `at`, each with the action into it
     pub(in crate::check) fn path(&self, at: &At) -> Vec<Step> {
@@ -63,11 +75,18 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         path: &[Step],
         plan: &tr::RecoveryPlan,
         partial: Option<(&[Option<Value>], &Label)>,
-        counterexample: Option<tr::CounterexampleRecovery>,
+        walk_for: WalkFor,
         mut printer: Option<&mut Printer<'_, '_>>,
         notes: &mut RecoveryNotes,
     ) -> R<PassEvidence> {
         let (m, prog) = (self.m, self.prog);
+        let counts_only = matches!(walk_for, WalkFor::Count(_));
+        let counterexample = match walk_for {
+            WalkFor::Printer => None,
+            WalkFor::Worker(c) | WalkFor::Count(c) => Some(c),
+        };
+        // the state a count goes on from where another one fingerprints like the path's
+        let mut alike: Option<List<Value>> = None;
         let mut evidence = PassEvidence::NOT_REQUIRED;
         if !plan.tlc_evaluates() && counterexample.is_none() {
             return Ok(evidence);
@@ -116,7 +135,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let mut problem: Option<&'static str> = None;
             let mut found = false;
             let res = {
-                let (problem, found) = (&mut problem, &mut found);
+                let (problem, found, alike) = (&mut problem, &mut found, &mut alike);
                 // TLC's `getInitStates` generates every initial state, fingerprinting none
                 // past the match
                 let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
@@ -134,6 +153,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
                     if !same_state(effective, want_state)? {
+                        if counts_only {
+                            *alike = Some(effective.clone());
+                            *found = true;
+                            return Ok(true);
+                        }
                         *problem = Some("an earlier initial state that fingerprints alike");
                         return Ok(false);
                     }
@@ -174,6 +198,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .take(path.len() - 1 + usize::from(partial.is_some()))
             .enumerate()
         {
+            let recovered = alike.take();
+            let from = recovered.as_ref().unwrap_or(from);
             let next = path.get(j + 1);
             let depth = j as u64 + 1;
             // Tool.getState(t, s) compares the held final successor by equality
@@ -202,7 +228,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 m.seed_state_rng(from);
             }
             let res = {
-                let (matched, problem) = (&mut matched, &mut problem);
+                let (matched, problem, alike) = (&mut matched, &mut problem, &mut alike);
 
                 let mut emit = |values: &[Option<Value>], act: &crate::action::Act| -> R<bool> {
                     let split = act.split();
@@ -260,7 +286,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         if key != *want {
                             return Ok(true);
                         }
-                        same_state(norm_t.as_ref().unwrap_or(&t), to)?
+                        let effective = norm_t.as_ref().unwrap_or(&t);
+                        let same = same_state(effective, to)?;
+                        if counts_only && !same {
+                            *alike = Some(effective.clone());
+                        }
+                        same || counts_only
                     };
                     let named = label
                         .as_ref()
@@ -292,6 +323,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 Err(f) => rebuilt.raised(f.split),
             }
             let final_action = j + 2 > expanded;
+            if over_cap && counts_only {
+                return Ok(evidence);
+            }
             if over_cap {
                 if !final_action || problem.is_some() {
                     return Err(recovery(

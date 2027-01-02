@@ -22,6 +22,7 @@ use warpspec_abi::trace_recovery::{
 };
 
 use crate::action::Label;
+use crate::check::recovery::path::WalkFor;
 use crate::check::{PrintAt, PrintPhase};
 use crate::error::{Fault, R, TlcError};
 use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
@@ -360,12 +361,13 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let prints = m.output.prints.next();
         // each pass fails on the same step, so the last error raised is TLC's
         let notes = RefCell::new(RecoveryNotes::default());
-        let pass = |counterexample, printer: Option<&mut Printer<'_, '_>>| {
+        let pass = |counterexample: Option<tr::CounterexampleRecovery>,
+                    printer: Option<&mut Printer<'_, '_>>| {
             self.walk(
                 path,
                 &plan,
                 partial,
-                counterexample,
+                counterexample.map_or(WalkFor::Printer, WalkFor::Worker),
                 printer,
                 &mut notes.borrow_mut(),
             )
@@ -421,6 +423,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         );
         let pruned = path.last().is_some_and(|step| step.2);
         let walk = decided.counterexample(pruned, self.prog.observe_counterexample);
+        // nothing shows a walk the worker makes that is not followed below, but it counts
+        if self.prog.coverage
+            && walk.is_none()
+            && let Some(walk) = decided.counterexample(pruned, tr::WorkerObservers::Present)
+        {
+            let mut notes = RecoveryNotes::default();
+            m.unobserved(|| {
+                self.walk(path, &plan, partial, WalkFor::Count(walk), None, &mut notes)
+            })?;
+        }
         let decided = match (finalizing, printed) {
             (Some(finalizing), Some(printed)) => {
                 let fin = &finalizing.finalizers;
