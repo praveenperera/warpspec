@@ -15,6 +15,7 @@ use std::rc::Rc;
 pub(crate) use warpspec_sema::builtin::Uses;
 use warpspec_sema::builtin::{GetKey, Replay};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, Literal, Names, OpDef, OpId};
+use warpspec_sema::plan::CfgOp;
 
 use crate::eval::{Binding, Closure, Env, Frame, Machine, NAMED_PREFIX};
 use crate::load::Program;
@@ -455,6 +456,11 @@ impl ExecutionPlan {
             .successor_reads()
             .chain(&plan.fairness)
             .fold(Registers::default(), |r, e| r.join(a.registers(e)));
+        // what the ALIAS that labels a graph's nodes does with a register is seen row by row
+        let unscoped = match prog.node_alias().and_then(CfgOp::op) {
+            Some(alias) => unscoped.join(a.regs[alias.index()].clone()),
+            None => unscoped,
+        };
         let registers = successor_checks()
             .map(|p| (p.expr, &p.env))
             .chain(props.temporal.iter().map(|t| (t.expr, &t.env)))

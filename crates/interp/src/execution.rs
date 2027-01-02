@@ -3,8 +3,9 @@
 //! where that phase gives them nothing to read, rather than invent a value
 //!
 //! The search and trace recovery keep their own state on the machine (levels, the search's
-//! trace prefix, its seen states), so they run in [`Context::Running`]. Each other variant is
-//! made only by [`crate::finalize`], from a request of the schedule
+//! trace prefix, its seen states), so they run in [`Context::Running`], and in
+//! [`Context::Label`] the ALIAS that labels a state's node in a DOT graph. Each other variant
+//! is made only by [`crate::finalize`], from a request of the schedule
 //! [`warpspec_abi::finalization`] owns, for one evaluation at a time
 
 use std::cell::Cell;
@@ -45,6 +46,8 @@ impl FinalizerRole {
 pub(crate) enum Context {
     /// Startup, Init, the search and trace recovery
     Running,
+    /// The ALIAS on a state the search just kept, whose node in a DOT graph it labels
+    Label(NodeLabel),
     /// The ALIAS on a state of a trace TLC prints, or of the counterexample its worker builds
     Alias(Frame),
     /// A POSTCONDITION once the search is done
@@ -52,10 +55,19 @@ pub(crate) enum Context {
 }
 
 impl Context {
+    /// Whether this is part of startup, Init, the search or trace recovery, whose registers,
+    /// counters and levels are the machine's own
+    pub(crate) const fn in_search(&self) -> bool {
+        match self {
+            Self::Running | Self::Label(_) => true,
+            Self::Alias(_) | Self::Postcondition(_) => false,
+        }
+    }
+
     /// Which of TLC's per-worker register copies a finalizer's `TLCSet` writes, with its role
     pub(crate) const fn finalizer_slots(&self) -> Option<(Slots, FinalizerRole)> {
         match self {
-            Self::Running => None,
+            Self::Running | Self::Label(_) => None,
             Self::Alias(frame) => Some((frame.slots, FinalizerRole::Alias)),
             Self::Postcondition(last) => Some((last.slots, FinalizerRole::Postcondition)),
         }
@@ -64,7 +76,7 @@ impl Context {
     /// The finished search's totals and the finalizer's role; none outside a finalizer
     pub(crate) const fn finalizer_totals(&self) -> Option<(Totals, FinalizerRole)> {
         match self {
-            Self::Running => None,
+            Self::Running | Self::Label(_) => None,
             Self::Alias(frame) => Some((frame.totals, FinalizerRole::Alias)),
             Self::Postcondition(last) => Some((last.totals, FinalizerRole::Postcondition)),
         }
@@ -85,6 +97,36 @@ impl Context {
 /// counter, `Err` where the search has no totals TLC would read
 fn total_for(totals: Totals, key: &str) -> Option<Result<u64, TotalsUnavailable>> {
     Stat::of_key(key).map(|stat| totals.stat(stat))
+}
+
+/// What the ALIAS that labels a node reads of the search beside the state and the registers
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeLabel {
+    /// The state's level, 1 for an initial state
+    pub(crate) level: u64,
+    /// The running search's counters, none where a compiled search has ended already
+    pub(crate) counts: Option<RunningCounts>,
+}
+
+/// What TLC's `TLCGet` counts where it writes the node of a state it just met: the state is
+/// generated already, but neither on the queue nor in the trace whose depth is the diameter
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunningCounts {
+    pub(crate) generated: u64,
+    pub(crate) queue: u64,
+    pub(crate) diameter: u64,
+}
+
+impl RunningCounts {
+    /// The counter `TLCGet(key)` reads, none for a key that names no other of them
+    pub(crate) fn of_key(&self, key: &str) -> Option<u64> {
+        match key {
+            "generated" => Some(self.generated),
+            "queue" => Some(self.queue),
+            "diameter" => Some(self.diameter),
+            _ => None,
+        }
+    }
 }
 
 /// What `Trace` reads in an ALIAS

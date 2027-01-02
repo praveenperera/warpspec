@@ -512,6 +512,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             if let Admitted::New(id) = admitted {
                 level.push_within_capacity(id);
+                if let Some(g) = &mut self.graph {
+                    let state = &self.nodes[id as usize].state;
+                    g.initial(self.m, state, pass.generated, level.len() as u64)?;
+                }
                 if let Some(g) = &mut self.live {
                     let _level = self.m.at_level(1);
                     let failed = g.init_state(self.m, id, &self.nodes[id as usize].state)?;

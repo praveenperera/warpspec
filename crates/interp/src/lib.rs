@@ -106,8 +106,8 @@ pub use load::{
 };
 pub use render::ShownState;
 pub use run::{
-    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind, Phase,
-    Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
+    BoundClaim, BoundInput, CompiledRegisters, CompiledSeenStates, FinalReport, LookupKind, NodeLabels,
+    Phase, Ready, ReadyRun, ReferenceMachine, Registers, Requirement, RunIdentity, RunRegisters,
     RunSeenStates, Searched, SearchedRun, SeenStates, StartupOutcome, StartupReport, UnusedProof,
     VerifiedSearchExit, startup, startup_walk,
 };

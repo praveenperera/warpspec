@@ -72,7 +72,15 @@ impl<'p> Machine<'p> {
                     "TLCExt!Trace in a POSTCONDITION, which has no current state",
                 ));
             }
-            Context::Running => {}
+            // TLC looks the state up in the trace, which an initial state begins and a
+            // successor is not in yet, and labels that one with the exception its Java raises
+            Context::Label(label) if label.level > 1 => {
+                return Err(Fault::unsupported(
+                    "TLCExt!Trace in the ALIAS that labels a successor in a DOT state graph, \
+                     which TLC evaluates before the state is in its trace",
+                ));
+            }
+            Context::Running | Context::Label(_) => {}
         }
         if let Some(prefix) = self.search.trace_prefix.borrow().clone() {
             // TLC builds each state's record afresh on every call, so no comparison
@@ -111,6 +119,7 @@ impl<'p> Machine<'p> {
     pub(super) fn counterexample(&self) -> R<Value> {
         match &*self.context() {
             Context::Running
+            | Context::Label(_)
             | Context::Postcondition(Final {
                 counterexample: Counterexample::Empty,
                 ..
@@ -286,6 +295,7 @@ impl<'p> Machine<'p> {
         if is_ce {
             return match &*self.context() {
                 Context::Running
+                | Context::Label(_)
                 | Context::Postcondition(Final {
                     counterexample: Counterexample::Empty,
                     ..

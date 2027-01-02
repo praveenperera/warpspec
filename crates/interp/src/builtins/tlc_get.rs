@@ -150,6 +150,10 @@ impl<'p> Machine<'p> {
                 let n = n.map_err(|why| without_totals(&read, role, why))?;
                 counter(n, &read)
             }
+            // an ALIAS that labels a node reads the counters of the search it runs in
+            Value::Str(s) if let Some(n) = self.label_count(s.as_str()) => {
+                counter(n, &format_args!("TLCGet({s})"))
+            }
             // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
             // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
             // generated, and queue
@@ -186,6 +190,15 @@ impl<'p> Machine<'p> {
             }
             v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
             v => Err(invalid_get_key(&v)),
+        }
+    }
+
+    /// The counter `TLCGet(key)` reads in an ALIAS that labels a node, where that is one TLC
+    /// counts apart from what the search has on the machine
+    fn label_count(&self, key: &str) -> Option<u64> {
+        match &*self.context() {
+            Context::Label(label) => label.counts?.of_key(key),
+            Context::Running | Context::Alias(_) | Context::Postcondition(_) => None,
         }
     }
 
@@ -421,8 +434,10 @@ impl<'p> Machine<'p> {
             return 0;
         }
         match &*self.context() {
-            Context::Running | Context::Alias(_) if cx.primed => self.next_state_level(),
-            Context::Running | Context::Alias(_) => self.level(),
+            Context::Running | Context::Label(_) | Context::Alias(_) if cx.primed => {
+                self.next_state_level()
+            }
+            Context::Running | Context::Label(_) | Context::Alias(_) => self.level(),
             Context::Postcondition(_) => 0,
         }
     }
@@ -449,7 +464,7 @@ impl<'p> Machine<'p> {
             }
             return;
         }
-        if matches!(&*self.context(), Context::Running) {
+        if self.context().in_search() {
             // a later search write supersedes any prior mid-search finalizer write
             self.registers.post_named.borrow_mut().remove(r);
             self.registers.post_caller_only.borrow_mut().remove(r);

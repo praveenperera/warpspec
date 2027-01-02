@@ -26,7 +26,7 @@ use warpspec_gen::pipeline::{
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
     self as interp, CompiledRegisters, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects,
-    PackedModel, ReadyRun, Stop,
+    NodeLabels, PackedModel, ReadyRun, Stop,
 };
 use warpspec_lir::ir::InitReplay;
 
@@ -91,6 +91,25 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 FallbackKind::Routed(Route::Continue),
                 "continued checks with properties or runtime effects require the interpreter"
                     .into(),
+            ));
+        }
+        // the interpreter labels each node as its search finds the state. A compiled search gives
+        // its states once it ended, with no more of it for the ALIAS to read, and each set of one
+        // without the notation TLC may print it in
+        let labels = match (self.ready.node_labels(), self.policy.may_interpret()) {
+            (NodeLabels::Variables, _) | (NodeLabels::OfState, None) => None,
+            (NodeLabels::OfState, Some(_)) => {
+                Some("TLC labels each node of a DOT state graph with the value of the cfg's ALIAS")
+            }
+            (NodeLabels::OfSearch, _) => Some(
+                "the cfg's ALIAS labels each node of a DOT state graph, and prints, writes or \
+                 reads more of the running search than its state",
+            ),
+        };
+        if let Some(why) = labels {
+            return self.decline(Fallback::new(
+                FallbackKind::Routed(Route::Graph),
+                why.into(),
             ));
         }
         let tlc = self.output.tlc.is_some()

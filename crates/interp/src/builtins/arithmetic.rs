@@ -58,9 +58,9 @@ fn cast_int(v: &Value, method: impl FnOnce() -> String) -> R<i64> {
         // the signature is spelled out only on the error path, as every arithmetic step
         // passes through here
         v => Err(Fault::eval(format!(
-            "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\nCannot cast the {} {v} to an integer",
+            "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\nCannot cast {} to tlc2.value.impl.IntValue",
             method(),
-            v.describe()
+            v.runtime_class().java_name()
         ))),
     }
 }

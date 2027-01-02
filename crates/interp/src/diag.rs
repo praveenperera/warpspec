@@ -9,10 +9,11 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use warpspec_abi::wire::graph::{
-    Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, RowEnd, Unread,
+    Entry, GraphDetail, GraphLog, GraphTotals, InvalidGraph, Unread,
 };
 
 use crate::action::Act;
@@ -22,7 +23,8 @@ use crate::check::PrintAt;
 use crate::check::{CheckError, InitTotals, Trace};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::finalize::Transcript;
+use crate::execution::{NodeLabel, RunningCounts};
+use crate::finalize::{Transcript, node_label};
 use crate::host::OutputPermit;
 use crate::load::Program;
 use crate::render::{push_state, show_state};
@@ -268,14 +270,34 @@ pub(crate) enum Went<'s> {
 pub(crate) struct Graph {
     cov: Option<CoverageTracker>,
     dump: Option<DumpWriter>,
-    /// The state being expanded: its node, once a step names it, and whether a successor of
-    /// it was pruned
+    /// The node of the state being expanded, once a step names it
     from: Option<Node>,
-    pruned: bool,
     stopped: bool,
+    /// What the cfg's ALIAS labels each initial state with ([`Label`]), in the order Init kept
+    /// them, where it labels the nodes of a graph
+    initial: Vec<Label>,
+    /// The level of the states the next steps find, and the counters TLC has there
+    level: u64,
+    counts: RunningCounts,
 }
 
 type Node = i64;
+
+/// What the cfg's ALIAS gives in place of a node's variables, none where those are its label
+type Label = Option<String>;
+
+/// The label of `state`'s node under the cfg's ALIAS, if it has one
+fn alias_label(
+    m: &Machine<'_>,
+    state: &[Value],
+    level: u64,
+    counts: Option<RunningCounts>,
+) -> R<Label> {
+    match m.prog.node_alias() {
+        Some(alias) => node_label(m, alias, state, NodeLabel { level, counts }),
+        None => Ok(None),
+    }
+}
 
 impl Graph {
     /// What the run asked for, none when it asked for neither. A dump's file is created with
@@ -297,9 +319,55 @@ impl Graph {
                 .map(|opt| dump_writer(opt, prog, &m.authority))
                 .transpose()?,
             from: None,
-            pruned: false,
             stopped: false,
+            initial: Vec::new(),
+            level: 1,
+            counts: RunningCounts {
+                generated: 0,
+                queue: 0,
+                diameter: 1,
+            },
         }))
+    }
+
+    /// Init kept `state` as the `kept`th one, of the `generated` it gave so far
+    pub(crate) fn initial(
+        &mut self,
+        m: &Machine<'_>,
+        state: &[Value],
+        generated: u64,
+        kept: u64,
+    ) -> R<()> {
+        if m.prog.node_alias().is_some() {
+            let counts = RunningCounts {
+                generated,
+                // TLC queues the state once its node is written
+                queue: kept - 1,
+                diameter: 1,
+            };
+            self.initial.push(alias_label(m, state, 1, Some(counts))?);
+        }
+        Ok(())
+    }
+
+    /// Writes the initial `states` with the labels they have
+    fn roots<'s>(&mut self, m: &Machine<'_>, states: impl Iterator<Item = &'s [Value]>) -> R<()> {
+        let Some(w) = &mut self.dump else {
+            return Ok(());
+        };
+        let aliased = m.prog.node_alias().is_some();
+        let mut labels = std::mem::take(&mut self.initial).into_iter();
+        for s in states {
+            let label = match labels.next() {
+                Some(label) => label,
+                None if aliased => {
+                    return Err(Fault::Internal("an initial state without its label".into()));
+                }
+                None => None,
+            };
+            w.init(m.prog, m.budget(), s, label)?;
+        }
+        Ok(())
     }
 
     /// Init generated `generated` states, all of which pass, `states` the distinct ones
@@ -312,12 +380,7 @@ impl Graph {
         if let Some(c) = &mut self.cov {
             c.init = Some((generated, states.len() as u64));
         }
-        if let Some(w) = &mut self.dump {
-            for s in states {
-                w.init(m.prog, m.budget(), s)?;
-            }
-        }
-        Ok(())
+        self.roots(m, states)
     }
 
     /// An error stopped the search in Init, which had kept `states`
@@ -326,18 +389,16 @@ impl Graph {
         m: &Machine<'_>,
         states: impl Iterator<Item = &'s [Value]>,
     ) -> R<()> {
-        if let Some(w) = &mut self.dump {
-            for s in states {
-                w.init(m.prog, m.budget(), s)?;
-            }
-        }
-        Ok(())
+        self.roots(m, states)
     }
 
-    /// The next step's state is another one
-    pub(crate) fn expand(&mut self) {
+    /// The next step's state is another one, of `level`, which the search takes off its queue
+    /// of `queue` states once it has `generated` as many
+    pub(crate) fn expand(&mut self, level: u64, generated: u64, queue: u64) {
         self.from = None;
-        self.pruned = false;
+        self.level = level + 1;
+        self.counts.generated = generated;
+        self.counts.queue = queue - 1;
     }
 
     /// `act` generated a successor of `from`, which went `to`
@@ -351,6 +412,7 @@ impl Graph {
         if self.stopped {
             return Ok(());
         }
+        self.counts.generated += 1;
         if let Some(c) = &mut self.cov {
             let to = match to {
                 Went::New(_) => Target::New,
@@ -365,10 +427,8 @@ impl Graph {
         let (state, new) = match to {
             Went::New(s) => (s, true),
             Went::Seen(s) => (s, false),
-            Went::Pruned => {
-                self.pruned = true;
-                return Ok(());
-            }
+            // TLC writes nothing of it, not even the rank of `from`
+            Went::Pruned => return Ok(()),
         };
         if w.format == DumpFormat::States {
             return if new {
@@ -385,19 +445,10 @@ impl Graph {
         let drawn = w.drawn(act);
         w.edge(from, to, &drawn)?;
         if new {
-            w.node(m.prog, m.budget(), to, state)?;
-        }
-        Ok(())
-    }
-
-    /// Every successor of `from` passed, so TLC ranks it even where it kept none of them
-    pub(crate) fn expanded(&mut self, m: &Machine<'_>, from: &[Value]) -> R<()> {
-        if self.pruned
-            && let Some(w) = &mut self.dump
-            && w.format != DumpFormat::States
-        {
-            let from = w.id(m.prog, from, m.budget())?;
-            w.rank(from);
+            let label = alias_label(m, state, self.level, Some(self.counts))?;
+            w.node(m.prog, m.budget(), to, state, label)?;
+            self.counts.queue += 1;
+            self.counts.diameter = self.level;
         }
         Ok(())
     }
@@ -442,6 +493,10 @@ impl Graph {
             .actions
             .get()
             .ok_or_else(|| invalid(InvalidGraph("no actions")))?;
+        if m.prog.node_alias().is_some() {
+            // the ALIAS that labels each node runs as part of the search this log is of
+            m.enter_stage(crate::eval::Stage::Search);
+        }
         let mut counts = vec![[0u64; 3]; actions.len()];
         let mut steps = self.dump.as_mut().map(|w| LoggedSteps::new(w, m, actions));
         let totals = log
@@ -488,13 +543,13 @@ struct LoggedSteps<'a, 'p> {
     drawn: Vec<Option<String>>,
     /// The node of each state found, in a graph
     nodes: Vec<Node>,
-    /// States found, and those found before the level being expanded ends
+    /// States found, those found before the level being expanded ends, and that level
     found: usize,
     level_end: usize,
+    level: u64,
     /// States expanded, and whether the next entry starts another one
     row: usize,
     fresh: bool,
-    pruned: bool,
 }
 
 impl<'a, 'p> LoggedSteps<'a, 'p> {
@@ -507,18 +562,21 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
             nodes: Vec::new(),
             found: 0,
             level_end: 0,
+            level: 1,
             row: 0,
             fresh: true,
-            pruned: false,
         }
     }
 
     fn write(&mut self, entry: Entry<'_>, decode: impl Fn(&[u64]) -> R<Vec<Value>>) -> R<()> {
-        let Self { w, m, .. } = self;
+        let m = self.m;
+        let w = &mut *self.w;
         let (prog, budget) = (m.prog, m.budget());
         let graph = w.format != DumpFormat::States;
         if let Entry::Root(words) = entry {
-            let node = w.init(prog, budget, &decode(logged(words)?)?)?;
+            let state = decode(logged(words)?)?;
+            let label = alias_label(m, &state, self.level, None)?;
+            let node = w.init(prog, budget, &state, label)?;
             self.nodes.extend(node);
             self.found += 1;
             self.level_end = self.found;
@@ -527,6 +585,7 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
         if std::mem::take(&mut self.fresh) && self.row == self.level_end {
             w.level()?;
             self.level_end = self.found;
+            self.level += 1;
         }
         match entry {
             Entry::Root(_) => {}
@@ -537,7 +596,8 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
                     let to = w.id(prog, &state, budget)?;
                     self.edge(action, to)?;
                     self.nodes.push(to);
-                    self.w.node(prog, budget, to, &state)?;
+                    let label = alias_label(m, &state, self.level + 1, None)?;
+                    self.w.node(prog, budget, to, &state, label)?;
                 } else {
                     w.state(prog, budget, &state)?;
                 }
@@ -545,13 +605,9 @@ impl<'a, 'p> LoggedSteps<'a, 'p> {
             Entry::Seen { action, discovery } if graph => {
                 self.edge(action, self.nodes[logged(discovery)?])?
             }
-            Entry::Seen { .. } => {}
-            Entry::Pruned { .. } => self.pruned = true,
-            Entry::End(end) => {
-                // TLC ranks a state whose successors all passed even where it kept none of them
-                if std::mem::take(&mut self.pruned) && graph && end == RowEnd::Settled {
-                    w.rank(self.nodes[self.row]);
-                }
+            // TLC writes nothing of a pruned successor, not even the rank of its predecessor
+            Entry::Seen { .. } | Entry::Pruned { .. } => {}
+            Entry::End(_) => {
                 self.row += 1;
                 self.fresh = true;
             }
@@ -579,7 +635,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Escapes `text` for a Graphviz DOT string, matching TLC's escaping.
 fn escape_dot(text: &str, out: &mut String) {
-    let text = text.trim();
+    // Java's `trim`, which keeps every space past U+0020
+    let text = text.trim_matches(|c| c <= ' ');
     let mut plain = 0;
     for (i, c) in text.bytes().enumerate() {
         let escaped = match c {
@@ -717,13 +774,16 @@ impl DumpWriter {
         Ok(())
     }
 
-    /// Writes the node `id` of `state`, whose label goes before each of `after`
+    /// Writes the node `id` of `state`, whose label goes before the first of `after` and its
+    /// variables before each of the others. The label is its variables too where the ALIAS
+    /// gives it none
     fn labelled<const N: usize>(
         &mut self,
         prog: &Program,
         budget: Budget<'_>,
         id: Node,
         state: &[Value],
+        label: Label,
         after: [&str; N],
     ) -> R<()> {
         self.nodes += 1;
@@ -733,12 +793,16 @@ impl DumpWriter {
         self.lined(|line| {
             push_int(line, id);
             line.push_str(" [label=\"");
-            let start = line.len();
-            escape_dot(&shown, line);
-            let label = start..line.len();
+            let mut variables = None;
             for (i, after) in after.into_iter().enumerate() {
-                if i > 0 {
-                    line.extend_from_within(label.clone());
+                match (&label, &variables) {
+                    (Some(label), _) if i == 0 => escape_dot(label, line),
+                    (_, Some(at)) => line.extend_from_within(Range::clone(at)),
+                    (_, None) => {
+                        let start = line.len();
+                        escape_dot(&shown, line);
+                        variables = Some(start..line.len());
+                    }
                 }
                 line.push_str(after);
             }
@@ -748,19 +812,32 @@ impl DumpWriter {
     }
 
     /// Writes an initial state, whose node it gives in a graph
-    fn init(&mut self, prog: &Program, budget: Budget<'_>, state: &[Value]) -> R<Option<Node>> {
+    fn init(
+        &mut self,
+        prog: &Program,
+        budget: Budget<'_>,
+        state: &[Value],
+        label: Label,
+    ) -> R<Option<Node>> {
         if self.format == DumpFormat::States {
             return self.state(prog, budget, state).map(|()| None);
         }
         let id = self.id(prog, state, budget)?;
         self.rank.push(id);
         self.init_level = true;
-        self.labelled(prog, budget, id, state, ["\",style = filled]\n"])?;
+        self.labelled(prog, budget, id, state, label, ["\",style = filled]\n"])?;
         Ok(Some(id))
     }
 
-    fn node(&mut self, prog: &Program, budget: Budget<'_>, id: Node, state: &[Value]) -> R<()> {
-        self.labelled(prog, budget, id, state, ["\",tooltip=\"", "\"];\n"])
+    fn node(
+        &mut self,
+        prog: &Program,
+        budget: Budget<'_>,
+        id: Node,
+        state: &[Value],
+        label: Label,
+    ) -> R<()> {
+        self.labelled(prog, budget, id, state, label, ["\",tooltip=\"", "\"];\n"])
     }
 
     /// Puts `from` in its level's group, once: a state's successors are written together

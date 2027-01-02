@@ -534,6 +534,17 @@ impl<'run, P: Phase, C: RunGrant> ReferenceMachine<'run, P, C> {
     }
 }
 
+/// What labels the nodes of a DOT graph
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeLabels {
+    /// The state's variables, or nothing, where the run draws no graph
+    Variables,
+    /// The cfg's ALIAS, which reads nothing but the state and its level
+    OfState,
+    /// The cfg's ALIAS, which prints, draws, writes, or reads what only the running search has
+    OfSearch,
+}
+
 impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// Whether each completed behavior must produce a trace file
     pub fn writes_behavior_files(&self) -> bool {
@@ -731,9 +742,18 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.prog.plan.view.is_some()
     }
 
-    /// Whether the cfg startup read names an ALIAS
-    pub fn has_alias(&self) -> bool {
-        self.prog.plan.alias.is_some()
+    /// What labels the nodes of the DOT graph this run draws
+    pub fn node_labels(&self) -> NodeLabels {
+        use crate::uses::Uses;
+        let Some(alias) = self.prog.node_alias() else {
+            return NodeLabels::Variables;
+        };
+        // a name that stands for no definition labels each node with TLC's error
+        let uses = (alias.op()).map_or(Uses::NONE, |op| self.prog.uses.op(op));
+        match uses.without(Uses::LEVEL).is_pure() {
+            true => NodeLabels::OfState,
+            false => NodeLabels::OfSearch,
+        }
     }
 
     /// User checks that can observe names first made during search.
@@ -1259,7 +1279,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let names = input.input.startup.tree.names();
         let store = names.id();
         let interner = &self.prog.interner;
-        let prefix = interner.ranked();
         if made_strings == MadeStrings::Some {
             interner.unknown_order("the compiled search did not record TLC's string order".into());
         }
@@ -1273,6 +1292,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     MadeStrings::Some => Stop::Unsupported(why.to_string()),
                 });
             }
+            // the ALIAS that labels a graph's nodes may name a string between two states
+            let prefix = interner.ranked();
             let mut decoded = Vec::with_capacity(values.len());
             for v in values {
                 match Value::from_canon(v, interner, self.m.budget()) {

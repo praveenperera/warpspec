@@ -160,7 +160,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let parent_start = self.nodes.len();
         let s = self.nodes[i as usize].state.clone();
         if let Some(g) = &mut self.graph {
-            g.expand();
+            g.expand(
+                depth,
+                self.stats.generated,
+                (level_len - at + next_level.len()) as u64,
+            );
         }
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
@@ -441,9 +445,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let replay = self.liveness_replay(&f, i)?;
                 return self.failed_after(f, (replay, None), decision).map(Some);
             }
-        }
-        if let Some(g) = &mut self.graph {
-            g.expanded(self.m, &s)?;
         }
         let expansion = match self.claimed_step(i)? {
             Some(raised) => raised,
