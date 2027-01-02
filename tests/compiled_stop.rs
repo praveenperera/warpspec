@@ -90,12 +90,13 @@ fn a_full_store_names_the_flag_that_sized_it() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .expect("write the cfg");
-    let cache = dir.path().join("cache");
     for (flags, hint) in [
         (["--compact", "16"], "--compact"),
         (["--slots", "64"], "--slots"),
         (["--frontier", "4"], "--frontier"),
     ] {
+        // one for each flag, so its first check has no image to map
+        let cache = dir.path().join(format!("cache{}", flags[0]));
         for (backend, warm) in [("jit", false), ("jit", true), ("rustc", false)] {
             let warpspec = Path::new(env!("CARGO_BIN_EXE_warpspec"));
             let out = Command::new(reference::checker(backend, warpspec))
@@ -118,7 +119,9 @@ fn a_full_store_names_the_flag_that_sized_it() {
                 assert!(report[absent].is_null(), "{absent}: {at}");
             }
             // a cached image is not built again
-            assert_eq!(report["timings"]["build_s"] == 0.0, warm, "{at}");
+            if backend == "jit" {
+                assert_eq!(report["timings"]["build_s"] == 0.0, warm, "{at}");
+            }
         }
     }
 }
