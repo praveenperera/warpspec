@@ -1080,7 +1080,7 @@ IB == x # 1
         "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANTS IA IB\n",
     )
     .unwrap();
-    for b in ["interp", AUTO_COLD] {
+    for b in ["interp", "jit", AUTO_COLD] {
         let out = run(&[
             "check",
             "--json",

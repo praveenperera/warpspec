@@ -914,7 +914,12 @@ impl<'a> AdmissionContext<'a> {
                         self.state(&initial.state)?;
                         let admission = match f {
                             InitialCheck::Constraint { .. } => Admission::BeforeInsertion,
-                            InitialCheck::Invariant { .. } => Admission::New,
+                            InitialCheck::Invariant {
+                                fate: Fate::Kept, ..
+                            } => Admission::New,
+                            InitialCheck::Invariant {
+                                fate: Fate::Pruned, ..
+                            } => Admission::Pruned,
                             InitialCheck::View { .. }
                             | InitialCheck::Atom { .. }
                             | InitialCheck::Property { .. } => {

@@ -275,10 +275,10 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     (_, "simulate") => {
                         assert_eq!(out.status.code(), Some(255), "{at}: {v}");
                         assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
-                        if b == AUTO_COLD {
-                            assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
-                        }
                         if name == "LateCut" {
+                            if b == AUTO_COLD {
+                                assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
+                            }
                             assert_eq!(v["simulation"]["states_generated"], 3, "{at}: {v}");
                             assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}: {v}");
                             assert_eq!(v["trace"][0]["vars"]["x"], 1, "{at}: {v}");

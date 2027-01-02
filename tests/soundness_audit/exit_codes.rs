@@ -279,13 +279,9 @@ fn check(case: &Case, backend: &str, mode: Mode) {
     let out = run(&args);
     let v = json(&out);
     let what = format!("{:?} {:?} {backend} {mode:?}", case.site, case.raise);
-    // simulation and DFID need a complete initial vector
+    // DFID needs a complete initial vector
     let interpreter_only = match mode {
-        Mode::Bfs | Mode::Compact | Mode::Spill => false,
-        Mode::Simulate => matches!(
-            case.site,
-            Site::ActionProperty | Site::InitConstraint { .. }
-        ),
+        Mode::Bfs | Mode::Compact | Mode::Spill | Mode::Simulate => false,
         Mode::Dfid => matches!(
             case.site,
             Site::Constraint | Site::ActionConstraint | Site::InitConstraint { .. }

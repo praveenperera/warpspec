@@ -1008,8 +1008,12 @@ mod tests {
             (keep.replacen("\"version\": 3", "\"version\": 2", 1), "checkpoint format version 2 is not this build's 3"),
         ];
         for name in ["artifact", "model", "state_words", "deadlock", "fingerprint_bits", "byte_order", "init", "generated_all"] {
-            edits.push((keep.replacen(&line(name), "", 1), "missing field"));
-            edits.push((keep.replacen(&line(name), &line(name).repeat(2), 1), "duplicate field"));
+            let line = line(name);
+            // the last field of an object has no comma after it
+            let without = keep.replacen(&line, "", 1).replace(",\n  }", "\n  }").replace(",\n}", "\n}");
+            edits.push((without, "missing field"));
+            let again = format!("{},\n{line}", line.trim_end().trim_end_matches(','));
+            edits.push((keep.replacen(&line, &again, 1), "duplicate field"));
         }
         for (text, want) in edits {
             assert_ne!(text, keep, "{want}");

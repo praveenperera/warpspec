@@ -520,10 +520,6 @@ P == x # 0\n\
             ("PrunedPropertyFalse", false_tla),
         ] {
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
-            if forced(b) {
-                assert_unsupported(b, code, &v);
-                continue;
-            }
             assert_eq!(code, Some(0), "sim {name} {b}: {v}");
             let sim = &v["simulation"];
             assert_eq!(sim["traces_completed"], 5, "sim {name} {b}: {v}");
@@ -629,10 +625,6 @@ Inv == x # 0
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     for b in EVERY_BACKEND {
         let (code, v) = check("LateError", tla, cfg, b, MODES[5]);
-        if forced(b) {
-            assert_unsupported(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(255), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
         assert_eq!(v["simulation"]["states_generated"], 0, "{b}: {v}");
@@ -649,10 +641,6 @@ fn simulation_checks_kept_initial_state_properties() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
     for b in EVERY_BACKEND {
         let (code, v) = check("SimProps", tla, cfg, b, MODES[5]);
-        if forced(b) {
-            assert_unsupported(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(13), "{b}: {v}");
         assert_eq!(v["violation"]["kind"], "initial", "{b}: {v}");
         assert_eq!(v["violation"]["property"], "P", "{b}: {v}");
