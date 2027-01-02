@@ -24,7 +24,7 @@ use super::minimize;
 use super::oracle::{Engine, Outcome, Run, TlcMode, Unanswered, WsMode};
 use super::spec::{MODULE, spec_seed};
 use crate::util;
-use generate::Weights;
+use generate::{Family, Weights};
 use model::Model;
 
 /// The share of models, in percent, above which one TLC exit makes the spread too narrow
@@ -37,6 +37,8 @@ pub struct PromotedArgs {
     pub count: u64,
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
+    #[arg(long, value_enum, default_value_t = Family::Broad)]
+    pub family: Family,
     #[arg(long, default_value_t = 0)]
     pub first: u64,
     /// Check only these model indexes (repeatable)
@@ -214,7 +216,7 @@ fn keeps(o: &Oracles, dir: &Path, m: &Model, first: &Mismatch) -> Result<bool> {
 }
 
 fn run_one(a: &PromotedArgs, o: &Oracles, out: &Path, index: u64) -> Result<Record> {
-    let model = generate::generate(spec_seed(a.seed, index), index, a.weights());
+    let model = generate::generate_in(a.family, spec_seed(a.seed, index), index, a.weights());
     let dir = out.join("work").join(index.to_string());
     write(&dir, &model)?;
     let mut s = session(o, &dir);
@@ -267,7 +269,10 @@ fn run_one(a: &PromotedArgs, o: &Oracles, out: &Path, index: u64) -> Result<Reco
             continue;
         }
         done.push(same);
-        let name = format!("M{}_{index}", a.seed);
+        let name = match a.family {
+            Family::Broad => format!("M{}_{index}", a.seed),
+            Family::Tangled => format!("G{}_{index}", a.seed),
+        };
         let name = if reduced.is_empty() {
             name
         } else {
@@ -545,6 +550,34 @@ mod tests {
             "reads-state",
             "constant",
         ] {
+            assert!(seen.contains(want), "no model has {want}");
+        }
+    }
+
+    #[test]
+    fn tangled_models_cover_every_place() {
+        let seen: BTreeSet<&str> = (0..400)
+            .flat_map(|i| {
+                generate::generate_in(Family::Tangled, spec_seed(7, i), i, Weights::default())
+                    .features
+            })
+            .collect();
+        for want in model::Place::ALL
+            .map(model::Place::label)
+            .into_iter()
+            .chain([
+                "tangled",
+                "mixed",
+                "empty",
+                "raises",
+                "Seq",
+                "EXCEPT",
+                "nested-function",
+                "IsFiniteSet",
+                "reads-state",
+                "constant",
+            ])
+        {
             assert!(seen.contains(want), "no model has {want}");
         }
     }

@@ -1,6 +1,8 @@
 //! Generates the expression of a [`Model`]: sets TLC keeps unbuilt, functions over them and
 //! the operators that observe either
 
+mod tangled;
+
 use std::collections::BTreeSet;
 
 use super::super::spec::Rng;
@@ -1247,6 +1249,20 @@ impl Gen {
 
 /// The model of `seed`; `index` cycles through the places
 pub fn generate(seed: u64, index: u64, w: Weights) -> Model {
+    generate_in(Family::Broad, seed, index, w)
+}
+
+/// Which expressions a campaign draws
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Family {
+    /// Every constructor and observer
+    Broad,
+    /// Sets whose unbuilt form decides more than their members show
+    Tangled,
+}
+
+/// The model of `seed` in `family`
+pub fn generate_in(family: Family, seed: u64, index: u64, w: Weights) -> Model {
     let mut rng = Rng::new(seed);
     let place = match index % 8 {
         0 | 4 => Place::First,
@@ -1267,12 +1283,15 @@ pub fn generate(seed: u64, index: u64, w: Weights) -> Model {
         names: 0,
         features: BTreeSet::from([place.label()]),
     };
-    let expr = if place == Place::Walk {
-        let e = g.elem();
-        let d = g.rng.range(1, 2) as u32;
-        g.set(e, d).node
-    } else {
-        g.expr()
+    let expr = match (family, place) {
+        (Family::Broad, Place::Walk) => {
+            let e = g.elem();
+            let d = g.rng.range(1, 2) as u32;
+            g.set(e, d).node
+        }
+        (Family::Broad, _) => g.expr(),
+        (Family::Tangled, Place::Walk) => g.tangled_walk(),
+        (Family::Tangled, _) => g.tangled_expr(),
     };
     let negate = place != Place::Walk && g.pct(w.negate);
     let through = match g.rng.below(8) {

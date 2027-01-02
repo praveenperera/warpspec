@@ -58,6 +58,7 @@ its owner, never in the command that runs it.
 | `cargo xtask continuous-check` | Commits to `master`, rotating models against the previous binary | `xtask/src/completion.rs`. `xtask/src/continuous/compare.rs` names the subsystem and screens time, memory and growth | `xtask/tests/completion_gate.rs`, `xtask/src/continuous/compare.rs` |
 | `cargo xtask bench cli` | Speed and memory against v0.4.0 | `xtask/src/bench/cli.rs` | `xtask/tests/bench_cli.rs` |
 | `cargo xtask fuzz diff` | Random and adversarial specs against TLC | `xtask/src/fuzz/diff.rs`, with the cases in `xtask/src/fuzz/templates.rs` | `xtask/tests/fuzz_diff.rs`, `xtask/tests/fuzz_soundness_templates.rs` |
+| `cargo xtask fuzz promoted` | Lazy sets and functions on five uncached engines against TLC | `xtask/src/fuzz/promoted.rs`, with the cases in `xtask/src/fuzz/promoted/generate.rs` | beside the module |
 | `cargo test --manifest-path xtask/Cargo.toml --test soundness_oracles` | Small graphs, symmetry orbits, stored actions and ordered arms, each with the answer a finite model computes | `xtask/src/fuzz/soundness_oracles.rs`, which depends on no engine | `xtask/tests/soundness_oracles.rs` |
 | `cargo xtask verify` | Oracles, traces, suites and release records | one module per task in `xtask/src/verify` | beside each module |
 
@@ -363,6 +364,19 @@ shrinks any module and cfg on which a check fails. Both commands require the pin
 `WARPSPEC_BIN`). `xtask/tests/fuzz_diff.rs` holds the TLC-backed tests, which PR CI leaves
 out and `.github/workflows/fuzztla-nightly.yml` runs each night before a 300-spec campaign.
 See [docs/fuzzing.md](../docs/fuzzing.md#generated-campaigns-fuzz-diff).
+
+`cargo xtask fuzz promoted` generates models that evaluate one expression over sets and
+functions TLC keeps unbuilt: in the first state, a later state, an action, `Init` or an
+initial `PROPERTY`. It runs each with `--tlc-ints --no-cache --threads 1` on the interpreter,
+the default engine, the default engine with `WARPSPEC_TIER0_MAX_STATES=1`, the JIT, and the
+JIT with `--compact 1024`. It compares exit code, counts, violated name, trace length and last
+state with TLC, also after an evaluation error. `<out>/models.jsonl` holds every model and
+`<out>/summary.json` the spread of TLC exits, the stops by message and the stops of a default
+engine where the interpreter agrees. A wrong answer or a fault is minimized into
+`<out>/reduced/`. The command exits 1 when there is one or when one TLC exit has more than
+70 percent of the models; `--raise`, `--mixed`, `--infinite`, `--outside`, `--empty` and
+`--negate` change the generator's weights, and `--tlc-only` shows the spread alone.
+`--family tangled` draws sets whose unbuilt form decides more than their members show.
 
 By default, `query-overflow` uses only `continue-tlc` to check TLC's signed 32-bit
 integer limit. `init-order` runs `bfs,jit,interp,cold-auto,threads`. `pruned-action`
