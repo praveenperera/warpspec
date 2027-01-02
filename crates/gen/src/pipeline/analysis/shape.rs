@@ -250,6 +250,21 @@ impl<'t, C: Claim> Shapes<'t, C> {
         }
     }
 
+    /// The one value of shape `id`, which a record of constants has though its shape keeps the
+    /// fields apart
+    fn constant(&self, id: ShapeId<C>) -> Option<CanonValue> {
+        let Shape::Records(rows) = self.get(id) else {
+            return self.known(id).cloned();
+        };
+        let [Row(fields)] = &**rows else {
+            return None;
+        };
+        let fields: Option<Vec<_>> = (fields.iter())
+            .map(|(name, x)| Some((self.tree.names().get(name)?, self.constant(*x)?)))
+            .collect();
+        self.tree.record(fields?).ok()
+    }
+
     /// The TLC kind every value of shape `id` has, none where they may have more than one
     fn kind(&self, id: ShapeId<C>) -> Option<Kind> {
         match self.get(id) {
@@ -277,8 +292,8 @@ impl<'t, C: Claim> Shapes<'t, C> {
         if kinds.is_some_and(|kinds| Kind::never_sort(&kinds)) {
             return true;
         }
-        let known: Option<Vec<_>> = ids.iter().map(|&id| self.known(id).cloned()).collect();
-        known.is_some_and(|values| self.tree.never_sorts(&values))
+        let constants: Option<Vec<_>> = ids.iter().map(|&id| self.constant(id)).collect();
+        constants.is_some_and(|values| self.tree.never_sorts(&values))
     }
 
     /// The most members a set of shape `id` has, where its shape bounds them

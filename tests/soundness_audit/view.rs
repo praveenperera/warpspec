@@ -134,6 +134,7 @@ fn a_view_tlc_cannot_fingerprint_is_its_error_on_every_backend() {
         "<<x, {<<0, TRUE>>, <<1, 1>>, <<1, TRUE>>}>>",
         "<<x, {[a |-> 1, b |-> 0], [a |-> TRUE, b |-> 1]}>>",
         "<<x, {<<1>>, <<TRUE>>}>>",
+        "<<x, {[a |-> 1], [a |-> TRUE]}>>",
         "<<x, Nat>>",
         "[a |-> x, b |-> [c |-> STRING]]",
         "<<x, Seq({1})>>",
