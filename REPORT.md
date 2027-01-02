@@ -1,9 +1,9 @@
-READY: cdad6659e9c55ea27c15086c25776efe49ce530d
+READY: 7c4b4350486e131933c4136f6ec94773631ed3ca
 Mode: 1 auto
 
 GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 
-**Ready to merge early.** Since `9994c7a` only one test expectation changed, in `cdad665`; no product code. The `warpspec-gen` suite is through for `1ff8fd8`. That suite, the audit modules, the root suites and the crate suites are running on `9994c7a`.
+**Ready to merge early.** Since `9994c7a` only test expectations changed, in `cdad665` and `7c4b435`; no product code. The `warpspec-gen` suite is through for `1ff8fd8`. That suite, the audit modules, the root suites and the crate suites are running on `9994c7a`.
 
 **Commit author.** `0f473d3`, `f63a16a` and `9994c7a` carry the container's default git identity, as I had not set the author. Root took the same tree with the right author, so the branch stays as it is. Commits since then have the right author.
 
@@ -20,13 +20,15 @@ GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 - `0f473d3` Check when equality alone tells two sets apart: **three tests of `warpspec-tlc-value` failed on this branch since `bf5ec18f`**, which nobody had seen as that suite had not run. They asked that the value core answers `=` and the order of two values both or neither. Since `bf5ec18f`, `=` also answers for two sets of one size that differ at their first unshared members, such as `{1, 2} = {m1, a_1}`, where their order stays declined. The answer is TLC's: each test compares it with the reference evaluator. The tests now allow that one case by name, check that both values are sets, that the answer is FALSE and that `compare_to` agrees with the reference, and still ask for both or neither everywhere else. `sets_of_one_size_differ_at_their_first_unshared_member` in `crates/value/tests/canon.rs` protects the rule itself.
 
 - `cdad665` Expect no trace where TLC prints none: in the new test `a_selected_function_over_no_set_fails_where_tlc_converts_it` of `9994c7a`, the case `DroppedEntry` asked for a trace that TLC does not print, so **the test failed on `9994c7a`**. TLC and every engine agree on exit 75, counts (1, 1, 1) and no trace; the test now says so and passes. Take this commit with `9994c7a`.
+- `7c4b435` Expect TLC's violation in an initial state: `domain_forms::a_function_keeps_the_form_of_the_domain_it_was_built_on` expected forced `jit` to stop on `DomainFalsePass`. Since `f5962366` the interpreter then checks the initial states and gives TLC's answer, exit 12. The test **failed on this branch since then**; it now asks for that answer. Its two models whose initial states pass still have to stop.
 
 **Checks that ran**
 
 | Check | Commit | Result |
 | --- | --- | --- |
-| Random models, seeds 33, 40, 44, 45, 46, 47 (1,800), against TLC | `b8d8318` | **0 wrong** on all engines; no model stops that the base or v0.4.0 answers |
-| Random models, seeds 31, 32, 34, 40, 43, 46, 47 (2,100) | a build between `1ff8fd8` and `9994c7a` | **0 wrong**; no model stops that the base or v0.4.0 answers |
+| Random models, seeds 31, 32, 34 to 39, 41 to 43 (3,300), against TLC | `9994c7a` | **0 wrong**; no model stops that the base or v0.4.0 answers; 3 stop on `jit`, as both older builds do |
+| Random models, seeds 33, 40, 44 to 47 (1,800) | `b8d8318` | the same: 0 wrong, no loss; running again on `9994c7a` |
+| The 1,508 earlier models that still have a generator | `9994c7a` | 0 wrong; table below |
 | 110 formulas on functions over no set, `auto` and `interp` | `9994c7a` | all as TLC |
 | The same, forced `jit` | `9994c7a` | 0 wrong; 5 stops that v0.4.0 answers, listed below |
 | 141 formulas on `IsFiniteSet`, `\subseteq`, choices, forced `jit` | `9994c7a` | 0 wrong; 1 stop that only the base answers, listed below |
@@ -34,13 +36,26 @@ GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
 | `warpspec-gen` suite | `b8d8318`, and the one failed test again on `1ff8fd8` | all pass |
 | `warpspec-tlc-value` suite | `9994c7a` | all pass |
 | `warpspec-interp` suite | `9994c7a` | all pass but 8 that need the example corpus (`corpus/examples`), which this checkout does not have. `promotion_deadline_bounds_large_set_construction` failed once under load (a 5 ms budget) and passes alone, three times of three |
-| `lazy_set_ops`, test by test | `9994c7a` | 20 of 31 done, all pass but the one `cdad665` corrects; the rest running |
+| `lazy_set_ops`, test by test | `9994c7a` | 21 of 31 done, all pass but the one `cdad665` corrects; the rest running |
 | The eight lost models | `9994c7a` | same as TLC on `auto`, `jit`, `interp` |
 | clippy `--workspace --all-targets -D warnings`, `check-arch`, `check-internal-ids`, `cargo fmt --check` for the workspace and `xtask` | `9994c7a` | clean |
 
-**Still missing**: the `warpspec-gen` suite, `soundness_audit` modules, root suites and the value and intern crates on `9994c7a` (running); the last seeds and the 1,508 earlier models.
+**Still missing**: the `warpspec-gen` suite, `soundness_audit` modules, root suites and the value and intern crates on `9994c7a` (running); the last six seeds again.
 
-**`xtask` tests do not compile here**: `xtask/src/sentinel.rs:518` needs a type for the closure parameter `pass` (`E0282`, rustc 1.100), which also fails clippy for `xtask` with `--all-targets`. The branch does not touch that file, so I have not changed it. I run both in a scratch copy with `pass: bool`.
+**`xtask` tests do not compile here**: `xtask/src/sentinel.rs:518` needs a type for the closure parameter `pass` (`E0282`, rustc 1.100), which also fails clippy for `xtask` with `--all-targets`. The branch does not touch that file, so I have not changed it. The base fails the same way. In a scratch copy with `pass: bool` clippy is clean and 523 tests pass. Three `tlc_cache` tests fail only because this container sets `JAVA_TOOL_OPTIONS`; without it they pass.
+
+**Same, stop, wrong**, each model against TLC
+
+| Models | Build | `auto` | `jit` | `interp` |
+| --- | --- | --- | --- | --- |
+| 3,300 random | `9994c7a` | 3,300 / 0 / 0 | 3,297 / 3 / 0 | 3,300 / 0 / 0 |
+| | base | 3,255 / 38 / 7 | 2,827 / 466 / 7 | 3,258 / 35 / 7 |
+| | v0.4.0 | 3,135 / 103 / 62 | 2,716 / 522 / 62 | 3,077 / 206 / 17 |
+| 1,504 earlier | `9994c7a` | 1,394 / 110 / 0 | 1,281 / 223 / 0 | 1,394 / 110 / 0 |
+
+v0.4.0's *same* includes the answers with TLC's exit code but without counts or trace (702 on `auto`, 703 on `jit`). Four more earlier models (`e/v/nxt-*-asg`) are left out: TLC itself dies there with a Java `RuntimeException` and exit 1, which is no verdict. `auto` and `interp` give exit 75, as the base does.
+
+**83 of the earlier models need the owner's word.** v0.4.0 gives TLC's exit 75 without counts, and this branch and the base stop, on `auto` and `interp`: an error in an initial state on a value whose source the interpreter does not track. TLC's own counts there depend on whether its call-stack tool recorded where the value was built. That refusal is documented in `docs/tlc-compatibility.md`, and came with #701 before the base, not with this branch. No random model meets it.
 
 **Known and open, forced `jit` only.** `auto` and `interp` answer every one. v0.4.0 answers:
 
