@@ -219,7 +219,7 @@ fn check_operand(
     let (init, next, constraint) = (at(Tested::Init), at(Tested::Next), at(Tested::Constraint));
     let tla = format!(
         r"---- MODULE {name} ----
-EXTENDS Integers, Sequences
+EXTENDS Integers, Sequences, FiniteSets, TLC, FiniteSetsExt
 CONSTANT None
 VARIABLES x, k, w
 C == {{2}}
@@ -344,23 +344,127 @@ fn a_member_asked_of_an_operand_that_is_no_set_is_tlcs_error() {
 }
 
 /// TLC never lists a set no test asks for, and a compiled search that would list it stops
-/// without an answer rather than reporting the error of doing so
+/// without an answer rather than reporting the error of doing so. Operations that test
+/// membership without listing the non-set operand are answered on every backend
 #[test]
 fn an_unlisted_set_of_an_operand_that_is_no_set_raises_nothing() {
     let trace = [0, 1].map(|k| state(0, k, "None"));
-    for (name, test) in [
-        ("InTuple", r"Len(<<W \cup C>>) = 1"),
-        ("InUnion", r"2 \in (C \cup UNION {W, C})"),
-        ("InSubset", r"C \subseteq (W \cup C)"),
-        ("InEmptySubset", r"{} \subseteq (W \cup C)"),
+    let violation = Answer::violated("Inv", (4, 4, 2), &trace);
+    for (name, test, compiled) in [
+        (
+            "InTuple",
+            r"Len(<<W \cup C>>) = 1",
+            Some(Decline::Runner("unsupported")),
+        ),
+        (
+            "InUnion",
+            r"2 \in (C \cup UNION {W, C})",
+            Some(Decline::Runner("unsupported")),
+        ),
+        ("InSubset", r"C \subseteq (W \cup C)", None),
+        ("InEmptySubset", r"{} \subseteq (W \cup C)", None),
+        (
+            "FiltTuple",
+            r"Len(<<{e \in W : TRUE}>>) = 1",
+            Some(Decline::Runner("unsupported")),
+        ),
+        ("FiltUnion", r"2 \in (C \cup {e \in W : e > 0})", None),
+        (
+            "PowerTuple",
+            r"Len(<<SUBSET W>>) = 1",
+            Some(Decline::Runner("unsupported")),
+        ),
+        (
+            "FuncSetTuple",
+            r"Len(<<[C -> W]>>) = 1",
+            Some(Decline::Runner("unsupported")),
+        ),
+        (
+            "RecSetTuple",
+            r"Len(<<[a : W]>>) = 1",
+            Some(Decline::Generation("set size:")),
+        ),
+        (
+            "ProdTuple",
+            r"Len(<<W \X C>>) = 1",
+            Some(Decline::Generation("set size:")),
+        ),
+        ("DomCup", r"2 \in DOMAIN [e \in (W \cup C) |-> 1]", None),
     ] {
         check_operand(
             name,
             test,
             &[Tested::Invariant],
             "T => k # 1",
+            compiled,
+            violation,
+        );
+    }
+}
+
+/// Listing a lazy set over a non-set raises TLC's evaluation error across `DOMAIN`, `TLCEval`,
+/// lazy `\cap` enumeration (`SetCapValue$Enumerator`), and `FoldSet`, and a function body whose
+/// domain reduces only when `W` is a set still runs its errors there
+#[test]
+fn listing_or_domain_of_lazy_non_set_matches_tlc_errors() {
+    let none = [state(0, 0, "None")];
+    for (name, test, want, compiled) in [
+        (
+            "DomCap",
+            r"2 \in DOMAIN [e \in (W \cap w) |-> 1]",
+            Answer::invariant_error(75, "Inv", (1, 3, 1), &none),
+            None,
+        ),
+        (
+            "DomMinus",
+            r"2 \in DOMAIN [e \in (W \ C) |-> 1]",
+            Answer::invariant_error(75, "Inv", (1, 3, 1), &none),
+            None,
+        ),
+        (
+            "DomDivZero",
+            r"2 \in DOMAIN [e \in (W \cup C) |-> 1 \div 0]",
+            Answer::invariant_error(75, "Inv", (2, 3, 1), &[]),
             Some(Decline::Runner("unsupported")),
-            Answer::violated("Inv", (4, 4, 2), &trace),
+        ),
+        (
+            "TlcEvalCup",
+            r"TLCEval(W \cup C) \subseteq 1..9",
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &none),
+            None,
+        ),
+        (
+            "BothCap",
+            r"((W \cup C) \cap (W \cup C)) \subseteq 1..9",
+            Answer::invariant_error(75, "Inv", (1, 3, 1), &none),
+            None,
+        ),
+        (
+            "IfBothCap",
+            r"((IF x = 9 THEN {1} ELSE W \cup C) \cap (W \cup C)) \subseteq 1..9",
+            Answer::invariant_error(75, "Inv", (1, 3, 1), &none),
+            None,
+        ),
+        (
+            "FiltBothCap",
+            r"({e \in W : e < 9} \cap (W \cup C)) \subseteq 1..9",
+            Answer::invariant_error(75, "Inv", (1, 3, 1), &none),
+            None,
+        ),
+        (
+            "FoldFilt",
+            r"FoldSet(LAMBDA a, b : a + b, 0, {e \in W : e < 9}) < 99",
+            Answer::invariant_error(75, "Inv", (1, 1, 1), &none),
+            None,
+        ),
+    ] {
+        check_operand(
+            name,
+            test,
+            &[Tested::Invariant],
+            "T => k # 1",
+            compiled,
+            want,
         );
     }
 }
