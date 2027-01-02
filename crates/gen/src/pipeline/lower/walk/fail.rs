@@ -14,7 +14,7 @@ use super::made::{Lengthens, Making};
 use super::{Ctx, Ending, Lowering, one, u64v};
 use crate::pipeline::core_ir::{Block, CoreVal, FaultSiteId};
 use crate::pipeline::lower::rep::Rep;
-use crate::pipeline::lower::state::{Field, Room};
+use crate::pipeline::lower::state::{Field, Limits, Room};
 
 /// Where a walk stops
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +26,9 @@ pub(super) enum At {
     /// At a successor made more times than a claim can count
     Copies,
 }
+
+/// A walk of Next stopped on a value the encoding cannot hold
+const MISFIT: FaultKind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
 
 /// Where a slot walk's result holds the code of the fault that ended it, above its outcome
 pub const FAULT_SHIFT: u64 = 32;
@@ -191,43 +194,45 @@ impl<'m> Ctx<'m> {
         made
     }
 
-    /// Whether a value that does not fit gets a number. Only a build and the functions it shares
-    /// say which value it was
-    fn numbers_misfits(&self) -> bool {
-        matches!(self.role, Role::Slot(Delivery::Build(_)) | Role::Region(_))
-    }
-
-    /// The number a build leaves for the value being made, which has no `room`
-    fn misfit(&self, room: Room) -> LR<SiteRef> {
-        if !self.numbers_misfits() {
-            return Ok(SiteRef::None);
-        }
-        let misfit = self.l.misfit(self.making.get(), room)?;
+    /// The numbers, one after the other, a build leaves for the value being made where it has no
+    /// room of `rooms`, given the first
+    fn misfits(&self, rooms: &[Room]) -> LR<SiteNumber> {
+        let making = self.making.get();
+        let new = rooms.iter().map(|room| self.l.misfit(making, *room));
+        let new = new.collect::<LR<Vec<_>>>()?;
         let mut misfits = self.l.misfits.borrow_mut();
-        let place = match misfits.iter().position(|m| *m == misfit) {
+        let place = match misfits.windows(new.len()).position(|old| old == new) {
             Some(place) => place,
             None => {
-                misfits.push(misfit);
-                misfits.len() - 1
+                misfits.extend(new);
+                misfits.len() - rooms.len()
             }
         };
-        match SiteNumber::at(self.l.sites.len() + place) {
-            Some(number) => Ok(number.site()),
+        let sites = self.l.sites.len();
+        match (SiteNumber::at(sites + place)).zip(SiteNumber::at(sites + misfits.len())) {
+            Some((first, _)) => Ok(first),
             None => self.l.no("more checks than a site number counts"),
         }
     }
 
-    /// Stops the walk on `v`, which does not fit `field`, at the limit of it that `v` is past
+    /// Stops the walk on `x`, which does not fit `field`, at the limit of it that `x` is past
     pub(super) fn unfit(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        v: &StagedVal,
+        x: &StagedVal,
         (field, rep): (&Field, &Rep),
     ) -> LR<()> {
-        if !self.numbers_misfits() {
+        if !matches!(self.role, Role::Slot(Delivery::Build(_))) {
             return self.fail(b, At::Room(Room::Forms));
         }
-        field.outgrown(b, v, rep, self.u(), &|b, room| self.fail(b, At::Room(room)))
+        let limits = Limits::of(field, rep, self.u())?;
+        let first = self.misfits(limits.rooms())?.site();
+        self.fail_numbered(b, MISFIT, &|b| {
+            Ok(match self.l.diagnoses.past(b, x, rep, &limits)? {
+                Some(past) => u64v(first.word()).wrapping_add(past)?,
+                None => u64v(first.word()),
+            })
+        })
     }
 
     /// Stops the walk at `at`
@@ -243,18 +248,21 @@ impl<'m> Ctx<'m> {
                 None => return bug("a check at an unknown site"),
             },
             At::Room(room) => {
-                let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
-                return self.fail_at(b, kind, self.misfit(room)?);
+                // only a build says which value it was
+                let site = match self.role {
+                    Role::Slot(Delivery::Build(_)) => self.misfits(&[room])?.site(),
+                    _ => SiteRef::None,
+                };
+                return self.fail_at(b, MISFIT, site);
             }
-            At::Copies => FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next),
+            At::Copies => MISFIT,
         };
         self.fail_kind(b, kind)
     }
 
     /// Stops the walk on a successor that leaves a variable unassigned
     pub(super) fn fail_incomplete(&self, b: &mut BlockBuilder<'_, '_>) -> LR<()> {
-        let kind = FaultKind::new(FaultCause::EncodingLimit, FaultStage::Next);
-        self.fail_at(b, kind, SiteRef::Incomplete)
+        self.fail_at(b, MISFIT, SiteRef::Incomplete)
     }
 
     /// Stops the walk where a batch of successors has no room left, a trap no site records
@@ -283,6 +291,16 @@ impl<'m> Ctx<'m> {
     }
 
     fn fail_at(&self, b: &mut BlockBuilder<'_, '_>, kind: FaultKind, at: SiteRef) -> LR<()> {
+        self.fail_numbered(b, kind, &|_| Ok(u64v(at.word())))
+    }
+
+    /// Stops the walk with `kind` where a build that says so leaves the word `number` computes
+    fn fail_numbered(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        kind: FaultKind,
+        number: &dyn Fn(&mut BlockBuilder<'_, '_>) -> LR<StagedVal>,
+    ) -> LR<()> {
         match &self.role {
             Role::Slot(_) => {
                 let (delivery, t) = self.delivery()?;
@@ -294,8 +312,11 @@ impl<'m> Ctx<'m> {
                         Ok(b.ret(sink.result(true))?)
                     }
                     Delivery::Build(c) => {
-                        b.if_then(c.mark_site.get(), |b| {
-                            b.assign(t.place().index(u64v(0))?, u64v(at.word()))
+                        carry(|k| {
+                            b.if_then(c.mark_site.get(), |b| {
+                                let word = k.hold(number(b))?;
+                                b.assign(t.place().index(u64v(0))?, word)
+                            })
                         })?;
                         b.assign(c.it.place().index(u64v(0))?, u64v(0))?;
                         Ok(b.ret(self.l.build_result(stopped(kind.to_code()), t, &c.it))?)

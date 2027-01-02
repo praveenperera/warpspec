@@ -66,7 +66,7 @@ use self::compare::Compared;
 use self::parts::{Parts, Vars};
 use self::regions::Regions;
 use self::rep::{CompoundKeys, Rep, Universes};
-use self::state::Field;
+use self::state::{Diagnoses, Field};
 use self::stop::{LR, bug};
 use self::walk::{Lowering, PrunedChecks as EdgeChecks};
 use super::analysis::{temporal_plan, uncompiled_checks};
@@ -337,6 +337,7 @@ fn build_raw(
         Repeats::Called => Regions::of(program, &u, &parts, &tested),
     };
     let made = walk::Made::by(program, &fields);
+    let diagnoses = Diagnoses::of(fields.iter().zip(&var_reps), &u)?;
     let l = Lowering {
         u: &u,
         fields: &fields,
@@ -344,6 +345,7 @@ fn build_raw(
         sites: &program.sites,
         unsited: RefCell::default(),
         misfits: RefCell::default(),
+        diagnoses: &diagnoses,
         names: &input.program.vars,
         made: &made,
         tree: &input.startup.tree,
@@ -602,6 +604,7 @@ fn module(
     }
     out.add_abi_model_consts()?;
     l.declare(&mut out)?;
+    l.diagnoses.declare(&mut out, l.u)?;
     out.add_u64_const("W", words)?;
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;

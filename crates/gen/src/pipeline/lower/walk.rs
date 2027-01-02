@@ -60,7 +60,7 @@ use super::mask::UniverseId;
 use super::parts::{Part, Parts, Vars};
 use super::regions::Regions;
 use super::rep::{Rep, Universes};
-use super::state::{Field, Room};
+use super::state::{Diagnoses, Field, Room};
 use super::stop::{LR, Stop, bug, carry};
 use super::symmetry;
 use crate::pipeline::control::Polling;
@@ -93,6 +93,8 @@ pub struct Lowering<'m> {
     pub unsited: RefCell<Vec<FaultKind>>,
     /// The values found so far that a walk stops on because they do not fit
     pub misfits: RefCell<Vec<Misfit>>,
+    /// The functions that say which limit a value is past, which the search's module declares
+    pub diagnoses: &'m Diagnoses,
     /// The names of the state variables
     pub names: &'m [String],
     /// What makes each temporary and where its value goes

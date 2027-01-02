@@ -76,7 +76,7 @@ impl Field {
                 all
             }
             (Field::Fun { keys, range }, Rep::Fun(k, r)) => {
-                let mut all = has_keys(v, keys, *k, u)?;
+                let mut all = v.clone().field(0)?.eq(u64v(key_bits(keys, *k, u)?))?;
                 for (key, f) in keys.iter().zip(range) {
                     let g = key_position(u, *k, key)? as u64;
                     let at = v.clone().field(1)?.index(StagedVal::u64(g))?;
@@ -487,18 +487,13 @@ impl Field {
     }
 }
 
-/// Whether the function `v` has exactly `keys`
-pub(super) fn has_keys(
-    v: &StagedVal,
-    keys: &[CanonValue],
-    k: Keys,
-    u: &Universes,
-) -> LR<StagedVal> {
-    let mut want = 0u64;
+/// The bits the register form of a function of exactly `keys` has for them
+pub(super) fn key_bits(keys: &[CanonValue], k: Keys, u: &Universes) -> LR<u64> {
+    let mut bits = 0u64;
     for x in keys {
-        want |= 1 << key_position(u, k, x)?;
+        bits |= 1 << key_position(u, k, x)?;
     }
-    Ok(v.clone().field(0)?.eq(StagedVal::u64(want))?)
+    Ok(bits)
 }
 
 /// Whether every part holds its register form, as [`Field::fits_rep`] answers

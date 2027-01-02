@@ -1,15 +1,18 @@
 //! How much a stored part has room for, and which limit a value it cannot hold is past
 //!
 //! [`Field::fits`] alone decides whether a value fits. What is here only says more of one that did
-//! not, on the path where the walk stops, with a few tests that cost the same whatever a part holds
+//! not, on the path where the walk stops, with a few tests that cost the same whatever a part
+//! holds. A model stores like parts in many places, so the tests are in functions they share
 
-use warpspec_lir::build::{BlockBuilder, StagedVal};
+use warpspec_lir::build::{BlockBuilder, ModuleBuilder, StagedArg, StagedVal};
+use warpspec_lir::ir::{Int, Pass, Ty};
 
-use super::super::rep::{Rep, Universes, index};
+use super::super::rep::{PackId, Rep, Universes, index};
 use super::super::stop::{LR, carry};
 use super::super::walk::u64v;
 use super::Field;
 use super::coding::named;
+use super::write::key_bits;
 
 /// The most limits a stop tests for before it gives the ones left together
 const TESTED: usize = 16;
@@ -51,41 +54,205 @@ impl Room {
     }
 }
 
-/// One limit a value may be past, with whether it is within it
-struct Test {
-    within: StagedVal,
-    room: Room,
+/// The limits a value that does not fit one part may be past, with what tells them apart
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    tests: Vec<Test>,
+    rooms: Vec<Room>,
+    /// The place in `rooms` of the limit a value within every test is past
+    last: usize,
 }
 
-impl Field {
-    /// Ends the walk with `past`, given the limit of this part that `v` is past. `v` does not
-    /// fit, and where the tests leave several limits it is [`Room::Forms`]
-    pub fn outgrown(
-        &self,
-        b: &mut BlockBuilder<'_, '_>,
-        v: &StagedVal,
-        rep: &Rep,
-        u: &Universes,
-        past: &dyn Fn(&mut BlockBuilder<'_, '_>, Room) -> LR<()>,
-    ) -> LR<()> {
-        let mut rest = Vec::new();
-        self.limits(&mut rest);
-        let mut tests = Vec::new();
-        if rest.len() > 1 {
-            rest.clear();
-            self.tests(v, rep, u, &mut tests, &mut rest)?;
+/// A value within one limit: `check` holds for what `path` leads to
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Test {
+    path: Vec<u32>,
+    check: Check,
+    /// The place of the limit in [`Limits::rooms`]
+    room: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Check {
+    Between {
+        min: i64,
+        max: i64,
+    },
+    /// A function with exactly the keys of these bits
+    Keys(u64),
+    /// At most this many elements, of a sequence packed this way
+    Elements {
+        most: u64,
+        pack: Option<PackId>,
+    },
+    /// At most this many members
+    Members(u64),
+}
+
+impl Limits {
+    /// The limits of `field`, whose values live in registers as `rep`
+    pub fn of(field: &Field, rep: &Rep, u: &Universes) -> LR<Self> {
+        let mut found = Found::default();
+        field.limits(&mut found.rest);
+        if found.rest.len() > 1 {
+            found.rest.clear();
+            field.tests(&mut Vec::new(), rep, u, &mut found)?;
         }
+        let Found { mut tests, rest } = found;
         let last = match rest.as_slice() {
-            [] => tests.pop().map_or(Room::Forms, |t| t.room),
+            [] => tests.pop().map_or(Room::Forms, |(_, _, room)| room),
             [room] => *room,
             _ => Room::Forms,
         };
-        for Test { within, room } in tests {
-            carry(|k| b.guard(within, |b| k.hold(past(b, room))))?;
-        }
-        past(b, last)
+        let mut rooms = Vec::new();
+        let mut place = |room| match rooms.iter().position(|r| *r == room) {
+            Some(place) => place,
+            None => {
+                rooms.push(room);
+                rooms.len() - 1
+            }
+        };
+        let tests = tests.into_iter().map(|(path, check, room)| Test {
+            path,
+            check,
+            room: place(room),
+        });
+        let tests = tests.collect();
+        let last = place(last);
+        Ok(Self { tests, rooms, last })
     }
 
+    /// Each limit once, in the order [`Self::past`] numbers them
+    pub fn rooms(&self) -> &[Room] {
+        &self.rooms
+    }
+
+    /// Returns the place in [`Self::rooms`] of the limit that `v` is past. `v` does not fit, and
+    /// where the tests leave several limits it is [`Room::Forms`]
+    pub fn past(&self, b: &mut BlockBuilder<'_, '_>, v: &StagedVal, u: &Universes) -> LR<()> {
+        for Test { path, check, room } in &self.tests {
+            let mut part = v.clone();
+            for &i in path {
+                part = part.field(i)?;
+            }
+            let within = match check {
+                Check::Between { min, max } => {
+                    let low = part.clone().ge(StagedVal::i64(*min))?;
+                    low.and(part.le(StagedVal::i64(*max))?)?
+                }
+                Check::Keys(keys) => part.field(0)?.eq(u64v(*keys))?,
+                Check::Elements { most, pack } => {
+                    let len = match pack {
+                        Some(id) => u.seq_pack(*id).len(&part)?,
+                        None => part.field(0)?,
+                    };
+                    len.le(u64v(*most))?
+                }
+                Check::Members(most) => part.field(0)?.le(u64v(*most))?,
+            };
+            b.guard(within, |b| b.ret(u64v(*room as u64)))?;
+        }
+        Ok(b.ret(u64v(self.last as u64))?)
+    }
+}
+
+/// The functions that say which limit of a stored part a value is past
+#[derive(Default)]
+pub struct Diagnoses(Vec<(Rep, Limits)>);
+
+impl Diagnoses {
+    /// One for each kind of part in `parts` with limits to tell apart
+    pub fn of<'f>(parts: impl Iterator<Item = (&'f Field, &'f Rep)>, u: &Universes) -> LR<Self> {
+        let mut all = Self::default();
+        for (field, rep) in parts {
+            all.add(field, rep, u)?;
+        }
+        Ok(all)
+    }
+
+    /// Adds `field`, its entries and their columns, each of which a walk may store alone
+    fn add(&mut self, field: &Field, rep: &Rep, u: &Universes) -> LR<()> {
+        for (entry, rep) in parts(field, rep) {
+            for (column, rep) in parts(entry, rep) {
+                self.add_one(column, rep, u)?;
+            }
+            self.add_one(entry, rep, u)?;
+        }
+        self.add_one(field, rep, u)
+    }
+
+    fn add_one(&mut self, field: &Field, rep: &Rep, u: &Universes) -> LR<()> {
+        let limits = Limits::of(field, rep, u)?;
+        if !limits.tests.is_empty() && self.place(rep, &limits).is_none() {
+            self.0.push((rep.clone(), limits));
+        }
+        Ok(())
+    }
+
+    fn place(&self, rep: &Rep, limits: &Limits) -> Option<usize> {
+        self.0.iter().position(|(r, l)| r == rep && l == limits)
+    }
+
+    /// Defines the functions, once the universes are declared
+    pub fn declare(&self, out: &mut ModuleBuilder, u: &Universes) -> LR<()> {
+        for (i, (rep, limits)) in self.0.iter().enumerate() {
+            carry(|held| {
+                out.func(past(i), Ty::Int(Int::U64), false, |f| {
+                    let x = f.param("x", rep.ty(u), Pass::Value)?;
+                    held.hold(limits.past(&mut f.body(), &x.get(), u))
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The place in `limits.rooms()` of the one that `x`, a value of `rep` that does not fit, is
+    /// past, none where there is one limit or no function for such a part
+    pub fn past(
+        &self,
+        b: &BlockBuilder<'_, '_>,
+        x: &StagedVal,
+        rep: &Rep,
+        limits: &Limits,
+    ) -> LR<Option<StagedVal>> {
+        let Some(i) = self.place(rep, limits) else {
+            debug_assert!(
+                limits.tests.is_empty(),
+                "a stored part without its diagnosis"
+            );
+            return Ok(None);
+        };
+        Ok(Some(b.call(&past(i), vec![StagedArg::value(x.clone())])?))
+    }
+}
+
+fn past(i: usize) -> String {
+    format!("past_limit_{i}")
+}
+
+/// The parts of `field` one level down
+fn parts<'f>(field: &'f Field, rep: &'f Rep) -> Vec<(&'f Field, &'f Rep)> {
+    match (field, rep) {
+        (Field::Fun { range, .. } | Field::Map { range, .. }, Rep::Fun(_, r)) => {
+            range.iter().map(|f| (f, &**r)).collect()
+        }
+        (Field::Seq { elems, .. }, Rep::Seq(r, _)) => elems.iter().map(|f| (f, &**r)).collect(),
+        (Field::Tuple(fs), Rep::Tuple(rs)) => fs.iter().zip(rs).collect(),
+        (Field::Record(fs), Rep::Record(rs)) => (rs.iter())
+            .filter_map(|(name, r)| Some((named(fs, name).ok()?, r)))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The tests found so far, and the limits no test is for
+#[derive(Default)]
+struct Found {
+    tests: Vec<(Vec<u32>, Check, Room)>,
+    rest: Vec<Room>,
+}
+
+impl Field {
     /// Adds each limit of this part that `out` lacks
     fn limits(&self, out: &mut Vec<Room>) {
         let mut add = |room| {
@@ -118,67 +285,50 @@ impl Field {
         }
     }
 
-    /// The tests that tell the limits of this part of `v` apart, and in `rest` those no test is for
-    fn tests(
-        &self,
-        v: &StagedVal,
-        rep: &Rep,
-        u: &Universes,
-        tests: &mut Vec<Test>,
-        rest: &mut Vec<Room>,
-    ) -> LR<()> {
-        if tests.len() >= TESTED {
-            self.limits(rest);
+    /// Adds the tests that tell the limits of this part apart, and the limits no test is for.
+    /// `path` leads to the part from the value tested
+    fn tests(&self, path: &mut Vec<u32>, rep: &Rep, u: &Universes, found: &mut Found) -> LR<()> {
+        if found.tests.len() >= TESTED {
+            self.limits(&mut found.rest);
             return Ok(());
         }
+        let mut test = |check, room| found.tests.push((path.clone(), check, room));
         match (self, rep) {
             (Field::Int { min, max, .. }, Rep::Int) => {
-                let low = v.clone().ge(StagedVal::i64(*min))?;
-                tests.push(Test {
-                    within: low.and(v.clone().le(StagedVal::i64(*max))?)?,
-                    room: Room::Integer {
-                        min: *min,
-                        max: *max,
-                    },
-                });
+                let (min, max) = (*min, *max);
+                test(Check::Between { min, max }, Room::Integer { min, max });
             }
             (Field::Tuple(fs), Rep::Tuple(rs)) => {
                 for (i, (f, r)) in fs.iter().zip(rs).enumerate() {
-                    f.tests(&v.clone().field(index(i)?)?, r, u, tests, rest)?;
+                    path.push(index(i)?);
+                    f.tests(path, r, u, found)?;
+                    path.pop();
                 }
             }
             (Field::Record(fs), Rep::Record(rs)) => {
                 for (i, (name, r)) in rs.iter().enumerate() {
-                    let part = v.clone().field(index(i)?)?;
-                    named(fs, name)?.tests(&part, r, u, tests, rest)?;
+                    path.push(index(i)?);
+                    named(fs, name)?.tests(path, r, u, found)?;
+                    path.pop();
                 }
             }
             (Field::Fun { keys, range }, Rep::Fun(k, _)) => {
-                tests.push(Test {
-                    within: super::write::has_keys(v, keys, *k, u)?,
-                    room: Room::Forms,
-                });
-                range.iter().for_each(|f| f.limits(rest));
+                test(Check::Keys(key_bits(keys, *k, u)?), Room::Forms);
+                range.iter().for_each(|f| f.limits(&mut found.rest));
             }
             (Field::Seq { elems, .. }, Rep::Seq(_, spec)) => {
-                let len = match spec.pack {
-                    Some(id) => u.seq_pack(id).len(v)?,
-                    None => v.clone().field(0)?,
-                };
-                tests.push(Test {
-                    within: len.le(u64v(elems.len() as u64))?,
-                    room: longest(elems),
-                });
-                elems.iter().for_each(|f| f.limits(rest));
+                let (most, pack) = (elems.len() as u64, spec.pack);
+                test(Check::Elements { most, pack }, longest(elems));
+                elems.iter().for_each(|f| f.limits(&mut found.rest));
             }
             (Field::Sparse { elems, .. }, Rep::Members(..)) => {
-                tests.push(Test {
-                    within: v.clone().field(0)?.le(u64v(elems.len() as u64))?,
-                    room: Room::Members(count(elems)),
-                });
-                rest.push(member(elems));
+                test(
+                    Check::Members(elems.len() as u64),
+                    Room::Members(count(elems)),
+                );
+                found.rest.push(member(elems));
             }
-            _ => self.limits(rest),
+            _ => self.limits(&mut found.rest),
         }
         Ok(())
     }

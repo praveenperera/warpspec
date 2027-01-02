@@ -39,7 +39,7 @@ use crate::pipeline::types::{DeclineReason, LayoutDecision};
 
 pub use coding::{Entry, expand_mask};
 pub use plan::scalar_rep;
-pub use room::Room;
+pub use room::{Diagnoses, Limits, Room};
 
 /// One part of a variable's packed form
 #[derive(Clone, Debug)]
