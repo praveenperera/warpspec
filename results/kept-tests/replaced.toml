@@ -3882,3 +3882,40 @@ protected_by = [
     "warpspec-host/lib::liveness::tests::stuttering_cycle_uses_the_first_completed_component",
 ]
 reason = "The same model gets TLC's own lasso, with two states before the cycle, where version 0.4.0 gave a shorter one"
+
+[[replaced]]
+test = "warpspec-lir/lower::constants_and_casts_keep_rust_semantics"
+change = "deleted"
+words_gone = ["returns a reference"]
+reason = "It read a model from Rust source text, which nothing does any more: each model is built directly in the lower form"
+
+[[replaced]]
+test = "warpspec-gpu/lib::mock::core_mock_gpu_device_alloc_upload_download_copy_and_oom"
+change = "deleted"
+protected_by = [
+    "warpspec-gpu/lib::mock::bfs::unordered::device_memory_bounds_the_first_buffers_and_each_growth",
+]
+reason = "The old test checked only a stand-in for a GPU; this one runs a whole search on today's stand-in with too little memory, with enough, and with room for half a growth"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_speculative_lookup_refreshes_nothing_until_it_is_adopted"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::only_a_check_that_uses_a_compiled_model_refreshes_and_trims_the_cache",
+]
+reason = "No processor build runs beside a GPU check any more; a check another engine answers still leaves the times of the cached model alone, and one that uses the model refreshes them"
+
+[[replaced]]
+test = "warpspec/cache_eviction::speculative_generation_does_not_evict_while_gpu_probe_is_pending"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::only_a_check_that_uses_a_compiled_model_refreshes_and_trims_the_cache",
+    "warpspec/cache_eviction::no_cache_never_evicts_what_earlier_checks_cached",
+]
+reason = "No processor build runs beside a GPU check any more; a check that stores no compiled model still evicts nothing, and one that stores it evicts the oldest"
+
+[[replaced]]
+test = "warpspec/upgrade::legacy_cleanup_removes_unused_companion_when_builtin"
+change = "deleted"
+protected_by = ["warpspec/upgrade::an_upgrade_leaves_an_old_generator_program_alone"]
+reason = "The option that removed the separate generator of an old release is gone, as the changelog says; the test checks that asking for it stops and that the file stays"
