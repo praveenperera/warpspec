@@ -1,7 +1,7 @@
 //! Property checks across substituted module boundaries, compared with single-worker TLC
 
 use crate::harness::{closing, counts, json, run};
-use crate::support::{BACKENDS, Tlc, arg, assert_report, write_spec};
+use crate::support::{BACKENDS, arg, write_spec};
 use serde_json::{Value, json};
 
 fn check(main: &str, base: &str, cfg: &str, code: i32, verify: impl Fn(&Value)) {
@@ -55,11 +55,6 @@ Double(op(_), a) == Box(op, a)
 ====",
         "INIT Init\nNEXT Next\nPROPERTY Prop\nPROPERTY Tautology\n",
         |backend, code, v| {
-            // compiled liveness takes no operator as an atom's parameter
-            if matches!(backend, "jit" | "rustc") {
-                assert_report(backend, code, v, &Tlc::Unsupported);
-                return;
-            }
             assert_eq!(code, Some(12), "{backend}: {v}");
             assert_eq!(
                 v["violation"],
