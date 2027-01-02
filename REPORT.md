@@ -108,29 +108,33 @@ Other tests that went:
 
 ## Status
 
-- **Done:** all tasks in the brief are committed and pushed, at `5e7762be`. No source edit is pending.
-- **Now:** the filtered `soundness_audit` modules are running. The full `check` suite runs after them.
-- **Left:** those two results, a rerun of the `single_binary` test below, `check-arch` and `check-internal-ids` on the last commit, and the final report.
-- **Slowing it down:** nothing hangs. Tests that build with the rustc backend take most of the time (`generate_mode` alone took 28 minutes). Disk and memory are fine.
+- **Done:** all tasks in the brief are committed and pushed, at `5e7762be`.
+- **Now:** the full `check` suite waits for `view_identity`, which builds with rustc, and then runs.
+- **Left:** those two results and the final report.
 
 ## Checks
 
+All at `5e7762be`, unless a row says otherwise.
+
 | Check | Result |
 | --- | --- |
-| Clippy, `-D warnings`: workspace | clean at `6203e728` |
-| Clippy, `-D warnings`: `xtask` and `crates/host` | clean at `5dfeaaf8` |
-| `cargo fmt --all -- --check` | clean at `5dfeaaf8` |
-| `cargo xtask check-arch` | clean at the tree of `b10b4859` |
-| `cargo xtask check-internal-ids` | clean at `5dfeaaf8` |
+| Clippy with `-D warnings`: workspace, `xtask`, `xtask/fetch-corpus` | clean |
+| Clippy with `-D warnings`: `crates/host` | clean at `5dfeaaf8`. Only blank lines changed there since |
+| `cargo fmt --all -- --check`, also for `xtask` | clean |
+| `cargo xtask check-arch`, `cargo xtask check-internal-ids` | clean |
 | `scripts` unit tests | 68 passed |
-| `crates/host`, `--lib` | 230 passed at `5dfeaaf8` |
+| `crates/host`, `--lib` | 230 passed |
 | `tlc` 130, `tool_frames` 72, `cli_surface` 45, `alias` 19, `tlc_ints` 10 | passed |
 | `gen_outputs`, `codegen_budget`, `cache_doctor`, `live_spill`, `--bins` (204) | passed |
-| `conform` 46, `generate_mode` 28, `parity_modes_and_determinism`, `print_order`, `pruned_sim_and_rep_join` | passed |
-| `single_binary` | 1 passed, 1 failed: `single_binary_without_cargo_or_path_checks_all_modes` expects the interpreter to answer first, and the JIT did, with exit 0. The machine was busy. To be rerun alone |
+| `conform` 46, `generate_mode` 28, `parity_modes_and_determinism`, `print_order`, `pruned_sim_and_rep_join` | passed. The last four at `5dfeaaf8` |
+| `tier0`, `tier0_io`, `progress`, `dfid`, `finalize_fixtures`, `schema`, `cache_eviction`, `code_cache`, `emission_order`, `eval_errors`, `dispatch_faults`, `dispatch_soundness` | passed |
+| `soundness_audit` modules `conformance`, `init_order`, `intern_order`, `interacting_failures`, `sim_*`, `after_run`, `exit_codes`, `generator_record`, `trace_rebuild` | 198 passed |
+| `single_binary_without_cargo_or_path_checks_all_modes` | flaky, and was before my changes. It expects the interpreter to finish a cold check before the JIT is ready. Over 300 runs here the JIT won 23 times on `7e32ce302` and 29 times now, always with the same verdict |
 | interp, value, tlc-value, abi, trace, intern and lir crates | passed but for the tests in the next two rows |
 | 8 interp tests in `community`, `parity` and `scoped_corpus` | fail: the example corpus is not on this machine |
 | 9 lir tests in `diff_fuzz` | fail: clang's AddressSanitizer library is not on this machine. My change in that crate is one message |
-| Filtered `soundness_audit`, full `check` | running or waiting |
+| `view_identity`, full `check` | running |
 
-The new tests, run against the source of `7e32ce302`, fail as they should. The exceptions restore coverage of behavior that was not lost, such as `error_exits_follow_the_search_mode`.
+The new tests, run against the source of `7e32ce302`, fail as they should. The exceptions restore coverage of behavior that was not lost: `error_exits_follow_the_search_mode`, `a_trace_dump_holds_every_value_as_tlcs_json`, `an_overflow_in_an_action_constraint_is_tlcs_error`, `a_temporal_check_under_symmetry_searches_every_state_and_says_so`.
+
+Not run: the unfiltered `soundness_audit` (the brief forbids it), the other root suites, `just pre-push` as one command (its parts ran by hand, without the lir and corpus tests above), anything on a GPU or on macOS, and `crates/host` with `--release`, `chaos` and `perf_worker_liveness`.
