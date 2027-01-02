@@ -827,6 +827,7 @@ unsafe impl StartupSource for StartupSnapshot {
             permutations,
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
+            exprs,
             let_groups,
             request,
         })

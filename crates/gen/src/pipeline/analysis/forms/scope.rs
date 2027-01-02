@@ -216,6 +216,13 @@ pub(crate) struct Holders {
 #[derive(Clone)]
 pub(super) struct Scope<'a>(Option<Rc<(Layer<'a>, Scope<'a>)>>);
 
+/// One slot captured in a frame from startup
+#[derive(Clone)]
+pub(super) enum CapturedSlot<'a> {
+    Constant(ConstProps),
+    Argument(&'a Expr, Scope<'a>),
+}
+
 #[derive(Clone)]
 pub(super) enum Layer<'a> {
     Let(&'a LetGroup),
@@ -226,8 +233,8 @@ pub(super) enum Layer<'a> {
     Updated(ExceptUpdate<'a>, Scope<'a>),
     /// The parameters of the definition with this body
     Parameters(ExprId),
-    /// Values startup normalized, with inspected shape properties
-    Constants(ConstProps),
+    /// Startup-captured values and lazy argument expressions
+    Captured(Vec<CapturedSlot<'a>>),
     Values,
 }
 
@@ -286,11 +293,11 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
                 (d.params.is_empty() && !d.recursive).then(|| (&d.body, at.clone()))
             }
             Layer::Arguments(args, caller) => Some((args.get(slot.idx as usize)?, caller.clone())),
-            Layer::Members(..)
-            | Layer::Updated(..)
-            | Layer::Parameters(_)
-            | Layer::Constants(_)
-            | Layer::Values => None,
+            Layer::Captured(slots) => match slots.get(slot.idx as usize)? {
+                CapturedSlot::Argument(expr, scope) => Some((*expr, scope.clone())),
+                CapturedSlot::Constant(_) => None,
+            },
+            Layer::Members(..) | Layer::Updated(..) | Layer::Parameters(_) | Layer::Values => None,
         }
     }
 
@@ -309,10 +316,12 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Layer::Arguments(args, caller) => args
                 .get(slot.idx as usize)
                 .map_or(Local::Value, |a| Local::Alias(a, caller.clone())),
+            Layer::Captured(slots) => match slots.get(slot.idx as usize) {
+                Some(CapturedSlot::Argument(expr, scope)) => Local::Alias(expr, scope.clone()),
+                Some(CapturedSlot::Constant(_)) | None => Local::Value,
+            },
             Layer::Parameters(_) => Local::Argument,
-            Layer::Members(..) | Layer::Updated(..) | Layer::Constants(_) | Layer::Values => {
-                Local::Value
-            }
+            Layer::Members(..) | Layer::Updated(..) | Layer::Values => Local::Value,
         }
     }
 
@@ -321,7 +330,10 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Some((Layer::Members(set, at), _)) => Origin::MemberOf(set, at.clone()),
             Some((Layer::Updated(u, at), _)) => Origin::PartOf(*u, at.clone()),
             Some((Layer::Parameters(body), _)) => Origin::Parameter(*body, slot.idx),
-            Some((Layer::Constants(props), _)) => Origin::Constant(*props),
+            Some((Layer::Captured(slots), _)) => match slots.get(slot.idx as usize) {
+                Some(CapturedSlot::Constant(props)) => Origin::Constant(*props),
+                Some(CapturedSlot::Argument(..)) | None => Origin::Unknown,
+            },
             Some((Layer::Let(..) | Layer::Arguments(..) | Layer::Values, _)) | None => {
                 Origin::Unknown
             }

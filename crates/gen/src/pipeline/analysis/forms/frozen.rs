@@ -18,21 +18,6 @@ pub(crate) struct ConstProps {
 }
 
 impl ConstProps {
-    pub(super) fn of(vals: &[&CanonValue]) -> Self {
-        let mut out = Self {
-            enum_sets: true,
-            listed: true,
-            non_interval: true,
-        };
-        for v in vals {
-            let p = Self::of_value(v);
-            out.enum_sets &= p.enum_sets;
-            out.listed &= p.listed;
-            out.non_interval &= p.non_interval;
-        }
-        out
-    }
-
     pub(super) fn of_value(v: &CanonValue) -> Self {
         match v.node() {
             Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => Self {

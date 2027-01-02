@@ -8,7 +8,7 @@ use warpspec_sema::hir::{
 };
 
 use super::super::callgraph::kept;
-use super::super::search::Capture;
+use super::super::search::{Capture, CaptureSlot};
 use super::super::shape::{ShapeId, Shapes};
 use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
 
@@ -18,6 +18,7 @@ use super::{Cx, EXACT_DEPTH, EnvId, Infer, MAX_DEPTH, ROOT, reads_next};
 pub(in crate::pipeline::analysis) enum BinderSite {
     Root,
     Capture(usize, usize),
+    CaptureArg(ExprId, usize),
     Quant(ExprId, u32),
     Let(ExprId),
     Call(OpId),
@@ -117,16 +118,37 @@ impl<'a> Infer<'a, '_> {
     }
 
     pub(super) fn captured(&mut self, action_idx: usize, frames: &[Capture<'a>]) -> EnvId {
+        self.captured_with(frames, &|frame_idx| {
+            BinderSite::Capture(action_idx, frame_idx)
+        })
+    }
+
+    fn captured_with(
+        &mut self,
+        frames: &[Capture<'a>],
+        site_for: &dyn Fn(usize) -> BinderSite,
+    ) -> EnvId {
         frames
             .iter()
             .enumerate()
             .fold(ROOT, |env, (frame_idx, frame)| {
-                let site = BinderSite::Capture(action_idx, frame_idx);
+                let site = site_for(frame_idx);
                 match frame {
-                    Capture::Values(vs) => {
-                        let slots = vs
+                    Capture::Slots(slots) => {
+                        let slots = slots
                             .iter()
-                            .map(|v| Slot::Shape(self.s.value((*v).clone())))
+                            .map(|slot| match slot {
+                                CaptureSlot::Value(v) => Slot::Shape(self.s.value((*v).clone())),
+                                CaptureSlot::Argument(expr, inner) => {
+                                    let inner_env = self.captured_with(inner, &|idx| {
+                                        BinderSite::CaptureArg(expr.id(), idx)
+                                    });
+                                    Slot::Lazy(Scoped {
+                                        expr,
+                                        env: inner_env,
+                                    })
+                                }
+                            })
                             .collect();
                         self.push(env, site, slots)
                     }

@@ -428,26 +428,39 @@ impl FrozenChecks {
             Some(r) => admit(&self.buf[r.clone()]),
             None => Err(opaque()),
         };
-        let binding = |b: &FrozenBinding<Encoded>| match b {
-            FrozenBinding::Value(v) => CapturedBinding::Value(value(v)),
-            FrozenBinding::Thunk(..) | FrozenBinding::Argument(..) => {
-                CapturedBinding::Deferred(DeferredBinding::Argument)
-            }
-            FrozenBinding::Operator(_) => CapturedBinding::Deferred(DeferredBinding::Operator),
-            FrozenBinding::Definition(body, _) => {
-                CapturedBinding::Deferred(DeferredBinding::Definition(*body))
-            }
-        };
-        let scope = |innermost: FrozenScope| {
+        fn project_scope(
+            run: &FrozenRun<Encoded>,
+            value: &dyn Fn(&Encoded) -> Result<CanonValue, AdmissionError>,
+            innermost: FrozenScope,
+        ) -> CapturedScope {
             let chain = std::iter::successors(innermost.map(|id| &run.frames[id.0]), |f| {
                 f.next.map(|id| &run.frames[id.0])
             });
             CapturedScope {
                 frames: chain
-                    .map(|f| f.slots.iter().map(binding).collect())
+                    .map(|f| {
+                        f.slots
+                            .iter()
+                            .map(|b| match b {
+                                FrozenBinding::Value(v) => CapturedBinding::Value(value(v)),
+                                FrozenBinding::Thunk(id, env)
+                                | FrozenBinding::Argument(id, env) => CapturedBinding::Argument(
+                                    *id,
+                                    Box::new(project_scope(run, value, *env)),
+                                ),
+                                FrozenBinding::Operator(_) => {
+                                    CapturedBinding::Deferred(DeferredBinding::Operator)
+                                }
+                                FrozenBinding::Definition(body, _) => {
+                                    CapturedBinding::Deferred(DeferredBinding::Definition(*body))
+                                }
+                            })
+                            .collect()
+                    })
                     .collect(),
             }
-        };
+        }
+        let scope = |innermost: FrozenScope| project_scope(run, &value, innermost);
         let checks = |cs: &[FrozenCheck]| -> Result<Vec<ActiveCheck<'s>>, CompileDecline> {
             cs.iter()
                 .map(|c| {

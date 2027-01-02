@@ -12,10 +12,10 @@ use warpspec_sema::startup::CompilerInput;
 
 use super::super::callgraph::kept;
 use super::super::recursion::RecursionPlans;
-use super::super::{Capture, SearchPlan};
+use super::super::{Capture, CaptureSlot, SearchPlan};
 use super::class::{bound, keyed};
 use super::frozen::{ConstProps, collect_top_init_eqs};
-use super::scope::{FormScope, Holders, Layer, Scope};
+use super::scope::{CapturedSlot, FormScope, Holders, Layer, Scope};
 use super::{Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, Origin, ShapeFrames, VarForms};
 
 /// What an assignment gives a variable
@@ -180,10 +180,7 @@ pub(in crate::pipeline::analysis) fn variables<'a>(
     scan.assignment = Assignment::Next { slots: 0 };
     scan.seen.fill(false);
     for a in &search.actions {
-        let scope = a.frames.iter().fold(Scope::global(), |s, f| match f {
-            Capture::Values(vals) => s.push(Layer::Constants(ConstProps::of(vals))),
-            Capture::Definitions(g) => scan.group(g, &s),
-        });
+        let scope = scan.capture_scope(&a.frames);
         scan.visit(a.root.expr, &scope);
     }
     scan.resolve_writes();
@@ -390,6 +387,26 @@ impl<'a> Scan<'a, '_> {
         };
         self.bodies.push((&op.body, scope.clone()));
         self.visit(&op.body, &scope);
+    }
+
+    fn capture_scope(&mut self, frames: &[Capture<'a>]) -> Scope<'a> {
+        frames.iter().fold(Scope::global(), |s, f| match f {
+            Capture::Slots(slots) => {
+                let bound = slots
+                    .iter()
+                    .map(|slot| match slot {
+                        CaptureSlot::Value(v) => CapturedSlot::Constant(ConstProps::of_value(v)),
+                        CaptureSlot::Argument(expr, inner) => {
+                            let inner_scope = self.capture_scope(inner);
+                            self.visit(expr, &inner_scope);
+                            CapturedSlot::Argument(expr, inner_scope)
+                        }
+                    })
+                    .collect();
+                s.push(Layer::Captured(bound))
+            }
+            Capture::Definitions(g) => self.group(g, &s),
+        })
     }
 
     /// Visits the definitions of `g`, giving the frames the names inside it are read in

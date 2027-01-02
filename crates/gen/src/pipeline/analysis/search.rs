@@ -11,9 +11,15 @@ use warpspec_value::canon::CanonValue;
 use super::temporal_plan;
 use crate::pipeline::types::DeclineReason;
 
-/// One lexical frame, with no deferred argument or failed admission left to interpret
+/// One slot in a captured frame: an admitted canonical value or a lazy argument expression
+pub(in crate::pipeline) enum CaptureSlot<'a> {
+    Value(&'a CanonValue),
+    Argument(&'a Expr, Vec<Capture<'a>>),
+}
+
+/// One lexical frame, with no unrepresentable deferred binding or failed admission left
 pub(in crate::pipeline) enum Capture<'a> {
-    Values(Vec<&'a CanonValue>),
+    Slots(Vec<CaptureSlot<'a>>),
     Definitions(&'a LetGroup),
 }
 
@@ -49,11 +55,17 @@ pub(super) fn tested<'a>(test: &TemporalTest<&'a Expr>) -> Vec<&'a Expr> {
     }
 }
 
+/// One slot of a frame whose deferred LET definitions and lazy argument expressions are resolved
+enum PreparedSlot<'a> {
+    Value(&'a Result<CanonValue, warpspec_value::canon::AdmissionError>),
+    Argument(&'a Expr, Vec<PreparedFrame<'a>>),
+}
+
 /// A frame whose deferred LET definitions are resolved, before value admission runs
 enum PreparedFrame<'a> {
-    Values {
+    Slots {
         depth: usize,
-        bindings: Vec<&'a Result<CanonValue, warpspec_value::canon::AdmissionError>>,
+        bindings: Vec<PreparedSlot<'a>>,
     },
     Definitions(&'a LetGroup),
 }
@@ -73,16 +85,27 @@ pub(super) struct PreparedPlan<'a> {
 /// One startup predicate and its frames, innermost last
 type Prepared<'a, T> = (&'a T, Vec<PreparedFrame<'a>>);
 
-/// `exprs` with the definitions `frames` binds around them
-fn framed<'a>(
-    exprs: Vec<&'a Expr>,
-    frames: &[PreparedFrame<'a>],
-) -> impl Iterator<Item = &'a Expr> {
-    let defs = frames.iter().flat_map(|frame| match frame {
-        PreparedFrame::Definitions(group) => group.defs.as_slice(),
-        PreparedFrame::Values { .. } => &[],
-    });
-    exprs.into_iter().chain(defs.map(|d| &d.body))
+/// `exprs` with the definitions and lazy argument expressions `frames` binds around them
+fn framed<'a>(mut exprs: Vec<&'a Expr>, frames: &[PreparedFrame<'a>]) -> Vec<&'a Expr> {
+    fn collect<'a>(frames: &[PreparedFrame<'a>], out: &mut Vec<&'a Expr>) {
+        for frame in frames {
+            match frame {
+                PreparedFrame::Definitions(group) => {
+                    out.extend(group.defs.iter().map(|d| &d.body));
+                }
+                PreparedFrame::Slots { bindings, .. } => {
+                    for binding in bindings {
+                        if let PreparedSlot::Argument(expr, inner) = binding {
+                            out.push(*expr);
+                            collect(inner, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    collect(frames, &mut exprs);
+    exprs
 }
 
 /// `roots` with the deferred bindings of each one's scope resolved
@@ -94,7 +117,7 @@ fn resolved<'a, T>(
 ) -> Result<Vec<Prepared<'a, T>>, DeclineReason> {
     roots
         .iter()
-        .map(|r| Ok((r, resolve_deferred(input, scope(r), || label(r))?)))
+        .map(|r| Ok((r, resolve_deferred(input, scope(r), &|| label(r))?)))
         .collect()
 }
 
@@ -106,7 +129,7 @@ fn admitted<'a, T>(
     roots
         .into_iter()
         .map(|(root, frames)| {
-            let frames = admit_frames(frames, || label(root))?;
+            let frames = admit_frames(frames, &|| label(root))?;
             Ok(Scoped { root, frames })
         })
         .collect()
@@ -206,7 +229,7 @@ impl<'a> PreparedPlan<'a> {
 fn resolve_deferred<'a>(
     input: &'a CompilerInput<'_>,
     scope: &'a CapturedScope,
-    label: impl Fn() -> String,
+    label: &dyn Fn() -> String,
 ) -> Result<Vec<PreparedFrame<'a>>, DeclineReason> {
     let mut frames = Vec::with_capacity(scope.frames.len());
     for (depth, frame) in scope.frames.iter().enumerate() {
@@ -225,10 +248,22 @@ fn resolve_deferred<'a>(
             frames.push(PreparedFrame::Definitions(group));
             continue;
         }
-        let mut values = Vec::with_capacity(frame.len());
+        let mut slots = Vec::with_capacity(frame.len());
         for (index, binding) in frame.iter().enumerate() {
             match binding {
-                CapturedBinding::Value(value) => values.push(value),
+                CapturedBinding::Value(value) => slots.push(PreparedSlot::Value(value)),
+                CapturedBinding::Argument(id, inner) => {
+                    let Some(&expr) = input.exprs.get(id) else {
+                        return Err(DeclineReason::UnsupportedFeature {
+                            why: format!(
+                                "{} capture {depth}:{index} names an unresolved argument expression",
+                                label()
+                            ),
+                        });
+                    };
+                    let inner = resolve_deferred(input, inner, label)?;
+                    slots.push(PreparedSlot::Argument(expr, inner));
+                }
                 CapturedBinding::Deferred(kind) => {
                     return Err(DeclineReason::UnsupportedFeature {
                         why: format!("{} capture {depth}:{index} is a deferred {kind:?}", label()),
@@ -236,9 +271,9 @@ fn resolve_deferred<'a>(
                 }
             }
         }
-        frames.push(PreparedFrame::Values {
+        frames.push(PreparedFrame::Slots {
             depth,
-            bindings: values,
+            bindings: slots,
         });
     }
     frames.reverse();
@@ -247,26 +282,29 @@ fn resolve_deferred<'a>(
 
 fn admit_frames<'a>(
     prepared: Vec<PreparedFrame<'a>>,
-    label: impl Fn() -> String,
+    label: &dyn Fn() -> String,
 ) -> Result<Vec<Capture<'a>>, DeclineReason> {
     let mut frames = Vec::with_capacity(prepared.len());
     for frame in prepared {
         match frame {
             PreparedFrame::Definitions(group) => frames.push(Capture::Definitions(group)),
-            PreparedFrame::Values { depth, bindings } => {
-                let mut values = Vec::with_capacity(bindings.len());
+            PreparedFrame::Slots { depth, bindings } => {
+                let mut slots = Vec::with_capacity(bindings.len());
                 for (index, binding) in bindings.into_iter().enumerate() {
                     match binding {
-                        Ok(value) => values.push(value),
-                        Err(err) => {
+                        PreparedSlot::Value(Ok(value)) => slots.push(CaptureSlot::Value(value)),
+                        PreparedSlot::Value(Err(err)) => {
                             return Err(DeclineReason::StartupAdmission {
                                 slot: format!("{} capture {depth}:{index}", label()),
                                 err: err.clone(),
                             });
                         }
+                        PreparedSlot::Argument(expr, inner) => {
+                            slots.push(CaptureSlot::Argument(expr, admit_frames(inner, label)?));
+                        }
                     }
                 }
-                frames.push(Capture::Values(values));
+                frames.push(Capture::Slots(slots));
             }
         }
     }

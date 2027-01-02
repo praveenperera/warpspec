@@ -111,7 +111,9 @@ impl<'a> Spec<'a> {
                 mode: Mode::Next,
                 primed: vec![None; self.vars()],
             };
-            let env = self.captured(&action.frames, env::Evaluation::ActionLet);
+            let env = self
+                .captured(&action.frames, env::Evaluation::ActionLet)
+                .map_err(refused)?;
             let body = if !can_expand {
                 Action::Disabled
             } else if can_raise {
@@ -143,7 +145,7 @@ impl<'a> Spec<'a> {
         let mut out = Vec::with_capacity(search.invariants.len());
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
-            let env = self.environment(&check.frames);
+            let env = self.environment(&check.frames).map_err(refused)?;
             let body = self.atom(Mode::State, |s, st| s.invariant_truth(c.expr, &env, st))?;
             out.push(Invariant {
                 index,
@@ -228,7 +230,7 @@ impl<'a> Spec<'a> {
         mode: Mode,
     ) -> Result<AtomEval, ControlledError> {
         let e = check.root.expr;
-        let env = self.environment(&check.frames);
+        let env = self.environment(&check.frames).map_err(refused)?;
         Ok(AtomEval {
             source: AtomSource::Property(e.id()),
             body: self.atom(mode, |s, st| s.truth(e, &env, st, "a property"))?,
@@ -243,7 +245,7 @@ impl<'a> Spec<'a> {
         atom: &Scoped<'a, TemporalAtom<'a>>,
         mode: Mode,
     ) -> Result<AtomEval, ControlledError> {
-        let env = self.environment(&atom.frames);
+        let env = self.environment(&atom.frames).map_err(refused)?;
         let (source, body) = match atom.root.test {
             TemporalTest::Pred(p) => (
                 TemporalTest::Pred(p.id()),

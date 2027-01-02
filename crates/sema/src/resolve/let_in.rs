@@ -1,20 +1,47 @@
 //! The definitions of a LET and the frame they share
 
 use super::java::java_def_body;
-use super::{Frame, LocalEntry, Resolver, mk, unqualified};
+use super::{DefScope, Frame, LocalEntry, Resolver, mk, unqualified};
 use crate::hir::{BuiltinId, Expr, ExprKind, JavaNative, LetDef, LetGroup};
 use crate::overrides::StartupLiteral;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use warpspec_syntax::lower::{Ast, Def, InstanceRole};
+use warpspec_syntax::lower::{Ast, Def, InstanceRole, children};
+
+fn ast_may_prime_apart(a: &Ast, resolver: &Resolver<'_>, peers: &HashSet<&str>) -> bool {
+    match a {
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::SquareAct(..) | Ast::AngleAct(..) => true,
+        Ast::Ident(n) | Ast::Apply(n, _) => {
+            if peers.contains(n.as_str()) {
+                return true;
+            }
+            if let Some(&id) = resolver.g.ops.get(n.as_str())
+                && !matches!(resolver.g.fresh.ops.get(id.index()), Some(DefScope::Outside) | None)
+            {
+                return true;
+            }
+            children(a)
+                .into_iter()
+                .any(|c| ast_may_prime_apart(c, resolver, peers))
+        }
+        _ => children(a)
+            .into_iter()
+            .any(|c| ast_may_prime_apart(c, resolver, peers)),
+    }
+}
 
 impl<'a> Resolver<'a> {
     pub(super) fn let_in(&mut self, defs: &[Arc<Def>], body: &Ast) -> Expr {
         let mut names: Vec<(String, LocalEntry)> = Vec::with_capacity(defs.len());
         let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
+        let fresh = self.fresh.clone();
+        let peers: HashSet<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let wrapped = d.is_wrapped();
+            let may_prime_apart =
+                !arities.is_empty() && ast_may_prime_apart(&d.body, self, &peers);
             let (entry, override_body) = match &d.origin {
                 Some((om, on))
                     if self.g.cfg_overrides.contains(&(None, on.clone()))
@@ -69,11 +96,35 @@ impl<'a> Resolver<'a> {
                                 (LocalEntry::LetRefused(why), Some(Expr::bool(false)))
                             }
                         }
-                        Some(body) => (LocalEntry::LetDef { arities, wrapped }, Some(body)),
-                        None => (LocalEntry::LetDef { arities, wrapped }, None),
+                        Some(body) => (
+                            LocalEntry::LetDef {
+                                arities,
+                                wrapped,
+                                fresh: fresh.clone(),
+                                may_prime_apart: false,
+                            },
+                            Some(body),
+                        ),
+                        None => (
+                            LocalEntry::LetDef {
+                                arities,
+                                wrapped,
+                                fresh: fresh.clone(),
+                                may_prime_apart,
+                            },
+                            None,
+                        ),
                     }
                 }
-                _ => (LocalEntry::LetDef { arities, wrapped }, None),
+                _ => (
+                    LocalEntry::LetDef {
+                        arities,
+                        wrapped,
+                        fresh: fresh.clone(),
+                        may_prime_apart,
+                    },
+                    None,
+                ),
             };
             names.push((d.name.clone(), entry));
             overrides.push(override_body);

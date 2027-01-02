@@ -36,6 +36,7 @@ pub fn feed_compiler_input(
         output: _,
         checks,
         actions,
+        exprs,
         let_groups,
         permutations,
         under_symmetry,
@@ -43,7 +44,11 @@ pub fn feed_compiler_input(
         request,
     } = &**input;
 
-    let mut key = InputEncoder { sink, let_groups };
+    let mut key = InputEncoder {
+        sink,
+        exprs,
+        let_groups,
+    };
     key.bytes(identity.name.as_bytes());
     key.tag(u8::from(jvm.cdot_disabled().is_some()));
     key.startup(startup, names, made_models);
@@ -56,6 +61,7 @@ pub fn feed_compiler_input(
 
 struct InputEncoder<'a, F> {
     sink: &'a mut F,
+    exprs: &'a HashMap<ExprId, &'a hir::Expr>,
     let_groups: &'a HashMap<ExprId, &'a hir::LetGroup>,
 }
 
@@ -346,7 +352,17 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
                         self.tag(1);
                         self.canon_result(r);
                     }
-                    CapturedBinding::Deferred(DeferredBinding::Argument) => self.tag(2),
+                    CapturedBinding::Argument(id, inner) => {
+                        self.tag(2);
+                        match self.exprs.get(id).copied() {
+                            None => self.tag(0),
+                            Some(expr) => {
+                                self.tag(1);
+                                self.expr(expr);
+                            }
+                        }
+                        self.scope(inner);
+                    }
                     CapturedBinding::Deferred(DeferredBinding::Operator) => self.tag(3),
                     CapturedBinding::Deferred(DeferredBinding::Definition(id)) => {
                         self.tag(4);

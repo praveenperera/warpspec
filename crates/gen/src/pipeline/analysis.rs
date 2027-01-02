@@ -47,7 +47,7 @@ pub(crate) use self::forms::{
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
-pub(super) use self::search::{Capture, Scoped, SearchPlan};
+pub(super) use self::search::{Capture, CaptureSlot, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{
@@ -394,7 +394,7 @@ pub(crate) fn application<'p>(
             Entry::Init => gap("an unsupported action entry"),
         },
         ExprKind::Compose(..) if entry == Entry::PartialNext => Ok(Application::Walk),
-        ExprKind::Compose(..) | ExprKind::Temporal(..) | ExprKind::Fresh(_) => {
+        ExprKind::Compose(..) | ExprKind::Temporal(..) => {
             if entry.evaluates_value() {
                 Ok(Application::Value)
             } else {
@@ -406,6 +406,7 @@ pub(crate) fn application<'p>(
         | ExprKind::EvalError(_)
         | ExprKind::Unsupported(_)
         | ExprKind::Var(_)
+        | ExprKind::Fresh(_)
         | ExprKind::Primed(_)
         | ExprKind::Prime(_)
         | ExprKind::Lambda(_)

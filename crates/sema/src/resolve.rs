@@ -86,9 +86,15 @@ enum LocalEntry {
     Val,
     /// An operator parameter
     OpParam,
-    /// A LET definition with its parameter arities and whether TLC wraps its body in a
-    /// `SubstInNode`
-    LetDef { arities: Rc<[u32]>, wrapped: bool },
+    /// A LET definition with its parameter arities, whether TLC wraps its body in a
+    /// `SubstInNode`, the fresh scope active where the LET opened, and whether a
+    /// parameterized body may prime or reach an instance operator
+    LetDef {
+        arities: Rc<[u32]>,
+        wrapped: bool,
+        fresh: Option<Scope>,
+        may_prime_apart: bool,
+    },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
     /// [`Globals::natives`]
     LetNative {
@@ -192,8 +198,13 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The variable `name` an enclosing ENABLED primes apart, when it is one
-    fn fresh_var(&mut self, name: &str) -> Option<Expr> {
+    /// The variable `name` an enclosing ENABLED primes apart, when it is one; `resolve_sub`
+    /// resolves the substitution expression outside that ENABLED
+    pub(super) fn fresh_var(
+        &mut self,
+        name: &str,
+        resolve_sub: impl FnOnce(&mut Self) -> Expr,
+    ) -> Option<Expr> {
         let f = self.fresh.as_ref()?;
         if !f.contains(name) {
             return None;
@@ -203,10 +214,8 @@ impl<'a> Resolver<'a> {
                 "{name}, a variable an ENABLED primes apart that has no slot"
             )));
         };
-        // the substitution is the instantiating module's, where no ENABLED primes apart; the
-        // loader made its name
         let was = self.fresh.take();
-        let sub = self.ident_read(name, Some(name), Origin::Written, 0, |r| r.made(name));
+        let sub = resolve_sub(self);
         self.fresh = was;
         Some(mk(ExprKind::Fresh(Box::new(FreshVar { slot, sub }))))
     }
@@ -366,6 +375,16 @@ impl<'a> Resolver<'a> {
             }
             e
         };
+        // a parameterized instance's own parameter (named with `!/`, which no TLA+ binder can
+        // shadow) can stand for an inner instance's substituted variable
+        if name.contains("!/")
+            && self.fresh.as_ref().is_some_and(|f| f.contains(name))
+            && let Some(fresh) = self.fresh_var(name, |r| {
+                r.ident_read(name, written, origin, synthetic_args, read)
+            })
+        {
+            return fresh;
+        }
         if let Some((slot, e)) = self.lookup(name) {
             return match e {
                 LocalEntry::LetNative { refusal, .. } => mk(ExprKind::Unsupported(refusal)),
@@ -390,7 +409,11 @@ impl<'a> Resolver<'a> {
                 )),
             };
         }
-        if let Some(fresh) = self.fresh_var(name) {
+        if self.fresh.as_ref().is_some_and(|f| f.contains(name))
+            && let Some(fresh) = self.fresh_var(name, |r| {
+                r.ident_read(name, written, origin, synthetic_args, read)
+            })
+        {
             return fresh;
         }
         let found = match read(self.g.references) {
@@ -491,21 +514,21 @@ impl<'a> Resolver<'a> {
     /// witness, reads each variable as its substitution
     fn primes_apart(&mut self, a: &Ast) -> Expr {
         let scope = self.g.fresh.scope_at(a);
-        if self.fresh.is_some() {
-            return unsupported(
-                "an ENABLED, WF or SF inside one that primes an instance's variables apart",
-            );
-        }
         match scope {
-            None | Some(DefScope::Outside) => self.plain(a),
+            None | Some(DefScope::Outside) => {
+                let was = self.fresh.take();
+                let e = self.plain(a);
+                self.fresh = was;
+                e
+            }
             Some(DefScope::Ambiguous) => unsupported(
                 "an ENABLED, WF or SF stated alike inside different instances, which one \
                  namespace cannot tell apart",
             ),
             Some(DefScope::Inside(s)) => {
-                self.fresh = Some(s.clone());
+                let was = self.fresh.replace(s.clone());
                 let e = self.plain(a);
-                self.fresh = None;
+                self.fresh = was;
                 e
             }
         }
@@ -553,6 +576,7 @@ impl<'a> Resolver<'a> {
             Ast::Prime(x) => match &**x {
                 Ast::Ident(n)
                     if self.lookup(n).is_none()
+                        && !self.fresh.as_ref().is_some_and(|f| f.contains(n.as_str()))
                         && let Ok(Occurrence::Variable(i)) = self.g.references.occurrence(n) =>
                 {
                     mk(ExprKind::Primed(i))

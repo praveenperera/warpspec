@@ -71,7 +71,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree
 
 use super::admission::order_sensitive;
 use super::analysis;
-use super::analysis::{Capture, FrozenVars, ProgramFacts, ShapeId, Shapes};
+use super::analysis::{Capture, CaptureSlot, FrozenVars, ProgramFacts, ShapeId, Shapes};
 use super::control::{ControlledError, Polling};
 use super::core_ir::{
     Action, Block, CoreBuilder, CoreProgram, EffectPhase, End, SiteCause, Stmt, TempId,
@@ -644,22 +644,54 @@ impl<'a> Spec<'a> {
     }
 
     /// The frames startup froze, whose values need no evaluation
-    fn environment(&mut self, frames: &[Capture<'a>]) -> Env<'a> {
+    fn environment(&mut self, frames: &[Capture<'a>]) -> R<Env<'a>> {
         self.captured(frames, env::Evaluation::MayShare)
     }
 
-    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> Env<'a> {
-        frames.iter().fold(None, |env, frame| match frame {
-            Capture::Values(values) => self.push_env_from(
-                &env,
-                values
-                    .iter()
-                    .map(|&v| env::Bound::value(CoreVal::Static(v.clone())))
-                    .collect(),
-                env::Source::Startup,
-            ),
-            Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
-        })
+    fn captured(&mut self, frames: &[Capture<'a>], origin: env::Evaluation) -> R<Env<'a>> {
+        let mut env = None;
+        for frame in frames {
+            env = match frame {
+                Capture::Slots(slots) => {
+                    let mut bound = Vec::with_capacity(slots.len());
+                    let mut all_values = true;
+                    for slot in slots {
+                        match slot {
+                            CaptureSlot::Value(v) => {
+                                bound.push(env::Bound::value(CoreVal::Static((*v).clone())));
+                            }
+                            CaptureSlot::Argument(expr, inner) => {
+                                all_values = false;
+                                if self.facts.effects.at(expr.id()).any() {
+                                    return Err(Halt::Decline(
+                                        super::admission::Decline::check(
+                                            DeclineReason::UnsupportedEffect {
+                                                op: None,
+                                                why: "a captured argument with effects, which TLC evaluates at each use".into(),
+                                            },
+                                        ),
+                                    ));
+                                }
+                                let inner_env = self.captured(inner, origin)?;
+                                bound.push(env::Bound::Lazy(env::LazyArgument::new(
+                                    expr,
+                                    &inner_env,
+                                    self.loops,
+                                )));
+                            }
+                        }
+                    }
+                    let source = if all_values {
+                        env::Source::Startup
+                    } else {
+                        env::Source::Unknown
+                    };
+                    self.push_env_from(&env, bound, source)
+                }
+                Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
+            };
+        }
+        Ok(env)
     }
 
     fn bool(&self, b: bool) -> CoreVal {

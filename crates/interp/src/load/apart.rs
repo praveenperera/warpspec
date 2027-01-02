@@ -86,7 +86,24 @@ pub(super) fn record_apart(
             .and_then(|g| apart.get(&(g.name.clone(), inner.to_string())))
             .into_iter()
             .flatten()
-            .map(|v| format!("{prefix}{v}"));
+            .filter_map(|v| {
+                if v.contains("!/") {
+                    Some(v.clone())
+                } else if group.iter().any(|g| g.defs.iter().any(|gd| gd.name == *v)) {
+                    Some(format!("{prefix}{v}"))
+                } else if inst.subs.iter().any(|(x, _)| x == v) {
+                    Some(format!("{owner}!__sub_{v}"))
+                } else if let Some(pos) = inst.params.iter().position(|(p, _)| p == v) {
+                    d.params.get(pos).cloned()
+                } else if here.iter().any(|h| {
+                    h.constants.contains(v)
+                        || h.defs.iter().any(|hd| hd.name == *v && hd.params.is_empty())
+                }) {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            });
         let set: BTreeSet<String> = direct.iter().cloned().chain(carried).collect();
         if !set.is_empty() {
             apart.insert((m.name.clone(), d.name.clone()), set);

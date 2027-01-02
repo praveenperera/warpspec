@@ -333,6 +333,8 @@ pub struct CompilerView<'s> {
     pub checks: ActiveChecks<'s>,
     /// Next's actions as startup split them, in TLC's order
     pub actions: Vec<StartupAction<'s>>,
+    /// Resolved expressions indexed by id, for resolving captured lazy arguments
+    pub exprs: HashMap<ExprId, &'s Expr>,
     /// LET groups indexed by the first definition's body id, for resolving captured definitions
     pub let_groups: HashMap<ExprId, &'s LetGroup>,
     /// The evaluated symmetry group, without the identity
@@ -461,8 +463,6 @@ pub struct CheckSource {
 /// evaluates it where the check reads it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeferredBinding {
-    /// An operator argument not yet evaluated
-    Argument,
     /// An operator passed as an argument
     Operator,
     /// A LET definition, identified by its body expression id
@@ -474,6 +474,8 @@ pub enum DeferredBinding {
 pub enum CapturedBinding {
     /// A value startup computed, or why it has no canonical form
     Value(Result<CanonValue, AdmissionError>),
+    /// A lazy argument expression with the scope its free locals read
+    Argument(ExprId, Box<CapturedScope>),
     /// A binding that is no value
     Deferred(DeferredBinding),
 }

@@ -203,7 +203,21 @@ impl<'a> Resolver<'a> {
                 LocalEntry::LetRefused(refusal) => {
                     return mark_var(mk(ExprKind::Unsupported(refusal)));
                 }
-                LocalEntry::LetDef { arities, wrapped } => {
+                LocalEntry::LetDef {
+                    arities,
+                    wrapped,
+                    fresh,
+                    may_prime_apart,
+                } => {
+                    if !arities.is_empty()
+                        && self.fresh.is_some()
+                        && fresh != self.fresh
+                        && may_prime_apart
+                    {
+                        return mark_var(unsupported(format!(
+                            "local operator {name} defined outside an instance's ENABLED and applied inside it"
+                        )));
+                    }
                     let args = args
                         .iter()
                         .enumerate()
@@ -219,6 +233,14 @@ impl<'a> Resolver<'a> {
                     ));
                 }
                 _ => {
+                    if matches!(e, LocalEntry::OpParam)
+                        && self.fresh.is_some()
+                        && !name.contains("!/")
+                    {
+                        return mark_var(unsupported(format!(
+                            "operator parameter {name} applied inside an instance's ENABLED"
+                        )));
+                    }
                     let args = args
                         .iter()
                         .map(|a| self.argument(a, Argument::Infer))
@@ -241,6 +263,9 @@ impl<'a> Resolver<'a> {
                     return applied;
                 }
             }
+        }
+        if let Some(fresh) = self.fresh_var(name, |r| r.apply(name, args)) {
+            return fresh;
         }
         let found = match self.found(name) {
             Ok(Occurrence::Undefined) => {
