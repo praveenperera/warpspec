@@ -1,5 +1,9 @@
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "cache_eviction/limit.rs"]
+mod limit;
+#[path = "cache_eviction/older.rs"]
+mod older;
 #[path = "cache_eviction/ownership.rs"]
 mod ownership;
 #[path = "support/cache.rs"]

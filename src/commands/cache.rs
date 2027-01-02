@@ -40,10 +40,10 @@ enum Action {
         #[command(flatten)]
         scope: Scope,
         /// Remove entries unused for more than DAYS days
-        #[arg(long, value_name = "DAYS", conflicts_with = "max_bytes", value_parser = days)]
+        #[arg(long, value_name = "DAYS", conflicts_with = "max_bytes", value_parser = days, allow_negative_numbers = true)]
         max_age: Option<Duration>,
         /// Maximum bytes to keep, e.g. 128M or 2G
-        #[arg(long,value_parser=bytes)]
+        #[arg(long, value_parser = bytes, allow_negative_numbers = true)]
         max_bytes: Option<u64>,
     },
 }

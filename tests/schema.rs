@@ -9,14 +9,20 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "schema/machine.rs"]
+mod machine;
 
 use serde_json::Value;
 
 use harness::{json, repo, run, target, tier0, warpspec};
 
-/// The published schema
+/// The published schema of a check's report
 fn schema() -> Value {
-    let path = repo().join("docs/schema/check-v1.json");
+    published("check-v1.json")
+}
+
+fn published(name: &str) -> Value {
+    let path = repo().join("docs/schema").join(name);
     let text = std::fs::read_to_string(&path).expect("read the schema");
     serde_json::from_str(&text).expect("the schema is JSON")
 }
@@ -35,9 +41,12 @@ fn close(schema: &mut Value) {
     }
 }
 
-/// The closed schema, compiled
+/// The closed schema of a check's report, compiled
 fn validator() -> jsonschema::Validator {
-    let mut schema = schema();
+    compiled(schema())
+}
+
+fn compiled(mut schema: Value) -> jsonschema::Validator {
     close(&mut schema);
     jsonschema::draft202012::new(&schema).expect("the schema compiles")
 }
