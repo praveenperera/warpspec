@@ -3996,7 +3996,7 @@ reason = "Every flag still gets the same answer from each CPU backend. Those a G
 
 [[replaced]]
 test = "warpspec/device_result::kept_only_tracers_decline_pruned_init_for_passes_and_failures"
-change = "deleted"
+change = { weakened = "c0e9e306baa070dee3eb6ab7b9de8b53eb2f70166ad7fdf24a977a03fe7b5e5a" }
 protected_by = ["warpspec/device_result::tracers_decline_a_pruned_init_the_model_does_not_record"]
 reason = "The model records the pruned states for every target. The same decline is required of a model without them, where the CPU settles the failure"
 
