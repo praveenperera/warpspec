@@ -26,7 +26,7 @@ WORKING
 | Report `cpu_backend: "rustc"`, `runner`, `runner_log`; progress name `rustc runner`; no-cargo stop | `src/report*`, `src/progress.rs` | `rustc` value, progress name and no-cargo stop go; the schema keeps `rustc` in its enum beside `c`, for reports of older releases |
 | Hints that recommend it | `crates/lir/src/cpu.rs`, `crates/lir/src/gpu.rs` | reworded |
 
-Only rustc supports: no model or option found so far.
+Only rustc supports: no model or option found.
 
 ### 2. States wider than 512 words (issue 202, first blocker)
 Measured on a loaded shared VM, so times are rough.
@@ -39,7 +39,21 @@ Measured on a loaded shared VM, so times are rough.
 The base already lost this for rustc: the limit is now in `crates/gen/src/pipeline/schema.rs`, before any backend. Against v0.4.0 the explicit compiled route is gone and `auto` answers on the interpreter, about 4 to 5 times slower in search time on WideBits and much faster overall, as no build runs.
 
 ### 3. `specs/regress` in seven modes
-Running: 913 configs by plain, compact, spill, checkpoint and recovery, dfid, continue, simulate. 5,450 of about 6,390 rows done, no case so far where rustc gives TLC's exit code and neither `jit` nor `auto` does.
+Done on the base binary, 913 configs against TLC run fresh with the same options. Compared: exit code, generated, distinct, depth, trace length, violated name. Not compared: printed lines and the trace's values. rustc ran only where neither `jit` nor `auto` gave TLC's answer.
+
+| Mode | `jit` or `auto` gives TLC's answer | No engine does | Only rustc does |
+|---|---|---|---|
+| plain | 849 | 57 | 0 |
+| `--compact` | 593 | 313 | 0 |
+| `--compact --spill` | 596 | 310 | 0 |
+| `--checkpoint`, then `--recover` | 443 | 463 | 0 |
+| `--dfid` | 647 | 259 | 0 |
+| `--continue` | 501 | 404 | 0 |
+| `--simulate` | 762 | 143 | 0 |
+
+There is also no row where rustc agrees with TLC in any single compared field that both `jit` and `auto` miss. The counts leave out the four `*Trace.cfg` configs that run another spec's module; they are run apart.
+
+"No engine does" is not this task's loss: the same row fails on all three engines of the base. They are stops (temporal properties with checkpoints, `--dfid`, VIEW or compaction, and similar) and, in plain mode, 28 answers that differ from TLC on purpose or by a documented TLC bug: `\cdot`, which TLC cannot run (exit 75), the 64-bit integer policy, and liveness under SYMMETRY. In 12 `--continue` rows and 1 `--simulate` row TLC itself did not end within 60 s on an infinite model, so they prove nothing.
 
 ## Findings checked
 - The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
@@ -113,7 +127,7 @@ Each restored process test was shown to fail with its behavior removed (six muta
 Running now: the `check` suite, then `handles`, `cli_surface`, `single_binary`, `upgrade`, `schema`.
 
 ## Left
-Rest of the `specs/regress` run, speed ratios, binary size after, filtered `soundness_audit` modules, `cross_product`, `xtask` integration tests, lib tests of the changed crates, final clippy and fmt.
+Speed ratios, binary size after, filtered `soundness_audit` modules, `cross_product`, `xtask` integration tests, lib tests of the changed crates, final clippy and fmt.
 
 ## Open points
 - `check --frontier N` with the JIT and no `--cpu`: v0.4.0 ignored a small `N` on the CPU and passed a 10,000-state model with `--frontier 4`; the base stops with `frontier_full`. Not caused by this task and not changed here.
