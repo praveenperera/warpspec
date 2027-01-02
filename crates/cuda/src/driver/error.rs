@@ -5,6 +5,7 @@ use std::fmt;
 use crate::driver::api::CuResult;
 
 const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
+const CUDA_ERROR_NO_DEVICE: CuResult = 100;
 
 /// Why the CUDA driver could not be loaded or a call to it failed
 #[derive(Clone, Debug)]
@@ -83,6 +84,17 @@ impl fmt::Display for DriverError {
 impl std::error::Error for DriverError {}
 
 impl DriverError {
+    /// Whether the driver works but sees no GPU
+    pub fn is_no_device(&self) -> bool {
+        matches!(
+            self,
+            Self::Call {
+                code: CUDA_ERROR_NO_DEVICE,
+                ..
+            }
+        )
+    }
+
     /// Whether the driver ran out of device memory, which a caller can answer with a
     /// smaller search rather than a failure
     pub fn is_out_of_memory(&self) -> bool {

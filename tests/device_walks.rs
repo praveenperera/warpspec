@@ -977,7 +977,7 @@ fn gpu() -> (device::Backend, Option<(&'static str, &'static str)>) {
 /// The claim the GPU itself settles for `case`
 fn on_gpu(case: &Case<'_>) -> Result<DeviceExit, DeviceStop> {
     device::run_package(
-        gpu().0,
+        (gpu().0, 0),
         case.package,
         case.request.clone(),
         Default::default(),

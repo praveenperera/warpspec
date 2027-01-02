@@ -31,9 +31,6 @@ use warpspec_cuda::{
 use warpspec_gen::pipeline::CompiledPackage;
 use warpspec_lir::Dialect;
 
-/// The device every package runs on
-const DEVICE: usize = 0;
-
 /// Cache access for one CUDA build, held until the compiler has finished writing
 pub trait KernelCache {
     /// Directory for the selected compiler
@@ -146,25 +143,26 @@ fn properties(
     Ok(ran.verdict.into())
 }
 
-/// Compiles the walks of `model` with exactly the request's compiler and settles them, compiling
-/// the trace kernels only for a failing behavior
+/// Compiles the walks of `model` for device `device` with exactly the request's compiler and
+/// settles them, compiling the trace kernels only for a failing behavior
 pub fn walk(
     request: &WalkRequest<'_>,
     model: &Model,
+    device: usize,
     cache: Option<impl KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
     let grew = Cell::new(false);
     let load = |program| {
         let dir = cache.as_ref().map(KernelCache::directory);
-        let kernels = compile(request.device(), model, program, DEVICE, dir)?;
+        let kernels = compile(request.device(), model, program, device, dir)?;
         grew.set(grew.get() || kernels.cache_written());
         Ok(kernels)
     };
     let settled = load(Program::Simulate(request.rule())).and_then(|kernels| {
-        let mut sim = Simulator::open(&kernels, DEVICE).map_err(DeviceStop::of_search)?;
+        let mut sim = Simulator::open(&kernels, device).map_err(DeviceStop::of_search)?;
         settle_walks(request, &mut sim, || {
             let kernels = load(Program::Search)?;
-            Tracer::open(&kernels, DEVICE)
+            Tracer::open(&kernels, device)
                 .map(Box::new)
                 .map_err(DeviceStop::of_search)
         })

@@ -326,7 +326,8 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 
 | Flag | |
 |---|---|
-| `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
+| `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise an NVIDIA GPU); `--gpu` stops with the reasons when the model cannot run there |
+| `--gpu-device N` | The NVIDIA GPU to check on, numbered as CUDA numbers them after `CUDA_VISIBLE_DEVICES` (default 0). Metal takes only 0 |
 | `--cpu-backend auto\|jit\|interp\|rustc` | Select a backend (default `WARPSPEC_CPU_BACKEND` or `auto`). `auto` can use the interpreter, GPU or Cranelift JIT. Add `--cpu` to exclude the GPU. Each other choice selects that CPU engine directly. `cranelift` is an alias for `jit`. `WARPSPEC_CPU_BACKEND` also accepts `interpreter` and `tier0` for `interp`, and `rust` for `rustc`. |
 | `--threads N\|auto` | CPU threads (default `auto`, one per core). Giving more than one also sets the number of TLC workers the spec sees. By default the spec sees one worker on any machine. On a GPU only a CUDA search with `--spill` uses these threads |
 | `--simulate`, `--generate` | Sample behaviors instead of exploring all states. Use `--num-traces N` (alias `--traces`, default 10000), `--depth N` (default 100, `-1` for no bound), `--seed N` and `--aril N` (default 0). With a seed, `--replay N` selects one behavior by its zero-based number. See [simulation and replay](#simulation-and-replay). |
@@ -357,7 +358,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--build-only` | Compile for the CPU without searching. See [building without a search](#building-without-a-search). |
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache` | Select the [cache](#warpspec-cache), set its size limit, or bypass it. With `--no-cache` or a limit of 0, the rustc runner builds in a temporary directory and nothing is kept. |
 
-`--gpu-device` and `--install-nvrtc` are not supported, and a check with either exits 1. To pick an NVIDIA GPU, set `CUDA_VISIBLE_DEVICES`. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
+`--install-nvrtc` is not supported, and a check with it exits 1. To use NVRTC, install it separately and set `WARPSPEC_CUDA_BACKEND=nvrtc`.
 
 ### Building without a search
 

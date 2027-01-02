@@ -1347,7 +1347,7 @@ mod tests {
     use super::*;
     use crate::dispatch::Engine;
     use crate::dispatch::plan::test_support::may_interpret;
-    use crate::request::CudaBackend;
+    use crate::request::{Cuda, CudaBackend};
 
     /// The policy of a plain breadth-first check on `backend`, and the backend it leaves
     fn resolved(
@@ -1390,14 +1390,17 @@ mod tests {
         assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[]), racing);
         let automatic = Backend::Automatic {
             cpu: Cpu::Auto,
-            cuda: Some(CudaBackend::Ptx),
+            cuda: Cuda {
+                compiler: Some(CudaBackend::Ptx),
+                device: None,
+            },
         };
         assert_eq!(plan(automatic, &[]), racing);
         assert_eq!(
             plan(
                 Backend::Automatic {
                     cpu: Cpu::Auto,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
                 &[]
             ),
@@ -1407,11 +1410,19 @@ mod tests {
             assert_eq!(plan(Backend::Cpu(explicit), &[]), None);
             let automatic = Backend::Automatic {
                 cpu: explicit,
-                cuda: None,
+                cuda: Cuda::default(),
             };
             assert_eq!(plan(automatic, &[]), None);
         }
-        assert_eq!(plan(Backend::Gpu { cuda: None }, &[]), None);
+        assert_eq!(
+            plan(
+                Backend::Gpu {
+                    cuda: Cuda::default()
+                },
+                &[]
+            ),
+            None
+        );
         for off in ["off", "0", "FALSE", " no "] {
             assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, off)]), None);
             assert_eq!(plan(automatic, &[(ENV, off)]), None);
@@ -1433,7 +1444,7 @@ mod tests {
             Backend::Cpu(Cpu::Auto),
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: None,
+                cuda: Cuda::default(),
             },
         ] {
             assert_eq!(
@@ -2317,18 +2328,26 @@ mod tests {
         assert!(resolve(Backend::Cpu(Cpu::Interp), &[(ENV_POLICY, "compare-both")]).is_err());
         assert!(resolve(Backend::Cpu(Cpu::Interp), &[(ENV_POLICY, "compiled-only")]).is_err());
         assert!(resolve(Backend::Cpu(Cpu::Jit), &[(ENV_POLICY, "tier0-only")]).is_err());
-        assert!(resolve(Backend::Gpu { cuda: None }, &[(ENV_POLICY, "tier0-only")]).is_err());
+        assert!(
+            resolve(
+                Backend::Gpu {
+                    cuda: Cuda::default()
+                },
+                &[(ENV_POLICY, "tier0-only")]
+            )
+            .is_err()
+        );
         // naming tier 0 leaves no other engine for a later route to choose
         for (automatic, interpreter) in [
             (auto_cpu, Backend::Cpu(Cpu::Interp)),
             (
                 Backend::Automatic {
                     cpu: Cpu::Auto,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
                 Backend::Automatic {
                     cpu: Cpu::Interp,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
             ),
         ] {

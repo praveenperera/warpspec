@@ -273,7 +273,7 @@ Metal and CUDA pass the effective deadlock setting to the search kernels at run 
 
 ### Choosing the GPU
 
-WarpSpec uses CUDA device 0 as numbered by the driver. Set `CUDA_VISIBLE_DEVICES` to select which GPU appears first. `--gpu-device` and `--install-nvrtc` both stop the check with exit 1.
+`--gpu-device N` picks the CUDA device to check on, `0` by default, numbered as the CUDA driver numbers them after `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER`. The search, the walks, the liveness pass and the traces all run on it. A number past the GPUs the driver sees is a `device` blocker that says how many there are. So is any number but 0 on Metal, which checks on the system's GPU.
 
 ### When a check cannot use the GPU
 

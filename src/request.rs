@@ -59,6 +59,15 @@ pub(crate) enum CudaBackend {
     Nvrtc,
 }
 
+/// Which NVIDIA GPU a check may run on, and what compiles its kernels
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cuda {
+    /// The compiler `WARPSPEC_CUDA_BACKEND` names
+    pub compiler: Option<CudaBackend>,
+    /// The device `--gpu-device` names, numbered as the driver numbers them
+    pub device: Option<u16>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UsageError {
     dfid: bool,
@@ -259,6 +268,9 @@ pub(crate) struct Check {
     /// Require GPU execution on Metal or CUDA
     #[arg(long)]
     gpu: bool,
+    /// CUDA device index [default: 0]
+    #[arg(long, value_name = "N", value_parser = parse_gpu_device, conflicts_with = "cpu")]
+    gpu_device: Option<u16>,
     /// CPU worker threads, or `auto` for one per core [default: auto]
     #[arg(long, value_name = "N|auto", value_parser = parse_threads)]
     threads: Option<NonZeroU32>,
@@ -375,6 +387,11 @@ fn parse_count(s: &str) -> Result<u64, String> {
     };
     n.filter(|v| *v > 0)
         .ok_or_else(|| "expected a positive count or 2^N".into())
+}
+
+fn parse_gpu_device(s: &str) -> Result<u16, String> {
+    s.parse()
+        .map_err(|_| format!("expected a CUDA device number such as 0 or 1, not {s:?}"))
 }
 
 fn parse_buckets(s: &str) -> Result<BucketCount, String> {
@@ -506,9 +523,9 @@ impl CpuChoice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
-    Automatic { cpu: Cpu, cuda: Option<CudaBackend> },
+    Automatic { cpu: Cpu, cuda: Cuda },
     Cpu(Cpu),
-    Gpu { cuda: Option<CudaBackend> },
+    Gpu { cuda: Cuda },
 }
 
 impl Backend {
@@ -725,9 +742,13 @@ impl Check {
             json,
             dfid: self.dfid.is_some(),
         };
+        let cuda = |compiler| Cuda {
+            compiler,
+            device: self.gpu_device,
+        };
         let backend = if self.gpu {
             Backend::Gpu {
-                cuda: cuda_backend(&env).map_err(err)?,
+                cuda: cuda(cuda_backend(&env).map_err(err)?),
             }
         } else {
             let cpu = cpu_backend(self.cpu_backend, &env).map_err(err)?;
@@ -736,7 +757,7 @@ impl Check {
             } else {
                 Backend::Automatic {
                     cpu,
-                    cuda: cuda_backend(&env).map_err(err)?,
+                    cuda: cuda(cuda_backend(&env).map_err(err)?),
                 }
             }
         };
@@ -855,10 +876,6 @@ pub(crate) struct Features {
     /// Fixed frontier capacity in states, e.g. 2^24
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub frontier: Option<u64>,
-    /// CUDA device index [default: 0]
-    // hidden because preflight refuses it
-    #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u16), conflicts_with = "cpu")]
-    pub gpu_device: Option<u16>,
     /// Host memory limit for automatic spilling
     #[arg(
         long,
@@ -1087,6 +1104,31 @@ mod tests {
         );
     }
 
+    /// `--gpu-device` takes a CUDA device number and goes with `--gpu` but not with `--cpu`
+    #[test]
+    fn gpu_device_parses_a_device_number() {
+        let device = |args: &[&str]| match try_request(args, &[]).unwrap().backend {
+            Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda.device,
+            Backend::Cpu(_) => panic!("{args:?} picked the CPU"),
+        };
+        assert_eq!(device(&[]), None);
+        assert_eq!(device(&["--gpu-device", "1"]), Some(1));
+        assert_eq!(device(&["--gpu", "--gpu-device", "7"]), Some(7));
+        let refused = |args: &[&str]| {
+            Cli::try_parse_from([&["warpspec", "check", "S.tla"], args].concat())
+                .err()
+                .expect("refused")
+                .to_string()
+        };
+        for bad in ["-1", "one", "1.5", "70000", ""] {
+            // the `=` form reaches the parser even for `-1`, which clap would read as a flag
+            let why = refused(&[&format!("--gpu-device={bad}")]);
+            assert!(why.contains("CUDA device number"), "{bad}: {why}");
+        }
+        let why = refused(&["--cpu", "--gpu-device", "1"]);
+        assert!(why.contains("cannot be used with"), "{why}");
+    }
+
     #[test]
     fn environment_whitespace_is_unset_and_valid_values_are_typed() {
         let blank = try_request(
@@ -1105,7 +1147,7 @@ mod tests {
             blank.backend,
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: None
+                cuda: Cuda::default()
             }
         );
         assert_eq!(blank.effects.cache, Cache::default());
@@ -1126,7 +1168,10 @@ mod tests {
             set.backend,
             Backend::Automatic {
                 cpu: Cpu::Rustc,
-                cuda: Some(CudaBackend::Ptx),
+                cuda: Cuda {
+                    compiler: Some(CudaBackend::Ptx),
+                    device: None,
+                },
             }
         );
         assert_eq!(

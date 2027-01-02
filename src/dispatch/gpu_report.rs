@@ -12,7 +12,7 @@ use super::withheld::{Withheld, Without};
 use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
 use crate::device::ConstraintNames;
 use crate::report;
-use crate::request::{Backend, CudaBackend, Mode, Output as Format, Request};
+use crate::request::{Backend, Cuda, Mode, Output as Format, Request};
 use serde::Serialize;
 use std::path::{Path, PathBuf, absolute};
 use std::process::ExitCode;
@@ -44,7 +44,7 @@ enum Surveyed {
 pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCode {
     let cuda = match r.backend {
         Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda,
-        Backend::Cpu(_) => None,
+        Backend::Cpu(_) => Cuda::default(),
     };
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
@@ -199,7 +199,7 @@ fn shown(path: &Path) -> String {
 }
 
 /// The GPU a check on this machine would run on
-fn device(cuda: Option<CudaBackend>) -> Result<String, Blocker> {
+fn device(cuda: Cuda) -> Result<String, Blocker> {
     if let Some(off) = eligibility::no_gpu_env() {
         return Err(off);
     }
@@ -215,7 +215,7 @@ fn device(cuda: Option<CudaBackend>) -> Result<String, Blocker> {
         )
         .about(SubjectKind::Env, "WARPSPEC_ARCH"));
     }
-    eligibility::probe_device(platform)
+    eligibility::probe_device(cuda)
 }
 
 /// One check to find the blockers of
@@ -224,7 +224,7 @@ struct Report<'a> {
     cfg: &'a Path,
     libraries: interp::Options,
     plan: &'a Plan,
-    cuda: Option<CudaBackend>,
+    cuda: Cuda,
     compile: CompileOptions,
     walks: bool,
 }

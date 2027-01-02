@@ -9,13 +9,14 @@ use crate::{
         cpu_blocker, run_package,
     },
     report,
-    request::{Backend as Selection, Cpu, CudaBackend},
+    request::{Backend as Selection, Cpu, Cuda, CudaBackend},
 };
 use serde::Serialize;
 use std::{ops::ControlFlow, time::Instant};
 use warpspec_abi::stop::StopKind;
 use warpspec_abi::wire::claim::{ExitClaim, Request, SearchExit, Stop as ClaimStop};
 use warpspec_abi::wire::{NonEmpty, StopDisposition, StopTag};
+use warpspec_cuda::driver::{Driver, DriverError};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, DeclineReason,
     control::{ControlledError, Halt},
@@ -134,8 +135,8 @@ impl Decline {
     }
 }
 
-pub(super) fn platform(cuda: Option<CudaBackend>) -> Platform {
-    if cfg!(target_os = "macos") && cuda.is_none() {
+pub(super) fn platform(cuda: Cuda) -> Platform {
+    if cfg!(target_os = "macos") && cuda.compiler.is_none() {
         Platform::Metal
     } else {
         Platform::Cuda
@@ -151,16 +152,12 @@ fn or_cpu(mut why: Blocker) -> Blocker {
     why
 }
 
-pub(super) fn mode(cuda: Option<CudaBackend>, why: &str, output: &mut report::Output) -> Stop {
+pub(super) fn mode(cuda: Cuda, why: &str, output: &mut report::Output) -> Stop {
     let why = or_cpu(cpu_blocker(Kind::Mode, why));
     refuse(platform(cuda), why, Stage::Run, output)
 }
 
-pub(super) fn mode_without_cpu(
-    cuda: Option<CudaBackend>,
-    why: &str,
-    output: &mut report::Output,
-) -> Stop {
+pub(super) fn mode_without_cpu(cuda: Cuda, why: &str, output: &mut report::Output) -> Stop {
     refuse(
         platform(cuda),
         Blocker::new(Kind::Mode, why.to_owned(), ""),
@@ -235,10 +232,7 @@ impl Refusal {
 /// Where a check runs first
 enum Route {
     Cpu(Cpu),
-    Device {
-        cuda: Option<CudaBackend>,
-        choice: Choice,
-    },
+    Device { cuda: Cuda, choice: Choice },
 }
 
 impl Route {
@@ -266,8 +260,8 @@ impl Route {
 }
 
 /// The compiler and device a GPU run uses
-pub(super) fn target(cuda: Option<CudaBackend>) -> Backend {
-    match (platform(cuda), cuda) {
+pub(super) fn target(cuda: Cuda) -> Backend {
+    match (platform(cuda), cuda.compiler) {
         (Platform::Metal, _) => Backend::Metal,
         (Platform::Cuda, Some(CudaBackend::Nvrtc)) => Backend::Cuda(CudaCompiler::Nvrtc),
         (Platform::Cuda, Some(CudaBackend::Ptx) | None) => Backend::Cuda(CudaCompiler::DirectPtx),
@@ -324,7 +318,6 @@ pub(super) fn dispatch_walks<'a>(
     if let Some(why) = walk_runtime(&ready) {
         return unanswered(Refusal::Uncompiled(why), ready, output);
     }
-    let target = target(cuda);
     let snapshot = match ready.snapshot() {
         Ok(s) => s.clone(),
         Err(e) => {
@@ -340,7 +333,7 @@ pub(super) fn dispatch_walks<'a>(
         return unanswered(Refusal::Uncompiled(why), ready, output);
     }
     let walked = compiled(&input, opts, output).and_then(|package| {
-        let walked = walks(&ready, target, &input, &package, cache, output)?;
+        let walked = walks(&ready, cuda, &input, &package, cache, output)?;
         Ok((package, walked))
     });
     let (package, walked) = match walked {
@@ -385,7 +378,7 @@ struct Walked<'run, 's> {
 
 fn walks<'run, 's>(
     ready: &ReadyRun<'run, LiveEffects>,
-    target: Backend,
+    cuda: Cuda,
     input: &'s CompilerInput<'s>,
     package: &CompiledPackage,
     cache: Option<&crate::cache::Store>,
@@ -402,7 +395,7 @@ fn walks<'run, 's>(
         return Err(Refusal::Uncompiled(unsupported(WalkDecline::Initial)));
     }
     let claim = on_device(
-        target,
+        cuda,
         package,
         request,
         ConstraintNames::default(),
@@ -432,10 +425,11 @@ fn damaged(stop: Stop) -> Refusal {
     Refusal::Damaged(stop.message().into_owned())
 }
 
-/// Runs `request` on the device, a search of it under `options`, and gives the claim of an answer, naming the device in the
-/// report; `starts` runs once the device is found, right before its search
+/// Runs `request` on the device `cuda` picks, a search of it under `options`, and gives the
+/// claim of an answer, naming the device in the report; `starts` runs once the device is found,
+/// right before its search
 fn on_device(
-    target: Backend,
+    cuda: Cuda,
     package: &CompiledPackage,
     request: Request,
     constraints: ConstraintNames,
@@ -444,20 +438,27 @@ fn on_device(
     starts: impl FnOnce(&mut report::Output),
     output: &mut report::Output,
 ) -> Result<ExitClaim, Refusal> {
-    probe_device(target.into()).map_err(Refusal::Declined)?;
+    probe_device(cuda).map_err(Refusal::Declined)?;
     starts(output);
+    let target = target(cuda);
+    let index = cuda.device.unwrap_or(0).into();
     let started = Instant::now();
     let session = match target {
         Backend::Cuda(compiler) => cache.and_then(|store| store.cuda_session(compiler)),
         Backend::Metal => None,
     };
-    let mut exit =
-        run_package(target, package, request, constraints, options, session).map_err(|stop| {
-            match stop {
-                DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
-                stop => classify_device_stop(stop),
-            }
-        })?;
+    let mut exit = run_package(
+        (target, index),
+        package,
+        request,
+        constraints,
+        options,
+        session,
+    )
+    .map_err(|stop| match stop {
+        DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
+        stop => classify_device_stop(stop),
+    })?;
     if let SearchExit::Stopped(stop) = exit.claim().outcome() {
         return Err(classify_claim_stop(&stop.reason, options));
     }
@@ -610,15 +611,7 @@ pub(super) fn dispatch(
         Route::Device { cuda, choice } => (cuda, choice),
     };
     let backend = platform(cuda);
-    match claim(
-        &ready,
-        target(cuda),
-        choice,
-        opts,
-        plan,
-        &mut engines,
-        output,
-    ) {
+    match claim(&ready, cuda, choice, opts, plan, &mut engines, output) {
         Ok(claim) => {
             let (run, verified) = ready.accept_claim(claim)?;
             Ok(report::Completion::finished(run.finish(verified)?))
@@ -683,12 +676,19 @@ pub(super) fn no_gpu_env() -> Option<Blocker> {
         })
 }
 
-/// The name of the device a check would run on, or why `platform` has none here
-pub(super) fn probe_device(platform: Platform) -> Result<String, Blocker> {
+/// The name of the device a check would run on, or why this machine has none
+pub(super) fn probe_device(cuda: Cuda) -> Result<String, Blocker> {
     if let Some(b) = no_gpu_env() {
         return Err(b);
     }
-    match platform {
+    let device = cuda.device.unwrap_or(0);
+    match platform(cuda) {
+        Platform::Metal if device != 0 => Err(Blocker::new(
+            Kind::Device,
+            format!("--gpu-device {device}: Metal checks on the system's GPU, device 0"),
+            "drop --gpu-device, which picks among NVIDIA GPUs",
+        )
+        .about(SubjectKind::Flag, GPU_DEVICE)),
         Platform::Metal => {
             #[cfg(all(target_os = "macos", feature = "metal"))]
             {
@@ -702,15 +702,61 @@ pub(super) fn probe_device(platform: Platform) -> Result<String, Blocker> {
             }
         }
         Platform::Cuda => {
-            let devices = warpspec_cuda::driver::Driver::load()
+            let devices = Driver::load()
                 .and_then(|driver| driver.devices())
-                .map_err(|e| cpu_blocker(Kind::Device, e))?;
-            match devices.into_iter().next() {
-                Some(first) => Ok(first.name),
-                None => Err(cpu_blocker(Kind::Device, "no CUDA device found")),
-            }
+                .map_err(|e| unlisted(&e))?;
+            pick_device(devices.into_iter().map(|d| d.name), device)
         }
     }
+}
+
+const GPU_DEVICE: &str = "--gpu-device";
+
+/// Why the CUDA driver lists no GPU
+fn unlisted(error: &DriverError) -> Blocker {
+    match error {
+        error if error.is_no_device() => none_visible(),
+        DriverError::Call { .. } => Blocker::new(
+            Kind::Device,
+            format!("the CUDA driver cannot list the GPUs: {error}"),
+            "check the NVIDIA driver: `nvidia-smi` should list the GPU, and its library should \
+             match the loaded kernel module",
+        ),
+        DriverError::Missing(_)
+        | DriverError::Symbol { .. }
+        | DriverError::NoDevice { .. }
+        | DriverError::Invalid { .. } => cpu_blocker(Kind::Device, error),
+    }
+}
+
+fn none_visible() -> Blocker {
+    Blocker::new(
+        Kind::Device,
+        "no NVIDIA GPU found (the CUDA driver sees none)",
+        "check that CUDA_VISIBLE_DEVICES leaves a GPU visible and `nvidia-smi` lists it",
+    )
+    .about(SubjectKind::Env, "CUDA_VISIBLE_DEVICES")
+}
+
+/// Device `device` of `names`, the GPUs the CUDA driver lists
+fn pick_device(
+    names: impl ExactSizeIterator<Item = String>,
+    device: u16,
+) -> Result<String, Blocker> {
+    let count = names.len();
+    if count == 0 {
+        return Err(none_visible());
+    }
+    names.skip(device.into()).next().ok_or_else(|| {
+        let gpus = if count == 1 { "GPU" } else { "GPUs" };
+        Blocker::new(
+            Kind::Device,
+            format!("{GPU_DEVICE} {device}: the CUDA driver sees {count} {gpus}, numbered from 0"),
+            "pass a --gpu-device below the number of GPUs, which CUDA_VISIBLE_DEVICES narrows and \
+             renumbers; `nvidia-smi -L` lists them",
+        )
+        .about(SubjectKind::Flag, GPU_DEVICE)
+    })
 }
 
 pub(super) fn constraint_names(
@@ -730,14 +776,14 @@ pub(super) fn constraint_names(
     })
 }
 
-/// The claim of `ready`'s search on `target`.
+/// The claim of `ready`'s search on the GPU `cuda` picks.
 ///
 /// Pre-execution, capacity and known evidence-format refusals may retry on the CPU, since a GPU
 /// model has no effects. Driver faults, metadata corruption and contradictory evidence are
 /// [`Refusal::Damaged`]
 fn claim<'a>(
     ready: &ReadyRun<'a, LiveEffects>,
-    target: Backend,
+    cuda: Cuda,
     choice: Choice,
     opts: CompileOptions,
     plan: &DispatchPlan<'_>,
@@ -771,7 +817,7 @@ fn claim<'a>(
             if let Some(settled) = engines.tier0.look(output) {
                 return Err(Unclaimed::Settled(Box::new(settled)));
             }
-            probe_device(target.into()).map_err(Refusal::Declined)?;
+            probe_device(cuda).map_err(Refusal::Declined)?;
         }
     }
     let snapshot = ready
@@ -801,7 +847,7 @@ fn claim<'a>(
     // GPU kernel build and search take the check from here, so tier 0's probe stops beside it
     let starts = |output: &mut report::Output| engines.tier0.promote(output);
     let claim = on_device(
-        target,
+        cuda,
         &package,
         request,
         constraints,
@@ -870,6 +916,50 @@ mod tests {
     use warpspec_abi::wire::claim::ClaimError;
     use warpspec_gpu::Inconsistency;
     use warpspec_gpu::trace::OrderedRecordError;
+
+    #[test]
+    fn the_gpu_device_numbers_the_gpus_the_driver_lists() {
+        let gpus = ["NVIDIA GeForce RTX 5090", "NVIDIA A100-SXM4-80GB"];
+        let pick = |count: usize, device| {
+            pick_device(gpus[..count].iter().map(ToString::to_string), device)
+        };
+        assert_eq!(pick(2, 0).as_deref(), Ok(gpus[0]));
+        assert_eq!(pick(2, 1).as_deref(), Ok(gpus[1]));
+        for (count, device, seen) in [(2, 2, "sees 2 GPUs,"), (1, 3, "sees 1 GPU,")] {
+            let past = pick(count, device).unwrap_err();
+            assert_eq!(past.kind, Kind::Device);
+            assert!(
+                past.reason.contains(&format!("--gpu-device {device}")),
+                "{past}"
+            );
+            assert!(past.reason.contains(seen), "{past}");
+            assert!(past.hint.contains("CUDA_VISIBLE_DEVICES"), "{past}");
+            assert_eq!(past.subject.unwrap().name, "--gpu-device");
+        }
+        assert_eq!(
+            pick(0, 0).unwrap_err().subject.unwrap().name,
+            "CUDA_VISIBLE_DEVICES"
+        );
+    }
+
+    /// A driver that sees no GPU is told apart from one that fails
+    #[test]
+    fn driver_failures_say_whether_any_gpu_is_visible() {
+        let call = |code, name: &str| DriverError::Call {
+            call: "cuInit",
+            code,
+            name: name.into(),
+            text: "text".into(),
+        };
+        let none = unlisted(&call(100, "CUDA_ERROR_NO_DEVICE"));
+        assert!(none.reason.contains("sees none"), "{none}");
+        let broken = unlisted(&call(803, "CUDA_ERROR_SYSTEM_DRIVER_MISMATCH"));
+        assert!(
+            broken.reason.contains("CUDA_ERROR_SYSTEM_DRIVER_MISMATCH"),
+            "{broken}"
+        );
+        assert!(broken.subject.is_none());
+    }
 
     #[test]
     fn automatic_cpu_lookup_reuses_checked_and_generated_images() {

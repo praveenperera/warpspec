@@ -536,13 +536,10 @@ fn flags_a_check_refuses_stop_the_report() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("cannot be used with"), "{text}");
 
-    let out = report(ELIGIBLE, &["--gpu-device", "0"]);
+    let out = report(ELIGIBLE, &["--gpu-device", "one"]);
     let text = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(
-        text.contains("option --gpu-device is not supported"),
-        "{text}"
-    );
+    assert!(text.contains("expected a CUDA device number"), "{text}");
 
     let v = report_json(ELIGIBLE, &["--continue", "--fp128"]);
     assert_eq!(flags(&v), ["--continue", "--fp128"], "{v}");
@@ -565,6 +562,7 @@ fn flags_that_size_a_gpu_search_leave_the_spec_eligible() {
         &["--slots", "2^20"],
         &["--frontier", "2^10"],
         &["--no-dense-bitmap"],
+        &["--gpu-device", "1"],
         &["--threads", "1"],
         &["--threads", "8"],
     ] {

@@ -314,7 +314,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         fp128,
         no_dense_bitmap,
         frontier,
-        gpu_device,
         auto_ram,
         checkpoint,
         checkpoint_interval,
@@ -324,13 +323,8 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         build_only: _,
         gpu_report: _,
     } = &r.features;
-    for (requested, flag) in [
-        (*install_nvrtc, "--install-nvrtc"),
-        (gpu_device.is_some(), "--gpu-device"),
-    ] {
-        if requested {
-            return Err(Refusal::Feature(flag));
-        }
+    if *install_nvrtc {
+        return Err(Refusal::Feature("--install-nvrtc"));
     }
     let plain = if *fp128 {
         Keys::Wide

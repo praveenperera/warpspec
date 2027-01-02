@@ -609,9 +609,10 @@ pub fn admit_package(
         .map(drop)
 }
 
-/// Run only the verified artifact the package supplies for this target
+/// Run only the verified artifact the package supplies for this target, on the GPU the CUDA
+/// driver numbers `device`
 pub fn run_package(
-    target: Backend,
+    (target, device): (Backend, usize),
     package: &CompiledPackage,
     claim: Request,
     constraints: ConstraintNames,
@@ -638,11 +639,11 @@ pub fn run_package(
         Artifacts::Ptx(model) | Artifacts::Nvrtc(_, model) => match &run {
             Run::Search(request) => {
                 let opts = options
-                    .cuda(0, request.claim().deadlock)
+                    .cuda(device, request.claim().deadlock)
                     .map_err(|why| DeviceStop::Options(Box::new(why)))?;
                 cuda::run(request, model, &opts, cache)
             }
-            Run::Walks(request) => cuda::walk(request, model, cache),
+            Run::Walks(request) => cuda::walk(request, model, device, cache),
         },
     }
 }
