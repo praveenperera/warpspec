@@ -74,7 +74,8 @@ pub use lazy::{Lazy, LazySet, Listed, Origin, SetOrder, Walk};
 pub use member::{member, search_set, subseteq, union_finite, walkable};
 pub use report::{
     check_diagnostic, contains_failed_filter, failed_filter_error, filter_failure,
-    holds_unlisted_union, holds_unsorted, tlc_prints, unprintable_initial, unsorted_error,
+    holds_unlisted_union, holds_unsorted, may_print_described, tlc_prints, unprintable_initial,
+    unsorted_error,
 };
 pub use size::{lazy_len, set_len, tlc_is_empty, tlc_size};
 pub use sort::{ModelUpdate, sort_dedup_with, strictly_sorted, try_sort_by};

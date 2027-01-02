@@ -54,6 +54,7 @@ pub(crate) use verdict::CheckRaised;
 pub(crate) use witness::claim::{
     BoundEvidence, GraphEvidence, Lookups, MatchedClaim, SeenInput, WireReplay,
 };
+pub use witness::claim::{DumpedSets, GraphWritten};
 pub(crate) use witness::cursor::Cursor;
 pub(crate) use witness::mismatch;
 pub(crate) use witness::words::{StateWords, replay_matches};

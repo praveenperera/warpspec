@@ -19,6 +19,75 @@ impl Value {
     }
 }
 
+/// Whether `v`, a value whose sets are all listed, equals one TLC prints otherwise. A listing
+/// does not tell an interval `1..3`, a `SUBSET S` or a `Permutations(S)` from the same members
+/// given one by one
+pub fn may_print_described(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::LazyFun(_) | Value::Lazy(_) => true,
+        Value::Set(xs) => {
+            is_consecutive(xs)
+                || is_power_set(xs)
+                || are_permutations(xs)
+                || xs.iter().any(may_print_described)
+        }
+        Value::Seq(xs, _) => xs.iter().any(may_print_described),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| may_print_described(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| may_print_described(k) || may_print_described(x)),
+    }
+}
+
+/// An empty interval prints as the empty set does
+fn is_consecutive(xs: &[Value]) -> bool {
+    let ints: Option<Vec<i64>> = xs
+        .iter()
+        .map(|x| match x {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    ints.and_then(|ints| Some((*ints.iter().min()?, *ints.iter().max()?)))
+        .is_some_and(|(low, high)| high.abs_diff(low) == xs.len() as u64 - 1)
+}
+
+/// Sets that are as many as their largest has subsets
+fn is_power_set(xs: &[Value]) -> bool {
+    let sizes: Option<Vec<usize>> = xs
+        .iter()
+        .map(|x| match x {
+            Value::Set(members) => Some(members.len()),
+            _ => None,
+        })
+        .collect();
+    sizes
+        .and_then(|sizes| sizes.into_iter().max())
+        .and_then(|largest| 1usize.checked_shl(u32::try_from(largest).ok()?))
+        == Some(xs.len())
+}
+
+/// Functions from some keys onto the same ones, as many as those have orders
+fn are_permutations(xs: &[Value]) -> bool {
+    let orders = |x: &Value| {
+        let (keys, values): (Vec<Value>, Vec<&Value>) = match x {
+            Value::Seq(entries, _) => (1..).map(Value::Int).zip(entries.iter()).unzip(),
+            Value::Fun(entries, _) => entries.iter().map(|(k, x)| (k.clone(), x)).unzip(),
+            Value::Rec(entries, _) => entries
+                .iter()
+                .map(|(n, x)| (Value::Str(n.clone()), x))
+                .unzip(),
+            _ => return None,
+        };
+        let alike = |a: &Value, b: &Value| a.to_string() == b.to_string();
+        keys.iter()
+            .all(|k| values.iter().any(|x| alike(k, x)))
+            .then(|| (1..=keys.len()).try_fold(1usize, |n, k| n.checked_mul(k)))?
+    };
+    xs.first().and_then(orders) == Some(xs.len())
+}
+
 /// Whether `v` holds a non-enumerable [`Lazy::Union`], whose `UnionValue.toString` ignores
 /// `swallow` in TLC and throws an uncaught `RuntimeException` when TLC formats an initial
 /// state error (exit 255)

@@ -227,6 +227,24 @@ pub(crate) enum GraphEvidence {
     Written(GraphReports),
 }
 
+/// The states a dump writes of a compiled search, which keeps the members of a set alone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DumpedSets {
+    /// Every set is listed
+    Listed,
+    /// A set TLC may print otherwise, such as `1..3`, leaves the dump unwritten
+    AsTlc,
+}
+
+/// Whether a run has the coverage and the dump it asks for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum GraphWritten {
+    Yes,
+    /// How TLC prints a set of a state is unknown, under [`DumpedSets::AsTlc`]
+    SetNotation,
+}
+
 impl GraphEvidence {
     pub(crate) fn of(claim: &claim::ExitClaim) -> R<Self> {
         let stopped = match Terminal::of(claim.outcome())? {

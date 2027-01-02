@@ -108,9 +108,9 @@ use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
 use crate::check::{
-    BoundEvidence, Ending, Finalizing, Found, GraphEvidence, Limits, Lookups, Report, SearchInput,
-    SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup,
-    conclude, settle_result, stop,
+    BoundEvidence, DumpedSets, Ending, Finalizing, Found, GraphEvidence, GraphWritten, Limits,
+    Lookups, Report, SearchInput, SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry,
+    Verdict, WireReplay, after_startup, conclude, settle_result, stop,
 };
 use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
@@ -595,7 +595,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
-            row.iter().map(value).collect()
+            value(&row)
         })?;
         self.finish_walk(Some(evidence))
     }
@@ -1130,7 +1130,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     if row.len() != vars {
                         return Err(self.rejected());
                     }
-                    let row = row.iter().map(value).collect::<Result<Vec<_>, _>>()?;
+                    let row = value(&row)?;
                     table.insert(state, row);
                 }
                 StateWords::Packed(table)
@@ -1163,42 +1163,53 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     }
 
     /// Writes the coverage and the state dump this run asks for from the `log` of the search
-    /// that `exit` claims, with the package that bound it
+    /// that `exit` claims, with the package that bound it, and shows the sets of a state as
+    /// `sets` says
     pub fn record_graph(
         &self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
         exit: &mut BoundClaim<'run>,
         log: &GraphLog,
-    ) -> Result<(), Stop> {
+        sets: DumpedSets,
+    ) -> Result<GraphWritten, Stop> {
         let vars = self.prog.hir.vars.len();
         let value = self.decoder(input, exit.made_strings);
         // the writer fails with its own faults. A state that does not decode stops the run as it
         // does where a claim carries it
         let undecoded = RefCell::new(None);
+        let described = Cell::new(false);
         let decode = |words: &[u64]| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())
-                .and_then(|row| row.iter().map(value).collect::<Result<Vec<_>, _>>())
+                .and_then(|row| value(&row))
                 .and_then(|row| {
                     (row.len() == vars)
                         .then_some(row)
                         .ok_or_else(|| self.rejected())
                 });
-            row.map_err(|stop| {
+            let row = row.map_err(|stop| {
                 *undecoded.borrow_mut() = Some(stop);
                 crate::error::Fault::Internal("a logged state does not decode".into())
-            })
+            })?;
+            if sets == DumpedSets::AsTlc && row.iter().any(warpspec_tlc_value::may_print_described)
+            {
+                described.set(true);
+                return Err(crate::error::Fault::Internal(
+                    "a logged state has a set TLC may print otherwise".into(),
+                ));
+            }
+            Ok(row)
         };
-        let written = usize::try_from(model.words())
-            .map_err(|_| self.rejected())
-            .map(|words| exit.graph.write(&self.m, log, words, decode))?;
-        written.map_err(|f| {
-            undecoded
+        let words = usize::try_from(model.words()).map_err(|_| self.rejected())?;
+        match exit.graph.write(&self.m, log, words, decode) {
+            Ok(()) => Ok(GraphWritten::Yes),
+            Err(_) if described.get() => Ok(GraphWritten::SetNotation),
+            Err(f) => Err(undecoded
                 .take()
-                .unwrap_or_else(|| after_startup(&self.m, stop(f)))
-        })
+                .unwrap_or_else(|| after_startup(&self.m, stop(f)))),
+        }
     }
 
     /// Accept recorded totals or replay the witness on the started machine before finalization
@@ -1239,11 +1250,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.complete(SearchInput::Compiled((exit.evidence, exit.graph)), |_| {})
     }
 
+    /// Reads the values of a state, or any others, a compiled search stored
     fn decoder(
         &self,
         input: &BoundInput<'run, '_>,
         made_strings: MadeStrings,
-    ) -> impl Fn(&CanonValue) -> Result<Value, Stop> + Copy {
+    ) -> impl Fn(&[CanonValue]) -> Result<Vec<Value>, Stop> + Copy {
         let names = input.input.startup.tree.names();
         let store = names.id();
         let interner = &self.prog.interner;
@@ -1251,8 +1263,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         if made_strings == MadeStrings::Some {
             interner.unknown_order("the compiled search did not record TLC's string order".into());
         }
-        move |v| {
-            if v.store() != store {
+        move |values| {
+            if values.iter().any(|v| v.store() != store) {
                 return Err(self.rejected());
             }
             if let Err(why) = names.made_strings() {
@@ -1261,15 +1273,20 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     MadeStrings::Some => Stop::Unsupported(why.to_string()),
                 });
             }
-            let value = Value::from_canon(v, interner, self.m.budget())
-                .map_err(|f| after_startup(&self.m, stop(f)))?;
+            let mut decoded = Vec::with_capacity(values.len());
+            for v in values {
+                match Value::from_canon(v, interner, self.m.budget()) {
+                    Ok(value) => decoded.push(value),
+                    Err(f) => return Err(after_startup(&self.m, stop(f))),
+                }
+            }
             if made_strings == MadeStrings::None && interner.ranked() != prefix {
                 return Err(Stop::Fault(
                     "decoded a new name without search string evidence".into(),
                 ));
             }
             interner.check_order().map_err(Stop::Unsupported)?;
-            Ok(value)
+            Ok(decoded)
         }
     }
 
@@ -1291,13 +1308,14 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
         counts_witness: bool,
-        value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
+        values: impl Fn(&[CanonValue]) -> Result<Vec<Value>, Stop> + Copy,
     ) -> Result<Lookups, Stop> {
         let registers = match registers {
             CompiledRegisters::Unused(_) => None,
             CompiledRegisters::Supplied(entries) => {
+                let (keys, stored): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
                 let mut map = HashMap::new();
-                for (k, v) in entries {
+                for (k, mut decoded) in keys.into_iter().zip(values(&stored)?) {
                     let raw = match k {
                         StartupRegister::Index(i) => Value::Int(i),
                         StartupRegister::Named(n) => {
@@ -1305,7 +1323,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                         }
                     };
                     let key = Register::of(&raw).ok_or_else(|| self.rejected())?;
-                    let mut decoded = value(&v)?;
                     if self.prog.possible
                         && matches!(&key,Register::Named(n) if n.as_str()==crate::check::POSSIBLE_REGISTER)
                     {
@@ -1342,9 +1359,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 };
                 for row in states {
                     if row.len() != self.prog.hir.vars.len()
-                        || !decoded
-                            .states
-                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
+                        || !decoded.states.insert(values(&row)?)
                     {
                         return Err(self.rejected());
                     }

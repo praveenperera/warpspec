@@ -1,5 +1,4 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
-use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
     take_over,
@@ -26,7 +25,8 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledRegisters, CompiledSeenStates, DumpedSets, GraphWritten, LiveEffects,
+    PackedModel, ReadyRun, Stop,
 };
 use warpspec_lir::ir::InitReplay;
 
@@ -63,22 +63,6 @@ pub(super) fn execute<'a>(
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         return interpret_only(ready, plan.interpreter(), output);
     };
-    // a compiled search hands its whole graph over once it ends, which costs memory for every
-    // step, where the interpreter writes each step as it takes it
-    if let Some(flag) = plan.options.graph
-        && let Some(may) = policy.may_interpret()
-    {
-        let flag = if output.tlc.is_some() {
-            tlc_flag(flag)
-        } else {
-            flag
-        };
-        let why = Fallback::new(
-            FallbackKind::Routed(Route::Graph),
-            format!("{flag} follows each step of the search"),
-        );
-        return interpret(ready, may, Some(why), output);
-    }
 
     Attempt {
         ready,
@@ -536,7 +520,20 @@ impl<'a, 'run> Attempt<'a, 'run> {
             ));
         }
         if let Some(log) = &graph {
-            ready.record_graph(&search.bound, exec_model, &mut bound, log)?;
+            // the interpreter shows a set as TLC does, where a packed state lists its members
+            let sets = match self.policy.may_interpret() {
+                Some(_) => DumpedSets::AsTlc,
+                None => DumpedSets::Listed,
+            };
+            match ready.record_graph(&search.bound, exec_model, &mut bound, log, sets)? {
+                GraphWritten::Yes => {}
+                GraphWritten::SetNotation => {
+                    return self.decline(Fallback::new(
+                        FallbackKind::Routed(Route::Graph),
+                        "the state graph has a set TLC may print as `1..3`, `SUBSET S` or `Permutations(S)`, whose notation a compiled search does not keep".into(),
+                    ));
+                }
+            }
         }
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;
