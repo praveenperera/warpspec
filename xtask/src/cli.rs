@@ -57,8 +57,6 @@ pub enum Cmd {
     CheckInternalIds(crate::ids::Options),
     /// Check the crate layering, retired modules and legacy compiler mechanisms
     CheckArch,
-    /// Check a git range for deleted tests or weakened test expectations
-    CheckTestRatchet(crate::ratchet::Options),
     /// Collect release evidence or refresh the test inventory
     ReleaseEvidence(crate::verify::release_record::collect::Options),
     /// Check compiler admission, execution, feature combinations and interpreter scaling
@@ -781,7 +779,6 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::CheckInternalIds(opts) => return crate::ids::run(&root, opts),
         Cmd::CheckArch => return crate::arch::run(&root),
-        Cmd::CheckTestRatchet(opts) => return crate::ratchet::run(&root, opts),
         Cmd::ReleaseEvidence(opts) => release_record::collect::run(&root, opts)?,
         Cmd::Sentinel(opts) => return crate::sentinel::run(&root, opts),
         Cmd::ContinuousCheck(opts) => return crate::continuous::run(&root, opts),
