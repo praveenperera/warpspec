@@ -356,6 +356,14 @@ impl<'a> Spec<'a> {
             .map_err(|d| Halt::from(decline(d, None)))
     }
 
+    /// The string `text`, ranked after startup's strings where it is none of them, as TLC ranks
+    /// one it makes while it searches
+    pub(super) fn made_string(&self, text: &str) -> R<CanonValue> {
+        self.tree
+            .str(self.tree.names().name(text))
+            .map_err(|d| Halt::from(decline(d, None)))
+    }
+
     /// The name `text` with the rank startup interned it at, which orders record fields
     pub(super) fn ranked_name(&self, text: &str) -> R<warpspec_value::canon::Name> {
         self.tree.names().get(text).ok_or_else(|| {

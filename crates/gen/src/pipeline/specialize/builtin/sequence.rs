@@ -287,9 +287,10 @@ impl<'a> Spec<'a> {
             return self.op(r, id).map(CoreVal::Static);
         }
         let (sx, sy) = (sorts::of(&x), sorts::of(&y));
-        if matches!(sx, Sort::Dynamic | Sort::Symbol)
-            || (!append && matches!(sy, Sort::Dynamic | Sort::Symbol))
-        {
+        let held = |s: &Sort| {
+            matches!(s, Sort::Dynamic | Sort::Symbol) || !append && matches!(s, Sort::Str)
+        };
+        if held(&sx) || !append && held(&sy) {
             let op = if append {
                 ArenaOp::Append
             } else {

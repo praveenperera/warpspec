@@ -11,7 +11,7 @@ use super::super::entries::{Evaluated, RawEntries};
 use super::super::env::{Bound, Env};
 use super::super::lexical::StateRead;
 use super::super::{
-    Fails, Halt, LeftByInit, Mode, R, Raising, Spec, St, decline, sorts, static_bool, static_int,
+    Fails, Halt, LeftByInit, Mode, R, Raising, Spec, St, sorts, static_bool, static_int,
     static_str, unsupported,
 };
 
@@ -324,13 +324,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         match setting {
-            Ok(Setting::Str(s)) => {
-                let name = self.ranked_name(&s)?;
-                let text = self.tree.str(name);
-                Ok(CoreVal::Static(
-                    text.map_err(|d| Halt::from(decline(d, None)))?,
-                ))
-            }
+            Ok(Setting::Str(s)) => self.made_string(&s).map(CoreVal::Static),
             Ok(Setting::Int(n)) => match i32::try_from(n) {
                 Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
                 Err(_) => unsupported("a setting of the run past TLC's integers"),

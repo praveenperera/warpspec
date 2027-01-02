@@ -45,7 +45,13 @@ impl<'a> Infer<'a, '_> {
                 if let Some(setting) = self.input.setting(e) =>
             {
                 match setting {
-                    Ok(Setting::Str(s)) => self.string(&s),
+                    Ok(Setting::Str(s)) => {
+                        let tree = self.s.tree;
+                        match tree.str(tree.names().name(&s)) {
+                            Ok(v) => self.s.value(v),
+                            Err(_) => Shapes::DYNAMIC,
+                        }
+                    }
                     Ok(Setting::Int(n)) => match i32::try_from(n) {
                         Ok(n) => self.s.value(self.s.tree.int(n)),
                         Err(_) => Shapes::DYNAMIC,

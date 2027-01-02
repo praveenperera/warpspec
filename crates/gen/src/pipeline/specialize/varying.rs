@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
-use warpspec_value::canon::{CanonValue, Node, Tree};
+use warpspec_value::canon::{CanonValue, Node, Reader, Tree, to_tlc_string};
 
 use super::{R, Spec, sorts, unsupported};
 use crate::pipeline::core_ir::{
@@ -194,6 +194,16 @@ impl Spec<'_> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         self.raising(self.raising.entry(), |s| s.on_arena(op, args, id))
+    }
+
+    /// `ToString(v)`
+    pub(super) fn text(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(v) => {
+                (self.made_string(&to_tlc_string(&Reader, &v))).map(CoreVal::Static)
+            }
+            CoreVal::Dynamic(..) => self.on_arena(ArenaOp::Text, [v], id),
+        }
     }
 
     /// How many members TLC may list of the set `v`, which a run holding more than the room

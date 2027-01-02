@@ -200,33 +200,11 @@ fn literal_key<'p>(program: &'p ResolvedProgram, e: &Expr) -> Option<&'p str> {
     }
 }
 
-/// The strings that reading the settings `program` names gives, in the order it names them
-pub fn setting_strings(
-    program: &ResolvedProgram,
-    run: &RunSettings,
-    jvm: &JvmProperties,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    each_read(program, &mut |read| {
-        if let Ok(Setting::Str(s)) = read.value(run, jvm)
-            && !out.contains(&s)
-        {
-            out.push(s);
-        }
-    });
-    out
-}
-
-fn each_read<'p>(program: &'p ResolvedProgram, f: &mut dyn FnMut(SettingRead<'p>)) {
-    fn walk<'p>(program: &'p ResolvedProgram, e: &Expr, f: &mut dyn FnMut(SettingRead<'p>)) {
-        if let Some(read) = SettingRead::of(program, e) {
-            f(read);
-        }
-        e.each_child(&mut |child| walk(program, child, f));
-    }
-    for (_, op) in program.ops.iter() {
-        walk(program, &op.body, f);
-    }
+/// Whether `e` reads a setting anywhere
+fn reads(program: &ResolvedProgram, e: &Expr) -> bool {
+    let mut found = SettingRead::of(program, e).is_some();
+    e.each_child(&mut |child| found = found || reads(program, child));
+    found
 }
 
 impl CompilerView<'_> {
@@ -238,8 +216,6 @@ impl CompilerView<'_> {
     /// Whether the spec reads how the run was started, so that code compiled for one run may not
     /// fit another
     pub fn reads_settings(&self) -> bool {
-        let mut found = false;
-        each_read(self.program, &mut |_| found = true);
-        found
+        (self.program.ops.iter()).any(|(_, op)| reads(self.program, &op.body))
     }
 }

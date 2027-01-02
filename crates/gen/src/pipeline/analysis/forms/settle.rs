@@ -346,9 +346,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 // the definition's own body gives a bag operation's result
                 B::BagMethod(_) if built => all(&args[..args.len() - 1]),
                 B::BagMethod(_) => args.last().is_some_and(of),
-                B::Nat | B::IntSet | B::Strings | B::Real | B::ToString | B::JavaTime if built => {
-                    true
-                }
+                B::ToString => true,
+                B::Nat | B::IntSet | B::Strings | B::Real | B::JavaTime if built => true,
                 B::Permutations | B::TlcEval if built => all(args),
                 B::Print if built => args.last().is_some_and(of),
                 B::RandomElement if built => self.settled_parts(&args[0], frames, next),

@@ -194,6 +194,9 @@ tramps! {
     GetInt => get_int [memo] |a, x, y, z| pack_i(a.get_int(x as u32));
     GetBool => get_bool |a, x, y, z| pack_b(a.get_bool(x as u32));
     IsABag => is_a_bag |a, x, y, z| pack_b(a.is_a_bag(x as u32));
+    Text => text |a, x, y, z| pack_h(a.text(x as u32));
+    TextLen => text_len |a, x, y, z| pack_i(a.text_len(x as u32));
+    TextWord => text_word |a, x, y, z| a.text_word(x as u32, y);
     Eq => eq [memo] |a, x, y, z| pack_b(a.eq(x as u32, y as u32));
     Mem => mem [memo] |a, x, y, z| pack_b(a.mem(x as u32, y as u32));
     Union => union |a, x, y, z| pack_h(a.union(x as u32, y as u32));

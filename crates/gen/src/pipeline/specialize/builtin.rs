@@ -290,6 +290,10 @@ impl<'a> Spec<'a> {
                 self.effect(Effect::PrintT { value: arg(0) }, st.mode)?;
                 Ok(self.bool(true))
             }
+            B::ToString => {
+                self.printable(&vals[0], (&args[0], env, st))?;
+                self.text(arg(0), id)
+            }
             B::Assert => self.assert(arg(0), &vals[1], id),
             B::TlcGet => self.tlc_get(arg(0), st.mode, id),
             B::TlcSet => self.tlc_set(arg(0), arg(1), st, id),
@@ -301,7 +305,6 @@ impl<'a> Spec<'a> {
             B::JavaTime
             | B::TlcEval
             | B::Any
-            | B::ToString
             | B::Permutations
             | B::SortSeq
             | B::SelectSeq
@@ -622,6 +625,7 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         | B::Tail
         | B::TlcEval
         | B::PrintT
+        | B::ToString
         | B::TlcGet
         | B::RandomElement => 1,
         B::Plus
@@ -654,7 +658,6 @@ fn arity(b: BuiltinId, args: &[Expr]) -> Option<usize> {
         | B::Seq
         | B::JavaTime
         | B::Any
-        | B::ToString
         | B::Permutations
         | B::SortSeq
         | B::SelectSeq

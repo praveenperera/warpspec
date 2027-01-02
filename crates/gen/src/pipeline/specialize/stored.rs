@@ -665,7 +665,9 @@ impl Spec<'_> {
             ArenaOp::First => return self.shapes.elem(xs[0]),
             ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
             ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),
-            ArenaOp::Single | ArenaOp::Merge => return ProvenShapes::DYNAMIC,
+            ArenaOp::Single | ArenaOp::Merge | ArenaOp::Text => {
+                return ProvenShapes::DYNAMIC;
+            }
             ArenaOp::Combine(SetOp::Union) => B::Union,
             ArenaOp::Combine(SetOp::Intersect) => B::Intersect,
             ArenaOp::Combine(SetOp::Difference) => B::SetMinus,

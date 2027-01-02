@@ -118,6 +118,7 @@ impl Ctx<'_> {
             ArenaOp::Except => ArenaFn::Except,
             ArenaOp::Single => ArenaFn::Single,
             ArenaOp::Merge => ArenaFn::FuncMerge,
+            ArenaOp::Text => ArenaFn::Text,
         };
         self.arena(b, f, xs, site)
     }

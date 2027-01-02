@@ -588,13 +588,20 @@ pub enum ArenaFn {
     FunOfVec,
     /// `is_a_bag(x: u32) -> (bool, bool)`
     IsABag,
+    /// `text(x: u32) -> (u32, bool)`: the string TLC writes `x` as
+    Text,
+    /// `text_len(x: u32) -> (i64, bool)`: the bytes in what TLC writes `x` as
+    TextLen,
+    /// `text_word(x: u32, i: u64) -> u64`: bytes `8 * i` up to `8 * i + 8` of what TLC writes
+    /// `x` as, the first the lowest, zero past its end
+    TextWord,
 }
 
 impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 44] = [
+    pub const ALL: [ArenaFn; 47] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -639,6 +646,9 @@ impl ArenaFn {
         ArenaFn::RecOfVec,
         ArenaFn::FunOfVec,
         ArenaFn::IsABag,
+        ArenaFn::Text,
+        ArenaFn::TextLen,
+        ArenaFn::TextWord,
     ];
 
     /// Its name after `gm::`: the generated model's own for the operations it calls by name,
@@ -689,6 +699,9 @@ impl ArenaFn {
             ArenaFn::RecOfVec => "rec_of_vec",
             ArenaFn::FunOfVec => "fun_of_vec",
             ArenaFn::IsABag => "is_a_bag",
+            ArenaFn::Text => "text",
+            ArenaFn::TextLen => "text_len",
+            ArenaFn::TextWord => "text_word",
         }
     }
 
@@ -706,7 +719,7 @@ impl ArenaFn {
             ArenaFn::Boolean => (vec![b], h),
             ArenaFn::Int => (vec![i], ok(h)),
             ArenaFn::Interval => (vec![i.clone(), i], ok(h)),
-            ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len => (vec![h], ok(i)),
+            ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len | ArenaFn::TextLen => (vec![h], ok(i)),
             ArenaFn::GetBool | ArenaFn::IsABag => (vec![h], ok(b)),
             ArenaFn::Eq | ArenaFn::Mem | ArenaFn::Subseteq => (vec![h.clone(), h], ok(b)),
             ArenaFn::MemLazy | ArenaFn::SubseteqLazy => (vec![h.clone(), h], ok(b)),
@@ -724,7 +737,8 @@ impl ArenaFn {
             | ArenaFn::Head
             | ArenaFn::Tail
             | ArenaFn::Range
-            | ArenaFn::Domain => (vec![h.clone()], ok(h)),
+            | ArenaFn::Domain
+            | ArenaFn::Text => (vec![h.clone()], ok(h)),
             ArenaFn::Subseq => (vec![h.clone(), i.clone(), i], ok(h)),
             ArenaFn::Except => (vec![h.clone(), h.clone(), h.clone()], ok(h)),
             ArenaFn::IsTuple => (vec![h, u], b),
@@ -733,6 +747,7 @@ impl ArenaFn {
             ArenaFn::SymLess => (vec![h.clone(), h], b),
             ArenaFn::Members | ArenaFn::Elems => (vec![h], slice),
             ArenaFn::At => (vec![h, u], Ty::Int(Int::U32)),
+            ArenaFn::TextWord => (vec![h, u.clone()], u),
             ArenaFn::VecNew => (vec![], u),
             ArenaFn::VecPush => (vec![u, h], Ty::Unit),
             ArenaFn::VecPush2 => (vec![u, h.clone(), h], Ty::Unit),

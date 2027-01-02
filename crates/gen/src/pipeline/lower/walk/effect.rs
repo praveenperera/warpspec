@@ -16,7 +16,7 @@
 
 use warpspec_abi::CHECK_EFFECT;
 use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal};
-use warpspec_lir::ir::HostFn;
+use warpspec_lir::ir::{ArenaFn, HostFn, Int};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{CanonValue, Node, Read, Reader, to_tlc_string};
 use warpspec_value::{is_name, str_lit};
@@ -566,7 +566,27 @@ impl Ctx<'_> {
                     },
                 )?)
             }
-            Rep::Handle => self.l.no_effect("a print of an arena value"),
+            Rep::Handle => {
+                out.flush(b)?;
+                let len = self.arena(b, ArenaFn::TextLen, vec![x.clone()], None)?;
+                let len = b.share("len", len.cast(Int::U64)?)?;
+                let words = len.clone().wrapping_add(u64v(7))?.shift_right(u64v(3))?;
+                let tok = out.tok.clone();
+                Ok(b.for_range_val("j", u64v(0), words, |b, j| {
+                    let word = StagedVal::arena(ArenaFn::TextWord, vec![x.clone(), j.clone()])?;
+                    let rest = len.wrapping_sub(j.shift_left(u64v(3))?)?;
+                    let rest = b.share("rest", rest)?;
+                    let n = StagedVal::select(rest.clone().lt(u64v(8))?, rest, u64v(8))?;
+                    let on = StagedVal::bool(true);
+                    b.assign_local(
+                        &tok,
+                        StagedVal::host(
+                            HostFn::PrText,
+                            vec![tok.get(), on, word, n.cast(Int::U32)?],
+                        )?,
+                    )
+                })?)
+            }
         }
     }
 }

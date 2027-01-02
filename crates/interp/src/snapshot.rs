@@ -56,7 +56,6 @@ use std::sync::Arc;
 use warpspec_abi::effect_gate::EffectCount;
 use warpspec_sema::hir::OpId;
 use warpspec_sema::jvm::EnumerableRandom;
-use warpspec_sema::run_settings::setting_strings;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
     ProbePlatform, StartupOutput, StartupRegister,
@@ -694,17 +693,6 @@ fn reaches_detached_eval(m: &Machine<'_>) -> bool {
         .is_some_and(|detached| roots.iter().any(|e| detached.expr(e)))
 }
 
-impl FrozenSemanticStore {
-    /// Ranks the strings of `texts` startup did not intern after those it did
-    fn intern(&mut self, texts: Vec<String>) {
-        for text in texts {
-            if !self.names.contains(&text) {
-                self.names.push(text);
-            }
-        }
-    }
-}
-
 impl StartupSnapshot {
     /// The snapshot of `m` once startup ended, borrowing only the completed decisions
     pub(crate) fn freeze(
@@ -724,9 +712,7 @@ impl StartupSnapshot {
         }
         let reached = Reached::by_check(m);
         let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
-        let mut store = FrozenSemanticStore::freeze(m, holding)?;
-        let run = m.run_settings();
-        store.intern(setting_strings(&prog.hir, &run, &prog.jvm));
+        let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
         let permutations = started
             .perms
@@ -754,7 +740,7 @@ impl StartupSnapshot {
                 },
                 integers: prog.integers,
                 after_assigned: prog.after_assigned,
-                run,
+                run: m.run_settings(),
                 max_set_size: prog.max_set_size,
             },
             output,
