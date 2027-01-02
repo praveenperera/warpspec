@@ -1,0 +1,403 @@
+{
+  "case": {
+    "id": "LiveInitPruneDiv",
+    "spec": "specs/regress/LiveInitPruneDiv.tla",
+    "cfg": "LiveInitPruneDiv"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "LiveInitPruneDiv.cfg": "75cf1a1669c5c6447394ba6b6f5bfd1d86f55ebd03c8280c5a6e1d16e8e938c8",
+    "LiveInitPruneDiv.tla": "719150b7a106862b4810edd36e6a9516ec4100d61aa2067cc3d9f98eaf751eb3"
+  },
+  "tlc": {
+    "breadth": {
+      "no_answer": {
+        "exit": 255,
+        "message": "The second argument of \\div is 0."
+      }
+    },
+    "continue": {
+      "no_answer": {
+        "exit": 255,
+        "message": "The second argument of \\div is 0."
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "P: state predicate 0"
+            }
+          },
+          "trace": [
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

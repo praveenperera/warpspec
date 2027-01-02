@@ -1,0 +1,1041 @@
+{
+  "case": {
+    "id": "AliasShapesOneLine",
+    "spec": "tests/specs/AliasShapes.tla",
+    "cfg": "AliasShapesOneLine"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasShapes.tla": "439dc9bebd412c41d34e6b4bfd05030c7267ae1258a82b3509be14ed1ec04d2b",
+    "AliasShapesOneLine.cfg": "66af747a6b3717f7202f41b6368d881f593792fcdf394e260dc871055d857434"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {},
+          {},
+          {}
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "mv": "Nat",
+            "x": "0"
+          },
+          {
+            "mv": "Nat",
+            "x": "1"
+          },
+          {
+            "mv": "Nat",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {},
+          {},
+          {}
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {},
+          {},
+          {}
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "0"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "_format": "\"%s=%s\"",
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

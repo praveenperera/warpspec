@@ -1,0 +1,782 @@
+{
+  "case": {
+    "id": "RecCacheGuard",
+    "spec": "specs/regress/RecCacheGuard.tla",
+    "cfg": "RecCacheGuard"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RecCacheGuard.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "RecCacheGuard.tla": "21725585b253a39a8ff046530036d1f453798c885240f72e835dde1e406558d5"
+  },
+  "tlc": {
+    "breadth": {
+      "no_answer": {
+        "exit": 255,
+        "message": "This was a Java StackOverflowError. It was probably the result"
+      }
+    },
+    "continue": {
+      "no_answer": {
+        "exit": 255,
+        "message": "This was a Java StackOverflowError. It was probably the result"
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "This was a Java StackOverflowError. It was probably the result"
+      }
+    },
+    "simulate": {
+      "not_captured": "time"
+    },
+    "generate": {
+      "not_captured": "time"
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: evaluation recursed deeper than the interpreter allows"
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": "Inv"
+            }
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

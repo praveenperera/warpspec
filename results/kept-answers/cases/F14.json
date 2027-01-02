@@ -1,0 +1,276 @@
+{
+  "case": {
+    "id": "F14",
+    "spec": "results/kept-answers/specs/evaluation/F14.tla",
+    "cfg": "F14"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "F14.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "F14.tla": "737c48f30d00da53a9f96f42a313caa10a7db61746f85504ee4c373a0d6d4573"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "\"two\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "\"two\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "2"
+          },
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [
+          "\"two\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

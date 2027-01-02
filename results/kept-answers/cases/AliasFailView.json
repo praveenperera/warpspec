@@ -1,0 +1,590 @@
+{
+  "case": {
+    "id": "AliasFailView",
+    "spec": "tests/specs/tlc/AliasFailView.tla",
+    "cfg": "AliasFailView"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasFailView.cfg": "af161af8d9308d4bcd329193bd3a0553aec7b42895f9821c900b918a8ffa7eee",
+    "AliasFailView.tla": "200e35582d6570d713c39c95b8b2c5e65882a1203a2a72b7452f5dde09c74e02"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "alias": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "alias": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "alias": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "alias": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 2,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "alias": "0"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 1 \\\\div 0\"",
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    }
+  }
+}

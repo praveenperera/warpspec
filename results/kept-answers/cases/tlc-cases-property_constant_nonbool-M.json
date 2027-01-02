@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "tlc-cases-property_constant_nonbool-M",
+    "spec": "tests/specs/tlc/cases/property_constant_nonbool/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "4530a8bb330d02ff89f02f2f3aa1176784dba1b48793c7cd6441995d42d46c2b",
+    "M.tla": "9eaf1e77d35fc59f2a744caef4bfe0305fda306d04e2acb642e6acd6be24dae4"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The property of Two is equal to 2"
+      }
+    }
+  }
+}

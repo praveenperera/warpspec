@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "EmptyEnumCup",
+    "spec": "specs/regress/EmptyEnumCup.tla",
+    "cfg": "EmptyEnumCup"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "EmptyEnumCup.cfg": "0d33299d57ad01b1b6a2423ab94e514cd68c798e135104915539ceec151c61d6",
+    "EmptyEnumCup.tla": "2b8bf15917cb36fc919c49ea230200505482058efca85b1dca12f726769e3f93"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 10651,
+          "distinct": 1050,
+          "depth": 12
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 10651,
+          "distinct": 1050,
+          "depth": 12
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (expected a value of [Set([])], got Elems([I(\"\\u{1}16\")]))"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (expected a value of [Set([])], got Elems([I(\"\\u{1}16\")]))"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "expected a value of [Set([])], got Elems([I(\"\\u{1}16\")])"
+      }
+    }
+  }
+}

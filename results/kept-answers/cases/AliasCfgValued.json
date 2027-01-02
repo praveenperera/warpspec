@@ -1,0 +1,1077 @@
+{
+  "case": {
+    "id": "AliasCfgValued",
+    "spec": "tests/specs/AliasCfg.tla",
+    "cfg": "AliasCfgValued"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasCfg.tla": "06f2caa3fd24b2ecaad60a0505e6d00e134ea24c03df2e87bd6335c3d4f32c76",
+    "AliasCfgValued.cfg": "4923812199877a9f68ca1dae0826191d17695d805ea6312feeb6556c1889d203"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "1"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "f": "<<>>",
+            "x": "0"
+          },
+          {
+            "f": "<<>>",
+            "x": "1"
+          },
+          {
+            "f": "<<>>",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "1"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "1"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2233:0 @!@!@\\nThe alias Valued cannot be a constant.\\n@!@!@ENDMSG 2233 @!@!@\"",
+            "f": "<<>>",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "0"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "1"
+            },
+            {
+              "_ALIASEvalError": "\"The alias Valued cannot be a constant.\"",
+              "f": "<<>>",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

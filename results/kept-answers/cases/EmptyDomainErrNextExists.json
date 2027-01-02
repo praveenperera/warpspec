@@ -1,0 +1,284 @@
+{
+  "case": {
+    "id": "EmptyDomainErrNextExists",
+    "spec": "specs/regress/EmptyDomainErr.tla",
+    "cfg": "EmptyDomainErrNextExists"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "EmptyDomainErr.tla": "f6021e155704cde302178665bb6a0f9c16ebe351359320b8be39690c5d23eaba",
+    "EmptyDomainErrNextExists.cfg": "cdbdc8fde2041a07aca8c122b3f9d6fc5111424128390e0a840ed3df4f2c1f88"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (evaluation error: CASE with no arm that can hold)"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (evaluation error: CASE with no arm that can hold)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (evaluation error: CASE with no arm that can hold)"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (evaluation error: CASE with no arm that can hold)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (evaluation error: CASE with no arm that can hold)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "evaluation error: CASE with no arm that can hold"
+      }
+    }
+  }
+}

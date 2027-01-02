@@ -1,0 +1,971 @@
+{
+  "case": {
+    "id": "AliasShapesLaterRefused",
+    "spec": "tests/specs/AliasShapes.tla",
+    "cfg": "AliasShapesLaterRefused"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasShapes.tla": "439dc9bebd412c41d34e6b4bfd05030c7267ae1258a82b3509be14ed1ec04d2b",
+    "AliasShapesLaterRefused.cfg": "60378311d54ce930516b239cd4dc9cfabccd6b9eaf559d037a0f02ea54f5220c"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "a": "0"
+          },
+          {
+            "a": "3"
+          },
+          {
+            "a": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "mv": "Nat",
+            "x": "0"
+          },
+          {
+            "mv": "Nat",
+            "x": "1"
+          },
+          {
+            "mv": "Nat",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "a": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2154:0 @!@!@\\nAttempted to apply the operator overridden by the Java method\\npublic static tlc2.value.impl.Value tlc2.module.TLCGetSet.TLCGetEval(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel),\\nbut it produced the following error:\\n@!@!@STARTMSG 2145:0 @!@!@\\nTLCGet(distinct) was undefined.\\n@!@!@ENDMSG 2145 @!@!@\\n@!@!@ENDMSG 2154 @!@!@\"",
+            "mv": "Nat",
+            "x": "1"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2154:0 @!@!@\\nAttempted to apply the operator overridden by the Java method\\npublic static tlc2.value.impl.Value tlc2.module.TLCGetSet.TLCGetEval(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel),\\nbut it produced the following error:\\n@!@!@STARTMSG 2145:0 @!@!@\\nTLCGet(distinct) was undefined.\\n@!@!@ENDMSG 2145 @!@!@\\n@!@!@ENDMSG 2154 @!@!@\"",
+            "mv": "Nat",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "a": "0"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2154:0 @!@!@\\nAttempted to apply the operator overridden by the Java method\\npublic static tlc2.value.impl.Value tlc2.module.TLCGetSet.TLCGetEval(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel),\\nbut it produced the following error:\\n@!@!@STARTMSG 2145:0 @!@!@\\nTLCGet(distinct) was undefined.\\n@!@!@ENDMSG 2145 @!@!@\\n@!@!@ENDMSG 2154 @!@!@\"",
+            "mv": "Nat",
+            "x": "1"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2154:0 @!@!@\\nAttempted to apply the operator overridden by the Java method\\npublic static tlc2.value.impl.Value tlc2.module.TLCGetSet.TLCGetEval(tlc2.tool.impl.Tool,tla2sany.semantic.ExprOrOpArgNode[],tlc2.util.Context,tlc2.tool.TLCState,tlc2.tool.TLCState,int,tlc2.tool.coverage.CostModel),\\nbut it produced the following error:\\n@!@!@STARTMSG 2145:0 @!@!@\\nTLCGet(distinct) was undefined.\\n@!@!@ENDMSG 2145 @!@!@\\n@!@!@ENDMSG 2154 @!@!@\"",
+            "mv": "Nat",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 3,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "a": "0"
+            },
+            {
+              "mv": "Nat",
+              "x": "1"
+            },
+            {
+              "mv": "Nat",
+              "x": "2"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

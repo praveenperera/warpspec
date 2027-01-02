@@ -1,0 +1,557 @@
+{
+  "case": {
+    "id": "CountReg",
+    "spec": "results/kept-answers/specs/init-reads-run-state/CountReg.tla",
+    "cfg": "CountReg"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "CountReg.cfg": "67bbddabd3d6c58253810be1b47b3d3b44dbe14a4a9f28148edf3c16b66011b0",
+    "CountReg.tla": "41200f31a6150a2538b298c3339a4bd2a0aecccc194f7ec0ceb3b4d9df0faa87"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 9,
+          "distinct": 9,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Invariant Inv is violated."
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "s": "33"
+          },
+          {
+            "s": "34"
+          },
+          {
+            "s": "35"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "s": "33"
+          },
+          {
+            "s": "34"
+          },
+          {
+            "s": "35"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: an initial state Init does not give again where TLC recovers the counterexample's states from their fingerprints"
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 9,
+            "distinct": 9,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 28,
+            "distinct": 25,
+            "depth": 11
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 28,
+            "distinct": 25,
+            "depth": 11
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "s": "33"
+            },
+            {
+              "s": "34"
+            },
+            {
+              "s": "35"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --dfid checks once a state's successors are all found; run without --dfid"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --dfid checks once a state's successors are all found; run without --dfid"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

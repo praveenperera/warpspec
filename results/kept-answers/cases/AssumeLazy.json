@@ -1,0 +1,232 @@
+{
+  "case": {
+    "id": "AssumeLazy",
+    "spec": "specs/regress/AssumeLazy.tla",
+    "cfg": "AssumeLazy"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AssumeLazy.cfg": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "AssumeLazy.tla": "91fc0e3b7958350786f3dff07480069af7f72ec6d813879712c9f8ffd9d691b1"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 53 of module AssumeLazy (it raises runtime checks), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    }
+  }
+}

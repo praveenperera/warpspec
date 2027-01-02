@@ -1,0 +1,271 @@
+{
+  "case": {
+    "id": "BoxForkFail",
+    "spec": "specs/regress/BoxFork.tla",
+    "cfg": "BoxForkFail"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "BoxFork.tla": "c7370931595f936b201ca224a1d4a98ba96b759ebf3dcb57912edba31a4234ab",
+    "BoxForkFail.cfg": "05f3f0c4b13828d812b30c32aa40645e2e49b721356bef24b850f676cf7db718"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 8,
+          "distinct": 8,
+          "depth": 3
+        },
+        "failure": {
+          "properties": [
+            "Fails"
+          ]
+        },
+        "trace": [
+          {
+            "pc": "<<\"b0\", \"b0\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          },
+          {
+            "pc": "<<\"b1\", \"b0\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          },
+          {
+            "pc": "<<\"b1\", \"b1\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 194,
+          "distinct": 64,
+          "depth": 7
+        },
+        "failure": {
+          "properties": [
+            "Fails"
+          ]
+        },
+        "trace": [
+          {
+            "pc": "<<\"b0\", \"b0\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          },
+          {
+            "pc": "<<\"b1\", \"b0\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          },
+          {
+            "pc": "<<\"b1\", \"b1\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "Fails"
+          ]
+        },
+        "trace": [
+          {
+            "pc": "<<\"b0\", \"b0\", \"b0\", \"b0\", \"b0\", \"b0\">>"
+          },
+          {
+            "pc": "<<\"b0\", \"b0\", \"b1\", \"b0\", \"b0\", \"b0\">>"
+          },
+          {
+            "pc": "<<\"b1\", \"b0\", \"b1\", \"b0\", \"b0\", \"b0\">>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Fails"
+            ]
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Fails"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

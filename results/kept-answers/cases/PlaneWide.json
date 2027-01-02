@@ -1,0 +1,841 @@
+{
+  "case": {
+    "id": "PlaneWide",
+    "spec": "tests/specs/tlc/Plane.tla",
+    "cfg": "PlaneWide"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Plane.tla": "7dfdc1d057fadc681a61355f56a60b4e9e1385bd40165fbee333a0b90c133a36",
+    "PlaneWide.cfg": "3488f4ac2e9f4e82082ca251cd0b7c0b808a67259b961f4c43e5a3fc0deed150"
+  },
+  "tlc": {
+    "breadth": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 43120000*50"
+      }
+    },
+    "continue": {
+      "no_answer": {
+        "exit": 11,
+        "message": "Overflow when computing 43120000*50"
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 172480000*50"
+      }
+    },
+    "simulate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 161210000*50"
+      }
+    },
+    "generate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 74200000*50"
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the interpreter met an evaluation error TLC raises (TLC's exit 75) (Overflow when computing 43120000*50), where the compiled pipeline found an error TLC exits 255 for; the two disagree, so the check gives neither"
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the interpreter met an evaluation error TLC raises (TLC's exit 75) (Overflow when computing 43120000*50), where the compiled pipeline found an error TLC exits 255 for; the two disagree, so the check gives neither"
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 94673,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action WideNext: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action WideNext: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action WideNext: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action WideNext: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 453963,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 453963,
+            "distinct": 3721,
+            "depth": 3
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "0"
+            },
+            {
+              "x": "11",
+              "y": "56"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "2",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "20",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "16"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "2",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "20",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "16"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "2",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "20",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "16"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "x": "2",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "42",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "20",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "0"
+            },
+            {
+              "x": "46",
+              "y": "16"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

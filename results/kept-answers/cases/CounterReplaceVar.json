@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CounterReplaceVar",
+    "spec": "tests/specs/tlc/Counter.tla",
+    "cfg": "CounterReplaceVar"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Counter.tla": "d66f5bf43ff517d394c64c9009599ed11cb6ba4d76d03ecfbce874c520c55ebc",
+    "CounterReplaceVar.cfg": "0221a315859ff5cb96663af1f21af6479f3c93c5720be535c5a52de02744d846"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "In the configuration file, the identifier x does not appear in the specification"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for x whose scope neither declares nor defines it, and TLC refuses that (\"the identifier x does not appear in the specification\")"
+      }
+    }
+  }
+}

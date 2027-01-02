@@ -1,0 +1,402 @@
+{
+  "case": {
+    "id": "SymOwnerStays",
+    "spec": "tests/specs/SymOwner.tla",
+    "cfg": "SymOwnerStays"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymOwner.tla": "3dbf54c0a6913ecc6543cfe3bb6cbb2978c63247a576d1bf448185f8dd1cf30a",
+    "SymOwnerStays.cfg": "022eecfa93207a048bfb3ee7e8a2a16130408513f9b23930b6c0a8cd78ddcf84"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 4,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "Stays"
+          ]
+        },
+        "trace": [
+          {
+            "n": "0",
+            "owner": "A"
+          },
+          {
+            "n": "1",
+            "owner": "B"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 8,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": {
+          "properties": [
+            "Stays"
+          ]
+        },
+        "trace": [
+          {
+            "n": "0",
+            "owner": "A"
+          },
+          {
+            "n": "1",
+            "owner": "B"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "Stays"
+          ]
+        },
+        "trace": [
+          {
+            "n": "0",
+            "owner": "A"
+          },
+          {
+            "n": "1",
+            "owner": "B"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "Stays"
+          ]
+        },
+        "trace": [
+          {
+            "n": "0",
+            "owner": "B"
+          },
+          {
+            "n": "1",
+            "owner": "A"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "Stays"
+          ]
+        },
+        "trace": [
+          {
+            "n": "0",
+            "owner": "B"
+          },
+          {
+            "n": "1",
+            "owner": "A"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: an earlier successor that fingerprints alike where TLC recovers the counterexample's states from their fingerprints"
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Stays"
+            ]
+          },
+          "trace": [
+            {
+              "n": "0",
+              "owner": "A"
+            },
+            {
+              "n": "1",
+              "owner": "B"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Stays"
+            ]
+          },
+          "trace": [
+            {
+              "n": "0",
+              "owner": "A"
+            },
+            {
+              "n": "1",
+              "owner": "B"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Stays"
+            ]
+          },
+          "trace": [
+            {
+              "n": "0",
+              "owner": "A"
+            },
+            {
+              "n": "1",
+              "owner": "A"
+            },
+            {
+              "n": "2",
+              "owner": "B"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Stays"
+            ]
+          },
+          "trace": [
+            {
+              "n": "0",
+              "owner": "A"
+            },
+            {
+              "n": "1",
+              "owner": "A"
+            },
+            {
+              "n": "2",
+              "owner": "B"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,231 @@
+{
+  "case": {
+    "id": "NestLet",
+    "spec": "tests/specs/instance/NestLet.tla",
+    "cfg": "NestLet"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "NestBase.tla": "2cccd3a669095cd9ae87501b57d3f07139ea91b22592ea166d64bc08d32ab435",
+    "NestLet.cfg": "8994a4bed7dbe3dbc6b55b54492c628a81d8e6bb1ee503023e8ddd641b0dce71",
+    "NestLet.tla": "af9caebd66b7d722304042870209641c816710a68b2bbb2b89486686fa2a7490",
+    "NestWrap.tla": "c8a548656a4fec5631bdd1adca0e4d4c3d165a5c561b47b5531149c636066510"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: K!F, of the INSTANCE K, which the interpreter does not expand"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: unsupported operator K!F on [C(Int(1))]"
+      }
+    }
+  }
+}

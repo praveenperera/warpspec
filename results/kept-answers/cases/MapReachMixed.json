@@ -1,0 +1,649 @@
+{
+  "case": {
+    "id": "MapReachMixed",
+    "spec": "specs/regress/MapReach.tla",
+    "cfg": "MapReachMixed"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "MapReach.tla": "bf33eb16603c55c61ff1e9d557f87063dedfc700fb85bbc4630f7eeb9f68f54a",
+    "MapReachMixed.cfg": "158ea92c15cc03ce12d1a52d3fcd5ad8c370cf1779a2cbd4c9240659fb3c9a3f"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 9,
+          "distinct": 7,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{0, 1}",
+            "f": "<<>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 9,
+          "distinct": 7,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{0, 1}",
+            "f": "<<>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{0, 1}",
+            "f": "<<>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{0, 1}",
+            "f": "<<>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "d": "{0, 1}",
+            "f": "<<>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: sorting a set, which TLC sorts only when it must: Attempted to compare function (0 :> 1 @@ 1 :> 1) with integer 7"
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": "Mixed"
+            }
+          },
+          "trace": [
+            {
+              "d": "{0, 1}",
+              "f": "<<>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

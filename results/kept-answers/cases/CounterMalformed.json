@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CounterMalformed",
+    "spec": "tests/specs/tlc/Counter.tla",
+    "cfg": "CounterMalformed"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Counter.tla": "d66f5bf43ff517d394c64c9009599ed11cb6ba4d76d03ecfbce874c520c55ebc",
+    "CounterMalformed.cfg": "8aa74e3df2c7feeafc28fc404eaccf38a2ca34cf928620c0b970919cb0f9a023"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "config error in module CounterMalformed.cfg at line 4, col 1 to line 4, col 3: expected a section keyword after NEXT's name, found FOO"
+      }
+    }
+  }
+}

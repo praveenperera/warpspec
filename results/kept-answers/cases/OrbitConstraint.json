@@ -1,0 +1,569 @@
+{
+  "case": {
+    "id": "OrbitConstraint",
+    "spec": "tests/specs/OrbitConstraint.tla",
+    "cfg": "OrbitConstraint"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "OrbitConstraint.cfg": "ffc99138fac13df2993d41aeca3cf9d2341426158e304206ec48b57367e72c08",
+    "OrbitConstraint.tla": "3f8240546a61d49cdc0874cc9179e0803cb9a6ff5bbc07e04d923dc00fa3ace3"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 7,
+          "distinct": 4,
+          "depth": 3
+        },
+        "failure": {
+          "properties": [
+            "Prop"
+          ]
+        },
+        "trace": [
+          {
+            "phase": "\"start\"",
+            "x": "a"
+          },
+          {
+            "phase": "\"L\"",
+            "x": "a"
+          },
+          {
+            "phase": "\"R\"",
+            "x": "a"
+          },
+          {
+            "phase": "\"S\"",
+            "x": "a"
+          }
+        ],
+        "back_to": 2,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 7,
+          "distinct": 4,
+          "depth": 3
+        },
+        "failure": {
+          "properties": [
+            "Prop"
+          ]
+        },
+        "trace": [
+          {
+            "phase": "\"start\"",
+            "x": "a"
+          },
+          {
+            "phase": "\"L\"",
+            "x": "a"
+          },
+          {
+            "phase": "\"R\"",
+            "x": "a"
+          },
+          {
+            "phase": "\"S\"",
+            "x": "a"
+          }
+        ],
+        "back_to": 2,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        },
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        },
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"R\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"S\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"L\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 2,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

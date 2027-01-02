@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "SymQueue",
+    "spec": "specs/regress/SymQueue.tla",
+    "cfg": "SymQueue"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymQueue.cfg": "a562486d823509415906aff831783e093d0281966e127f2119c5ea38fb7405c7",
+    "SymQueue.tla": "358f2205a72cd7734741c1971bf12bbfe8a7d1f4146a57dc9ec391ba65048047"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 101,
+          "distinct": 101,
+          "depth": 101
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 101,
+          "distinct": 101,
+          "depth": 101
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+      }
+    }
+  }
+}

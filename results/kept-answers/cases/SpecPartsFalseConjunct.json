@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "SpecPartsFalseConjunct",
+    "spec": "specs/regress/SpecParts.tla",
+    "cfg": "SpecPartsFalseConjunct"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SpecParts.tla": "550ae42336843862c145081cc2edc499748a0963c8330338d1893a5634a01758",
+    "SpecPartsFalseConjunct.cfg": "ac2a88b1fbd6e74c702923b9c41bf0e0bc4b3491811244bba2c2e378862520c1"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The spec is trivially false because Sane is false."
+      }
+    }
+  }
+}

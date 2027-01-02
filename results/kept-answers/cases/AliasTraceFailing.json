@@ -1,0 +1,1112 @@
+{
+  "case": {
+    "id": "AliasTraceFailing",
+    "spec": "tests/specs/AliasTrace.tla",
+    "cfg": "AliasTraceFailing"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasTrace.tla": "043d9eb5fbdce379a64082365d3979a0d066240d164191f0ddf957addad9b0b0",
+    "AliasTraceFailing.cfg": "98e4932ccfbb3b9ada783951ba0043ac22cdd8807bee549e872e649856916738"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "ratio": "3"
+          },
+          {
+            "count": "1",
+            "ratio": "6"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "ratio": "-6"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 22,
+          "distinct": 22,
+          "depth": 7
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "ratio": "3"
+          },
+          {
+            "count": "1",
+            "ratio": "6"
+          },
+          {
+            "_ALIASEvalError": "\"@!@!@STARTMSG 2179:0 @!@!@\\nThe second argument of \\\\div is 0.\\n@!@!@ENDMSG 2179 @!@!@\"",
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "ratio": "-6"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "log": "<<>>",
+            "pc": "\"start\"",
+            "secret": "7"
+          },
+          {
+            "count": "1",
+            "log": "<<0>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 22,
+            "distinct": 22,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 22,
+            "distinct": 22,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "ratio": "3"
+            },
+            {
+              "count": "1",
+              "ratio": "6"
+            },
+            {
+              "_ALIASEvalError": "\"integer overflow or division by zero in 6 \\\\div 0\"",
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "ratio": "-6"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

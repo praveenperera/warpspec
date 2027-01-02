@@ -1,0 +1,243 @@
+{
+  "case": {
+    "id": "RuntimeInitInvRegister",
+    "spec": "tests/specs/RuntimeInitInvRegister.tla",
+    "cfg": "RuntimeInitInvRegister"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimeInitInvRegister.cfg": "79229ebac5ae0c9f55866c6842bae86f43e89d752cbf1b107c4dcedd809fa34d",
+    "RuntimeInitInvRegister.tla": "22460680f1bd00f3e82af5a73db1c4a136c6d7c6275599920293b675ded277c8"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"inv\", 0, 10>>",
+          "<<\"inv\", 1, 11>>",
+          "<<\"inv\", 2, 11>>",
+          "<<\"inv\", 3, 11>>",
+          "<<\"inv\", 4, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"inv\", 0, 10>>",
+          "<<\"inv\", 1, 11>>",
+          "<<\"inv\", 2, 11>>",
+          "<<\"inv\", 3, 11>>",
+          "<<\"inv\", 4, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 0,
+          "failure": null
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 0,
+          "failure": null
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an invariant reads a register that Init or the checks of its states write, and Init has several states: TLC checks each initial state's invariants before it finds the next, which is not supported"
+      }
+    }
+  }
+}

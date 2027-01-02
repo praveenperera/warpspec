@@ -1,0 +1,441 @@
+{
+  "case": {
+    "id": "ViewInitGrow",
+    "spec": "tests/specs/ViewInitGrow.tla",
+    "cfg": "ViewInitGrow"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "ViewInitGrow.cfg": "df7ef2bb6621767054c7cbcbe364ffb0c7a140cde832f8996925b1b0db49611a",
+    "ViewInitGrow.tla": "00b1a0c6a5933518e76d44682fb9f399a6c84a3cdb4ce130d4d7a1c08674680c"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 42,
+          "distinct": 41,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "41"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 42,
+          "distinct": 41,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "41"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "41"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Invariant Inv is violated."
+      }
+    },
+    "generate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Invariant Inv is violated."
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 42,
+            "distinct": 41,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    }
+  }
+}

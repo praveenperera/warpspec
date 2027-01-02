@@ -1,0 +1,253 @@
+{
+  "case": {
+    "id": "ViewEdge",
+    "spec": "specs/regress/ViewEdge.tla",
+    "cfg": "ViewEdge"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "ViewEdge.cfg": "c03fbeff871aeca681f67a7836a05d43e3c89909d35b3dedf26e585c19fcc80e",
+    "ViewEdge.tla": "927ad14396a842dbbb0762afdcf5c4b7c701d536909d476f3b13f3c2348b263d"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 4,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "ReachesTwo"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 4,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "ReachesTwo"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "runner",
+        "message": "liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps while checking ReachesTwo (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    }
+  }
+}

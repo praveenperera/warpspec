@@ -1,0 +1,256 @@
+{
+  "case": {
+    "id": "AssumeUnevaluable",
+    "spec": "tests/specs/AssumeUnevaluable.tla",
+    "cfg": "AssumeUnevaluable"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AssumeUnevaluable.cfg": "ea9bc9a520aaabeae3f9c97592849bf442e3249c8910603fd102a9531e07f97f",
+    "AssumeUnevaluable.tla": "65e3ff113302c2b2801f08ba45f00a0dbc993307184edafc4842b9f295ffe141"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 4, col 8 to line 4, col 28 of module AssumeUnevaluable (cannot enumerate the infinite set Nat), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    }
+  }
+}

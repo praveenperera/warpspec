@@ -1,0 +1,245 @@
+{
+  "case": {
+    "id": "JavaBuiltins",
+    "spec": "specs/regress/JavaBuiltins.tla",
+    "cfg": "JavaBuiltins"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "JavaBuiltins.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "JavaBuiltins.tla": "c8e98c335dadb31bedca34d3421490fcdaf2e8967628e2c2cb5b4048aea8f83b"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 55,
+          "distinct": 6,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"JavaBuiltins\", <<1, 1, 2, 3>>>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 55,
+          "distinct": 6,
+          "depth": 3
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"JavaBuiltins\", <<1, 1, 2, 3>>>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 13, col 8 to line 14, col 75 of module JavaBuiltins (ToString of an integer set, which TLC prints as a..b or {a, ..., b} depending on how it was built), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support"
+      }
+    }
+  }
+}

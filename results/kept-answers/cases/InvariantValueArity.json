@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "InvariantValueArity",
+    "spec": "tests/specs/tlc/InvariantValue.tla",
+    "cfg": "InvariantValueArity"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "InvariantValue.tla": "f133052abb27104a99c0b9ee9643b354a85226f4c7eb68cce99f602fb0440ee0",
+    "InvariantValueArity.cfg": "c11754ad5617a8d6961efc8ae466304e1b89e03bc9d3604c9d4ae2934fb488e8"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param named in the cfg is not defined in the spec"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Param takes arguments, and TLC requires one that takes none"
+      }
+    }
+  }
+}

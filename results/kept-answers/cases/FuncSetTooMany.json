@@ -1,0 +1,256 @@
+{
+  "case": {
+    "id": "FuncSetTooMany",
+    "spec": "specs/regress/FuncSetTooMany.tla",
+    "cfg": "FuncSetTooMany"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "FuncSetTooMany.cfg": "ea9bc9a520aaabeae3f9c97592849bf442e3249c8910603fd102a9531e07f97f",
+    "FuncSetTooMany.tla": "1d9cbf9d03a02397100feedc7e978a53a5f7b34195a3fc9b3fe46aa0d81ae43b"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 6, col 8 to line 6, col 43 of module FuncSetTooMany ([1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    }
+  }
+}

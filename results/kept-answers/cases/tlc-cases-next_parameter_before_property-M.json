@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "tlc-cases-next_parameter_before_property-M",
+    "spec": "tests/specs/tlc/cases/next_parameter_before_property/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "60ab9a36797c5c2e39533148696866e1f3050bcaea3d76d574df89216dfad47e",
+    "M.tla": "9eaf1e77d35fc59f2a744caef4bfe0305fda306d04e2acb642e6acd6be24dae4"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "the NEXT NextP named in the cfg is not defined in the spec"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC requires next state action not to take any argument, but one was given: NextP"
+      }
+    }
+  }
+}

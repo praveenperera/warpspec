@@ -1,0 +1,265 @@
+{
+  "case": {
+    "id": "FaultBetween",
+    "spec": "tests/specs/tlc/FaultBetween.tla",
+    "cfg": "FaultBetween"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "FaultBetween.cfg": "8c1f14092e7e21c4d4f9242aac4edc7f7a6396f9f6f308afc823204a8493b350",
+    "FaultBetween.tla": "ac1875633bce82dbf49bd63f3b32cc6854a27d9d66b0ce0f01f444081748547e"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 14,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 14,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 255,
+          "failure": {
+            "possible": "Witness"
+          }
+        },
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 255,
+          "failure": {
+            "possible": "Witness"
+          }
+        },
+        {
+          "exit": 255,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, not a compact set"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, not a compact set"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, not a compact set"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, not a compact set"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with --checkpoint or --recover"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with --checkpoint or --recover"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with --checkpoint or --recover"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with --checkpoint or --recover"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own"
+      }
+    }
+  }
+}

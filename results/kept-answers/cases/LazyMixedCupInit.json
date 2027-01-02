@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "LazyMixedCupInit",
+    "spec": "tests/specs/tlc/LazyMixedCupInit.tla",
+    "cfg": "LazyMixedCupInit"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "LazyMixedCupInit.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "LazyMixedCupInit.tla": "34b85d3c567ddce7df1653b767e2e8653f228b2aef17ce46a61463c6edfab6ca"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 10,
+          "distinct": 5,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 10,
+          "distinct": 5,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x: Init gives it values of different kinds"
+      }
+    }
+  }
+}

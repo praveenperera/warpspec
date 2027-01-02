@@ -1,0 +1,337 @@
+{
+  "case": {
+    "id": "ViewForallOrderTrace",
+    "spec": "specs/regress/ViewForallOrder.tla",
+    "cfg": "ViewForallOrderTrace"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "ViewForallOrder.tla": "6ba66947f2da2d95e7e4ffc873e86cafb6699974dbb10a318f894191b976a7df",
+    "ViewForallOrderTrace.cfg": "a8704a53e3c059afabde2b7dc34ea975b3e966a5ad238ebda3af3ff81c9934bb"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "BadSum"
+        },
+        "trace": [
+          {
+            "n": "3",
+            "phase": "0",
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "n": "3",
+            "phase": "1",
+            "x": "1",
+            "y": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 9,
+          "distinct": 5,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "BadSum"
+        },
+        "trace": [
+          {
+            "n": "3",
+            "phase": "0",
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "n": "3",
+            "phase": "1",
+            "x": "1",
+            "y": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "BadSum"
+        },
+        "trace": [
+          {
+            "n": "3",
+            "phase": "0",
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "n": "3",
+            "phase": "1",
+            "x": "1",
+            "y": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "BadSum"
+        },
+        "trace": [
+          {
+            "n": "3",
+            "phase": "0",
+            "x": "0",
+            "y": "0"
+          },
+          {
+            "n": "3",
+            "phase": "1",
+            "x": "1",
+            "y": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "The exception was a java.lang.UnsupportedOperationException"
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "BadSum"
+          },
+          "trace": [
+            {
+              "n": "3",
+              "phase": "0",
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "n": "3",
+              "phase": "1",
+              "x": "0",
+              "y": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "BadSum"
+          },
+          "trace": [
+            {
+              "n": "3",
+              "phase": "0",
+              "x": "0",
+              "y": "0"
+            },
+            {
+              "n": "3",
+              "phase": "1",
+              "x": "0",
+              "y": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,272 @@
+{
+  "case": {
+    "id": "NestFairOuter",
+    "spec": "tests/specs/instance/NestFair.tla",
+    "cfg": "NestFairOuter"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "NestBase.tla": "2cccd3a669095cd9ae87501b57d3f07139ea91b22592ea166d64bc08d32ab435",
+    "NestFair.tla": "f66a0703cdddf7b0d240b87562cbd6abef4d0d4ed02135a65ba10d0ab76696e1",
+    "NestFairOuter.cfg": "666541dcdbe238b57e5393d26bf9609d7f22ec8748058f6a698d4c8fbdb34301",
+    "NestWrap.tla": "c8a548656a4fec5631bdd1adca0e4d4c3d165a5c561b47b5531149c636066510"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "Outer"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "Outer"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "Outer"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "Outer"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: K!F, of the INSTANCE K, which the interpreter does not expand"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": null,
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only))"
+          }
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Outer: initial predicate: unsupported operator K!F on [C(Int(1))] (--skip-liveness checks safety only)"
+      }
+    }
+  }
+}

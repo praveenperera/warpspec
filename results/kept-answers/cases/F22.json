@@ -1,0 +1,695 @@
+{
+  "case": {
+    "id": "F22",
+    "spec": "results/kept-answers/specs/evaluation/F22.tla",
+    "cfg": "F22"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "F22.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "F22.tla": "34641d382899b576301f52a78466d1aa2f6ed4cbcbe87ac2d638e29b6b3ab9ef"
+  },
+  "tlc": {
+    "breadth": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 1073741824*2"
+      }
+    },
+    "continue": {
+      "no_answer": {
+        "exit": 11,
+        "message": "Overflow when computing 1073741824*2"
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 1073741824*2"
+      }
+    },
+    "simulate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 1073741824*2"
+      }
+    },
+    "generate": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Overflow when computing 1073741824*2"
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the interpreter met an evaluation error TLC raises (TLC's exit 75) (Overflow when computing 1073741824*2), where the compiled pipeline found an error TLC exits 255 for; the two disagree, so the check gives neither"
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the interpreter met an evaluation error TLC raises (TLC's exit 75) (Overflow when computing 1073741824*2), where the compiled pipeline found an error TLC exits 255 for; the two disagree, so the check gives neither"
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_compact": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_spill": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_spill": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_checkpoint": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_recover": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_recover": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": {
+            "generated": 2,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 255,
+          "counts": null,
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "1073741824"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

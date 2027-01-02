@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "SetToSeqSparse",
+    "spec": "tests/specs/review/SetToSeqSparse.tla",
+    "cfg": "SetToSeqSparse"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SetToSeqSparse.cfg": "79229ebac5ae0c9f55866c6842bae86f43e89d752cbf1b107c4dcedd809fa34d",
+    "SetToSeqSparse.tla": "a06f7f9418e3566875a671683c0df5bfba07a0267bd0b382455b63414b13127d"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3001,
+          "distinct": 3001,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3001,
+          "distinct": 3001,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with s held as interned handles either: invariant Inv: an action quantifies over a set of interned values and assigns inside where no loop level of its slot can walk the members: in Init or \\cdot, over a tuple or a bound of several names, after a bound over another set, past the 4 levels of an action, or in an \\A: invariant Inv: a sequence literal of 16 elements does not fit a word"
+      }
+    }
+  }
+}

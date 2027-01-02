@@ -1,0 +1,80 @@
+{
+  "list": {
+    "id": "tlc-continuepost-continue-postCondition-ContinueOps-Fail",
+    "spec": "tests/specs/tlc/ContinuePost.tla",
+    "cfg": "ContinuePost",
+    "ask": {
+      "tlc": [
+        "-continue",
+        "-postCondition",
+        "ContinueOps!Fail"
+      ]
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "ContinueOps.tla": "bd36b0ee9fd79256bdd82142f09902af7715e5f89f855d98d2e4040564b17ec9",
+    "ContinuePost.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "ContinuePost.tla": "4f854ba95f38044eb4a3fc15a376c0d5b213b0f42907056bfb0621fe639f6059"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 10,
+      "counts": {
+        "generated": 3,
+        "distinct": 2,
+        "depth": 2
+      },
+      "failure": {
+        "invariant": "Inv"
+      },
+      "trace": [
+        {
+          "x": "0"
+        },
+        {
+          "x": "1"
+        }
+      ],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 10,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "invariant": "Inv"
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

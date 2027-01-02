@@ -1,0 +1,343 @@
+{
+  "case": {
+    "id": "WideLift",
+    "spec": "tests/specs/tlc_ints/WideLift.tla",
+    "cfg": "WideLift",
+    "flags": {
+      "tlc_ints": true
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "WideLift.cfg": "ac07c8ca8551aa57a64a1a39dcfbb2d522f9c96086ef0c347f85365940c2c907",
+    "WideLift.tla": "4f4e5f9593e6b5faba828fd39e83ea41cc8aabdfdc3c7e4b4ff729e05a1b14f4"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "log": "<<>>",
+            "q": "<<>>",
+            "s": "{1, 64, 65}",
+            "x": "0"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0)>>",
+            "q": "<<<<{1, 64, 65}>>>>",
+            "s": "{65}",
+            "x": "1024"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0), (\"a\" :> 1024 @@ \"b\" :> 1024 @@ \"c\" :> 1024 @@ \"d\" :> 1024 @@ \"e\" :> 1024)>>",
+            "q": "<<<<{1, 64, 65}>>, <<{65}>>>>",
+            "s": "{65}",
+            "x": "2048"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "log": "<<>>",
+            "q": "<<>>",
+            "s": "{1, 64, 65}",
+            "x": "0"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0)>>",
+            "q": "<<<<{1, 64, 65}>>>>",
+            "s": "{65}",
+            "x": "1024"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0), (\"a\" :> 1024 @@ \"b\" :> 1024 @@ \"c\" :> 1024 @@ \"d\" :> 1024 @@ \"e\" :> 1024)>>",
+            "q": "<<<<{1, 64, 65}>>, <<{65}>>>>",
+            "s": "{65}",
+            "x": "2048"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "log": "<<>>",
+            "q": "<<>>",
+            "s": "{1, 64, 65}",
+            "x": "0"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0)>>",
+            "q": "<<<<{1, 64, 65}>>>>",
+            "s": "{65}",
+            "x": "1024"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0), (\"a\" :> 1024 @@ \"b\" :> 1024 @@ \"c\" :> 1024 @@ \"d\" :> 1024 @@ \"e\" :> 1024)>>",
+            "q": "<<<<{1, 64, 65}>>, <<{65}>>>>",
+            "s": "{65}",
+            "x": "2048"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "log": "<<>>",
+            "q": "<<>>",
+            "s": "{1, 64, 65}",
+            "x": "0"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0)>>",
+            "q": "<<<<{1, 64, 65}>>>>",
+            "s": "{65}",
+            "x": "1024"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0), (\"a\" :> 1024 @@ \"b\" :> 1024 @@ \"c\" :> 1024 @@ \"d\" :> 1024 @@ \"e\" :> 1024)>>",
+            "q": "<<<<{1, 64, 65}>>, <<{65}>>>>",
+            "s": "{65}",
+            "x": "2048"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "log": "<<>>",
+            "q": "<<>>",
+            "s": "{1, 64, 65}",
+            "x": "0"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0)>>",
+            "q": "<<<<{1, 64, 65}>>>>",
+            "s": "{65}",
+            "x": "1024"
+          },
+          {
+            "log": "<<(\"a\" :> 0 @@ \"b\" :> 0 @@ \"c\" :> 0 @@ \"d\" :> 0 @@ \"e\" :> 0), (\"a\" :> 1024 @@ \"b\" :> 1024 @@ \"c\" :> 1024 @@ \"d\" :> 1024 @@ \"e\" :> 1024)>>",
+            "q": "<<<<{1, 64, 65}>>, <<{65}>>>>",
+            "s": "{65}",
+            "x": "2048"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled model's state encoding overflowed"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow: a successor holds a value outside warpspec's state encoding, or evaluating an action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow: a successor holds a value outside warpspec's state encoding, or evaluating an action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled model's state encoding overflowed"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Next: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    }
+  }
+}

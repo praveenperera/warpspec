@@ -1,0 +1,722 @@
+{
+  "case": {
+    "id": "TraceRich",
+    "spec": "specs/regress/TraceRich.tla",
+    "cfg": "TraceRich"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "TraceRich.cfg": "6be0cf1ab4995ed096afb0af1fc2dbf05bff822dfce04d51ce35b574628a1f2a",
+    "TraceRich.tla": "7033d7ca7a20250dff7d12abcff536cfa71044e9bc006bbb0e3908823962c32d"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 167,
+          "distinct": 131,
+          "depth": 6
+        },
+        "failure": {
+          "invariant": "Safe"
+        },
+        "trace": [
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<>>",
+            "seen": "<<FALSE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<p1>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+            "queue": "<<p1, p2>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0)}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1)>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1)}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 646,
+          "distinct": 562,
+          "depth": 7
+        },
+        "failure": {
+          "invariant": "Safe"
+        },
+        "trace": [
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<>>",
+            "seen": "<<FALSE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<p1>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+            "queue": "<<p1, p2>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0)}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1)>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1)}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Safe"
+        },
+        "trace": [
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<>>",
+            "seen": "<<FALSE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+            "msgs": "{}",
+            "pair": "<<0, \"x\">>",
+            "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<p1>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1)}",
+            "pair": "<<1, \"y\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+            "queue": "<<p1>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1)>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+            "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1)}",
+            "pair": "<<1, \"y\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+            "queue": "<<p1, p2>>",
+            "seen": "<<TRUE, TRUE>>",
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1)>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1), (\"from\" :> p2 @@ \"val\" :> 2)}",
+            "pair": "<<1, \"y\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"idle\")",
+            "queue": "<<p1, p2>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1), (\"n\" :> 1 @@ \"who\" :> p2)>>"
+          },
+          {
+            "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+            "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+            "msgs": "{(\"from\" :> p1 @@ \"val\" :> 1), (\"from\" :> p2 @@ \"val\" :> 2)}",
+            "pair": "<<1, \"y\">>",
+            "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+            "queue": "<<p1, p2, p3>>",
+            "seen": "<<TRUE, FALSE>>",
+            "trail": "<<(\"n\" :> 1 @@ \"who\" :> p1), (\"n\" :> 1 @@ \"who\" :> p2)>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Safe"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Safe"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 646,
+            "distinct": 562,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Safe"
+          },
+          "trace": [
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<>>",
+              "seen": "<<FALSE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<p1>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+              "queue": "<<p1, p2>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, TRUE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1)>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+              "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 646,
+            "distinct": 562,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Safe"
+          },
+          "trace": [
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<>>",
+              "seen": "<<FALSE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<p1>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+              "queue": "<<p1, p2>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, TRUE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1)>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+              "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Safe"
+          },
+          "trace": [
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<>>",
+              "seen": "<<FALSE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<p1>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+              "queue": "<<p1, p2>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, TRUE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1)>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+              "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Safe"
+          },
+          "trace": [
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"idle\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<>>",
+              "seen": "<<FALSE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"idle\" @@ p3 :> \"idle\")",
+              "queue": "<<p1>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"idle\")",
+              "queue": "<<p1, p2>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 0 @@ \"last\" :> p1 @@ \"ok\" :> FALSE)",
+              "msgs": "{}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"wait\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})",
+              "info": "(\"count\" :> 1 @@ \"last\" :> p1 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"wait\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, TRUE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1)>>"
+            },
+            {
+              "hist": "(p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})",
+              "info": "(\"count\" :> 2 @@ \"last\" :> p2 @@ \"ok\" :> TRUE)",
+              "msgs": "{(\"from\" :> p1 @@ \"val\" :> 0), (\"from\" :> p2 @@ \"val\" :> 1)}",
+              "pair": "<<0, \"x\">>",
+              "pc": "(p1 :> \"done\" @@ p2 :> \"done\" @@ p3 :> \"wait\")",
+              "queue": "<<p1, p2, p3>>",
+              "seen": "<<TRUE, FALSE>>",
+              "trail": "<<(\"n\" :> 0 @@ \"who\" :> p1), (\"n\" :> 0 @@ \"who\" :> p2)>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

@@ -1,0 +1,287 @@
+{
+  "case": {
+    "id": "PacketFields",
+    "spec": "tests/specs/PacketFields.tla",
+    "cfg": "PacketFields"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "PacketFields.cfg": "944eb9c8aaf3b8d94ffe1c4f78773a24e242106fa15f3b358eb3bd3b3ceb43fb",
+    "PacketFields.tla": "84bf728b81aaa72bb7fa5452952d3cd0affe686c1b9ac4f174c3ed4982a90af9"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 5,
+          "distinct": 4,
+          "depth": 3
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1), (\"id\" :> 0)}"
+          },
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1)}"
+          },
+          {
+            "packets": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 5,
+          "distinct": 4,
+          "depth": 3
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1), (\"id\" :> 0)}"
+          },
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1)}"
+          },
+          {
+            "packets": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1), (\"id\" :> 0)}"
+          },
+          {
+            "packets": "{(\"id\" :> 0)}"
+          },
+          {
+            "packets": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    },
+    "generate": {
+      "answered": {
+        "exit": 11,
+        "counts": null,
+        "failure": "deadlock",
+        "trace": [
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1), (\"id\" :> 0)}"
+          },
+          {
+            "packets": "{(\"ack\" :> TRUE @@ \"id\" :> 1)}"
+          },
+          {
+            "packets": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 11,
+          "counts": {
+            "generated": 5,
+            "distinct": 4,
+            "depth": 3
+          },
+          "failure": "deadlock",
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\"))"
+          }
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\"))"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the model does not generate with packets held as interned handles either: an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll: membership in a non-set E(Univ { list: [Set([Str(\"id\")]), Set([Str(\"id\"), Str(\"ack\")])], idx: {Set([Str(\"id\")]): 0, Set([Str(\"id\"), Str(\"ack\")]): 1}, tag: None, room: None }, \"\\u{1}36\")"
+      }
+    }
+  }
+}

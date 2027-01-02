@@ -1,0 +1,69 @@
+{
+  "list": {
+    "id": "check-alias-dump-dot-graph-dot",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "StepsAlias",
+    "ask": {
+      "check": {
+        "args": [
+          "--dump-dot",
+          "graph.dot"
+        ],
+        "tlc": [
+          "-dump",
+          "dot",
+          "graph.dot"
+        ]
+      }
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsAlias.cfg": "057e51ada132aa227dbf427193b91b18076ad95ef9a78e33e2244b596da3721b"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 0,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": null,
+      "trace": [],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "wrote": [
+      "graph.dot"
+    ]
+  }
+}

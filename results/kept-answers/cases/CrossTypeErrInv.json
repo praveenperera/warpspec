@@ -1,0 +1,408 @@
+{
+  "case": {
+    "id": "CrossTypeErrInv",
+    "spec": "specs/regress/CrossTypeErr.tla",
+    "cfg": "CrossTypeErrInv"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "CrossTypeErr.tla": "cd605c17fc00600d530eb4eabd826f458a02743ca0285a086cd34bd22e761c78",
+    "CrossTypeErrInv.cfg": "f5173dcaab8ac8a5ba024cf1c8093ed0ae52a364dc1bb84e39f6bb406689c39f"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 76,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": {
+          "error": {
+            "invariant": "InvTup"
+          }
+        },
+        "trace": [
+          {
+            "n": "0",
+            "x": "<<1>>"
+          },
+          {
+            "n": "1",
+            "x": "<<1>>"
+          },
+          {
+            "n": "2",
+            "x": "<<1>>"
+          },
+          {
+            "n": "3",
+            "x": "<<1>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 255,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": {
+          "error": {
+            "invariant": "InvTup"
+          }
+        },
+        "trace": [
+          {
+            "n": "0",
+            "x": "<<1>>"
+          },
+          {
+            "n": "1",
+            "x": "<<1>>"
+          },
+          {
+            "n": "2",
+            "x": "<<1>>"
+          },
+          {
+            "n": "3",
+            "x": "<<1>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 76,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": "InvTup"
+          }
+        },
+        "trace": [
+          {
+            "n": "0",
+            "x": "<<1>>"
+          },
+          {
+            "n": "1",
+            "x": "<<1>>"
+          },
+          {
+            "n": "2",
+            "x": "<<1>>"
+          },
+          {
+            "n": "3",
+            "x": "<<1>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 76,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": "InvTup"
+          }
+        },
+        "trace": [
+          {
+            "n": "0",
+            "x": "<<1>>"
+          },
+          {
+            "n": "1",
+            "x": "<<1>>"
+          },
+          {
+            "n": "2",
+            "x": "<<1>>"
+          },
+          {
+            "n": "3",
+            "x": "<<1>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 76,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": "InvTup"
+          }
+        },
+        "trace": [
+          {
+            "n": "0",
+            "x": "<<1>>"
+          },
+          {
+            "n": "1",
+            "x": "<<1>>"
+          },
+          {
+            "n": "2",
+            "x": "<<1>>"
+          },
+          {
+            "n": "3",
+            "x": "<<1>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 4,
+            "distinct": 4,
+            "depth": 4
+          },
+          "failure": {
+            "error": {
+              "invariant": "InvTup"
+            }
+          },
+          "trace": [
+            {
+              "n": "0",
+              "x": "<<1>>"
+            },
+            {
+              "n": "1",
+              "x": "<<1>>"
+            },
+            {
+              "n": "2",
+              "x": "<<1>>"
+            },
+            {
+              "n": "3",
+              "x": "<<1>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 76,
+          "counts": {
+            "generated": 4,
+            "distinct": 4,
+            "depth": 4
+          },
+          "failure": {
+            "error": {
+              "invariant": "InvTup"
+            }
+          },
+          "trace": [
+            {
+              "n": "0",
+              "x": "<<1>>"
+            },
+            {
+              "n": "1",
+              "x": "<<1>>"
+            },
+            {
+              "n": "2",
+              "x": "<<1>>"
+            },
+            {
+              "n": "3",
+              "x": "<<1>>"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

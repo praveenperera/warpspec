@@ -1,0 +1,262 @@
+{
+  "case": {
+    "id": "RegisterRoom",
+    "spec": "tests/specs/RegisterRoom.tla",
+    "cfg": "RegisterRoom"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RegisterRoom.cfg": "79229ebac5ae0c9f55866c6842bae86f43e89d752cbf1b107c4dcedd809fa34d",
+    "RegisterRoom.tla": "5b756597a56e8db6642b9baa4106ce62e469d9952ba1f4c6c6f7bf1ad00b67bc"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 17,
+          "distinct": 17,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "16"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 21,
+          "distinct": 21,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "16"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 75,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "16"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 0,
+          "failure": null
+        },
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "runner",
+        "message": "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: the search placing TLC's stop ran to its end"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --dfid checks once a state's successors are all found; run without --dfid"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it, which --dfid checks once a state's successors are all found; run without --dfid"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    }
+  }
+}

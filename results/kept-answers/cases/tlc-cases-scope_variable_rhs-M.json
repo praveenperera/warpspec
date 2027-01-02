@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "tlc-cases-scope_variable_rhs-M",
+    "spec": "tests/specs/tlc/cases/scope_variable_rhs/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "93c41edf89219911dc6c57f5a8380456117b40caac6afaee071853997042cdf8",
+    "M.tla": "55fe14a73c660dfe712d32d9f5cf49dc77c7092d313617c1106ff475464e5aa2"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg entry for Unused, scoped to a module or at a point"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes the variable x for Unused, which TLC refuses as undefined (\"substitutes for Unused with the undefined identifier x\")"
+      }
+    }
+  }
+}

@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "RecFunLoop",
+    "spec": "specs/regress/RecFunLoop.tla",
+    "cfg": "RecFunLoop"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RecFunLoop.cfg": "79229ebac5ae0c9f55866c6842bae86f43e89d752cbf1b107c4dcedd809fa34d",
+    "RecFunLoop.tla": "586db2c9ca136b4d9fb10a1e8c747561b37e6377beeb7bd4f2f74644b2e41e03"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4321,
+          "distinct": 1296,
+          "depth": 5
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4321,
+          "distinct": 1296,
+          "depth": 5
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))]))"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))]))"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "cannot select between C(Tup([Int(5), Int(5), Int(5), Int(5), Int(5), Int(5)])) and Fun([(Int(1), I(\"\\u{1}511636\")), (Int(2), I(\"\\u{1}511637\")), (Int(3), I(\"\\u{1}511638\")), (Int(4), I(\"\\u{1}511639\")), (Int(5), I(\"\\u{1}511640\")), (Int(6), I(\"\\u{1}511641\")), (Int(7), C(Int(5)))])"
+      }
+    }
+  }
+}

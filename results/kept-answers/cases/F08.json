@@ -1,0 +1,229 @@
+{
+  "case": {
+    "id": "F08",
+    "spec": "results/kept-answers/specs/evaluation/F08.tla",
+    "cfg": "F08"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "F08.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "F08.tla": "5fcd2ad239cbdce2225a96ce0a9049eb55609c1bd8c5f61e0f3b19ab56bf8144"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: listing the non-enumerable or very large set SUBSET 1..70"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: SUBSET of 70 elements is too large to enumerate"
+      }
+    }
+  }
+}

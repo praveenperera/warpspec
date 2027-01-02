@@ -1,0 +1,73 @@
+{
+  "list": {
+    "id": "tlc-fails-continue-postCondition-StepsPost-Fails",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "StepsFails",
+    "ask": {
+      "tlc": [
+        "-continue",
+        "-postCondition",
+        "StepsPost!Fails"
+      ]
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsFails.cfg": "a081c81019beabc142020d4058dc93aae806753cae0e00db117352fb87d141ab",
+    "StepsPost.tla": "dc9cec195af5e978e02a76cdeb5a0ce649d36fe22f112776a826a05847bbea27"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 10,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": {
+        "invariant": "Small"
+      },
+      "trace": [
+        {
+          "s": "<<>>",
+          "x": "0"
+        },
+        {
+          "s": "<<0>>",
+          "x": "1"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "2"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "3"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "4"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "5"
+        }
+      ],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "stopped": {
+        "kind": "refused",
+        "message": "This is a limit of warpspec's state encoding, not an error TLC raises, so the check stops without TLC's verdict."
+      }
+    },
+    "wrote": []
+  }
+}

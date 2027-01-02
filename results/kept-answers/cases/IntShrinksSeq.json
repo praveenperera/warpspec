@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "IntShrinksSeq",
+    "spec": "tests/specs/IntShrinksSeq.tla",
+    "cfg": "IntShrinksSeq"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "IntShrinksSeq.cfg": "62931ab6c572101e5007d30fc53a810141265bb2dd0d269499e39771efd020dc",
+    "IntShrinksSeq.tla": "16fedb655dadd13bfeafb64e770d754f1088f1b1ac55b8e4ebc8e56fd03cd945"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false })"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false })"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "initial value <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> does not fit Seq { elem: Int { lo: Some(0), hi: Some(31), lo_e: Invariant(\"s[_]\"), hi_e: Encoding }, cap: Some(12), cap_c: false }"
+      }
+    }
+  }
+}

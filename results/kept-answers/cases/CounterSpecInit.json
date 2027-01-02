@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CounterSpecInit",
+    "spec": "tests/specs/tlc/Counter.tla",
+    "cfg": "CounterSpecInit"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Counter.tla": "d66f5bf43ff517d394c64c9009599ed11cb6ba4d76d03ecfbce874c520c55ebc",
+    "CounterSpecInit.cfg": "c68ffc3394b7266923f3daf1fff94262a5a7fdb6836e420e776f03dde45fa2ed"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other"
+      }
+    }
+  }
+}

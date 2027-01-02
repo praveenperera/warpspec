@@ -1,0 +1,123 @@
+{
+  "list": {
+    "id": "tlc-live-plain",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "StepsLive",
+    "ask": {
+      "tlc": []
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsLive.cfg": "aa07b075d77ba2b7905b65baa05e4d15886110d6f0fe8e559af682aa3aadad17"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 13,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": {
+        "properties": [
+          "ReachesNine"
+        ]
+      },
+      "trace": [
+        {
+          "s": "<<>>",
+          "x": "0"
+        },
+        {
+          "s": "<<0>>",
+          "x": "1"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "2"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "3"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "4"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "5"
+        },
+        {
+          "s": "<<0, 1>>",
+          "x": "6"
+        }
+      ],
+      "back_to": 7,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": {
+            "properties": [
+              "ReachesNine"
+            ]
+          },
+          "trace": [
+            {
+              "s": "<<>>",
+              "x": "0"
+            },
+            {
+              "s": "<<0>>",
+              "x": "1"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "2"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "3"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "4"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "5"
+            },
+            {
+              "s": "<<0, 1>>",
+              "x": "6"
+            }
+          ],
+          "back_to": 7,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

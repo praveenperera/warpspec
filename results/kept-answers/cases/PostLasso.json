@@ -1,0 +1,699 @@
+{
+  "case": {
+    "id": "PostLasso",
+    "spec": "tests/specs/tlc/PostLasso.tla",
+    "cfg": "PostLasso"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "PostLasso.cfg": "a89cda27a76e6fe21fef822134193df14c738f062eeb980c8c0da930c6ec3556",
+    "PostLasso.tla": "9d746d32e3e2d1c7998b5baf67d8d0fd48f7ba9af933f4f0786e077c783a2d56"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "ReachesTwo"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [
+          "[ action |->",
+          "      { << <<1, [x |-> 0]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<2, [x |-> 1]>> >>,",
+          "        << <<2, [x |-> 1]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<1, [x |-> 0]>> >> },",
+          "  state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>} ]",
+          "<<[x |-> 0], [x |-> 1]>>"
+        ],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "properties": [
+            "ReachesTwo"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [
+          "[ action |->",
+          "      { << <<1, [x |-> 0]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<2, [x |-> 1]>> >>,",
+          "        << <<2, [x |-> 1]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<1, [x |-> 0]>> >> },",
+          "  state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>} ]",
+          "<<[x |-> 0], [x |-> 1]>>"
+        ],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "ReachesTwo"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [
+          "[ action |->",
+          "      { << <<1, [x |-> 0]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<2, [x |-> 1]>> >>,",
+          "        << <<2, [x |-> 1]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<1, [x |-> 0]>> >> },",
+          "  state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>} ]",
+          "<<[x |-> 0], [x |-> 1]>>"
+        ],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "ReachesTwo"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          }
+        ],
+        "back_to": 1,
+        "prints": [],
+        "trace_prints": [
+          "[ action |->",
+          "      { << <<1, [x |-> 0]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<2, [x |-> 1]>> >>,",
+          "        << <<2, [x |-> 1]>>,",
+          "           [ name |-> \"Next\",",
+          "             location |->",
+          "                 [ beginLine |-> 8,",
+          "                   beginColumn |-> 9,",
+          "                   endLine |-> 8,",
+          "                   endColumn |-> 18,",
+          "                   module |-> \"PostLasso\" ] ],",
+          "           <<1, [x |-> 0]>> >> },",
+          "  state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>} ]",
+          "<<[x |-> 0], [x |-> 1]>>"
+        ],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 3,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "ReachesTwo"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 1,
+          "prints": [
+            "[state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, [location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"], <<1, [x |-> 0]>>>>}]",
+            "<<[x |-> 0], [x |-> 1]>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

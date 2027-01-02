@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "PostNamedSearch",
+    "spec": "tests/specs/tlc/PostNamed.tla",
+    "cfg": "PostNamedSearch"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "PostNamed.tla": "0270076c5c57e3905055621378bc311906fd78709a7434d7cda9db04cf22b264",
+    "PostNamedSearch.cfg": "b06446434a478ac4dd938c353eee70600e8b1f21a7700cc38b74e208ac69d86e"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:demo\" :> <<17>> @@ \"s:step\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:demo\" :> <<17>> @@ \"s:step\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:demo\" :> <<17>> @@ \"s:step\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "(\"s:demo\" :> <<17>> @@ \"s:step\" :> <<0>>)"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Show: TLCGet(\"all:named\") in a POSTCONDITION: the spec may write a named register as it explores, whose value warpspec does not keep"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Show: TLCGet(\"all:named\") in a POSTCONDITION: the spec may write a named register as it explores, whose value warpspec does not keep"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Show: TLCGet(\"all:named\") in a POSTCONDITION: the spec may write a named register as it explores, whose value warpspec does not keep"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Show: TLCGet(\"all:named\") in a POSTCONDITION: the spec may write a named register as it explores, whose value warpspec does not keep"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Show: TLCGet(\"all:named\") in a POSTCONDITION: the spec may write a named register as it explores, whose value warpspec does not keep"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Show: TLCGet(\"all:named\") in a POSTCONDITION: the spec may write a named register as it explores, whose value warpspec does not keep"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "TLCSet needs a value known only for each state, which TLC computes in Java as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC) (at PostNamed.tla:6:8)"
+      }
+    }
+  }
+}

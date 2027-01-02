@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "SpecPartsVarSpec",
+    "spec": "specs/regress/SpecParts.tla",
+    "cfg": "SpecPartsVarSpec"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SpecParts.tla": "550ae42336843862c145081cc2edc499748a0963c8330338d1893a5634a01758",
+    "SpecPartsVarSpec.cfg": "1ba14160ef0db53669daf7d7962ebed8adc0978d5205e7d3c367ffa3ea6dc88c"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: a SPECIFICATION with no [][Next]_vars"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The operator x, which is a variable, cannot be used as a spec"
+      }
+    }
+  }
+}

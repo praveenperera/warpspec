@@ -1,0 +1,251 @@
+{
+  "case": {
+    "id": "RuntimeInitConRegister",
+    "spec": "tests/specs/RuntimeInitConRegister.tla",
+    "cfg": "RuntimeInitConRegister"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "RuntimeInitConRegister.cfg": "fe41d8b861197c517472508b8aa34eedefc368e2483c4f5e5594a5e7c5618d3f",
+    "RuntimeInitConRegister.tla": "1023ee6b60d943730460c3e78fe1040784c0ae90fd17147842f093f676219681"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 2,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"init\", 1, 10>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 2,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"init\", 1, 10>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"init\", 1, 0>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<\"init\", 0, 0>>",
+          "<<\"init\", 1, 0>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "Init reads a register that the CONSTRAINT or an invariant writes: TLC evaluates those checks on each initial state before it finds the next, which is not supported"
+      }
+    }
+  }
+}

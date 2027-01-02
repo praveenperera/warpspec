@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CfgSymbolsScopedArity",
+    "spec": "tests/specs/tlc/CfgSymbols.tla",
+    "cfg": "CfgSymbolsScopedArity"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "CfgSymbols.tla": "7cba4239341a7062d1c26b9526634388c49b2062e2109e6547a21b458bb22bf9",
+    "CfgSymbolsScopedArity.cfg": "a80c469ac15952ff0fcc28c8228d16227537bd45e7e040530bf73f788282553b"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg entry for ++, scoped to a module or at a point"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The configuration file substitutes for ++ with Same of different number of arguments."
+      }
+    }
+  }
+}

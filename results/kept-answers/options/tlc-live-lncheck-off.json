@@ -1,0 +1,60 @@
+{
+  "list": {
+    "id": "tlc-live-lncheck-off",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "StepsLive",
+    "ask": {
+      "tlc": [
+        "-lncheck",
+        "off"
+      ]
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsLive.cfg": "aa07b075d77ba2b7905b65baa05e4d15886110d6f0fe8e559af682aa3aadad17"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 0,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": null,
+      "trace": [],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

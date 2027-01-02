@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CounterUndefined",
+    "spec": "tests/specs/tlc/Counter.tla",
+    "cfg": "CounterUndefined"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Counter.tla": "d66f5bf43ff517d394c64c9009599ed11cb6ba4d76d03ecfbce874c520c55ebc",
+    "CounterUndefined.cfg": "aab6c8a22ad1b22f31f77247b045bda38482243f1b28c810c0c4d4703205c6a8"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Nowhere named in the cfg is not defined in the spec"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Nowhere specified in the configuration file\nis not defined in the specification."
+      }
+    }
+  }
+}

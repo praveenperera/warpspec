@@ -1,0 +1,466 @@
+{
+  "case": {
+    "id": "AliasTraceNotRecord",
+    "spec": "tests/specs/AliasTrace.tla",
+    "cfg": "AliasTraceNotRecord"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasTrace.tla": "043d9eb5fbdce379a64082365d3979a0d066240d164191f0ddf957addad9b0b0",
+    "AliasTraceNotRecord.cfg": "5e9b17019b29e2d40b2294b4c47b3f106d7934c5677b35740cbaad67aaedf453"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "log": "<<>>",
+            "pc": "\"start\"",
+            "secret": "7"
+          },
+          {
+            "count": "1",
+            "log": "<<0>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 22,
+          "distinct": 22,
+          "depth": 7
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "log": "<<>>",
+            "pc": "\"start\"",
+            "secret": "7"
+          },
+          {
+            "count": "1",
+            "log": "<<0>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "log": "<<>>",
+            "pc": "\"start\"",
+            "secret": "7"
+          },
+          {
+            "count": "1",
+            "log": "<<0>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 22,
+            "distinct": 22,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 22,
+            "distinct": 22,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

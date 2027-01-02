@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "MapVariantEq",
+    "spec": "specs/regress/MapVariantEq.tla",
+    "cfg": "MapVariantEq"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "MapVariantEq.cfg": "9597958a7aa2c07d6c4d5fc44d1953b687a68463ea62bf7a4baf818172926ff6",
+    "MapVariantEq.tla": "a8ebbf32e902df8a0fc4f5568f0c578e0399ee2938a2d4e9a984132048c05dbd"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 8,
+          "distinct": 4,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 8,
+          "distinct": 4,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "invariant Inv: cannot tell <<>> from an empty function TLC holds in another form (over an interval or a listed domain) when comparing with a record, as the state encoding or a constant drops the form"
+      }
+    }
+  }
+}

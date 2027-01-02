@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "SymSingleton",
+    "spec": "specs/regress/SymSingleton.tla",
+    "cfg": "SymSingleton"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymSingleton.cfg": "051350ae7ea9852c8e295d32e3978be5157c13d85936ae6f4a74134d473691ba",
+    "SymSingleton.tla": "4bb2a027bf38a4ad447290a2f2b0aee3064111fd83d5289f6f96f3bb40549451"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 3,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 3,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "q.marker: holds a but not its symmetric image b, so SYMMETRY does not apply"
+      }
+    }
+  }
+}

@@ -1,0 +1,231 @@
+{
+  "case": {
+    "id": "tlc-cases-tableau_print_checked-M",
+    "spec": "tests/specs/tlc/cases/tableau_print_checked/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "0e38a2cbbbfb610d1ffbf4f625aae98debcba6d39b88f2a3cddeddc6b1b0dd44",
+    "M.tla": "8d95ae53cdf7f5ae3fe851aaf1697b83d498d5c5413c04f52d56e86b5b108d0b"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "\"RUN-ONCE\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 3,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "\"RUN-ONCE\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "\"RUN-ONCE\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "\"RUN-ONCE\""
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: liveness: PROPERTY P has a constant part TLC computes as it builds the tableau, which fails: PrintT in a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "PROPERTY P: a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator (--skip-liveness checks safety only)"
+      }
+    }
+  }
+}

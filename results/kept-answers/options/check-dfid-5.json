@@ -1,0 +1,58 @@
+{
+  "list": {
+    "id": "check-dfid-5",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "Steps",
+    "ask": {
+      "check": {
+        "args": [
+          "--dfid",
+          "5"
+        ],
+        "tlc": [
+          "-dfid",
+          "5"
+        ]
+      }
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.cfg": "bd255dc0dddf9b614d232f56de48ff2ffc74eacc67d6eddc39d6aaed87320634",
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 0,
+      "counts": null,
+      "failure": null,
+      "trace": [],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": null,
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

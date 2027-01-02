@@ -1,0 +1,240 @@
+{
+  "case": {
+    "id": "repeated-operator-override-M_over_M",
+    "spec": "results/kept-answers/specs/repeated-operator-override/M.tla",
+    "cfg": "M_over_M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.tla": "4c8522fbce298c8b124a171385434ac2f7bc2c74d7df8caf8f1d211d0cf0f4ef",
+    "M_over_M.cfg": "a5e47d25573261daf4d27377a92b1481ed0424c42a3cd84e7c0aee7c55eaa1c5",
+    "Z.tla": "75feb3b01e2737ffb6c5c14dc968c830cc518ec2d09ddcc246e38fa4b0f8e9a7"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<10, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<10, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<10, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<10, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "<<10, 11>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg's entry for K, which two loaded modules define, which TLC gives to some of its declarations alone"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's K and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "CONSTANT K <-[M] Ten: a module holds M's Other and another of that name (a LOCAL definition), which the generator cannot tell apart"
+      }
+    }
+  }
+}

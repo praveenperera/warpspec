@@ -1,0 +1,747 @@
+{
+  "case": {
+    "id": "SymEdges",
+    "spec": "specs/regress/SymEdges.tla",
+    "cfg": "SymEdges"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SymEdges.cfg": "aa3990f8af41e59e994255a7f615cb41b9b407ba3d4c210df6c257fab28a1fc7",
+    "SymEdges.tla": "7bdef88f47d7c6d896bda2792c3297e612e3c021ab9f9bc3f05c752672951eca"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 5,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 5,
+            "distinct": 2,
+            "depth": 2
+          },
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_generate": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": null,
+          "failure": {
+            "properties": [
+              "Prop"
+            ]
+          },
+          "trace": [
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "a"
+            },
+            {
+              "phase": "\"start\"",
+              "x": "b"
+            },
+            {
+              "phase": "\"loop\"",
+              "x": "b"
+            }
+          ],
+          "back_to": 1,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    }
+  }
+}

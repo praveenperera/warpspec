@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "CupRuntimeIntoEnum",
+    "spec": "specs/regress/CupRuntimeIntoEnum.tla",
+    "cfg": "CupRuntimeIntoEnum"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "CupRuntimeIntoEnum.cfg": "dfa70cbb2d710af1d85c8d6569dbf655e869892ce23cdc58b922651e8c75ea07",
+    "CupRuntimeIntoEnum.tla": "9e8455550a3cd1f33b5b81a338207131b08c4e78197464d098cb1db11cf1c66b"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 19,
+          "distinct": 9,
+          "depth": 4
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 19,
+          "distinct": 9,
+          "depth": 4
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\"))"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\"))"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "membership in a non-set E(Univ { list: [Model(\"None\"), Set([])], idx: {Model(\"None\"): 0, Set([]): 1}, tag: Some(\"r.s\"), room: Some(IntRoom { span: (-31, 31), slack: 31, open: true }) }, \"\\u{1}0\")"
+      }
+    }
+  }
+}

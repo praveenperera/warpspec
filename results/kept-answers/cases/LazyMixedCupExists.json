@@ -1,0 +1,265 @@
+{
+  "case": {
+    "id": "LazyMixedCupExists",
+    "spec": "tests/specs/tlc/LazyMixedCupExists.tla",
+    "cfg": "LazyMixedCupExists"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "LazyMixedCupExists.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "LazyMixedCupExists.tla": "386c0169f00d047d2e4176d4a7ea4973976e15976d731af04f8ddd41398f6c72"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: sorting a set, which TLC sorts only when it must: Attempted to compare integer 0 with tuple <<1, 1>>"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ranging over a union of values TLC cannot compare, which it sorts first: X(Cup(C(Set([Int(0)])), C(Sym(Product([Set([Int(1), Int(2)]), Set([Int(1), Int(2)])])))))"
+      }
+    }
+  }
+}

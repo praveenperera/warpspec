@@ -1,0 +1,521 @@
+{
+  "case": {
+    "id": "AliasTraceDistinct",
+    "spec": "tests/specs/AliasTrace.tla",
+    "cfg": "AliasTraceDistinct"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasTrace.tla": "043d9eb5fbdce379a64082365d3979a0d066240d164191f0ddf957addad9b0b0",
+    "AliasTraceDistinct.cfg": "94c08f35466fdc0f83ef40b3a046d7be431291e5e0efce5fd9cba75529b49970"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "distinct": "5"
+          },
+          {
+            "count": "1",
+            "distinct": "5"
+          },
+          {
+            "count": "2",
+            "distinct": "5"
+          },
+          {
+            "count": "3",
+            "distinct": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 22,
+          "distinct": 22,
+          "depth": 7
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "distinct": "5"
+          },
+          {
+            "count": "1",
+            "distinct": "5"
+          },
+          {
+            "count": "2",
+            "distinct": "5"
+          },
+          {
+            "count": "3",
+            "distinct": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "count": "0",
+            "log": "<<>>",
+            "pc": "\"start\"",
+            "secret": "7"
+          },
+          {
+            "count": "1",
+            "log": "<<0>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "2",
+            "log": "<<0, 1>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          },
+          {
+            "count": "3",
+            "log": "<<0, 1, 2>>",
+            "pc": "\"busy\"",
+            "secret": "7"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 11,
+          "failure": "deadlock"
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 5,
+            "distinct": 5,
+            "depth": 4
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 22,
+            "distinct": 22,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44))"
+          }
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "count": "0",
+              "log": "<<>>",
+              "pc": "\"start\"",
+              "secret": "7"
+            },
+            {
+              "count": "1",
+              "log": "<<0>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "2",
+              "log": "<<0, 1>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            },
+            {
+              "count": "3",
+              "log": "<<0, 1, 2>>",
+              "pc": "\"busy\"",
+              "secret": "7"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44))"
+          }
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "ALIAS Distinct cannot be evaluated: TLCGet(\"distinct\") needs a count of the search TLC keeps as it explores; the generated model does not track it yet (move the call into an ASSUME or a constant definition, or check this spec with TLC); rewrite the ALIAS, or remove it from the cfg to print the state's variables (at AliasTrace.tla:27:44)"
+      }
+    }
+  }
+}

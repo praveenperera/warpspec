@@ -1,0 +1,304 @@
+{
+  "case": {
+    "id": "KeyTyped",
+    "spec": "specs/regress/KeyTyped.tla",
+    "cfg": "KeyTyped"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "KeyTyped.cfg": "45f3fb1a44e7aeb70a2b1b2c9e55a3ad912dc9cf5e3d3857f75325251fef1e1c",
+    "KeyTyped.tla": "a55a65fc9838492b3c80dc2ea8f0ec7a7cd47a74d76bef88bf14f53acab4e998"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 8,
+          "distinct": 7,
+          "depth": 4
+        },
+        "failure": {
+          "invariant": "TypeOK"
+        },
+        "trace": [
+          {
+            "f": "(a :> 0 @@ b :> 0)"
+          },
+          {
+            "f": "(a :> 1 @@ b :> 0)"
+          },
+          {
+            "f": "(a :> 2 @@ b :> 0)"
+          },
+          {
+            "f": "(a :> 3 @@ b :> 0)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "TypeOK"
+        },
+        "trace": [
+          {
+            "f": "(a :> 0 @@ b :> 0)"
+          },
+          {
+            "f": "(a :> 1 @@ b :> 0)"
+          },
+          {
+            "f": "(a :> 2 @@ b :> 0)"
+          },
+          {
+            "f": "(a :> 3 @@ b :> 0)"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "TypeOK"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "TypeOK"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 33,
+            "distinct": 16,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "TypeOK"
+          },
+          "trace": [
+            {
+              "f": "(a :> 0 @@ b :> 0)"
+            },
+            {
+              "f": "(a :> 1 @@ b :> 0)"
+            },
+            {
+              "f": "(a :> 2 @@ b :> 0)"
+            },
+            {
+              "f": "(a :> 3 @@ b :> 0)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 33,
+            "distinct": 16,
+            "depth": 7
+          },
+          "failure": {
+            "invariant": "TypeOK"
+          },
+          "trace": [
+            {
+              "f": "(a :> 0 @@ b :> 0)"
+            },
+            {
+              "f": "(a :> 1 @@ b :> 0)"
+            },
+            {
+              "f": "(a :> 2 @@ b :> 0)"
+            },
+            {
+              "f": "(a :> 3 @@ b :> 0)"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

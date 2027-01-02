@@ -1,0 +1,69 @@
+{
+  "list": {
+    "id": "tlc-postCondition-StepsPost-Fails",
+    "spec": "results/kept-answers/specs/options/Steps.tla",
+    "cfg": "Steps",
+    "ask": {
+      "tlc": [
+        "-postCondition",
+        "StepsPost!Fails"
+      ]
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Steps.cfg": "bd255dc0dddf9b614d232f56de48ff2ffc74eacc67d6eddc39d6aaed87320634",
+    "Steps.tla": "772c2a6f1d86916d3942187792950e787969ba3abf032276d48ada1c4d9bd620",
+    "StepsPost.tla": "dc9cec195af5e978e02a76cdeb5a0ce649d36fe22f112776a826a05847bbea27"
+  },
+  "tlc": {
+    "answered": {
+      "exit": 10,
+      "counts": {
+        "generated": 7,
+        "distinct": 7,
+        "depth": 7
+      },
+      "failure": {
+        "error": {
+          "invariant": null
+        }
+      },
+      "trace": [],
+      "back_to": null,
+      "prints": [],
+      "trace_prints": [],
+      "registers": []
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "run": {
+      "answered": {
+        "answer": {
+          "exit": 10,
+          "counts": {
+            "generated": 7,
+            "distinct": 7,
+            "depth": 7
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": null,
+          "fallback": null
+        }
+      }
+    },
+    "wrote": []
+  }
+}

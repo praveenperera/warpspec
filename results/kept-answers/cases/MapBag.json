@@ -1,0 +1,339 @@
+{
+  "case": {
+    "id": "MapBag",
+    "spec": "specs/regress/MapBag.tla",
+    "cfg": "MapBag"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "MapBag.cfg": "79229ebac5ae0c9f55866c6842bae86f43e89d752cbf1b107c4dcedd809fa34d",
+    "MapBag.tla": "9aa0e6f03ccf618d501ee1aea42d3151ff6e7827f62878035545ca315b3198c6"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 150,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 150,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 150,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 150,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 150,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 277,
+            "distinct": 85,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 277,
+            "distinct": 85,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 277,
+            "distinct": 85,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 277,
+            "distinct": 85,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": {
+            "generated": 277,
+            "distinct": 85,
+            "depth": 7
+          },
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced)"
+          }
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_simulate": {
+      "answered": {
+        "answer": {
+          "exit": 0,
+          "counts": null,
+          "failure": null,
+          "trace": [],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced)"
+          }
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an error in a function constructor whose domain may be lazy in TLC, which TLC evaluates only where it is forced"
+      }
+    }
+  }
+}

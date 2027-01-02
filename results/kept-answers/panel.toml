@@ -6736,11 +6736,6 @@ spec = "tests/specs/tier0/Messages.tla"
 cfg = "Messages"
 
 [[case]]
-id = "OneBig"
-spec = "tests/specs/tier0/OneBig.tla"
-cfg = "OneBig"
-
-[[case]]
 id = "PastWidest"
 spec = "tests/specs/tier0/PastWidest.tla"
 cfg = "PastWidest"

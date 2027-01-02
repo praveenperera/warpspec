@@ -1,0 +1,587 @@
+{
+  "case": {
+    "id": "liveness-prints-tGone",
+    "spec": "results/kept-answers/specs/liveness-prints/T.tla",
+    "cfg": "tGone"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "T.tla": "59083da1284694e86f5aadc14128bbd5989e376f0744184614f1e5a78aa8a40f",
+    "tGone.cfg": "fb18776119d95e834eab8ca370d6dd46a1725a637e78270b0fdbcf09d462887f"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 8,
+          "distinct": 5,
+          "depth": 3
+        },
+        "failure": {
+          "properties": [
+            "Gone"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "6"
+          }
+        ],
+        "back_to": 3,
+        "prints": [
+          "<<\"Inv\", 0>>",
+          "<<\"A\", 0>>",
+          "<<\"Inv\", 1>>",
+          "<<\"B\", 0>>",
+          "<<\"Inv\", 5>>",
+          "<<\"A\", 1>>",
+          "<<\"Inv\", 2>>",
+          "<<\"B\", 1>>",
+          "<<\"Inv\", 6>>",
+          "<<\"A\", 1>>",
+          "<<\"B\", 1>>",
+          "<<\"A\", 0>>",
+          "<<\"A\", 1>>",
+          "<<\"B\", 1>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": {
+          "generated": 8,
+          "distinct": 5,
+          "depth": 3
+        },
+        "failure": {
+          "properties": [
+            "Gone"
+          ]
+        },
+        "trace": [
+          {
+            "x": "0"
+          },
+          {
+            "x": "1"
+          },
+          {
+            "x": "6"
+          }
+        ],
+        "back_to": 3,
+        "prints": [
+          "<<\"Inv\", 0>>",
+          "<<\"A\", 0>>",
+          "<<\"Inv\", 1>>",
+          "<<\"B\", 0>>",
+          "<<\"Inv\", 5>>",
+          "<<\"A\", 1>>",
+          "<<\"Inv\", 2>>",
+          "<<\"B\", 1>>",
+          "<<\"Inv\", 6>>",
+          "<<\"A\", 1>>",
+          "<<\"B\", 1>>",
+          "<<\"A\", 0>>",
+          "<<\"A\", 1>>",
+          "<<\"B\", 1>>"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "no_answer": {
+        "exit": 255,
+        "message": "Depth-First Iterative Deepening mode does not support checking liveness properties (https://github.com/tlaplus/tlaplus/issues/548).  Please check liveness properties in Breadth-First-Search mode."
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 13,
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>",
+            "<<\"A\", 0>>",
+            "<<\"B\", 0>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>",
+            "<<\"A\", 0>>",
+            "<<\"B\", 0>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>",
+            "<<\"A\", 0>>",
+            "<<\"B\", 0>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>",
+            "<<\"A\", 0>>",
+            "<<\"B\", 0>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 8,
+            "distinct": 5,
+            "depth": 3
+          },
+          "failure": {
+            "properties": [
+              "Gone"
+            ]
+          },
+          "trace": [
+            {
+              "x": "0"
+            },
+            {
+              "x": "1"
+            }
+          ],
+          "back_to": 2,
+          "prints": [
+            "<<\"Inv\", 0>>",
+            "<<\"A\", 0>>",
+            "<<\"Inv\", 1>>",
+            "<<\"B\", 0>>",
+            "<<\"Inv\", 5>>",
+            "<<\"A\", 1>>",
+            "<<\"Inv\", 2>>",
+            "<<\"B\", 1>>",
+            "<<\"Inv\", 6>>",
+            "<<\"A\", 0>>",
+            "<<\"B\", 0>>"
+          ],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the model prints with Print or PrintT as it searches on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's, which --compact and --spill check out of TLC's order; run without them"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "warpspec -generate cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects at level 1"
+      }
+    }
+  }
+}

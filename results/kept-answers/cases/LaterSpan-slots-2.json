@@ -1,0 +1,277 @@
+{
+  "case": {
+    "id": "LaterSpan-slots-2",
+    "spec": "tests/specs/LaterSpan.tla",
+    "cfg": "LaterSpan",
+    "flags": {
+      "slots": 2
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "LaterSpan.cfg": "e3b2cc1c15f5a1640f44ebb27a4f90afd7a1455c30bf47ce5bf406de884456e9",
+    "LaterSpan.tla": "ae9cb9944b89d8348518fc40cfcfbfd054dc31eae196195064215e56173ad312"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 6,
+          "distinct": 5,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          },
+          {
+            "x": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 6,
+          "distinct": 5,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          },
+          {
+            "x": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          },
+          {
+            "x": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          },
+          {
+            "x": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "1"
+          },
+          {
+            "x": "5"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "capacity",
+        "message": "table full"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "capacity",
+        "message": "table full"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--dfid <MAX_DEPTH>'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> <SPEC> <CFG>"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--dfid <MAX_DEPTH>'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> <SPEC> <CFG>"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--simulate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--simulate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--generate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--generate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    }
+  }
+}

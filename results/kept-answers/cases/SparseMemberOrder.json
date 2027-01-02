@@ -1,0 +1,294 @@
+{
+  "case": {
+    "id": "SparseMemberOrder",
+    "spec": "specs/regress/SparseMemberOrder.tla",
+    "cfg": "SparseMemberOrder"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SparseMemberOrder.cfg": "81283c787725937a6e79ed6ea427f575a0a8b42e98f4aa21241d8d326ebbd0ed",
+    "SparseMemberOrder.tla": "f567d0ccffa5a66d1ec94d122bdb371d2bd3a42a544a37dbff084639059a3279"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 2,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Good"
+        },
+        "trace": [
+          {
+            "phase": "0",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          },
+          {
+            "phase": "1",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 2,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Good"
+        },
+        "trace": [
+          {
+            "phase": "0",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          },
+          {
+            "phase": "1",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Good"
+        },
+        "trace": [
+          {
+            "phase": "0",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          },
+          {
+            "phase": "1",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Good"
+        },
+        "trace": [
+          {
+            "phase": "0",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          },
+          {
+            "phase": "1",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Good"
+        },
+        "trace": [
+          {
+            "phase": "0",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          },
+          {
+            "phase": "1",
+            "s": "{<<\"aa\", 0>>, <<\"zz\", 0>>}",
+            "x": "<<\"zz\", 0>>"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not"
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid under the cfg's VIEW is not supported: which state stands for each view depends on the depth-first order, which TLC randomizes"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one"
+      }
+    }
+  }
+}
