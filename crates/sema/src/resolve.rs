@@ -366,7 +366,7 @@ impl<'a> Resolver<'a> {
         written: Option<&str>,
         origin: Origin,
         synthetic_args: u32,
-        read: impl FnOnce(&References) -> Result<Occurrence, ReferenceError>,
+        read: impl Fn(&References) -> Result<Occurrence, ReferenceError> + Copy,
     ) -> Expr {
         let is_root_var = written.is_some_and(|w| self.g.references.is_root_var(w));
         let mark_var = |mut e: Expr| {

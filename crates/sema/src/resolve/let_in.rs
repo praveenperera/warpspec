@@ -11,7 +11,7 @@ use warpspec_syntax::lower::{Ast, Def, InstanceRole, children};
 
 fn ast_may_prime_apart(a: &Ast, resolver: &Resolver<'_>, peers: &HashSet<&str>) -> bool {
     match a {
-        Ast::Prime(_) | Ast::Unchanged(_) | Ast::SquareAct(..) | Ast::AngleAct(..) => true,
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) => true,
         Ast::Ident(n) | Ast::Apply(n, _) => {
             if peers.contains(n.as_str()) {
                 return true;
