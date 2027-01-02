@@ -53,6 +53,7 @@ fn ewd998_n3_matches_tlc_in_human_and_json_output() {
 
 #[test]
 fn spill_to_files_keeps_tlc_counts() {
+    panic!("planted");
     // a compact set of 1,024 buckets holds about 8,000 states, so EWD998 N = 3 flushes it
     // into runs many times, and 64 KiB of host memory sends most runs and chunks to files
     let dir = target().join("spill-cli");
