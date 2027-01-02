@@ -6,6 +6,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "support/reference.rs"]
+mod reference;
+
 fn check(dir: &Path, name: &str, backend: &str) -> (Option<i32>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .args(["check", &format!("{name}.tla"), "--cpu", "--json"])
@@ -67,5 +70,55 @@ fn a_compiled_stop_has_no_totals_and_the_default_backend_still_answers() {
             (Some(states), Some(states)),
             "{name}: {answer}"
         );
+    }
+}
+
+/// A search that fills a store its flags sized stops with no answer and names the flag to
+/// raise, on a cold check, on one that maps the cached image and on the rustc reference
+#[test]
+fn a_full_store_names_the_flag_that_sized_it() {
+    let dir = tempfile::tempdir().expect("a spec directory");
+    std::fs::write(
+        dir.path().join("Grid.tla"),
+        "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
+         Next == \\/ x' = (x + 1) % 100 /\\ y' = y\n        \\/ y' = (y + 1) % 100 /\\ x' = x\n\
+         Inv == x < 100 /\\ y < 100\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("Grid.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("write the cfg");
+    let cache = dir.path().join("cache");
+    for (flags, hint) in [
+        (["--compact", "16"], "--compact"),
+        (["--slots", "64"], "--slots"),
+        (["--frontier", "4"], "--frontier"),
+    ] {
+        for (backend, warm) in [("jit", false), ("jit", true), ("rustc", false)] {
+            let warpspec = Path::new(env!("CARGO_BIN_EXE_warpspec"));
+            let out = Command::new(reference::checker(backend, warpspec))
+                .args(["check", "Grid.tla", "--cpu", "--json", "--threads", "1"])
+                .args(["--cpu-backend", backend])
+                .args(flags)
+                .arg("--cache-dir")
+                .arg(&cache)
+                .current_dir(dir.path())
+                .output()
+                .expect("the checker runs");
+            let report: Value = serde_json::from_slice(&out.stdout).expect("a report");
+            let at = format!("{flags:?} {backend} warm {warm}: {report}");
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(report["result"], "stopped", "{at}");
+            assert_eq!(report["error"]["kind"], "capacity", "{at}");
+            let given = report["error"]["hint"].as_str().unwrap_or_default();
+            assert!(given.contains(hint), "{at}");
+            for absent in ["stats", "violation"] {
+                assert!(report[absent].is_null(), "{absent}: {at}");
+            }
+            // a cached image is not built again
+            assert_eq!(report["timings"]["build_s"] == 0.0, warm, "{at}");
+        }
     }
 }

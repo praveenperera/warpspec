@@ -33,6 +33,7 @@ use std::{
 pub(crate) use stop::{OverflowEnd, OverflowPath, fork_overflow, overflow, usage};
 use transcript::OrderedTranscript;
 use warpspec_abi::{
+    CapacityKind,
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
@@ -148,7 +149,7 @@ enum Answerer {
 
 enum CompileStop {
     Cause(FallbackKind),
-    Capacity(warpspec_abi::CapacityKind),
+    Capacity(CapacityKind),
 }
 
 #[derive(Default)]
@@ -408,8 +409,18 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    pub(crate) fn capacity_stop(&mut self, limit: CapacityKind) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
+        // a full table's hint depends on whether it could grow, which the caller knows
+        match limit {
+            CapacityKind::TableFull => {}
+            CapacityKind::CompactSetFull => self.hint = Some("Increase --compact"),
+            CapacityKind::FrontierFull
+            | CapacityKind::FrontierOverflow
+            | CapacityKind::CandidateOverflow => {
+                self.hint = Some("Increase --frontier or leave it out");
+            }
+        }
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 

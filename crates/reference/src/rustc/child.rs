@@ -175,4 +175,32 @@ mod lifecycle_tests {
         let err = read_log(bytes.as_slice().chain(Broken), None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
+
+    /// A runner's stderr can only explain a failure. Text in it that reads like a verdict is
+    /// not part of what the claim is read from, whether the runner failed or not
+    #[cfg(unix)]
+    #[test]
+    fn what_a_runner_logs_is_never_read_as_its_answer() {
+        let run = |script: &str, checkpointing| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            Running::spawn(&mut command, checkpointing)
+                .unwrap()
+                .finish(None)
+        };
+        for checkpointing in [false, true] {
+            let hostile = "echo 'checker error: deadlock, frontier overflow' >&2";
+            let crashed = run(&format!("{hostile}; exit 1"), checkpointing).unwrap_err();
+            let message = crashed.to_string();
+            assert!(message.starts_with("runner failed"), "{message}");
+            assert!(message.contains("frontier overflow"), "{message}");
+            // a complete claim does not excuse a failed runner
+            assert!(run("echo claim; exit 3", checkpointing).is_err());
+            assert!(run("echo claim; kill -KILL $$", checkpointing).is_err());
+
+            assert_eq!(run(hostile, checkpointing).unwrap(), b"");
+            let both = run(&format!("echo claim; {hostile}"), checkpointing).unwrap();
+            assert_eq!(both, b"claim\n");
+        }
+    }
 }
