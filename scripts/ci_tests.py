@@ -2227,6 +2227,10 @@ def repository_checks(base: str) -> Iterator[Check]:
         yield Check(name, "the repository", xtask_command(*command))
 
 
+# The longest first, so that two at a time end soonest
+SOURCE_CHECKS = ("kept-tests", "check-arch", "release-inventory", "check-internal-ids")
+
+
 def run_beside(check: Check) -> bool:
     """Run a check at the lowest priority and print what it says in one piece"""
     started = time.monotonic()
@@ -2242,6 +2246,12 @@ def run_beside(check: Check) -> bool:
     return ran.returncode == 0
 
 
+def run_all_beside(checks: list[Check]) -> bool:
+    """Run checks of the sources alone two at a time, each to its end"""
+    with ThreadPoolExecutor(2) as pool:
+        return all(list(pool.map(run_beside, checks)))
+
+
 def run_static(base: str, paths: set[str]) -> bool:
     """The checks that read the sources alone, each to its end. Without a current xtask, those
     that need it are left to the quick gate of ci.yml"""
@@ -2253,8 +2263,7 @@ def run_static(base: str, paths: set[str]) -> bool:
               "the checks of the repository", file=sys.stderr, flush=True)
     if changes_rust(paths):
         checks += format_checks()
-    with ThreadPoolExecutor(2) as pool:
-        return all(list(pool.map(run_beside, checks)))
+    return run_all_beside(checks)
 
 
 def run_slice(base: str) -> None:
@@ -2385,9 +2394,13 @@ def fast_local(argv: list[str]) -> None:
         valid = run_checks([preflight])
         if not valid:
             checks = [c for c in checks if c.name not in {"slice", "test", "audit", "fast-audit", "ratchets"}]
-        passed = run_checks(checks) and valid
-        if valid:
-            require_answer(paths, found, checks)
+        static = [c for name in SOURCE_CHECKS for c in checks if c.name == name]
+        with ThreadPoolExecutor(1) as pool:
+            beside = pool.submit(run_all_beside, static)
+            passed = run_checks([c for c in checks if c not in static]) and valid
+            if valid:
+                require_answer(paths, found, checks)
+            passed = beside.result() and passed
         if not passed:
             sys.exit(1)
         if snapshot(options.base)[1] != tree:
