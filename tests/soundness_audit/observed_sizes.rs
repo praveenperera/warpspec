@@ -67,8 +67,7 @@ fn sized(defs: &str, next: &str, inv: &str) -> String {
 }
 
 /// A count past 2^31 - 1 is TLC's error only where the integers are TLC's. With 64-bit integers
-/// the count is the number of members, which a compiled 32-bit integer cannot hold, and a count
-/// past those gives no answer
+/// the count is the number of members, and a count past those gives no answer
 #[test]
 fn a_count_past_32_bits_follows_the_integer_policy() {
     let d = "D == 1..65536";
@@ -93,7 +92,7 @@ fn a_count_past_32_bits_follows_the_integer_policy() {
                 &format!("{inv} with 64-bit integers"),
                 (&sized(d, "x' = x", &inv), CFG, &[]),
                 want,
-                Some("generation"),
+                None,
             );
         }
     }
