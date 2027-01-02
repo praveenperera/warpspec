@@ -110,8 +110,18 @@ impl Method {
     }
 
     pub(crate) fn cast(self, v: &Value) -> Fault {
-        let from = v.runtime_class().java_name();
-        let to = "tlc2.value.impl.IntValue";
-        self.core(&format!("class {from} cannot be cast to class {to} ({from} and {to} are in unnamed module of loader 'app')"))
+        self.core(&cast_message(v, "IntValue"))
     }
+}
+
+/// What Java's `ClassCastException` says of `v` cast to TLC's value class `to`
+pub fn cast_message(v: &Value, to: &str) -> String {
+    let (from, to) = (
+        v.runtime_class().java_name(),
+        format!("tlc2.value.impl.{to}"),
+    );
+    format!(
+        "class {from} cannot be cast to class {to} ({from} and {to} are in unnamed module of \
+         loader 'app')"
+    )
 }

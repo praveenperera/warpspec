@@ -98,9 +98,6 @@ pub(crate) struct Machine<'p> {
     /// What the evaluation in progress is part of, which only its phase owner sets
     context: RefCell<crate::execution::Context>,
     pub(crate) calls: crate::diagnostic::CallStack,
-    /// The names IOUtils' process operators build each result on, from startup to the
-    /// POSTCONDITIONs
-    pub(crate) exec_names: Rc<warpspec_tlc_value::order::StaticNames>,
     /// Admitted states tracked for `TLCExt!PickSuccessor` (populated only when
     /// `prog.uses_pick_successor` is true so TLC's fingerprint-set shortcut runs lazily
     /// only when `PickSuccessor` itself is evaluated, in both `Next` and `ACTION_CONSTRAINT`).
@@ -163,7 +160,6 @@ impl<'p> Machine<'p> {
             stage: StageCell::default(),
             context: RefCell::new(crate::execution::Context::Running),
             calls: Default::default(),
-            exec_names: Rc::default(),
             seen_states: RefCell::default(),
         }
     }
@@ -271,10 +267,7 @@ impl<'p> Machine<'p> {
                 self.eval_node(e, env, cx)
             }
         });
-        self.prog
-            .interner
-            .check_order()
-            .map_err(Fault::unsupported)?;
+        self.prog.check_order().map_err(Fault::unsupported)?;
         result
     }
 }

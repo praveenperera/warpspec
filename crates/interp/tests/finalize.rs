@@ -100,6 +100,7 @@ fn transcript(r: &FinalReport) -> Vec<String> {
             OutputEvent::Behavior => "Behavior".into(),
             OutputEvent::Row => "Row".into(),
             OutputEvent::Interrupted => "Interrupted".into(),
+            OutputEvent::Threw => "Threw".into(),
             OutputEvent::Checking => "Checking".into(),
             OutputEvent::Checked => "Checked".into(),
         })

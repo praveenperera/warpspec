@@ -8,7 +8,10 @@ use crate::{
         lease::LAYOUT,
         survey::{Found, Part, survey},
     },
-    request::{CacheLimit, env_cache_limit},
+    request::{
+        CacheLimit,
+        settings::{Setting, read_cache_limit},
+    },
 };
 use color_eyre::eyre::Result;
 use serde::Serialize;
@@ -95,11 +98,13 @@ impl Cap {
         }
     }
 
-    /// The limit the environment variable `key` sets, none when it is unset
-    fn from_environment(key: &str) -> Option<Self> {
-        match env_cache_limit(&|k| std::env::var_os(k), key) {
+    /// The limit `setting` gives in the environment, none when it is unset
+    fn from_environment(setting: Setting) -> Option<Self> {
+        match read_cache_limit(setting, &|k| std::env::var_os(k)) {
             Ok(limit) => limit.map(Self::of),
-            Err(error) => Some(Self::Invalid { error }),
+            Err(invalid) => Some(Self::Invalid {
+                error: invalid.to_string(),
+            }),
         }
     }
 
@@ -220,9 +225,9 @@ impl Status {
             Part::Entry(_) | Part::Lock | Part::Other => None,
         };
         let now = SystemTime::now();
-        let cap = Cap::from_environment("WARPSPEC_CACHE_MAX")
+        let cap = Cap::from_environment(Setting::CacheMax)
             .unwrap_or_else(|| Cap::of(cache::DEFAULT_LIMIT));
-        let code_cap = Cap::from_environment("WARPSPEC_CODE_CACHE_MAX");
+        let code_cap = Cap::from_environment(Setting::CodeCacheMax);
         let code_max_bytes = match (&cap, &code_cap) {
             (Cap::Invalid { .. }, _) | (_, Some(Cap::Invalid { .. })) => None,
             (total, code) => [total.bytes(), code.as_ref().and_then(Cap::bytes)]

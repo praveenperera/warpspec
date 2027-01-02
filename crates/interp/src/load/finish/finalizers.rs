@@ -395,6 +395,7 @@ impl Scheduled<'_> {
             source_deps: Default::default(),
             frozen: Arc::new(frozen),
             interner,
+            exec_names: Default::default(),
             atoms,
             caches,
             consts: const_table,

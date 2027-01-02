@@ -30,16 +30,18 @@ impl<'p> Machine<'p> {
     }
 
     /// The record IOUtils' process and serialization operators give, its fields in the Java's
-    /// order. Every such record of the run holds one static array of those names
+    /// order. They all hold them in the one static array `exitValue`, `stdout`, `stderr`, which
+    /// normalizing the first of them (a comparison, a set, a state, a constant) sorts in place
+    /// under the others. That array changes only where TLC's order of the names is not the Java's
     pub(super) fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
-        Value::static_names_record(
+        Value::sharing_record(
             vec![
                 (i.atom("exitValue"), Value::Int(exit)),
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
                 (i.atom("stderr"), Value::Str(i.atom(stderr))),
             ],
-            &self.exec_names,
+            &self.prog.exec_names,
             self.budget(),
         )
     }

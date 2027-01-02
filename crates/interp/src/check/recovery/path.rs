@@ -180,6 +180,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 evidence.prefix = StepEvidence::Clean;
                 if let Some(p) = printer.as_deref_mut() {
                     p.reached(m, 0)?;
+                    if p.threw() {
+                        return Ok(plan.printed_pass());
+                    }
                 }
             } else {
                 evidence.prefix =
@@ -347,7 +350,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 // TLC builds the entire matching action before it compares successors
                 Err(f) if final_action && problem.is_none() => {
-                    let Some(kind) = CheckRaised::of(&f.fault).and_then(CheckRaised::kind) else {
+                    let Some(kind) = CheckRaised::of(&f.fault).map(CheckRaised::kind) else {
                         return Err(recovered_fault(f.fault));
                     };
                     notes.raised = TlcError::of(&f.fault);
@@ -388,6 +391,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             *step = StepEvidence::Clean;
             if let Some(p) = printer.as_deref_mut() {
                 p.reached(m, j + 1)?;
+                if p.threw() {
+                    return Ok(plan.printed_pass());
+                }
             }
         }
         Ok(evidence)

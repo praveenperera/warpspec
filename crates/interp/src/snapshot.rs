@@ -89,6 +89,9 @@ pub enum CompileDecline {
     /// A register holds an unbuilt union a constant definition shares, whose sharing a copy
     /// would lose
     SharedUnionInRegister,
+    /// Startup kept a result record of IOUtils TLC has yet to normalize, whose field names stay
+    /// in one array with those of the others
+    SharedNames,
     /// Startup kept a value of `TLCExt!TLCCache` or `TLCEval` for the run, whose entries are
     /// keyed by one loaded program's expressions
     CacheFilled,
@@ -120,6 +123,10 @@ impl std::fmt::Display for CompileDecline {
             Self::SharedUnionInRegister => {
                 "a register holds a union a constant definition shares, which lives in one \
                  machine"
+            }
+            Self::SharedNames => {
+                "startup kept a result record of IOUtils, which shares its field names with the \
+                 others in one machine"
             }
             Self::CacheFilled => {
                 "startup kept a value of TLCExt!TLCCache or TLCEval, which lives in one machine"
@@ -198,6 +205,8 @@ pub(crate) struct FrozenSemanticStore {
     enumerable: EnumerableRandom,
     rereads_written: bool,
     environment_loaded: bool,
+    /// Whether TLC sorted the names its IOUtils gives every result record
+    exec_names_sorted: bool,
     /// Whether startup built a function TLC still holds unbuilt
     built_early: bool,
     /// Whether startup printed, held a write, left a register set, changed the world, loaded
@@ -222,7 +231,7 @@ fn lists_every_set(value: &Value) -> bool {
     match value {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(lists_every_set),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| lists_every_set(x)),
+        Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| lists_every_set(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .all(|(k, x)| lists_every_set(k) && lists_every_set(x)),
@@ -440,6 +449,16 @@ impl FrozenSemanticStore {
             transferable(v)?;
             registers.push((k, encode(&mut buf, v)));
         }
+        match holding {
+            // startup interned every string and no value kept here is a closure, so what stays
+            // bound to this machine is a record whose names others hold, which a worker would
+            // read apart from them
+            Holding::Reached(_) if fresh => {
+                return Err(CompileDecline::SharedNames);
+            }
+            // a compiler admits no list TLC has yet to normalize, so only its use declines
+            Holding::Reached(_) | Holding::Compiled(_) => {}
+        }
         let had_effects = m.output.prints.len() != 0
             || !m.output.pending_writes.borrow().is_empty()
             || !regs.is_empty()
@@ -462,6 +481,7 @@ impl FrozenSemanticStore {
             enumerable: m.random.enumerable.get(),
             rereads_written: m.startup.rereads_written.get(),
             environment_loaded: m.io_utils_initialized(),
+            exec_names_sorted: m.prog.exec_names.sorted(),
             built_early: m.lazy.built_early.get(),
             had_effects,
         })
@@ -590,6 +610,7 @@ impl FrozenSemanticStore {
         m.set_rng_state(self.rng);
         m.random.enumerable.set(self.enumerable);
         m.thaw_io_utils(self.environment_loaded);
+        m.prog.exec_names.set_sorted(self.exec_names_sorted);
         m.lazy.built_early.set(self.built_early);
         Ok(())
     }

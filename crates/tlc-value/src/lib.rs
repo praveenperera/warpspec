@@ -39,6 +39,7 @@ pub mod list;
 pub mod memory;
 pub mod obligation;
 pub mod order;
+pub use diagnostic::cast_message;
 pub use order::fingerprinted;
 mod runtime;
 pub mod stdlib;

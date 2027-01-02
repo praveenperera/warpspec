@@ -22,6 +22,7 @@ use std::rc::{Rc, Weak};
 use warpspec_sema::Atom;
 use warpspec_value::{ArithmeticFault, Fault, R, TlcError};
 
+use crate::list::Part;
 use crate::{Budget, Items, Lazy, LazySet, Origin, Value};
 
 /// The canonical slot of each entry in the order TLC visits a list's entries: the `i`th entry
@@ -78,6 +79,79 @@ impl Slots {
 #[derive(Debug)]
 pub struct NormFlag(Cell<bool>);
 
+/// An array of field names several of TLC's records hold in common, as written.
+/// `RecordValue.sort()` moves the names in place and only the values of the record it runs on,
+/// so the first of the records that is normalized reads as it should from then on, and each
+/// other one, made before or later, pairs the sorted names with its values as built. No later
+/// normalization moves them, as the names are sorted already
+///
+/// What TLC reads from such a record is an accident of when Java sorted the array, so no
+/// answer may rest on it: a read of a field whose name stands beside another field's value is
+/// noted here, and [`SharedNames::check`] refuses from then on
+#[derive(Debug, Default)]
+pub struct SharedNames(Rc<NameArray>);
+
+#[derive(Debug)]
+struct NameArray {
+    sorted: Rc<NormFlag>,
+    misread: Cell<bool>,
+}
+
+impl Default for NameArray {
+    fn default() -> Self {
+        Self {
+            sorted: Rc::new(NormFlag(Cell::new(false))),
+            misread: Cell::new(false),
+        }
+    }
+}
+
+impl SharedNames {
+    /// Whether a record that holds the array was normalized, which sorted it
+    pub fn sorted(&self) -> bool {
+        self.0.sorted.0.get()
+    }
+
+    /// Takes the array up in the state another machine of the same run left it
+    pub fn set_sorted(&self, sorted: bool) {
+        self.0.sorted.0.set(sorted);
+    }
+
+    /// Refuses once a value was read under another field's name
+    #[inline]
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.0.misread.get() {
+            return Err(MISREAD);
+        }
+        Ok(())
+    }
+
+    /// Runs `f`, after which the array is as it was before it
+    pub fn rehearse<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Restore<'a>(&'a NameArray, bool, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.sorted.0.set(self.1);
+                self.0.misread.set(self.2);
+            }
+        }
+        let _restore = Restore(&self.0, self.sorted(), self.0.misread.get());
+        f()
+    }
+}
+
+const MISREAD: &str = "reading a record after TLC normalized another one whose field names its \
+    Java holds in the same array, which sorted the names away from this record's values";
+
+/// A record's hold on an array of names it shares
+#[derive(Clone, Debug)]
+struct NameShare {
+    array: Rc<NameArray>,
+    /// The storage positions of the fields whose names, once sorted under the record, stand
+    /// beside the value of another field that is not equal to their own
+    apart: Rc<[usize]>,
+}
+
 /// A list TLC holds as written until something normalizes it in place. Only
 /// [`Order::written`] makes one, unnormalized, so no caller can mark a list normalized that
 /// no [`Normalizer`] sorted:
@@ -101,55 +175,12 @@ pub struct Written {
 enum Names {
     /// The record alone
     Own,
-    /// Other records too, so sorting one moves the names under the values of the others. The
-    /// interpreter does not follow that: a [`Normalizer`] refuses such a record
+    /// The other records one operator built with it, so sorting one moves the names under the
+    /// values of the others. The interpreter does not follow that: a [`Normalizer`] refuses such
+    /// a record
     Shared,
-    /// Every record an operator builds in the run, which TLC sorts rightly while it is the only
-    /// one left
-    Static(Rc<StaticNames>),
-}
-
-/// A static Java array of field names that every record an operator builds holds, such as
-/// IOUtils' `exitValue`, `stdout` and `stderr`. The first record TLC normalizes sorts the
-/// array with its own values, which is right for that record alone. Another record's values
-/// then sit under the wrong names, whether TLC built it before or builds it later
-#[derive(Debug, Default)]
-pub struct StaticNames {
-    records: RefCell<Vec<Weak<NormFlag>>>,
-    // kept past its record, as the array stays sorted
-    sorted: RefCell<Option<Rc<NormFlag>>>,
-}
-
-impl StaticNames {
-    /// The order of a new record built on the array in the order `slots` gives. Refused once
-    /// the array is sorted
-    pub(crate) fn built(self: &Rc<Self>, slots: Slots) -> R<Order> {
-        if self.sorted.borrow().as_ref().is_some_and(|f| f.0.get()) {
-            return Err(Fault::unsupported(
-                "another result of an IOUtils operator after TLC's Java sorted the array of names it shares with other records, which gives this one its values under the wrong names",
-            ));
-        }
-        let flag = Rc::new(NormFlag(Cell::new(false)));
-        let mut records = self.records.borrow_mut();
-        records.retain(|r| r.strong_count() > 0);
-        records.push(Rc::downgrade(&flag));
-        Ok(Order::Written(Written {
-            slots,
-            flag,
-            names: Names::Static(Rc::clone(self)),
-        }))
-    }
-
-    /// Notes that TLC sorts the array for the record of `flag`. False where another record
-    /// still holds it
-    fn sort_for(&self, flag: &Rc<NormFlag>) -> bool {
-        let held = |r: &Weak<NormFlag>| r.strong_count() > 0 && r.as_ptr() != Rc::as_ptr(flag);
-        if self.records.borrow().iter().any(held) {
-            return false;
-        }
-        *self.sorted.borrow_mut() = Some(Rc::clone(flag));
-        true
-    }
+    /// Every record built on the array, whose sort the interpreter follows
+    Static(NameShare),
 }
 
 impl Written {
@@ -163,13 +194,25 @@ impl Written {
         self.flag.0.get()
     }
 
-    // a copy is a new Java object, normalized as its source is now
+    /// The share of names that were sorted under the list before TLC normalized it
+    fn sorted_under(&self) -> Option<&NameShare> {
+        match &self.names {
+            Names::Static(share) => {
+                (share.array.sorted.0.get() && !self.normalized()).then_some(share)
+            }
+            Names::Own | Names::Shared => None,
+        }
+    }
+
+    // a copy is a new Java object, normalized as its source is now, with its own names, which
+    // stand as its source's do now. Names once sorted under the source stay so under the copy
     fn copied(&self) -> Self {
         Self {
             slots: self.slots.clone(),
             flag: Rc::new(NormFlag(Cell::new(self.normalized()))),
-            // TLC copies the names of a record it copies, for a print or an EXCEPT
-            names: Names::Own,
+            names: self
+                .sorted_under()
+                .map_or(Names::Own, |share| Names::Static(share.clone())),
         }
     }
 }
@@ -213,6 +256,28 @@ impl Order {
         })
     }
 
+    /// [`Order::written`] for a record of `fields`, in storage order, that holds its names in
+    /// the array `names`
+    pub(crate) fn written_sharing(
+        slots: Slots,
+        fields: &[(Atom, Value)],
+        names: &SharedNames,
+    ) -> Self {
+        // sorting the names alone puts each at its storage position, beside the value built there
+        let apart = (slots.as_slice().iter().enumerate())
+            .filter(|&(at, &built)| fields[at].1 != fields[built].1)
+            .map(|(at, _)| at)
+            .collect();
+        Order::Written(Written {
+            slots,
+            flag: Rc::new(NormFlag(Cell::new(false))),
+            names: Names::Static(NameShare {
+                array: Rc::clone(&names.0),
+                apart,
+            }),
+        })
+    }
+
     /// A list TLC built in sorted order and has normalized, which keeps the evidence that a
     /// comparison checked its order
     pub(crate) fn written_normalized(len: usize) -> Self {
@@ -248,8 +313,51 @@ impl Order {
     /// The slots TLC visits the entries in now, None where it visits them in storage order
     pub fn visiting(&self) -> Option<&[usize]> {
         match self {
-            Order::Written(w) if !w.normalized() => Some(w.slots.as_slice()),
+            Order::Written(w) if !w.normalized() && w.sorted_under().is_none() => {
+                Some(w.slots.as_slice())
+            }
             Order::Written(_) | Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => None,
+        }
+    }
+
+    /// [`Order::copied`] for a list whose entry at storage position `slot` was given a new value
+    pub(crate) fn copied_replacing(&self, slot: usize) -> Self {
+        let mut copy = self.copied();
+        if let Order::Written(Written {
+            names: Names::Static(share),
+            ..
+        }) = &mut copy
+        {
+            // TLC puts the value beside the name, so that field reads as it should
+            share.apart = (share.apart.iter().copied())
+                .filter(|&s| s != slot)
+                .collect();
+        }
+        copy
+    }
+
+    /// Whether TLC has yet to normalize a list whose names other records hold as well, so what
+    /// it reads rests on what this machine does to them
+    pub fn shares_names(&self) -> bool {
+        match self {
+            Order::Written(w) => match w.names {
+                Names::Static(_) => !w.normalized(),
+                // refused where anything sorts it, so it reads alike in every machine
+                Names::Own | Names::Shared => false,
+            },
+            Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => false,
+        }
+    }
+
+    /// Notes a read of the field at storage position `slot`, or of every field where none is
+    /// given, which [`SharedNames::check`] refuses where the value is not the field's own
+    #[inline]
+    pub(crate) fn read_fields(&self, slot: Option<usize>) {
+        if let Order::Written(w) = self
+            && let Some(share) = w.sorted_under()
+            && slot.map_or(!share.apart.is_empty(), |s| share.apart.contains(&s))
+        {
+            share.array.misread.set(true);
         }
     }
 
@@ -442,6 +550,13 @@ impl<'a> Normalizer<'a> {
         }
     }
 
+    fn set(self, flag: &Rc<NormFlag>) {
+        flag.0.set(true);
+        if let Some(log) = self.log {
+            log.record(flag);
+        }
+    }
+
     /// Normalizes `order` in place
     pub(crate) fn normalize(self, order: &Order) -> R<()> {
         match order {
@@ -451,20 +566,23 @@ impl<'a> Normalizer<'a> {
                         "function or record normalization depends on evaluation order",
                     ));
                 }
-                let alone = match &w.names {
-                    Names::Own => true,
-                    Names::Shared => false,
-                    Names::Static(names) => names.sort_for(&w.flag),
-                };
-                if !alone {
-                    return Err(Fault::unsupported(
-                        "sorting the fields of a record that CSVRead or an IOUtils operator built out of TLC's order of their names, which TLC's Java does by reordering the array of names it shares with other records",
-                    ));
+                match &w.names {
+                    Names::Own => {}
+                    Names::Shared => {
+                        return Err(Fault::unsupported(
+                            "sorting the fields of a record that CSVRead built out of TLC's order of their names, which TLC's Java does by reordering the array of names it shares with other records",
+                        ));
+                    }
+                    Names::Static(share) if !share.array.sorted.0.get() => {
+                        self.set(&share.array.sorted);
+                    }
+                    Names::Static(share) if !share.apart.is_empty() => {
+                        share.array.misread.set(true);
+                        return Err(Fault::unsupported(MISREAD));
+                    }
+                    Names::Static(_) => {}
                 }
-                w.flag.0.set(true);
-                if let Some(log) = self.log {
-                    log.record(&w.flag);
-                }
+                self.set(&w.flag);
                 Ok(())
             }
             Order::Written(_) | Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => Ok(()),
@@ -479,8 +597,23 @@ impl<T> Items<T> {
     }
 
     /// Iterates in TLC's current order without normalizing the shared entries
-    pub fn snapshot_iter(&self) -> impl ExactSizeIterator<Item = &T> {
+    pub fn snapshot_iter(&self) -> impl ExactSizeIterator<Item = &T>
+    where
+        T: Part,
+    {
         self.snapshot_slots().map(move |i| &self[i])
+    }
+
+    /// The entries where the interpreter keeps them, for a walk no answer of TLC's depends on.
+    /// Reading them as TLC does goes through the list itself
+    pub fn stored(&self) -> &[T] {
+        &self.0
+    }
+
+    /// The entry at storage position `slot`, where TLC reads no other
+    pub fn field(&self, slot: usize) -> &T {
+        self.order().read_fields(Some(slot));
+        &self.0[slot]
     }
 
     /// The storage positions of the entries in TLC's current order
@@ -742,11 +875,11 @@ impl StampWalk {
             Order::Written(w) if w.normalized() => return,
             Order::Written(w) => {
                 self.pending = self.pending.saturating_add(1);
-                let tag = match w.names {
-                    Names::Own => 1u8,
-                    Names::Shared | Names::Static(_) => 2,
-                };
-                (tag, Some(&w.slots))
+                match (w.sorted_under(), &w.names) {
+                    (Some(_), _) => (2u8, None),
+                    (None, Names::Own) => (1, Some(&w.slots)),
+                    (None, Names::Shared | Names::Static(_)) => (5, Some(&w.slots)),
+                }
             }
             Order::Unbuilt => (3, None),
             Order::Unsortable(_) => (4, None),
@@ -775,7 +908,7 @@ impl StampWalk {
             }
             Value::Rec(fs, _) => {
                 self.order(fs.order());
-                fs.iter().for_each(|(_, x)| self.value(x));
+                fs.stored().iter().for_each(|(_, x)| self.value(x));
             }
             Value::Fun(kv, _) => {
                 self.order(kv.order());
@@ -1047,11 +1180,12 @@ const ERR_SOURCED: u8 = 2;
 const ERR_UNDEFINED: u8 = 3;
 const ERR_MODULE: u8 = 4;
 const ERR_DIVISION_BY_ZERO: u8 = 5;
-const ERR_POWER: u8 = 6;
+const ERR_ZERO_POWER: u8 = 6;
 const ERR_MODULO: u8 = 7;
 const ERR_OVERFLOW: u8 = 8;
 const ERR_ASSERT: u8 = 9;
 const ERR_EMPTY_SEQUENCE: u8 = 10;
+const ERR_NEGATIVE_EXPONENT: u8 = 11;
 
 /// Appends the wire form of `order`, which [`decode_order`] reads back as the same order: a
 /// written list keeps whether TLC has normalized it, though not which other holders share
@@ -1130,7 +1264,8 @@ pub fn encode_tlc_error(err: &TlcError, out: &mut Vec<u8>) {
         TlcError::Arithmetic(op, m) => (
             match op {
                 ArithmeticFault::DivisionByZero => ERR_DIVISION_BY_ZERO,
-                ArithmeticFault::InvalidPower => ERR_POWER,
+                ArithmeticFault::NegativeExponent => ERR_NEGATIVE_EXPONENT,
+                ArithmeticFault::ZeroPower => ERR_ZERO_POWER,
                 ArithmeticFault::InvalidModulo => ERR_MODULO,
             },
             m,
@@ -1158,7 +1293,8 @@ pub fn decode_tlc_error(input: &mut &[u8]) -> R<TlcError> {
         ERR_UNDEFINED => TlcError::Undefined(msg),
         ERR_MODULE => TlcError::Module(msg),
         ERR_DIVISION_BY_ZERO => TlcError::Arithmetic(ArithmeticFault::DivisionByZero, msg),
-        ERR_POWER => TlcError::Arithmetic(ArithmeticFault::InvalidPower, msg),
+        ERR_NEGATIVE_EXPONENT => TlcError::Arithmetic(ArithmeticFault::NegativeExponent, msg),
+        ERR_ZERO_POWER => TlcError::Arithmetic(ArithmeticFault::ZeroPower, msg),
         ERR_MODULO => TlcError::Arithmetic(ArithmeticFault::InvalidModulo, msg),
         ERR_EMPTY_SEQUENCE => TlcError::EmptySequence(msg),
         ERR_OVERFLOW => TlcError::Overflow(msg),
@@ -1220,6 +1356,71 @@ mod tests {
             crate::formats::to_json(&value, b).unwrap(),
             r#"{"z":1,"a":2}"#
         );
+    }
+
+    /// Java sorts the one array of names under every record that holds it. The record it was
+    /// sorted for reads as it should, and another one only where two fields hold one value
+    #[test]
+    fn a_shared_array_of_names_is_sorted_for_its_first_record() {
+        let journal = OrderLog::default();
+        let b = Budget::TLC32_TEST.with_order_log(&journal);
+        let atoms = Interner::default();
+        let (a, k, z) = (atoms.atom("a"), atoms.atom("k"), atoms.atom("z"));
+        // the names as built, whose sorted order gives `a` the value of `k`, `k` that of `z`
+        // and `z` that of `a`
+        let record = |names: &SharedNames, built: [i64; 3]| {
+            let fields = [&k, &z, &a].into_iter().cloned();
+            let fields = fields.zip(built.map(Value::Int)).collect();
+            Value::sharing_record(fields, names, b).unwrap()
+        };
+        let json = |v: &Value| crate::formats::to_json(v, b).unwrap();
+        let field = |v: &Value, name: &Atom| v.select(&Value::Str(name.clone()), b).unwrap();
+
+        let names = SharedNames::default();
+        let (one, other) = (record(&names, [1, 2, 3]), record(&names, [7, 7, 9]));
+        assert!(one.order().unwrap().shares_names());
+        journal.isolated(|| {
+            one.deep_normalize(b).unwrap();
+            assert!(names.sorted());
+        });
+        // the log puts the array back with the record
+        assert!(!names.sorted());
+        assert_eq!(json(&one), r#"{"k":1,"z":2,"a":3}"#);
+        assert_eq!(json(&other), r#"{"k":7,"z":7,"a":9}"#);
+
+        one.deep_normalize(b).unwrap();
+        assert!(names.sorted());
+        assert!(!one.order().unwrap().shares_names());
+        assert_eq!(json(&one), r#"{"a":3,"k":1,"z":2}"#);
+
+        // `k` stands beside the value of `z`, which is its own too
+        assert!(other.order().unwrap().shares_names());
+        assert_eq!(other.domain(b).unwrap(), one.domain(b).unwrap());
+        assert_eq!(field(&other, &k), Value::Int(7));
+        names.check().unwrap();
+        // a new value stands beside its name in a copy, and the other names stay as they were
+        let Value::Rec(fields, form) = &other else {
+            panic!("a record")
+        };
+        let entries = b.vec_of(fields.stored()).unwrap();
+        let changed = Value::Rec(fields.updated_at(0, entries, b).unwrap(), *form);
+        assert_eq!(field(&changed, &a), Value::Int(9));
+        names.check().unwrap();
+        names.rehearse(|| {
+            field(&changed, &z);
+            names.check().unwrap_err();
+        });
+        names.check().unwrap();
+        assert!(other.deep_normalize(b).unwrap_err().is_refusal());
+        names.check().unwrap_err();
+
+        // one made later, whose three values are one, reads as it should throughout
+        let names = SharedNames::default();
+        record(&names, [1, 2, 3]).deep_normalize(b).unwrap();
+        let same = record(&names, [5, 5, 5]);
+        assert_eq!(json(&same), r#"{"a":5,"k":5,"z":5}"#);
+        same.deep_normalize(b).unwrap();
+        names.check().unwrap();
     }
 
     // the lazy variant a case wraps its record in, drawn from an exhaustive match so a new
@@ -1353,7 +1554,8 @@ mod tests {
         Normalizer::permanent().normalize(&normalized).unwrap();
         let arithmetic = [
             ArithmeticFault::DivisionByZero,
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::NegativeExponent,
+            ArithmeticFault::ZeroPower,
             ArithmeticFault::InvalidModulo,
         ];
         let mut orders = vec![

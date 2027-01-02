@@ -68,6 +68,7 @@ pub(crate) fn check(r: Request) -> ExitCode {
 
 pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> ExitCode {
     tier0::one_heap_under_an_address_limit();
+    output.show_settings();
     // held for the whole check, so an upgrade waits for it and one that finished first stops it
     // before it reads or writes the cache or runs compiled code
     let pinned = match crate::install::Pinned::acquire() {
@@ -206,7 +207,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 if let Err(barred) = plan.interpreter() {
                     r.race_policy.admits(tier0::Alone::Compiled(barred))?;
                 }
-                let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
+                if plan.graph_budget().is_some() {
+                    r.race_policy.admits(tier0::Alone::GraphBudget)?;
+                }
+                output.graph_budget = plan.graph_budget();
+                let mut race = race.beside(ready.source_deps(), plan.probe_answers());
                 output.report_progress(&ready);
                 let depth = plan.options.depth;
                 output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));

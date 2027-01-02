@@ -71,15 +71,6 @@ impl Dumps {
         self.command.retain(|c| c.trace_dump().is_none());
     }
 
-    /// The option a search that prints its own traces does not take
-    pub fn trace_flag(&self) -> Option<&'static str> {
-        match self.traces().next().map(|t| &t.format) {
-            Some(TraceFormat::Json) => Some("--dump-trace-json"),
-            Some(TraceFormat::Tla { .. }) => Some("--dump-trace-tla"),
-            None => self.diff_trace.then_some("--diff-trace"),
-        }
-    }
-
     /// The files these write, each with the option of `command` that names it
     pub fn outputs(&self, command: Command) -> Vec<(String, OutputPath)> {
         let trace = |t: &TraceDump| {

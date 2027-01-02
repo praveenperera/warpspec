@@ -113,9 +113,9 @@ pub(crate) fn conclude<T>(
         .iter()
         .filter_map(|(k, v)| match k {
             crate::eval::Register::Index(id) => {
-                let mut s = String::new();
-                v.write_tla(&mut s);
-                Some((*id, s))
+                // TLC reads no register here, so this may not count as the spec's read of one
+                let text = prog.exec_names.rehearse(|| v.to_string());
+                Some((*id, text))
             }
             crate::eval::Register::Named(_) => None,
         })

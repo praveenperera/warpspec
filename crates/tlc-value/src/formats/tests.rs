@@ -411,3 +411,109 @@ fn svg_points_follow_java_int_arithmetic() {
         "NodeOfRingNetwork of 1099511627776, past TLC's integers"
     );
 }
+/// Each template beside the exception Java 21 throws formatting `ab` and `1` with it
+#[test]
+fn a_rejected_format_throws_javas_exception() {
+    let params = ["ab".to_string(), "1".to_string()];
+    for (template, class, message) in [
+        (
+            "%d",
+            "IllegalFormatConversionException",
+            "d != java.lang.String",
+        ),
+        (
+            "%0s",
+            "FormatFlagsConversionMismatchException",
+            "Conversion = s, Flags = 0",
+        ),
+        (
+            "%#s",
+            "FormatFlagsConversionMismatchException",
+            "Conversion = s, Flags = #",
+        ),
+        (
+            "% S",
+            "FormatFlagsConversionMismatchException",
+            "Conversion = s, Flags =  ",
+        ),
+        ("%y", "UnknownFormatConversionException", "Conversion = 'y'"),
+        ("%-s", "MissingFormatWidthException", "%-s"),
+        ("%2$-%", "MissingFormatWidthException", "%-%"),
+        (
+            "%0$s",
+            "IllegalFormatArgumentIndexException",
+            "Illegal format argument index = 0",
+        ),
+        (
+            "%99999999999$s",
+            "IllegalFormatArgumentIndexException",
+            "Format argument index: (not representable as int)",
+        ),
+        (
+            "%99999999999s",
+            "IllegalFormatWidthException",
+            "-2147483648",
+        ),
+        (
+            "%.99999999999s",
+            "IllegalFormatPrecisionException",
+            "-2147483648",
+        ),
+        ("%-n", "IllegalFormatFlagsException", "Flags = '-'"),
+        ("%#%", "IllegalFormatFlagsException", "Flags = '#'"),
+        (
+            "%tY",
+            "IllegalFormatConversionException",
+            "Y != java.lang.String",
+        ),
+        (
+            "%Tx",
+            "UnknownFormatConversionException",
+            "Conversion = 'tx'",
+        ),
+        (
+            "%<s",
+            "MissingFormatArgumentException",
+            "Format specifier '%<s'",
+        ),
+        (
+            "%<Tb",
+            "MissingFormatArgumentException",
+            "Format specifier '%<TB'",
+        ),
+        (
+            "%3$s",
+            "MissingFormatArgumentException",
+            "Format specifier '%3$s'",
+        ),
+        (
+            "%1$<s",
+            "MissingFormatArgumentException",
+            "Format specifier '%<s'",
+        ),
+        ("%  s", "DuplicateFormatFlagsException", "Flags = ' '"),
+        ("%5n", "IllegalFormatWidthException", "5"),
+        ("%.2%", "IllegalFormatPrecisionException", "2"),
+        // a template is read whole before it is formatted
+        (
+            "%3$s%y",
+            "UnknownFormatConversionException",
+            "Conversion = 'y'",
+        ),
+        ("%", "UnknownFormatConversionException", "Conversion = '%'"),
+    ] {
+        let Err(FormatFailure::Thrown(e)) = format_strings(template, &params) else {
+            panic!("{template} gave a text");
+        };
+        assert_eq!(
+            (e.class, e.message.as_str()),
+            (format!("java.util.{class}").as_str(), message),
+            "{template}"
+        );
+    }
+    // a width Java pads to is no exception
+    assert!(matches!(
+        format_strings("%2000000s", &params),
+        Err(FormatFailure::Unwritten(_))
+    ));
+}

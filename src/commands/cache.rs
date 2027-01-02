@@ -6,7 +6,10 @@ use crate::cache::{
     eviction::{self, Area, Entry, Limit, Removal, Scan, Trimmed},
     lease::{ExclusiveLayout, LAYOUT},
 };
-use crate::request::{CacheLimit, env_cache_limit, parse_bytes as bytes};
+use crate::request::{
+    CacheLimit, parse_bytes as bytes,
+    settings::{Setting, read_cache_limit},
+};
 use clap::{Args, Subcommand};
 use color_eyre::eyre::{Result, bail, eyre};
 use report::Cleanup;
@@ -111,8 +114,8 @@ fn prune_limit(age: Option<Duration>, size: Option<u64>) -> Result<Limit> {
     if let Some(bytes) = size {
         return Ok(Limit::Bytes(bytes));
     }
-    let limit = env_cache_limit(&|k| std::env::var_os(k), "WARPSPEC_CACHE_MAX")
-        .map_err(|e| eyre!(e))?
+    let limit = read_cache_limit(Setting::CacheMax, &|k| std::env::var_os(k))
+        .map_err(|e| eyre!(e.to_string()))?
         .unwrap_or(cache::DEFAULT_LIMIT);
     match limit {
         CacheLimit::Unlimited => {

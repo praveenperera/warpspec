@@ -962,21 +962,22 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
     assert_eq!(printed.unwrap(), "[a |-> 2, b |-> 1]");
     assert_eq!(shared.to_tla_string(B).unwrap(), "[b |-> 1, a |-> 2]");
     assert!(warpspec_tlc_value::fingerprinted(&shared).is_err());
-    // a record alone on a static array sorts it with its own values, and then no other can be
-    // built on it
-    let names = std::rc::Rc::default();
-    let built = || Value::static_names_record(fields([&b, &a]), &names, B);
+    // the first record normalized on a static array sorts it with its own values, which leaves
+    // the names of every other one, built before or later, beside the wrong values
+    let names = warpspec_tlc_value::order::SharedNames::default();
+    let built = || Value::sharing_record(fields([&b, &a]), &names, B);
     let (first, last) = (built().unwrap(), built().unwrap());
-    assert!(last.normalize_order_in(B).is_err());
-    drop(first);
     assert_eq!(last.to_tla_string(B).unwrap(), "[b |-> 1, a |-> 2]");
     last.normalize_order_in(B).unwrap();
     assert_eq!(last.to_tla_string(B).unwrap(), "[a |-> 2, b |-> 1]");
-    drop(last);
-    assert!(matches!(
-        built(),
-        Err(Fault::Unsupported(m)) if m.contains("shares with other records")
-    ));
+    names.check().unwrap();
+    for other in [first, built().unwrap()] {
+        assert!(matches!(
+            other.normalize_order_in(B),
+            Err(Fault::Unsupported(m)) if m.contains("sorted the names away")
+        ));
+    }
+    names.check().unwrap_err();
     let sorted = Value::shared_names_record(fields([&a, &b]), B).unwrap();
     let own = Value::insertion_record(fields([&b, &a]), B).unwrap();
     for record in [sorted, own] {

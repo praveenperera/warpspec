@@ -114,7 +114,7 @@ impl<'k, F: Fn(usize) -> Cow<'k, Value>> Keys for Search<'_, F> {
     }
 }
 
-impl<T: Clone> Items<(Value, T)> {
+impl Items<(Value, Value)> {
     /// How TLC's `select` visits this graph
     pub fn lookup_strategy(&self) -> LookupStrategy {
         LookupStrategy::of(self.len(), self.domain_order())
@@ -365,10 +365,10 @@ impl Value {
             },
             Self::Rec(fs, _) => match (arg, listed) {
                 // names meet a string without error in any order
-                (Value::Str(a), _) => Ok(fs.binary_search_by(|(f, _)| f.cmp(a)).ok()),
+                (Value::Str(a), _) => Ok(fs.stored().binary_search_by(|(f, _)| f.cmp(a)).ok()),
                 (_, Some(order)) => Search {
                     snapshot: fs.order().visiting(),
-                    key: |i: usize| Cow::Owned(Value::Str(fs[i].0.clone())),
+                    key: |i: usize| Cow::Owned(Value::Str(fs.stored()[i].0.clone())),
                     arg,
                     budget: b,
                 }
@@ -495,7 +495,7 @@ impl Value {
             Self::Rec(fs, form) => {
                 form.hash(state);
                 fs.len().hash(state);
-                for (name, x) in fs.snapshot_iter() {
+                for (name, x) in fs.stored() {
                     name.hash(state);
                     x.hash_runtime_identity(state);
                 }

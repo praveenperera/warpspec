@@ -8,6 +8,7 @@ use std::sync::Arc;
 use warpspec_sema::hir::{ConstId, Expr, ExprId, ExprKind, Literal, Name, OpId};
 use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
 use warpspec_sema::projection::ViewProjection;
+use warpspec_tlc_value::order::SharedNames;
 
 use super::options::AfterAssigned;
 use super::possible::{PossibleChecks, ProgramCheck};
@@ -128,6 +129,8 @@ pub struct Program {
     pub(crate) source_deps: Arc<SourceDeps>,
     pub(super) frozen: Arc<FrozenProgram>,
     pub(crate) interner: Interner,
+    /// The field names of every result record IOUtils gives, which its class holds in one array
+    pub(crate) exec_names: SharedNames,
     /// The atom of each string the program states, by [`Name`], in this program's interner
     pub(super) atoms: Vec<Atom>,
     /// What the machine keeps of each operator between evaluations, by its id's index
@@ -164,10 +167,19 @@ impl Program {
             source_deps: Arc::default(),
             frozen,
             interner,
+            exec_names: SharedNames::default(),
             atoms,
             caches,
             consts,
         })
+    }
+
+    /// Refuses once an evaluation read what TLC's Java decides by accident: the order of names
+    /// whose relative order is not known, or a value under a name the Java sorted away from it
+    #[inline]
+    pub(crate) fn check_order(&self) -> Result<(), String> {
+        self.interner.check_order()?;
+        self.exec_names.check().map_err(String::from)
     }
 
     /// What this program shares with every machine of the run

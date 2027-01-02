@@ -32,11 +32,27 @@ impl<T: fmt::Debug> fmt::Debug for Items<T> {
 }
 
 impl<T> Items<T> {
+    /// How many entries there are, which no order changes
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether there are none
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Copy entries with an unchanged domain, in the order these are held in with a
     /// normalization state of their own (see [`Order::copied`])
     pub fn updated<U>(&self, entries: Vec<U>, b: Budget<'_>) -> R<Items<U>> {
         assert_eq!(self.len(), entries.len());
         b.entries(entries, self.order().copied())
+    }
+
+    /// [`Self::updated`] where only the entry at storage position `slot` has a new value
+    pub fn updated_at(&self, slot: usize, entries: Vec<T>, b: Budget<'_>) -> R<Self> {
+        assert_eq!(self.len(), entries.len());
+        b.entries(entries, self.order().copied_replacing(slot))
     }
 
     /// No entries
@@ -94,14 +110,14 @@ impl<T> Clone for Items<T> {
     }
 }
 
-impl<T: PartialEq> PartialEq for Items<T> {
+impl<T: Part + PartialEq> PartialEq for Items<T> {
     fn eq(&self, other: &Self) -> bool {
         Items::ptr_eq(self, other) || (self.may_equal(other) && self[..] == other[..])
     }
 }
 
-impl<T: Eq> Eq for Items<T> {}
-impl<'a, T> IntoIterator for &'a Items<T> {
+impl<T: Part + Eq> Eq for Items<T> {}
+impl<'a, T: Part> IntoIterator for &'a Items<T> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
@@ -109,28 +125,29 @@ impl<'a, T> IntoIterator for &'a Items<T> {
     }
 }
 
-impl<T: Ord> PartialOrd for Items<T> {
+impl<T: Part + Ord> PartialOrd for Items<T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<T: Ord> Ord for Items<T> {
+impl<T: Part + Ord> Ord for Items<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         self[..].cmp(&other[..])
     }
 }
 
-impl<T: Hash> Hash for Items<T> {
+impl<T: Part + Hash> Hash for Items<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self[..].hash(state);
     }
 }
 
-impl<T> std::ops::Deref for Items<T> {
+impl<T: Part> std::ops::Deref for Items<T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
+        T::read(self.order());
         &self.0
     }
 }

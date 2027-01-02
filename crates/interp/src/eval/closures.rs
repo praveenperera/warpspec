@@ -347,7 +347,7 @@ impl Reachable<'_> {
     /// Whether `xs` holds entries not walked yet. Empty entries are shared by every empty
     /// value and hold nothing to walk
     fn first_items<T>(&mut self, xs: &Items<T>) -> R<bool> {
-        Ok(!xs.is_empty() && self.first_visit(xs.as_ptr())?)
+        Ok(!xs.is_empty() && self.first_visit(xs.stored().as_ptr())?)
     }
 
     fn value(&mut self, v: &Value) -> R<()> {
@@ -367,7 +367,7 @@ impl Reachable<'_> {
             }
             Value::Rec(fs, _) => {
                 if self.first_items(fs)? {
-                    self.values(fs.iter().map(|(_, v)| v))?;
+                    self.values(fs.stored().iter().map(|(_, v)| v))?;
                 }
                 Ok(())
             }

@@ -8,7 +8,7 @@ mod gpu;
 use super::cache::{Root, Status, human_bytes, print_json};
 use crate::{
     cache::{self, eviction, health},
-    request::env_cache_limit,
+    request::settings::{Setting, read_cache_limit},
     runner::runtime::Tree,
 };
 use gpu::Gpu;
@@ -284,8 +284,9 @@ fn tool_version(tool: &str) -> Option<String> {
 impl CacheCheck {
     fn of(dir: Option<PathBuf>, hints: &mut Vec<String>) -> Self {
         let mut errors = vec![];
-        for key in ["WARPSPEC_CACHE_MAX", "WARPSPEC_CODE_CACHE_MAX"] {
-            if let Err(e) = env_cache_limit(&|k| std::env::var_os(k), key) {
+        for setting in [Setting::CacheMax, Setting::CodeCacheMax] {
+            if let Err(e) = read_cache_limit(setting, &|k| std::env::var_os(k)) {
+                let key = setting.name();
                 hints.push(format!(
                     "set {key} to a byte count (such as 128M, 2G, 0) or `unlimited`, or unset it"
                 ));

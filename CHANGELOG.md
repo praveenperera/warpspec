@@ -6,14 +6,17 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 
 ### Upgrading from 0.4.0
 
-- `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts.
+- `--unsafe-symmetry-liveness` is gone and is a usage error. Temporal checks under `SYMMETRY` always use the full state graph and keep the reduced safety counts, so drop the option. `warpspec tlc` checks them this way too, as it did with `--sound-symmetry-liveness`, which it still accepts.
 - A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone. `warpspec tlc -lncheck off`, which searches for no cycle, still answers, unless the merged states disagree on a safety part such as `~<>P`.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
 - Checkpoints saved by earlier versions are refused. Start those checks again.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` labels each state with the value of the `ALIAS`, as TLC does. It wrote the variables. The `ALIAS` is evaluated for each state, so its prints and register writes count. A forced `jit` or `rustc` stops with exit 1 if the `ALIAS` reads more than the state and its level.
-- `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
+- `WARPSPEC_ISOLATE_RUNNER` has no effect any more, and a check that finds it set says so in a note. Every compiled CPU search runs inside `warpspec`, so unset the variable.
+- The separate program `warpspec-gen` is gone. Run `warpspec gen Spec.tla Spec.cfg Out.rs` instead, which takes the same paths and its options `--int-bits`, `--tlc-ints`, `--seq-words`, `--seq-cap-room`, `--set-cap`, `--lib`, `--skip-liveness`, `--max-code-mb`, `--max-temps`, `--emit-lir`, `--emit-msl` and `--emit-cuda`. Use `warpspec check --gpu-report` for `--gpu-eligibility`. The options that `warpspec check` alone passed to it, such as `--meta-out` and `--explain-error`, are gone with it.
+- The C interface of the `warpspec-intern` crate is gone. Call the Rust methods of `InternArena` instead, which each C function wrapped.
+- The public Rust interfaces of `warpspec-abi`, `warpspec-cachefile`, `warpspec-cranelift`, `warpspec-gen`, `warpspec-gpu`, `warpspec-interp`, `warpspec-lir`, `warpspec-ptx`, `warpspec-sema`, `warpspec-syntax`, `warpspec-tableau` and `warpspec-value` changed without replacements for the old names. A program built on them can run `warpspec check --json` or `warpspec gen`, or pin `=0.4.0`.
 
 ### Compiler and backends
 
@@ -45,6 +48,9 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - An `EXCEPT` at an untyped model value leaves a function built on listed keys, such as `[i \in {1, 2} |-> 0]`, unchanged.
 - `S \subseteq T` walks an enumerated `S` in TLC's sorted order where `T` may fail on a member.
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
+- A whole `IOExec`, `IOEnvExec`, `Serialize` or `Deserialize` result prints, compares and goes into sets with its fields in TLC's order. The check stops only where the spec reads a field of a second such result that TLC reads wrongly, after it sorted the first.
+- `TLCEval` of a record prints it in TLC's order of the fields from then on, also where the argument reads a bound name.
+- `Print` and `PrintT` of a set leave the records and functions in it in TLC's order, so a later `ToString` or `ToJson` of one of them gives TLC's text.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
 - `SYMMETRY` with a `VIEW` that leaves out a stored function is refused where the answer depends on the order TLC compares variables in.
 
@@ -65,13 +71,17 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - In a step, `x' \subseteq S` with `x'` already assigned fails as TLC's membership test in `SUBSET S` does.
 - A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state. An entry that reads the state is an evaluation error (exit 75).
 - A `PROPERTY` that folds to `FALSE`, such as `IF FALSE THEN <>FALSE ELSE FALSE`, is violated on the first state with exit 12. One that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct.
+- `--cpu-backend interp` answers an invariant that is no Boolean on a successor the `CONSTRAINT` leaves out with TLC's error and exit 75. It stopped with exit 1 before.
 - Temporal properties with deeply nested `~>` and `[]<>` start without a long expansion before `Init`.
 - `--dfid` starts each depth with fresh worker registers, and when TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error. An error on an initial state that TLC's second pass over `Init` misses stops the check with exit 1, where TLC exits 0.
 - With `--continue`, checks report invariant violations in discovery order and stop at the first deadlock or error in TLC's order.
-- `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends.
+- `--continue` and `warpspec tlc -continue` accept an `ALIAS`, `POSTCONDITION` or `-postCondition`. Every trace shows the `ALIAS` rows, and postconditions run where the search ends. An `ALIAS` that reads `TLCGet("generated")` or `TLCGet("queue")` gets TLC's counts at each violation.
+- An `ALIAS` whose `_format` Java rejects no longer hides which state it fails on. `warpspec tlc` prints the states before it and TLC's exception, and `warpspec check` gives Java's exception in `alias.error`. The exit code stays the violation's. `%b`, `%h`, `%c`, `%n`, `%%` and widths up to 1,048,576 print as in Java.
 - After `--simulate` or `--generate`, a `POSTCONDITION` runs however the behaviors ended, also after an evaluation error, and `CounterExample` holds the failing behavior. A `POSTCONDITION` that does not resolve exits 151.
 - `CounterExample` in a `POSTCONDITION` includes each action's name and location, the step that closes a lasso, and `console |-> FALSE` after an evaluation error. An action that no definition names is `UnnamedAction`, and a simulated lasso holds the values its `ALIAS` showed.
 - A helper module's `LOCAL` definition named like a standard operator, such as `LOCAL Len(s) == 0`, stays in its module.
+- `-dumpTrace` works with `-continue`, and writes the files where a deadlock ends the search. `-difftrace` diffs the trace of every violation there.
+- A simulation whose initial state holds a set TLC cannot sort, such as `{1, "a"}`, exits 255 with TLC's error before the first behavior, also where nothing reads the set.
 - `-maxSetSize` counts the repeats TLC lists while it walks a nested lazy set, as well as its members. `UNION {(SUBSET {1, 2}) \cup (SUBSET {1, 2}), {{5}, {6}, {7}}}` has 7 members but lists 11 entries, so a check with `-maxSetSize 10` exits 75, as in TLC. A product, set of records or set of functions over such a set counts every combination of its repeats.
 - PlusCal macros can return inside a procedure, also when a procedure is named `null`. A bound name that shadows a recursive function is no longer read as a call to it.
 
@@ -82,6 +92,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `check --json` gives `tier0.fallback_kind` when the interpreter answers in place of the compiled pipeline: `declined`, `unsupported`, `unsettled`, `encoding` or `limit`. An `encoding` fallback can also name its trap in `tier0.fallback_trap`.
 - JSON reports include `error.reason` to identify why a check stopped, and `invariants_before_stop` for violations a `--continue` check found before it stopped. `threads` gives how many threads the interpreter searched on. A stopped report never presents a partial search as a result.
 - Internal failures stop with `error.reason: "fault"` and exit 1 without a retry. Cyclic subscript overrides and invalid action casts stop as unsupported instead of reporting JVM crashes.
+- A check names an environment setting it cannot read, such as `WARPSPEC_TIER0=maybe` or `WARPSPEC_CACHE_MAX=5Q`, in a note and runs with the default. It used to ignore most of them without a word.
+- A temporal check that only the interpreter can run says in a note that `WARPSPEC_LIVE_SPILL_RAM` or `--spill` had no effect, since the interpreter keeps the state graph in memory.
 - A check that needs rustc on a machine without `cargo` stops with `error.kind: "build"` and says how to run without it.
 - `warpspec tlc -tool` gives configuration errors TLC's message codes, such as 2229 for an undefined name, and reports the worker's level separately from graph depth. An unwitnessed `_POSSIBLE` predicate has TLC's message and its code 2780.
 - `warpspec tlc -userFile` clears the log before the model first writes to it or starts a process at startup, even if the check is later refused.

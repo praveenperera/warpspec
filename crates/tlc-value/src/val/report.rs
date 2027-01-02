@@ -108,7 +108,7 @@ fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
         Value::LazyFun(_) => matches!(query, LazyQuery::Opaque),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| contains(x)),
+        Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| contains(x)),
         Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
         Value::Lazy(l) => match &**l {
             Lazy::Union(_) if matches!(query, LazyQuery::UnlistedUnion) && is_unlisted(l) => true,
@@ -230,7 +230,7 @@ pub fn tlc_prints(v: &Value, budget: Budget<'_>) -> bool {
             .and_then(|eval| eval.fun_domain(*id))
             .is_ok_and(|domain| tlc_prints(&domain, budget)),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(|x| tlc_prints(x, budget)),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| tlc_prints(x, budget)),
+        Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| tlc_prints(x, budget)),
         Value::Fun(kv, _) => kv.iter().all(|(k, x)| all(&[k, x])),
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
@@ -285,7 +285,7 @@ pub fn holds_unsorted(v: &Value) -> bool {
             false
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unsorted),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds_unsorted(x)),
+        Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| holds_unsorted(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| holds_unsorted(k) || holds_unsorted(x)),
@@ -322,7 +322,7 @@ fn listing_failure<'a, T>(v: &'a Value, check: &impl Fn(&'a LazySet) -> Option<T
             None
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(visit),
-        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| visit(x)),
+        Value::Rec(fs, _) => fs.stored().iter().find_map(|(_, x)| visit(x)),
         Value::Fun(kv, _) => kv.iter().find_map(|(k, x)| visit(k).or_else(|| visit(x))),
         Value::Lazy(l) if l.is_model_union() => None,
         Value::Lazy(l) => match &**l {

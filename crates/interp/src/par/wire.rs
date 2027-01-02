@@ -185,7 +185,9 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
             buf.push(TAG_REC);
             buf.push(form_to_u8(*form));
             write_compound(buf, fs);
-            for (k, x) in fs.iter() {
+            // the machine that decodes the record holds no other one that shares its names
+            *fresh |= fs.order().shares_names();
+            for (k, x) in fs.stored() {
                 write_atom(buf, k, base_ranked, fresh);
                 encode_value(buf, x, base_ranked, fresh);
             }
@@ -1235,7 +1237,7 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             false
         }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_filter),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| value_holds_filter(x)),
+        Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| value_holds_filter(x)),
         Value::Fun(kv, _) => kv
             .iter()
             .any(|(k, x)| value_holds_filter(k) || value_holds_filter(x)),
@@ -1597,7 +1599,8 @@ mod tests {
         for op in [
             ArithmeticFault::DivisionByZero,
             ArithmeticFault::InvalidModulo,
-            ArithmeticFault::InvalidPower,
+            ArithmeticFault::NegativeExponent,
+            ArithmeticFault::ZeroPower,
         ] {
             let err = TlcError::Arithmetic(op, "failure".into());
             let value = Value::Lazy(LazySet::new(Lazy::FailedFilter(
