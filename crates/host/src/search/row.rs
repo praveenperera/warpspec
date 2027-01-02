@@ -8,7 +8,7 @@ use warpspec_abi::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, de
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
-    Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Visit,
+    Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Unchecked, Visit,
 };
 use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classify_site};
 
@@ -449,11 +449,14 @@ struct ActionVector<St> {
     action: u32,
     size: u64,
     built: Vec<Built<St>>,
+    /// A check raised on one of them, which ends the walk of its slot before the successors TLC
+    /// generates after it
+    cut: bool,
 }
 
 impl<St> Default for ActionVector<St> {
     fn default() -> Self {
-        Self { action: 0, size: 0, built: Vec::new() }
+        Self { action: 0, size: 0, built: Vec::new(), cut: false }
     }
 }
 
@@ -585,10 +588,14 @@ impl<P: Spec> Expansion<'_, P> {
             // a check raised or found a variable unassigned, which TLC reaches unless Next raises
             // on a later successor
             BuildOutcome::Failed { fault, site } if classify_site(site) == SiteRef::Incomplete
-                || FaultKind::from_code(fault).is_some_and(|kind| ConstraintKind::of(kind.stage()).is_some()) => {}
+                || FaultKind::from_code(fault).is_some_and(|kind| ConstraintKind::of(kind.stage()).is_some()) => vector.cut = true,
             BuildOutcome::Failed { .. } => {
                 // Next raised before TLC checked any of the action's successors
-                for _ in 0..std::mem::take(vector).size {
+                let dropped = std::mem::take(vector);
+                if dropped.cut && let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
+                    *unchecked = Unchecked::AtLeast(0);
+                }
+                for _ in 0..dropped.size {
                     self.replay.number(action).ok_or(RowStop::Damaged(ACTIONS_OUT_OF_ORDER))?;
                 }
                 crate::rt::forget_generated();
@@ -624,7 +631,8 @@ impl<P: Spec> Expansion<'_, P> {
                 });
                 if checked.is_err() && let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
                     let copies = if matches!(b.outcome, BuildOutcome::Failed { .. }) { b.copies - 1 } else { 0 };
-                    *unchecked += left + u64::from(copies);
+                    let left = unchecked.known() + left + u64::from(copies);
+                    *unchecked = if vector.cut { Unchecked::AtLeast(left) } else { Unchecked::Exactly(left) };
                 }
                 checked?;
             }
@@ -681,7 +689,7 @@ impl<P: Spec> Expansion<'_, P> {
                 }
             };
             if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
-                *unchecked = u64::from(b.copies - copy - 1);
+                *unchecked = Unchecked::Exactly(u64::from(b.copies - copy - 1));
             }
             return Err(stop);
         }

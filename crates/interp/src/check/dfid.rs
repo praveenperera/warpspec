@@ -19,7 +19,7 @@ use crate::check::report::{InitCount, Stats, Trace};
 use crate::check::search::Search;
 use crate::check::store::node_id;
 use crate::check::verdict::{CheckError, NextCause, Replay, Verdict};
-use crate::check::witness::{Evidence, ReplayDepth, RowPlan, mismatch, require};
+use crate::check::witness::{CUT_ACTION, Evidence, ReplayDepth, RowPlan, mismatch, require};
 use warpspec_abi::search_counts::DfidCounts;
 use warpspec_abi::wire::claim::{Admission, DfidExit, SearchExit, Visit};
 
@@ -203,10 +203,15 @@ impl<E: Evidence> Search<'_, '_, E> {
                 Ok(0) => {}
                 Ok(_) => return Err(Fault::unsupported("DFID action composition counts")),
                 Err(f) => {
-                    for (_, act) in batch.states() {
-                        self.evidence.dropped(act.split())?;
+                    let named = batch
+                        .states()
+                        .into_iter()
+                        .try_for_each(|(_, act)| self.evidence.dropped(act.split()))
+                        .and_then(|()| self.evidence.generated(f.split));
+                    if named.is_err() && self.evidence.cut()? {
+                        return Err(Fault::unsupported(CUT_ACTION));
                     }
-                    self.evidence.generated(f.split)?;
+                    named?;
                     // a generation fault's claim already counts the earlier vectors twice
                     let counts = match self.evidence.row_plan() {
                         RowPlan::Claimed(_) => ReplayCounts::Included,
@@ -228,9 +233,13 @@ impl<E: Evidence> Search<'_, '_, E> {
             }
             let batch = batch.states();
             self.stats.credit(batch.len() as u64)?;
+            let observable = self.exec.steps_observable();
+            let mut left = batch.len() as u64;
             for (values, act) in batch {
+                left -= 1;
                 let Some(t) = Succ::complete(&values) else {
                     self.evidence.generated(Some(act.split()))?;
+                    self.evidence.unchecked(left, observable)?;
                     let message = CheckError::Incomplete(m.incomplete_successor(&values, &act));
                     let failure = Failure::Next(Broken {
                         from: id,
@@ -255,6 +264,7 @@ impl<E: Evidence> Search<'_, '_, E> {
                     &mut fresh,
                 )?;
                 if let Some(f) = fault {
+                    self.evidence.unchecked(left, observable)?;
                     return fail(self, f, ReplayCounts::AddVectors, &mut buf);
                 }
                 emitted += 1;

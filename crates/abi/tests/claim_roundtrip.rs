@@ -181,7 +181,7 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
                 visit: Visit::Iteration {
                     limit: nz(2),
                     depth: nz(1),
-                    unchecked: 3,
+                    unchecked: Unchecked::Exactly(3),
                 },
                 emissions: vec![child(1)],
             }]),
@@ -206,7 +206,7 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),
-            unchecked: u64::MAX,
+            unchecked: Unchecked::Exactly(u64::MAX),
         };
         reject(search, exit(e));
     }
@@ -1218,7 +1218,7 @@ fn dfid_rebuilds_each_occurrence_in_each_iteration() {
             visit: Visit::Iteration {
                 limit: nz(limit),
                 depth: nz(1),
-                unchecked: 0,
+                unchecked: Unchecked::Exactly(0),
             },
             emissions: vec![emit(0, new(limit))],
         })
@@ -1245,7 +1245,7 @@ fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
     let iteration = |limit, depth| Visit::Iteration {
         limit: nz(limit),
         depth: nz(depth),
-        unchecked: 0,
+        unchecked: Unchecked::Exactly(0),
     };
     let mut h = history(vec![
         Expansion {

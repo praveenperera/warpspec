@@ -3,7 +3,7 @@
 
 use warpspec_abi::SiteRef;
 use warpspec_abi::finalization::SearchCounts;
-use warpspec_abi::wire::claim::{self, Admission};
+use warpspec_abi::wire::claim::{self, Admission, Unchecked};
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
@@ -25,7 +25,8 @@ use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
 use crate::check::witness::path::ClaimedLasso;
 use crate::check::witness::{
-    ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
+    CUT_ACTION, ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure,
+    WitnessMismatch, check, mismatch,
 };
 
 /// The global count never comes from a local node index, even after path-only replay
@@ -107,6 +108,14 @@ pub(in crate::check) enum ReplayDepth {
 pub(crate) struct ClaimTotals(Stats);
 
 impl WireReplay {
+    /// What the failing action gave after the successor it failed on
+    fn left_unchecked(&self) -> R<Unchecked> {
+        match self.last_row()?.visit {
+            claim::Visit::Iteration { unchecked, .. } => Ok(unchecked),
+            claim::Visit::Dequeue => Err(mismatch()),
+        }
+    }
+
     pub(super) fn totals(&self) -> ClaimTotals {
         ClaimTotals(self.expected.clone())
     }
@@ -308,6 +317,22 @@ impl Evidence for Claimed {
 
     fn dropped(&mut self, split: u64) -> R<()> {
         self.0.cursor.advance(split).map(drop)
+    }
+
+    fn cut(&self) -> R<bool> {
+        Ok(matches!(self.0.left_unchecked()?, Unchecked::AtLeast(_)))
+    }
+
+    fn unchecked(&mut self, count: u64, observable: bool) -> R<()> {
+        let claimed = self.0.left_unchecked()?;
+        let missed = claimed
+            .missed(count)
+            .ok_or_else(|| WitnessMismatch::UncheckedCount { claimed, count }.into_fault())?;
+        if missed > 0 && observable {
+            return Err(Fault::unsupported(CUT_ACTION));
+        }
+        self.0.expected.generated += missed;
+        Ok(())
     }
 
     fn generated(&mut self, split: Option<u64>) -> R<()> {

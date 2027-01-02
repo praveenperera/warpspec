@@ -478,6 +478,11 @@ impl ExecutionPlan {
         search.any_of(Uses::WRITES_REGISTERS)
     }
 
+    /// Whether what a successor is built or checked with prints or writes
+    pub(crate) fn steps_observable(&self) -> bool {
+        self.successors.observable()
+    }
+
     /// How the liveness step may answer what it repeats
     pub(crate) fn repeats(&self) -> Repeats {
         match self.successors.with(self.temporal).is_pure() {

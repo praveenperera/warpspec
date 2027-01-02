@@ -633,7 +633,7 @@ fn ordered_runner_deepens_until_the_ring_closes_or_an_invariant_fails() {
     use runner::{dfid, jit::JitRun};
     use warpspec_abi::search_counts::{ClosingTotals, DfidCounts};
     use warpspec_abi::wire::claim::{
-        Completion, DfidExit, ExpansionFault, Request, Search, SearchExit, Visit,
+        Completion, DfidExit, ExpansionFault, Request, Search, SearchExit, Unchecked, Visit,
     };
     use warpspec_gen::pipeline::{CompileRequest, CompileTarget, EffectGrant};
 
@@ -709,7 +709,10 @@ Inv == x < 2
                     assert_eq!(e.history.rows.len(), 1);
                     assert!(matches!(
                         e.history.rows[0].visit,
-                        Visit::Iteration { unchecked: 2, .. }
+                        Visit::Iteration {
+                            unchecked: Unchecked::Exactly(2),
+                            ..
+                        }
                     ));
                     assert_eq!(e.history.rows[0].emissions[0].candidate.state, [1]);
                     continue;

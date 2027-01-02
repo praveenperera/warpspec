@@ -193,15 +193,15 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Refuses `TLCGet(key)`, a record of the run, before the run has one or where the reader
-    /// may not see it
+    /// Refuses `TLCGet(key)`, a record of how the run was started, before the run has one or
+    /// where the reader may not see it. A rehearsal reads what the search read
     fn admit_run_record(&self, key: &str) -> R<()> {
         if self.before_checker() {
             return Err(undefined_get(key));
         }
-        match self.effects().deferral() {
-            None => Ok(()),
-            Some(at) => Err(Fault::unsupported(format!(
+        match self.effects() {
+            Effects::Run | Effects::Rehearsed => Ok(()),
+            Effects::Deferred(at) => Err(Fault::unsupported(format!(
                 "TLCGet(\"{key}\") in {}",
                 at.site()
             ))),

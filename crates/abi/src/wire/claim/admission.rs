@@ -528,10 +528,20 @@ impl<'a> AdmissionContext<'a> {
                         return Err(ClaimError::WrongMode);
                     };
                     marks.enter(row.parent, depth, current, bound, init.inserted)?;
-                    unchecked
+                    unchecked.known()
                 }
             };
             let stop = if i + 1 == h.rows.len() { end } else { None };
+            require(
+                stop.is_some()
+                    || !matches!(
+                        row.visit,
+                        Visit::Iteration {
+                            unchecked: Unchecked::AtLeast(_),
+                            ..
+                        }
+                    ),
+            )?;
             let delta = self.visit(
                 VisitInput {
                     expansion: row,

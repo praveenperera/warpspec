@@ -74,7 +74,7 @@ impl Iterations {
         Some((id, warpspec_abi::wire::claim::Visit::Iteration {
             depth: (self.walk.path().len() as u64).try_into().expect("entered a state"),
             limit: (self.walk.iteration() + 1).try_into().expect("limits start at two"),
-            unchecked: 0,
+            unchecked: warpspec_abi::wire::claim::Unchecked::Exactly(0),
         }))
     }
 

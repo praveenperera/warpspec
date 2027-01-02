@@ -19,17 +19,6 @@ pub enum Effects {
     Deferred(Deferral),
 }
 
-impl Effects {
-    /// Why an operator that reads or changes more than the registers may not run
-    pub(crate) fn deferral(self) -> Option<Deferral> {
-        match self {
-            Self::Run => None,
-            Self::Rehearsed => Some(Deferral::Verification),
-            Self::Deferred(why) => Some(why),
-        }
-    }
-}
-
 /// What TLC evaluates later than the interpreter does
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Deferral {
