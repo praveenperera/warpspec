@@ -17,7 +17,8 @@ use crate::pipeline::core_ir::{
 };
 use crate::pipeline::types::DeclineReason;
 
-/// Most times the body of a fold is specialized to settle what its accumulator holds
+/// Most times the body of a fold widens what its accumulator holds. The last of them is still
+/// checked to hold what the body gives back
 const FOLD_ROUNDS: usize = 8;
 
 /// A resolved binary operator with its lexical frame, not the caller's
@@ -364,7 +365,7 @@ impl<'a> Spec<'a> {
             shape: self.shape(&seed.value),
         };
         let mut round = 0;
-        while round < FOLD_ROUNDS {
+        loop {
             let next = self.trial(|s| {
                 let acc =
                     CoreVal::Dynamic(s.temp(held.sort.clone(), held.shape), held.sort.clone());
@@ -406,6 +407,9 @@ impl<'a> Spec<'a> {
             if !grown {
                 continue;
             }
+            if round == FOLD_ROUNDS {
+                return super::super::too_large("a fold's accumulator", None, id);
+            }
             held.sort = wider;
             // an accumulator that keeps growing is bounded only by its register
             held.shape = match round + 2 < FOLD_ROUNDS {
@@ -413,8 +417,10 @@ impl<'a> Spec<'a> {
                 false => self.shapes.widen(held.shape, joined, &[]),
             };
             round += 1;
+            if round == FOLD_ROUNDS {
+                held.shape = self.shapes.unending(held.shape);
+            }
         }
-        super::super::too_large("a fold's accumulator", None, id)
     }
 
     fn settled_fold(

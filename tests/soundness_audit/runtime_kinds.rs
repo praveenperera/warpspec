@@ -816,3 +816,65 @@ Next == x' = 1 - x /\ y' = [y EXCEPT !.a = {p \in [f : @, g : @] : TRUE}]"#,
         want: Want::Passes((2, 3, 2)),
     },
 }
+
+crate::support::case_tests! {
+    /// A fold whose accumulator grows on one side each round, over a sequence whose length a run
+    /// decides
+    a_fold_whose_bound_grows_by_turns, agrees;
+    a_difference => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<1, 4, 9>>} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : a - b, d, 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    a_difference_over_a_function => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {{1, 2}, {1, 2, 3}} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : a - b, [i \in d |-> i], 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    swapped_operands => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : b - a, d, 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    inside_a_sequence => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = <<0>>
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : <<a - b[1]>>, d, <<0>>)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    inside_a_record => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = [n |-> 0, m |-> 0]
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : [n |-> a - b.m, m |-> b.n - a], d, [n |-> 0, m |-> 0])"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    over_a_set => Case {
+        body: r#"EXTENDS Integers, FiniteSets, FiniteSetsExt
+VARIABLES d, x
+Init == d \in {{1, 4}, {1, 4, 9}} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldSet(LAMBDA a, b : 10 - (a + b), 0, d)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+    a_difference_either_way => Case {
+        body: r#"EXTENDS Integers, Sequences, SequencesExt
+VARIABLES d, x
+Init == d \in {<<1, 4>>, <<4, 1, 9>>} /\ x = 0
+Next == UNCHANGED d /\ x' = FoldRight(LAMBDA a, b : IF b > 0 THEN a - b ELSE b - a, d, 0)"#,
+        cfg: "",
+        want: Want::Passes((4, 6, 2)),
+    },
+}

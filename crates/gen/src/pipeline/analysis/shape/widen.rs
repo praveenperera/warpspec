@@ -118,6 +118,46 @@ impl<'t, C: Claim> Shapes<'t, C> {
         };
         self.add(shape)
     }
+
+    /// `x` with no end to any integer in it. Two integers that grow by turns open one side for
+    /// each call of [`Self::widen`]
+    pub fn unending(&mut self, x: ShapeId<C>) -> ShapeId<C> {
+        let x = self.open(x);
+        let shape = match self.get(x).clone() {
+            Shape::Int(_) => Shape::Int(Span::OPEN),
+            Shape::Set { elem, card } => Shape::Set {
+                elem: self.unending(elem),
+                card,
+            },
+            Shape::Seq { elem, len } => Shape::Seq {
+                elem: self.unending(elem),
+                len,
+            },
+            Shape::Tuple(xs) => Shape::Tuple(xs.iter().map(|x| self.unending(*x)).collect()),
+            Shape::Records(rows) => {
+                let mut rows: Vec<Row<C>> = (rows.iter())
+                    .map(|row| {
+                        let fields = row.0.iter();
+                        Row(fields
+                            .map(|(n, x)| (n.clone(), self.unending(*x)))
+                            .collect())
+                    })
+                    .collect();
+                self.canonicalize_rows(&mut rows, JoinMode::Standard);
+                Shape::Records(rows.into())
+            }
+            Shape::Fun { keys, range } => Shape::Fun {
+                keys,
+                range: self.unending(range),
+            },
+            Shape::Map { keys, range } => Shape::Map {
+                keys,
+                range: self.unending(range),
+            },
+            shape @ (Shape::Bottom | Shape::Dynamic | Shape::Value(_) | Shape::Atoms(_)) => shape,
+        };
+        self.add(shape)
+    }
 }
 
 impl Shapes<'_, Guessed> {
