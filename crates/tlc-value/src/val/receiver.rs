@@ -116,3 +116,58 @@ pub(super) fn unrecorded() -> SetSource {
 pub(super) fn raise<T>(fault: Fault) -> Raised<T> {
     Err(fault.into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::val::ValueSources;
+
+    /// With no sources no handler runs, so an error keeps the class it was raised with whatever
+    /// set it leaves. Where a handler runs, only a set an expression built replaces the class
+    #[test]
+    fn only_a_source_replaces_the_class_an_error_was_raised_with() {
+        let interval = || Value::Lazy(LazySet::new(Lazy::Interval(1, 2)));
+        let of_a_module = [
+            Lazy::Interval(1, 2),
+            Lazy::Nat,
+            Lazy::Int,
+            Lazy::Strings,
+            Lazy::Seq(interval()),
+        ];
+        let of_an_expression = [
+            Lazy::Subset(interval()),
+            Lazy::FunSet(interval(), interval()),
+            Lazy::Product(vec![interval(), interval()]),
+            Lazy::cup(interval(), interval()),
+        ];
+        let raised = [
+            Fault::eval("core"),
+            Fault::Method("method".into()),
+            Fault::undefined("undefined"),
+            Fault::module("module"),
+            Fault::overflow("overflow"),
+            Fault::assert("assert"),
+        ];
+        let tracked = Budget::TLC32_TEST;
+        let fast = tracked.with_sources(ValueSources::None);
+        let leaves = |set: &LazySet, fault: &Fault, budget| {
+            set.receive(budget, || raise::<()>(fault.clone()))
+                .expect_err("the fault raised inside")
+        };
+        for fault in &raised {
+            for set in of_a_module.clone().map(LazySet::new) {
+                assert_eq!(&leaves(&set, fault, fast), fault);
+                assert_eq!(&leaves(&set, fault, tracked), fault);
+            }
+            for set in of_an_expression.clone().map(LazySet::new) {
+                assert_eq!(&leaves(&set, fault, fast), fault);
+                let wrapped = Fault::Sourced(fault.message().into());
+                assert_eq!(leaves(&set, fault, tracked), wrapped);
+            }
+        }
+        let refusal = Fault::unsupported("refusal");
+        for set in of_an_expression.map(LazySet::new) {
+            assert_eq!(leaves(&set, &refusal, tracked), refusal);
+        }
+    }
+}

@@ -46,6 +46,7 @@ mod options;
 mod passed_operators;
 mod possible;
 mod program;
+mod repeats;
 pub(crate) mod sites;
 mod spec_close;
 mod spec_scope;
@@ -63,6 +64,7 @@ pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
 pub(crate) use program::{
     InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
 };
+use repeats::{LoadedNames, Place, Repeat};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
@@ -272,38 +274,33 @@ impl<'a> Loader<'a> {
             cfg_overrides,
             parsed: HashMap::new(),
         };
-        for (mi, m) in modules.iter().enumerate() {
-            for d in &m.defs {
-                let (om, on) = warpspec_sema::scoped::written_as(m, d);
-                // a LOCAL definition renamed apart is still its module's, by the name it was
-                // written as, which a scoped override names
-                let origin = match l.renamed.get(&on) {
-                    Some((owner, x)) if *owner == om => (om, x.clone()),
-                    _ => (om, on),
-                };
-                match l.index.get(&d.name) {
-                    // only repeated imports of the same declaration can share a slot
-                    Some(&id)
-                        if l.origins[id.index()] == origin
-                            && *l.defs[id.index()] == **d
-                            && !m.named_copies.contains(&d.name)
-                            && !m.copied_by.contains_key(&d.name)
-                            && l.homes[id.index()].is_some_and(|home| {
-                                let first = &modules[home];
-                                !first.named_copies.contains(&d.name)
-                                    && !first.copied_by.contains_key(&d.name)
-                            }) => {}
-                    Some(&id)
-                        if *l.defs[id.index()] == **d
-                            && means_the_same(d, modules, |n| bindings.affects(n)) => {}
+        let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
+            bindings.affects(n)
+        });
+        if let Some(d) = modules
+            .iter()
+            .flat_map(|m| &m.defs)
+            .find(|d| names.declares(&d.name))
+        {
+            return Err(unsupported(format!(
+                "{} is both declared and defined by the loaded modules",
+                d.name
+            )));
+        }
+        for (mi, (m, declarations)) in modules.iter().zip(names.into_declarations()).enumerate() {
+            for declaration in declarations {
+                let (d, origin) = (declaration.def, declaration.origin);
+                match declaration.place {
+                    Place::Again(Repeat::SameMeaning) => {}
                     // a LOCAL definition may share its name with another module's, and each
                     // module reads its own, which one namespace cannot tell apart
-                    Some(_) => {
+                    Place::Again(Repeat::Distinct(why)) => {
                         l.ambiguous
-                            .insert(d.name.clone(), distinct_declarations(&d.name));
+                            .entry(d.name.clone())
+                            .or_insert_with(|| why.refusal(&d.name));
                         l.dropped.push((mi, d.clone()));
                     }
-                    None => {
+                    Place::First => {
                         let id = OpId::from_index(l.defs.len());
                         // the bodies SANY's scope of the loading module gives the definition
                         let (scope, name) = match l.renamed.get(&d.name) {
@@ -350,17 +347,6 @@ impl<'a> Loader<'a> {
                 n.clone(),
                 format!("{n}, which a module defines LOCALly while others read the standard {n}"),
             );
-        }
-        let declared: HashSet<&str> = modules
-            .iter()
-            .flat_map(|m| m.constants.iter().chain(&m.variables))
-            .map(String::as_str)
-            .collect();
-        if let Some(d) = l.defs.iter().find(|d| declared.contains(d.name.as_str())) {
-            return Err(unsupported(format!(
-                "{} is both declared and defined by the loaded modules",
-                d.name
-            )));
         }
         l.bind_constants()?;
         Ok(l)
@@ -682,27 +668,6 @@ fn collect_ast_names<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
     for c in lower::children(a) {
         collect_ast_names(c, out);
     }
-}
-
-/// Whether every declaration of `d`'s text means the same operator wherever it stands: its
-/// body reads nothing but its parameters, the standard operators, and variables, which every
-/// loaded module shares by name. A definition with neither a parameter nor a variable does not
-/// qualify, since TLC computes one value for each declaration at startup. Neither does a body
-/// that reads another name a module or the cfg can bind
-fn means_the_same(d: &Def, modules: &[Module], rebound: impl Fn(&str) -> bool) -> bool {
-    let defined = |n: &str| {
-        modules
-            .iter()
-            .any(|m| m.defs.iter().any(|x| x.name == n) || m.constants.iter().any(|x| x == n))
-    };
-    let variable = |n: &str| modules.iter().any(|m| m.variables.iter().any(|x| x == n));
-    let free = lower::free_names_of(d);
-    let varies = !d.params.is_empty() || free.iter().any(|n| variable(n));
-    varies
-        && !rebound(&d.name)
-        && free
-            .iter()
-            .all(|n| !rebound(n) && !defined(n) && (variable(n) || is_standard_op(n)))
 }
 
 /// Why a use of `name` is refused where two loaded modules define it apart

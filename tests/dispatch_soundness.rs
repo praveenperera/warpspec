@@ -77,12 +77,7 @@ Inv == "a" \in (Left \cup Right)"#,
             assert_eq!(v["cpu_backend"], "interp");
             assert_eq!(v["result"], "error");
             assert_eq!(counts(&v), (total, total, total));
-            if total == 1 {
-                assert_eq!(v["trace"].as_array().unwrap().len(), 1);
-                assert_eq!(v["trace"][0]["vars"]["x"], 0);
-            } else {
-                assert!(v["trace"].is_null());
-            }
+            assert!(v["trace"].is_null(), "{v}");
         }
     }
 }

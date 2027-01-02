@@ -1,23 +1,29 @@
 //! Memory admission gate and budgeted heap containers (`BudgetedVec`, `BudgetedDeque`).
 //!
+//! A budgeted container owns the `Reservation` of its current allocation. Only `Gate::reserve`
+//! admits one, `Reserved::grow` is the one place an allocation grows, and dropping the container
+//! gives the bytes back.
+//!
 //! [`Gate`] bounds process memory (address space and resident-set growth on Linux, plus an
 //! optional explicit byte cap for deterministic budgeted-container accounting) so that a search
 //! or value construction that would exceed its memory budget stops cleanly with a memory fault
 //! (`Fault::Unsupported`, reported as `Stop::Memory`) before an allocation fails and aborts.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, TryReserveError, VecDeque};
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io::{ErrorKind, Read};
 use std::ops::{Deref, DerefMut, Index, IndexMut};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use warpspec_value::error::{Fault, R};
 
-/// Inserts `(key, val)` into `map`, admitting worst-case hashbrown bucket-table resize growth
-/// through `memory` before calling fallible `try_reserve(1)`, and recording actual growth
+/// Inserts `(key, val)` into `map`, admitting the whole table a resize allocates, since the old
+/// one lives until the entries have moved. The map's bytes stay charged for the gate's life
 pub fn admit_hashmap_insert<K, V>(
     map: &mut HashMap<K, V>,
     key: K,
@@ -28,24 +34,37 @@ pub fn admit_hashmap_insert<K, V>(
 where
     K: Eq + std::hash::Hash,
 {
-    let old_cap = map.capacity();
-    let entry_bytes = std::mem::size_of::<(K, V)>() + 8;
-    if map.len() >= old_cap {
-        // hashbrown capacities follow `2^k - 1` (0, 3, 7, 15, ...), so growing past `old_cap`
-        // adds `old_cap + 1` slots (at least 4 from empty)
-        let worst_delta = old_cap.saturating_add(1).max(4);
-        let delta = worst_delta.saturating_mul(entry_bytes) as u64;
-        memory.admit_batched(delta, what)?;
-    }
-    map.try_reserve(1)
-        .map_err(|_| Fault::unsupported("hash table allocation failed"))?;
-    let new_cap = map.capacity();
-    if new_cap > old_cap {
-        let actual_delta = (new_cap - old_cap).saturating_mul(entry_bytes) as u64;
-        memory.record_growth(actual_delta);
+    // hashbrown keeps an eighth of its power-of-two buckets free (3, 7, 14, 28, ... entries),
+    // and each bucket holds an entry and a control byte
+    let buckets = |capacity: usize| match capacity {
+        0 => 0,
+        n => n.next_power_of_two(),
+    };
+    let bytes = |buckets: usize| bytes_of::<(K, V)>(buckets).saturating_add(buckets as u64);
+    let old = buckets(map.capacity());
+    if map.len() == map.capacity() {
+        let table = bytes(old.saturating_mul(2).max(4));
+        memory.admit_batched(table, what)?;
+        map.try_reserve(1)
+            .map_err(|_| failed(Some(memory), table, "hash table"))?;
+        memory.record_growth(bytes(buckets(map.capacity())).saturating_sub(bytes(old)));
     }
     map.insert(key, val);
     Ok(())
+}
+
+/// The bytes `n` values of `T` take
+fn bytes_of<T>(n: usize) -> u64 {
+    (n as u64).saturating_mul(size_of::<T>() as u64)
+}
+
+/// Stops the check where the allocator refused `bytes` the gate admitted
+fn failed(gate: Option<&Gate>, bytes: u64, what: &str) -> Fault {
+    let why = format!("allocating {} MiB for a {what} failed", bytes >> 20);
+    match gate {
+        Some(g) => g.refuse(why),
+        None => Fault::Unsupported(why),
+    }
 }
 
 /// Growth below which value-construction admissions trust the eighth of each limit kept free
@@ -111,6 +130,81 @@ enum Reading {
     Batched,
 }
 
+/// What the containers of a check with a byte cap hold, shared with each of their charges
+#[derive(Debug, Default)]
+struct Ledger {
+    held: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl Ledger {
+    fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    fn add(&self, bytes: u64) {
+        let before = self.held.fetch_add(bytes, Ordering::Relaxed);
+        self.peak
+            .fetch_max(before.saturating_add(bytes), Ordering::Relaxed);
+    }
+}
+
+/// An explicit byte budget and what is charged to it
+#[derive(Debug)]
+struct ByteCap {
+    max: u64,
+    ledger: Arc<Ledger>,
+}
+
+/// Bytes charged to a ledger until dropped
+#[derive(Debug)]
+struct Charge {
+    ledger: Arc<Ledger>,
+    bytes: u64,
+}
+
+impl Charge {
+    fn new(ledger: &Arc<Ledger>, bytes: u64) -> Self {
+        ledger.add(bytes);
+        Charge {
+            ledger: Arc::clone(ledger),
+            bytes,
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.ledger.held.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Proof that a gate admitted one allocation, whose bytes it gives back on drop. It carries a
+/// charge only under a byte cap: the process limits read what the process really holds
+#[derive(Debug)]
+struct Reservation(Option<Charge>);
+
+impl Reservation {
+    /// For a container that has allocated nothing, or that no gate bounds
+    const NONE: Self = Reservation(None);
+
+    /// Charges `bytes` to the gate this reservation is charged to, with nothing left to refuse
+    fn beside(&self, bytes: u64) -> Self {
+        Reservation(
+            self.0
+                .as_ref()
+                .map(|charge| Charge::new(&charge.ledger, bytes)),
+        )
+    }
+
+    /// Leaves the bytes charged for the gate's life, for memory that outlives its container
+    fn keep(mut self) {
+        if let Some(charge) = &mut self.0 {
+            charge.bytes = 0;
+        }
+    }
+}
+
 /// The one owner of a check's memory admission: what the check may hold, and why it stopped
 /// short of it, which every later admission repeats so evaluation that swallows the fault still
 /// unwinds and the check reports `Stop::Memory`.
@@ -119,10 +213,8 @@ pub struct Gate {
     limit: MemoryLimit,
     /// What the process held in its resident set as the check started.
     resident_base: u64,
-    /// Optional explicit byte budget for budgeted containers (used for deterministic OOM-stop
-    /// testing and explicit container accounting).
-    byte_cap: Option<u64>,
-    tracked_bytes: Cell<u64>,
+    /// An explicit byte budget for the budgeted containers, for deterministic stops in tests
+    byte_cap: Option<ByteCap>,
     /// The growth at which batched admissions take a reading, as [`MemoryLimit::batch`] sets it
     batch: u64,
     /// Growth admitted since the last reading, always less than `batch`
@@ -142,7 +234,6 @@ impl Gate {
             limit,
             resident_base,
             byte_cap: None,
-            tracked_bytes: Cell::new(0),
             batch: limit.batch(),
             unread: Cell::new(0),
             readings: Cell::new(0),
@@ -154,7 +245,10 @@ impl Gate {
     /// (in addition to any OS limits in `limit`).
     pub fn with_byte_cap(limit: MemoryLimit, cap: u64) -> Self {
         let mut g = Self::new(limit);
-        g.byte_cap = Some(cap);
+        g.byte_cap = Some(ByteCap {
+            max: cap,
+            ledger: Arc::default(),
+        });
         g
     }
 
@@ -169,10 +263,10 @@ impl Gate {
         self.readings.get()
     }
 
-    /// Bytes currently accounted for via [`Gate::record_growth`].
+    /// The most bytes the check held at once against an explicit byte cap, never more than it
     #[inline]
     pub fn tracked_bytes(&self) -> u64 {
-        self.tracked_bytes.get()
+        (self.byte_cap.as_ref()).map_or(0, |cap| cap.ledger.peak.load(Ordering::Relaxed))
     }
 
     /// Admits `growth` more bytes, or stops where the process, holding them too, would come
@@ -212,15 +306,16 @@ impl Gate {
         if let Some(why) = &*self.stopped.borrow() {
             return Err(Fault::Unsupported(why.clone()));
         }
-        if let Some(cap) = self.byte_cap
-            && self.tracked_bytes.get().saturating_add(growth) > cap
-        {
-            return Err(self.refuse(format!(
-                "budgeted container allocation of {} bytes would exceed the {} byte budget, with {}",
-                self.tracked_bytes.get().saturating_add(growth),
-                cap,
-                held_by()
-            )));
+        if let Some(cap) = &self.byte_cap {
+            let total = cap.ledger.held().saturating_add(growth);
+            if total > cap.max {
+                return Err(self.refuse(format!(
+                    "budgeted container allocation of {total} bytes would exceed the {} byte \
+                     budget, with {}",
+                    cap.max,
+                    held_by()
+                )));
+            }
         }
         if self.limit == MemoryLimit::default() {
             return Ok(());
@@ -275,14 +370,21 @@ impl Gate {
         }
     }
 
-    /// Records `delta` newly reserved bytes against `tracked_bytes` (only relevant when
-    /// `byte_cap` is active).
+    /// Charges `delta` admitted bytes to an explicit `byte_cap` for the gate's life, for memory
+    /// no budgeted container owns
     #[inline]
     pub fn record_growth(&self, delta: u64) {
-        if self.byte_cap.is_some() {
-            self.tracked_bytes
-                .set(self.tracked_bytes.get().saturating_add(delta));
+        if let Some(cap) = &self.byte_cap {
+            cap.ledger.add(delta);
         }
+    }
+
+    /// Admits an allocation of `bytes` and holds them until the reservation drops
+    fn reserve(&self, bytes: u64, held_by: impl FnOnce() -> String) -> R<Reservation> {
+        self.admit_batched(bytes, held_by)?;
+        Ok(Reservation(
+            (self.byte_cap.as_ref()).map(|cap| Charge::new(&cap.ledger, bytes)),
+        ))
     }
 
     /// Stops the check for `why`, such as an allocation that failed, keeping the first reason.
@@ -343,16 +445,116 @@ pub fn held() -> Option<Held> {
     None
 }
 
-/// Returned when a fallible `try_reserve` fails after memory admission.
+/// A gate refused room a caller had it admit beforehand, or the allocator failed: the gate
+/// keeps why
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReserveFailed;
 
-/// A `Vec<T>` wrapper whose every capacity growth goes through a memory [`Gate`] and fallible
-/// `try_reserve`, so out-of-budget or OOM allocations stop cleanly with `Fault::Unsupported`
-/// instead of aborting the process.
-pub struct BudgetedVec<T> {
-    inner: Vec<T>,
+/// An allocation whose growth [`Reserved`] owns
+trait Storage {
+    type Item;
+    const WHAT: &'static str;
+
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError>;
 }
+
+impl<T> Storage for Vec<T> {
+    type Item = T;
+    const WHAT: &'static str = "container";
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_exact(additional)
+    }
+}
+
+impl<T> Storage for VecDeque<T> {
+    type Item = T;
+    const WHAT: &'static str = "queue";
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    fn try_reserve_exact(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve_exact(additional)
+    }
+}
+
+/// An allocation with the reservation that admitted it
+struct Reserved<S> {
+    items: S,
+    held: Reservation,
+}
+
+impl<S: Storage> Reserved<S> {
+    /// The capacity the allocation grows to for `additional` more items, none where they fit.
+    /// It at least doubles, so pushes one at a time copy each item a constant number of times
+    #[inline]
+    fn grown(&self, additional: usize) -> Option<usize> {
+        let (len, capacity) = (self.items.len(), self.items.capacity());
+        let needed = len.saturating_add(additional);
+        (needed > capacity).then(|| needed.max(capacity.saturating_mul(2)).max(8))
+    }
+
+    /// Makes room for `additional` more items
+    #[inline]
+    fn room(
+        &mut self,
+        additional: usize,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        match self.grown(additional) {
+            None => Ok(()),
+            Some(capacity) => self.grow(capacity, gate, label),
+        }
+    }
+
+    /// Moves the items to an allocation of `capacity`. The old one lives until they have moved,
+    /// so the gate admits the whole new one beside it; a failure leaves both items and charge
+    /// as they were
+    #[cold]
+    fn grow(
+        &mut self,
+        capacity: usize,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        let bytes = bytes_of::<S::Item>(capacity);
+        let held = match gate {
+            Some(g) => g.reserve(bytes, label)?,
+            None => Reservation::NONE,
+        };
+        self.items
+            .try_reserve_exact(capacity - self.items.len())
+            .map_err(|_| failed(gate, bytes, S::WHAT))?;
+        self.held = held;
+        Ok(())
+    }
+}
+
+/// A `Vec<T>` whose every capacity growth a memory [`Gate`] admits and a fallible reservation
+/// makes, so an allocation out of budget or memory stops with `Fault::Unsupported` instead of
+/// aborting the process
+pub struct BudgetedVec<T>(Reserved<Vec<T>>);
 
 impl<T> Default for BudgetedVec<T> {
     fn default() -> Self {
@@ -360,78 +562,67 @@ impl<T> Default for BudgetedVec<T> {
     }
 }
 
+/// A copy no gate can refuse, charged to the original's so its next admission counts it
 impl<T: Clone> Clone for BudgetedVec<T> {
     fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+        let items = self.0.items.clone();
+        let held = self.0.held.beside(bytes_of::<T>(items.capacity()));
+        Self(Reserved { items, held })
     }
 }
 
 impl<T: fmt::Debug> fmt::Debug for BudgetedVec<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        self.0.items.fmt(f)
     }
 }
 
 impl<T: PartialEq> PartialEq for BudgetedVec<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.0.items == other.0.items
     }
 }
 
 impl<T: Eq> Eq for BudgetedVec<T> {}
 
 impl<T> BudgetedVec<T> {
-    /// An empty budgeted vector with zero initial allocation.
+    /// An empty vector, which allocates nothing
     #[inline]
     pub const fn new() -> Self {
-        Self { inner: Vec::new() }
+        Self(Reserved {
+            items: Vec::new(),
+            held: Reservation::NONE,
+        })
     }
 
-    /// Wraps an existing `Vec<T>` (for small fixed-size initial seeds such as `vec![0]`).
-    #[inline]
-    pub fn from_vec(inner: Vec<T>) -> Self {
-        Self { inner }
+    /// Wraps a seed of less than [`ADMIT_FROM`], such as `vec![0]`, which no gate admitted
+    pub fn from_vec(items: Vec<T>) -> Self {
+        assert!(
+            bytes_of::<T>(items.capacity()) < ADMIT_FROM,
+            "a gate admits an allocation this large"
+        );
+        Self(Reserved {
+            items,
+            held: Reservation::NONE,
+        })
     }
 
-    /// Creates an empty vector with exact capacity `n`, admitting the allocation through `gate`.
+    /// An empty vector with room for exactly `n`, admitted through `gate`
     pub fn with_capacity(n: usize, gate: Option<&Gate>, label: impl FnOnce() -> String) -> R<Self> {
-        if n == 0 {
-            return Ok(Self::new());
+        let mut out = Self::new();
+        if n > 0 {
+            out.0.grow(n, gate, label)?;
         }
-        let bytes = (n as u64).saturating_mul(size_of::<T>() as u64);
-        if let Some(g) = gate {
-            g.admit_batched(bytes, label)?;
-        }
-        let mut inner = Vec::new();
-        inner.try_reserve_exact(n).map_err(|_| {
-            let why = format!("allocating {} MiB for a container failed", bytes >> 20);
-            match gate {
-                Some(g) => g.refuse(why),
-                None => Fault::Unsupported(why),
-            }
-        })?;
-        if let Some(g) = gate {
-            g.record_growth(bytes);
-        }
-        Ok(Self { inner })
+        Ok(out)
     }
 
-    /// Returns the projected byte growth if `additional` elements were reserved now, or `0` if
-    /// existing spare capacity already suffices.
+    /// The bytes making room for `additional` more elements would allocate, 0 where they fit
     #[inline]
     pub fn projected_growth(&self, additional: usize) -> u64 {
-        let needed = self.inner.len().saturating_add(additional);
-        if needed <= self.inner.capacity() {
-            return 0;
-        }
-        let want = self.inner.capacity().max(needed).max(4).saturating_mul(2);
-        (want as u64).saturating_mul(size_of::<T>() as u64)
+        self.0.grown(additional).map_or(0, bytes_of::<T>)
     }
 
-    /// Ensures room for `additional` more elements, admitting any growth through `gate` and
-    /// using fallible `try_reserve`.
+    /// Makes room for `additional` more elements, admitting any growth through `gate`
     #[inline]
     pub fn reserve(
         &mut self,
@@ -439,58 +630,25 @@ impl<T> BudgetedVec<T> {
         gate: Option<&Gate>,
         label: impl FnOnce() -> String,
     ) -> R<()> {
-        if self.inner.capacity() - self.inner.len() >= additional {
-            return Ok(());
-        }
-        self.reserve_slow(additional, gate, label)
+        self.0.room(additional, gate, label)
     }
 
-    #[cold]
-    fn reserve_slow(
-        &mut self,
-        additional: usize,
-        gate: Option<&Gate>,
-        label: impl FnOnce() -> String,
-    ) -> R<()> {
-        let old_cap = self.inner.capacity();
-        let needed = self.inner.len().saturating_add(additional);
-        let want = old_cap.saturating_mul(2).max(needed).max(8);
-        let growth = (want as u64).saturating_mul(size_of::<T>() as u64);
-        if let Some(g) = gate {
-            g.admit_batched(growth, label)?;
-        }
-        self.inner.try_reserve(additional).map_err(|_| {
-            let why = format!("allocating {} MiB for a container failed", growth >> 20);
-            match gate {
-                Some(g) => g.refuse(why),
-                None => Fault::Unsupported(why),
-            }
-        })?;
-        if let Some(g) = gate {
-            let new_cap = self.inner.capacity();
-            let delta =
-                (new_cap.saturating_sub(old_cap) as u64).saturating_mul(size_of::<T>() as u64);
-            g.record_growth(delta);
-        }
-        Ok(())
-    }
-
-    /// Pushes `value`, admitting any capacity growth through `gate`.
+    /// Pushes `value`, admitting any growth through `gate`
     #[inline]
     pub fn push(&mut self, value: T, gate: Option<&Gate>, label: impl FnOnce() -> String) -> R<()> {
-        if self.inner.len() == self.inner.capacity() {
-            self.reserve_slow(1, gate, label)?;
-        }
-        self.inner.push(value);
+        self.0.room(1, gate, label)?;
+        self.0.items.push(value);
         Ok(())
     }
 
-    /// Pushes `value` without re-checking the gate (for callers that already reserved capacity
-    /// via [`BudgetedVec::reserve`]).
+    /// Pushes `value` into room the caller reserved
     #[inline]
     pub fn push_within_capacity(&mut self, value: T) {
-        debug_assert!(self.inner.len() < self.inner.capacity());
-        self.inner.push(value);
+        assert!(
+            self.0.items.len() < self.0.items.capacity(),
+            "a push past the room reserved"
+        );
+        self.0.items.push(value);
     }
 
     /// Resizes the vector to `new_len`, filling new slots with `value`, admitting any growth.
@@ -504,17 +662,17 @@ impl<T> BudgetedVec<T> {
     where
         T: Clone,
     {
-        if new_len > self.inner.len() {
-            self.reserve(new_len - self.inner.len(), gate, label)?;
+        if new_len > self.0.items.len() {
+            self.reserve(new_len - self.0.items.len(), gate, label)?;
         }
-        self.inner.resize(new_len, value);
+        self.0.items.resize(new_len, value);
         Ok(())
     }
 
     /// Move owned elements into this vector after admitting the complete growth
     pub fn append(&mut self, values: Vec<T>, gate: &Gate, label: impl FnOnce() -> String) -> R<()> {
         self.reserve(values.len(), Some(gate), label)?;
-        self.inner.extend(values);
+        self.0.items.extend(values);
         Ok(())
     }
 
@@ -529,68 +687,62 @@ impl<T> BudgetedVec<T> {
         T: Clone,
     {
         self.reserve(slice.len(), gate, label)?;
-        self.inner.extend_from_slice(slice);
+        self.0.items.extend_from_slice(slice);
         Ok(())
     }
 
-    /// Reserves `additional` elements directly with fallible `try_reserve` without re-calling
-    /// `gate.admit` (for batch-admitted callers that already admitted combined table growth).
+    /// Makes room for `additional` more elements where the caller had `gate` admit it with other
+    /// containers' growth first. The gate still admits it here, so room the caller left out of
+    /// that sum stops the check rather than passing its limits
     #[inline]
     pub fn try_reserve_admitted(
         &mut self,
         additional: usize,
         gate: &Gate,
     ) -> Result<(), ReserveFailed> {
-        let old_cap = self.inner.capacity();
-        self.inner
-            .try_reserve(additional)
-            .map_err(|_| ReserveFailed)?;
-        let new_cap = self.inner.capacity();
-        if new_cap > old_cap {
-            let delta = (new_cap - old_cap) as u64 * size_of::<T>() as u64;
-            gate.record_growth(delta);
-        }
-        Ok(())
+        self.0
+            .room(additional, Some(gate), || "room already admitted".into())
+            .map_err(|_| ReserveFailed)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.0.items.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.0.items.is_empty()
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.0.items.capacity()
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        self.inner.clear();
+        self.0.items.clear();
     }
 
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
-        self.inner.pop()
+        self.0.items.pop()
     }
 
     #[inline]
     pub fn drain<R2: std::ops::RangeBounds<usize>>(&mut self, range: R2) -> std::vec::Drain<'_, T> {
-        self.inner.drain(range)
+        self.0.items.drain(range)
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        &self.inner
+        &self.0.items
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.inner
+        &mut self.0.items
     }
 
     #[inline]
@@ -599,13 +751,11 @@ impl<T> BudgetedVec<T> {
         F: FnMut(&mut T) -> K,
         K: PartialEq,
     {
-        self.inner.dedup_by_key(key);
+        self.0.items.dedup_by_key(key);
     }
 
-    /// Stably sorts the vector by key using only budgeted, fallible scratch buffers (no
-    /// infallible stdlib sort allocation): small slices sort in-place by insertion sort, and
-    /// larger slices stably merge-sort an index array through [`BudgetedVec`] and apply the
-    /// permutation in place.
+    /// Sorts stably by key with no allocation the gate did not admit, as std's stable sort makes:
+    /// a short vector by insertion, a longer one through the sorted order of its places
     pub fn sort_by_key_budgeted<K, F>(
         &mut self,
         gate: Option<&Gate>,
@@ -616,65 +766,29 @@ impl<T> BudgetedVec<T> {
         F: FnMut(&T) -> K,
         K: Ord,
     {
-        let n = self.inner.len();
-        if n <= 1 || self.inner.windows(2).all(|w| f(&w[0]) <= f(&w[1])) {
+        let n = self.0.items.len();
+        if n <= 1 || self.0.items.windows(2).all(|w| f(&w[0]) <= f(&w[1])) {
             return Ok(());
         }
         if n <= 16 {
             for i in 1..n {
                 let mut j = i;
-                while j > 0 && f(&self.inner[j - 1]) > f(&self.inner[j]) {
-                    self.inner.swap(j - 1, j);
+                while j > 0 && f(&self.0.items[j - 1]) > f(&self.0.items[j]) {
+                    self.0.items.swap(j - 1, j);
                     j -= 1;
                 }
             }
             return Ok(());
         }
-        // Build index + scratch arrays fallibly through `BudgetedVec`.
-        let label_text = label();
-        let mut idx: BudgetedVec<usize> =
-            BudgetedVec::with_capacity(n, gate, || label_text.clone())?;
-        let mut buf: BudgetedVec<usize> =
-            BudgetedVec::with_capacity(n, gate, || label_text.clone())?;
-        for i in 0..n {
-            idx.push_within_capacity(i);
-            buf.push_within_capacity(i);
-        }
-        // Bottom-up stable merge sort on `idx`, breaking ties by original index.
-        let mut width = 1usize;
-        while width < n {
-            let mut left = 0usize;
-            while left < n {
-                let mid = (left + width).min(n);
-                let right = (mid + width).min(n);
-                let (mut i, mut j, mut k) = (left, mid, left);
-                while i < mid && j < right {
-                    if f(&self.inner[idx[i]]) <= f(&self.inner[idx[j]]) {
-                        buf[k] = idx[i];
-                        i += 1;
-                    } else {
-                        buf[k] = idx[j];
-                        j += 1;
-                    }
-                    k += 1;
-                }
-                while i < mid {
-                    buf[k] = idx[i];
-                    i += 1;
-                    k += 1;
-                }
-                while j < right {
-                    buf[k] = idx[j];
-                    j += 1;
-                    k += 1;
-                }
-                left = right;
-            }
-            idx.as_mut_slice().copy_from_slice(buf.as_slice());
-            width *= 2;
-        }
-        drop(buf);
-        // Apply permutation `idx` in place (pos i receives element originally at idx[i]).
+        let mut idx: BudgetedVec<usize> = BudgetedVec::with_capacity(n, gate, label)?;
+        idx.0.items.extend(0..n);
+        // the original places break ties, which keeps the sort stable
+        idx.sort_unstable_by(|&a, &b| {
+            f(&self.0.items[a])
+                .cmp(&f(&self.0.items[b]))
+                .then(a.cmp(&b))
+        });
+        // place i receives the element first at idx[i]
         for i in 0..n {
             let mut cur = i;
             while idx[cur] != cur {
@@ -683,7 +797,7 @@ impl<T> BudgetedVec<T> {
                     idx[cur] = cur;
                     break;
                 }
-                self.inner.swap(cur, next);
+                self.0.items.swap(cur, next);
                 idx[cur] = cur;
                 cur = next;
             }
@@ -691,9 +805,11 @@ impl<T> BudgetedVec<T> {
         Ok(())
     }
 
+    /// The plain vector, whose bytes stay charged for the gate's life
     #[inline]
     pub fn into_inner(self) -> Vec<T> {
-        self.inner
+        self.0.held.keep();
+        self.0.items
     }
 }
 
@@ -702,14 +818,14 @@ impl<T> Deref for BudgetedVec<T> {
 
     #[inline]
     fn deref(&self) -> &[T] {
-        &self.inner
+        &self.0.items
     }
 }
 
 impl<T> DerefMut for BudgetedVec<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
-        &mut self.inner
+        &mut self.0.items
     }
 }
 
@@ -718,14 +834,14 @@ impl<T, I: std::slice::SliceIndex<[T]>> Index<I> for BudgetedVec<T> {
 
     #[inline]
     fn index(&self, index: I) -> &Self::Output {
-        &self.inner[index]
+        &self.0.items[index]
     }
 }
 
 impl<T, I: std::slice::SliceIndex<[T]>> IndexMut<I> for BudgetedVec<T> {
     #[inline]
     fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        &mut self.inner[index]
+        &mut self.0.items[index]
     }
 }
 
@@ -735,7 +851,7 @@ impl<'a, T> IntoIterator for &'a BudgetedVec<T> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.inner.iter()
+        self.0.items.iter()
     }
 }
 
@@ -745,25 +861,54 @@ impl<'a, T> IntoIterator for &'a mut BudgetedVec<T> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.inner.iter_mut()
+        self.0.items.iter_mut()
     }
 }
 
 impl<T> IntoIterator for BudgetedVec<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T>;
+    type IntoIter = IntoIter<T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.inner.into_iter()
+        IntoIter {
+            items: self.0.items.into_iter(),
+            _held: self.0.held,
+        }
     }
 }
 
-/// A `VecDeque<T>` wrapper whose capacity growths go through a memory [`Gate`] and fallible
-/// `try_reserve`, keeping frontier memory bounded without retaining popped items.
-pub struct BudgetedDeque<T> {
-    inner: VecDeque<T>,
+/// The elements of a [`BudgetedVec`], which hold its reservation until they drop
+pub struct IntoIter<T> {
+    items: std::vec::IntoIter<T>,
+    _held: Reservation,
 }
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        self.items.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        self.items.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {}
+
+/// A `VecDeque<T>` that grows as [`BudgetedVec`] does, for a frontier that keeps no popped item
+pub struct BudgetedDeque<T>(Reserved<VecDeque<T>>);
 
 impl<T> Default for BudgetedDeque<T> {
     fn default() -> Self {
@@ -772,11 +917,13 @@ impl<T> Default for BudgetedDeque<T> {
 }
 
 impl<T> BudgetedDeque<T> {
+    /// An empty queue, which allocates nothing
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            inner: VecDeque::new(),
-        }
+        Self(Reserved {
+            items: VecDeque::new(),
+            held: Reservation::NONE,
+        })
     }
 
     #[inline]
@@ -786,10 +933,8 @@ impl<T> BudgetedDeque<T> {
         gate: Option<&Gate>,
         label: impl FnOnce() -> String,
     ) -> R<()> {
-        if self.inner.len() == self.inner.capacity() {
-            self.grow_one(gate, label)?;
-        }
-        self.inner.push_back(value);
+        self.0.room(1, gate, label)?;
+        self.0.items.push_back(value);
         Ok(())
     }
 
@@ -800,50 +945,24 @@ impl<T> BudgetedDeque<T> {
         gate: Option<&Gate>,
         label: impl FnOnce() -> String,
     ) -> R<()> {
-        if self.inner.len() == self.inner.capacity() {
-            self.grow_one(gate, label)?;
-        }
-        self.inner.push_front(value);
-        Ok(())
-    }
-
-    #[cold]
-    fn grow_one(&mut self, gate: Option<&Gate>, label: impl FnOnce() -> String) -> R<()> {
-        let old_cap = self.inner.capacity();
-        let want = old_cap.saturating_mul(2).max(8);
-        let growth = (want as u64).saturating_mul(size_of::<T>() as u64);
-        if let Some(g) = gate {
-            g.admit_batched(growth, label)?;
-        }
-        self.inner.try_reserve(1).map_err(|_| {
-            let why = format!("allocating {} MiB for a queue failed", growth >> 20);
-            match gate {
-                Some(g) => g.refuse(why),
-                None => Fault::Unsupported(why),
-            }
-        })?;
-        if let Some(g) = gate {
-            let new_cap = self.inner.capacity();
-            let delta =
-                (new_cap.saturating_sub(old_cap) as u64).saturating_mul(size_of::<T>() as u64);
-            g.record_growth(delta);
-        }
+        self.0.room(1, gate, label)?;
+        self.0.items.push_front(value);
         Ok(())
     }
 
     #[inline]
     pub fn pop_front(&mut self) -> Option<T> {
-        self.inner.pop_front()
+        self.0.items.pop_front()
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.0.items.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.0.items.is_empty()
     }
 }
 
@@ -886,6 +1005,147 @@ mod tests {
                 .is_err()
         );
         assert!(gate.stopped().is_some());
+    }
+
+    /// What the containers of a gate with a byte cap hold now
+    fn held_now(gate: &Gate) -> u64 {
+        gate.byte_cap.as_ref().unwrap().ledger.held()
+    }
+
+    fn capped(cap: u64) -> Gate {
+        Gate::with_byte_cap(MemoryLimit::default(), cap)
+    }
+
+    fn what() -> String {
+        "a test".into()
+    }
+
+    const fn sent<T: Send>() {}
+    const _: () = sent::<(BudgetedVec<u64>, BudgetedDeque<u64>, IntoIter<u64>)>();
+
+    #[test]
+    fn a_dropped_container_gives_back_all_it_held() {
+        let gate = capped(1 << 20);
+        let mut vec = BudgetedVec::new();
+        let mut queue = BudgetedDeque::new();
+        for i in 0..100u64 {
+            vec.push(i, Some(&gate), what).unwrap();
+            queue.push_back(i, Some(&gate), what).unwrap();
+            if i % 2 == 0 {
+                queue.pop_front();
+            }
+        }
+        let one = vec.capacity() as u64 * 8;
+        assert!(one >= 800);
+        let queued = held_now(&gate) - one;
+        assert!(queued >= 400, "{queued}");
+        drop(queue);
+        assert_eq!(held_now(&gate), one);
+
+        let copy = vec.clone();
+        assert_eq!(held_now(&gate), one + copy.capacity() as u64 * 8);
+        drop(copy);
+        assert_eq!(held_now(&gate), one);
+
+        let mut left = vec.into_iter();
+        assert_eq!(
+            (left.next(), left.next_back(), left.len()),
+            (Some(0), Some(99), 98)
+        );
+        assert_eq!(held_now(&gate), one);
+        drop(left);
+        assert_eq!(held_now(&gate), 0);
+        assert!(gate.stopped().is_none() && gate.tracked_bytes() > one);
+    }
+
+    #[test]
+    fn a_vector_that_leaves_its_container_stays_charged() {
+        let gate = capped(1 << 10);
+        let vec: BudgetedVec<u64> = BudgetedVec::with_capacity(4, Some(&gate), what).unwrap();
+        assert_eq!(vec.into_inner().capacity(), 4);
+        assert_eq!(held_now(&gate), 32);
+    }
+
+    #[test]
+    fn growth_is_admitted_beside_the_allocation_it_replaces() {
+        // 8 words grow to 16 while the 8 still live: 64 + 128 bytes
+        let grow = |cap| {
+            let gate = capped(cap);
+            let mut vec = BudgetedVec::with_capacity(8, Some(&gate), what).unwrap();
+            vec.extend_from_slice(&[7u64; 8], Some(&gate), what)
+                .unwrap();
+            assert_eq!(vec.projected_growth(1), 128);
+            let pushed = vec.push(8, Some(&gate), what).is_ok();
+            (pushed, vec.len(), vec.capacity(), held_now(&gate))
+        };
+        assert_eq!(grow(192), (true, 9, 16, 128));
+        assert_eq!(grow(191), (false, 8, 8, 64));
+    }
+
+    #[test]
+    fn room_no_gate_admitted_first_still_stops_at_the_cap() {
+        let gate = capped(100);
+        let mut vec: BudgetedVec<u64> = BudgetedVec::new();
+        assert_eq!(vec.try_reserve_admitted(8, &gate), Ok(()));
+        assert_eq!(vec.try_reserve_admitted(9, &gate), Err(ReserveFailed));
+        assert_eq!((vec.capacity(), held_now(&gate)), (8, 64));
+        assert!(gate.stopped().unwrap().contains("100 byte budget"));
+        // the gate repeats its refusal even for room that fits
+        assert!(BudgetedVec::<u8>::with_capacity(1, Some(&gate), what).is_err());
+    }
+
+    #[test]
+    fn a_failed_allocation_rolls_its_charge_back() {
+        let gate = capped(u64::MAX);
+        let mut vec = BudgetedVec::from_vec(Vec::new());
+        vec.append(vec![1u64, 2, 3], &gate, what).unwrap();
+        let before = (vec.capacity(), held_now(&gate));
+        // the gate admits this, and no allocator can make it
+        assert_eq!(vec.try_reserve_admitted(1 << 60, &gate), Err(ReserveFailed));
+        assert_eq!((vec.capacity(), held_now(&gate)), before);
+        assert_eq!(vec.as_slice(), [1, 2, 3]);
+        assert!(gate.stopped().unwrap().contains("for a container failed"));
+    }
+
+    #[test]
+    fn each_sort_reuses_the_room_the_last_one_gave_back() {
+        // the places of 64 elements take 512 bytes, so a second sort fits only after a release
+        let gate = capped(600);
+        for _ in 0..10 {
+            let mut vec = BudgetedVec::from_vec((0..64u32).rev().collect());
+            vec.sort_by_key_budgeted(Some(&gate), what, |&x| x).unwrap();
+            assert!(vec.iter().copied().eq(0..64));
+            assert_eq!(held_now(&gate), 0);
+        }
+        assert_eq!(gate.tracked_bytes(), 512);
+    }
+
+    #[test]
+    fn a_map_admits_its_whole_next_table() {
+        // 4 buckets of two words and a control byte grow to 8 while the 4 still live
+        let (small, large) = (4 * 17, 8 * 17);
+        for (cap, kept) in [(small + large, 4), (small + large - 1, 3)] {
+            let gate = capped(cap);
+            let mut map = HashMap::new();
+            for i in 0..4u64 {
+                let _ = admit_hashmap_insert(&mut map, i, i, &gate, what);
+            }
+            assert_eq!(map.len(), kept);
+            assert_eq!(gate.stopped().is_some(), kept == 3);
+            assert_eq!(held_now(&gate), if kept == 4 { large } else { small });
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a gate admits an allocation this large")]
+    fn a_large_vector_no_gate_admitted_is_no_seed() {
+        BudgetedVec::from_vec(vec![0u8; ADMIT_FROM as usize]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a push past the room reserved")]
+    fn a_push_past_the_room_reserved_never_grows() {
+        BudgetedVec::new().push_within_capacity(1u8);
     }
 
     #[cfg(target_os = "linux")]

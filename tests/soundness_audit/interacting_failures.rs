@@ -2261,6 +2261,116 @@ fn an_initial_check_error_names_its_state_only_where_tlc_does() {
     }
 }
 
+/// Under `-continue`, TLC reports x = 0, which violates First, then stops checking x = 1. It
+/// names x = 1 by the same rule as where nothing failed before it (TLC 2026.11.28,
+/// `-workers 1 -continue`, exit 75 each time)
+#[test]
+fn a_continued_initial_error_names_its_state_as_a_first_one_does() {
+    struct Case {
+        check: &'static str,
+        expr: &'static str,
+        names_state: bool,
+        totals: [u64; 3],
+        compiles: bool,
+    }
+    let case = |check, expr, names_state, totals, compiles| Case {
+        check,
+        expr,
+        names_state,
+        totals,
+        compiles,
+    };
+    for c in [
+        case(
+            "CONSTRAINT",
+            "x = 0 \\/ {1, \"a\"} = {}",
+            true,
+            [1, 2, 1],
+            false,
+        ),
+        case(
+            "CONSTRAINT",
+            "IF x = 0 THEN TRUE ELSE 7",
+            true,
+            [1, 2, 1],
+            true,
+        ),
+        case(
+            "CONSTRAINT",
+            "x = 0 \\/ {Nat, STRING} = {}",
+            false,
+            [1, 2, 1],
+            false,
+        ),
+        case(
+            "CONSTRAINT",
+            "x = 0 \\/ 1 \\div (x - 1) = 1",
+            false,
+            [1, 2, 1],
+            true,
+        ),
+        case(
+            "INVARIANT",
+            "x = 0 \\/ {1, \"a\"} = {}",
+            true,
+            [2, 2, 2],
+            false,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in {{0, 1}}\nNext == x' = x\nFirst == x # 0\nChecked == {}\n====\n",
+            c.expr
+        );
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nINVARIANT First\n{} Checked\nCHECK_DEADLOCK FALSE\n",
+            c.check
+        );
+        for (run, code, v) in check_every_run(&tla, &cfg, &[], &["--threads", "1", "--continue"]) {
+            let at = format!("{} {} on {run:?}: {v}", c.check, c.expr);
+            if compiled(run) && !c.compiles {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                continue;
+            }
+            assert_eq!(code, Some(75), "{at}");
+            assert_eq!(totals(&at, &v), c.totals, "{at}");
+            let found = v["violations"].as_array().expect("violations");
+            assert_eq!(found.len(), 2, "{at}");
+            assert_eq!(found[0]["name"], "First", "{at}");
+            assert_eq!(trace(&found[0]), Some(vec![json!({ "x": 0 })]), "{at}");
+            let named = c.names_state.then(|| vec![json!({ "x": 1 })]);
+            assert_eq!(trace(&found[1]), named, "{at}");
+        }
+    }
+}
+
+/// TLC keeps a filter over a `SUBSET` lazy whatever exception listing its base would raise, so
+/// it meets none until something lists the filter. Its ordinary pass over Init then raises a
+/// module's exception as it is, and names no state (TLC 2026.11.28)
+#[test]
+fn a_lazy_filter_over_a_failing_base_raises_only_when_listed() {
+    for error in ["Head(<<>>) = x", "1 \\div x = 1", "Assert(FALSE, \"no\")"] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, FiniteSets, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nF == {{s \\in SUBSET {{1}} : IF s = {{}} THEN TRUE ELSE {error}}}\nKept == IsFiniteSet({{y \\in SUBSET F : TRUE}})\nListed == Cardinality({{y \\in SUBSET F : TRUE}}) = 1\n====\n"
+        );
+        for (check, listed) in [("CONSTRAINT", [0, 1, 0]), ("INVARIANT", [1, 1, 1])] {
+            for (name, exit, counts) in [("Kept", 0, [1, 2, 0]), ("Listed", 75, listed)] {
+                let cfg = format!("INIT Init\nNEXT Next\n{check} {name}\nCHECK_DEADLOCK FALSE\n");
+                for (run, code, v) in check_every_run(&tla, &cfg, &[], &["--threads", "1"]) {
+                    let at = format!("{check} {name} {error} on {run:?}: {v}");
+                    if compiled(run) && v["result"] == "stopped" {
+                        assert_eq!(code, Some(1), "{at}");
+                        continue;
+                    }
+                    assert_eq!(code, Some(exit), "{at}");
+                    assert_eq!(totals(&at, &v), counts, "{at}");
+                    assert_eq!(trace(&v), None, "{at}");
+                }
+            }
+        }
+    }
+}
+
 /// Depth first, TLC names the initial state whatever exception its CONSTRAINT raised. The
 /// compiled backends leave it to the interpreter
 #[test]

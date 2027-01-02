@@ -150,30 +150,22 @@ impl<'p> FilterSite<'_, 'p> {
             _ => match Members::walk_in(&set, budget, false, Some(m)) {
                 Err(WalkFault::UnionOrder(f)) if union.is_some() => return Err(f),
                 r => match r.map_err(WalkFault::into_fault) {
-                    Err(
-                        Fault::Unsupported(_)
-                        | Fault::Eval(_)
-                        | Fault::Method(_)
-                        | Fault::Sourced(_)
-                        | Fault::Undefined(_),
-                    ) if !reducible && !gave_up() && set.is_set() => {
-                        return self.keep_lazy(m, set);
-                    }
-                    Err(
-                        Fault::MaybeEval(why)
-                        | Fault::Eval(why)
-                        | Fault::Method(why)
-                        | Fault::Sourced(why)
-                        | Fault::Undefined(why)
-                        | Fault::Module(why)
-                        | Fault::Arithmetic(_, why)
-                        | Fault::EmptySequence(why)
-                        | Fault::Overflow(why)
-                        | Fault::Assert(why),
-                    ) if !reducible && set.is_set() => {
+                    Err(f)
+                        if !reducible
+                            && set.is_set()
+                            && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
+                    {
+                        // building the filter raises nothing in TLC, whatever class of error
+                        // listing its base would raise
+                        if f.is_tlc_error() && !gave_up() {
+                            return self.keep_lazy(m, set);
+                        }
                         return Err(Fault::unsupported(format!(
-                            "a filter TLC keeps lazy over a set it lists only where it must: {why}"
+                            "a filter TLC keeps lazy over a set it lists only where it must: {f}"
                         )));
+                    }
+                    Err(Fault::Unsupported(_)) if !reducible && !gave_up() && set.is_set() => {
+                        return self.keep_lazy(m, set);
                     }
                     r => r?,
                 },

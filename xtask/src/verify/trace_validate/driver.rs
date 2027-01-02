@@ -11,9 +11,12 @@ use sha2::{Digest, Sha256};
 use super::oracle::{
     Claim, InitialCandidate, Model, ModelTraits, Oracle, ReportedFailure, Search, Trace, Walk,
 };
-use crate::tlc_cache::{JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg};
+use crate::tlc_cache::{Jar, JvmArg, ModelEnv, OracleInvocation, Outcome, TlcArg};
 use crate::util::{Waited, capture};
-use crate::verify::{suites, tlc_suite::TLAPLUS_REV};
+use crate::verify::{
+    suites,
+    tlc_suite::{self, TLAPLUS_REV},
+};
 
 const SOURCE: &[u8] = include_bytes!("driver/TraceValidateDriver.java");
 const CLASS: &str = "TraceValidateDriver.class";
@@ -114,7 +117,8 @@ fn verify_load(java: &Path, cp: &OsStr, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn classes(oracle: &Oracle) -> Result<PathBuf> {
+/// TLC's jar and the CommunityModules jar, refused unless they are the pinned ones
+fn pinned_jars(oracle: &Oracle) -> Result<(Jar, Jar)> {
     let tlc = oracle.cache.jar(&oracle.jar)?;
     ensure!(
         tlc.manifest.revision.as_deref() == Some(TLAPLUS_REV),
@@ -140,6 +144,11 @@ fn classes(oracle: &Oracle) -> Result<PathBuf> {
             );
         }
     }
+    Ok((tlc, community))
+}
+
+fn classes(oracle: &Oracle) -> Result<PathBuf> {
+    let (tlc, community) = pinned_jars(oracle)?;
     let version = oracle
         .cache
         .java_identity(&oracle.java, &ModelEnv::Inherited)?;
@@ -253,6 +262,126 @@ impl ResultRecord {
     }
 }
 
+/// TLC's run of `model` with one worker, from the model's own directory
+fn invocation(oracle: &Oracle, model: &Model<'_>, meta: &Path) -> Result<OracleInvocation> {
+    let spec = std::path::absolute(model.spec)?;
+    let cfg = std::path::absolute(model.cfg)?;
+    ensure!(
+        spec.is_file() && cfg.is_file(),
+        "missing model {} or {}",
+        spec.display(),
+        cfg.display()
+    );
+    Ok(OracleInvocation {
+        java: oracle.java.clone(),
+        jvm: ["-XX:+UseParallelGC", "-Xmx1g"]
+            .into_iter()
+            .map(JvmArg::parse)
+            .collect::<Result<_>>()?,
+        library: oracle.library.clone(),
+        classpath: vec![oracle.jar.clone(), oracle.community.clone()],
+        tlc: TlcArg::flags(["-workers", "1", "-cleanup", "-noGenerateSpecTE"])
+            .chain([TlcArg::Metadir(meta.join("states")), TlcArg::Config(cfg)])
+            .collect(),
+        dir: spec
+            .parent()
+            .ok_or_else(|| eyre!("no spec directory"))?
+            .to_owned(),
+        spec: spec
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| eyre!("invalid spec name"))?
+            .to_owned(),
+        env: ModelEnv::Inherited,
+    })
+}
+
+/// What the model printed under TLC, with the answer that run gave
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrintedRun {
+    pub(crate) exit: i32,
+    pub(crate) distinct: Option<u64>,
+    pub(crate) generated: Option<u64>,
+    /// The `Print` and `PrintT` output in order, without TLC's own messages
+    pub(crate) lines: Vec<String>,
+}
+
+/// Runs TLC itself on `model`, always live, since a model may print what it draws or reads.
+/// The prints come from standard output: TLC writes a wide `PrintT` value to a `-userFile` on
+/// one line, but wraps it on standard output
+pub(super) fn printed_run(
+    oracle: &Oracle,
+    model: &Model<'_>,
+    library: &[PathBuf],
+) -> Result<PrintedRun> {
+    pinned_jars(oracle)?;
+    let scratch = tempfile::tempdir()?;
+    let mut invocation = invocation(oracle, model, scratch.path())?;
+    invocation
+        .jvm
+        .push(JvmArg::parse("-Dtlc2.tool.impl.Tool.cdot=true")?);
+    invocation.library.extend_from_slice(library);
+    invocation
+        .tlc
+        .extend(TlcArg::flags(["-seed", "0", "-fp", "0", "-tool"]));
+    let out =
+        match crate::tlc::cached_oracle(&oracle.cache, &invocation, oracle.timeout, |_| false)? {
+            Outcome::Exited(out) => out,
+            Outcome::Killed { .. } => bail!("TLC killed"),
+            Outcome::TimedOut { .. } => bail!("TLC timed out"),
+        };
+    match tlc_suite::tlc_run(out.exit_code, &out.stdout) {
+        tlc_suite::Run::Done {
+            exit,
+            distinct,
+            generated,
+            ..
+        } => Ok(PrintedRun {
+            exit,
+            distinct,
+            generated,
+            lines: model_prints(&out.stdout)?,
+        }),
+        tlc_suite::Run::Timeout => bail!("TLC timed out"),
+        tlc_suite::Run::NoVerdict { exit, detail } => {
+            bail!("TLC gave no verdict (exit {exit}): {detail}")
+        }
+    }
+}
+
+/// The lines of `-tool` output the model printed: those outside TLC's message frames once SANY
+/// has finished, as SANY's own lines are unframed
+fn model_prints(stdout: &str) -> Result<Vec<String>> {
+    const SANY_FINISHED: &str = "2219";
+    let code = |line: &str, edge: &str| -> Option<String> {
+        let message = line.strip_prefix(edge)?.strip_suffix(" @!@!@")?;
+        Some(message.split(':').next()?.to_owned())
+    };
+    let mut frame: Option<String> = None;
+    let mut parsed = false;
+    let mut prints = Vec::new();
+    for line in stdout.lines() {
+        if let Some(start) = code(line, "@!@!@STARTMSG ") {
+            ensure!(frame.is_none(), "TLC message {start} inside another");
+            frame = Some(start);
+        } else if let Some(end) = code(line, "@!@!@ENDMSG ") {
+            ensure!(
+                frame.as_ref() == Some(&end),
+                "TLC message {end} ends without its start"
+            );
+            parsed |= end == SANY_FINISHED;
+            frame = None;
+        } else {
+            ensure!(!line.contains("@!@!@"), "unreadable TLC message: {line}");
+            if parsed && frame.is_none() {
+                prints.push(line.to_owned());
+            }
+        }
+    }
+    ensure!(parsed && frame.is_none(), "incomplete TLC messages");
+    Ok(prints)
+}
+
 pub(super) struct Driver<'a> {
     oracle: &'a Oracle,
     invocation: OracleInvocation,
@@ -265,44 +394,11 @@ impl<'a> Driver<'a> {
         let work = std::path::absolute(work)?;
         fs::create_dir_all(&work)?;
         let meta = tempfile::tempdir_in(&work)?;
-        let spec = std::path::absolute(model.spec)?;
-        let cfg = std::path::absolute(model.cfg)?;
-        ensure!(
-            spec.is_file() && cfg.is_file(),
-            "missing model {} or {}",
-            spec.display(),
-            cfg.display()
-        );
-        let invocation = OracleInvocation {
-            java: oracle.java.clone(),
-            jvm: ["-XX:+UseParallelGC", "-Xmx1g"]
-                .into_iter()
-                .map(JvmArg::parse)
-                .collect::<Result<_>>()?,
-            library: oracle.library.clone(),
-            classpath: vec![
-                oracle.jar.clone(),
-                oracle.community.clone(),
-                classes(oracle)?,
-            ],
-            tlc: TlcArg::flags(["-workers", "1", "-cleanup", "-noGenerateSpecTE"])
-                .chain([
-                    TlcArg::TraceDriver(Sha256::digest(SOURCE).into()),
-                    TlcArg::Metadir(meta.path().join("states")),
-                    TlcArg::Config(cfg),
-                ])
-                .collect(),
-            dir: spec
-                .parent()
-                .ok_or_else(|| eyre!("no spec directory"))?
-                .to_owned(),
-            spec: spec
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| eyre!("invalid spec name"))?
-                .to_owned(),
-            env: ModelEnv::Inherited,
-        };
+        let mut invocation = invocation(oracle, model, meta.path())?;
+        invocation.classpath.push(classes(oracle)?);
+        invocation
+            .tlc
+            .push(TlcArg::TraceDriver(Sha256::digest(SOURCE).into()));
         Ok(Self {
             oracle,
             invocation,
@@ -393,6 +489,35 @@ impl<'a> Driver<'a> {
 mod tests {
     use super::*;
     use crate::verify::trace_validate::report::{Parsed, parse_report};
+
+    #[test]
+    fn only_lines_outside_tlcs_messages_are_the_models_prints() {
+        let message = |code: u32, text: &str| {
+            format!("@!@!@STARTMSG {code}:0 @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
+        };
+        let parsed = format!(
+            "{}Parsing file M.tla\n{}",
+            message(2220, "Starting SANY..."),
+            message(2219, "SANY finished.")
+        );
+        let run = format!(
+            "{parsed}{}<< 1,\n   2 >>\n{}3\n{}",
+            message(2185, "Starting..."),
+            message(2190, "Finished computing\ninitial states"),
+            message(2186, "Finished in 1s")
+        );
+        assert_eq!(model_prints(&run).unwrap(), ["<< 1,", "   2 >>", "3"]);
+        assert_eq!(model_prints(&parsed).unwrap(), Vec::<String>::new());
+        for bad in [
+            "1\n".to_owned(),
+            format!("{parsed}@!@!@STARTMSG 2186:0 @!@!@\n"),
+            format!("{parsed}@!@!@ENDMSG 2186 @!@!@\n"),
+            format!("{parsed}@!@!@STARTMSG 1:0 @!@!@\n{}", message(2, "x")),
+            format!("{parsed}1@!@!@STARTMSG 2186:0 @!@!@\n"),
+        ] {
+            assert!(model_prints(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn selected_runtime_precedes_path_and_caps_the_external_compiler() {

@@ -1,5 +1,10 @@
-//! Resource and option constraints established before startup.
-use crate::request::{Features, Mode, Request, Table};
+//! What a check's options admit, decided once before startup ([`preflight`]) and joined once with
+//! the spec that loaded ([`Plan::load`]).
+//!
+//! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
+//! interpreter holds the decision made here rather than one of its own
+use super::Route;
+use crate::request::{Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use warpspec_gen::pipeline::types::GenerationLimit;
@@ -32,19 +37,66 @@ pub(super) fn tlc_flag(flag: &'static str) -> &'static str {
     }
 }
 
+/// Proof that the interpreter has every search feature a check's options ask for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MayInterpret(());
+
+impl MayInterpret {
+    /// Random walks keep no table of states, so no storage option bars the interpreter from one
+    pub(super) fn walks() -> Self {
+        Self(())
+    }
+}
+
+/// The option that only a compiled search has, which bars the interpreter from the check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NeedsCompiled {
+    Checkpoint,
+    /// A compact table, a spill budget or a fixed frontier
+    Storage,
+    /// A temporal graph under `WARPSPEC_LIVE_SPILL_RAM`
+    GraphSpill,
+}
+
+impl NeedsCompiled {
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "checkpoint recovery requires a compiled CPU search",
+            Self::Storage => {
+                "compact tables, spill budgets and fixed frontiers require a compiled CPU search"
+            }
+            Self::GraphSpill => {
+                "WARPSPEC_LIVE_SPILL_RAM requires a compiled CPU search, whose graph can spill"
+            }
+        }
+    }
+}
+
+/// What the command line alone decides, fixed before the spec loads
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) storage: Storage,
     pub(super) depth: Option<NonZeroU32>,
-    pub(super) live_spill_ram: Option<u64>,
-    /// Whether the check builds a temporal graph under `live_spill_ram`, known once it loads
-    pub(super) spills_graph: bool,
+    live_spill_ram: Option<u64>,
     /// Every option given that only a CPU search has
     pub(super) cpu_only: Vec<CpuOnly>,
     /// The option that reads the whole state graph
     pub(super) graph: Option<&'static str>,
     /// Whether the check writes its state graph as Graphviz DOT, whose nodes TLC labels
     draws_graph: bool,
+    /// Whether an effect-free run of the interpreter beside this check can answer in its place
+    pub(super) probes: bool,
+    /// Whether a CPU engine may answer
+    admits_cpu: bool,
+    /// Whether TLC's message stream takes its runtime events from the interpreter at once,
+    /// where a compiled engine was not asked for
+    streams_from_interpreter: bool,
+}
+
+/// A [`Plan`] joined with the spec that loaded, which settles who may search for the check
+pub(super) struct DispatchPlan<'a> {
+    pub(super) options: &'a Plan,
+    interpreter: Result<MayInterpret, NeedsCompiled>,
 }
 
 /// An option only a CPU search has, which keeps a check off the GPU
@@ -83,46 +135,82 @@ impl CpuOnly {
 }
 
 impl Plan {
-    /// Why the interpreter cannot search for this check whatever the spec, if anything
-    pub(super) fn needs_compiled(&self) -> Option<&'static str> {
+    /// Whether the interpreter has what the options ask for whatever the spec
+    fn interpreter(&self) -> Result<MayInterpret, NeedsCompiled> {
         if self.storage.checkpoint.active() {
-            Some("checkpoint recovery requires a compiled CPU search")
+            Err(NeedsCompiled::Checkpoint)
         } else if matches!(self.storage.table, Keys::Compact(_))
             || self.storage.spill.is_some()
             || self.storage.frontier.is_some()
         {
-            Some("compact tables, spill budgets and fixed frontiers require a compiled CPU search")
-        } else if self.spills_graph {
-            Some("WARPSPEC_LIVE_SPILL_RAM requires a compiled CPU search, whose graph can spill")
+            Err(NeedsCompiled::Storage)
         } else {
-            None
+            Ok(MayInterpret(()))
         }
     }
 
-    /// Why no engine can check `ready`'s spec under these options, if anything
-    pub(super) fn refuses(&self, ready: &ReadyRun<'_, LiveEffects>) -> Option<String> {
-        if matches!(self.storage.table, Keys::Compact(_)) && ready.has_view() {
-            return Some(warpspec_lir::meta::ViewMode::Compact.why().into());
+    /// Whether a spec that builds a temporal graph, as `has_liveness` says, builds it under a
+    /// memory budget, which only the compiled CPU search can spill past
+    pub(super) fn spills_graph(&self, has_liveness: bool) -> bool {
+        has_liveness && self.live_spill_ram.is_some()
+    }
+
+    /// Whether the table these options choose cannot key a spec's VIEW, as `has_view` says it has
+    pub(super) fn refuses_view(&self, has_view: bool) -> bool {
+        has_view && matches!(self.storage.table, Keys::Compact(_))
+    }
+
+    /// This plan for the spec `ready` loaded, or why no engine can check it under these options
+    pub(super) fn load(
+        &self,
+        ready: &ReadyRun<'_, LiveEffects>,
+    ) -> Result<DispatchPlan<'_>, String> {
+        if self.refuses_view(ready.has_view()) {
+            return Err(warpspec_lir::meta::ViewMode::Compact.why().into());
         }
-        (self.draws_graph && ready.has_alias()).then(|| {
-            "a DOT state graph under the cfg's ALIAS is not supported: TLC labels each node with \
-             the ALIAS's value, evaluating it once more for each state, and this graph holds the \
-             variables"
-                .into()
+        if self.draws_graph && ready.has_alias() {
+            return Err(
+                "a DOT state graph under the cfg's ALIAS is not supported: TLC labels each node \
+                 with the ALIAS's value, evaluating it once more for each state, and this graph \
+                 holds the variables"
+                    .into(),
+            );
+        }
+        let interpreter = self.interpreter().and_then(|may| {
+            if self.spills_graph(ready.has_liveness()) {
+                Err(NeedsCompiled::GraphSpill)
+            } else {
+                Ok(may)
+            }
+        });
+        Ok(DispatchPlan {
+            options: self,
+            interpreter,
         })
     }
+}
 
-    /// Whether an effect-free run of the interpreter beside this check can answer in its
-    /// place: a breadth-first search with no file of the command's own to write, on storage
-    /// the interpreter has, and with no user-requested compile budget that must stop the check
-    pub(super) fn probed(&self, r: &Request) -> bool {
-        matches!(r.mode, Mode::Bfs)
-            && self.graph.is_none()
-            && r.dumps.traces().next().is_none()
-            && self.needs_compiled().is_none()
-            && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
-            && !r.compile.locks_capacity()
-            && r.compile.max_code_bytes.is_none()
+impl DispatchPlan<'_> {
+    /// Whether the interpreter may search for this check, or the option that bars it
+    pub(super) fn interpreter(&self) -> Result<MayInterpret, NeedsCompiled> {
+        self.interpreter
+    }
+
+    /// Why the interpreter searches for the check with no compiled attempt, if it does. `streams`
+    /// says TLC's message stream follows the search
+    pub(super) fn interpreter_route(
+        &self,
+        ready: &ReadyRun<'_, LiveEffects>,
+        streams: bool,
+    ) -> Option<Route> {
+        // the startup machine owns checks with no state variables, including Init errors and
+        // finalizers. A CPU compiler choice only selects a state-space engine
+        if ready.is_stateless() && self.options.admits_cpu && self.interpreter.is_ok() {
+            return Some(Route::Stateless);
+        }
+        // the TLC protocol needs the run's own events, not just a compiled verdict
+        (streams && self.options.streams_from_interpreter && ready.needs_tlc_runtime())
+            .then_some(Route::TlcRuntime)
     }
 }
 
@@ -248,11 +336,10 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         memory,
     )
     .map_err(|e| Refusal::Storage(e.to_string()))?;
-    Ok(Plan {
+    let mut plan = Plan {
         storage,
         depth,
         live_spill_ram: r.storage.live_spill_ram,
-        spills_graph: false,
         cpu_only,
         graph,
         draws_graph: r
@@ -260,5 +347,35 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             .state
             .as_ref()
             .is_some_and(|d| matches!(d.format, interp::DumpFormat::Dot { .. })),
-    })
+        probes: false,
+        admits_cpu: match r.backend {
+            Backend::Automatic { .. } | Backend::Cpu(_) => true,
+            Backend::Gpu { .. } => false,
+        },
+        streams_from_interpreter: !matches!(r.mode, Mode::Continue)
+            && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
+                || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+    };
+    // a breadth-first search with no file of the command's own to write, on storage the
+    // interpreter has, and with no compile budget of the user's that must stop the check
+    plan.probes = matches!(r.mode, Mode::Bfs)
+        && plan.graph.is_none()
+        && r.dumps.traces().next().is_none()
+        && plan.interpreter().is_ok()
+        && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
+        && !r.compile.locks_capacity()
+        && r.compile.max_code_bytes.is_none();
+    Ok(plan)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{MayInterpret, Plan};
+
+    /// The proof the default options give
+    pub(crate) fn may_interpret() -> MayInterpret {
+        Plan::default()
+            .interpreter()
+            .expect("the default options bar nothing")
+    }
 }

@@ -1,9 +1,9 @@
 //! Bind each walk to one startup and publish only the verified result
-use super::policy::Policy;
+use super::policy::{FallbackDecision, Policy};
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CheckEffects, CpuOnly, Engine, ExecModel, Fallback, FallbackKind, Path, Route, Run, Source,
-    TraceWalks, TrapStage, eligibility, report,
+    CPU_REQUEST, CheckEffects, CpuOnly, Engine, ExecModel, Fallback, FallbackKind, MayInterpret,
+    Path, Route, Run, Source, TraceWalks, TrapStage, eligibility, report,
 };
 use crate::cache::{WarmJit, WarmLookup};
 use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
@@ -11,10 +11,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use std::time::Instant;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
-use warpspec_gen::pipeline::{
-    CompileOptions, CompileRequest, CompileTarget, DeclineReason, EffectGrant,
-    types::{GenerationLimit, LimitSource},
-};
+use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
     self as interp, LiveEffects, Options, ReadyRun, RunConfig, SimOptions, StartupOutcome, Stop,
@@ -123,7 +120,7 @@ fn execute(
     effects: &CheckEffects,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    let Some(policy) = Policy::of(cpu) else {
+    let Some(policy) = Policy::of(cpu, Ok(MayInterpret::walks())) else {
         output.record_fallback(FallbackKind::Routed(Route::Interpreter));
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);
@@ -131,10 +128,11 @@ fn execute(
     let engine = policy.engine();
     let retry =
         |ready: ReadyRun<'_, LiveEffects>, fallback: Fallback, output: &mut report::Output| {
-            if !policy.permits_fallback() {
-                output.record_fallback(fallback.kind);
-                return fallback.into_forced();
-            }
+            output.record_fallback(fallback.kind);
+            let fallback = match policy.decide(fallback) {
+                FallbackDecision::Stop(stop) => return stop,
+                FallbackDecision::Interpret(_, fallback) => fallback,
+            };
             output.start(Path::Fallback(fallback.clone()));
             match ready.walk() {
                 Ok(done) => Ok(report::Completion::finished(done)),
@@ -164,33 +162,16 @@ fn execute(
             return retry(ready, why, output);
         }
     };
-    let input = match snap.compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-        EffectGrant::Denied,
-    ))) {
+    let input = match snap.compiler_input(CPU_REQUEST) {
         Ok(i) => i,
         Err(e) => {
             return retry(ready, Fallback::startup(&e), output);
         }
     };
     let compilation = engine.compilation(opts);
-    let wants_cache_key = cache.is_some_and(|store| match engine {
-        Engine::Jit => store.keeps_images(),
-        Engine::Rustc => store.keeps_runners(),
-    });
-    let cache_key = wants_cache_key
-        .then(|| cache.and_then(|store| store.input_key(ready.source_deps(), &input, compilation)))
-        .flatten();
-    let image_key = match engine {
-        Engine::Jit => cache_key.as_ref().map(|k| k.key().clone()),
-        Engine::Rustc => None,
-    };
-    let warm = match engine {
-        Engine::Jit => cache_key
-            .as_ref()
-            .map_or(WarmLookup::Miss, |key| key.warm_jit(&input, opts)),
-        Engine::Rustc => WarmLookup::Miss,
-    };
-    let source = match warm {
+    let cache_key = engine.input_key(cache, &ready, &input, opts);
+    let image_key = engine.image(cache_key.as_ref());
+    let source = match engine.warm(cache_key.as_ref(), &input, opts) {
         // multi-action walks run `TraceWalk::Ordered`; upgrade a BFS-only cache entry once so
         // subsequent warm simulations load precompiled trace walks directly
         WarmLookup::Hit(warm)
@@ -211,22 +192,8 @@ fn execute(
                     let reason = super::lower_decline(e)?;
                     let kind = FallbackKind::from(&reason);
                     output.record_fallback(kind);
-                    if let DeclineReason::Encoding { name, limit } = &reason
-                        && (!policy.permits_fallback() || limit.source() == LimitSource::Requested)
-                    {
-                        return Ok(report::Completion::Encoding {
-                            name: name.clone(),
-                            limit: limit.clone(),
-                        });
-                    }
-                    if matches!(
-                        reason,
-                        DeclineReason::Budget {
-                            limit: GenerationLimit::Requested(_),
-                            ..
-                        }
-                    ) {
-                        return Err(Stop::Limit(reason.to_string()));
+                    if let Some(stop) = policy.limited(&reason) {
+                        return stop;
                     }
                     return retry(ready, Fallback::new(kind, reason.to_string()), output);
                 }
@@ -338,7 +305,6 @@ fn execute(
         exec_model
             .install_arena(exit.take_arena().as_deref())
             .map_err(Stop::Fault)?;
-        output.handles = exec_model.uses_intern();
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
@@ -382,14 +348,18 @@ fn execute(
         searched: Searched::Walks,
     };
     let warm = Candidate::of(&cold, &claim, output);
-    if let Some(why) = super::before_decode(&ready, &exec_model, policy.permits_fallback()) {
-        return retry(ready, Fallback::new(FallbackKind::Unsettled, why), output);
+    if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
+        return retry(ready, why, output);
     }
     let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
-    Ok(report::Completion::finished(finished))
+    let evidence = report::SearchEvidence {
+        handles: exec_model.uses_intern(),
+        ..Default::default()
+    };
+    Ok(report::Completion::searched(finished, evidence))
 }
 
 /// What a model lets compiled walks do, read the same way from either origin

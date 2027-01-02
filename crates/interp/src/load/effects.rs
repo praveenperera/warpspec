@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpDef, OpId, VarId};
 use warpspec_syntax::lower;
 
-use crate::reach::{callee, mentions, ops_reach};
+use crate::reach::{ActiveCode, callee, mentions, ops_reach};
 pub(super) use crate::reach::{ops_reaching_expr, reaches_expr};
 use crate::value::Interner;
 
@@ -28,27 +28,21 @@ pub(super) fn op_effects(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, is_effect_bi)
 }
 
-/// Whether computing each operator once more may show, as TLC computes a cfg substitution
-/// for each module extending the one declaring its constant: it reaches an effect
-/// [`op_effects`] finds other than an environment read or a file read unless
-/// the spec may write a file or start a process. TLC evaluates nothing but what its
-/// definitions without parameters and the `assumes` reach, and the definitions the cfg names
-/// are among them
+/// Whether computing each operator once more may show: it reaches an effect [`op_effects`] finds
+/// other than an environment read, or a file read unless code that runs may write a file or start
+/// a process
 pub(super) fn op_repeat_shows(
-    ops: &[OpDef],
-    assumes: &[(String, Expr)],
+    active: &ActiveCode<'_>,
     seeded: bool,
     makes_strings: &[bool],
 ) -> Vec<bool> {
-    let changes_files = |bi: &BuiltinId| matches!(bi, BuiltinId::Java(j) if j.id().changes_files());
-    let changes = ops_reaching(ops, changes_files);
-    let changes_files = ops
-        .iter()
-        .zip(&changes)
-        .any(|(op, &c)| c && op.params.is_empty())
-        || assumes
-            .iter()
-            .any(|(_, e)| expr_reaches(e, &changes, changes_files));
+    let ops = active.ops();
+    let changes_files = active.bodies().any(|e| {
+        mentions(
+            e,
+            |node| matches!(&node.kind, ExprKind::Builtin(bi, _) if is_writer_bi(bi)),
+        )
+    });
     let mut shows = ops_reaching(ops, |bi| match bi {
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
         // draw for an extending module is unobservable unless it also makes strings whose
@@ -65,6 +59,11 @@ pub(super) fn op_repeat_shows(
         }
     }
     shows
+}
+
+/// Whether `bi` may write a file or start a process
+pub(super) fn is_writer_bi(bi: &BuiltinId) -> bool {
+    matches!(bi, BuiltinId::Java(j) if j.id().changes_files())
 }
 
 /// Which definitions may reach an operation the interpreter cannot evaluate

@@ -1,4 +1,7 @@
-//! Stops start with an empty report, never a partially published answer
+//! Stops start with an empty report, never a partially published answer.
+//!
+//! A [`StopCause`] holds the evidence its reason allows and no other, so a stop has nowhere to put
+//! a verdict, totals or an answer's trace
 use super::render::Unread;
 use super::transcript::StopTranscript;
 use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
@@ -20,7 +23,8 @@ pub(crate) struct StopNotice<'a> {
     pub(crate) cause: StopCause<'a>,
 }
 
-/// What a stop is about where its tag does not say
+/// What a stop is about where its tag does not say, with the only evidence a report of it shows
+/// beside what startup printed
 pub(crate) enum StopCause<'a> {
     Other,
     /// The interpreter ran once the compiler declined the spec, and does not support it either
@@ -46,6 +50,12 @@ pub(crate) enum StopCause<'a> {
     },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding(Option<warpspec_abi::TrapReason>),
+    /// One of the `_POSSIBLE` predicates and POSTCONDITIONs stopped the check
+    Checks(FinalChecks<'a>),
+    /// How far a compiled search came and the path it reached
+    Overflow(&'a Overflow),
+    /// The search filled its table, once it had printed these, startup's prints first
+    FullTable(&'a PrintLog),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,22 +69,9 @@ pub(crate) enum ConfigFault {
     File(ErrorKind),
 }
 
-/// The evidence a stopped check may show beside why it stopped, which is never an answer's
-pub(super) enum StopExtras<'a> {
-    None,
-    /// The `_POSSIBLE` predicates and POSTCONDITIONs, one of which stopped the check
-    Checks(FinalChecks<'a>),
-    /// How far a compiled search came and the path it reached
-    Overflow(&'a Overflow),
-    /// Everything a search that filled its table had printed, startup's prints first
-    FullTable {
-        printed: &'a PrintLog,
-    },
-}
-
 /// What the checks after the search found, and the log that holds what they printed
 #[derive(Clone, Copy)]
-pub(super) struct FinalChecks<'a> {
+pub(crate) struct FinalChecks<'a> {
     pub(super) post: &'a Postconditions,
     pub(super) prints: &'a PrintLog,
 }
@@ -105,8 +102,8 @@ impl Output {
     }
 }
 
-/// Publishes a stop that has nothing to show but what startup printed and why it stopped
-fn plain(
+/// Publishes a stop with what startup printed and why it stopped
+fn publish(
     output: &Output,
     tag: StopTag,
     message: &str,
@@ -114,34 +111,19 @@ fn plain(
     startup: &[Vec<String>],
     cause: StopCause<'_>,
 ) -> ExitCode {
-    publish(
-        output,
-        startup,
-        StopExtras::None,
-        StopNotice {
-            tag,
-            message,
-            hint,
-            cause,
-        },
-    )
-}
-
-fn publish(
-    output: &Output,
-    startup: &[Vec<String>],
-    allowed: StopExtras<'_>,
-    stop: StopNotice<'_>,
-) -> ExitCode {
-    output
-        .renderer()
-        .stop(&StopTranscript::new(startup, allowed, stop))
+    let stop = StopNotice {
+        tag,
+        message,
+        hint,
+        cause,
+    };
+    output.renderer().stop(&StopTranscript::new(startup, stop))
 }
 
 /// A check stopped before it began, on how it was run rather than on its spec
 pub(super) fn unstarted(output: &Output, message: &str, hint: Option<&str>) -> ExitCode {
     let tag = StopTag::Kind(StopKind::Usage);
-    plain(output, tag, message, hint, &[], StopCause::Other)
+    publish(output, tag, message, hint, &[], StopCause::Other)
 }
 
 /// A failed check operation never inherits the backend's refusal or any search evidence
@@ -152,14 +134,14 @@ pub(super) fn fault(
 ) -> ExitCode {
     let tag = StopTag::Reason(StopDisposition::Fault);
     let error = error.to_string();
-    plain(output, tag, &error, None, startup, StopCause::Other)
+    publish(output, tag, &error, None, startup, StopCause::Other)
 }
 
 /// A rustc runner that cannot be compiled for want of cargo
 pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
     let tag = StopTag::Kind(StopKind::Build);
     let hint = Some(NoCargo::HINT);
-    plain(
+    publish(
         output,
         tag,
         &NoCargo.to_string(),
@@ -171,7 +153,7 @@ pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
 
 /// The message of a check the interpreter cannot take over for `reason`, once the compiled
 /// pipeline stopped for `why`
-pub(crate) fn uncompiled(reason: &str, why: &str) -> String {
+fn uncompiled(reason: &str, why: &str) -> String {
     format!("{reason}. Compilation stopped because {why}")
 }
 
@@ -184,7 +166,7 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
         None => (why, StopCause::Other),
     };
     let tag = StopTag::Declined;
-    plain(output, tag, &message, output.hint, startup, cause)
+    publish(output, tag, &message, output.hint, startup, cause)
 }
 
 pub(super) fn encoding(
@@ -196,7 +178,7 @@ pub(super) fn encoding(
     let tag = StopTag::Kind(StopKind::EncodingOverflow);
     let message = format!("Encoding overflow: {name} {limit}");
     let cause = StopCause::Encoding { name, limit };
-    plain(output, tag, &message, None, startup, cause)
+    publish(output, tag, &message, None, startup, cause)
 }
 
 pub(super) fn runner_encoding(
@@ -206,7 +188,7 @@ pub(super) fn runner_encoding(
     reason: Option<warpspec_abi::TrapReason>,
 ) -> ExitCode {
     let tag = StopTag::Kind(StopKind::EncodingOverflow);
-    plain(
+    publish(
         output,
         tag,
         message,
@@ -216,24 +198,42 @@ pub(super) fn runner_encoding(
     )
 }
 
-pub(super) fn show(
+pub(super) fn show(output: &Output, stop: &Stop, startup: &[Vec<String>]) -> ExitCode {
+    shown(output, stop, startup, &[])
+}
+
+/// The stop of a check whose search stands, but whose `checks` after it gave no answer for `why`
+pub(super) fn checks(
     output: &Output,
-    stop: &Stop,
+    why: String,
+    checks: FinalChecks<'_>,
     startup: &[Vec<String>],
-    allowed: StopExtras<'_>,
 ) -> ExitCode {
-    shown(output, stop, startup, &[], allowed)
+    let (tag, hint) = unsupported(output);
+    let stop = Stop::Unsupported(why);
+    let message = stop.message();
+    let cause = StopCause::Checks(checks);
+    publish(output, tag, &message, hint, startup, cause)
+}
+
+/// How a refusal is tagged and hinted at, by how far the check got and whether the GPU it was
+/// asked to run on refused it
+fn unsupported(output: &Output) -> (StopTag, Option<&str>) {
+    match output.stage {
+        // no engine was asked yet, so the refusal is of the spec, as a compiler's is
+        Stage::Startup => (StopTag::Declined, output.hint),
+        Stage::Options | Stage::Search => {
+            match output.decline.as_ref().filter(|d| d.is_refused()) {
+                Some(decline) => (decline.stop_tag(), decline.hint()),
+                None => (StopTag::Reason(StopDisposition::Unsupported), output.hint),
+            }
+        }
+    }
 }
 
 /// [`show`], once startup printed `startup` and warned of the constant-level INVARIANTs
 /// `warned`, which TLC's message stream shows before a stop on the cfg
-fn shown<'a>(
-    output: &Output,
-    stop: &'a Stop,
-    startup: &[Vec<String>],
-    warned: &[String],
-    mut allowed: StopExtras<'a>,
-) -> ExitCode {
+fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String]) -> ExitCode {
     let message = stop.message();
     let config = |fault| {
         (
@@ -241,33 +241,28 @@ fn shown<'a>(
             StopCause::Config { fault, warned },
         )
     };
-    let (mut tag, cause) = match stop {
+    let mut hint = output.hint;
+    let (tag, cause) = match stop {
         Stop::Startup {
             stop,
             prints,
             warned,
-        } => return shown(output, stop, prints, warned, allowed),
+        } => return shown(output, stop, prints, warned),
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
-            return plain(
-                output,
+            hint = Some("Check temporal formulas with PROPERTY.");
+            (
                 StopTag::Kind(StopKind::InvariantLevel),
-                &message,
-                Some("Check temporal formulas with PROPERTY."),
-                startup,
                 StopCause::InvariantLevel(name),
-            );
+            )
         }
         Stop::Tautology => (
             StopTag::Kind(StopKind::Tautology),
             StopCause::Tautology { warned },
         ),
         Stop::Unsupported(_) => {
-            let tag = match output.stage {
-                // no engine was asked yet, so the refusal is of the spec, as a compiler's is
-                Stage::Startup => StopTag::Declined,
-                Stage::Options | Stage::Search => StopTag::Reason(StopDisposition::Unsupported),
-            };
+            let (tag, why) = unsupported(output);
+            hint = why;
             (tag, StopCause::Other)
         }
         Stop::MaybeEval(_) => (
@@ -292,30 +287,13 @@ fn shown<'a>(
         Stop::MissingNext => config(ConfigFault::MissingNext),
         Stop::ConfigFile(kind, _) => config(ConfigFault::File(*kind)),
         Stop::Config(e) => config(ConfigFault::Spec(e.fault)),
-        Stop::TableFull(p) => {
-            allowed = StopExtras::FullTable { printed: p };
-            (StopTag::Kind(StopKind::Capacity), StopCause::Other)
-        }
+        Stop::TableFull(printed) => (
+            StopTag::Kind(StopKind::Capacity),
+            StopCause::FullTable(printed),
+        ),
         Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), StopCause::Other),
     };
-    let mut hint = output.hint;
-    if tag.reason() == Some(StopDisposition::Unsupported)
-        && let Some(decline) = output.decline.as_ref().filter(|d| d.is_refused())
-    {
-        tag = decline.stop_tag();
-        hint = decline.hint();
-    }
-    publish(
-        output,
-        startup,
-        allowed,
-        StopNotice {
-            tag,
-            message: &message,
-            hint,
-            cause,
-        },
-    )
+    publish(output, tag, &message, hint, startup, cause)
 }
 
 pub(crate) struct Overflow {
@@ -443,13 +421,9 @@ impl Overflow {
                 None => format!("Encoding overflow evaluating invariant {name}"),
             },
         };
-        let stop = StopNotice {
-            tag: StopTag::Kind(StopKind::EncodingOverflow),
-            message: &message,
-            hint: None,
-            cause: StopCause::Other,
-        };
-        publish(output, startup, StopExtras::Overflow(self), stop)
+        let tag = StopTag::Kind(StopKind::EncodingOverflow);
+        let cause = StopCause::Overflow(self);
+        publish(output, tag, &message, None, startup, cause)
     }
 
     /// How the path to the state is shown

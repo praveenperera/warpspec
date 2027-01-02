@@ -27,7 +27,7 @@ use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Admitted, kept_state};
-use crate::check::verdict::{CheckError, NextCause, Raised, Replay, Verdict};
+use crate::check::verdict::{CheckError, CheckRaised, NextCause, Replay, Verdict};
 use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -770,12 +770,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             Ok(_) => {
                                 let breach = Breach::Error {
                                     message: CheckError::predicate(self.prog, inv.expr, name),
-                                    raised: Raised::NotBoolean,
+                                    raised: CheckRaised::NotBoolean,
                                 };
                                 return Ok(Some(Failure::Invariant(k, at(&went), breach)));
                             }
                             Err(f) => {
-                                if let Some(raised) = Raised::of(&f) {
+                                if let Some(raised) = CheckRaised::of(&f) {
                                     let breach = Breach::Error {
                                         message: CheckError::raised(f)?,
                                         raised,

@@ -206,34 +206,35 @@ pub(super) fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
 /// The `i`th subset of `base`, a listed set, in TLC's order on sets: by size, then by members in
 /// order, so `SUBSET S` is walked without listing it
 pub fn subset_at(base: &[Value], mut i: u128) -> Value {
-    let n = base.len() as u128;
-    // binomials C(m, j) for m <= n. One past 128 bits stays above any rank a walk reaches
-    let choose = |m: u128, j: u128| -> u128 {
-        if j > m {
-            return 0;
-        }
-        let j = j.min(m - j);
-        (0..j).fold(1u128, |c, t| c.saturating_mul(m - t) / (t + 1))
-    };
-    let mut k = 0;
-    while i >= choose(n, k) {
-        i -= choose(n, k);
-        k += 1;
+    let n = base.len();
+    // `count * by / of`, exact for the counts of any rank a walk reaches: one that saturates
+    // stays far above it
+    let scaled = |count: u128, by: usize, of: usize| count.saturating_mul(by as u128) / of as u128;
+    // the subsets of `left` members, C(n, left) of them, which hold the `i`th
+    let mut left = 0;
+    let mut subsets = 1;
+    while i >= subsets {
+        i -= subsets;
+        subsets = scaled(subsets, n - left, left + 1);
+        left += 1;
     }
-    // the rank-`i` k-combination of 0..n in lexicographic order
-    let mut out = Vec::with_capacity(k as usize);
-    let mut c = 0;
-    for j in 0..k {
-        loop {
-            let after = choose(n - 1 - c, k - 1 - j);
-            if i < after {
-                break;
-            }
-            i -= after;
-            c += 1;
+    let mut out = Vec::with_capacity(left);
+    let mut at = 0;
+    while left > 1 {
+        // those that hold the member at `at` come before those that do not
+        let with = scaled(subsets, left, n - at);
+        if i < with {
+            out.push(base[at].clone());
+            subsets = with;
+            left -= 1;
+        } else {
+            i -= with;
+            subsets -= with;
         }
-        out.push(base[c as usize].clone());
-        c += 1;
+        at += 1;
+    }
+    if left == 1 {
+        out.push(base[at + i as usize].clone());
     }
     Value::set_sorted(Items::small(out))
 }
@@ -762,7 +763,6 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
     if lists_into_vector(l) {
         budget.check_set_size(walked.len() as u64)?;
     }
-    let out = budget.vec_of(&walked)?;
     if !cached {
         // TLC normalizes the enumeration where something first walks or compares it, so a
         // walk that sorts as TLC sorts and repeats nothing is that sorted set; a walk whose
@@ -773,11 +773,61 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
             Err(f) if f.is_refusal() => return Err(f),
             Err(_) => {}
         }
-        return Value::enumeration(out, budget);
+        return Value::enumeration(budget.vec_of(&walked)?, budget);
     }
+    let out = budget.vec_of(&walked)?;
     // `deepNormalize()` normalizes each member before the enumeration itself
     for x in &out {
         x.deep_normalize(budget)?;
     }
     Value::set_unsized(out, budget, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ints(xs: &[i64]) -> Value {
+        Value::set_sorted(Items::small(xs.iter().map(|&x| Value::Int(x)).collect()))
+    }
+
+    #[test]
+    fn subsets_come_by_size_then_by_members() {
+        let base: Vec<Value> = (0..4).map(Value::Int).collect();
+        let want: [&[i64]; 16] = [
+            &[],
+            &[0],
+            &[1],
+            &[2],
+            &[3],
+            &[0, 1],
+            &[0, 2],
+            &[0, 3],
+            &[1, 2],
+            &[1, 3],
+            &[2, 3],
+            &[0, 1, 2],
+            &[0, 1, 3],
+            &[0, 2, 3],
+            &[1, 2, 3],
+            &[0, 1, 2, 3],
+        ];
+        for (i, xs) in want.into_iter().enumerate() {
+            assert_eq!(subset_at(&base, i as u128), ints(xs), "subset {i}");
+        }
+        // 1 empty set, 360 singletons and 64,620 pairs come before the triples, the last of
+        // which is followed by the first set of 4
+        let base: Vec<Value> = (0..360).map(Value::Int).collect();
+        let triples = 360 * 359 * 358 / 6;
+        for (i, xs) in [
+            (360, &[359][..]),
+            (361, &[0, 1]),
+            (64_980, &[358, 359]),
+            (64_981, &[0, 1, 2]),
+            (64_980 + triples, &[357, 358, 359]),
+            (64_981 + triples, &[0, 1, 2, 3]),
+        ] {
+            assert_eq!(subset_at(&base, i), ints(xs), "subset {i}");
+        }
+    }
 }

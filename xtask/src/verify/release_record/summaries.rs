@@ -16,6 +16,8 @@ use crate::verify::tlc_suite::{
 
 #[path = "collect.rs"]
 pub(crate) mod collect;
+#[path = "refusals.rs"]
+mod refusals;
 const BASELINE: &str = include_str!("../../../../results/tlc-suite/baseline.tsv");
 const MODELS: &str = include_str!("../../../../results/examples-models.tsv");
 const EXAMPLES: &str = include_str!("../../../../results/examples-revision.txt");
@@ -251,6 +253,20 @@ pub(super) enum Backend {
 pub(super) struct Pair {
     pub(super) baseline: Outcome,
     pub(super) candidate: Outcome,
+    /// What TLC prints, where the two answers differ only in their prints and nowhere else
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tlc_prints: Option<TlcPrints>,
+}
+
+/// TLC's own prints on a model. Each answer's prints are right if their digest is this one, so
+/// the evidence cannot confirm two different outputs
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum TlcPrints {
+    /// A run of TLC that gave the same exit code, and any state counts it reports, printed this
+    Printed { sha256: Sha256Digest },
+    /// TLC did not run or finish, or it gave another answer
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,7 +290,7 @@ pub(super) struct Answer {
     pub(super) legacy: Option<LegacyReport>,
     pub(super) verdict: WarpspecResult,
     pub(super) exit_code: i32,
-    /// The backend it answered on; none only for an error before any backend ran
+    /// The backend it answered on; none only where startup settled the answer
     pub(super) backend: Option<Backend>,
     /// What decided the answer, where a configuration's backend rule turns on it
     pub(super) origin: Origin,
@@ -293,6 +309,9 @@ pub(super) struct Answer {
 pub(super) enum Origin {
     /// An error settled before a backend ran
     Startup,
+    /// A pass over a model with no states to search, such as one that only checks its
+    /// ASSUMEs, settled before a backend ran
+    NoStates,
     /// The check itself, on its backend
     Check,
     /// Init's own evaluation fault (`init_evaluation`) on the interpreter. The compiler
@@ -337,6 +356,15 @@ pub(super) struct Counts {
     pub(super) distinct: u64,
     pub(super) generated: u64,
     pub(super) depth: u64,
+}
+
+impl Counts {
+    /// A check that found no states
+    pub(super) const ZERO: Self = Self {
+        distinct: 0,
+        generated: 0,
+        depth: 0,
+    };
 }
 
 /// A corpus model's TLC success agrees with a successful answer with the same totals
@@ -409,6 +437,16 @@ impl Outcome {
                         return None;
                     }
                     Origin::Startup => return Some("invalid startup error".into()),
+                    Origin::NoStates
+                        if a.verdict == WarpspecResult::Ok
+                            && a.totals == Totals::Counts(Counts::ZERO)
+                            && a.witness == Witness::None
+                            && a.backend.is_none()
+                            && policy == CorpusPolicy::Strict =>
+                    {
+                        return None;
+                    }
+                    Origin::NoStates => return Some("invalid pass without states".into()),
                     Origin::Check if a.backend.is_none() => {
                         return Some(format!("a {:?} answer without its backend", a.verdict));
                     }
@@ -449,10 +487,22 @@ impl Answer {
     }
 
     /// Whether two answers are the same: the verdict, exit code, totals, failure and prints
-    /// exactly, and the same counterexample or two that TLC confirms, which are equally valid
-    /// witnesses of the same failure
+    /// exactly, and equally valid counterexamples
     fn equivalent(&self, other: &Self) -> bool {
-        let witness = match (&self.witness, &other.witness) {
+        self.same_witness(other) && self.same_result(other)
+    }
+
+    /// Whether two answers are the same except for what the model printed
+    fn differs_only_in_prints(&self, other: &Self) -> bool {
+        self.prints_sha256 != other.prints_sha256
+            && self.same_witness(other)
+            && self.same_failure(other)
+    }
+
+    /// Whether two counterexamples are the same, or both confirmed by TLC, which are equally
+    /// valid witnesses of the same failure
+    fn same_witness(&self, other: &Self) -> bool {
+        match (&self.witness, &other.witness) {
             (Witness::None, Witness::None) => true,
             (
                 Witness::Trace {
@@ -465,8 +515,7 @@ impl Answer {
                 },
             ) => a == b || (*x == WitnessCheck::Confirmed && *y == WitnessCheck::Confirmed),
             _ => false,
-        };
-        witness && self.same_result(other)
+        }
     }
 
     /// Whether this answer is `before` with a counterexample TLC refutes replaced by one it
@@ -489,11 +538,46 @@ impl Answer {
 
     /// Whether two answers agree on everything but their counterexample
     fn same_result(&self, other: &Self) -> bool {
+        self.same_failure(other) && self.prints_sha256 == other.prints_sha256
+    }
+
+    /// Whether two answers have the same verdict, exit code, totals and failure
+    fn same_failure(&self, other: &Self) -> bool {
         self.verdict == other.verdict
             && self.exit_code == other.exit_code
             && self.totals == other.totals
             && self.failure_sha256 == other.failure_sha256
-            && self.prints_sha256 == other.prints_sha256
+    }
+}
+
+impl Pair {
+    /// Whether only TLC can tell which of the two answers' prints are right
+    pub(super) fn needs_tlc_prints(baseline: &Outcome, candidate: &Outcome) -> bool {
+        baseline
+            .answer()
+            .zip(candidate.answer())
+            .is_some_and(|(b, c)| b.differs_only_in_prints(c))
+    }
+
+    /// Whether the candidate corrects the baseline's prints to TLC's, or why its different
+    /// prints cannot stand. False where the prints are not all that differs
+    fn corrects_prints(&self) -> Result<bool, String> {
+        let needed = Self::needs_tlc_prints(&self.baseline, &self.candidate);
+        match (&self.tlc_prints, self.candidate.answer()) {
+            (None, _) if !needed => Ok(false),
+            (Some(_), _) if !needed => {
+                Err("TLC's prints are recorded for runs that do not differ only in prints".into())
+            }
+            (Some(TlcPrints::Printed { sha256 }), Some(c)) if *sha256 == c.prints_sha256 => {
+                Ok(true)
+            }
+            (Some(TlcPrints::Printed { .. }), _) => {
+                Err("the prints changed, and TLC does not print the candidate's".into())
+            }
+            (None | Some(TlcPrints::Unavailable), _) => {
+                Err("the prints changed, and no run of TLC shows which are right".into())
+            }
+        }
     }
 }
 
@@ -840,7 +924,7 @@ impl CorpusRuns {
                 invalid(format!("{label} unknown corpus model {name}"));
                 continue;
             };
-            match judge_pair(config, pair, result.success()) {
+            match judge_pair(name, config, pair, result.success()) {
                 Ok(ok) => verified += u64::from(ok),
                 Err(why) => invalid(format!("{label} corpus answer for {name}: {why}")),
             }
@@ -919,13 +1003,16 @@ fn parse_oracles(tsv: &str) -> Result<BTreeMap<&str, OracleResult>> {
     Ok(oracles)
 }
 
-/// One model's pair of runs in `config`, against TLC's success where the oracle records one:
+/// One pair of `model`'s runs in `config`, against TLC's success where the oracle records one:
 /// whether the candidate is verified evidence, or why the pair fails. A candidate that
 /// disagrees with TLC fails even when the baseline gave the same wrong answer, though a narrow
 /// stop may replace a wrong answer. Without an oracle a candidate may only repeat the
-/// baseline's answer or replace a refuted counterexample with a confirmed one or a narrow
-/// refusal. None of these changes count as evidence
+/// baseline's answer, replace a refuted counterexample with a confirmed one or a narrow
+/// refusal, or give a reviewed refusal ([`refusals::accepts`]) in place of an unsound answer.
+/// None of these changes count as evidence. With or without an oracle, prints that differ from
+/// the baseline's pass only when TLC's own run printed exactly the candidate's
 pub(super) fn judge_pair(
+    model: &str,
     config: CorpusConfig,
     pair: &Pair,
     oracle: Option<&Totals>,
@@ -941,6 +1028,7 @@ pub(super) fn judge_pair(
     if pair.candidate.answer().is_some_and(Answer::refuted) {
         return Err("TLC refutes the candidate's counterexample".into());
     }
+    let corrects_prints = pair.corrects_prints()?;
     let expected = match (oracle, pair.baseline.answer()) {
         // TLC's answer, once given, must stay
         (Some(tlc), Some(b)) if tlc.agrees(b) => oracle::Expected::MatchTlc(tlc.clone()),
@@ -948,7 +1036,8 @@ pub(super) fn judge_pair(
         (Some(tlc), _) => oracle::Expected::NarrowRefusal(Some(tlc.clone())),
         (None, _) => oracle::Expected::Unjudged,
     };
-    let same = |b: &Answer| pair.candidate.answer().is_some_and(|c| b.equivalent(c));
+    let same =
+        |b: &Answer| corrects_prints || pair.candidate.answer().is_some_and(|c| b.equivalent(c));
     match expected.judge(&pair.candidate.observed()) {
         Judgment::Failed(f) => Err(f.to_string()),
         // where both releases gave TLC's answer, the prints, failure and witness must hold too
@@ -962,6 +1051,7 @@ pub(super) fn judge_pair(
             (Some(b), None) if b.refuted() && matches!(pair.candidate, Outcome::Stopped { .. }) => {
                 Ok(false)
             }
+            (Some(_), None) if refusals::accepts(model, config, pair) => Ok(false),
             (Some(b), Some(c)) if c.fixes_witness_of(b) => Ok(false),
             (Some(b), _) if !same(b) => Err("changed an answer no oracle can judge".into()),
             _ => Ok(false),

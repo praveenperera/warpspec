@@ -20,7 +20,7 @@ use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
 use crate::check::report::{InitCount, Stats};
 use crate::check::search::{Explored, Search};
-use crate::check::verdict::{NextCause, Pruner, Raised, Verdict};
+use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
 use crate::check::witness::{
     ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
@@ -312,7 +312,7 @@ impl Evidence for Claimed {
         m: &Machine<'_>,
         state: State<'_>,
         index: usize,
-        raised: Raised,
+        raised: CheckRaised,
     ) -> R<()> {
         let mismatch = || WitnessMismatch::InitialConstraintMismatch { index };
         let Terminal::Init(claim::InitExit {
@@ -326,7 +326,7 @@ impl Evidence for Claimed {
         check(
             which.index as usize == index
                 && constraints.get(index).and_then(|c| c.name) == Some(which.name.as_str())
-                && raised.claimed() == Some(fault.raised),
+                && raised.may_be_claimed(fault.raised),
             mismatch,
         )?;
         self.0
@@ -398,7 +398,8 @@ impl Evidence for Claimed {
                 expected_atom: which.name.as_str().to_owned(),
                 actual_atom: error.atom.clone(),
                 expected_raised: fault.raised,
-                actual_raised: Raised::of(&error.error.to_fault()).and_then(Raised::claimed),
+                actual_raised: CheckRaised::of(&error.error.to_fault())
+                    .and_then(CheckRaised::claimed),
             }
         })?;
         w.settle(s)
@@ -437,7 +438,7 @@ impl Evidence for Claimed {
         else {
             return Err(WitnessMismatch::ExpectedInitialGenerationFault.into_fault());
         };
-        let actual_raised = Raised::of(error).and_then(Raised::claimed);
+        let actual_raised = CheckRaised::of(error).and_then(CheckRaised::claimed);
         check(site.site == 0 && actual_raised == Some(site.raised), || {
             WitnessMismatch::InitialGenerationFaultMismatch {
                 site: site.site,
@@ -461,6 +462,55 @@ impl Evidence for Claimed {
             failure.ok_or_else(|| WitnessMismatch::MissingInitialCheckFailure.into_fault())?,
         )
         .map(drop)
+    }
+
+    fn initial_class(s: &Search<'_, '_, Self>, raised: CheckRaised) -> R<()> {
+        use claim::{InitFault, InitialCheck as I, Predicate};
+        let Terminal::Init(claim::InitExit {
+            failure: InitFault::Check(claimed),
+            ..
+        }) = s.evidence.0.terminal()?
+        else {
+            return Err(WitnessMismatch::MissingInitialCheckFailure.into_fault());
+        };
+        let stated = match claimed {
+            I::Constraint { fault, .. }
+            | I::Atom { fault, .. }
+            | I::Invariant {
+                predicate: Predicate::Raised { fault },
+                ..
+            }
+            | I::Property {
+                predicate: Predicate::Raised { fault },
+                ..
+            } => fault.raised,
+            // the first pass fingerprints without sources, as the claim does, and checked it
+            I::View { .. } => return Ok(()),
+            // the model kept no class, so the replayed error supplies it
+            I::Invariant {
+                predicate: Predicate::Unclassified {},
+                ..
+            }
+            | I::Property {
+                predicate: Predicate::Unclassified {},
+                ..
+            } => return Ok(()),
+            I::Invariant {
+                predicate: Predicate::Violated {} | Predicate::EncodingOverflow { .. },
+                ..
+            }
+            | I::Property {
+                predicate: Predicate::Violated {} | Predicate::EncodingOverflow { .. },
+                ..
+            } => return Err(WitnessMismatch::MissingInitialCheckFailure.into_fault()),
+        };
+        let actual_raised = raised.claimed();
+        check(actual_raised == Some(stated), || {
+            WitnessMismatch::InitialClassMismatch {
+                expected_raised: stated,
+                actual_raised,
+            }
+        })
     }
 
     fn accept(s: &Search<'_, '_, Self>, failure: Failure) -> R<VerifiedFailure> {
@@ -566,7 +616,8 @@ impl WireReplay {
                         expected_atom: raised.atom.name.as_str().to_owned(),
                         actual_atom: atom.clone(),
                         expected_raised: raised.fault.raised,
-                        actual_raised: Raised::of(&error.to_fault()).and_then(Raised::claimed),
+                        actual_raised: CheckRaised::of(&error.to_fault())
+                            .and_then(CheckRaised::claimed),
                     }
                 });
             }
@@ -580,10 +631,14 @@ impl WireReplay {
         let invariant = |which: &claim::Check, k| s.props.invariants.names(k, which);
         let initial_part = |which: &claim::Check, k| s.props.init_props.names(k, which);
         let action_part = |which: &claim::Check, k| s.props.action_props.names(k, which);
-        let predicate = |p: &claim::Predicate, raised: Option<Raised>| match (p, raised) {
+        let predicate = |p: &claim::Predicate, raised: Option<CheckRaised>| match (p, raised) {
             (claim::Predicate::Violated {}, None) => true,
             (claim::Predicate::Raised { fault }, Some(r)) => {
-                fault.site == 0 && r.claimed() == Some(fault.raised)
+                fault.site == 0
+                    && match initial {
+                        Some(_) => r.may_be_claimed(fault.raised),
+                        None => r.claimed() == Some(fault.raised),
+                    }
             }
             // the model kept no class, so the replayed error supplies it
             (claim::Predicate::Unclassified {}, Some(r)) => r.claimed().is_some(),
@@ -753,7 +808,7 @@ impl WireReplay {
 fn raises(which: &claim::Check, fault: claim::Fault, atom: &str, error: &TlcError) -> bool {
     which.name.as_str() == atom
         && fault.site == 0
-        && Raised::of(&error.to_fault()).and_then(Raised::claimed) == Some(fault.raised)
+        && CheckRaised::of(&error.to_fault()).and_then(CheckRaised::claimed) == Some(fault.raised)
 }
 
 fn describe_predicate(p: &claim::Predicate) -> String {
@@ -908,7 +963,7 @@ fn describe_failure(s: &Search<'_, '_, Claimed>, f: &Failure) -> String {
         Failure::Next(b) => format!("next {:?} (raised {:?})", b.cause, b.raised()),
         Failure::Liveness { atom, error, .. } => format!(
             "liveness atom {atom} (raised {:?})",
-            Raised::of(&error.to_fault()).and_then(Raised::claimed)
+            CheckRaised::of(&error.to_fault()).and_then(CheckRaised::claimed)
         ),
     }
 }

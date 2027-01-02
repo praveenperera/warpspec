@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.0] - 2026-12-31
+## [0.5.0] - 2027-01-01
 
 This release replaces the compiler. Every compiled backend now runs the same typed, verified intermediate code, so more specs compile. The interpreter follows TLC's evaluation order in many more cases, and a check that cannot establish an answer stops instead of guessing.
 

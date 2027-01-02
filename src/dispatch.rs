@@ -1,7 +1,24 @@
 //! Decide which search can run before it can produce any effects
+//!
+//! A check moves one way through these types, each built only by the step before it:
+//!
+//! 1. [`plan::preflight`] reads the command line into a [`Plan`]
+//! 2. [`Plan::load`] joins it with the spec that loaded, which settles whether the interpreter
+//!    may search ([`plan::MayInterpret`]) or an option bars it ([`plan::NeedsCompiled`])
+//! 3. [`policy::Policy::of`] joins that with the CPU engine asked for
+//! 4. a compiled attempt gives an answer, a [`Fallback`], or the compiler's
+//!    [`DeclineReason`](pipeline::DeclineReason)
+//! 5. [`policy::Policy::decide`] gives the interpreter the check or stops it. After a decline,
+//!    [`policy::Policy::after_decline`] may also have it check the initial states alone
+//!
+//! Beside them tier 0's probe ([`tier0::Race`]) runs the interpreter with no effects while the
+//! check's own machine ([`CheckEffects`]) keeps them. A compiled search is denied every effect
+//! ([`COMPILED_EFFECTS`]), so a spec that prints as it searches is declined by the compiler and
+//! its probe is refused: the interpreter answers it under `auto`, and `jit` stops with no answer
+use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
     progress, report,
-    request::{Backend, Cpu, CpuChoice, Mode, Request},
+    request::{Backend, Cpu, Mode, Request},
     runner::{
         TakeLine,
         jit::{JitError, JitRun},
@@ -19,7 +36,8 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::HostExit;
 use warpspec_interp::{
-    self as interp, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome, Stop,
+    self as interp, CompilerInput, LiveEffects, PackedModel, ReadyRun, RunConfig, StartupOutcome,
+    Stop,
 };
 use warpspec_lir::ir::InitReplay;
 use warpspec_value::canon::MadeStrings;
@@ -37,9 +55,9 @@ mod plan;
 pub(crate) mod policy;
 use attempt::execute;
 use overflow::{InvariantOverflow, invariant_overflow, stats_at};
-use plan::{CpuOnly, Plan, preflight};
+use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
-use policy::{claim_decline, interpret, took_over};
+use policy::{claim_decline, interpret, interpret_only, took_over};
 use report::{Fallback, FallbackKind, Route};
 use warpspec_abi::wire::claim::TrapStage;
 
@@ -57,7 +75,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         Err(e) => return output.replaced(&e),
     };
     let mut startup_prints = vec![];
-    let mut plan = match preflight(&r) {
+    let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
             let mut stop = reason.stop(output.tlc.is_some());
@@ -151,7 +169,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         );
     }
     // tier 0's probe, if any, starts before the check's own run loads the spec
-    let race = tier0::Race::begin(&r, plan.probed(&r), &effects);
+    let race = tier0::Race::begin(&r, plan.probes, &effects);
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
@@ -179,67 +197,33 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             }
             StartupOutcome::Ready(ready) => {
                 output.reached(report::Stage::Search);
-                let mut race = race.beside(ready.source_deps());
                 startup_prints = ready.startup_prints().into_values();
-                if let Some(why) = plan.refuses(&ready) {
-                    race.give_up();
-                    return Ok(report::Completion::declined(why));
-                }
+                let plan = match plan.load(&ready) {
+                    Ok(plan) => plan,
+                    Err(why) => return Ok(report::Completion::declined(why)),
+                };
+                let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
                 output.report_progress(&ready);
-                output.dfid = plan.depth.map(|bound| report::Dfid::new(bound, &ready));
-                if !matches!(r.backend, Backend::Gpu { .. }) && plan.depth.is_some() {
+                let depth = plan.options.depth;
+                output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));
+                if !matches!(r.backend, Backend::Gpu { .. }) && depth.is_some() {
                     if ready.has_liveness() {
                         output.hint = Some("Use --skip-liveness to check only safety properties");
                     }
                     ready.admit_dfid()?;
                 }
-                if ready.has_liveness() && plan.live_spill_ram.is_some() {
-                    plan.spills_graph = true;
-                    // the interpreter's probe keeps to no budget either
+                if let Some(route) = plan.interpreter_route(&ready, output.tlc.is_some()) {
                     race.give_up();
+                    output.record_fallback(FallbackKind::Routed(route));
+                    return interpret_only(ready, plan.interpreter(), &mut output);
                 }
-                // The startup machine owns checks with no state variables, including Init
-                // errors and finalizers. A CPU compiler choice only selects a state-space engine.
-                if ready.is_stateless()
-                    && !matches!(r.backend, Backend::Gpu { .. })
-                    && plan.needs_compiled().is_none()
-                {
-                    race.give_up();
-                    output.record_fallback(FallbackKind::Routed(Route::Stateless));
-                    return interpret(ready, &plan, None, &mut output);
-                }
-                // the TLC protocol needs the run's own events, not just a compiled verdict
-                if !matches!(r.mode, Mode::Continue)
-                    && output.tlc.is_some()
-                    && ready.needs_tlc_runtime()
-                    && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
-                        || plan.depth.is_none() && r.cpu_choice == CpuChoice::Preferred)
-                {
-                    race.give_up();
-                    output.record_fallback(FallbackKind::Routed(Route::TlcRuntime));
-                    return interpret(ready, &plan, None, &mut output);
-                }
-                let compile_deadline = matches!(
-                    r.backend,
-                    Backend::Automatic { cpu: Cpu::Auto, .. } | Backend::Cpu(Cpu::Auto)
-                )
-                .then(|| {
-                    (matches!(r.mode, Mode::Bfs)
-                        && plan.needs_compiled().is_none()
-                        && race.is_running())
-                    .then(|| tier0::compile_ceiling(&|key| std::env::var_os(key)))
-                    .flatten()
-                    .map(|ceiling| Instant::now() + ceiling)
-                })
-                .flatten();
                 let engines = Engines {
                     cache: cache.as_ref(),
-                    effects: Some(&effects),
+                    effects: &effects,
                     tier0: &mut race,
-                    compile_deadline,
                     cpu_key: CacheKey::Uncomputed,
                 };
-                if plan.storage.checkpoint.active() {
+                if plan.options.storage.checkpoint.active() {
                     let cpu = match r.backend {
                         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
                         Backend::Gpu { cuda } => {
@@ -259,6 +243,18 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     output.show(run, startup_prints, &effects)
 }
 
+/// What compiled code may do to the world in this command: nothing. A granted model prints
+/// through the runner's own host runtime, which writes to stdout as it searches and never asks
+/// the check's gate ([`CheckEffects`]). Its prints would stand beside an interpreter run that
+/// takes the check over, and a stopped report could not withhold them. So a spec whose search
+/// prints, writes registers or draws is declined before it has any effect, and the interpreter
+/// answers it where it may
+pub(crate) const COMPILED_EFFECTS: EffectGrant = EffectGrant::Denied;
+
+/// What every CPU search is compiled for: a verdict
+pub(crate) const CPU_REQUEST: CompileRequest =
+    CompileRequest::verdict(CompileTarget::Cpu(COMPILED_EFFECTS));
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Engine {
     Jit,
@@ -276,6 +272,42 @@ impl Engine {
         }
     }
 
+    /// The key `cache` files this engine's code for `input` under, none where it keeps none
+    fn input_key<'a>(
+        self,
+        cache: Option<&'a crate::cache::Store>,
+        ready: &ReadyRun<'_, LiveEffects>,
+        input: &CompilerInput<'_>,
+        opts: CompileOptions,
+    ) -> Option<InputKey<'a>> {
+        let store = cache.filter(|store| match self {
+            Self::Jit => store.keeps_images(),
+            Self::Rustc => store.keeps_runners(),
+        })?;
+        store.input_key(ready.source_deps(), input, self.compilation(opts))
+    }
+
+    /// The model and code `key` names, which only the JIT runs without compiling
+    fn warm(
+        self,
+        key: Option<&InputKey<'_>>,
+        input: &CompilerInput<'_>,
+        opts: CompileOptions,
+    ) -> WarmLookup {
+        match (self, key) {
+            (Self::Jit, Some(key)) => key.warm_jit(input, opts),
+            (Self::Jit, None) | (Self::Rustc, _) => WarmLookup::Miss,
+        }
+    }
+
+    /// The code image `key` names, which only the JIT runs
+    fn image(self, key: Option<&InputKey<'_>>) -> Option<Key> {
+        match self {
+            Self::Jit => key.map(|key| key.key().clone()),
+            Self::Rustc => None,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Jit => "JIT",
@@ -290,21 +322,20 @@ pub(crate) mod eligibility;
 #[path = "tier0.rs"]
 pub(crate) mod tier0;
 
-/// Whether the CPU pre-compile cache key has already been computed during GPU dispatch
+/// Whether the JIT's pre-compile cache key has already been computed during GPU dispatch
 pub(crate) enum CacheKey<'a> {
     /// Not yet computed; `execute` computes it once if needed
     Uncomputed,
     /// Already computed (possibly `None` if sources changed or cache disabled)
-    Computed(Option<crate::cache::InputKey<'a>>),
+    Computed(Option<InputKey<'a>>),
 }
 
-/// What the CPU engines of one check share: its code cache, tier 0's probe, any shared
-/// compile-time deadline across GPU and CPU compilation, and any precomputed CPU cache key
+/// What the engines of one check share: its code cache, the owner of its effects, tier 0's probe
+/// with any compile-time deadline beside it, and any precomputed JIT cache key
 pub(crate) struct Engines<'a> {
     pub(crate) cache: Option<&'a crate::cache::Store>,
-    pub(crate) effects: Option<&'a CheckEffects>,
+    pub(crate) effects: &'a CheckEffects,
     pub(crate) tier0: &'a mut tier0::Race,
-    pub(crate) compile_deadline: Option<Instant>,
     pub(crate) cpu_key: CacheKey<'a>,
 }
 
@@ -312,14 +343,19 @@ pub(crate) struct Engines<'a> {
 /// ceiling while tier 0 is still running
 const COMPILE_DEADLINE_REASON: &str = "compilation exceeded the automatic time ceiling";
 
-/// Binding a claim interns decoded names. An interpreter rerun needs the original prefix.
+/// Whether the interpreter must search again before a claim of `model` is bound, where it `may`.
+/// Binding interns the names a claim decodes, in an order a finalizer can observe, and the rerun
+/// needs the strings as startup left them
 fn before_decode(
     ready: &ReadyRun<'_, LiveEffects>,
     model: &dyn PackedModel,
-    can_fallback: bool,
-) -> Option<String> {
-    (can_fallback && model.made_strings() == MadeStrings::Some && ready.has_user_finalizers())
-        .then(|| "finalizers need the search's string order".into())
+    may: Option<MayInterpret>,
+) -> Option<(MayInterpret, Fallback)> {
+    let may = may?;
+    (model.made_strings() == MadeStrings::Some && ready.has_user_finalizers()).then(|| {
+        let why = "finalizers need the search's string order".into();
+        (may, Fallback::new(FallbackKind::Unsettled, why))
+    })
 }
 
 #[derive(Clone)]
@@ -328,14 +364,18 @@ pub(crate) enum Path {
     Compiled(Engine),
     Interpreter,
     Fallback(report::Fallback),
+    /// The interpreter checked the initial states alone, in place of a search the compiler
+    /// declined for this reason
+    InitialStates(String),
 }
 
 impl Path {
     /// Announces the search about to run on this path, whose counts progress reports show. A
-    /// device reports its counts only once its search is done
+    /// device reports its counts only once its search is done, and initial states alone are no
+    /// search
     pub(crate) fn search_starts(&self) {
         let (engine, reason) = match self {
-            Self::Device(..) => return,
+            Self::Device(..) | Self::InitialStates(_) => return,
             Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
             Self::Compiled(Engine::Rustc) => ("rustc runner", None),
             Self::Interpreter => ("interpreter", None),
@@ -345,35 +385,25 @@ impl Path {
     }
 }
 
-/// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline during GPU compilation: waits for
-/// the already-running tier-0 probe to finish without cancelling it at the first progress
-/// report, falls back to the interpreter when the probe ended on effects or changed sources,
-/// and retries CPU compilation with no deadline when the probe stopped out of reach
+/// Handles an explicit `WARPSPEC_COMPILE_MAX_MS` deadline during GPU compilation: what the
+/// waited-for probe does not settle leaves the GPU for the CPU, whose compilation no deadline
+/// bounds once the probe has ended
 fn deadline_from_gpu(
     ready: ReadyRun<'_, LiveEffects>,
     backend: eligibility::Platform,
-    plan: &Plan,
+    plan: &DispatchPlan<'_>,
     opts: CompileOptions,
-    mut engines: Engines<'_>,
+    engines: Engines<'_>,
     output: &mut report::Output,
 ) -> Result<report::Completion, Stop> {
-    match engines
-        .tier0
-        .wait_after_deadline(&Fallback::compile_deadline(), output)
-    {
-        tier0::DeadlineOutcome::Settled(settled) => {
-            output.compile_deadline(report::CompileDeadline::Fallback);
-            *settled
-        }
-        tier0::DeadlineOutcome::FallbackToInterp => {
-            output.compile_deadline(report::CompileDeadline::Fallback);
+    match engines.tier0.wait_after_deadline(output) {
+        tier0::DeadlineOutcome::Settled(settled) => *settled,
+        tier0::DeadlineOutcome::FallbackToInterp(may) => {
             output.decline = Some(eligibility::compile_deadline(backend));
-            interpret(ready, plan, Some(Fallback::compile_deadline()), output)
+            interpret(ready, may, Some(Fallback::compile_deadline()), output)
         }
         tier0::DeadlineOutcome::RetryCompiled => {
-            output.compile_deadline(report::CompileDeadline::Retry);
             output.decline = Some(eligibility::compile_deadline(backend));
-            engines.compile_deadline = None;
             execute(ready, Cpu::Auto, plan, opts, engines, output)
         }
     }
@@ -498,9 +528,7 @@ fn prepare_cached_jit(
         #[cfg(test)]
         test_support::record(&lazy_counter);
         let input = lazy_snap
-            .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                EffectGrant::Denied,
-            )))
+            .compiler_input(CPU_REQUEST)
             .map_err(|e| e.to_string())?;
         let package = compilation.compile(&input).map_err(|e| format!("{e:?}"))?;
         let module = package

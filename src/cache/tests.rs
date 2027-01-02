@@ -1,5 +1,6 @@
 use super::{
     eviction::Removal,
+    image::CacheOutcome,
     kernel::kernel_dir,
     lease::{ExclusiveLayout, SharedLayout},
     meta::JitMeta,
@@ -23,6 +24,72 @@ fn trim(root: &Path, max_bytes: u64) -> eviction::Trimmed {
         Removal::Under(&layout),
     )
     .unwrap()
+}
+
+/// On Windows the last spelling mixes separators
+#[test]
+fn every_spelling_of_a_cache_directory_gives_an_entry_one_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let key = Key::parse(&"a".repeat(64)).unwrap();
+    let encoded = EntryFile::Code.encoded(&key, b"image".to_vec()).unwrap();
+    let layout = SharedLayout::hold(&root).unwrap();
+    let staged = layout.publish_permit().unwrap().stage(&encoded).unwrap();
+    staged.publish().unwrap();
+
+    let typed = root.to_str().unwrap();
+    for spelling in [
+        typed.to_owned(),
+        format!("{typed}/"),
+        format!("{typed}/."),
+        format!("{}//cache", dir.path().display()),
+        format!("{}/./cache", dir.path().display()),
+        typed.replace(std::path::MAIN_SEPARATOR, "/"),
+    ] {
+        let resolved = super::root(Some(spelling.clone().into())).unwrap();
+        // `Path` equality would hide a difference in spelling
+        assert_eq!(resolved.as_os_str(), root.as_os_str(), "{spelling}");
+        let entries = eviction::scan(&resolved).unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("{spelling}: {} entries", entries.len());
+        };
+        let listed = std::fs::canonicalize(root.join("v1").join("code")).unwrap();
+        let listed = std::fs::read_dir(listed).unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.path.file_name().unwrap(), listed.file_name());
+        assert_eq!(
+            entry.path.as_os_str(),
+            root.join("v1").join("code").join(listed.file_name()),
+            "{spelling}"
+        );
+        assert_eq!(entry.key.as_ref(), Some(&key));
+    }
+}
+
+#[test]
+fn a_cache_file_names_a_key_in_one_spelling_only() {
+    let key = "0123456789abcdef".repeat(4);
+    let named = |name: &str| EntryFile::Code.key_of(name).map(|k| k.to_string());
+    assert_eq!(named(&format!("{key}.wscode")), Some(key.clone()));
+    assert_eq!(named(&format!("{}.wscode", key.to_uppercase())), None);
+    assert_eq!(named(&format!("{key}.wsmeta")), None);
+    assert_eq!(named(&format!("{}.wscode", &key[1..])), None);
+}
+
+#[test]
+fn only_a_limit_the_user_set_counts_shared_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = entry::EntryTree::Target.entry(dir.path(), &"b".repeat(64));
+    own.dir.create_dir().unwrap();
+    std::fs::write(own.dir.path().join(own.marker.file), &own.marker.text).unwrap();
+    let object = std::fs::File::create(own.dir.path().join("object")).unwrap();
+    object.set_len((128 << 20) + 1).unwrap();
+    let trim = |limit| {
+        let layout = SharedLayout::hold(dir.path()).unwrap();
+        Limits::new(limit, None).trim(layout.release());
+        own.dir.path().exists()
+    };
+    assert!(trim(None));
+    assert!(!trim(Some(DEFAULT_LIMIT)));
 }
 
 #[test]
@@ -54,11 +121,11 @@ fn default_limit_evicts_an_oversized_kernel() {
     file.set_len((128 << 20) + 1).unwrap();
     drop(file);
     let limits = Limits::new(None, None);
-    let shared = SharedLayout::hold(dir.path()).unwrap();
-    limits.trim(dir.path());
+    let hold = || SharedLayout::hold(dir.path()).unwrap();
+    let other = hold();
+    limits.trim(hold().release());
     assert!(path.exists());
-    drop(shared);
-    limits.trim(dir.path());
+    limits.trim(other.release());
     assert!(!path.exists());
 }
 
@@ -453,7 +520,7 @@ Inv == x # 1
             };
             assert_eq!(codes.init, [1]);
             codes.init.clear();
-            std::fs::write(&meta_path, altered.encode(key2.key()).unwrap()).unwrap();
+            std::fs::write(&meta_path, altered.encode(key2.key()).unwrap().bytes()).unwrap();
             assert!(matches!(
                 key2.warm_jit(&input, CompileOptions::default()),
                 WarmLookup::Miss
@@ -639,6 +706,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
             let upgraded_meta_probe_len = JitMeta::of(&package, &upgraded_probe_bytes)
                 .and_then(|meta| meta.encode(&key))
                 .expect("upgraded metadata")
+                .bytes()
                 .len();
             let exact_pair_bytes = (upgraded_probe_len + upgraded_meta_probe_len) as u64;
 
@@ -689,7 +757,8 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 limits: store.limits,
             };
             let stale_bare = entry.compile(TraceCode::Lazy).unwrap();
-            let published = entry.publish(stale_bare, TraceCode::Lazy).unwrap();
+            let (published, outcome) = entry.publish(stale_bare, TraceCode::Lazy).unwrap();
+            assert_eq!(outcome, CacheOutcome::LostRace);
             assert!(published.model.has_traced());
             assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
             assert_eq!(std::fs::read(&meta_path).unwrap(), upgraded_meta_bytes);
@@ -698,7 +767,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
             // the current traced .wscode rather than the stale bare bytes
             std::fs::remove_file(&meta_path).unwrap();
             let stale_bare_2 = entry.compile(TraceCode::Lazy).unwrap();
-            let published_2 = entry.publish(stale_bare_2, TraceCode::Lazy).unwrap();
+            let (published_2, _) = entry.publish(stale_bare_2, TraceCode::Lazy).unwrap();
             assert!(published_2.model.has_traced());
             assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
             assert_eq!(std::fs::read(&meta_path).unwrap(), upgraded_meta_bytes);
@@ -715,6 +784,25 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
             assert!(store.persist_traced(&key, traced.clone(), Some(&package)));
             assert!(meta_path.is_file());
             assert_eq!(std::fs::read(&code_path).unwrap(), upgraded_bytes);
+
+            assert_eq!(
+                entry.cached_or_compiled(TraceCode::Lazy).unwrap().1,
+                CacheOutcome::Hit
+            );
+            let empty = root.join("empty");
+            let miss = |limits| {
+                let entry = ImageEntry {
+                    root: &empty,
+                    limits,
+                    ..entry
+                };
+                entry.cached_or_compiled(TraceCode::Lazy).unwrap().1
+            };
+            let off = Limits::new(None, Some(CacheLimit::Bytes(0)));
+            assert_eq!(miss(off), CacheOutcome::Disabled);
+            assert!(!empty.exists());
+            assert_eq!(miss(store.limits), CacheOutcome::Published);
+            assert_eq!(miss(store.limits), CacheOutcome::Hit);
 
             // the key names the text startup loaded, so a later edit changes neither
             std::fs::write(&tla, format!("{body}\n(* edited *)\n")).unwrap();

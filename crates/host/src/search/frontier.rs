@@ -257,9 +257,10 @@ impl<P: Spec> Discovered<P> {
         }
     }
 
-    /// Drops all stored state blocks and spill files when the frontier is no longer needed
+    /// Drops all stored state blocks and spill files when the frontier is no longer needed.
+    /// The states stay counted, as [dropped](Self::drop_before) ones no read finds
     pub(crate) fn release(&mut self) {
-        self.kept = Kept::Packed(Packed::from_offset(P::W, 0));
+        self.kept = Kept::Packed(Packed::from_offset(P::W, self.len()));
         let mut read = self.read.borrow_mut();
         read.0 = 0..0;
         read.1 = Vec::new();
@@ -438,6 +439,26 @@ mod tests {
         assert_eq!(packed.live_bytes(), 0);
         assert_eq!(packed.block(BLOCK * 3), (BLOCK * 3)..(BLOCK * 3 + 10));
     }
+
+    #[cfg(warpspec_repo_models)]
+    #[test]
+    fn a_released_frontier_counts_its_states_and_reads_none() {
+        type P = crate::generated::trace_diehard::Params;
+        let dir = std::env::temp_dir().join(format!("warpspec-released-{}", std::process::id()));
+        let cfg = Config { dir: dir.clone(), ram: 1 << 18 };
+        for spill in [None, Some(&cfg)] {
+            let mut states = Discovered::<P>::from_offset(5, spill).unwrap();
+            for _ in 0..3 {
+                states.push(&P::load(&[0; P::W])).unwrap();
+            }
+            assert_eq!(states.words(7).unwrap(), vec![0; P::words()]);
+            states.release();
+            assert_eq!((states.len(), states.dropped()), (8, 8));
+            assert!(states.get(7).is_err());
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
     #[test]
     fn dropping_expanded_levels_keeps_a_paged_frontier_within_its_memory() {
         let dir = std::env::temp_dir().join(format!("warpspec-frontier-{}", std::process::id()));

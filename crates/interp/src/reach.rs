@@ -1,5 +1,6 @@
 //! Which definitions an evaluation can use, and whether the values kept for them can still change
 
+use warpspec_sema::evaluation::Startup;
 use warpspec_sema::hir::{
     self, BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDef, LetDefinitions, LocalSlot, OpDef,
     OpId, PathEl,
@@ -171,6 +172,92 @@ pub(crate) fn any_use<'p>(
     found
 }
 
+/// Whether TLC's startup computes `op`, whether or not the check uses it. Any other definition
+/// runs only where something that runs uses it: one with parameters, one that reads the state or
+/// the run, and a bare literal. TLC 2026.11 prints nothing for an unused
+/// `P == PrintT(TLCGet("level"))`
+pub(crate) fn computed_at_startup(op: &OpDef) -> bool {
+    match op.startup {
+        Startup::Value | Startup::Domain => true,
+        Startup::PerUse => false,
+    }
+}
+
+/// Why TLC runs a definition's body
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activity {
+    /// Nothing that runs uses it, so what it says decides nothing
+    Unread,
+    /// Startup, the search or a finalizer runs something that uses it
+    Used,
+    /// TLC takes its value whole: a finalizer, or the definition a cfg substitutes for a constant
+    Root,
+}
+
+/// Every body and expression a run can evaluate, decided once before startup is scheduled.
+/// [`Self::bodies`] is the one way to read a program for what it does. It leaves out the
+/// definitions nothing runs, so none of them can make a function look shared or a file look
+/// written
+pub(crate) struct ActiveCode<'p> {
+    ops: &'p [OpDef],
+    /// By definition id
+    activity: Vec<Activity>,
+    checks: Vec<&'p Expr>,
+}
+
+impl<'p> ActiveCode<'p> {
+    /// The code that runs: the written `checks`, what startup computes, and the definitions
+    /// `roots`, whose values TLC takes whole
+    pub(crate) fn of(ops: &'p [OpDef], checks: Vec<&'p Expr>, roots: &[OpId]) -> Self {
+        let mut activity: Vec<Activity> = ops
+            .iter()
+            .map(|op| match computed_at_startup(op) {
+                true => Activity::Used,
+                false => Activity::Unread,
+            })
+            .collect();
+        for id in roots {
+            activity[id.index()] = Activity::Root;
+        }
+        let mut code = Self {
+            ops,
+            activity,
+            checks,
+        };
+        let used = hir::reachable(ops, code.bodies(), |_| true);
+        for (activity, used) in code.activity.iter_mut().zip(used) {
+            *activity = match (*activity, used) {
+                (Activity::Root, _) => Activity::Root,
+                (Activity::Used, _) | (Activity::Unread, true) => Activity::Used,
+                (Activity::Unread, false) => Activity::Unread,
+            };
+        }
+        code
+    }
+
+    /// The whole operator table, which an id indexes
+    pub(crate) fn ops(&self) -> &'p [OpDef] {
+        self.ops
+    }
+
+    pub(crate) fn activity(&self, id: OpId) -> Activity {
+        self.activity[id.index()]
+    }
+
+    /// The checks, then the body of each definition that runs
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = &'p Expr> {
+        let ran = self
+            .ops
+            .iter()
+            .zip(&self.activity)
+            .filter_map(|(op, activity)| match activity {
+                Activity::Used | Activity::Root => Some(&op.body),
+                Activity::Unread => None,
+            });
+        self.checks.iter().copied().chain(ran)
+    }
+}
+
 /// Definitions by id
 #[derive(Clone, Debug)]
 pub(crate) struct Reached(Vec<bool>);
@@ -224,16 +311,16 @@ impl Reached {
         reached
     }
 
-    /// The definitions the written expressions `roots` can use
-    pub(crate) fn by_bodies<'p>(ops: &[OpDef], roots: impl IntoIterator<Item = &'p Expr>) -> Self {
-        let mut reached = Self(vec![false; ops.len()]);
-        reached.walk(ops, roots, |_| None, |_| false);
-        reached
-    }
-
     /// The definitions the search can use
     pub(crate) fn by_search(m: &Machine<'_>) -> Self {
         Self::from(m.prog, searched_exprs(m))
+    }
+
+    /// The definitions the search and the finalizers can use, none where the cfg names a
+    /// finalizer that no definition computes
+    pub(crate) fn by_check(m: &Machine<'_>) -> Option<Self> {
+        let finalizers = crate::finalize::Finalizers::resolved_roots(m.prog)?;
+        Some(Self::from(m.prog, searched_exprs(m).chain(finalizers)))
     }
 
     pub(crate) fn holds(&self, op: usize) -> bool {

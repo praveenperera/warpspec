@@ -4,7 +4,7 @@
 #   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))
 #
 # With options:
-#   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1))) -Tag v0.4.0
+#   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1))) -Tag v0.5.0
 #
 # Asset names match .github/workflows/release.yml:
 #   warpspec-<tag>-x86_64-pc-windows-msvc.zip

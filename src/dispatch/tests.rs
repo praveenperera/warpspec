@@ -1,12 +1,11 @@
-use super::policy::Policy;
+use super::plan::{NeedsCompiled, test_support::may_interpret};
+use super::policy::{AfterDecline, FallbackDecision, Policy};
 use super::*;
 use std::fs;
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
 };
-use warpspec_gen::pipeline::lower::LowerError;
-
-const CPU: CompileRequest = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
 
 #[test]
 fn invariant_overflow_keeps_the_second_arm_of_one_action() {
@@ -41,7 +40,11 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
             let StartupOutcome::Ready(ready) = out else {
                 panic!("expected search")
             };
-            let input = ready.snapshot().unwrap().compiler_input(CPU).unwrap();
+            let input = ready
+                .snapshot()
+                .unwrap()
+                .compiler_input(CPU_REQUEST)
+                .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             assert_eq!(package.lir().unwrap().meta.tlc_action_ids, [0, 0]);
             for engine in [Engine::Jit, Engine::Rustc] {
@@ -236,8 +239,9 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
             panic!("expected check command")
         };
         let req = args.try_into_request().unwrap();
+        let plan = preflight(&req).ok().expect("valid preflight plan");
         let effects = CheckEffects::new().unwrap();
-        let race = tier0::Race::begin(&req, true, &effects);
+        let race = tier0::Race::begin(&req, plan.probes, &effects);
         let mut output = report::Output::new(&req);
         let mut startup_prints = Vec::new();
         let run = interp::startup(
@@ -253,18 +257,18 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
                     panic!("expected search")
                 };
                 startup_prints = ready.startup_prints().into_values();
-                let mut race = race.beside(ready.source_deps());
+                let plan = plan.load(&ready).expect("options every engine has");
+                let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
                 let engines = Engines {
                     cache: None,
-                    effects: None,
+                    effects: &effects,
                     tier0: &mut race,
-                    compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
                 };
                 deadline_from_gpu(
                     ready,
                     eligibility::Platform::Metal,
-                    &Plan::default(),
+                    &plan,
                     CompileOptions::default(),
                     engines,
                     &mut output,
@@ -382,11 +386,11 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("expected search");
                 };
+                let plan = plan.load(&ready).expect("options every engine has");
                 let engines = Engines {
                     cache: store.as_ref(),
-                    effects: None,
+                    effects: &effects,
                     tier0: &mut race,
-                    compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
                 };
                 let (calls, done) = test_support::count_compiles(|| {
@@ -396,7 +400,7 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
             },
         )
         .unwrap();
-        let report::Completion::Answer(answer) = result else {
+        let report::Completion::Answer(answer, _) = result else {
             panic!("expected answer");
         };
         (calls, answer)
@@ -496,11 +500,11 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("expected search");
                 };
+                let plan = plan.load(&ready).expect("options every engine has");
                 let engines = Engines {
                     cache: store.as_ref(),
-                    effects: None,
+                    effects: &effects,
                     tier0: &mut race,
-                    compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
                 };
                 let (calls, done) = test_support::count_compiles(|| {
@@ -510,7 +514,7 @@ fn warm_jit_passing_arena_and_liveness_models_never_invoke_lazy_compile() {
             },
         )
         .unwrap();
-        let report::Completion::Answer(answer) = result else {
+        let report::Completion::Answer(answer, _) = result else {
             panic!("expected answer");
         };
         (calls, answer)
@@ -714,11 +718,11 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("expected search");
                 };
+                let plan = plan.load(&ready).expect("options every engine has");
                 let engines = Engines {
                     cache: store.as_ref(),
-                    effects: None,
+                    effects: &effects,
                     tier0: &mut race,
-                    compile_deadline: None,
                     cpu_key: CacheKey::Uncomputed,
                 };
                 execute(ready, cpu, &plan, req.compile, engines, &mut output)
@@ -729,7 +733,7 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
 
     // warm the cache with --max-temps 0 (unbounded)
     let cold = run_with(Cpu::Jit, None);
-    let report::Completion::Answer(cold_ans) = cold else {
+    let report::Completion::Answer(cold_ans, _) = cold else {
         panic!("expected answer on unbounded JIT run");
     };
     assert!(matches!(
@@ -746,7 +750,7 @@ fn warm_jit_entry_from_raised_max_temps_falls_back_under_tighter_automatic_budge
         ..CompileOptions::default()
     };
     let auto_res = run_with(Cpu::Auto, Some(tighter));
-    let report::Completion::Answer(auto_ans) = auto_res else {
+    let report::Completion::Answer(auto_ans, _) = auto_res else {
         panic!("expected interpreter fallback answer under tighter Automatic cap");
     };
     assert_eq!(auto_ans.verdict(), cold_ans.verdict());
@@ -803,7 +807,10 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
             Some(reason),
             Some(TrapStage::Next),
         );
-        for policy in [Policy::Require(Engine::Jit), Policy::PreferJit] {
+        for policy in [
+            Policy::Require(Engine::Jit),
+            Policy::PreferJit(may_interpret()),
+        ] {
             let effects = CheckEffects::new().unwrap();
             let mut race = tier0::Race::without_probe(&effects);
             let mut output = report::Output::default();
@@ -819,11 +826,15 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
                     let StartupOutcome::Ready(ready) = outcome else {
                         panic!("expected ready run")
                     };
-                    let input = ready.snapshot().unwrap().compiler_input(CPU).unwrap();
+                    let input = ready
+                        .snapshot()
+                        .unwrap()
+                        .compiler_input(CPU_REQUEST)
+                        .unwrap();
                     let package = pipeline::compile(&input, Default::default()).unwrap();
                     output.generated(&package, std::time::Duration::ZERO);
                     let fallback = claim_decline(Engine::Jit, &stop, &mut output)?;
-                    policy.decline(ready, &Plan::default(), fallback, &mut race, &mut output)
+                    policy.decline(ready, fallback, &mut race, &mut output)
                 },
             );
             let compile = output.compile_summary();
@@ -833,8 +844,9 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
             assert_eq!(compile["state"]["words"], 1);
             assert_eq!(compile["state"]["actions"], 1);
             match policy {
-                Policy::PreferJit => assert!(
-                    matches!(result, Ok(report::Completion::Answer(a)) if matches!(a.verdict(), interp::Verdict::Passed))
+                Policy::CompiledOnly(_) => unreachable!("no option bars the interpreter here"),
+                Policy::PreferJit(_) => assert!(
+                    matches!(result, Ok(report::Completion::Answer(a, _)) if matches!(a.verdict(), interp::Verdict::Passed))
                 ),
                 Policy::Require(_) => match reason.class() {
                     TrapClass::Encoding => assert!(
@@ -878,7 +890,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
     };
     let req = args.try_into_request().unwrap();
     let plan = preflight(&req).ok().expect("valid compact plan");
-    assert!(plan.needs_compiled().is_some());
+    assert!(!plan.probes);
 
     let run_decline = |reason: Fallback| {
         let effects = CheckEffects::new().unwrap();
@@ -896,7 +908,10 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
                 let StartupOutcome::Ready(ready) = outcome else {
                     panic!("expected search");
                 };
-                Policy::PreferJit.decline(ready, &plan, reason, &mut race, &mut output)
+                let plan = plan.load(&ready).expect("options the JIT has");
+                assert_eq!(plan.interpreter(), Err(NeedsCompiled::Storage));
+                let policy = Policy::of(Cpu::Auto, plan.interpreter()).unwrap();
+                policy.decline(ready, reason, &mut race, &mut output)
             },
         )
     };
@@ -950,5 +965,219 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
         Err(Stop::Limit(msg)) => assert_eq!(msg, "a value left the JIT runner's encoding"),
         Err(other) => panic!("expected Stop::Limit, got {other:?}"),
         Ok(_) => panic!("expected Stop::Limit, got completion"),
+    }
+}
+
+/// What a stopped decision reports, by the kind of stop and its message
+fn stopped(decision: FallbackDecision) -> Option<(&'static str, String)> {
+    let stop = match decision {
+        FallbackDecision::Interpret(_, fallback) => {
+            assert_eq!(fallback.why, "why");
+            return None;
+        }
+        FallbackDecision::Stop(stop) => stop,
+    };
+    Some(match stop {
+        Ok(report::Completion::Declined(report::Declined { why, interpreter })) => {
+            assert_eq!(why, "why");
+            match interpreter {
+                None => ("declined", why),
+                Some(report::Unanswered::Barred(barred)) => ("barred", barred),
+                Some(report::Unanswered::Refused(_)) => panic!("the interpreter never ran"),
+            }
+        }
+        Ok(report::Completion::RunnerEncoding { message, .. }) => ("encoding", message),
+        Err(Stop::Unsupported(why)) => ("unsupported", why),
+        Err(Stop::MaybeEval(why)) => ("unsettled", why),
+        Err(Stop::Limit(why)) => ("limit", why),
+        Ok(_) => panic!("an answer without an engine"),
+        Err(other) => panic!("unexpected stop {other:?}"),
+    })
+}
+
+#[test]
+fn a_policy_decides_every_fallback_the_same_way_each_time() {
+    use warpspec_abi::TrapReason;
+    let barred = NeedsCompiled::GraphSpill;
+    for (kind, forced) in [
+        (FallbackKind::Routed(Route::TlcRuntime), "declined"),
+        (FallbackKind::Declined(report::Decline::Runner), "declined"),
+        (FallbackKind::Unsupported, "unsupported"),
+        (FallbackKind::Unsettled, "unsettled"),
+        (FallbackKind::Encoding(None), "encoding"),
+        (
+            FallbackKind::Trapped(TrapReason::Capacity, None),
+            "encoding",
+        ),
+        (FallbackKind::Budget, "limit"),
+        (FallbackKind::Limit, "limit"),
+    ] {
+        let decide = |cpu, interpreter| {
+            let policy = Policy::of(cpu, interpreter).unwrap();
+            stopped(policy.decide(Fallback::new(kind, "why".into())))
+        };
+        let required = Some((forced, "why".to_owned()));
+        assert_eq!(decide(Cpu::Auto, Ok(may_interpret())), None, "{kind:?}");
+        // a required engine stops alike whatever the options leave the interpreter
+        for cpu in [Cpu::Jit, Cpu::Rustc] {
+            for interpreter in [Ok(may_interpret()), Err(barred)] {
+                assert_eq!(decide(cpu, interpreter), required, "{kind:?}");
+            }
+        }
+        let automatic = match forced {
+            "declined" => Some(("barred", barred.why().to_owned())),
+            _ => required,
+        };
+        assert_eq!(decide(Cpu::Auto, Err(barred)), automatic, "{kind:?}");
+    }
+    for interpreter in [Ok(may_interpret()), Err(barred)] {
+        assert_eq!(Policy::of(Cpu::Interp, interpreter), None);
+    }
+}
+
+#[test]
+fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
+    use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit, LimitSource};
+    let n = |n| NonZeroU64::new(n).unwrap();
+    let budget = |limit| DeclineReason::Budget {
+        what: Budget::Temporaries,
+        size: 6,
+        limit,
+    };
+    let encoding = |source| DeclineReason::Encoding {
+        name: "x".into(),
+        limit: EncodingLimit::Integer {
+            source,
+            bits: 9,
+            available: 8,
+        },
+    };
+    for policy in [
+        Policy::PreferJit(may_interpret()),
+        Policy::CompiledOnly(NeedsCompiled::Storage),
+        Policy::Require(Engine::Rustc),
+    ] {
+        assert!(matches!(
+            policy.limited(&budget(GenerationLimit::Requested(n(5)))),
+            Some(Err(Stop::Limit(_)))
+        ));
+        assert!(
+            policy
+                .limited(&budget(GenerationLimit::Automatic(n(5))))
+                .is_none()
+        );
+        assert!(matches!(
+            policy.limited(&encoding(LimitSource::Requested)),
+            Some(Ok(report::Completion::Encoding { name, .. })) if name == "x"
+        ));
+        assert_eq!(
+            policy.limited(&encoding(LimitSource::Default)).is_some(),
+            policy.may_interpret().is_none()
+        );
+        assert!(policy.limited(&DeclineReason::IntegerWidth).is_none());
+    }
+}
+
+/// A decline's outcome depends on who may search and, for the reasons that leave the initial
+/// states' verdict open, on whether the interpreter can still give that verdict
+#[test]
+fn a_decline_falls_back_checks_the_initial_states_or_stops() {
+    let unbounded = |entries| DeclineReason::UnboundedSet {
+        expr: None,
+        entries,
+        limit: 15,
+    };
+    let effect = || DeclineReason::UnsupportedEffect {
+        op: None,
+        why: "print".into(),
+    };
+    let feature = || DeclineReason::UnsupportedFeature {
+        why: "feature".into(),
+    };
+    let barred = NeedsCompiled::Storage;
+    for (reason, reads_registers, initial_only) in [
+        (DeclineReason::InitialEvaluation, false, true),
+        (effect(), true, true),
+        (effect(), false, false),
+        (feature(), true, true),
+        (feature(), false, false),
+        (unbounded(Some(16)), false, true),
+        (unbounded(None), true, false),
+        (DeclineReason::IntegerWidth, true, false),
+    ] {
+        let why = reason.to_string();
+        let case = format!("{why}, reads registers: {reads_registers}");
+        let after = |policy: Policy| policy.after_decline(&reason, reads_registers);
+
+        let searches = matches!(reason, DeclineReason::InitialEvaluation);
+        match after(Policy::PreferJit(may_interpret())) {
+            AfterDecline::FallBack(_, None) => assert!(searches, "{case}"),
+            AfterDecline::FallBack(_, Some(fallback)) => {
+                assert!(!searches, "{case}");
+                assert_eq!(fallback.why, why);
+                assert_eq!(fallback.kind, FallbackKind::from(&reason), "{case}");
+            }
+            AfterDecline::CheckInitialOnly { .. } | AfterDecline::Stop(_) => {
+                panic!("the interpreter may search: {case}")
+            }
+        }
+
+        for policy in [
+            Policy::Require(Engine::Jit),
+            Policy::Require(Engine::Rustc),
+            Policy::CompiledOnly(barred),
+        ] {
+            match after(policy) {
+                AfterDecline::CheckInitialOnly { .. } => assert!(initial_only, "{case}"),
+                AfterDecline::Stop(Ok(report::Completion::Declined(declined))) => {
+                    assert!(!initial_only, "{case}");
+                    assert_eq!(declined.why, why);
+                }
+                AfterDecline::Stop(_) => panic!("a decline stops as one: {case}"),
+                AfterDecline::FallBack(..) => panic!("the interpreter may not search: {case}"),
+            }
+        }
+    }
+}
+
+/// The plan `args` give a check
+fn plan_of(args: &[&str]) -> Plan {
+    use clap::Parser;
+    let cli =
+        crate::request::Cli::try_parse_from(["warpspec", "check", "M.tla"].iter().chain(args))
+            .unwrap();
+    let crate::request::Cmd::Check(args) = cli.cmd else {
+        panic!("expected check");
+    };
+    preflight(&args.try_into_request().unwrap())
+        .ok()
+        .expect("valid preflight plan")
+}
+
+#[test]
+fn only_a_plain_breadth_first_check_admits_a_probe() {
+    for args in [
+        &[][..],
+        &["--cpu"],
+        &["--slots", "64"],
+        &["--diff-trace"],
+        &["--max-temps", "0"],
+    ] {
+        assert!(plan_of(args).probes, "{args:?}");
+    }
+    for args in [
+        &["--dump-trace-json", "t.json"][..],
+        &["--dump-trace-tla", "Trace.tla"],
+        &["--dump-dot", "g.dot"],
+        &["--dump-states", "s.txt"],
+        &["--coverage"],
+        &["--continue"],
+        &["--dfid", "4"],
+        &["--simulate"],
+        &["--compact", "64"],
+        &["--max-temps", "9"],
+        &["--max-code-mb", "1"],
+    ] {
+        assert!(!plan_of(args).probes, "{args:?}");
     }
 }

@@ -2378,7 +2378,7 @@ mod tests {
                 serde_json::from_value(v["summaries"]["corpus"]["jit"]["rows"][cfg].clone())
                     .unwrap();
             assert_eq!(
-                judge_pair(CorpusConfig::Jit, &pair, rows[cfg].success()),
+                judge_pair(cfg, CorpusConfig::Jit, &pair, rows[cfg].success()),
                 Ok(false)
             );
         }
@@ -2461,7 +2461,7 @@ mod tests {
         let stop = json!({"stopped":{"stop":"capacity","backend":null,"exit_code":1}});
         let pair = serde_json::from_value(json!({"baseline":refuted,"candidate":stop})).unwrap();
         assert_eq!(
-            summaries::judge_pair(summaries::CorpusConfig::CpuJit, &pair, None),
+            summaries::judge_pair(cfg, summaries::CorpusConfig::CpuJit, &pair, None),
             Ok(false)
         );
         assert!(one_invalid(&run(confirmed.clone(), stop)));
@@ -2487,7 +2487,7 @@ mod tests {
         let judge = |baseline: &Value, candidate: &Value| {
             let pair: Pair =
                 serde_json::from_value(json!({"baseline":baseline,"candidate":candidate})).unwrap();
-            judge_pair(CorpusConfig::Jit, &pair, None)
+            judge_pair(unjudged_model(), CorpusConfig::Jit, &pair, None)
         };
         let violation = |backend| {
             json!({"answer":{
@@ -2561,7 +2561,7 @@ mod tests {
             let pair: Pair =
                 serde_json::from_value(json!({"baseline": baseline, "candidate": candidate}))
                     .unwrap();
-            judge_pair(CorpusConfig::Jit, &pair, Some(&tlc))
+            judge_pair(PAXOS, CorpusConfig::Jit, &pair, Some(&tlc))
         };
         let mut wrong = right.clone();
         wrong["answer"]["totals"]["counts"]["depth"] = json!(29);
@@ -2628,6 +2628,98 @@ mod tests {
                         .is_none(),
                     origin == "startup"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn different_prints_pass_only_when_tlc_prints_the_candidates() {
+        // one model whose success TLC's oracle records and one it has no answer for
+        for cfg in [PAXOS, unjudged_model()] {
+            let (old, new, other) = ("b".repeat(64), "c".repeat(64), "d".repeat(64));
+            let run = |tlc: Option<Value>| {
+                let mut v = good();
+                corpus_run(&mut v, "jit", cfg, "candidate")["answer"]["prints_sha256"] = json!(new);
+                if let Some(tlc) = tlc {
+                    *corpus_run(&mut v, "jit", cfg, "tlc_prints") = tlc;
+                }
+                v
+            };
+            let printed = |sha: &str| json!({"printed": {"sha256": sha}});
+            assert_eq!(violations(&run(Some(printed(&new)))), [], "{cfg}");
+            for bad in [
+                None,
+                Some(json!("unavailable")),
+                Some(printed(&old)),
+                Some(printed(&other)),
+            ] {
+                assert!(one_invalid(&run(bad.clone())), "{cfg} {bad:?}");
+            }
+            // TLC's prints excuse no other difference
+            for (field, bad) in [
+                ("failure_sha256", json!(other)),
+                (
+                    "totals",
+                    json!({"counts":{"distinct":1,"generated":1,"depth":1}}),
+                ),
+                (
+                    "witness",
+                    json!({"trace":{"sha256":other,"check":"confirmed"}}),
+                ),
+            ] {
+                let mut v = run(Some(printed(&new)));
+                corpus_run(&mut v, "jit", cfg, "candidate")["answer"][field] = bad;
+                assert!(one_invalid(&v), "{cfg} {field}");
+            }
+            // evidence nothing asked for is no evidence
+            let mut v = good();
+            *corpus_run(&mut v, "jit", cfg, "tlc_prints") = printed(&old);
+            assert!(one_invalid(&v), "{cfg}");
+            for malformed in [json!("confirmed"), json!({"printed": {}}), printed("c")] {
+                assert!(parse(&run(Some(malformed.clone()))).is_err(), "{malformed}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_pass_without_states_can_omit_the_backend() {
+        const STONES: &str = "specifications/Stones/Stones.cfg";
+        let no_states = |v: &mut Value, config: &str, cfg: &str| {
+            let answer = &mut corpus_run(v, config, cfg, "candidate")["answer"];
+            answer["backend"] = Value::Null;
+            answer["origin"] = json!("no_states");
+        };
+        for config in ["default", "jit", "cpu", "cpu_jit"] {
+            let mut v = good();
+            no_states(&mut v, config, STONES);
+            assert_eq!(violations(&v), [], "{config}");
+            // as an ordinary check, even one without states, it must name its engine
+            corpus_run(&mut v, config, STONES, "candidate")["answer"]["origin"] = json!("check");
+            assert!(one_invalid(&v), "{config}");
+            // a model with states cannot claim to have had none to search
+            let mut v = good();
+            no_states(&mut v, config, PAXOS);
+            assert!(one_invalid(&v), "{config}");
+            corpus_run(&mut v, config, PAXOS, "candidate")["answer"]["totals"]["counts"] =
+                json!({"distinct":0,"generated":0,"depth":0});
+            assert!(one_invalid(&v), "{config}");
+            for (field, bad) in [
+                ("backend", json!("jit")),
+                ("totals", json!("unreported")),
+                ("verdict", json!("error")),
+                (
+                    "totals",
+                    json!({"counts":{"distinct":0,"generated":1,"depth":0}}),
+                ),
+                (
+                    "witness",
+                    json!({"trace":{"sha256":"c".repeat(64),"check":"confirmed"}}),
+                ),
+            ] {
+                let mut v = good();
+                no_states(&mut v, config, STONES);
+                corpus_run(&mut v, config, STONES, "candidate")["answer"][field] = bad.clone();
+                assert!(one_invalid(&v), "{config} {field} {bad}");
             }
         }
     }

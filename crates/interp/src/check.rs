@@ -50,7 +50,7 @@ use report::possible_registers;
 pub(crate) use search::{SearchInput, TraceRequest, run_started};
 pub(crate) use stop::{after_startup, settle_result, stop, stop_without_verdict};
 pub(crate) use symmetry::{Permutations, check_view_symmetry_order, min_orbit, permutations};
-pub(crate) use verdict::Raised;
+pub(crate) use verdict::CheckRaised;
 pub(crate) use witness::claim::{BoundEvidence, Lookups, MatchedClaim, SeenInput, WireReplay};
 pub(crate) use witness::cursor::Cursor;
 pub(crate) use witness::mismatch;

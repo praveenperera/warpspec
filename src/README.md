@@ -11,6 +11,7 @@ is published, and `src/cache.rs` holds compiled code between checks.
 | --- | --- |
 | A check from its request to its exit code | `check_with_output` in `src/dispatch.rs` |
 | What the options allow, before anything runs | `preflight` in `src/dispatch/plan.rs` |
+| What they allow for the spec that loaded | `Plan::load` in `src/dispatch/plan.rs` |
 | One compiled attempt: cache, compile, run, bind | `execute` in `src/dispatch/attempt.rs` |
 | `--simulate` and `--generate` | `check` in `src/dispatch/simulate.rs` |
 | `--build-only` | `run` in `src/dispatch/build.rs` |
@@ -24,7 +25,13 @@ is published, and `src/cache.rs` holds compiled code between checks.
 
 | Rule | Owner |
 | --- | --- |
-| Whether another engine may answer | `Policy` in `src/dispatch/policy.rs` |
+| Whether the options leave the interpreter able to search | `MayInterpret` in `src/dispatch/plan.rs` |
+| Whether the options admit a probe | `Plan::probes` in `src/dispatch/plan.rs` |
+| Who answers after a compiled attempt | `Policy::decide` in `src/dispatch/policy.rs` |
+| What a check does once the compiler declines | `Policy::after_decline` in `src/dispatch/policy.rs` |
+| What compiled code may do to the world | `COMPILED_EFFECTS` in `src/dispatch.rs` |
+| Whether the CPU takes over from the GPU | `Refusal::settle` in `src/device/eligibility.rs` |
+| When compilation stops for the probe | `Contender` in `src/tier0.rs` |
 | Why a runner's stop ends or hands over the check | `claim_decline` in `src/dispatch/policy.rs` |
 | Who holds the check's one effect gate | `CheckEffects` in `src/dispatch/effects.rs` |
 | Whether the probe's answer stands | `Race::settle` in `src/tier0.rs` |
@@ -32,25 +39,45 @@ is published, and `src/cache.rs` holds compiled code between checks.
 | Which cold pass a later check may replay | `Candidate` in `src/dispatch/warm/keep.rs` |
 | Where the trace walks of a run come from | `TraceWalks` in `src/dispatch.rs` |
 | Which entry may be seen, published or removed | `src/cache/lease.rs` |
-| What a stopped report may carry | `StopExtras` in `src/report/stop.rs` |
+| What a stopped report may carry | `StopCause` in `src/report/stop.rs` |
+| What a compiled search used | `SearchEvidence` in `src/report.rs`, held by its answer |
 | Which fields a report has | `Kind` in `src/report/draft.rs` |
 | Which counterexample a verdict has | `Counterexample` in `src/report/answer.rs` |
 
 ## One engine answers
 
-`Policy::of` turns `--cpu-backend` into one of three cases, and nothing else reads
-the option to choose an engine.
+`Plan::load` gives `MayInterpret`, or the `NeedsCompiled` option that bars the
+interpreter. Only `plan.rs` can make a `MayInterpret`, and `interpret` takes one, so no
+caller can start the interpreter on options it does not support. `Policy::of` joins that
+with the CPU engine asked for, and `Policy::decide` says who answers next.
 
-| Option | Policy | When the compiled attempt gives no answer |
-| --- | --- | --- |
-| `auto` | `PreferJit` | The probe answers if it proved complete, else the interpreter runs |
-| `jit`, `rustc` | `Require` | `Fallback::into_forced` stops the check |
-| `interp` | none | No compiled attempt is made |
+| Engine | Interpreter | Policy | When the compiled attempt gives no answer |
+| --- | --- | --- | --- |
+| `auto` | allowed | `PreferJit` | The probe answers if it proved complete, else the interpreter runs |
+| `auto` | barred | `CompiledOnly` | The check stops. A decline also names the option that bars the interpreter |
+| `jit`, `rustc` | either | `Require` | `Fallback::into_forced` stops the check |
+| `interp` | either | none | No compiled attempt is made, and a barred interpreter stops the check |
+
+A compiler that declines the spec leaves one more choice, `AfterDecline`. `FallBack`
+gives the interpreter the search. `Stop` ends the check. `CheckInitialOnly` is for
+checks that may not use the interpreter to search: it still checks the initial states
+where the decline leaves their verdict open, such as an invariant that builds a set
+past `--max-set-size`. A failure there is the answer. The report leaves `cpu_backend`
+null, since no search ran, and a note says the interpreter checked the initial states.
 
 `--gpu` and `--build-only` never reach the interpreter either. Each hand-over holds a
 `FallbackKind`, so the trap and its stage reach the report without reading a message.
 A full table, a damaged runner and a compiler defect stop the check under every
 policy, since the interpreter would hide them.
+
+## Compiled code has no effects
+
+Every CPU and GPU model is compiled with `EffectGrant::Denied`. A model granted
+`Runtime` prints through the runner's own host runtime in `crates/host/src/rt.rs`. That
+writes to stdout as the search runs and never asks the check's gate, so a fallback could
+print a line twice and a stopped report could not hold one back. The compiler
+declines a spec whose search prints, writes a register or draws at random. Under `auto`
+the interpreter answers it. Under `jit` and `rustc` the check stops.
 
 ## The probe and the check
 
@@ -58,16 +85,17 @@ The probe runs the interpreter beside compilation with no effects. What it would
 or write is refused, and costs it its answer. `Race::settle` is the only way out of a
 running probe:
 
-| End | What follows |
+| How it ends | What follows |
 | --- | --- |
-| `Ended::Answered` | The check publishes the probe's answer |
-| `Ended::Disputed` | The check stops: TLC may raise an error the compiled model cannot show |
+| `Ok(Ok(_))` | The check publishes the probe's answer |
+| `Ok(Err(_))` | The check stops: TLC may raise an error the compiled model cannot show |
 | `Left::GivenUp` | The check answers on its own |
 | `Left::HadEffects` | The check answers on its own, and makes the effects itself |
 | `Left::SourcesChanged` | The probe read other files, so the check answers on its own |
 | `Left::OutOfReach` | The probe fell short, so the compiled model answers |
 
-`Left::after_deadline` says who answers when compilation also ran out of time.
+The compile deadline lives beside the running probe and ends with it. `Left::after_deadline`
+says who answers when compilation ran out of time.
 
 An answer is adopted through `CheckEffects::adopt`, which refuses it once the check's
 own machine has made an effect. A probe that was cancelled has no answer to adopt.
@@ -95,14 +123,14 @@ not compile until someone says whether a warm run could repeat it.
 
 A stopped report has no part of an answer. `close_stop` in `src/report/draft.rs` is
 the only way to make one. It takes a `StopTranscript`, which holds startup's prints
-and one `StopExtras`:
+and why the check stopped. Three `StopCause`s bring evidence of their own, and the rest
+only explain the error:
 
-| `StopExtras` | What it adds |
+| `StopCause` | What it adds |
 | --- | --- |
-| `None` | Nothing |
 | `FullTable` | The prints the search made before its table filled |
 | `Checks` | The `postcondition` that stopped the check |
-| `Overflow` | The path, the prints and the invariant's `compiled_bfs` |
+| `Overflow` | The path and the invariant's `compiled_bfs` |
 
 `docs/schema/check-v1.json` states the same rule as `stopped_report`, so a report that
 breaks it fails validation. Held writes commit after the finalizers and the trace are

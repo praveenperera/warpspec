@@ -552,8 +552,8 @@ fn a_replaced_definition_outside_the_root_that_shows_is_refused() {
 
 /// TLC computes only constant definitions at startup, so a replacement that reads a variable
 /// runs where the replaced name is used and nowhere else. `Init` and `Good` are written in `Z`,
-/// and each replacement prints once for the one initial state. A false ASSUME is reported
-/// before either runs (TLC 2026.11, exit 10)
+/// and each replacement prints once for the one initial state, unless it is scoped to `Z`,
+/// which never uses it. A false ASSUME is reported before either runs (TLC 2026.11, exit 10)
 #[test]
 fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
     let z =
@@ -574,7 +574,7 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
             "[Z] Init prints",
             r#"P == x = 1 /\ PrintT("p")"#,
             scoped,
-            &["\"p\""],
+            &[],
         ),
         (
             "Init sets a register",
@@ -612,7 +612,7 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
         },
         Shown {
             prints: &[],
-            message: Some("Assumption"),
+            message: Some("Assumption line 3, col 8 to line 3, col 12 of module M is false"),
         },
     );
 }
