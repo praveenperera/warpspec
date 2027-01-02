@@ -17,5 +17,8 @@ WORKING
 
 ## State
 
-- Item 5: the draft commit did not compile. Its library part compiles now, its tests are next.
-- Items 6, 7, 1, 2, 3, 4: not started.
+- Items 5, 6, 7: done and pushed.
+- Item 1: code and tests written, test run in progress.
+- Items 2, 3, 4: not started, except that item 3's default check already answers through item 5's size rule.
+
+Final checks (clippy, architecture, internal IDs, root suites, all reached modules) have not run yet.
