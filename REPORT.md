@@ -69,7 +69,11 @@ none failed but the one below, and the rest (`rustc` rows) were stopped for time
 |---|---|---|
 | `trap_reasons` | `5dd6de663` | 7 passed |
 | `warpspec-gen --lib` | `7d45e48e1` | 89 passed |
-| gen, lir, metal, cuda, ptx, cranelift | `fee4afb15` | running |
+| `warpspec` unit tests | `fee4afb15` | 194 passed |
+| all of `warpspec-lir`, `-abi`, `-trace` | `fee4afb15` | pass |
+| `warpspec-ptx` `ptxas`, `migrated_packed`; `warpspec-cuda`; `warpspec-metal` | `fee4afb15` | pass, but without a GPU or a Mac the device parts do nothing |
+| `warpspec-cranelift` `traced` | `fee4afb15` | 9 passed |
+| `warpspec-gen`, 12 of its suites | `fee4afb15` | pass; the others, root suites and the release comparison are running |
 | cranelift `compile_fail` | base `7e32ce302` and here | fails on both: the expected compiler text is of another rustc |
 
 Installed for `diff_fuzz`: `libclang-rt-18-dev` (the sanitizer runtime).
