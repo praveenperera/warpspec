@@ -176,8 +176,7 @@ fn cuda_writes_release_the_layout_before_trimming_both_compilers() {
 
 #[test]
 fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -209,7 +208,7 @@ fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
             std::fs::write(&tla, later).unwrap();
             let sources = ready.source_deps();
             let snap = ready.snapshot().unwrap().clone();
-            let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+            let request = CPU_REQUEST;
             let input = snap.compiler_input(request).unwrap();
             let plan = CompilePlan::default();
             let streaming = CompilePlan {
@@ -238,8 +237,7 @@ fn cache_keys_name_the_sources_startup_loaded_whatever_the_files_hold_later() {
 
 #[test]
 fn has_cached_image_requires_a_valid_native_wscode_artifact() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -277,11 +275,7 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
             let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
@@ -309,8 +303,8 @@ fn has_cached_image_requires_a_valid_native_wscode_artifact() {
 #[test]
 fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
     use std::num::NonZeroU64;
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget, types::GenerationLimit};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_gen::pipeline::types::GenerationLimit;
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -348,11 +342,7 @@ fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
             let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
@@ -410,8 +400,7 @@ fn has_cached_image_requires_valid_wsmeta_when_max_temps_is_set() {
 
 #[test]
 fn warm_jit_validates_metadata_checksum_and_wscode_hash() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -461,11 +450,7 @@ Inv == x # 1
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
             let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let key = store.input_key(ready.source_deps(), &input, plan).unwrap();
@@ -623,8 +608,7 @@ Inv == x # 1
 
 #[test]
 fn persist_traced_upgrades_cache_atomically_and_respects_budget_and_edits() {
-    use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, Options, RunConfig, StartupOutcome, startup};
+    use warpspec_interp::{Options, RunConfig, StartupOutcome, startup};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -671,11 +655,7 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
                 panic!("expected ready run");
             };
             let snap = ready.snapshot().unwrap().clone();
-            let input = snap
-                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                    EffectGrant::Denied,
-                )))
-                .unwrap();
+            let input = snap.compiler_input(CPU_REQUEST).unwrap();
             let plan = crate::dispatch::Engine::Jit.compilation(CompileOptions::default());
             let package = plan.compile(&input).unwrap();
             let module = package.lir().expect("verdict LIR");

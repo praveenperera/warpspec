@@ -582,6 +582,23 @@ Inv == n < 5
     assert_eq!(warm_viol_calls, 0);
     assert_eq!(warm_viol_ans.verdict(), cold_viol_ans.verdict());
 
+    // a warm search prints every line the cold one did, once
+    let prints_tla = "\
+---- MODULE Prints ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ PrintT(x) /\\ x' = x + 1
+====
+";
+    let prints_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for compiles in [1, 0] {
+        let (calls, answer) = run_spec("Prints", prints_tla, prints_cfg, Cpu::Jit, &[]);
+        assert_eq!(calls, compiles);
+        assert_eq!(answer.verdict(), &interp::Verdict::Passed);
+        assert_eq!(answer.prints().values(), [["0"], ["1"], ["2"]]);
+    }
+
     // passing liveness model: warm hit must make 0 pipeline::compile calls (including row 0)
     let live_tla = "\
 ---- MODULE LivePass ----

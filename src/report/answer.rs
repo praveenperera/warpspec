@@ -115,7 +115,7 @@ impl Answer {
     }
 
     /// Everything the check printed
-    pub(super) fn prints(&self) -> &PrintLog {
+    pub(crate) fn prints(&self) -> &PrintLog {
         match self {
             Self::Settled(r) => &r.prints,
             Self::Finished(r) => &r.report.prints,
