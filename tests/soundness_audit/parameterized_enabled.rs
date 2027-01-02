@@ -586,6 +586,84 @@ Next == x < 2 /\\ x' = x + 1 /\\ UNCHANGED {name}\nInv == {p}!Of({name})"
     }
 }
 
+/// TLC: a fairness D states through an operator it is passed, conjoined into the SPECIFICATION of
+/// the module that instantiates D, primes D's `c` and `d` apart as it does in a PROPERTY: `A(1) /\
+/// d' = 2` is enabled and never taken, so no behavior is fair and the property holds only where
+/// the fairness is the property. `c` and `d` substituted implicitly share their names with the
+/// module around them, where WarpSpec read the operator's `c'` as `x'` and stopped with TLC's 255
+/// for a subscript the action leaves unprimed
+#[test]
+fn a_specification_reads_the_operators_an_instance_passes_to_its_fairness() {
+    let d = r"VARIABLES c, d
+Set(v) == c' = v
+Fair(A(_)) == WF_c(A(1) /\ d' = 2)
+Named == Fair(Set)
+Written == Fair(LAMBDA v : c' = v)
+InLet == LET G(A(_)) == SF_c(A(1) /\ d' = 2) IN G(Set)";
+    for (instance, name) in [
+        ("c == x\nd == x\nI == INSTANCE D", "I"),
+        ("c == x\nI == INSTANCE D WITH d <- x", "I"),
+        ("P(c, d) == INSTANCE D", "P(x, x)"),
+        ("P(k) == INSTANCE D WITH c <- k, d <- k", "P(x)"),
+    ] {
+        for fair in ["Named", "Written", "InLet"] {
+            let main = format!(
+                "{COUNT}{instance}\nL == {name}!{fair}\nEnds == <>(x = 2)
+Plain == Init /\\ [][Next]_x\nSpec == Plain /\\ {name}!{fair}"
+            );
+            let what = format!("{instance}: {fair}");
+            for (spec, property) in [("Plain", "L"), ("Spec", "Ends")] {
+                let cfg =
+                    format!("SPECIFICATION {spec}\nPROPERTY {property}\nCHECK_DEADLOCK FALSE\n");
+                let want = Want::Live(property, 3, 3);
+                assert_answer(&what, &main, &cfg, &[("D", d)], INTERPRETED, want);
+            }
+        }
+    }
+}
+
+/// TLC: the SPECIFICATION's parts are found through an instance a parameterized one encloses, whose
+/// definitions TLC names with no arguments though the loader passes them the parameter, and not
+/// through one applied to an argument there, which leaves no initial predicate (exit 151).
+/// WarpSpec kept both whole, and read a conjunct FALSE there as an Init with no state (exit 0)
+#[test]
+fn a_specification_is_split_through_an_instance_in_a_parameterized_one() {
+    let d = r"VARIABLE c
+Start == c = 0
+False == FALSE
+Whole == Start /\ [][c < 2 /\ c' = c + 1]_c
+Never == False /\ Whole";
+    let passes = Want::Passes(3, 3, 3);
+    let cfg = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n";
+    let inner = "VARIABLE c\nJ == INSTANCE D\nWhole == J!Whole\nNever == J!Never";
+    let applied = "VARIABLE c\nJ(k) == INSTANCE D WITH c <- k\nWhole == J(c)!Whole";
+    for outer in ["Q(c) == INSTANCE Mid", "Q(k) == INSTANCE Mid WITH c <- k"] {
+        let main = |part: &str| format!("VARIABLE x\n{outer}\nSpec == Q(x)!{part}");
+        for part in ["Whole", "J!Whole"] {
+            let others = [("D", d), ("Mid", inner)];
+            assert_answer(part, &main(part), cfg, &others, JIT, passes);
+        }
+        for (middle, part, why) in [
+            (inner, "Never", "trivially false because FALSE is false"),
+            (
+                applied,
+                "Whole",
+                "did not specify the initial state predicate",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let others = [("D", d), ("Mid", middle)];
+            let (tla, cfg) = spec(dir.path(), &main(part), cfg, &others);
+            for &backend in JIT {
+                let (code, v) = check(&tla, &cfg, backend, &[]);
+                assert_eq!((code, &v["result"]), (Some(151), &"stopped".into()), "{v}");
+                let message = v["error"]["message"].as_str().expect("a message");
+                assert!(message.contains(why), "{part} on {backend}: {v}");
+            }
+        }
+    }
+}
+
 /// TLC's answer to a model of [`stateful_instances_and_scoped_values_answer_as_tlc_does`]
 #[derive(Clone, Copy, Debug)]
 enum FromTlc {
