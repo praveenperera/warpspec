@@ -76,8 +76,13 @@ fn assert_union_case(
     want: &evaluation_order::Answer<'_>,
     decline: Option<evaluation_order::Decline>,
 ) {
-    for backend in BACKENDS.into_iter().chain(["interp"]) {
+    // `auto` keeps the probe off, whose own answer would hide a wrong compiled one
+    for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
         for (mode, (code, v)) in check_modes(tla, INV_CFG, &[], backend) {
+            // the interpreter, which answers what the compiler declines, has no other storage
+            if backend == "auto" && mode != "auto exact" {
+                continue;
+            }
             let at = format!("{what} on {mode}");
             if let Some(why) = decline.filter(|_| forces_compiled(backend) && code == Some(1)) {
                 assert_declined(&at, code, &v, why);
@@ -443,6 +448,47 @@ fn a_member_of_the_left_operand_hides_no_comparison() {
         ),
     ] {
         assert_union_case(what, &flip(body), &want, untold);
+    }
+}
+
+/// TLC builds the union below wherever it stands, and raises on comparing `0` with `TRUE` as it
+/// does (exit 76), so a test that finds its member in the left operand must not pass. A
+/// compiled search asked for by name may decline these
+#[test]
+fn a_nested_union_hides_no_comparison() {
+    let flip = |body: &str| {
+        spec("x' = 1 - x", body).replace("EXTENDS Naturals", "EXTENDS Naturals, Sequences")
+    };
+    let step = [state_json!({"x": "0"}), state_json!({"x": "1"})];
+    let error = evaluation_order::Answer::invariant_error(76, "Inv", (2, 2, 2), &step);
+    let untold = Some(evaluation_order::Decline::Identity(
+        "a union TLC may build of sets whose members may not compare",
+    ));
+    for (what, test, want) in [
+        ("subset", r"{0} \subseteq ({0} \cup F(x))", error),
+        ("empty_subset", r"{} \subseteq ({0} \cup F(x))", error),
+        (
+            "conditional_subset",
+            r"{0} \subseteq ({0} \cup (IF x = 0 THEN SUBSET {x} ELSE {TRUE}))",
+            error,
+        ),
+        (
+            "case_subset",
+            r"{0} \subseteq ({0} \cup (CASE x = 0 -> SUBSET {x} [] OTHER -> {TRUE}))",
+            error,
+        ),
+        ("third_operand", r"0 \in (({0} \cup F(x)) \cup {5})", error),
+        ("powerset", r"{0} \in SUBSET ({0} \cup F(x))", error),
+        ("sequences", r"<<0>> \in Seq({0} \cup F(x))", error),
+        (
+            "functions",
+            r"[i \in {1} |-> 0] \in [{1} -> {0} \cup F(x)]",
+            error,
+        ),
+        ("records", r"[a |-> 0] \in [a : {0} \cup F(x)]", error),
+    ] {
+        let body = format!("F(y) == IF y = 0 THEN SUBSET {{y}} ELSE {{TRUE}}\nInv == {test}");
+        assert_union_case(what, &flip(&body), &want, untold);
     }
 }
 
