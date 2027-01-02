@@ -89,10 +89,9 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         return gpu_report::run(r, &plan, output);
     }
     if r.features.build_only {
-        return match crate::cache::Store::for_check(&r, &pinned) {
-            Ok(store) => build::run(r, &plan, store.as_ref(), output),
-            Err(e) => output.stop(Stop::Fault(e.to_string())),
-        };
+        let (store, keeping) = crate::cache::Store::for_check(&r, &pinned);
+        output.keep_in(keeping);
+        return build::run(r, &plan, store.as_ref(), output);
     }
     // nothing shares the printer before its search starts
     let user_output = if let Some(tlc) = output.tlc.as_mut().and_then(Arc::get_mut) {
@@ -154,10 +153,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         warm::WarmRun::Done(code) => return code,
         warm::WarmRun::Fallthrough(output) => *output,
     };
-    let cache = match crate::cache::Store::for_check(&r, &pinned) {
-        Ok(cache) => cache,
-        Err(e) => return output.stop(Stop::Fault(format!("{e}"))),
-    };
+    let (cache, keeping) = crate::cache::Store::for_check(&r, &pinned);
+    output.keep_in(keeping);
     if let Some(walk_plan) = walk_plan {
         return simulate::check(
             r,

@@ -157,6 +157,7 @@ warpspec now ships as a single `warpspec` binary with the `tla-gpu-gen` generato
 - `--cpu-backend auto` no longer falls back to the rustc runner. Only `--cpu-backend rustc` compiles with rustc; see `docs/cli.md`.
 - When a value outgrows warpspec's state encoding past every widening, the check stops with exit 1 instead of TLC's evaluation-error exit 75 (`result` `stopped`, `error.kind` `encoding_overflow`, `1000:1` under `warpspec tlc -tool`).
 - The cache now lives under `v1/` in the cache directory, so the first check after upgrading rebuilds it. Entries that 0.2 and earlier wrote directly in the cache directory are never trimmed; `warpspec cache status` lists them as legacy, and `warpspec cache clean --legacy` removes them once no older warpspec is running.
+- `check` and `tlc` go on without a cache they cannot use and print one warning with the reason on stderr. With `--cpu-backend jit`, 0.4.0 stopped with a usage error.
 - Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` use model ABI version 15. Versions 1 to 14 still load, with the limits listed in `docs/architecture.md`.
 
 ### Backends and performance

@@ -1,14 +1,14 @@
-//! What would keep a check from using the cache directory. A check then answers without one, so
-//! only `warpspec doctor` tells
+//! What would keep a check from using the cache directory. A check then answers without one and
+//! warns once, and `warpspec doctor` fails
 
 use super::{
+    NoDirectory,
     eviction::written_places,
     lease::{CHECK_LOCKS, LAYOUT},
 };
 use std::{
-    fs::{self, File},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use warpspec_cachefile::CacheDir;
 
@@ -31,6 +31,29 @@ pub(crate) fn usable(root: &Path) -> Result<(), String> {
         }
     }
     probe_write(&layout)
+}
+
+/// The cache a run may keep its model and code in
+#[derive(Debug, Default)]
+pub(crate) enum Keeping {
+    /// The run asked for none: `--no-cache` or a limit of 0
+    #[default]
+    Nothing,
+    /// The cache at this root
+    In(PathBuf),
+    /// The run asked for the default directory, and the system has none for this user
+    Nowhere,
+}
+
+impl Keeping {
+    /// Why this cache keeps nothing although the run asked for one
+    pub(crate) fn problem(&self) -> Option<String> {
+        match self {
+            Self::Nothing => None,
+            Self::In(root) => usable(root).err(),
+            Self::Nowhere => Some(NoDirectory.to_string()),
+        }
+    }
 }
 
 /// Whether anything is at `path`, a symlink to nothing included
@@ -93,15 +116,16 @@ fn usable_lock(layout: &Path, name: &str) -> Result<(), String> {
     }
 }
 
-/// Makes and removes a file in `dir`, since permission bits alone miss ACLs, read-only mounts
-/// and a superuser's override
+/// Makes a file in `dir` that is gone once closed, since permission bits alone miss ACLs,
+/// read-only mounts and a superuser's override. It has no name where the system allows, so a
+/// check beside it never meets one
 fn probe_write(dir: &Path) -> Result<(), String> {
-    let probe = dir.join(format!(".warpspec-doctor-{}", std::process::id()));
-    File::options()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .map_err(|e| format!("create a file in {}: {e}", dir.display()))?;
-    let _ = fs::remove_file(&probe);
-    Ok(())
+    match tempfile::tempfile_in(dir) {
+        Ok(_) => Ok(()),
+        // the error the system gave, without the name the probe had
+        Err(e) => {
+            let e = e.raw_os_error().map_or(e, io::Error::from_raw_os_error);
+            Err(format!("create a file in {}: {e}", dir.display()))
+        }
+    }
 }

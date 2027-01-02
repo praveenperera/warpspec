@@ -172,6 +172,8 @@ pub(crate) struct Output {
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
+    /// Where the check may keep what it compiles
+    keeping: crate::cache::health::Keeping,
     request: Option<Invocation>,
     usage_mode: Option<&'static str>,
     json: bool,
@@ -467,7 +469,31 @@ impl Output {
             (None, Some(note)) => eprintln!("{note}"),
             (_, None) => {}
         }
+        self.warn_of_cache();
         self.deepened = progress::take_deepened();
+    }
+
+    /// Records where the check may keep what it compiles
+    pub(crate) fn keep_in(&mut self, keeping: crate::cache::health::Keeping) {
+        self.keeping = keeping;
+    }
+
+    /// Warns on stderr, once, that the check could not use the cache it was given. Only code
+    /// that came from the cache shows that it could. The answer does not depend on the cache,
+    /// so nothing else changes, not even where stderr takes no more text. `tlc` has no option
+    /// for fewer notes, and its messages go to stdout
+    fn warn_of_cache(&mut self) {
+        let keeping = std::mem::take(&mut self.keeping);
+        let silent = self.json || (self.quiet && self.tlc.is_none());
+        if silent || self.cache.as_ref().is_some_and(|code| code.hit) {
+            return;
+        }
+        if let Some(why) = keeping.problem() {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("warning: the cache cannot be used: {why}\n"),
+            );
+        }
     }
 
     /// Records the cache entry the compiled code came from, once its runner has exited
@@ -519,6 +545,7 @@ impl Output {
             outrun: None,
             compile_deadline: None,
             cache: None,
+            keeping: crate::cache::health::Keeping::Nothing,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
                 cfg: r.cfg.display().to_string(),

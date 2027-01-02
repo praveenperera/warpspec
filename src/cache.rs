@@ -72,6 +72,7 @@ use crate::{
 };
 use color_eyre::eyre::{Result, eyre};
 use entry::EntryFile;
+use health::Keeping;
 use image::{ImageEntry, TraceCode, VerdictPackage};
 use key::Key;
 use std::{
@@ -85,17 +86,30 @@ use warpspec_interp::Options;
 pub(crate) fn root(dir: Option<PathBuf>) -> Result<PathBuf> {
     let dir =
         crate::request::cache_directory(dir, &|key| env::var_os(key)).map_err(|e| eyre!(e))?;
-    resolve(dir.map(|(path, _)| path))
+    Ok(resolve(dir.map(|(path, _)| path))?)
 }
+
+/// The run named no cache directory, and the system has none for this user
+#[derive(Debug)]
+pub(crate) struct NoDirectory;
+
+impl std::fmt::Display for NoDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no cache directory: set HOME, WARPSPEC_CACHE_DIR or --cache-dir")
+    }
+}
+
+impl std::error::Error for NoDirectory {}
 
 /// The cache root, `dir` or the one of the OS, in the platform's own separators and without
 /// redundant ones. Every path of an entry starts with it, so one entry has one spelling however
 /// the user wrote the directory
-fn resolve(dir: Option<PathBuf>) -> Result<PathBuf> {
+fn resolve(dir: Option<PathBuf>) -> Result<PathBuf, NoDirectory> {
     let dir = match dir {
         Some(dir) => dir,
-        None => os_root(cfg!(windows), &|key| env::var_os(key), env::home_dir())
-            .ok_or_else(|| eyre!("no cache directory"))?,
+        None => {
+            os_root(cfg!(windows), &|key| env::var_os(key), env::home_dir()).ok_or(NoDirectory)?
+        }
     };
     Ok(dir.components().collect())
 }
@@ -151,16 +165,23 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    /// The cache a check reads and writes, none under `--no-cache`; the pin keeps an upgrade
-    /// from replacing this warpspec while the check writes there
-    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> Result<Option<Self>> {
-        Self::for_model(
+    /// The cache a check reads and writes, and where it may keep what it compiles. There is no
+    /// cache under `--no-cache`, nor where the system has no directory for it, which stops no
+    /// check; the pin keeps an upgrade from replacing this warpspec while the check writes there
+    pub(crate) fn for_check(request: &Request, pinned: &Pinned) -> (Option<Self>, Keeping) {
+        let store = Self::for_model(
             &request.spec,
             &request.cfg,
             &request.options,
             &request.effects.cache,
             pinned,
-        )
+        );
+        let keeping = match &store {
+            Ok(Some(store)) if store.limits.enabled() => Keeping::In(store.root.clone()),
+            Ok(_) => Keeping::Nothing,
+            Err(NoDirectory) => Keeping::Nowhere,
+        };
+        (store.ok().flatten(), keeping)
     }
 
     /// The cache a run of the model `spec` and `cfg` name reads and writes under `cache`'s
@@ -172,7 +193,7 @@ impl Store {
         options: &Options,
         cache: &Cache,
         _pinned: &Pinned,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Self>, NoDirectory> {
         Self::for_model_unpinned(spec, cfg, options, cache)
     }
 
@@ -181,7 +202,7 @@ impl Store {
         cfg: &Path,
         options: &Options,
         cache: &Cache,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Self>, NoDirectory> {
         let Some((dir, limits)) = policy::configured(cache) else {
             return Ok(None);
         };
@@ -247,7 +268,7 @@ pub(crate) mod test_support {
         options: &warpspec_interp::Options,
         cache: &crate::request::Cache,
     ) -> Result<Option<Store>> {
-        Store::for_model_unpinned(spec, cfg, options, cache)
+        Ok(Store::for_model_unpinned(spec, cfg, options, cache)?)
     }
 }
 

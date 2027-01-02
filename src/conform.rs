@@ -579,7 +579,7 @@ impl Execution {
         // it before it reads or writes the cache or runs compiled code
         let pinned = crate::install::Pinned::acquire().map_err(Failure::runner)?;
         let store = Store::for_model(&args.spec, &args.cfg, &options, &cache, &pinned)
-            .map_err(Failure::usage)?;
+            .map_err(|e| Failure::usage(e.to_string()))?;
         let skip_liveness = options.skip_liveness;
         let config = RunConfig::recorded(options, Default::default());
         interp::startup(&args.spec, &args.cfg, config, |outcome| {

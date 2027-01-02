@@ -88,7 +88,8 @@ pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
 impl Output {
     /// Reports a model compiled into the cache with no search run, which answers nothing about
     /// the spec
-    pub(crate) fn built(self) -> ExitCode {
+    pub(crate) fn built(mut self) -> ExitCode {
+        self.warn_of_cache();
         if self.json {
             println!("{}", super::draft::built(&self));
         } else {

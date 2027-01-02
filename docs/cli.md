@@ -496,6 +496,8 @@ A missing GPU, a missing Rust toolchain or a CPU the JIT does not support never 
 
 `check`, `gen`, `doctor` and `cache` use `--cache-dir DIR` first, then `WARPSPEC_CACHE_DIR`. An empty environment variable is unset. A path made only of spaces is an error. The default is `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows.
 
+A check whose cache cannot be used, such as a directory it cannot write in, gives the same answer without it. `check` and `tlc` then print one `warning:` line with the reason on stderr. `--json`, `--quiet` and `--no-cache` print none, and neither does a check whose compiled model came from the cache. `warpspec doctor` fails for the same reasons and says how to fix them. A forced `--cpu-backend rustc` needs a cache it can write in or `--no-cache`.
+
 `cache status` prints the total size, the managed size against its limit, the size outside the limit, each area with its size and entries, and the oldest and newest entry. With `--json` it adds `entry_list`, which names every entry. The areas are:
 
 | Area | Holds | Counts toward the default limit |
