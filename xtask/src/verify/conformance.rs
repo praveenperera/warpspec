@@ -105,6 +105,14 @@ impl Backend {
         self.into()
     }
 
+    /// The program that checks on this backend: the reference beside `warpspec` for rustc
+    fn program(self, warpspec: &Path) -> Result<PathBuf> {
+        match self {
+            Self::Rustc => super::trace_validate::reference_bin(warpspec),
+            Self::AutoCold | Self::AutoWarm | Self::Interp | Self::Jit => Ok(warpspec.to_owned()),
+        }
+    }
+
     fn configure(self, cmd: &mut Command) {
         match self {
             Self::AutoCold => {
@@ -153,7 +161,7 @@ impl Backend {
 /// CPU engine reported by warpspec, independent of the requested cache mode
 #[derive(strum_macros::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     Interp,
@@ -939,8 +947,9 @@ fn run_warpspec(
     env: &[(String, String)],
 ) -> Result<RunSummary> {
     let m = &sm.model;
+    let program = backend.program(warpspec)?;
     let command = || {
-        let mut cmd = Command::new(warpspec);
+        let mut cmd = Command::new(&program);
         model_env(&mut cmd, env)
             .current_dir(&m.dir)
             .arg("check")

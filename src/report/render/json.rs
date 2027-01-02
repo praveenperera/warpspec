@@ -1,5 +1,5 @@
 //! The report `docs/schema/check-v1.json` describes
-use super::{Finished, Render, UNREAD, Unread, lines};
+use super::{Finished, PAUSED, Render, UNREAD, Unread, lines};
 use crate::report::answer::{Answer, AnswerKind, CheckTrace, Publication, resolution};
 use crate::report::totals::{self, Search};
 use crate::report::transcript::StopTranscript;
@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::trace_recovery::{RecoveryFailureKind, RecoveryPhase, TraceRecoveryOutcome};
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{
     AliasedTrace, DisplayKind, InitReported, PostconditionHeld, Postconditions, PrintPhase,
     PropertyKind, Trace, Verdict,
 };
 use warpspec_value::TlcError;
 
-pub(in crate::report) struct Json<'o>(pub(in crate::report) &'o Output);
+pub(in super::super) struct Json<'o>(pub(in super::super) &'o Output);
 
 impl Render for Json<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {
@@ -25,6 +26,11 @@ impl Render for Json<'_> {
     fn stop(&self, stop: &StopTranscript<'_>) -> ExitCode {
         println!("{}", draft::close_stop(self.0, stop));
         ExitCode::from(stop.stop.tag.kind().exit_code())
+    }
+
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        println!("{}", draft::paused(self.0, saved, PAUSED, prints));
+        ExitCode::from(PAUSED)
     }
 
     fn unread(&self, what: Unread<'_>, message: &str, startup: &[Vec<String>]) -> ExitCode {
@@ -145,8 +151,9 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
                     }
                 };
             }
-            Verdict::LivenessViolated { property, lasso } => {
-                out["violation"] = json!({"kind":"temporal","property":property,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
+            Verdict::LivenessViolated { properties, lasso } => {
+                let names: Vec<_> = properties.names().collect();
+                out["violation"] = json!({"kind":"temporal","property":properties.first(),"properties":names,"lasso":{"stem":lasso.stem,"cycle":lasso.cycle}});
                 if *display == TraceDisplay::Shown {
                     out["lasso_trace"] = lasso.json.clone();
                 }
@@ -187,13 +194,16 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
     out
 }
 
-/// What TLC met as it rebuilt `trace`'s last step, by its name in `trace_rebuild`; none where
-/// it rebuilt the step, or prints another in its place and goes on
-pub(in crate::report) fn rebuild_error(trace: &Trace) -> Option<&'static str> {
+/// What TLC met as it recovered `trace`'s initial state or rebuilt its last step, by its name in
+/// `trace_rebuild`; none where it gave the state again, or prints another in its place and goes on
+pub(in super::super) fn rebuild_error(trace: &Trace) -> Option<&'static str> {
     let outcome = trace.recovery.as_ref()?.decided.outcome();
     let TraceRecoveryOutcome::FailedLikeTlc(failure) = outcome else {
         return None;
     };
+    if failure.kind() == RecoveryFailureKind::NoMatchingInitialState {
+        return Some("no_initial_state");
+    }
     if failure.phase() != RecoveryPhase::FinalActionRebuild {
         return None;
     }
@@ -328,7 +338,7 @@ fn error(v: &Verdict, message: &str) -> Value {
 }
 
 /// The `postcondition` field, none where nothing was to be checked
-pub(in crate::report) fn checks<'a>(
+pub(in super::super) fn checks<'a>(
     post: &Postconditions,
     prints: impl Iterator<Item = &'a Vec<String>>,
 ) -> Option<Value> {

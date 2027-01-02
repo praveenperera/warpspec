@@ -2,6 +2,7 @@
 
 use crate::pipeline::DeclineRule;
 use std::fmt;
+use std::rc::Rc;
 
 use warpspec_lir::budget::NODE_LIMIT;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
@@ -62,8 +63,12 @@ enum FilterDecline {
     TooMuchWork { limit: u64 },
     /// The test of some member reads what only the run knows
     NeedsRuntime,
-    /// The test of some member fails, and no fault site outlives its walk to report it at
-    Fails,
+}
+
+/// The members of a set that a filter keeps, in order, up to one whose test fails
+struct Kept {
+    members: Vec<CanonValue>,
+    failing: Option<CanonValue>,
 }
 
 impl fmt::Display for FilterDecline {
@@ -77,7 +82,6 @@ impl fmt::Display for FilterDecline {
                 )
             }
             Self::NeedsRuntime => f.write_str("a large initial filter with runtime work"),
-            Self::Fails => f.write_str("a failing large initial filter"),
         }
     }
 }
@@ -90,75 +94,78 @@ impl From<FilterDecline> for Halt {
 
 impl<'a> Spec<'a> {
     /// Filters a reducible set `base` by membership in a lazy or unknown set `target`, keeping
-    /// members inside (`keep_in == true`, for `\cap`) or outside (`keep_in == false`, for `\`)
+    /// members inside (`keep_in == true`, for `\cap`) or outside (`keep_in == false`, for `\`).
+    /// The test of each member runs for these `entries` in turn where they are given
     pub(in crate::pipeline::specialize) fn filter_by_set_val(
         &mut self,
-        base: CoreVal,
+        (base, entries): (CoreVal, Option<Rc<[CoreVal]>>),
         target: &SetVal<'a>,
         keep_in: bool,
         member_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let base = self.enumerable(base, id)?;
-        match base {
-            CoreVal::Static(s) => {
-                let ms = self.set_members(&s, id)?.to_vec();
-                if ms.is_empty() {
-                    return Ok(CoreVal::Static(s));
-                }
-                let mut kept: Vec<CanonValue> = Vec::new();
-                let mut maybe: Vec<(CoreVal, CanonValue)> = Vec::new();
-                for m in ms {
-                    let inside = self.member_of_operand(
-                        CoreVal::Static(m.clone()),
-                        target,
-                        member_kind,
-                        st,
-                        id,
-                    )?;
-                    let keep = if keep_in { inside } else { self.not(inside) };
-                    match static_bool(&keep) {
-                        Some(true) => kept.push(m),
-                        Some(false) => {}
-                        None => maybe.push((keep, m)),
-                    }
-                }
-                let base_set = self.op(self.tree.set(kept), id)?;
-                let mut acc = CoreVal::Static(base_set);
-                let empty = self.op(self.tree.set(Vec::new()), id)?;
-                for (c, m) in maybe {
-                    let one = self.op(self.tree.set(vec![m]), id)?;
-                    let part =
-                        self.select(c, CoreVal::Static(one), CoreVal::Static(empty.clone()))?;
-                    let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
-                    acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
-                }
-                Ok(acc)
+        let entries = match (entries, &base) {
+            (Some(entries), _) => entries,
+            (None, CoreVal::Static(s)) => {
+                let ms = self.set_members(s, id)?;
+                ms.iter().cloned().map(CoreVal::Static).collect()
             }
-            domain @ CoreVal::Dynamic(..) => {
-                let (bound, x) = self.bound(Domain::Set(domain));
-                let elem = bound.sort.clone();
-                let plan = IterPlan {
-                    bounds: vec![bound],
-                };
-                let body = self.looped(|s| {
-                    s.block(|s| {
-                        let inside = s.member_of_operand(x, target, member_kind, st, id)?;
-                        Ok(if keep_in { inside } else { s.not(inside) })
-                    })
-                })?;
-                self.produce(
-                    SetSource::Comprehension {
-                        kind: Collect::Filter,
-                        plan,
-                        body,
-                    },
-                    sorts::set(elem),
-                    id,
-                )
+            (None, CoreVal::Dynamic(..)) => {
+                return self.produce_filter(base, id, |s, x| {
+                    let inside = s.member_of_operand(x, target, member_kind, st, id)?;
+                    Ok(if keep_in { inside } else { s.not(inside) })
+                });
+            }
+        };
+        if entries.is_empty() {
+            return Ok(base);
+        }
+        let mut kept: Vec<CanonValue> = Vec::new();
+        let mut maybe: Vec<(CoreVal, CoreVal)> = Vec::new();
+        for m in entries.iter() {
+            let inside = self.member_of_operand(m.clone(), target, member_kind, st, id)?;
+            let keep = if keep_in { inside } else { self.not(inside) };
+            match (static_bool(&keep), m) {
+                (Some(true), CoreVal::Static(m)) => kept.push(m.clone()),
+                (Some(false), _) => {}
+                (Some(true), CoreVal::Dynamic(..)) | (None, _) => maybe.push((keep, m.clone())),
             }
         }
+        let mut acc = CoreVal::Static(self.op(self.tree.set(kept), id)?);
+        let empty = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        for (c, m) in maybe {
+            let one = self.make_set(vec![m], id)?;
+            let part = self.select(c, one, empty.clone())?;
+            let sort = sorts::join(&sorts::of(&acc), &sorts::of(&part));
+            acc = self.produce(SetSource::Combine(SetOp::Union, acc, part), sort, id)?;
+        }
+        Ok(acc)
+    }
+
+    /// The members of `set` that `keep` holds for, in a loop over them
+    fn produce_filter(
+        &mut self,
+        set: CoreVal,
+        id: Option<ExprId>,
+        keep: impl FnOnce(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let (bound, x) = self.bound(Domain::Set(set));
+        let elem = bound.sort.clone();
+        let plan = IterPlan {
+            bounds: vec![bound],
+        };
+        let body = self.looped(|s| s.block(|s| keep(s, x)))?;
+        self.produce(
+            SetSource::Comprehension {
+                kind: Collect::Filter,
+                plan,
+                body,
+            },
+            sorts::set(elem),
+            id,
+        )
     }
 
     /// A lazy product enumerated directly by Init never grows a TLC ValueVec. Stream
@@ -169,7 +176,7 @@ impl<'a> Spec<'a> {
         bind: &'a Bind,
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Vec<CanonValue>>> {
         let Some((source, at)) = self.unwrap_set_tracked(st, &bind.set, env) else {
             return Ok(None);
@@ -255,7 +262,7 @@ impl<'a> Spec<'a> {
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<CanonValue>> {
         let id = Some(pred.id());
         let first = self.b.fresh_temp(sort.clone());
@@ -352,31 +359,23 @@ impl<'a> Spec<'a> {
 
     /// Evaluate a predicate beyond [`Self::filter_initial`]'s operations at each known member.
     /// No code of a member's walk is kept, so the walks share [`MEMBER_WORK`] instead of the
-    /// model's own allowance
+    /// model's own allowance. It ends at the first member whose test fails
     fn filter_each(
         &mut self,
         members: &[CanonValue],
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
-    ) -> R<Vec<CanonValue>> {
-        let id = Some(pred.id());
+        st: &St<'a>,
+    ) -> R<Kept> {
         let saved = (self.budget, self.unrolled);
         let mut left = MEMBER_WORK;
         let mut kept = Vec::new();
         for member in members {
             let keep = self.probe(|s| {
-                let test = s.block(|s| {
-                    let member = vec![CoreVal::Static(member.clone())];
-                    let inner = s.bind_loop(std::slice::from_ref(bind), member, width, env, id)?;
-                    s.truth(pred, &inner, st, "a set filter's predicate")
-                })?;
-                match &test.end {
-                    End::Yield(v) if test.stmts.is_empty() => Ok(static_bool(v)),
-                    End::Yield(_) | End::Raise(_) | End::If { .. } => Ok(None),
-                }
-                .map(Trial::Folded)
+                let v = s.member_keeps(member, (bind, width), pred, env, st)?;
+                let known = s.b.top_stmts().is_empty();
+                Ok(Trial::Folded(static_bool(&v).filter(|_| known)))
             });
             let spent = self.budget.since(saved.0);
             (self.budget, self.unrolled) = saved;
@@ -384,13 +383,36 @@ impl<'a> Spec<'a> {
                 return Err(FilterDecline::TooMuchWork { limit: MEMBER_WORK }.into());
             };
             left = rest;
-            match keep? {
-                Some(true) => kept.push(member.clone()),
-                Some(false) => {}
-                None => return Err(FilterDecline::NeedsRuntime.into()),
+            match keep {
+                Ok(Some(true)) => kept.push(member.clone()),
+                Ok(Some(false)) => {}
+                Ok(None) => return Err(FilterDecline::NeedsRuntime.into()),
+                Err(Halt::Fails(_)) => {
+                    return Ok(Kept {
+                        members: kept,
+                        failing: Some(member.clone()),
+                    });
+                }
+                Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
             }
         }
-        Ok(kept)
+        Ok(Kept {
+            members: kept,
+            failing: None,
+        })
+    }
+
+    fn member_keeps(
+        &mut self,
+        member: &CanonValue,
+        (bind, width): (&'a Bind, TupleWidth),
+        pred: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
+        let (id, ctx) = (Some(pred.id()), std::slice::from_ref(member));
+        let inner = self.bind_walked(std::slice::from_ref(bind), ctx, width, env, id)?;
+        self.truth(pred, &inner, st, "a set filter's predicate")
     }
 
     /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
@@ -400,7 +422,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         p: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -425,7 +447,7 @@ impl<'a> Spec<'a> {
             )?;
             // A check after the loop is equivalent only when later tests
             // cannot raise an earlier error or perform an effect.
-            if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
+            if self.b.sites().len() != first_site || self.effects_under(p, 1, env).any() {
                 self.require_fit(plan, id)?;
             } else {
                 self.check_appended(plan, |s| s.set_count(&output, id), id)?;
@@ -434,23 +456,31 @@ impl<'a> Spec<'a> {
         };
         let members = self.set_members(&set, id)?;
         if let MemberTests::Decided = MemberTests::of(members.len(), st.mode) {
-            // the probe discards its fault sites, so no failure can refer back to one
             let scalar = self.probe(|s| {
                 let sort = sorts::join_all(members.iter().map(sorts::of_value));
                 let members = members.iter().cloned().map(Ok);
                 s.filter_initial(sort, members, (b, width), p, env, st)
-                    .map(Trial::Folded)
+                    .map(|members| {
+                        Trial::Folded(Kept {
+                            members,
+                            failing: None,
+                        })
+                    })
             });
             let kept = match scalar {
-                Err(Halt::Decline(_)) => self.filter_each(members, (b, width), p, env, st),
-                result => result,
-            };
-            let kept = match kept {
-                Err(Halt::Fails(_)) => return Err(FilterDecline::Fails.into()),
+                Err(Halt::Decline(_) | Halt::Fails(_)) => {
+                    self.filter_each(members, (b, width), p, env, st)?
+                }
                 result => result?,
             };
-            self.check_appended(plan, |s| s.int(kept.len()), id)?;
-            return self.op(self.tree.set(kept), id).map(CoreVal::Static);
+            self.check_appended(plan, |s| s.int(kept.members.len()), id)?;
+            if let Some(member) = &kept.failing {
+                self.member_keeps(member, (b, width), p, env, st)?;
+                return Err(FilterDecline::NeedsRuntime.into());
+            }
+            return self
+                .op(self.tree.set(kept.members), id)
+                .map(CoreVal::Static);
         }
         let ctxs = self.contexts(std::slice::from_ref(&set))?;
         let mut kept: Vec<CanonValue> = Vec::new();
@@ -507,7 +537,7 @@ pub(super) fn stmts_pure(stmts: &[Stmt]) -> bool {
             ..
         } => expr_pure(expr),
         Stmt::Let {
-            def: Def::ReadRegister { .. },
+            def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
             ..
         }
         | Stmt::Check { .. }

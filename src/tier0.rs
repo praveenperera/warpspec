@@ -23,8 +23,8 @@
 //! compiled pass in its place
 //!
 //! A warm check whose code cache already holds the model's `.wscode` image gives the probe up
-//! before compilation starts and runs the cached image directly (or on a usable GPU), as do
-//! `--cpu-backend jit` and `rustc`, which start no probe; `--cpu-backend interp` runs the
+//! before compilation starts and runs the cached image directly (or on a usable GPU), as does
+//! `--cpu-backend jit`, which starts no probe; `--cpu-backend interp` runs the
 //! interpreter alone. Only a plain breadth-first check starts one: `--continue`, `--dfid`,
 //! random walks, checkpoints, dumps, coverage, user-requested compile budgets (`--max-temps`,
 //! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`,
@@ -57,7 +57,7 @@ use crate::report::{
     Tier0CompareSide,
 };
 use crate::request::{Asked, Backend, Cpu, Request};
-use crate::runner::runtime::Probe;
+use crate::runner::probe::Probe;
 
 /// The variable that turns tier 0 off (`off`, `0`, `false` or `no`)
 pub(crate) const ENV: &str = "WARPSPEC_TIER0";
@@ -228,11 +228,7 @@ impl RacePolicy {
                     "{ENV_POLICY}=compare-both conflicts with --cpu-backend interp"
                 )),
             },
-            Backend::Cpu(Cpu::Jit | Cpu::Rustc)
-            | Backend::Automatic {
-                cpu: Cpu::Jit | Cpu::Rustc,
-                ..
-            } => match explicit {
+            Backend::Cpu(Cpu::Jit) | Backend::Automatic { cpu: Cpu::Jit, .. } => match explicit {
                 Some(Self::CompareBoth) => Ok(Self::CompareBoth),
                 None | Some(Self::FirstWins | Self::Named(RaceEngine::Compiled)) => {
                     Ok(Self::Named(RaceEngine::Compiled))
@@ -387,7 +383,11 @@ impl Found {
             // past a limit of its own, or short of what the interpreter evaluates, the probe
             // knows nothing of TLC's answer, which the compiled pipeline or the check's own
             // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
+            Stop::Limit(_)
+            | Stop::Memory(_)
+            | Stop::Unsupported(_)
+            | Stop::Recovery { .. }
+            | Stop::TableFull(_) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
             Stop::Fault(_) => None,
@@ -412,6 +412,7 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::Recovery { .. }
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
             | Stop::InvariantLevel { .. }
@@ -907,7 +908,9 @@ impl VerdictKey {
             Verdict::LivenessError { atom, .. } => Self::LivenessError(atom.clone()),
             Verdict::InitError { .. } => Self::InitError,
             Verdict::Assumption { .. } => Self::Assumption,
-            Verdict::LivenessViolated { property, .. } => Self::LivenessViolated(property.clone()),
+            Verdict::LivenessViolated { properties, .. } => {
+                Self::LivenessViolated(properties.first().to_owned())
+            }
             Verdict::InitPropertyError { atom, .. } => Self::InitPropertyError(atom.clone()),
             Verdict::InitTemporalError { atom, .. } => Self::InitTemporalError(atom.clone()),
             Verdict::ActionPropertyError { property, .. } => {
@@ -982,6 +985,7 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         Stop::Limit(_)
         | Stop::Memory(_)
         | Stop::Unsupported(_)
+        | Stop::Recovery { .. }
         | Stop::TableFull(_)
         | Stop::Fault(_)
         | Stop::InvariantLevel { .. }
@@ -1001,7 +1005,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-        Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
+        Stop::Unsupported(_) | Stop::Recovery { .. } => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology
@@ -1136,7 +1140,7 @@ impl CompiledSnapshot {
         match result {
             Ok(Completion::Answer(answer, _)) => {
                 let declined = match path {
-                    Some(Path::Device(..) | Path::Compiled(_)) => None,
+                    Some(Path::Device(..) | Path::Compiled) => None,
                     Some(Path::InitialStates(why)) => Some(why.clone()),
                     Some(Path::Fallback(fallback)) => Some(fallback.why.clone()),
                     Some(Path::Interpreter) | None => Some("the interpreter answered".into()),
@@ -1168,11 +1172,6 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some("compiled search hit an encoding overflow".into()),
             },
-            Ok(Completion::Encoding { name, limit }) => Self {
-                outcome: CompiledCompareOutcome::EncodingOverflow,
-                answer: None,
-                detail: Some(format!("compiled encoding limit on {name}: {limit}")),
-            },
             Ok(Completion::RunnerEncoding { message, .. }) => Self {
                 outcome: CompiledCompareOutcome::EncodingOverflow,
                 answer: None,
@@ -1183,12 +1182,7 @@ impl CompiledSnapshot {
                 answer: None,
                 detail: Some(message.clone()),
             },
-            Ok(Completion::NoCargo) => Self {
-                outcome: CompiledCompareOutcome::NoCargo,
-                answer: None,
-                detail: Some("cargo is unavailable to build the compiled runner".into()),
-            },
-            Ok(Completion::Paused(_)) => Self {
+            Ok(Completion::Paused { .. }) => Self {
                 outcome: CompiledCompareOutcome::Paused,
                 answer: None,
                 detail: Some("compiled search paused at a checkpoint".into()),
@@ -1345,7 +1339,6 @@ mod tests {
     use warpspec_interp::Options;
 
     use super::*;
-    use crate::dispatch::Engine;
     use crate::dispatch::plan::test_support::may_interpret;
     use crate::request::CudaBackend;
 
@@ -1362,6 +1355,7 @@ mod tests {
                     table: crate::request::Table::Growing,
                     spill: None,
                     live_spill_ram: None,
+                    cache_dir: None,
                 },
                 compile: &warpspec_gen::pipeline::CompileOptions::default(),
                 features: &crate::request::Features::default(),
@@ -1403,7 +1397,7 @@ mod tests {
             ),
             racing
         );
-        for explicit in [Cpu::Jit, Cpu::Rustc, Cpu::Interp] {
+        for explicit in [Cpu::Jit, Cpu::Interp] {
             assert_eq!(plan(Backend::Cpu(explicit), &[]), None);
             let automatic = Backend::Automatic {
                 cpu: explicit,
@@ -2411,7 +2405,7 @@ mod tests {
         // finish_compare reconciles both completed engines and accepts the matching compiled answer
         let compiled_report = run_interp_report(&spec, &cfg);
         let compiled = Ok(Completion::finished(compiled_report));
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let final_out = race.finish_compare(compiled, &mut output);
         assert!(final_out.is_ok());
         assert!(!race.is_running());
@@ -2458,7 +2452,7 @@ mod tests {
             race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
         let mut output = test_output(&spec);
         tx.send(Ok(probe)).unwrap();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let err = race
             .finish_compare(Ok(Completion::finished(wrong_verdict)), &mut output)
             .err()
@@ -2480,7 +2474,7 @@ mod tests {
             race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
         let mut output = test_output(&spec);
         tx.send(Ok(probe)).unwrap();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let err = race
             .finish_compare(Ok(Completion::finished(wrong_counts)), &mut output)
             .err()
@@ -2521,7 +2515,7 @@ mod tests {
             sources: Some(Arc::clone(&sources)),
         }))
         .unwrap();
-        output.start(Path::Compiled(Engine::Jit));
+        output.start(Path::Compiled);
         let err = race
             .finish_compare(
                 Ok(Completion::finished(run_interp_report(&spec, &cfg))),

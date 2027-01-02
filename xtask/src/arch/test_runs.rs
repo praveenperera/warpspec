@@ -102,11 +102,13 @@ pub(super) fn check_test_runs(root: &Path, found: &mut Found) {
     }
 }
 
-/// Reports each unit test of the command that builds a runner past the gate
+/// Reports each unit test of the command or of its `rustc` reference that builds a runner
 pub(super) fn check_unit_test_builds(root: &Path, found: &mut Found) {
     // the rules of the single owners read the same files and report one they cannot list or parse
     let (mut files, mut unreadable) = (Vec::new(), Found::default());
-    let _ = rust_files(&root.join("src"), &mut files);
+    for src in ["src", "crates/reference/src"] {
+        let _ = rust_files(&root.join(src), &mut files);
+    }
     for path in files {
         let Some((_, file)) = parse(root, &path, &mut unreadable) else {
             continue;
@@ -129,9 +131,8 @@ fn report_builds(path: &Path, lines: BTreeSet<usize>, found: &mut Found) {
             RuleKind::UngatedRustcRun,
             path,
             Some(line),
-            "builds a `rustc` runner on every test run; take the engine from \
-             `active_rows([.., (\"rustc\", Engine::Rustc)], ..)` of tests/support/backends.rs and \
-             build in its `Engine::Rustc =>` arm"
+            "builds a `rustc` runner on every test run; run the reference through \
+             `harness::active_backends`, which keeps `rustc` for WARPSPEC_TEST_RUSTC=1"
                 .to_owned(),
         );
     }
@@ -300,17 +301,10 @@ fn only_emits(toks: &[Tok], i: usize, opens: &[Option<usize>]) -> bool {
 }
 
 /// The places that name `rustc::prepare`, where each runner starts, other than in a function of
-/// `about` or in the arm for an engine that came through the gate
+/// `about`
 fn ungated_builds(toks: &[Tok], about: &[&str]) -> Lone {
-    let scan = Scan::new(toks);
     let opens = enclosing(toks);
     let fns = test_fns(toks);
-    let engine = |i: usize| {
-        ident_at(toks, i).is_some_and(|(s, _)| s == "Engine")
-            && path_sep_at(toks, i + 1)
-            && ident_at(toks, i + 3).is_some_and(|(s, _)| s == "Rustc")
-    };
-    let arm = |i: usize| engine(i) && punct_at(toks, i + 4, '=') && punct_at(toks, i + 5, '>');
     // an import would let a call go by another name
     let mut lone = Lone {
         ungated: use_leaves(toks)
@@ -338,24 +332,7 @@ fn ungated_builds(toks: &[Tok], about: &[&str]) -> Lone {
             lone.exempted.insert(f.name.to_owned());
             continue;
         }
-        let gated = within.is_some_and(|f| {
-            let mut values = f.at.clone().filter(|&j| engine(j) && !arm(j)).peekable();
-            let in_arm = f.at.clone().filter(|&j| arm(j)).any(|j| {
-                let value = j + 6;
-                let end = if brace_at(toks, value) {
-                    Some(group_end(toks, value))
-                } else {
-                    at_level(toks, value, |k| {
-                        punct_at(toks, k, ',') || matches!(toks[k], Tok::Close)
-                    })
-                };
-                end.is_some_and(|end| (value..end).contains(&i))
-            });
-            in_arm && values.peek().is_some() && values.all(|j| scan.is_gated(j))
-        });
-        if !gated {
-            lone.ungated.insert(line);
-        }
+        lone.ungated.insert(line);
     }
     lone
 }

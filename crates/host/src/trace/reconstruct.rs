@@ -64,7 +64,6 @@ pub fn reconstruct<P: Spec>(target: Target, checks: PrunedChecks, threads: usize
 pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, threads: usize, limit: u64) -> Vec<Result<Path<P::St>>> {
     // no progress report shows the stopped search as running while its trace is built
     crate::progress::pause();
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let codes: Vec<u32> = targets.iter().map(|t| t.inv_filter().map_or(0, |(c, _, _)| c)).collect();
     let tests: Vec<Box<dyn Fn(u32) -> bool>> = codes.iter().map(|&c| Box::new(move |code| code == c) as Box<dyn Fn(u32) -> bool>).collect();
@@ -100,7 +99,6 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
 /// failing state failed before Next generated any successor (kept or pruned), which causes TLC
 /// to check that state for a deadlock and run its POSTCONDITIONs
 pub fn overflow_stop<P: Spec>(threads: usize, checks: PrunedChecks, deadlock: bool) -> (Option<Failed>, bool) {
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let mut x = HostExpand::<P>::new(threads, false, true, StopPolicy::General { check_kept: false });
     let reached = match reconstruct_goals(&mut x, &[Goal::Overflow], Keep::Frontier) {
@@ -163,7 +161,6 @@ pub(crate) struct Settled<St> {
 /// under `reconstruct`'s limits, so no third search finds that path; once they pass the limit
 /// only the frontier is, and the failure is still settled. None when no state fails
 pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, trace_limit: Option<u64>) -> Result<Option<Settled<P::St>>> {
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let any_pruned = |c: u32| c != 0 && crate::generated::PrunedFail::parse(c).invariant_code() != 0;
     let wants = |c: u32| checks == PrunedChecks::Checked && any_pruned(c);

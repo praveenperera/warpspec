@@ -8,7 +8,7 @@ use warpspec_abi::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, de
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
-    Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Visit,
+    Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Unchecked, Visit,
 };
 use warpspec_abi::{FaultKind, RaisedKind, SiteRef, TrapClass, TrapReason, classify_site};
 
@@ -125,6 +125,9 @@ pub(crate) fn invariant_check(
 }
 
 pub(crate) const ACTIONS_OUT_OF_ORDER: &str = "TLC actions out of order";
+/// A compiled walk runs the CONSTRAINT of a successor as it builds it, and TLC's depth-first search
+/// only once it has built every successor of the action
+const SHARED_REGISTER: &str = "a depth-first search of an action and a CONSTRAINT or invariant that share a TLC register";
 
 /// Which part of the model left the compiled encoding
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,7 +311,10 @@ fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
     let constraint = ConstraintKind::of(kind.stage());
     let classified = classify_site(site);
     match (kind.raised(), classified) {
-        (_, SiteRef::Incomplete) => RowStop::Refusal("missing unassigned successor evidence"),
+        (None, SiteRef::Incomplete) if kind.stage() == warpspec_abi::FaultStage::Next => {
+            RowStop::Fault(ExpansionFault::SuccessorUnassigned { occurrence, state: None })
+        }
+        (_, SiteRef::Incomplete) => RowStop::Damaged("invalid unassigned variable site"),
         (None, SiteRef::Table(_) | SiteRef::None) => {
             let stage = match kind.stage() {
                 warpspec_abi::FaultStage::Next => TrapStage::Next,
@@ -328,7 +334,7 @@ fn build_stop(kind: FaultKind, site: u64, occurrence: Occurrence) -> RowStop {
                 SiteRef::Generated | SiteRef::None | SiteRef::Fork | SiteRef::Truncated => {
                     return RowStop::Damaged("invalid raised fault site");
                 }
-                SiteRef::Incomplete => unreachable!("unassigned successor"),
+                SiteRef::Incomplete => unreachable!("damaged above"),
             }
             let fault = ClaimFault { site, raised };
             RowStop::Fault(match constraint {
@@ -405,26 +411,61 @@ pub(super) fn ordered_row<P: Spec>(
     index: usize,
     state: &P::St,
     visit: Visit,
-    walk: impl FnOnce(Visitor<'_, P::St>) -> OrderedWalk,
+    mut walk: impl FnMut(Visitor<'_, P::St>) -> OrderedWalk,
 ) -> Row<P::St> {
     let before = seen.states.len();
     table.start_row(before);
     let mut expansion = Expansion::<P> {
         rows, seen, table, lineage, index, state,
         built: 0,
-        action_size: None,
+        vector: matches!(visit, Visit::Iteration { .. }).then(ActionVector::default),
         replay: EmissionCounter::default(),
-        tail: None,
         row: Row { log: RowLog::new(), visit, inserted: 0, kept: Vec::new(), found: Vec::new(), stop: None },
     };
-    let walked = walk(&mut |build| match expansion.build(build) {
-        Ok(()) => false,
-        Err(stop) => {
-            expansion.row.stop = Some(stop);
-            true
+    match P::meta().runtime {
+        Some(runtime) if expansion.vector.is_some() => crate::rt::expanding(crate::rt::Taking::Later, || {
+            let cuts = runtime.recovery.map_or(&[][..], |fx| fx.through);
+            let walked = if cuts.last().is_some_and(|last| *last != 0) {
+                expansion.by_action(cuts, &mut walk)
+            } else {
+                expansion.at_once(&mut walk)
+            };
+            let mut row = expansion.finish(walked, before);
+            if crate::rt::collided() {
+                row.stop = Some(RowStop::Refusal(SHARED_REGISTER));
+            }
+            row
+        }),
+        Some(_) | None => {
+            let walked = expansion.at_once(&mut walk);
+            expansion.finish(walked, before)
         }
-    });
-    expansion.finish(walked, before)
+    }
+}
+
+/// The successors TLC has generated of one action under a depth-first search, which checks none
+/// before it has them all
+struct ActionVector<St> {
+    action: u32,
+    size: u64,
+    built: Vec<Built<St>>,
+    /// A check raised on one of them, which ends the walk of its slot before the successors TLC
+    /// generates after it
+    cut: bool,
+}
+
+impl<St> Default for ActionVector<St> {
+    fn default() -> Self {
+        Self { action: 0, size: 0, built: Vec::new(), cut: false }
+    }
+}
+
+struct Built<St> {
+    slot: u32,
+    copies: u32,
+    outcome: BuildOutcome,
+    state: St,
+    cursor: Vec<u64>,
 }
 
 struct Expansion<'a, P: Spec> {
@@ -435,10 +476,9 @@ struct Expansion<'a, P: Spec> {
     index: usize,
     state: &'a P::St,
     built: u64,
-    action_size: Option<(u32, u64)>,
+    /// Held by a depth-first search alone
+    vector: Option<ActionVector<P::St>>,
     replay: EmissionCounter,
-    /// DFID builds the rest of a failed action before checking its first element.
-    tail: Option<(u32, RowStop)>,
     row: Row<P::St>,
 }
 
@@ -449,16 +489,61 @@ enum Successor {
 }
 
 impl<P: Spec> Expansion<'_, P> {
-    fn finish(mut self, walked: OrderedWalk, before: usize) -> Row<P::St> {
-        self.row.inserted = (self.seen.states.len() - before) as u64;
-        if let Err(why) = check_ordered_walk(walked, self.built) {
+    /// Takes the next build, and says whether it stops the walk
+    fn visit(&mut self, b: OrderedBuild<'_, P::St>) -> bool {
+        match self.build(b) {
+            Ok(()) => false,
+            Err(stop) => {
+                self.row.stop = Some(stop);
+                true
+            }
+        }
+    }
+
+    /// Walks the state once
+    fn at_once(&mut self, walk: &mut impl FnMut(Visitor<'_, P::St>) -> OrderedWalk) -> Result<(), &'static str> {
+        let walked = walk(&mut |build| self.visit(build));
+        check_ordered_walk(walked, self.built)
+    }
+
+    /// Walks the state once for each action, whose checks run before the next action does
+    /// anything. `cuts` holds the last effect of each slot
+    fn by_action(&mut self, cuts: &[u32], walk: &mut impl FnMut(Visitor<'_, P::St>) -> OrderedWalk) -> Result<(), &'static str> {
+        let ids = P::meta().tlc_action_ids;
+        for (last, action) in ids.iter().enumerate().filter(|&(i, id)| *id != warpspec_abi::NO_SLOT && ids.get(i + 1) != Some(id)) {
+            let cut = *cuts.get(last).ok_or("missing effect evidence")?;
+            let mut visited = 0u64;
+            let walked = crate::rt::through_action(crate::rt::ActionCut::through(cut), || walk(&mut |b| {
+                visited = visited.saturating_add(u64::from(b.copies));
+                match ids.get(b.slot as usize) {
+                    Some(id) if id != action => {
+                        crate::rt::generated(false);
+                        id > action
+                    }
+                    Some(_) | None => self.visit(b),
+                }
+            }));
+            check_ordered_walk(walked, visited)?;
+            if self.row.stop.is_none() {
+                self.row.stop = self.check_vector().err();
+            }
+            if self.row.stop.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, walked: Result<(), &'static str>, before: usize) -> Row<P::St> {
+        if let Err(why) = walked {
             self.row.stop = Some(RowStop::Damaged(why));
         } else if self.row.stop.is_none() {
-            self.row.stop = self.tail.map(|(_, stop)| stop);
+            self.row.stop = self.check_vector().err();
             if self.row.stop.is_none() && self.row.log.emitted == 0 && self.row.log.intermediates == 0 && self.rows.deadlock {
                 self.row.stop = Some(RowStop::Fault(ExpansionFault::Deadlock));
             }
         }
+        self.row.inserted = (self.seen.states.len() - before) as u64;
         self.row
     }
 
@@ -473,16 +558,6 @@ impl<P: Spec> Expansion<'_, P> {
         let action = P::meta().tlc_action_ids.get(b.slot as usize).copied()
             .filter(|a| *a != warpspec_abi::NO_SLOT)
             .ok_or(RowStop::Damaged("missing TLC action evidence"))?;
-        if let Some(limit) = self.rows.max_set_size
-            && matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. })
-        {
-            let previous = self.action_size.filter(|(id, _)| *id == action).map_or(0, |(_, n)| n);
-            let count = previous + u64::from(b.copies);
-            if count > limit {
-                return Err(RowStop::Refusal("depth-first action exceeds max-set-size"));
-            }
-            self.action_size = Some((action, count));
-        }
         Ok(action)
     }
 
@@ -494,24 +569,83 @@ impl<P: Spec> Expansion<'_, P> {
             }
             return Ok(());
         }
-        if let Some((failed, stop)) = self.tail.take() {
-            if failed != action {
-                return Err(stop);
-            }
-            if !matches!(b.outcome, BuildOutcome::Kept | BuildOutcome::Pruned { .. }) {
-                return Err(RowStop::Refusal("incomplete depth-first action vector"));
-            }
-            if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
-                *unchecked += u64::from(b.copies);
-            }
-            self.tail = Some((failed, stop));
-            return Ok(());
+        if self.vector.is_some() {
+            return self.generate(action, &b);
         }
+        self.check_build(action, &b)
+    }
+
+    /// Adds `b` to the successors of its action, once the action before it is checked
+    fn generate(&mut self, action: u32, b: &OrderedBuild<'_, P::St>) -> Result<(), RowStop> {
+        if self.vector.as_ref().is_some_and(|v| v.action != action) {
+            self.check_vector()?;
+        }
+        let limit = self.rows.max_set_size;
+        let Some(vector) = &mut self.vector else { return Err(RowStop::Damaged("no depth-first action")) };
+        vector.action = action;
+        match b.outcome {
+            BuildOutcome::Kept | BuildOutcome::Pruned { .. } => {}
+            // a check raised or found a variable unassigned, which TLC reaches unless Next raises
+            // on a later successor
+            BuildOutcome::Failed { fault, site } if classify_site(site) == SiteRef::Incomplete
+                || FaultKind::from_code(fault).is_some_and(|kind| ConstraintKind::of(kind.stage()).is_some()) => vector.cut = true,
+            BuildOutcome::Failed { .. } => {
+                // Next raised before TLC checked any of the action's successors
+                let dropped = std::mem::take(vector);
+                if dropped.cut && let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
+                    *unchecked = Unchecked::AtLeast(0);
+                }
+                for _ in 0..dropped.size {
+                    self.replay.number(action).ok_or(RowStop::Damaged(ACTIONS_OUT_OF_ORDER))?;
+                }
+                crate::rt::forget_generated();
+                return self.check_build(action, b);
+            }
+            BuildOutcome::Intermediate | BuildOutcome::Fork => {
+                return Err(if vector.built.is_empty() {
+                    self.check_build(action, b).err().unwrap_or(RowStop::Damaged("a failed build passed"))
+                } else {
+                    RowStop::Refusal("incomplete depth-first action vector")
+                });
+            }
+        }
+        vector.size += u64::from(b.copies);
+        if limit.is_some_and(|limit| vector.size > limit) {
+            return Err(RowStop::Refusal("depth-first action exceeds max-set-size"));
+        }
+        vector.built.push(Built { slot: b.slot, copies: b.copies, outcome: b.outcome, state: *b.state, cursor: b.cursor.to_vec() });
+        crate::rt::generated(true);
+        Ok(())
+    }
+
+    /// Checks the successors of the action a depth-first search has generated
+    fn check_vector(&mut self) -> Result<(), RowStop> {
+        let Some(vector) = self.vector.as_mut().map(std::mem::take) else { return Ok(()) };
+        let mut left = vector.size;
+        crate::rt::checking(|| {
+            for b in &vector.built {
+                left -= u64::from(b.copies);
+                crate::rt::check_next();
+                let checked = self.check_build(vector.action, &OrderedBuild {
+                    slot: b.slot, copies: b.copies, outcome: b.outcome, state: &b.state, cursor: &b.cursor,
+                });
+                if checked.is_err() && let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
+                    let copies = if matches!(b.outcome, BuildOutcome::Failed { .. }) { b.copies - 1 } else { 0 };
+                    let left = unchecked.known() + left + u64::from(copies);
+                    *unchecked = if vector.cut { Unchecked::AtLeast(left) } else { Unchecked::Exactly(left) };
+                }
+                checked?;
+            }
+            Ok(())
+        })
+    }
+
+    fn check_build(&mut self, action: u32, b: &OrderedBuild<'_, P::St>) -> Result<(), RowStop> {
         match b.outcome {
             BuildOutcome::Intermediate => unreachable!("counted above"),
-            BuildOutcome::Failed { fault, site } => Err(self.failed(action, &b, fault, site)),
-            BuildOutcome::Fork => Err(self.fork(action, &b)),
-            BuildOutcome::Kept => self.copies(action, &b, Successor::Kept),
+            BuildOutcome::Failed { fault, site } => Err(self.failed(action, b, fault, site)),
+            BuildOutcome::Fork => Err(self.fork(action, b)),
+            BuildOutcome::Kept => self.copies(action, b, Successor::Kept),
             BuildOutcome::Pruned { code } => {
                 let check = match decode_pruned_code(code) {
                     None if code == 0 => Ok(None),
@@ -519,7 +653,7 @@ impl<P: Spec> Expansion<'_, P> {
                     Some(DecodedPrunedCode::Property { .. }) if self.rows.properties.action.is_empty() => Ok(None),
                     Some(check) => Ok(Some(check)),
                 };
-                self.copies(action, &b, Successor::Pruned(check))
+                self.copies(action, b, Successor::Pruned(check))
             }
         }
     }
@@ -548,20 +682,16 @@ impl<P: Spec> Expansion<'_, P> {
                             failure @ SuccessorCheck::Invariant { predicate: Predicate::Violated {}, .. },
                         )) = stop
                     {
-                        self.record(emission, failure);
+                        self.record(emission, failure, b.state)?;
                         continue;
                     }
                     stop
                 }
             };
-            match &mut self.row.visit {
-                Visit::Dequeue => return Err(stop),
-                Visit::Iteration { unchecked, .. } => {
-                    *unchecked = u64::from(b.copies - copy - 1);
-                    self.tail = Some((action, stop));
-                    break;
-                }
+            if let Visit::Iteration { unchecked, .. } = &mut self.row.visit {
+                *unchecked = Unchecked::Exactly(u64::from(b.copies - copy - 1));
             }
+            return Err(stop);
         }
         Ok(())
     }
@@ -593,8 +723,12 @@ impl<P: Spec> Expansion<'_, P> {
         Ok(pending)
     }
 
-    fn record(&mut self, emission: u64, failure: SuccessorCheck) {
-        self.rows.events.push(Event::Successor { row: self.index as u64, emission, failure });
+    /// Notes the false invariant at `state`, whose trace TLC prints before it searches on
+    fn record(&mut self, emission: u64, failure: SuccessorCheck, state: &P::St) -> Result<(), RowStop> {
+        let row = self.index as u64;
+        self.rows.events.push(Event::Successor { row, emission, failure });
+        let lineage = self.lineage.as_deref().ok_or(RowStop::Damaged("a continued search without lineage"))?;
+        super::recover::recover(self.seen, self.table, lineage, row, state)
     }
 
     fn check_kept(&mut self, state: &P::St, new: bool, emission: u64) -> Result<Option<RowStop>, RowStop> {
@@ -606,7 +740,7 @@ impl<P: Spec> Expansion<'_, P> {
                 }
                 let failure = invariant_check(which, Fate::Kept, predicate);
                 if mode == CheckMode::Continue && predicate == (Predicate::Violated {}) {
-                    self.record(emission, failure);
+                    self.record(emission, failure, state)?;
                 } else {
                     return Ok(Some(RowStop::Fault(ExpansionFault::Check(failure))));
                 }
@@ -621,7 +755,7 @@ impl<P: Spec> Expansion<'_, P> {
         }
         let fail = eval_action_props::<P>(self.state, state, &mut self.rows.bits)?;
         Some(failed_step::<P>(fail, if new { Fate::Kept } else { Fate::Seen }, || {
-            Fault::from_code(P::step_fault(self.state, state))
+            Fault::from_code(crate::rt::again(|| P::step_fault(self.state, state)))
         }))
     }
 
@@ -641,11 +775,7 @@ impl<P: Spec> Expansion<'_, P> {
             self.row.log.push(true, ending);
             return RowStop::Fault(failure);
         }
-        let stop = build_stop(kind, site, at);
-        if self.rows.max_set_size.is_some() && matches!(stop, RowStop::Fault(ExpansionFault::Constraint { .. })) {
-            return RowStop::Refusal("incomplete depth-first action vector");
-        }
-        stop
+        build_stop(kind, site, at)
     }
 
     /// A fork supplies copy zero. Only a known kept copy with a self-contained failure
@@ -689,7 +819,7 @@ impl<P: Spec> Expansion<'_, P> {
 
 /// Validates the [`OrderedWalk`] returned by `ordered_builds` against `built`, the total copies
 /// passed to the visitor, rejecting missing, malformed, saturated (`u32::MAX`), or truncated walks
-pub(super) fn check_ordered_walk(walked: OrderedWalk, built: u64) -> std::result::Result<(), &'static str> {
+pub(crate) fn check_ordered_walk(walked: OrderedWalk, built: u64) -> std::result::Result<(), &'static str> {
     match walked {
         OrderedWalk::Missing => Err("missing original build evidence"),
         OrderedWalk::Malformed => Err("malformed original build evidence"),

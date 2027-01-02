@@ -142,49 +142,6 @@ fn an_open_bound_has_the_room_of_its_own_flag() {
             ["--set-cap", "17"],
         ),
     ] {
-<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
-        let flags = [flags, &["--no-auto-widen"]].concat();
-        for backend in crate::harness::active_backends(&[AUTO_COLD, "auto", "jit", "rustc"]) {
-            let v = check(name, backend, &flags, 1);
-            validator.validate(&v).unwrap();
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["kind"], kind);
-            assert_eq!(v["error"]["cause"]["at"], at);
-            for field in [
-                "stats",
-                "stopped_bfs",
-                "compiled_bfs",
-                "violation",
-                "violations",
-                "trace",
-                "lasso_trace",
-                "simulation",
-                "tier0",
-            ] {
-                assert!(v[field].is_null(), "{field}: {v}");
-||||||| 7e32ce302
-        let flags = [flags, &["--no-auto-widen"]].concat();
-        for backend in [AUTO_COLD, "auto", "jit", "rustc"] {
-            let v = check(name, backend, &flags, 1);
-            validator.validate(&v).unwrap();
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["kind"], kind);
-            assert_eq!(v["error"]["cause"]["at"], at);
-            for field in [
-                "stats",
-                "stopped_bfs",
-                "compiled_bfs",
-                "violation",
-                "violations",
-                "trace",
-                "lasso_trace",
-                "simulation",
-                "tier0",
-            ] {
-                assert!(v[field].is_null(), "{field}: {v}");
-=======
         for lock in [&[][..], &["--no-auto-widen"]] {
             for flags in [&short[..], &[&short[..], &others].concat()] {
                 let flags = [flags, lock].concat();
@@ -218,7 +175,6 @@ fn an_open_bound_has_the_room_of_its_own_flag() {
                     let trace = v["trace"].as_array().unwrap();
                     assert_eq!(trace.len(), totals.2 as usize, "{at}");
                 }
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
             }
         }
     }

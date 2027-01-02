@@ -159,6 +159,28 @@ pub enum MessageProvenance {
     Diagnostic,
 }
 
+/// What an engine cannot tell about the states TLC regenerates to show a counterexample
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecoveryGap {
+    /// A state TLC generates before the one it looks for fingerprints alike
+    EarlierTwin,
+    /// An action TLC regenerates gives more than `-maxSetSize` successors
+    MaxSetSize,
+    /// Regenerating a state raises an error the search did not meet
+    Raised,
+}
+
+impl RecoveryGap {
+    /// The gap's name in a report
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EarlierTwin => "earlier_twin",
+            Self::MaxSetSize => "max_set_size",
+            Self::Raised => "raised",
+        }
+    }
+}
+
 /// Why evaluation did not produce a value: an error TLC raises too, or a construct the
 /// evaluator does not decide.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -197,6 +219,8 @@ pub enum Fault {
     MaybeEval(String),
     /// The evaluator does not decide this, so it gives no answer rather than a guess.
     Unsupported(String),
+    /// TLC's recovery of a counterexample may show something else than the engine would
+    Recovery(RecoveryGap, String),
     /// An internal failure that cannot be retried as a model refusal
     Internal(String),
     /// A pure probe cannot perform the requested effect
@@ -456,7 +480,9 @@ impl Fault {
             Fault::Assert(_) => FaultClass::Assert,
             Fault::Internal(_) => FaultClass::Internal,
             Fault::MaybeEval(_) => FaultClass::MaybeEval,
-            Fault::EffectRequired | Fault::Unsupported(_) => FaultClass::Unsupported,
+            Fault::EffectRequired | Fault::Unsupported(_) | Fault::Recovery(..) => {
+                FaultClass::Unsupported
+            }
         }
     }
 
@@ -502,7 +528,8 @@ impl Fault {
             Fault::Internal(m) => Err(Refusal::Internal(m)),
             Fault::MaybeEval(m) => Err(Refusal::MaybeEval(m)),
             Fault::EffectRequired => Err(Refusal::EffectRequired),
-            Fault::Unsupported(m) => Err(Refusal::Unsupported(m)),
+            // no value holds the recovery of a trace
+            Fault::Unsupported(m) | Fault::Recovery(_, m) => Err(Refusal::Unsupported(m)),
         }
     }
 
@@ -520,7 +547,8 @@ impl Fault {
             | Fault::Assert(m)
             | Fault::MaybeEval(m)
             | Fault::Internal(m)
-            | Fault::Unsupported(m) => m,
+            | Fault::Unsupported(m)
+            | Fault::Recovery(_, m) => m,
             Fault::EffectRequired => EFFECT_REQUIRED,
         }
     }
@@ -540,7 +568,9 @@ impl fmt::Display for Fault {
             | Fault::Assert(m) => f.write_str(m),
             Fault::EffectRequired => f.write_str(EFFECT_REQUIRED),
             Fault::Internal(m) => write!(f, "internal error: {m}"),
-            Fault::MaybeEval(m) | Fault::Unsupported(m) => write!(f, "unsupported: {m}"),
+            Fault::MaybeEval(m) | Fault::Unsupported(m) | Fault::Recovery(_, m) => {
+                write!(f, "unsupported: {m}")
+            }
         }
     }
 }

@@ -401,7 +401,7 @@ impl<'a> AdmissionContext<'a> {
             }
             Some(ExpansionFault::SuccessorUnassigned { occurrence, state }) => {
                 builds.incomplete(&mut self.index, occurrence)?;
-                self.partial(state)?;
+                state.iter().try_for_each(|state| self.partial(state))?;
                 VisitEnd::Incomplete
             }
             Some(ExpansionFault::Constraint {
@@ -409,8 +409,6 @@ impl<'a> AdmissionContext<'a> {
                 constraint,
                 fault,
             }) => {
-                // DFID counts the action's whole vector, which no walk past the error gives
-                require(self.mode != CheckMode::Dfid)?;
                 builds.incomplete(&mut self.index, occurrence)?;
                 fault.admit(constraint.context())?;
                 require(self.mode.succ_order().contains(&constraint.step()))?;
@@ -449,7 +447,11 @@ impl<'a> AdmissionContext<'a> {
             unchecked == 0
                 || matches!(
                     end,
-                    Some(ExpansionFault::Check(_) | ExpansionFault::SuccessorUnassigned { .. })
+                    Some(
+                        ExpansionFault::Check(_)
+                            | ExpansionFault::Constraint { .. }
+                            | ExpansionFault::SuccessorUnassigned { .. }
+                    )
                 ),
         )?;
         ExpansionDelta::from_visit(
@@ -526,10 +528,20 @@ impl<'a> AdmissionContext<'a> {
                         return Err(ClaimError::WrongMode);
                     };
                     marks.enter(row.parent, depth, current, bound, init.inserted)?;
-                    unchecked
+                    unchecked.known()
                 }
             };
             let stop = if i + 1 == h.rows.len() { end } else { None };
+            require(
+                stop.is_some()
+                    || !matches!(
+                        row.visit,
+                        Visit::Iteration {
+                            unchecked: Unchecked::AtLeast(_),
+                            ..
+                        }
+                    ),
+            )?;
             let delta = self.visit(
                 VisitInput {
                     expansion: row,
@@ -968,7 +980,7 @@ impl<'a> AdmissionContext<'a> {
                             }
                             ExpansionFault::SuccessorUnassigned { occurrence, state } => {
                                 builds.incomplete(&mut self.index, occurrence)?;
-                                self.partial(state)?;
+                                state.iter().try_for_each(|state| self.partial(state))?;
                             }
                             ExpansionFault::Constraint {
                                 occurrence,
@@ -1128,11 +1140,10 @@ impl<'a> AdmissionContext<'a> {
                                 && initial.inserted <= t.distinct
                                 && initial.size <= t.generated
                                 && t.distinct - initial.inserted <= t.generated - initial.size
-                                && (*depth == 0) == (t.distinct == 0)
+                                && (*depth == 0) == (initial.size == 0)
                                 && (initial.inserted == 0) == (t.distinct == 0)
                                 && *depth
-                                    <= t.distinct - initial.inserted
-                                        + u64::from(initial.inserted > 0),
+                                    <= t.distinct - initial.inserted + u64::from(initial.size > 0),
                         )?;
                         match completion {
                             Completion::Exhausted => counts(*depth < bound.get())?,
@@ -1307,6 +1318,8 @@ mod tests {
             requested: words,
             selected_walk: None,
             actions: 1,
+            refuse_draws: false,
+            keep_behaviors: false,
         };
         let request = Request {
             startup: crate::wire::claim::StartupId::fresh(),

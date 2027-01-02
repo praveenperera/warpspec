@@ -1,20 +1,23 @@
 //! `warpspec check` for people
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
+use super::{
+    Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals,
+};
 use crate::dispatch::Path;
 use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
-use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
+use crate::report::transcript::{Behavior, Failure, Item, Message, StopTranscript, TraceRow};
 use crate::report::{Output, TraceDisplay};
 use std::process::ExitCode;
 use warpspec_abi::check_order::ContinueExitPolicy;
+use warpspec_abi::wire::CheckpointReport;
 use warpspec_interp::{
     ContinueFailure, ContinueKind, PostconditionHeld, PostconditionOutcome, Pruner, Simulation,
     Stats, Verdict,
 };
 
-pub(in crate::report) struct Text<'o>(pub(in crate::report) &'o Output);
+pub(in super::super) struct Text<'o>(pub(in super::super) &'o Output);
 
 impl Render for Text<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {
@@ -38,6 +41,12 @@ impl Render for Text<'_> {
         ExitCode::from(resolved.code)
     }
 
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        prints.iter().for_each(|p| print(p));
+        println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
+        ExitCode::from(PAUSED)
+    }
+
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
         for p in transcript.prints() {
             print(p);
@@ -56,6 +65,7 @@ impl Render for Text<'_> {
             }
             StopCause::Other
             | StopCause::NoEngine
+            | StopCause::Recovery(_)
             | StopCause::GeneratedModule
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
@@ -88,6 +98,13 @@ fn traced_answer(finished: &Finished<'_>) {
         println!("Warning: {warning}");
     }
     let plain = tlc::PLAIN;
+    // the check names actions without their place in the spec
+    let unplaced = |row: &TraceRow<'_>| {
+        plain.row(&TraceRow {
+            source: None,
+            ..row.clone()
+        });
+    };
     // a simulation's error names no initial state, so the state is listed after it
     let mut unnamed = false;
     for item in finished.transcript.items() {
@@ -108,11 +125,11 @@ fn traced_answer(finished: &Finished<'_>) {
             }
             Item::Behavior(behavior) => plain.behavior(*behavior),
             Item::Row(row) if row.in_header && !unnamed => {}
-            Item::Row(row) => plain.row(&TraceRow {
-                // the check names actions without their place in the spec
-                source: None,
-                ..row.clone()
-            }),
+            Item::Row(row) => unplaced(row),
+            Item::Unprinted(rows) => {
+                plain.behavior(Behavior::Prefix);
+                rows.iter().for_each(unplaced);
+            }
             Item::Ending(ending) => plain.ending(ending),
             Item::Check(check) => plain.check(check),
             Item::Summary(stats) => println!("{}", totals(stats)),
@@ -190,6 +207,7 @@ impl Text<'_> {
             | Item::Deepening(_)
             | Item::Behavior(_)
             | Item::Row(_)
+            | Item::Unprinted(_)
             | Item::Ending(_)
             | Item::Coverage(_)
             | Item::Message(
@@ -273,7 +291,7 @@ impl Text<'_> {
                 match self.0.path.as_ref().map(|started| &started.path) {
                     Some(Path::Device(_, name)) => name.as_str(),
                     Some(
-                        Path::Compiled(_)
+                        Path::Compiled
                         | Path::Interpreter
                         | Path::Fallback(_)
                         | Path::InitialStates(_),

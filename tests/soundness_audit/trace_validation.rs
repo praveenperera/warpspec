@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::harness::{cache_dir, counts, json, repo, stdout, tier0, warpspec};
+use crate::harness::{SelectCpu, cache_dir, counts, json, repo, stdout, tier0, warpspec};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// `warpspec check --json` of `name` in `dir` on `backend`, run there as TLC runs in its
@@ -257,7 +257,7 @@ fn tlc_in(dir: &Path, backend: &str, args: &[&str], json_log: Option<&Path>) -> 
         .args(args)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .cpu_backend_env(backend)
         .env_remove("JSON")
         .current_dir(dir);
     if backend != "interp" {

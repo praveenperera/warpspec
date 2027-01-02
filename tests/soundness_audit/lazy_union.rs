@@ -55,6 +55,10 @@ fn refused(tla: &std::path::Path, cfg: &std::path::Path, why: Refusals) {
     }
 }
 
+/// Why a compiled search cannot tell which entries a test with effects meets
+const UNTOLD_WALK: &str = "a test with effects of each entry of a set TLC may hold unsorted, in an \
+                           order the syntax does not tell";
+
 fn verify(tla: &std::path::Path, cfg: &std::path::Path, why: Option<Decline>, want: Answer) {
     verify_storage(tla, cfg, why, why, want);
 }
@@ -428,37 +432,97 @@ fn a_shared_union_only_enumerated_keeps_tlcs_repeats() {
     ];
     for (name, tla, cfg_src, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
-        match name {
-            "CupShared" | "RcdOverlap" => {
-                let reason = if name == "CupShared" {
-                    SHARED_S
-                } else {
-                    SHARED_R
-                };
-                refused(
-                    &tla,
-                    &cfg,
-                    Refusals {
-                        compiled: Decline::SetOrder,
-                        ..Refusals::same(reason)
-                    },
-                );
+        // the interpreter does not track which use builds a shared union
+        let interp = match name {
+            "CupShared" | "CupSharedInit" => Some(SHARED_S),
+            "RcdOverlap" => Some(SHARED_R),
+            _ => None,
+        };
+        let answer = Answer::passed(want);
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_answer(&format!("{name} mode {i} {backend}"), code, &v, &answer);
             }
-            "CupSharedInit" => refused(
-                &tla,
-                &cfg,
-                Refusals {
-                    interp: SHARED_S,
-                    compiled: SHARED,
-                    cold: Decline::Generation(
-                        "walking the constant definition S, an unbuilt union with a member on both sides",
-                    ),
-                },
-            ),
-            "ProdUnion" | "NamedSeqSet" | "MixedIfApart" => {
-                verify(&tla, &cfg, Some(SHARED), Answer::passed(want))
+        }
+        let (code, v) = check(&tla, &cfg, "interp", &[]);
+        match interp {
+            Some(stop) => assert_declined(&format!("{name} interp"), code, &v, stop),
+            None => assert_answer(&format!("{name} interp"), code, &v, &answer),
+        }
+    }
+}
+
+/// Which uses of a shared definition build it. An ASSUME, a definition or a check that only
+/// enumerates S or tests membership leaves it unbuilt, and Init meets {} and {2} twice. Any
+/// other use may build it, used by the search or not, and the walk is refused: TLC 2026.11.28
+/// gives 6 initial states for each of those here
+#[test]
+fn a_use_that_may_build_a_shared_union_refuses_its_walk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let enumerated = Answer::passed((6, 8, 1));
+    let cases = [
+        ("Exists", r"ASSUME \E y \in S : y = {3}", None),
+        ("Forall", r"ASSUME \A y, z \in S : y # {7}", None),
+        ("Chosen", r"ASSUME (CHOOSE y \in S : y # {7}) # {8}", None),
+        (
+            "Mapped",
+            r"ASSUME Cardinality({y \cup {5} : y \in S}) > 0",
+            None,
+        ),
+        (
+            "Filtered",
+            r"ASSUME Cardinality({y \in S : y # {7}}) > 0",
+            None,
+        ),
+        ("Member", r"ASSUME {2} \in S /\ {7} \notin S", None),
+        (
+            "Domain",
+            r"ASSUME [y \in S |-> 1] # [y \in {1} |-> 2]",
+            Some(SHARED),
+        ),
+        (
+            "Powerset",
+            r"ASSUME Cardinality(SUBSET S) > 0",
+            Some(SHARED),
+        ),
+        ("UnusedCount", r"N == Cardinality(S)", Some(SHARED)),
+        ("Alias", "T == S\nASSUME Cardinality(T) > 0", Some(SHARED)),
+        (
+            "Argument",
+            "P(a) == Cardinality(a) > 0\nASSUME P(S)",
+            Some(SHARED),
+        ),
+        (
+            "LetBound",
+            r"ASSUME LET l == S IN Cardinality(l) > 0",
+            Some(SHARED),
+        ),
+        (
+            "Equal",
+            "R == [a |-> S]\nASSUME R # [a |-> {1}]",
+            Some(SHARED),
+        ),
+    ];
+    for (name, used, why) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\n\
+             S == (SUBSET {{2, 3}}) \\cup (SUBSET {{1, 2}})\n{used}\n\
+             Init == x \\in S\nNext == FALSE /\\ UNCHANGED x\n====\n"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}");
+            match why {
+                Some(stop) => assert_declined(&at, code, &v, stop),
+                None => assert_answer(&at, code, &v, &enumerated),
             }
-            _ => verify(&tla, &cfg, None, Answer::passed(want)),
         }
     }
 }
@@ -616,7 +680,7 @@ fn a_union_operand_is_evaluated_once() {
     verify(
         &tla,
         &cfg,
-        Some(Decline::Effects),
+        None,
         Answer::violated_initially("Inv", &[json!({"x":"<<0, 0>>"})]),
     );
     let (tla, cfg) = write_spec(
@@ -625,12 +689,7 @@ fn a_union_operand_is_evaluated_once() {
         &module("InitUnionReplayGuard", "\n        /\\ x = <<0,0>>", ""),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Effects),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 /// `R(0)` is a call whose body is a set written out, which TLC builds, so OPCODE_cup puts it
@@ -963,9 +1022,7 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
     verify(
         &tla,
         &cfg,
-        Some(Decline::Identity(
-            "an assignment from a union whose lazy left operand has effects that may interleave with enumerating the right operand",
-        )),
+        None,
         Answer::violated_initially("Inv", &[json!({"x":"<<0, 0>>"})]),
     );
 
@@ -982,14 +1039,137 @@ fn lazy_filters_evaluate_on_demand_like_tlc() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a filter with effects TLC runs as it enumerates a lazy set",
-        )),
-        Answer::passed((1, 2, 1)),
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
+}
+
+/// A filter TLC keeps lazily reads register 1 when TLC tests a member, which is after the step
+/// went on from the member before and wrote it, also as the right operand of a `\cap` or `\`.
+/// TLC 2026.11.28 takes `<<2, 0>>` in every case
+#[test]
+fn a_lazy_set_reads_a_register_as_each_member_is_tested() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let pairs = "({1,2} \\X {0})";
+    let late = format!("{{t \\in {pairs} : t = <<1,0>> \\/ TLCGet(1) = 1}}");
+    for (form, set) in [
+        ("Filter", late.clone()),
+        ("FilterOfFilter", format!("{{t \\in {late} : t[2] = 0}}")),
+        ("Cap", format!("({pairs} \\cap {late})")),
+        (
+            "Diff",
+            format!("({pairs} \\ {{t \\in {pairs} : t = <<2,0>> /\\ TLCGet(1) = 0}})"),
+        ),
+    ] {
+        let init = format!("Init == x \\in {set} /\\ TLCSet(1, 1)\nNext == UNCHANGED x");
+        let next = format!(
+            "Init == x = <<0,0>>\nNext == TLCGet(\"level\") = 1 /\\ x' \\in {set} /\\ TLCSet(1, 1)"
+        );
+        for (walk, body, passed, end) in
+            [("Init", init, (2, 4, 1), 1), ("Next", next, (3, 3, 2), 2)]
+        {
+            let name = format!("{form}In{walk}");
+            let defs = format!("ASSUME TLCSet(1, 0)\n{body}\nInv == x # <<2,0>>");
+            let source = spec_tlc(&name, "x", &defs);
+            let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+            let (tla, conf) = write_spec(dir.path(), &name, &source, cfg);
+            verify(&tla, &conf, None, Answer::passed(passed));
+            let (tla, conf) =
+                write_spec(dir.path(), &name, &source, &format!("{cfg}INVARIANT Inv\n"));
+            for backend in crate::gen_error_class::EVERY_BACKEND {
+                let (code, v) = check(&tla, &conf, backend, &[]);
+                assert_eq!(code, Some(12), "{name} {backend}: {v}");
+                let trace = v["trace"].as_array().expect("a trace");
+                assert_eq!(trace.len(), end, "{name} {backend}: {v}");
+                assert_eq!(
+                    trace[end - 1]["tla"]["x"],
+                    "<<2, 0>>",
+                    "{name} {backend}: {v}"
+                );
+            }
+        }
+    }
+}
+
+/// TLC evaluates a lazy set or function stored in a variable once the state is complete, after
+/// Init's last write: it stores both members and entries of 1, where an evaluation in place
+/// stores one member and entries of 0. No engine can follow that, so each stops
+#[test]
+fn a_stored_lazy_set_never_reads_a_register_before_a_later_write() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let pairs = "({1,2} \\X {0})";
+    let late = format!("{{t \\in {pairs} : t = <<1,0>> \\/ TLCGet(1) = 1}}");
+    for (name, value) in [
+        ("StoredFilter", late.clone()),
+        ("StoredInTuple", format!("<<{late}>>")),
+        ("StoredCup", format!("({late} \\cup {{<<5,5>>}})")),
+        ("StoredCap", format!("({pairs} \\cap {late})")),
+        ("StoredFunction", format!("[t \\in {pairs} |-> TLCGet(1)]")),
+    ] {
+        let defs = format!(
+            "ASSUME TLCSet(1, 0)\nInit == x = {value} /\\ TLCSet(1, 1)\nNext == UNCHANGED x"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec_tlc(name, "x", &defs),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in crate::gen_error_class::EVERY_BACKEND {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+        }
+    }
+}
+
+/// The predicate prints through an operator it calls. TLC 2026.11.28 tests each member after the
+/// rest of the step ran for the member before. The interpreter does not hold such a test back
+#[test]
+fn a_lazy_filter_prints_through_an_operator() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterCallsPrint",
+        &spec_tlc(
+            "FilterCallsPrint",
+            "x",
+            r#"Test(t) == PrintT(<<"test", t>>)
+Init == x = <<1,1>>
+Next == x = <<1,1>> /\ x' \in {t \in (1..2) \X (1..1) : Test(t)} /\ PrintT(<<"rest", x'>>)"#,
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
+    for backend in crate::gen_error_class::EVERY_BACKEND {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        if backend == "interp" {
+            assert_declined(
+                backend,
+                code,
+                &v,
+                Decline::Runner("PrintT in the predicate of a filter TLC keeps lazy"),
+            );
+            continue;
+        }
+        assert_answer(backend, code, &v, &Answer::passed((3, 2, 2)));
+        let lines = v["prints"]
+            .as_array()
+            .expect("prints")
+            .iter()
+            .map(|line| line.as_str().expect("a line"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                r#"<<"test", <<1, 1>>>>"#,
+                r#"<<"rest", <<1, 1>>>>"#,
+                r#"<<"test", <<2, 1>>>>"#,
+                r#"<<"rest", <<2, 1>>>>"#,
+            ],
+            "{backend}"
+        );
+    }
 }
 
 #[test]
@@ -1010,14 +1190,7 @@ fn a_lazy_filter_stops_at_the_first_witness() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a lazy set whose member test fails as it enumerates",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]
@@ -1213,7 +1386,7 @@ fn a_universal_instance_runs_before_a_filter_tests_its_next_candidate() {
             &tla.replace("MODULE ForallFilter ", &format!("MODULE {name} ")),
             cfg_src,
         );
-        verify(&tla, &cfg, Some(Decline::Effects), want);
+        verify(&tla, &cfg, None, want);
     }
 }
 
@@ -1438,7 +1611,7 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         } else {
             Answer::violated_initially("Inv", &walked[1..])
         };
-        verify(&tla, &cfg, Some(Decline::Effects), want);
+        verify(&tla, &cfg, None, want);
     }
 
     // `{t \in {<<2,0>>, <<1,0>>} : ...}` normalizes the built set first in TLC (`OPCODE_sso`),
@@ -1453,12 +1626,7 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Effects),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 
     // TLC lists `{p : p \in S}` in order before the cap enumerates it, so `<<1,0>>` is tested
     // before `<<2,0>>` sets the register
@@ -1472,12 +1640,7 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Effects),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 /// TLC constructs `SetCapValue` (when neither operand is `Reducible`) and `SetDiffValue` (when
@@ -1736,8 +1899,8 @@ fn nested_lazy_intersection_respects_outer_enumerable_class() {
 /// TLC's `SetEnumValue.cup` returns `b` directly when `a` is empty (`{} \cup s'` aliases `s'`),
 /// normalizes `b` in place when `a` is non-empty (`{e} \cup s'`), and copies `a.elems` into a new
 /// `SetEnumValue` (`s' \cup {}` does not alias `s'`). Fingerprinting a sibling disjunct's
-/// successor also normalizes `s'` in place. Refuse effectful filters rather than guess
-/// which visits print or write a register
+/// successor also normalizes `s'` in place. A compiled search refuses an effectful filter of a
+/// set such a use may have sorted, rather than guess which visits print or write a register
 #[test]
 fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1806,7 +1969,7 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
                 "ForkFingerprintTouch" => Answer::passed((4, 4, 2)).printing(&listed),
                 _ => Answer::passed((3, 3, 2)).printing(&listed),
             };
-            verify(&tla, &cfg, Some(Decline::Effects), want);
+            verify(&tla, &cfg, Some(Decline::Identity(UNTOLD_WALK)), want);
         }
     }
 
@@ -1832,9 +1995,224 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
         verify(
             &tla,
             &cfg,
-            Some(Decline::Effects),
+            None,
             Answer::passed((3, 3, 2)).printing(&["<<2, 0>>", "<<1, 0>>", "<<2, 0>>"]),
         );
+    }
+}
+
+/// TLC tests a member against the written members of a set in their order and sorts none of them,
+/// so a set of a number and a string serves until a test passes all its numbers. TLC 2026.11.28
+/// gives each line and exit code
+#[test]
+fn a_test_against_a_written_set_never_sorts_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, value, line) in [
+        ("MixCap", r#"{1} \cap {1, "a"}"#, Some("{1}")),
+        ("MixDiff", r#"{1} \ {1, "a"}"#, Some("{}")),
+        ("MixSub", r#"{1} \subseteq {1, "a"}"#, Some("TRUE")),
+        ("MixCapRun", r#"{x, 2} \cap {x, 2, "a"}"#, Some("{0, 2}")),
+        ("MixCapErr", r#"{1, 2} \cap {1, "a"}"#, None),
+        ("MixDiffErr", r#"{1, 2} \ {"a", 1}"#, None),
+    ] {
+        let defs = format!("Init == x = 0\nNext == x = 0 /\\ x' = 1 /\\ PrintT({value})");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec_tlc(name, "x", &defs),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in crate::gen_error_class::EVERY_BACKEND {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            let want = if line.is_some() { 0 } else { 75 };
+            assert_eq!(code, Some(want), "{at}");
+            assert_eq!(v["prints"], json!(line.as_slice()), "{at}");
+            let reached = if line.is_some() { 2 } else { 1 };
+            let totals = crate::harness::closing(&v);
+            assert_eq!(
+                (&totals["distinct"], &totals["generated"]),
+                (&json!(reached), &json!(reached)),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// TLC's `SetEnumValue.cap` and `diff` test the receiver's entries as they are stored, in written
+/// order with their repeats, until an operation sorts them in place. TLC 2026.11.28 gives each
+/// count and line here. A compiled search answers where the syntax tells the order
+#[test]
+fn a_combination_tests_a_built_set_as_it_was_written() {
+    const TWICE: &str = "{<<2,0>>, <<1,0>>, <<2,0>>}";
+    const TEST: &str = "{m \\in ((1..2) \\X {0}) : PrintT(m)}";
+    const NONE: &str = "{m \\in ((1..2) \\X {0}) : PrintT(m) /\\ FALSE}";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let [one, two] = ["<<1, 0>>", "<<2, 0>>"];
+    let written = [two, one, two];
+    let once = [two, one];
+    let sorted = [one, two];
+    let untold = Some(Decline::Identity(UNTOLD_WALK));
+    let direct = [
+        ("Cap", format!("{TWICE} \\cap {TEST}"), &written[..], None),
+        ("Diff", format!("{TWICE} \\ {NONE}"), &written[..], None),
+        (
+            "RightCap",
+            format!("{TEST} \\cap {TWICE}"),
+            &written[..],
+            None,
+        ),
+        (
+            "Unsorted",
+            format!("{{<<2,0>>, <<1,0>>}} \\cap {TEST}"),
+            &once[..],
+            None,
+        ),
+        (
+            "CupCap",
+            format!("({{<<2,0>>}} \\cup {{<<1,0>>, <<2,0>>}}) \\cap {TEST}"),
+            &once[..],
+            None,
+        ),
+        (
+            "CapCap",
+            format!("({TWICE} \\cap {{<<2,0>>, <<1,0>>}}) \\cap {TEST}"),
+            &written[..],
+            None,
+        ),
+        (
+            "FilterCap",
+            format!("{{m \\in {TWICE} : m[1] > 0}} \\cap {TEST}"),
+            &sorted[..],
+            None,
+        ),
+        ("StoredCap", format!("s \\cap {TEST}"), &sorted[..], None),
+        (
+            "MapCap",
+            format!("{{<<3 - i, 0>> : i \\in 1..2}} \\cap {TEST}"),
+            &once[..],
+            untold,
+        ),
+        (
+            "LetCap",
+            format!("LET q == {TWICE} IN q \\cap {TEST}"),
+            &written[..],
+            untold,
+        ),
+    ]
+    .map(|(name, set, prints, why)| {
+        (
+            name,
+            format!("UNCHANGED s /\\ x' \\in ({set})"),
+            prints,
+            why,
+        )
+    });
+    let given = [
+        ("NextCap", format!("x' \\in (s' \\cap {TEST})"), &written[..], None),
+        (
+            "UsedAfter",
+            format!("x' \\in (s' \\cap {TEST}) /\\ Cardinality(s') = 2"),
+            &written[..],
+            None,
+        ),
+        (
+            "Member",
+            format!("<<1,0>> \\in s' /\\ x' \\in (s' \\cap {TEST})"),
+            &written[..],
+            untold,
+        ),
+        (
+            "Counted",
+            format!("Cardinality(s') = 2 /\\ x' \\in (s' \\cap {TEST})"),
+            &sorted[..],
+            untold,
+        ),
+        (
+            "SortedByTheTest",
+            format!(
+                "x' \\in (s' \\cap {{m \\in ((1..2) \\X {{0}}) : PrintT(m) /\\ Cardinality(s') = 2}})"
+            ),
+            &written[..],
+            Some(Decline::SetOrder),
+        ),
+    ]
+    .map(|(name, rest, prints, why)| (name, format!("s' = {TWICE} /\\ {rest}"), prints, why));
+    for (name, next, prints, why) in direct.into_iter().chain(given) {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLES x, s\n\
+                 Init == x = <<0,0>> /\\ s = {{<<2,0>>, <<1,0>>}}\n\
+                 Next == x = <<0,0>> /\\ {next}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        verify(&tla, &cfg, why, Answer::passed((3, 3, 2)).printing(prints));
+    }
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "InitCap",
+        &format!(
+            "---- MODULE InitCap ----\nEXTENDS Integers, TLC, FiniteSets\nVARIABLES x, s\n\
+             Init == s = {TWICE} /\\ x \\in (s \\cap {TEST})\n\
+             Next == UNCHANGED <<x, s>>\n====\n"
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let want = Answer::passed((2, 4, 1)).printing(&written);
+    verify(&tla, &cfg, None, want);
+}
+
+/// Startup keeps `D` as a filter over an unbuilt product with no test run, and each walk of it
+/// tests the members again, the rest of the step between two of them. TLC 2026.11.28 gives these
+/// lines
+#[test]
+fn a_kept_lazy_filter_is_tested_again_at_each_use() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let init_twice = "Init == x \\in D /\\ y \\in D /\\ PrintT(<<\"r\", x[1], y[1]>>)\nNext == UNCHANGED <<x, y>>";
+    let next_once = "Init == x = <<0,0>> /\\ y = 9\n\
+         Next == y = 9 /\\ y' = 0 /\\ x' \\in D /\\ PrintT(<<\"r\", x'[1]>>)";
+    let t = |n: u32| format!("<<\"t\", {n}>>");
+    let r = |n: &str| format!("<<\"r\", {n}>>");
+    let cases = [
+        (
+            "KeptInit",
+            init_twice,
+            (4, 8, 1),
+            vec![
+                t(1),
+                t(1),
+                r("1, 1"),
+                t(2),
+                r("1, 2"),
+                t(2),
+                t(1),
+                r("2, 1"),
+                t(2),
+                r("2, 2"),
+            ],
+        ),
+        (
+            "KeptNext",
+            next_once,
+            (3, 3, 2),
+            vec![t(1), r("1"), t(2), r("2")],
+        ),
+    ];
+    for (name, body, counts, lines) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\n\
+                 D == {{t \\in {{1,2}} \\X {{0}} : PrintT(<<\"t\", t[1]>>)}}\n{body}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+        verify(&tla, &cfg, None, Answer::passed(counts).printing(&lines));
     }
 }
 

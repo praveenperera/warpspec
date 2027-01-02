@@ -74,7 +74,7 @@ impl<'a> Spec<'a> {
         (kind, bind, width, body): (Collect, &'a Bind, TupleWidth, &'a Expr),
         universe: &[CanonValue],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Values> {
         // an intermediate state gives unprimed reads values of its own
@@ -143,7 +143,7 @@ impl<'a> Spec<'a> {
         bind: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
         let CoreVal::Dynamic(_, Sort::Set(_)) = base else {
@@ -179,7 +179,7 @@ impl<'a> Spec<'a> {
         base: &CoreVal,
         (bind, width, body): (&'a Bind, TupleWidth, &'a Expr),
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
         let CoreVal::Dynamic(_, Sort::Set(_)) = base else {
@@ -283,7 +283,7 @@ impl<'a> Spec<'a> {
         forall: bool,
         (base, bind, body): (&CoreVal, &'a Bind, &'a Expr),
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
         if self.regs.is_some()
@@ -324,7 +324,7 @@ impl<'a> Spec<'a> {
         left: &CoreVal,
         target: &SetVal<'a>,
         elem_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
         let CoreVal::Dynamic(_, Sort::Set(_)) = left else {

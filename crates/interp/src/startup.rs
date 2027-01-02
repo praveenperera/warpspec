@@ -315,9 +315,7 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
                 }
             }
             StartupStep::RequireBehavior => {
-                let needs_next = !(props.invariants.is_empty()
-                    && props.action_props.is_empty()
-                    && props.temporal.is_empty());
+                let needs_next = props.need_next();
                 if prog.plan.init.is_none()
                     && (needs_next || !props.init_props.is_empty() || !prog.hir.vars.is_empty())
                 {
@@ -503,9 +501,7 @@ impl Machine<'_> {
             && self.search.queue.get() != Queue::Absent
             && self.registers.after_init.borrow().is_none()
         {
-            return Err(self.dfid_method_error(
-                "TLC cannot access worker registers before the DFID worker starts",
-            ));
+            return Err(self.dfid_method_error(warpspec_abi::effect::NO_DFID_WORKER));
         }
         Ok(())
     }

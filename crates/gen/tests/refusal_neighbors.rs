@@ -200,16 +200,6 @@ fn pair_for(rule: DeclineRule) -> RulePair {
                 "INIT Init\nNEXT Next\n",
             ),
         },
-        DeclineRule::ActionCompositionWithOuterChecks => RulePair {
-            trigger: Case::cpu(
-                "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x' = 1) \\cdot (x' = 2)\nAct == x' >= 0",
-                "INIT Init\nNEXT Next\nACTION_CONSTRAINT Act\n",
-            ),
-            neighbor: Case::cpu(
-                "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x' = 1) \\cdot (x' = 2)",
-                "INIT Init\nNEXT Next\n",
-            ),
-        },
         DeclineRule::MissingLivenessPlan => RulePair {
             trigger: Case::cpu(
                 "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nProp == TRUE \\/ <>(x = 1)",

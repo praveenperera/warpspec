@@ -18,8 +18,8 @@ use warpspec_gen::pipeline::passes::{lower, specialize};
 use warpspec_gen::pipeline::schema::Layout;
 use warpspec_gen::pipeline::{
     Bounds, CompileOptions, CompileRequest, CompileTarget, CompiledArtifact, DeclineReason,
-    EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort, StateSchema,
-    VarRepr, Width,
+    DeclineRule, EffectGrant, LayoutDecision, LayoutPlan, ModelPurpose, ProbePlatform, Sort,
+    StateSchema, VarRepr, Width,
 };
 use warpspec_interp::{
     FinalReport, Limits, Options, Recorded, RunConfig, StartupOutcome, Stop, Verdict, startup,
@@ -369,8 +369,8 @@ impl Sink for Collect {
 struct TestRt {
     starting: bool,
     regs: BTreeMap<i64, i64>,
-    done: Vec<u64>,
-    reads: Vec<(u64, Option<i64>)>,
+    done: Vec<(u64, u64)>,
+    reads: Vec<((u64, u64), Option<i64>)>,
     on: bool,
     parts: Vec<String>,
     cur: Vec<u8>,
@@ -378,26 +378,26 @@ struct TestRt {
 }
 
 impl TestRt {
-    fn fresh(&mut self, fx: u64) -> bool {
+    fn fresh(&mut self, fx: u64, at: u64) -> bool {
         if self.starting || fx == 0 {
             return true;
         }
-        if self.done.contains(&fx) {
+        if self.done.contains(&(fx, at)) {
             return false;
         }
-        self.done.push(fx);
+        self.done.push((fx, at));
         true
     }
 
-    fn read(&mut self, fx: u64, i: i64) -> Option<i64> {
+    fn read(&mut self, fx: u64, at: u64, i: i64) -> Option<i64> {
         let now = self.regs.get(&i).copied();
         if fx == 0 {
             return now;
         }
-        if let Some(&(_, v)) = self.reads.iter().find(|(f, _)| *f == fx) {
+        if let Some(&(_, v)) = self.reads.iter().find(|(f, _)| *f == (fx, at)) {
             return v;
         }
-        self.reads.push((fx, now));
+        self.reads.push(((fx, at), now));
         now
     }
 
@@ -405,18 +405,18 @@ impl TestRt {
         let a = |i: usize| args[i].bits().expect("a scalar argument") as u64;
         match f {
             HostFn::Level => return Value::int(Int::I64, 0),
-            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1) as i64).is_some()),
+            HostFn::RegHas => return Value::Bool(self.read(a(0), a(1), a(2) as i64).is_some()),
             HostFn::RegGet => {
-                let v = self.read(a(0), a(1) as i64).unwrap_or(0);
+                let v = self.read(a(0), a(1), a(2) as i64).unwrap_or(0);
                 return Value::int(Int::I64, v.into());
             }
             HostFn::RegSet => {
-                if a(0) != 0 && self.fresh(a(1)) {
-                    self.regs.insert(a(2) as i64, a(3) as i64);
+                if a(0) != 0 && self.fresh(a(1), a(2)) {
+                    self.regs.insert(a(3) as i64, a(4) as i64);
                 }
             }
             HostFn::PrBegin => {
-                self.on = a(0) != 0 && self.fresh(a(1));
+                self.on = a(0) != 0 && self.fresh(a(1), a(2));
                 self.parts.clear();
                 self.cur.clear();
             }
@@ -477,10 +477,10 @@ fn jit_runtime() -> warpspec_cranelift::Runtime {
         };
     }
     entry!(level, Level, i64,);
-    entry!(has, RegHas, u8, x: u64, i: i64);
-    entry!(get, RegGet, i64, x: u64, i: i64);
-    entry!(set, RegSet, u64, on: u8, x: u64, i: i64, v: i64);
-    entry!(begin, PrBegin, u64, on: u8, x: u64);
+    entry!(has, RegHas, u8, x: u64, at: u64, i: i64);
+    entry!(get, RegGet, i64, x: u64, at: u64, i: i64);
+    entry!(set, RegSet, u64, on: u8, x: u64, at: u64, i: i64, v: i64);
+    entry!(begin, PrBegin, u64, on: u8, x: u64, at: u64);
     entry!(text, PrText, u64, t: u64, on: u8, w: u64, n: u32);
     entry!(int, PrInt, u64, t: u64, on: u8, v: i64);
     entry!(next, PrNext, u64, t: u64, on: u8);
@@ -588,8 +588,8 @@ fn interp_search(m: &Module) -> Found {
         .enumerate()
         .map(|(i, s)| (place(i), Ok(*s)))
         .chain(
-            m.meta
-                .init_pruned
+            (m.meta.checks.pruned_codes())
+                .map_or(&[][..], |codes| &codes.init)
                 .iter()
                 .enumerate()
                 .map(|(j, &code)| (place(kept.len() + j), Err(code))),
@@ -1457,7 +1457,7 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     let Some(Ok(CompiledArtifact::Verdict(m))) = &verdict.compiled else {
         panic!("a verdict module");
     };
-    assert!(m.meta.pruned_checks && m.meta.pruned_lowered);
+    assert!(m.meta.checks.pruned_codes().is_some());
     assert!(m.func("pruned").is_some());
     assert_eq!(both(&verdict).stop.as_deref(), Some("pruned 1"));
 
@@ -1465,7 +1465,10 @@ fn a_verdict_module_keeps_the_checks_on_pruned_states_and_a_probe_drops_them() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(p.meta.pruned_checks && !p.meta.pruned_lowered);
+    assert_eq!(
+        p.meta.checks,
+        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Pruned)
+    );
     assert!(p.func("pruned").is_none());
     let cp = CompiledProbe::compile(p).expect("Cranelift compiles the probe");
     let c = bfs::count(&cp);
@@ -1886,13 +1889,25 @@ fn effects_vars(tree: &Tree) -> Vec<(Sort, VarRepr)> {
 
 #[test]
 fn prints_and_registers_in_init_and_next_do_as_tlc() {
-    // the analysis follows no TLCGet, so only the registers' writes stay
-    let spec = EFFECTS
-        .replace("TLCGet(1) + 1", "x")
-        .replace("Print(TLCGet(1), TRUE)", "Print(\"reset\", TRUE)");
+    let (next, init) = ("/\\ x' = x + 1", "/\\ s = {}");
+    let members = "/\\ IF \\A i \\in s : PrintT(i) THEN TRUE ELSE TRUE\n       /\\ x' = x + 1";
+    for (name, spec) in [
+        ("plain", EFFECTS.to_owned()),
+        // a print of each member of a set known only at run time
+        ("loop", EFFECTS.replace(next, members)),
+        (
+            "init_read",
+            EFFECTS.replace(init, "/\\ s = {} /\\ TLCGet(1) = 0"),
+        ),
+    ] {
+        prints_as_the_reference(name, &spec);
+    }
+}
+
+fn prints_as_the_reference(name: &str, spec: &str) {
     let ran = run(
-        "effects",
-        &spec,
+        &format!("effects_{name}"),
+        spec,
         "INIT Init\nNEXT Next\n",
         effects_vars,
         ModelPurpose::VerdictReady,
@@ -1918,39 +1933,42 @@ fn prints_and_registers_in_init_and_next_do_as_tlc() {
     assert!(
         prints
             .iter()
-            .any(|p| p.first().is_some_and(|l| l == "\"reset\"")),
-        "a Reset step printed its label: {prints:?}"
+            .any(|p| matches!(&p[..], [n, t] if n == "5" && t == "TRUE")),
+        "a Reset step printed the register: {prints:?}"
     );
+}
+
+/// TLC raises on a register nothing set
+#[test]
+fn a_read_of_an_unset_register_stops_the_search() {
+    let ran = run(
+        "effects_unset",
+        &EFFECTS.replace("TLCGet(1) + 1", "TLCGet(2) + 1"),
+        "INIT Init\nNEXT Next\n",
+        effects_vars,
+        ModelPurpose::VerdictReady,
+    );
+    assert!(matches!(
+        reference(&ran).report.verdict,
+        Verdict::NextError { .. }
+    ));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+    assert_eq!(prints, [["0"], ["1"]]);
 }
 
 #[test]
 fn effects_the_runtime_cannot_do_as_tlc_decline() {
-    // each case also reads a register, which the analysis declines before any other effect
     let cases = [
         // no checker runtime call draws at random
         (
             "random",
             EFFECTS.replace("x' = x + 1", "x' = RandomElement({x + 1})"),
         ),
-        // Init leaves register 2 unset, which TLC raises on
-        ("unset", EFFECTS.replace("TLCGet(1) + 1", "TLCGet(2) + 1")),
         // a register Next sets to no integer
         (
             "set",
             EFFECTS.replace("TLCSet(1, TLCGet(1) + 1)", "TLCSet(1, s)"),
-        ),
-        // each member of a set known only at run time would print under a number of its own
-        (
-            "loop",
-            EFFECTS.replace(
-                "/\\ x' = x + 1",
-                "/\\ IF \\A i \\in s : PrintT(i) THEN TRUE ELSE TRUE\n       /\\ x' = x + 1",
-            ),
-        ),
-        // an Init that reads a register its replay would read from startup's registers
-        (
-            "init_read",
-            EFFECTS.replace("/\\ s = {}", "/\\ s = {} /\\ TLCGet(1) = 0"),
         ),
     ];
     for (name, spec) in cases {
@@ -2046,7 +2064,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
     // two of Init's six states are pruned: generated, never kept, and placed in Init's order
     assert_eq!(m.meta.init_generated, 6);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3]);
-    assert!(m.meta.init_pruned.is_empty());
+    assert!(m.meta.checks.pruned_codes().unwrap().init.is_empty());
     assert_eq!(
         both(&ran),
         Found {
@@ -2069,7 +2087,7 @@ fn initial_states_the_constraint_prunes_count_and_are_checked_as_tlc() {
         Verdict::Violated { invariant } if invariant == "Inv"
     ));
     let m = verdict(&ran);
-    assert_eq!(m.meta.init_pruned, vec![1]);
+    assert_eq!(m.meta.checks.pruned_codes().unwrap().init, [1]);
     assert_eq!(m.meta.init_at, vec![0, 1, 2, 3, 5]);
     assert_eq!(both(&ran).stop.as_deref(), Some("pruned 1"));
     // the counterexample ends at the pruned x = 5, which the decoder gives
@@ -2196,7 +2214,7 @@ Next == /\ Twice(Show) = TRUE
 "#;
 
 #[test]
-fn a_global_operator_with_effects_passed_through_a_formal_declines() {
+fn a_global_operator_passed_through_a_formal_prints_once() {
     // as a value, TLC evaluates the LET definition once, printing once, then fails on the
     // division and prints once more as it runs the step again for its report; a specializer
     // that took the passed operator for pure would print twice each time
@@ -2218,7 +2236,9 @@ fn a_global_operator_with_effects_passed_through_a_formal_declines() {
             .in_phase(warpspec_interp::PrintPhase::Search),
         vec![vec!["0".to_owned()]]
     );
-    assert_eq!(ran.core.as_ref().err(), Some(&Declined::Effect));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!(found.stop.as_deref(), Some("fault"));
+    assert_eq!(prints, [["0"]]);
 }
 
 const ARITHMETIC: &str = r#"---- MODULE Arithmetic ----
@@ -2274,7 +2294,7 @@ Next == /\ Assert(x < 2, <<"x is", x>>)
 "#;
 
 #[test]
-fn an_assert_whose_message_is_known_only_at_run_time_declines() {
+fn an_assert_whose_message_is_known_only_at_run_time_stops_the_search() {
     let ran = run(
         "dynamic_assert",
         DYNAMIC_ASSERT,
@@ -2286,8 +2306,7 @@ fn an_assert_whose_message_is_known_only_at_run_time_declines() {
         reference(&ran).report.verdict,
         Verdict::NextError { .. }
     ));
-    // no check label can hold a message the state decides
-    assert_eq!(ran.core.err(), Some(Declined::Feature));
+    assert_eq!(both(&ran).stop.as_deref(), Some("fault"));
 }
 
 #[test]
@@ -2841,7 +2860,7 @@ fn effects_and_model_values_run_as_tlc() {
     let found = both(&ran);
     assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
     // TLC reads the register only where the taken arm uses the LET's definition (2/1, the
-    // same states as above); an effectful definition is declined, not evaluated eagerly
+    // same states as above)
     let ran = run(
         "pin_LocalRead",
         "---- MODULE LocalRead ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == TLCSet(0, 0) /\\ x = 0\nNext == LET Read == TLCGet(0) IN x' = IF x = 0 THEN Read ELSE 1\n====\n",
@@ -2850,7 +2869,20 @@ fn effects_and_model_values_run_as_tlc() {
         ModelPurpose::VerdictReady,
     );
     assert_eq!(passed(&ran), (1, 2));
-    assert_eq!(ran.core, Err(Declined::Effect));
+    let found = both(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
+    // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
+    let ran = run(
+        "pin_PrintSet",
+        "---- MODULE PrintSet ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x\n====\n",
+        "INIT Init\nNEXT Next\n",
+        int01,
+        ModelPurpose::VerdictReady,
+    );
+    assert_eq!(passed(&ran), (1, 2));
+    let (found, prints) = both_printing(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
+    assert_eq!(prints, [["1..2"], ["{1, 2}"]]);
     // an Init that reads back the register its own CONSTRAINT wrote: TLC passes, 3/1
     let ran = run(
         "pin_InitC",
@@ -2860,19 +2892,13 @@ fn effects_and_model_values_run_as_tlc() {
         ModelPurpose::VerdictReady,
     );
     assert_eq!(passed(&ran), (1, 3));
-    assert_eq!(ran.core, Err(Declined::Effect));
+    let found = both(&ran);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 3, None));
 }
 
 #[test]
 fn forms_tlc_answers_by_representation_decline() {
     let cases = [
-        // TLC prints `1..2` and then `{1, 2}`, two forms of one canonical value
-        (
-            "PrintSet",
-            "VARIABLE x\nInit == x = 1\nNext == PrintT(1..2) /\\ PrintT({1, 2}) /\\ x' = x",
-            "INIT Init\nNEXT Next\n",
-            Declined::Identity,
-        ),
         // TLC fails (exit 75) applying a function with an integer domain to a model value,
         // an EXCEPT at a key of another kind than the domain
         (
@@ -2982,8 +3008,9 @@ Next == UNCHANGED <<r, y>>
 #[test]
 fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     use warpspec_gen::pipeline::core_ir::{
-        Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect, EffectPhase, EffectSite,
-        End, FaultSite, FaultSiteId, Generated, Judge, SiteCause, Slot, Stmt, TempId,
+        AtomEval, AtomSource, Block, CoreBinOp, CoreExpr, CoreVal, CoreVerifyError, Def, Effect,
+        EffectPhase, EffectSite, End, FaultSite, FaultSiteId, Generated, Judge, LiveProgram, Loops,
+        SiteCause, Slot, StateAtom, StateValue, StepAtom, Stmt, TempId,
     };
     let tree = Tree::new(warpspec_value::canon::NameTable::new(std::iter::empty()));
     let one = CoreVal::Static(tree.int(1));
@@ -3006,6 +3033,7 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     let program = |body: Vec<Stmt>, temps: Vec<Sort>, last: Action| CoreProgram {
         vars: 1,
         init: keep(one.clone()),
+        initial: Err(DeclineRule::MissingInit.into_reason()),
         next: vec![Slot {
             tlc_action_id: 0,
             split: 0,
@@ -3050,7 +3078,52 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     let successor = |number| EffectSite {
         phase: EffectPhase::Successor,
         number,
+        again: false,
+        loops: Loops::default(),
     };
+    let print = |site| Stmt::Effect {
+        effect: Effect::PrintT {
+            value: one.clone().into(),
+        },
+        site,
+    };
+    // the first effect again, inside one loop
+    let repeated = |shared| EffectSite {
+        again: true,
+        loops: Loops { around: 1, shared },
+        ..successor(Some(1))
+    };
+    let once = program(
+        vec![print(successor(Some(1))), print(repeated(1))],
+        vec![Sort::Int],
+        keep(x.clone()),
+    );
+    assert_eq!(verify_program(once).err(), None);
+    // a search that takes the second action alone never does the first one's print
+    let mut across = program(
+        vec![print(successor(Some(1)))],
+        vec![Sort::Int],
+        keep(x.clone()),
+    );
+    let mut later = across.next[0].clone();
+    (later.tlc_action_id, later.split) = (1, 1);
+    if let Action::Do(stmts, _) = &mut later.body {
+        stmts[0] = Stmt::Let {
+            dst: TempId(1),
+            sort: Sort::Int,
+            def: Def::Expr(CoreExpr::ReadVar(VarId::from_index(0))),
+        };
+        stmts[1] = print(EffectSite {
+            again: true,
+            ..successor(Some(1))
+        });
+    }
+    across.temps.push(Sort::Int);
+    across.next.push(later);
+    assert_eq!(
+        verify_program(across).err(),
+        Some(CoreVerifyError::RepeatedEffect(1))
+    );
     let cases: Vec<(&str, CoreProgram, CoreVerifyError)> = vec![
         // what one arm binds read after the conditional
         (
@@ -3183,10 +3256,14 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             "missing_effect_phase",
             program(
                 vec![Stmt::Effect {
-                    effect: Effect::PrintT { value: x.clone() },
+                    effect: Effect::PrintT {
+                        value: x.clone().into(),
+                    },
                     site: EffectSite {
                         phase: EffectPhase::Init,
                         number: None,
+                        again: false,
+                        loops: Loops::default(),
                     },
                 }],
                 vec![Sort::Int],
@@ -3202,7 +3279,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             "unnumbered_effect",
             program(
                 vec![Stmt::Effect {
-                    effect: Effect::PrintT { value: x.clone() },
+                    effect: Effect::PrintT {
+                        value: x.clone().into(),
+                    },
                     site: successor(None),
                 }],
                 vec![Sort::Int],
@@ -3213,17 +3292,70 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
                 found: None,
             },
         ),
+        // a print said to repeat the number of an earlier effect, which wrote a register
+        (
+            "repeated_effect",
+            program(
+                vec![
+                    Stmt::Effect {
+                        effect: Effect::WriteRegister {
+                            key: warpspec_abi::RunRegister::Index(1),
+                            value: x.clone(),
+                        },
+                        site: successor(Some(1)),
+                    },
+                    Stmt::Effect {
+                        effect: Effect::PrintT {
+                            value: x.clone().into(),
+                        },
+                        site: EffectSite {
+                            again: true,
+                            ..successor(Some(1))
+                        },
+                    },
+                ],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::RepeatedEffect(1),
+        ),
+        // the iterations of a loop each repeat a print that stood before it
+        (
+            "repeated_effect_told_apart",
+            program(
+                vec![print(successor(Some(1))), print(repeated(0))],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::RepeatedEffect(1),
+        ),
+        // iterations that share a print the runtime does not count
+        (
+            "shared_effect_without_number",
+            program(
+                vec![print(EffectSite {
+                    number: None,
+                    ..repeated(1)
+                })],
+                vec![Sort::Int],
+                keep(x.clone()),
+            ),
+            CoreVerifyError::SharedEffect,
+        ),
     ];
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
-    // an invariant may read a register afresh on each check, but never print or write one:
-    // TLC does those on every check, which no numbered effect or trace recovery replays
+    // an invariant prints, writes and reads afresh each time the search checks it, which the VIEW
+    // and a temporal check cannot, as the search evaluates those as often as it likes
     let state = EffectSite {
         phase: EffectPhase::State,
         number: None,
+        again: false,
+        loops: Loops::default(),
     };
-    let checked = |stmts: Vec<Stmt>| {
+    let register = || warpspec_abi::RunRegister::Index(1);
+    let invariant = |stmts: Vec<Stmt>| {
         let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
         p.invariants
             .push(warpspec_gen::pipeline::core_ir::Invariant {
@@ -3239,28 +3371,74 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             });
         verify_program(p).err()
     };
+    let view = |stmts: Vec<Stmt>| {
+        let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
+        p.view = Some(Block {
+            stmts,
+            end: End::Yield(one.clone()),
+        });
+        verify_program(p).err()
+    };
+    let atom = |stmts: Vec<Stmt>| AtomEval {
+        source: AtomSource::Property(warpspec_sema::hir::Expr::bool(true).id()),
+        body: Block {
+            stmts,
+            end: End::Yield(yes.clone()),
+        },
+    };
+    let live = |state: Vec<StateAtom>, step: Vec<StepAtom>| {
+        let mut p = program(vec![], vec![Sort::Int, Sort::Int], keep(x.clone()));
+        p.live = Some(LiveProgram {
+            first_init: state.len(),
+            first_action: step.len(),
+            state,
+            step,
+        });
+        verify_program(p).err()
+    };
+    let state_atom = |stmts: Vec<Stmt>| {
+        let name = "P".into();
+        let value = StateValue::Eval(atom(stmts));
+        live(vec![StateAtom { name, value }], vec![])
+    };
+    let step_atom = |stmts: Vec<Stmt>| {
+        let (name, eval) = ("P".into(), atom(stmts));
+        let guard = None;
+        live(vec![], vec![StepAtom { name, eval, guard }])
+    };
+    assert_eq!((state_atom(vec![]), step_atom(vec![])), (None, None));
     for effect in [
-        Effect::PrintT { value: one.clone() },
+        Effect::PrintT {
+            value: one.clone().into(),
+        },
         Effect::WriteRegister {
-            key: warpspec_sema::startup::StartupRegister::Index(1),
+            key: register(),
             value: one.clone(),
         },
     ] {
-        assert_eq!(
-            checked(vec![Stmt::Effect {
-                effect: effect.clone(),
-                site: state
-            }]),
-            Some(CoreVerifyError::StateEffect),
-            "{effect:?}"
-        );
+        let stmts = vec![Stmt::Effect {
+            effect: effect.clone(),
+            site: state,
+        }];
+        assert_eq!(invariant(stmts.clone()), None, "{effect:?}");
+        for (place, err) in [
+            ("VIEW", view(stmts.clone())),
+            ("state atom", state_atom(stmts.clone())),
+            ("step atom", step_atom(stmts)),
+        ] {
+            assert_eq!(
+                err,
+                Some(CoreVerifyError::StateEffect),
+                "{place} {effect:?}"
+            );
+        }
     }
     assert_eq!(
-        checked(vec![Stmt::Let {
+        invariant(vec![Stmt::Let {
             dst: TempId(1),
             sort: Sort::Int,
             def: Def::ReadRegister {
-                key: warpspec_sema::startup::StartupRegister::Index(1),
+                key: register(),
                 site: state,
             },
         }]),
@@ -3276,7 +3454,9 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
             },
             div(TempId(2)),
             Stmt::Effect {
-                effect: Effect::PrintT { value: x.clone() },
+                effect: Effect::PrintT {
+                    value: x.clone().into(),
+                },
                 site: successor(Some(1)),
             },
         ],
@@ -3451,7 +3631,7 @@ Next == UNCHANGED s /\ x' = (1 \in {y \in s : 1 \div y = 1})
     );
     assert_eq!(both(&var_filter).stop.as_deref(), Some("fault"));
 
-    // 2. Print checks printability of its second argument too (1..2 prints differently in TLC)
+    // 2. Print shows its second argument as TLC holds it, an interval and no listed set
     let print_range = run(
         "print_range_second",
         r#"---- MODULE PrintRangeSecond ----
@@ -3473,11 +3653,9 @@ Next == UNCHANGED x
         },
         ModelPurpose::VerdictReady,
     );
-    assert!(
-        matches!(print_range.core, Err(Declined::Identity)),
-        "Print with set second arg must decline as identity-sensitive: {:?}",
-        print_range.core
-    );
+    let (found, prints) = both_printing(&print_range);
+    assert_eq!((found.distinct, found.generated, found.stop), (1, 2, None));
+    assert_eq!(prints, [["\"lbl\"", "1..2"]]);
 
     // startup evaluated this argument once, so neither compiled search should print
     let captured = run(
@@ -3510,8 +3688,8 @@ Next == LET a == PrintT("let_arg") IN Op(a)
         )
     );
 
-    // a zero-arity effectful LET still evaluated in the search declines
-    for (name, spec) in [
+    // TLC prints at each use of a LET the search evaluates, and once where a value keeps it
+    for (name, spec, printed) in [
         (
             "let_arg_effect_action",
             r#"---- MODULE LetArgEffectAction ----
@@ -3522,6 +3700,7 @@ Init == x = 0
 Next == TRUE /\ (LET a == PrintT("let_arg") IN Op(a))
 ====
 "#,
+            vec![&["\"let_arg\""][..]; 4],
         ),
         (
             "let_local_effect_action",
@@ -3532,6 +3711,7 @@ Init == x = 0
 Next == LET a == PrintT("let_local") IN a /\ a /\ x' = 1
 ====
 "#,
+            vec![&["\"let_local\""][..]; 4],
         ),
         (
             "let_arg_effect_value",
@@ -3543,6 +3723,7 @@ Init == x = 0
 Next == x' = (LET a == Print("v", 1) IN Op(a))
 ====
 "#,
+            vec![&["\"v\"", "1"][..]; 2],
         ),
     ] {
         let ran = run(
@@ -3552,11 +3733,10 @@ Next == x' = (LET a == Print("v", 1) IN Op(a))
             |_| vec![(Sort::Int, int(0, 2))],
             ModelPurpose::VerdictReady,
         );
-        assert!(
-            matches!(ran.core, Err(Declined::Effect)),
-            "{name}: effectful zero-arity LET must decline as Effect: {:?}",
-            ran.core
-        );
+        let (found, prints) = both_printing(&ran);
+        assert_eq!((found.distinct, found.generated), (2, 3), "{name}");
+        assert_eq!(prints, printed, "{name}");
+        assert_eq!(reference(&ran).report.prints.values(), printed, "{name}");
     }
 
     // 4. Non-integer membership in an empty interval returns FALSE, never EvalError
@@ -3828,7 +4008,7 @@ fn a_promoted_property_stays_in_the_compiled_invariants() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(!p.meta.dropped_checks);
+    assert!(p.meta.checks.verdict().is_ok());
     let ran = run(
         "watched_verdict",
         WATCHED,
@@ -3858,9 +4038,12 @@ fn a_probe_that_leaves_out_a_property_never_verifies_as_a_verdict() {
     let Some(Ok(CompiledArtifact::Probe(p))) = &probe.compiled else {
         panic!("a probe module");
     };
-    assert!(p.meta.dropped_checks);
+    assert!(matches!(
+        p.meta.checks,
+        warpspec_lir::CheckCoverage::Incomplete(warpspec_lir::MissingChecks::Configured(_))
+    ));
     // the metadata a GPU search reads keeps the mark, which its search refuses
-    assert!(ModelMeta::new("Watched", p, None).dropped_checks);
+    assert_eq!(ModelMeta::new("Watched", p, None).checks, p.meta.checks);
     assert_eq!(
         warpspec_lir::verify(p.clone().into_module()).err(),
         Some(warpspec_lir::VerifyError::DroppedChecks)
@@ -4006,5 +4189,10 @@ Keep == x = 1
     let text = check("string_during_init", &intermediate, cfg);
     assert!(matches!(text.compiled, Some(Err(Declined::Effect))));
     let pruned = check("pruned_register", spec, &format!("{cfg} CONSTRAINT Keep"));
-    assert!(matches!(pruned.compiled, Some(Err(Declined::Effect))));
+    assert!(matches!(
+        reference(&pruned).report.verdict,
+        Verdict::InvariantError { .. }
+    ));
+    let m = verdict(&pruned);
+    assert!(m.meta.runtime && !m.meta.one_worker);
 }

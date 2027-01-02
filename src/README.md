@@ -55,7 +55,7 @@ with the CPU engine asked for, and `Policy::decide` says who answers next.
 | --- | --- | --- | --- |
 | `auto` | allowed | `PreferJit` | The probe answers if it proved complete, else the interpreter runs |
 | `auto` | barred | `CompiledOnly` | The check stops. A decline also names the option that bars the interpreter |
-| `jit`, `rustc` | either | `Require` | `Fallback::into_forced` stops the check |
+| `jit` | either | `Require` | `Fallback::into_forced` stops the check |
 | `interp` | either | none | No compiled attempt is made, and a barred interpreter stops the check |
 
 A compiler that declines the spec leaves one more choice, `AfterDecline`. `FallBack`
@@ -67,17 +67,38 @@ null, since no search ran, and a note says the interpreter checked the initial s
 
 `--gpu` and `--build-only` never reach the interpreter either. Each hand-over holds a
 `FallbackKind`, so the trap and its stage reach the report without reading a message.
-A full table, a damaged runner and a compiler defect stop the check under every
+A full table and a compiler defect stop the check under every
 policy, since the interpreter would hide them.
 
-## Compiled code has no effects
+## A compiled search proposes its effects
 
-Every CPU and GPU model is compiled with `EffectGrant::Denied`. A model granted
-`Runtime` prints through the runner's own host runtime in `crates/host/src/rt.rs`. That
-writes to stdout as the search runs and never asks the check's gate, so a fallback could
-print a line twice and a stopped report could not hold one back. The compiler
-declines a spec whose search prints, writes a register or draws at random. Under `auto`
-the interpreter answers it. Under `jit` and `rustc` the check stops.
+A compiled search never prints a line or sets a register of the check. `crates/host/src/rt.rs`
+holds its lines and registers in the runner, and the runner's exit carries them sealed in
+`ProposedEffects`. The check's own machine makes them once, through the one gate in
+`src/dispatch/effects.rs`, when it accepts the exit. What happens to them depends only on how
+the search ended:
+
+| How the search ends | Its lines and registers |
+| --- | --- |
+| The machine accepts its claim | Made once, before any the finalizers make |
+| It traps, or its claim is refused, and the interpreter takes over | Dropped. The interpreter makes its own |
+| It starts again with a wider encoding | Dropped. The new search proposes its own |
+| Tier 0 answers first | Dropped with the compiled search |
+| It pauses at a checkpoint | Saved with the states, not shown. The run that recovers it proposes them |
+| It is stopped or killed | Dropped |
+
+A failure's path is explored again to name its states. That runs as a rehearsal, whose lines go
+nowhere, and the interpreter then prints what TLC prints while it rebuilds a trace.
+
+The workers of a search read the registers but cannot write one or print. A row that needs to
+is walked again, alone and in TLC's order, by the thread that owns them (`search/ordered.rs`).
+`search/pace.rs` decides how many rows to hand the workers next, so a spec that prints on
+every row does not pay for both walks. The answer does not depend on it.
+
+GPU models are compiled with `EffectGrant::Denied` and decline a spec that prints or uses a
+register. So does a CPU model for an effect in the `VIEW`, an `ENABLED`, a temporal check or a
+`PROPERTY` of the initial states. Under `auto` the interpreter answers those. Under `jit`
+and `--gpu` the check stops.
 
 ## The probe and the check
 
@@ -109,11 +130,9 @@ through `prepare` and `run`. The cache gives each step a type that the next one 
 2. `PublishPermit` is consumed by publishing one staged entry. An entry is staged
    under a private name and renamed, so no reader sees part of one. A failed compile
    drops the permit and publishes nothing.
-3. `ArtifactLease` keeps a `rustc` runner in place while its process runs. Only
-   `HeldRunner` in `src/cache/runner.rs` holds one, beside the runner it protects.
 
-A JIT image is read whole into memory, so it needs no lease. A damaged image, or one
-of another build, counts as a miss.
+A JIT image is read whole into memory, so nothing holds it while it runs. A damaged
+image, or one of another build, counts as a miss.
 
 `Candidate::of` reads the run before its claim is spent, and `Candidate::keep` reads
 the finished report. `plain_pass` names every field of that report, so a new one does
@@ -155,7 +174,7 @@ ready, and before the first line of the answer. A failed write is a stop.
 | Each side of the race wins | `tests/cold_selection.rs`, the tests in `src/tier0.rs` |
 | One owner of effects | `tests/effect_grants.rs`, `tests/tier0_io.rs`, `tests/print_order.rs` |
 | Which pass is replayed | `only_a_pass_without_effects_leaves_a_warm_startup_entry` in `tests/check.rs`, `tests/warm_traced_cache.rs` |
-| Publication, leases and eviction | `src/cache/lease.rs`, `src/cache/runner.rs`, `tests/cache_eviction.rs` |
+| Publication, leases and eviction | `src/cache/lease.rs`, `tests/code_cache.rs`, `tests/cache_eviction.rs` |
 | Stopped reports | `tests/schema.rs` |
 | Traps and their stages | `tests/trap_reasons.rs`, `tests/device_result.rs` |
 | The claim between a runner and the check | `tests/runner_wire.rs` |

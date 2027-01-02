@@ -8,7 +8,7 @@ use warpspec_sema::startup::UnderSymmetry;
 
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
-use crate::finalize::LassoStates;
+use crate::finalize::{Finalized, LassoStates};
 use crate::live::{self, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
@@ -186,7 +186,15 @@ pub(super) enum Explored {
     /// With this verdict and the trace to it
     Ended(Verdict, Option<Trace>),
     /// With a claimed lasso, which leaves nothing else to check
-    Lasso(Verdict, LassoStates),
+    Lasso(Verdict, LassoShown),
+}
+
+/// How far TLC's liveness printer has shown a claimed lasso
+pub(super) enum LassoShown {
+    /// Not yet: recovering these states again shows nothing
+    Unprinted(LassoStates),
+    /// It recovered each state again, and finalized the run where the run has finalizers
+    Recovered(Option<Finalized>),
 }
 
 impl From<(Verdict, Option<Trace>)> for Explored {
@@ -223,12 +231,16 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         perms,
     } = started;
     m.scope_predicate_closures(&props);
-    use warpspec_abi::check_order::TemporalGraph;
+    use warpspec_abi::check_order::{Reductions, TemporalGraph};
     let (live, unreduced) = match plan {
         None => (None, None),
         Some(p) => {
-            match TemporalGraph::select(!perms.is_empty(), prog.plan.view.is_some())
-                .map_err(|why| Stop::Unsupported(why.into()))?
+            let reductions = Reductions {
+                view: prog.plan.view.is_some(),
+                permutes: !perms.is_empty(),
+            };
+            match TemporalGraph::select(reductions)
+                .map_err(|why| Stop::Unsupported(why.to_string()))?
             {
                 TemporalGraph::Direct => (
                     Some(Recorder::new(p, prog.plan.view.is_some(), &exec)),
@@ -275,8 +287,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     };
     let workers = if s.parallel() { prog.workers } else { 1 };
     if !E::LIVE {
-        // verification cannot publish a search effect
-        m.set_effects(Effects::Deferred(exec.verification()));
+        m.set_effects(Effects::Rehearsed);
     }
     let mut publish = progress(&m.output.prints.log(), under_symmetry.as_ref());
     let r = explore(&mut s, &mut publish);
@@ -300,11 +311,15 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     };
     let (mut verdict, trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
-        Explored::Lasso(verdict, states) => {
+        Explored::Lasso(verdict, shown) => {
             let stats = s.stats.finish(start.elapsed().as_secs_f64());
+            let ending = match shown {
+                LassoShown::Unprinted(states) => s.finalizing.map(|_| Ending::Lasso(states)),
+                LassoShown::Recovered(finalized) => finalized.map(Ending::Failure),
+            };
             return Ok(Some((
                 (verdict, stats, None, under_symmetry, None, None),
-                s.finalizing.map(|_| Ending::Lasso(states)),
+                ending,
             )));
         }
     };
@@ -357,13 +372,11 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
             // finalized here, while the search that replays it is still held
             let finalizers = finalizing.as_ref().map(|f| &f.finalizers);
-            let finalized = found
-                .print(m, g, &rp, finalizers, s.stop_counts())
+            let (properties, finalized) = found
+                .print(m, g.walked(), &rp, finalizers, s.stop_counts())
                 .map_err(stop)?;
-            let live::Violation {
-                property, lasso, ..
-            } = found;
-            verdict = Verdict::LivenessViolated { property, lasso };
+            let lasso = found.lasso;
+            verdict = Verdict::LivenessViolated { properties, lasso };
             ending = finalized.map(Ending::Failure);
         }
     }
@@ -375,10 +388,10 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, states)) =
+        && let Some((properties, lasso, states)) =
             unreduced_liveness(m, &props, init, plan, exec, limits, start)?
     {
-        verdict = Verdict::LivenessViolated { property, lasso };
+        verdict = Verdict::LivenessViolated { properties, lasso };
         ending = ending.map(|_| Ending::Lasso(states));
     }
     let stats = stats.finish(start.elapsed().as_secs_f64());

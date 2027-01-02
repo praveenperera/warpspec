@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 
-use crate::gen_error_class::{Answer, Decline, transcript};
+use crate::gen_error_class::Answer;
 use crate::harness::{AUTO_COLD, json as parse, refusal_kind, run};
 use crate::support::{Run, arg, check_every_run, tlc, write_spec};
 
@@ -77,11 +77,6 @@ fn assert_stop_after(
     }
 }
 
-/// A forced compiled backend refuses, before searching, a continued check whose search has
-/// runtime effects; automatic selection gives it to the interpreter
-const EFFECTS_REFUSED: &str =
-    "continued checks with properties or runtime effects require the interpreter";
-
 /// Whether `run` forces a compiled backend
 fn compiled(run: Run) -> bool {
     match run {
@@ -128,8 +123,8 @@ fn substituted_write_spec(key: &str) -> String {
 
 /// TLC computes `D` at each use of `C` under `C <- D`, numeric and named key alike, so
 /// the second use writes again (exit 0, 5 distinct, 10 generated), where a named write in
-/// a plain definition folds at startup. Every compiled run declines the registers, whose order
-/// it does not fix; every run that answers gives TLC's counts
+/// a plain definition folds at startup. Every compiled run declines the named register, and
+/// every run that answers gives TLC's counts
 #[test]
 fn a_substituted_definition_writes_its_register_at_each_use() {
     for key in ["1", "\"s:d\""] {
@@ -138,7 +133,7 @@ fn a_substituted_definition_writes_its_register_at_each_use() {
             check_every_run(&substituted_write_spec(key), cfg, &[], &["--threads", "1"])
         {
             let at = format!("{key} on {run:?}: {v}");
-            if compiled(run) {
+            if compiled(run) && key != "1" {
                 assert_unsupported(&at, code, &v, refusal_kind(&v));
                 continue;
             }
@@ -169,8 +164,8 @@ fn missed_cfg(next: &str) -> String {
     format!("INIT Init\nNEXT {next}\nINVARIANT Late\n")
 }
 
-/// TLC finishes the parent that requests exit. A forced compiled backend declines before its
-/// search, so neither the overflow nor the effect shows as part of an answer
+/// TLC finishes the parent that requests exit. A forced compiled backend stops where a step
+/// makes the request, so neither the overflow nor the effect shows as part of an answer
 #[test]
 fn an_overflow_beside_a_runtime_effect_never_hides_it() {
     for (next, expected) in [
@@ -198,7 +193,7 @@ fn an_overflow_beside_a_runtime_effect_never_hides_it() {
         ) {
             let at = format!("{next} on {run:?}: {v}");
             if compiled(run) {
-                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
+                assert_unsupported(&at, code, &v, "runner");
                 continue;
             }
             assert_eq!(totals(&at, &v), expected, "{at}");
@@ -280,10 +275,9 @@ fn alias_trace() -> Option<Vec<Value>> {
 }
 
 /// TLC's `-continue` stops at a deadlock (exit 11; 3 generated, 3 distinct, 1 left), prints
-/// the trace through the `ALIAS` and then runs the POSTCONDITION (`<<"POST", 0>>`), which
-/// the interpreter gives too, and automatic selection with it. `--no-trace` and a
-/// `--trace-limit` the trace passes drop only the trace. Under the cfg's VIEW TLC gives the
-/// same totals over the trace 0, 1. A forced compiled backend refuses each before the search
+/// the trace through the `ALIAS` and then runs the POSTCONDITION (`<<"POST", 0>>`), as every
+/// backend does. `--no-trace` and a `--trace-limit` the trace passes drop only the trace. Under
+/// the cfg's VIEW TLC gives the same totals over the trace 0, 1
 #[test]
 fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\n";
@@ -291,10 +285,6 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         let extra = [&["--continue", "--threads", "1"][..], flags].concat();
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{flags:?} on {run:?}: {v}");
-            if compiled(run) {
-                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
-                continue;
-            }
             assert_eq!(code, Some(11), "{at}");
             assert_eq!(v["result"], "deadlock", "{at}");
             assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
@@ -315,7 +305,8 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
         let extra = [&["--continue", "--threads", "1"][..], flags].concat();
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, cfg, &[], &extra) {
             let at = format!("{what} on {run:?}: {v}");
-            if compiled(run) {
+            // a compact index keeps one state for each view and checks no other
+            if what == "VIEW" && matches!(run, Run::JitCompact | Run::JitSpill) {
                 assert_unsupported(&at, code, &v, "generation");
                 continue;
             }
@@ -357,8 +348,7 @@ fn a_deadlock_before_a_runtime_effect_keeps_its_trace_and_postcondition() {
 /// Without `-continue` TLC stops at the deadlock (exit 11; 3, 3, 1) and replays the
 /// `_POSSIBLE` witnesses it counted: `Seen`, generated beside the deadlocked state, holds and
 /// the POSTCONDITION runs (`<<"POST", 0>>`), while an unwitnessed `Never` prints
-/// `[Never |-> 0]` and fails before the POSTCONDITION. Counting a witness sets a register,
-/// which every forced compiled search declines
+/// `[Never |-> 0]` and fails before the POSTCONDITION
 #[test]
 fn a_deadlock_replays_possible_witnesses_before_finalizers() {
     for (possible, outcome, printed) in [
@@ -370,10 +360,6 @@ fn a_deadlock_replays_possible_witnesses_before_finalizers() {
         );
         for (run, code, v) in check_every_run(DEADLOCK_FIRST, &cfg, &[], &["--threads", "1"]) {
             let at = format!("{possible} on {run:?}: {v}");
-            if compiled(run) {
-                assert_unsupported(&at, code, &v, "generation");
-                continue;
-            }
             Answer::new(11, (3, 3, 2))
                 .prints(&printed)
                 .trace(&["double = 0, x = 0", "double = 2, x = 1"])
@@ -415,8 +401,7 @@ Post == PrintT(<<"POST", TLCGet("level")>>)
 /// `_POSSIBLE` witnesses nor runs the POSTCONDITION. With it on, `-continue` goes on from the
 /// error to find the state deadlocked, since Next generated nothing from it, and stops there
 /// (exit 11, same totals and trace) after printing the error, then runs the POSTCONDITION
-/// (`<<"POST", 0>>`). A forced compiled backend refuses the register reads and writes before
-/// the search. `--continue` refuses `_POSSIBLE`, which only the plain search counts
+/// (`<<"POST", 0>>`). `--continue` refuses `_POSSIBLE`, which only the plain search counts
 #[test]
 fn an_error_before_a_runtime_effect_runs_no_finalizers() {
     let on = "INIT Init\nNEXT Next\nINVARIANT Late\nALIAS Alias\nPOSTCONDITION Post\n";
@@ -439,14 +424,8 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
         let deadlock = what.starts_with("deadlock");
         for (run, code, v) in check_every_run(ERROR_FIRST, cfg, &[], extra) {
             let at = format!("{what} on {run:?}: {v}");
-            match run {
-                _ if compiled(run) && what == "_POSSIBLE" => {
-                    assert_unsupported(&at, code, &v, "generation");
-                }
-                _ if compiled(run) => {
-                    assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
-                }
-                _ if deadlock => {
+            match deadlock {
+                true => {
                     assert_eq!(code, Some(11), "{at}");
                     assert_eq!(v["result"], "deadlock", "{at}");
                     assert_eq!(v["error_before_stop"]["kind"], "next_evaluation", "{at}");
@@ -461,7 +440,7 @@ fn an_error_before_a_runtime_effect_runs_no_finalizers() {
                     let post = json!(["<<\"POST\", 0>>"]);
                     assert_eq!(v["postcondition"]["printed"], post, "{at}");
                 }
-                _ => {
+                false => {
                     assert_eq!(code, Some(255), "{at}");
                     assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
                     assert_eq!(totals(&at, &v), [3, 3, 1], "{at}");
@@ -593,9 +572,8 @@ Mid == x # 6
 
 /// TLC's `-continue` prints `Early` as a violation by the initial state before it finishes
 /// computing them, then `Mid` with its trace 5, 6 and the error after (exit 255; 5
-/// generated, 5 distinct, 2 left), as the TLC adapter does wherever the interpreter may
-/// answer. The runtime effect at `x = 10` comes after the stop in TLC's order. A forced
-/// compiled backend refuses a continued check with runtime effects
+/// generated, 5 distinct, 2 left), as the TLC adapter does on every backend. The runtime
+/// effect at `x = 10` comes after the stop in TLC's order
 #[test]
 fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Early\nINVARIANT Mid\nCHECK_DEADLOCK FALSE\n";
@@ -604,14 +582,6 @@ fn the_tlc_adapter_keeps_where_a_continued_failure_was_found() {
     for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
         let at = format!("{backend}: {text}");
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{at}");
-            assert!(text.contains("require the interpreter"), "{at}");
-            for answer in ["Invariant", "states generated", "x = "] {
-                assert!(!text.contains(answer), "{answer}: {at}");
-            }
-            continue;
-        }
         assert_eq!(code, Some(255), "{at}");
         let mut from = 0;
         for line in [
@@ -663,38 +633,28 @@ fn the_alias_replays_the_startup_draw() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Alias\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
     for (run, code, v) in check_every_run(REDRAW, cfg, &[], &["--threads", "1"]) {
         let at = format!("{run:?}: {v}");
-        match run {
-            // the search prints, so these stop after only the startup print
-            Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => {
-                let drawn = v["prints"][0].as_str().unwrap_or_default().to_string();
-                assert!(drawn.starts_with("<<\"POST\", "), "{at}");
-                Decline::Effects.assert_after(&at, code, &v, &[&drawn]);
-            }
-            Run::Interp | Run::AutoCold | Run::AutoWarm => {
-                assert_eq!(code, Some(12), "{at}");
-                assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
-                let states = trace(&v).expect(&at);
-                let pick = &states[0]["pick"];
-                let xs: Vec<Value> = (0..3).map(|x| json!({"x": x, "pick": pick})).collect();
-                assert_eq!(states, xs, "{at}");
-                assert_eq!(
-                    v["prints"],
-                    json!([
-                        format!("<<\"POST\", {pick}>>"),
-                        "<<\"step\", 0>>",
-                        "<<\"step\", 1>>",
-                        "<<\"step\", 0>>",
-                        "<<\"step\", 1>>",
-                        "<<\"step\", 0>>",
-                        "<<\"step\", 1>>"
-                    ]),
-                    "{at}"
-                );
-                let stopped = &v["stopped_bfs"];
-                let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
-                assert_eq!(given, [Some(3); 3], "{at}");
-            }
-        }
+        assert_eq!(code, Some(12), "{at}");
+        assert_eq!(totals(&at, &v), [3, 3, 0], "{at}");
+        let states = trace(&v).expect(&at);
+        let pick = &states[0]["pick"];
+        let xs: Vec<Value> = (0..3).map(|x| json!({"x": x, "pick": pick})).collect();
+        assert_eq!(states, xs, "{at}");
+        assert_eq!(
+            v["prints"],
+            json!([
+                format!("<<\"POST\", {pick}>>"),
+                "<<\"step\", 0>>",
+                "<<\"step\", 1>>",
+                "<<\"step\", 0>>",
+                "<<\"step\", 1>>",
+                "<<\"step\", 0>>",
+                "<<\"step\", 1>>"
+            ]),
+            "{at}"
+        );
+        let stopped = crate::harness::closing(&v);
+        let given = ["distinct", "generated", "depth"].map(|k| stopped[k].as_u64());
+        assert_eq!(given, [Some(3); 3], "{at}");
     }
 
     // the declined check's state dump goes with it: a file already at the path keeps what it
@@ -735,10 +695,9 @@ fn the_alias_replays_the_startup_draw() {
     assert!(!fresh.exists());
 }
 
-/// One model checked with `--continue --threads 1` on every run: a forced compiled one refuses it
-/// where the search prints, and every other gives TLC's exit, result, (distinct, generated,
-/// queued) totals, trace values of `x`, prints and the invariants it reported before the stop,
-/// where `before` names them
+/// One model checked with `--continue --threads 1` on every run, and TLC's exit, result,
+/// (distinct, generated, queued) totals, trace values of `x`, prints and the invariants it
+/// reported before the stop, where `before` names them
 struct ContinuedStop<'a> {
     what: &'a str,
     tla: &'a str,
@@ -869,10 +828,6 @@ fn a_continued_search_stops_where_tlc_does() {
         for (run, code, v) in check_every_run(c.tla, c.cfg, &[], &["--continue", "--threads", "1"])
         {
             let at = format!("{} on {run:?}: {v}", c.what);
-            if compiled(run) && !c.prints.is_empty() {
-                assert_stop(&at, code, &v, "generation", EFFECTS_REFUSED, false);
-                continue;
-            }
             assert_eq!(code, Some(c.exit), "{at}");
             assert_eq!(v["result"], c.result, "{at}");
             assert_eq!(totals(&at, &v), c.totals, "{at}");
@@ -909,19 +864,8 @@ fn a_continued_deadlock_after_an_error_reads_as_tlc_reports_it() {
             "--threads",
             "1",
         ]);
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        if matches!(backend, "jit" | "rustc") {
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-        }
+        let text = String::from_utf8_lossy(&out.stdout);
         let at = format!("{backend}: {text}");
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(out.status.code(), Some(1), "{at}");
-            assert!(text.contains(EFFECTS_REFUSED), "{at}");
-            for answer in ["Assert", "Deadlock", "x = 0", "\"n\""] {
-                assert!(!text.contains(answer), "{answer}: {at}");
-            }
-            continue;
-        }
         assert_eq!(out.status.code(), Some(11), "{at}");
         assert!(!text.contains("Error: Error:"), "{at}");
         assert_eq!(text.matches("Assert evaluated to FALSE").count(), 1, "{at}");
@@ -1353,8 +1297,7 @@ Next == x < 5 /\ PrintT(<<"next", x>>) /\ x' = x + 1
 
 /// TLC prints `"start"` and then each step (exit 0; 6 distinct). A table of three slots
 /// stops each run that searches once it is full, with the startup print and the steps
-/// before it, as the interpreter does too. The compiled searches decline the steps' prints after
-/// the startup print
+/// before it
 #[test]
 fn a_full_table_keeps_the_startup_prints() {
     let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
@@ -1362,10 +1305,6 @@ fn a_full_table_keeps_the_startup_prints() {
         check_every_run(STARTUP_PRINT, cfg, &[], &["--threads", "1", "--slots", "3"])
     {
         let at = format!("{run:?}: {v}");
-        if compiled(run) {
-            Decline::Effects.assert_after(&at, code, &v, &["\"start\""]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{at}");
         assert_eq!(v["error"]["kind"], "capacity", "{at}");
         let steps = json!([
@@ -1618,13 +1557,6 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
     for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, text) = tlc(print_dir.path(), backend, &["-continue", "M"]);
         let at = format!("PrintT before overflow {backend}: {text}");
-        // a forced compiled backend refuses the print before the search
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{at}");
-            assert!(text.contains(EFFECTS_REFUSED), "{at}");
-            assert!(!text.contains("STEP") && !text.contains("POST"), "{at}");
-            continue;
-        }
         assert_eq!(code, Some(11), "{at}");
         assert_eq!(text.matches("<<\"STEP\", 1>>").count(), 1, "{at}");
         let mut from = 0;
@@ -1657,7 +1589,8 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
     let lazy_dir = tempfile::tempdir().expect("temp dir");
     write_spec(lazy_dir.path(), "M", lazy_print_spec, lazy_print_cfg);
     for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
-        if let Some((code, text)) = transcript(lazy_dir.path(), backend, &["M"]) {
+        {
+            let (code, text) = tlc(lazy_dir.path(), backend, &["M"]);
             let at = format!("Lazy PrintT before overflow plain {backend}: {text}");
             assert_eq!(code, Some(75), "{at}");
             assert!(!text.contains("Overflow when computing"), "{at}");
@@ -1678,11 +1611,6 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
         }
         let (code, text) = tlc(lazy_dir.path(), backend, &["-continue", "M"]);
         let at = format!("Lazy PrintT before overflow continue {backend}: {text}");
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{at}");
-            assert!(text.contains(EFFECTS_REFUSED), "{at}");
-            continue;
-        }
         assert_eq!(code, Some(11), "{at}");
         assert!(!text.contains("Overflow when computing"), "{at}");
         let mut from = 0;

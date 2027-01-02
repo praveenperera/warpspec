@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::{Value, json as value};
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_declined, forces_compiled};
+use crate::evaluation_order::{Answer, assert_answer, forces_compiled};
 use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{AUTO_COLD, gen_cmd, json, run};
 use crate::support::{arg, write_spec};
@@ -98,12 +98,6 @@ fn x_trace(xs: &[&str]) -> Vec<Value> {
     xs.iter().map(|x| value!({"x": x})).collect()
 }
 
-/// Asserts `backend` declined for `why` before it printed anything
-fn assert_declined_silently(at: &str, code: Option<i32>, v: &Value, why: Decline) {
-    assert_declined(at, code, v, why);
-    assert!(prints(v).is_empty(), "{at}: {v}");
-}
-
 #[test]
 fn the_first_failing_initial_state_in_inits_order_wins() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -182,10 +176,9 @@ fn the_first_failing_initial_state_in_inits_order_wins() {
     }
 }
 
-/// The interpreter prints in model order. A compiler without permission to print
-/// must stop before the first effect in Init
+/// Init prints before the steps do, once in every storage
 #[test]
-fn init_prints_once_and_a_refusal_prints_nothing() {
+fn init_prints_once_in_every_storage() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintInit", PRINT_INIT_TLA, PRINT_INIT_CFG);
     let (step_tla, step_cfg) = write_spec(dir.path(), "PrintStep", PRINT_STEP_TLA, PRINT_INIT_CFG);
@@ -225,25 +218,19 @@ fn init_prints_once_and_a_refusal_prints_nothing() {
                 let out = run(&[&base[..], mode].concat());
                 let v = json(&out);
                 let at = format!("{backend} {mode:?}");
-                if forces_compiled(backend) || !mode.is_empty() {
-                    assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                } else {
-                    assert_answer(
-                        &at,
-                        out.status.code(),
-                        &v,
-                        &Answer::passed((1, 2, 1)).printing(want),
-                    );
-                }
+                assert_answer(
+                    &at,
+                    out.status.code(),
+                    &v,
+                    &Answer::passed((1, 2, 1)).printing(want),
+                );
             }
         }
     }
 }
 
 #[test]
-fn each_successor_prints_in_order_or_compilation_stops_before_init() {
-    use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
-
+fn each_successor_prints_in_order() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "PrintRoom", PRINT_ROOM_TLA, PRINT_ROOM_CFG);
     let want = print_room_tlc();
@@ -274,17 +261,12 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("{backend} checkpoint={with_ck}");
-            if forces_compiled(backend) || with_ck {
-                assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
-            } else {
-                assert_answer(&at, out.status.code(), &v, &answer);
-                assert_eq!(crate::harness::closing(&v)["queue"], 15, "{at}: {v}");
-            }
+            assert_answer(&at, out.status.code(), &v, &answer);
+            assert_eq!(crate::harness::closing(&v)["queue"], 15, "{at}: {v}");
         }
     }
 
-    // the generator reports its typed lowering error on stderr and emits no model
+    // the generator emits the model its search runs
     let model = dir.path().join("model.rs");
     let lir = dir.path().join("model.lir");
     let generated = gen_cmd()
@@ -295,18 +277,11 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
         .arg(&lir)
         .output()
         .expect("run the generator");
-    let refusal = LowerError::Declined(DeclineReason::UnsupportedEffect {
-        op: None,
-        why: "the compilation is granted no effects".into(),
-    });
-    assert_eq!(generated.status.code(), Some(1), "{generated:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&generated.stderr).trim(),
-        format!("error: {refusal:?}")
-    );
-    assert!(generated.stdout.is_empty(), "{generated:?}");
-    for artifact in [model, lir, dir.path().join("model.json")] {
-        assert!(!artifact.try_exists().unwrap(), "{}", artifact.display());
+    assert_eq!(generated.status.code(), Some(0), "{generated:?}");
+    let source = std::fs::read_to_string(&model).expect("the generated model");
+    assert!(source.contains("rt::pr_begin("), "{source}");
+    for artifact in [lir, dir.path().join("model.manifest.json")] {
+        assert!(artifact.try_exists().unwrap(), "{}", artifact.display());
     }
 }
 
@@ -328,8 +303,7 @@ const LATER_DISJUNCT: [(&str, &str, &str); 3] = [
 /// A search on several workers checks no fixed order of a level's states, but no worker runs
 /// a state's later actions after it fails, so the compact set, which checks a level's
 /// successors once its states are expanded, stops the model's prints at the failure as the
-/// exact search does. A forced compiled backend declines the printed tuple in either mode and
-/// prints nothing
+/// exact search does
 #[test]
 fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -369,10 +343,6 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
                 let out = run(&[&base[..], mode].concat());
                 let v = json(&out);
                 let at = format!("{name} on {backend} {label}");
-                if forces_compiled(backend) {
-                    assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                    continue;
-                }
                 assert_answer(&at, out.status.code(), &v, &want);
             }
         }
@@ -380,8 +350,7 @@ fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
 }
 
 /// Checking a new successor's invariants as Next generates it and again in the compact set's
-/// filter must not repeat a print. A forced compiled backend declines both models before it
-/// prints, and the default check prints as TLC does. TLC 2026.11.28 on four workers prints
+/// filter must not repeat a print. TLC 2026.11.28 on four workers prints
 /// each of `LevelPrint`'s four states once (exit 0), and only `Stop`'s line at `x = 8`,
 /// `y = 20`, which fails `Inv` before `x = 8`'s later action prints (exit 12)
 #[test]
@@ -397,7 +366,6 @@ fn compact_prints_each_invariant_check_once() {
             "LevelPrint",
             "---- MODULE LevelPrint ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ x' = x + 1 /\\ y' = TLCGet(\"level\")' * 10 + TLCGet(\"level\")\nInv == PrintT(<<x, y>>)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            Decline::Effects,
             Answer::passed((4, 4, 4)).printing(&[
                 "<<0, 0>>",
                 "<<1, 21>>",
@@ -409,11 +377,10 @@ fn compact_prints_each_invariant_check_once() {
             "Stop",
             "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == \\/ x = 0 /\\ x' \\in 1..8 /\\ y' = 0\n        \\/ x \\in 1..8 /\\ y = 0 /\\ x' = x /\\ y' \\in 1..20\n        \\/ x = 8 /\\ y = 0 /\\ PrintT(\"later\") /\\ UNCHANGED <<x, y>>\nInv == (x = 8 /\\ y = 20) => (PrintT(\"invariant stopping\") /\\ FALSE)\n====\n",
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
-            Decline::Effects,
             Answer::violated("Inv", (169, 169, 3), &stop).printing(&["\"invariant stopping\""]),
         ),
     ];
-    for (name, tla, cfg, why, want) in cases {
+    for (name, tla, cfg, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = run(&[
@@ -426,24 +393,23 @@ fn compact_prints_each_invariant_check_once() {
                 "--threads",
                 "4",
                 "--compact",
-                "16",
+                "64",
                 "--json",
             ]);
             let v = json(&out);
-            assert_declined_silently(&format!("{name} {backend}"), out.status.code(), &v, why);
+            assert_answer(&format!("{name} {backend}"), out.status.code(), &v, &want);
         }
         default_check(name, &tla, &cfg, &want);
     }
 }
 
-/// The spill tier runs a span of states again when their successors overflow its level
-/// table, and tells a new successor from a visited one only once the level is expanded, so
-/// it cannot print each line once and stop the prints where TLC stops. A forced compiled
-/// backend declines a model that prints a tuple before Init runs, whether the model passes
-/// (`Rerun`, where TLC 2026.11.28 prints 421 lines once each), fails (`LaterInv`) or prints
-/// under a SYMMETRY (`SymPrint`), and the default check prints as TLC does
+/// The spill tier runs a span of states again when their successors overflow its level table,
+/// and tells a new successor from a visited one only once the level is expanded. It must still
+/// print each line once and stop where TLC stops, whether the model passes (`Rerun`, where TLC
+/// 2026.11.28 prints 421 lines once each), fails (`LaterInv`) or prints under a SYMMETRY
+/// (`SymPrint`)
 #[test]
-fn the_spill_tier_refuses_a_model_that_prints() {
+fn the_spill_tier_prints_each_line_once() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let rerun: Vec<String> = std::iter::once((0, 0))
@@ -459,7 +425,6 @@ fn the_spill_tier_refuses_a_model_that_prints() {
             "---- MODULE Rerun ----\nEXTENDS Integers, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ PrintT(<<\"from\", x, y>>) /\\ x' = x + 1 /\\ \\E k \\in 1..20 : y' = y * 20 + k\n====\n".to_string(),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n".to_string(),
             Answer::passed((8421, 8421, 4)).printing(&rerun),
-            Decline::Effects,
         ),
         (
             "LaterInv",
@@ -467,17 +432,15 @@ fn the_spill_tier_refuses_a_model_that_prints() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n".to_string(),
             // the search prints the line once and each of the two recovery walks again
             Answer::violated("Inv", (3, 3, 3), &violated).printing(&[r#"<<"later", 0>>"#; 3]),
-            Decline::Effects,
         ),
         (
             "SymPrint",
             SYM_PRINT_TLA.to_string(),
             SYM_PRINT_CFG.to_string(),
             sym_print_tlc(),
-            Decline::Effects,
         ),
     ];
-    for (name, tla, cfg, want, why) in specs {
+    for (name, tla, cfg, want) in specs {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, &cfg);
         for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let _ = std::fs::remove_dir_all(&spill);
@@ -503,7 +466,7 @@ fn the_spill_tier_refuses_a_model_that_prints() {
                 "--json",
             ]);
             let v = json(&out);
-            assert_declined_silently(&format!("{name} {backend}"), out.status.code(), &v, why);
+            assert_answer(&format!("{name} {backend}"), out.status.code(), &v, &want);
         }
         default_check(name, &tla, &cfg, &want);
     }
@@ -519,9 +482,8 @@ fn sym_print_tlc() -> Answer<'static> {
 }
 
 /// `b` is a copy of the visited `a` under the SYMMETRY, so TLC 2026.11.28 never checks `Inv`
-/// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states). The
-/// default check must not stop the print at the copy, while a forced compiled backend
-/// declines the print under `--compact`
+/// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states). No
+/// search may stop the print at the copy
 #[test]
 fn a_symmetric_copy_stops_no_compact_print() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -541,15 +503,14 @@ fn a_symmetric_copy_stops_no_compact_print() {
             "--json",
         ]);
         let v = json(&out);
-        assert_declined_silently(backend, out.status.code(), &v, Decline::Effects);
+        assert_answer(backend, out.status.code(), &v, &sym_print_tlc());
     }
     default_check("SymPrint", &tla, &cfg, &sym_print_tlc());
 }
 
 /// `Budget`'s invariant prints each of up to 512 waiting successors and fails at `x = 130`,
-/// where TLC 2026.11.28 stops on four workers (exit 12) having printed `0` to `130`. The
-/// default check does the same, while a forced compiled backend under a memory budget too
-/// small for them declines before it prints
+/// where TLC 2026.11.28 stops on four workers (exit 12) having printed `0` to `130`. A compiled
+/// search does the same under a memory budget too small for them
 #[test]
 fn a_failing_waiting_state_stops_the_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -561,6 +522,8 @@ fn a_failing_waiting_state_stops_the_prints() {
     );
     let tlc: Vec<String> = (0..=130).map(|i| i.to_string()).collect();
     let tlc: Vec<&str> = tlc.iter().map(String::as_str).collect();
+    let trace = x_trace(&["0", "130"]);
+    let want = Answer::violated("Inv", (131, 131, 2), &trace).printing(&tlc);
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
@@ -578,9 +541,7 @@ fn a_failing_waiting_state_stops_the_prints() {
         ]);
         let v = json(&out);
         let at = format!("Budget {backend}");
-        assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
+        assert_answer(&at, out.status.code(), &v, &want);
     }
-    let trace = x_trace(&["0", "130"]);
-    let want = Answer::violated("Inv", (131, 131, 2), &trace).printing(&tlc);
     default_check("Budget", &budget_tla, &budget_cfg, &want);
 }

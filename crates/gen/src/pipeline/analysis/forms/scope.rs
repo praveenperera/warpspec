@@ -141,6 +141,17 @@ impl<'v> FormScope<'v> {
         Forms::new(input, self, None, Asked::EnumSets).settled(e, frames, DEPTH)
     }
 
+    /// Whether TLC lists every set in each member of the set `e` as an enumeration, however it
+    /// holds `e` itself
+    pub(crate) fn members_enumerated<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        Forms::new(input, self, None, Asked::EnumSets).settled_parts(e, frames, DEPTH)
+    }
+
     pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(
         self,
         input: &'a CompilerInput<'a>,

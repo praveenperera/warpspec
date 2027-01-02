@@ -4,9 +4,10 @@ use warpspec_abi::effect_gate::EffectCount;
 use warpspec_sema::hir::ExprId;
 use warpspec_tlc_value::draw::{DrawCall, DrawRecorder, Input, StartupDraw};
 
-use crate::error::R;
-use crate::eval::Machine;
+use crate::check::POSSIBLE_REGISTER;
+use crate::error::{Fault, R};
 use crate::eval::state::Stage;
+use crate::eval::{Effects, Machine};
 use crate::value::{self, Atom, Value};
 
 /// A TLC register: one `TLCSet` numbers, or one it names with a string starting `s:`
@@ -102,6 +103,20 @@ pub enum Draws {
 }
 
 impl<'p> Machine<'p> {
+    /// Refuses `op` on a register whose value in the row a rehearsal repeats no claim gives
+    pub(crate) fn rehearses(&self, r: &Register, op: &str) -> R<()> {
+        match r {
+            Register::Named(name)
+                if self.effects() == Effects::Rehearsed && name.as_str() != POSSIBLE_REGISTER =>
+            {
+                Err(Fault::unsupported(format!(
+                    "{op} of a named register in compiled witness verification"
+                )))
+            }
+            Register::Named(_) | Register::Index(_) => Ok(()),
+        }
+    }
+
     /// Reseeds `rng` deterministically from this run's base seed and `state`'s hash, so
     /// re-expanding the same state during trace recovery yields the exact same random draws
     pub(crate) fn seed_state_rng(&self, state: &[Value]) {

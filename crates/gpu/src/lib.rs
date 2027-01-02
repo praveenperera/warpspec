@@ -208,7 +208,7 @@ mod tests {
         meta.liveness = Some(Liveness::Unsupported("missing atoms".into()));
         assert_eq!(
             check_model_checks(&meta),
-            Err(ChecksRefusal::MissingLiveness("missing atoms".into()))
+            Err(ChecksRefusal::UnsupportedLiveness("missing atoms".into()))
         );
     }
 }

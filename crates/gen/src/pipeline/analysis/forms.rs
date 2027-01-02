@@ -310,6 +310,8 @@ enum Asked {
     /// Every set in it is a `SetEnumValue` (never an `IntervalValue` or lazy set), regardless of
     /// tuples or functions inside
     EnumSets,
+    /// [`Asked::EnumSets`] of each member of the value where it is a set, however TLC holds that set
+    EnumMembers,
     /// Every function in it converts to the empty record under `toRcd()` when empty (never an
     /// interval-domain function `[i \in a..b |-> ...]`)
     NonInterval,
@@ -330,6 +332,7 @@ pub(crate) struct VarForms<T = Holders> {
     listed: T,
     records: T,
     enum_sets: T,
+    enum_members: T,
     non_interval: T,
 }
 
@@ -348,6 +351,7 @@ impl<T> VarForms<T> {
             listed: f(Asked::Listed),
             records: f(Asked::Records),
             enum_sets: f(Asked::EnumSets),
+            enum_members: f(Asked::EnumMembers),
             non_interval: f(Asked::NonInterval),
         }
     }
@@ -366,6 +370,7 @@ impl<T> VarForms<T> {
             Asked::Listed => &self.listed,
             Asked::Records => &self.records,
             Asked::EnumSets => &self.enum_sets,
+            Asked::EnumMembers => &self.enum_members,
             Asked::NonInterval => &self.non_interval,
         }
     }
@@ -569,16 +574,17 @@ pub(crate) fn enumerates_distinct<'a, F: ShapeFrames<'a>>(
     Forms::new(input, vars, frozen, Asked::Computed).enumerates_distinct(e, effects, frames, DEPTH)
 }
 
-/// Structured set representation of `e` in `frames`, resolved by the single owner
+/// Structured set representation of `e` in `frames`, resolved by the single owner. TLC notes
+/// where a set it evaluates `fresh` was written, and wraps what a test of it raises
 pub(crate) fn inspect_set<'a, F: ShapeFrames<'a>>(
     input: &'a CompilerInput<'a>,
     vars: FormScope<'_>,
     effects: &EffectFacts,
     frozen: Option<&FrozenVars<'a>>,
-    e: &'a Expr,
-    frames: &F,
+    (e, frames): (&'a Expr, &F),
+    fresh: bool,
 ) -> SetForm<'a, F> {
-    Forms::new(input, vars, frozen, Asked::Computed).inspect(e, effects, frames, true, DEPTH)
+    Forms::new(input, vars, frozen, Asked::Computed).inspect(e, effects, frames, fresh, DEPTH)
 }
 
 struct Forms<'a, 'v> {

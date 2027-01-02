@@ -1,5 +1,6 @@
 //! Which definitions an evaluation can use, and whether the values kept for them can still change
 
+use warpspec_sema::builtin::{CompilerEffect, Uses};
 use warpspec_sema::evaluation::Startup;
 use warpspec_sema::hir::{
     self, BuiltinId, CallFacts, CallHost, Expr, ExprKind, LetDef, LetDefinitions, LocalSlot, OpDef,
@@ -111,6 +112,24 @@ pub(crate) fn observes_runtime(m: &Machine<'_>) -> bool {
         searched_exprs(m),
         |e| matches!(e.kind, ExprKind::Builtin(b, _) if b.impure()),
     )
+}
+
+/// Whether a search draws or uses the host, the run or the behavior. Unlike a print or a
+/// register, no compiled search proposes these to the check
+pub(crate) fn observes_host(m: &Machine<'_>) -> bool {
+    const PROPOSED: Uses = Uses::PRINTS
+        .with(Uses::READS_REGISTERS)
+        .with(Uses::WRITES_REGISTERS);
+    roots_reach(m.prog.hir.ops.defs(), searched_exprs(m), |e| {
+        matches!(e.kind, ExprKind::Builtin(b, _) if match b.facts().compiler() {
+            CompilerEffect::Draw => true,
+            CompilerEffect::Unknown => !b.facts().uses().without(PROPOSED).is_pure(),
+            CompilerEffect::Pure
+            | CompilerEffect::ReadRegister
+            | CompilerEffect::WriteRegister
+            | CompilerEffect::Print => false,
+        })
+    })
 }
 
 /// References visible from the environment outside an expression. A LET definition
@@ -246,15 +265,114 @@ impl<'p> ActiveCode<'p> {
 
     /// The checks, then the body of each definition that runs
     pub(crate) fn bodies(&self) -> impl Iterator<Item = &'p Expr> {
-        let ran = self
-            .ops
+        self.readers().map(|(_, body)| body)
+    }
+
+    /// [`Self::bodies`], each with what it is the body of
+    pub(crate) fn readers(&self) -> impl Iterator<Item = (Reader, &'p Expr)> {
+        let ran =
+            self.ops
+                .iter()
+                .zip(&self.activity)
+                .enumerate()
+                .filter_map(|(i, (op, activity))| match activity {
+                    Activity::Used | Activity::Root => {
+                        Some((Reader::Definition(OpId::from_index(i)), &op.body))
+                    }
+                    Activity::Unread => None,
+                });
+        self.checks
             .iter()
-            .zip(&self.activity)
-            .filter_map(|(op, activity)| match activity {
-                Activity::Used | Activity::Root => Some(&op.body),
-                Activity::Unread => None,
-            });
-        self.checks.iter().copied().chain(ran)
+            .map(|check| (Reader::Check, *check))
+            .chain(ran)
+    }
+}
+
+/// What reads a definition
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reader {
+    /// TLC itself, for a finalizer or a constant the cfg replaces ([`Activity::Root`])
+    Tlc,
+    /// Init, Next or a check the cfg names
+    Check,
+    Definition(OpId),
+}
+
+/// The constant definitions whose every use in a check tests a member or walks the members one by
+/// one, and which are a filter whose test alone has effects. TLC keeps the filter without
+/// testing anything, so each use runs the tests again, as evaluating the definition there does
+#[derive(Clone, Debug)]
+pub(crate) struct Retested(Vec<bool>);
+
+impl Retested {
+    /// Those among the definitions `reached` from `roots`, which are all a check evaluates
+    fn of<'p>(
+        prog: &'p Program,
+        reached: &Reached,
+        roots: impl IntoIterator<Item = &'p Expr>,
+    ) -> Self {
+        let ops = prog.hir.ops.defs();
+        let has_effects = |e| crate::load::diagnostic_has_effects(e, ops);
+        let mut found = Self(
+            (ops.iter().zip(&reached.0))
+                .map(|(op, reached)| {
+                    *reached
+                        && op.params.is_empty()
+                        && op.startup.keeps_value()
+                        && matches!(&unlabelled(&op.body).kind, ExprKind::SetFilter(b, test)
+                            if has_effects(test) && !has_effects(&b.set))
+                })
+                .collect(),
+        );
+        if found.0.contains(&true) {
+            let bodies = (ops.iter().zip(&reached.0)).filter_map(|(op, r)| r.then_some(&op.body));
+            for e in roots.into_iter().chain(bodies) {
+                found.drop_whole_uses(e);
+            }
+        }
+        found
+    }
+
+    /// Leaves out each definition `e` uses other than right of `\in`
+    fn drop_whole_uses(&mut self, e: &Expr) {
+        if let ExprKind::In(x, set) | ExprKind::NotIn(x, set) = &e.kind
+            && let ExprKind::Call(_, args) = &unlabelled(set).kind
+            && args.is_empty()
+        {
+            return self.drop_whole_uses(x);
+        }
+        if let Some(id) = callee(e) {
+            self.0[id.index()] = false;
+        }
+        e.each_child(&mut |child| self.drop_whole_uses(child));
+    }
+
+    pub(crate) fn holds(&self, op: usize) -> bool {
+        self.0[op]
+    }
+}
+
+fn unlabelled(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Label(x) => unlabelled(x),
+        _ => e,
+    }
+}
+
+/// What the search and the finalizers of a check can use
+pub(crate) struct CheckUses {
+    pub(crate) reached: Reached,
+    pub(crate) retested: Retested,
+}
+
+impl CheckUses {
+    /// None where the cfg names a finalizer that no definition computes
+    pub(crate) fn of(m: &Machine<'_>) -> Option<Self> {
+        let finalizers = crate::finalize::Finalizers::resolved_roots(m.prog)?;
+        let roots: Vec<_> = searched_exprs(m).chain(finalizers).collect();
+        let reached = Reached::from(m.prog, roots.iter().copied());
+        let retested = Retested::of(m.prog, &reached, roots);
+        Some(Self { reached, retested })
     }
 }
 
@@ -314,13 +432,6 @@ impl Reached {
     /// The definitions the search can use
     pub(crate) fn by_search(m: &Machine<'_>) -> Self {
         Self::from(m.prog, searched_exprs(m))
-    }
-
-    /// The definitions the search and the finalizers can use, none where the cfg names a
-    /// finalizer that no definition computes
-    pub(crate) fn by_check(m: &Machine<'_>) -> Option<Self> {
-        let finalizers = crate::finalize::Finalizers::resolved_roots(m.prog)?;
-        Some(Self::from(m.prog, searched_exprs(m).chain(finalizers)))
     }
 
     pub(crate) fn holds(&self, op: usize) -> bool {

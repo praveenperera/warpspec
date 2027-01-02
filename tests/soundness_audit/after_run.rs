@@ -11,10 +11,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Decline, assert_declined};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, json, run};
-use crate::startup_checks::assert_unsupported;
 use crate::support::{BACKENDS, arg, tlc, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, one
@@ -35,21 +33,6 @@ fn check(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option
     (out.status.code(), json(&out))
 }
 
-/// Asserts a compiled search asked for by name left a `_POSSIBLE` witness that raises or reads a
-/// register to the interpreter, before it searched: a typed refusal holding only what startup
-/// printed
-fn assert_witness_declined(at: &str, code: Option<i32>, v: &Value, prints: &[&str]) {
-    assert_unsupported(
-        code,
-        v,
-        "unsupported effect: an argument with effects, which TLC evaluates at each use",
-        prints,
-    );
-    for field in ["stopped_bfs", "compiled_bfs", "postcondition", "coverage"] {
-        assert!(v[field].is_null(), "{at} {field}: {v}");
-    }
-}
-
 /// Asserts TLC's error from a `_POSSIBLE` predicate on the first initial state (exit 75), with
 /// one state generated, none kept and no trace
 fn assert_witness_error_in_init(at: &str, code: Option<i32>, v: &Value, message: &str) {
@@ -57,8 +40,8 @@ fn assert_witness_error_in_init(at: &str, code: Option<i32>, v: &Value, message:
     assert_eq!(v["result"], "error", "{at}: {v}");
     assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
     assert_eq!(v["error"]["message"], message, "{at}: {v}");
-    assert_eq!(v["stopped_bfs"]["generated"], 1, "{at}: {v}");
-    assert_eq!(v["stopped_bfs"]["distinct"], 0, "{at}: {v}");
+    assert_eq!(crate::harness::closing(v)["generated"], 1, "{at}: {v}");
+    assert_eq!(crate::harness::closing(v)["distinct"], 0, "{at}: {v}");
     assert!(v["violation"].is_null(), "{at}: {v}");
     assert!(v["trace"].is_null(), "{at}: {v}");
 }
@@ -117,12 +100,8 @@ P == (1 \div 0) = 0
     );
     for b in EVERY_BACKEND {
         let (code, v) = crate::support::check(&spec, &cfg, b, &["--coverage".into()]);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &["\"startup\""]);
-        } else {
-            assert_witness_error_in_init(b, code, &v, "The second argument of \\div is 0.");
-            assert_eq!(v["prints"], serde_json::json!(["\"startup\""]), "{b}: {v}");
-        }
+        assert_witness_error_in_init(b, code, &v, "The second argument of \\div is 0.");
+        assert_eq!(v["prints"], serde_json::json!(["\"startup\""]), "{b}: {v}");
         for (name, tla, cfg) in [
             (
                 "BeforeProperty",
@@ -137,11 +116,7 @@ P == (1 \div 0) = 0
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b);
             let at = format!("{b} {name}");
-            if forced(b) {
-                assert_witness_declined(&at, code, &v, &[]);
-            } else {
-                assert_witness_error_in_init(&at, code, &v, &assert_message("WITNESS ERROR"));
-            }
+            assert_witness_error_in_init(&at, code, &v, &assert_message("WITNESS ERROR"));
         }
     }
 }
@@ -152,11 +127,7 @@ fn a_possible_failure_on_a_successor_is_not_hidden_by_a_later_error() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE Witness\n";
         let (code, v) = check(dir.path(), "BeforeNext", BEFORE_NEXT, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_on_x1(b, code, &v, "WITNESS ERROR");
-        }
+        assert_witness_error_on_x1(b, code, &v, "WITNESS ERROR");
     }
 }
 
@@ -168,7 +139,7 @@ fn assert_witness_error_on_x1(at: &str, code: Option<i32>, v: &Value, text: &str
     assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
     assert_eq!(v["error"]["message"], assert_message(text), "{at}: {v}");
     assert!(v["violation"].is_null(), "{at}: {v}");
-    let totals = &v["stopped_bfs"];
+    let totals = crate::harness::closing(v);
     assert_eq!(
         (&totals["generated"], &totals["distinct"]),
         (&2.into(), &1.into()),
@@ -236,19 +207,11 @@ fn a_possible_replay_tlc_may_stop_on_hides_the_violation() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Good\nINVARIANT Good\n_POSSIBLE W\n";
         let (code, v) = check(dir.path(), "HiddenWitness", HIDDEN_WITNESS, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_on_x1(b, code, &v, "WITNESS");
-        }
+        assert_witness_error_on_x1(b, code, &v, "WITNESS");
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
         let (code, v) = check(dir.path(), "EarlyInit", EARLY_INIT, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_in_init(b, code, &v, &assert_message("FIRST"));
-        }
+        assert_witness_error_in_init(b, code, &v, &assert_message("FIRST"));
     }
 }
 
@@ -314,17 +277,11 @@ Inv == x = {value}
 }
 
 /// TLC picks its fingerprint polynomial at random unless -fp gives one, so `warpspec check`,
-/// which takes no -fp, refuses to read it. A compiled search asked for by name declines it as
-/// it does TLC's registers
+/// which takes no -fp, refuses to read it
 #[test]
 fn a_random_fingerprint_is_refused() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("fingerprint", "\"0\"", b);
-        if forced(b) {
-            let declined = "unsupported effect: the named TLC register \"config\"";
-            assert_unsupported(code, &v, declined, &[]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert!(
             v.to_string()
@@ -339,16 +296,7 @@ fn a_random_fingerprint_is_refused() {
 fn every_search_reads_the_mode() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("mode", "\"bfs\"", b);
-        if forced(b) {
-            assert_declined(
-                b,
-                code,
-                &v,
-                Decline::Generation(r#"unsupported effect: the named TLC register "config""#),
-            );
-        } else {
-            Answer::new(0, (1, 2, 1)).assert(b, code, &v);
-        }
+        Answer::new(0, (1, 2, 1)).assert(b, code, &v);
     }
 }
 
@@ -381,11 +329,7 @@ fn an_initial_state_error_does_not_hide_the_possible_failure_before_it() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen\n";
         let (code, v) = check(dir.path(), "BeforeInitInv", BEFORE_INIT_INV, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_in_init(b, code, &v, &assert_message("possible-before-invariant"));
-        }
+        assert_witness_error_in_init(b, code, &v, &assert_message("possible-before-invariant"));
     }
 }
 
@@ -395,16 +339,12 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE Seen\n";
         let (code, v) = check(dir.path(), "Install", INSTALL, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["result"], "stopped", "{b}: {v}");
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(
-                "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"
+                "TLCGet(\"config\").install, a field of the run's settings warpspec does not report"
             ),
             "{b}: {v}"
         );
@@ -413,8 +353,7 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
 
 /// TLC (2026.11.28): `-workers 2 -simulate num=1` walks one behavior on each worker and
 /// reports 2 traces, so Init is x = 2 and fails Inv, exit 12; `warpspec check` walking 2
-/// behaviors on 2 threads is that run. A compiled walk asked for by name leaves a TLCGet to
-/// the interpreter
+/// behaviors on 2 threads is that run
 const SIM_WORKERS: &str = "---- MODULE SimWorkers ----
 EXTENDS TLC
 VARIABLE x
@@ -424,9 +363,9 @@ Inv == x = 1
 ====
 ";
 
-/// Why a compiled walk asked for by name leaves TLC's runtime and its `-seed` draws alone
+/// Why a compiled walk asked for by name leaves TLC's `-seed` draws alone
 const WALK_LEFT_TO_INTERPRETER: &str =
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    "this walk requires the interpreter for random or host values";
 
 #[test]
 fn a_simulation_reports_its_traces_times_the_workers() {
@@ -457,10 +396,6 @@ fn a_simulation_reports_its_traces_times_the_workers() {
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_unsupported(out.status.code(), &v, WALK_LEFT_TO_INTERPRETER, &[]);
-            continue;
-        }
         assert_eq!(out.status.code(), Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 2, "{b}: {v}");
@@ -794,8 +729,7 @@ fn constant_possible_refusal_preserves_startup_prints() {
 }
 
 /// TLC (2026.11.28): `-dfid` classifies a CONSTRAINT `Assert(FALSE, ...)` as an unexpected
-/// exception (exit 255) with trace `x = 0, 1` and 1 distinct state, not a Next exit 14. A
-/// compiled search asked for by name has no ordered step for it and gives no answer
+/// exception (exit 255) with trace `x = 0, 1` and 1 distinct state, not a Next exit 14
 #[test]
 fn dfid_constraint_fault_exits_255_and_names_constraint() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -812,24 +746,6 @@ fn dfid_constraint_fault_exits_255_and_names_constraint() {
     .unwrap();
     for b in EVERY_BACKEND {
         let (code, text) = crate::support::tlc(d, b, &["-dfid", "4", "DfidError"]);
-        if forced(b) {
-            assert_eq!(code, Some(1), "{b}: {text}");
-            assert!(
-                text.contains("incomplete depth-first action vector"),
-                "{b}: {text}"
-            );
-            for answer in ["TLC threw", "constraint fault", "State 1:", "states found"] {
-                assert!(!text.contains(answer), "{b} {answer}: {text}");
-            }
-            let (spec, conf) = (d.join("DfidError.tla"), d.join("DfidError.cfg"));
-            let (code, v) = crate::support::check(&spec, &conf, b, &["--dfid".into(), "4".into()]);
-            // the runner names itself
-            let runner = if b == "rustc" { "rustc" } else { "JIT" };
-            let stop = format!("the {runner} runner stopped: incomplete depth-first action vector");
-            assert_unsupported(code, &v, &stop, &[]);
-            assert_eq!(v["error"]["kind"], "runner", "{b}: {v}");
-            continue;
-        }
         assert_eq!(code, Some(255), "{b}: {text}");
         // the source range is the CONSTRAINT's
         for part in [

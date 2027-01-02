@@ -4,10 +4,12 @@ pub mod envelope;
 pub mod observe;
 
 mod checkpoint;
+mod effects;
 mod stop;
 mod summary;
 
 pub use checkpoint::*;
+pub use effects::*;
 pub use stop::*;
 pub use summary::*;
 

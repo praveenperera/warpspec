@@ -13,6 +13,7 @@ use super::rules::{
     OptionalBinary, Pattern, REACHABLE_CRATES, RETIRED_MODULES, RUSTC_TESTS, RustcTest,
     SINGLE_OWNERS, SLOT_FUNCTIONS, Scope, SingleOwner, TEST_GATE, TEST_HELPERS, TestHelper,
 };
+use super::scan::{Omit, production_tokens};
 use crate::util;
 
 /// The tests `path` may run `rustc` in, except for `missing`
@@ -324,8 +325,7 @@ impl Fixture {
         );
         f.write("src/report/draft.rs", "pub fn close_stop() {}\n");
         f.write("src/report/fallback.rs", "pub enum FallbackKind {}\n");
-        f.write("src/cache.rs", "mod lease;\nmod policy;\n");
-        f.write("src/cache/lease.rs", "pub struct ArtifactLease;\n");
+        f.write("src/cache.rs", "mod policy;\n");
         f.write("src/cache/policy.rs", "pub struct Limits;\n");
         f.write(
             "src/tier0.rs",
@@ -836,6 +836,36 @@ fn backend_build_decodes_fail_in_every_backend() {
             );
         }
     }
+}
+
+/// The rustc reference mounts the product's modules this way, and the rules read them there
+#[test]
+fn an_inline_module_reads_the_directory_its_path_names() {
+    let f = Fixture::clean();
+    let root = f.dir.path().canonicalize().unwrap();
+    f.write(
+        "crates/mount/src/main.rs",
+        "#[path = \"../../../src\"]\nmod product { mod mounted; }\nmod own { mod inner; }\n",
+    );
+    f.write("src/mounted.rs", "fn shared() {}");
+    f.write("crates/mount/src/own/inner.rs", "fn inner() {}");
+    let mut found = Found::default();
+    let src = root.join("crates/mount/src");
+    let read = production_tokens(&root, &src, Omit::TestsAndProofs, &mut found);
+    for file in ["src/mounted.rs", "crates/mount/src/own/inner.rs"] {
+        assert!(
+            read.contains_key(Path::new(file)),
+            "{file}: {:?}",
+            read.keys()
+        );
+    }
+
+    // nothing but the reference itself may use it
+    let mut deps = clean_deps();
+    deps.add_edge("warpspec-reference", "warpspec-gen", DepKind::Normal);
+    assert!(f.check(&deps).is_clean());
+    deps.add_edge("warpspec", "warpspec-reference", DepKind::Normal);
+    assert_eq!(f.check(&deps).kinds(), only(RuleKind::UnlistedDependency));
 }
 
 #[test]
@@ -1482,19 +1512,12 @@ fn a_rustc_exception_covers_its_test_alone_and_goes_with_it() {
 }
 
 #[test]
-fn a_unit_test_builds_a_runner_only_through_the_gate() {
+fn a_unit_test_builds_no_runner() {
     let build = "rustc::prepare(&p, &r).unwrap().build(dir)";
-    let arms = format!("match engine {{ Engine::Jit => jit(), Engine::Rustc => {build} }}");
-    let gate = r#"active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| row.0)"#;
     for (shape, text, clean) in [
         (
-            "a gated row",
-            format!("fn t() {{ for (_, engine) in {gate} {{ {arms}; }} }}"),
-            true,
-        ),
-        (
             "a product owner",
-            format!("use warpspec_abi::wire::claim::Stop as ClaimStop; fn prepare() {{ {build} }}"),
+            format!("use warpspec_abi::wire::claim::Stop as ClaimStop; fn of() {{ {build} }}"),
             true,
         ),
         (
@@ -1515,29 +1538,7 @@ fn a_unit_test_builds_a_runner_only_through_the_gate() {
                 .to_owned(),
             false,
         ),
-        (
-            "an ungated row",
-            format!("fn t() {{ for engine in [Engine::Jit, Engine::Rustc] {{ {arms}; }} }}"),
-            false,
-        ),
         ("a lone build", format!("fn t() {{ {build}; }}"), false),
-        (
-            "a build beside the gated arm",
-            format!("fn t() {{ for (_, engine) in {gate} {{ {arms}; }} {build}; }}"),
-            false,
-        ),
-        (
-            "a second engine past the gate",
-            format!(
-                "fn t() {{ for (_, engine) in {gate} {{ {arms}; }} let engine = Engine::Rustc; {arms}; }}"
-            ),
-            false,
-        ),
-        (
-            "an arm for an engine from elsewhere",
-            format!("fn t(engine: Engine) {{ {arms}; }}"),
-            false,
-        ),
         (
             "an import",
             "use crate::runner::rustc::{prepare, Runner};".to_owned(),
@@ -1556,7 +1557,7 @@ fn a_unit_test_builds_a_runner_only_through_the_gate() {
     ] {
         let f = Fixture::clean();
         let (path, text) = if shape == "a product owner" {
-            ("src/dispatch.rs", text)
+            ("crates/reference/src/engine.rs", text)
         } else {
             (
                 "src/dispatch/tests.rs",

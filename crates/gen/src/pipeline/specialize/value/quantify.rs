@@ -8,6 +8,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::env::Env;
 use super::super::sets::TupleWidth;
 use super::super::{R, Spec, St, members, sorts, static_bool, unsupported};
+use super::Demand;
 use super::build::{all_static, static_domain, static_domains};
 use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, Sort, Stmt,
@@ -28,7 +29,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -103,7 +104,7 @@ impl<'a> Spec<'a> {
         (binds, domains): (&'a [Bind], Vec<Domain>),
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (plan, members) = self.plan(domains);
@@ -125,7 +126,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -136,7 +137,7 @@ impl<'a> Spec<'a> {
         // CHOOSE requests normalized enumeration. Unlike direct assignment it
         // forces a lazy product (or its filtered output) before the first test.
         let domain = if let ExprKind::SetFilter(bind, pred) = &b.set.kind
-            && !self.facts.effects.at(b.set.id()).any()
+            && !self.effects_of(&b.set, env).any()
             && let Some(rows) = self.product_filter(bind, pred, env, st)?
         {
             self.check_listed(rows.len() as u64, id)?;
@@ -144,7 +145,7 @@ impl<'a> Spec<'a> {
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
             self.func_set(d, r, Some(b.set.id()), env, st, true)?
         } else {
-            self.value(&b.set, env, st)?
+            self.value_by(&b.set, env, st, Demand::Listed)?
         };
         let sets = [self.enumerable(domain, id)?];
         let Some(statics) = all_static(&sets) else {
@@ -214,13 +215,16 @@ impl<'a> Spec<'a> {
     /// neither fail nor perform an effect, when when TLC tests it cannot matter
     pub(super) fn filter_value(
         &mut self,
-        b: &'a Bind,
-        p: &'a Expr,
+        (b, p): (&'a Bind, &'a Expr),
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
+        d: Demand,
     ) -> R<CoreVal> {
         let computed = self.form(st, &b.set, env).reduces() == Some(true);
+        if !computed && d != Demand::Listed {
+            self.read_later(p, 1, env)?;
+        }
         self.order_free(computed, Some(e.id()), |s| s.filter(b, p, env, st, e))
     }
 }

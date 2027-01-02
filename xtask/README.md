@@ -8,15 +8,15 @@ replaced an environment variable of the old scripts still reads that variable.
 | --- | --- |
 | `scripts/gen_models.sh` | `cargo xtask gen models --check` verifies the built-in model snapshots |
 | `scripts/gen_sweep.py` | `cargo xtask gen sweep` |
-| `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--jobs`, ...) |
+| `scripts/sweep_check.py` | `cargo xtask verify sweep-check` (`SWEEP_*` variables or `--cfgs`, `--cpu-backend`, `--jobs`, ...) |
 | `scripts/trace_check.py` | `cargo xtask verify traces` (`TRACE_CFGS`, `TRACE_TSV`) |
 | `scripts/tlc.sh` | `cargo xtask tlc run` |
 | `scripts/tlc_bench.sh` | `cargo xtask tlc bench` |
 | `scripts/tlc_examples_oracle.py` | `cargo xtask tlc examples-oracle` |
 | `scripts/tlc_oracle_missing.sh` | `cargo xtask tlc oracle-missing` |
-| `scripts/cpu_bench.sh` | `cargo xtask bench cpu` (engine microbenchmark) |
+| `scripts/cpu_bench.sh` | Removed: `cargo xtask bench cli --case ewd998` times the real CLI |
 | `scripts/gen_cpu_suite.sh` | Removed: `cargo xtask bench cli` times the real CLI |
-| `scripts/lm_cpu_suite.sh` | `cargo xtask bench lm-cpu-suite` (engine microbenchmark) |
+| `scripts/lm_cpu_suite.sh` | Removed: `cargo xtask bench cli --case lamport-mutex` times the real CLI |
 | `scripts/size_cpu_arm.sh` | Removed: `cargo xtask bench cli --case compact` covers the compact set |
 | `scripts/scan_features.py` | `cargo xtask scan-features examples` |
 
@@ -204,9 +204,10 @@ to evaluate; it needs `java` and the jar.
 ## TLC's own test models
 
 Use `--backend auto-cold` (the default) to check without a warm cache, or select
-`jit`, `interp` or `rustc`. The suite checks which engine ran. A match also requires
-the same named violation, trace values and ordered prints. TLC writes prints to
-a separate file so they cannot be confused with diagnostic messages.
+`jit`, `interp` or `rustc`, which runs the `warpspec-reference` beside `--warpspec`. The
+suite checks which engine ran. A match also requires the same named violation, trace
+values and ordered prints. TLC writes prints to a separate file so they cannot be confused
+with diagnostic messages.
 
 `cargo xtask verify tlc-suite` runs every model of tlaplus/tlaplus's
 `tlatools/org.lamport.tlatools/test-model` (the specs TLC's own JUnit tests check), at the
@@ -295,7 +296,8 @@ what each mismatch and TLC bug is.
 with TLC (`-workers 1 -seed 0 -fp 0`) and with `warpspec check --cpu --tlc-ints --json`, side
 by side, and writes `summary.json`, `report.md` and `models.tsv` under `--out-dir`
 (`results/conformance`). Use `--backend auto-cold` (the default) for a check without a
-compiled cache, or `--backend jit`, `interp` or `rustc` to force an engine.
+compiled cache, or `--backend jit`, `interp` or `rustc` to force an engine; `rustc` runs the
+`warpspec-reference` beside `--warpspec`.
 `--backend auto-warm` builds first and requires a reported compiled cache hit.
 Reports show the request, the selected CPU engine and the cache result.
 
@@ -354,7 +356,7 @@ CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversaria
 `simulation-order`, `set-quantifier`, `bitwise`, `bag-queries`, `query-overflow`, `init-order`, `pruned-action`,
 `filter-fault`, and `community` for sequence folds and nested SVG traces using
 `CommunityModules-deps.jar`). The checks compare the interpreter, cold
-default, Cranelift and rustc searches, continuation, DFID and seeded walks with pinned TLC.
+default, Cranelift and rustc reference searches, continuation, DFID and seeded walks with pinned TLC.
 The thread checks (`threads*`) and storage checks (`compact`, `spill`) also compare directly
 against pinned TLC. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`

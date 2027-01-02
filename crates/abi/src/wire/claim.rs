@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -1144,6 +1144,11 @@ pub struct WalkRequest {
     pub selected_walk: Option<u64>,
     /// Top-level TLC actions so compiled and interpreter walks share the action draw
     pub actions: u32,
+    /// Whether to stop where the behavior depends on a draw of TLC's own, which a run given
+    /// TLC's `-seed` cannot reproduce
+    pub refuse_draws: bool,
+    /// Whether the exit carries every behavior that completed
+    pub keep_behaviors: bool,
 }
 /// One unverified runner result
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1471,8 +1476,40 @@ pub enum Visit {
     Iteration {
         limit: NonZeroU64,
         depth: NonZeroU64,
-        unchecked: u64,
+        unchecked: Unchecked,
     },
+}
+
+/// The successors TLC generated of the action a check failed in, after the one it failed on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case"
+)]
+pub enum Unchecked {
+    Exactly(u64),
+    /// The walk left the action at a check that raised, so the replay counts the rest
+    AtLeast(u64),
+}
+
+impl Unchecked {
+    /// The ones the search generated
+    pub fn known(self) -> u64 {
+        match self {
+            Self::Exactly(n) | Self::AtLeast(n) => n,
+        }
+    }
+
+    /// How many more than [`Self::known`] the `counted` ones are, none where that contradicts
+    /// the search
+    pub fn missed(self, counted: u64) -> Option<u64> {
+        match self {
+            Self::Exactly(n) => (counted == n).then_some(0),
+            Self::AtLeast(n) => counted.checked_sub(n),
+        }
+    }
 }
 /// A single copy of a build
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1605,7 +1642,8 @@ pub enum ExpansionFault {
     /// Incomplete emission after the complete prefix
     SuccessorUnassigned {
         occurrence: Occurrence,
-        state: PartialState,
+        /// The state as built, from a search that keeps one. The replay builds it again
+        state: Option<PartialState>,
     },
     /// A constraint raised on the state this occurrence generated, which TLC counts and no
     /// emission lists: the build that failed kept its site in place of the state
@@ -1870,6 +1908,16 @@ impl ExitClaim {
     /// Claimed history for model replay
     pub fn outcome(&self) -> &SearchExit {
         &self.0.outcome
+    }
+    /// Whether the search stopped because a store it was given took no more states
+    pub fn ran_out(&self) -> bool {
+        matches!(
+            self.outcome(),
+            SearchExit::Stopped(EngineStop {
+                reason: Stop::Capacity { .. },
+                ..
+            })
+        )
     }
     /// Bound model and execution options
     pub fn request(&self) -> &Request {

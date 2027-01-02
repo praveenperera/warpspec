@@ -268,6 +268,8 @@ pub enum ArenaOp {
     Single,
     /// `f @@ g`
     Merge,
+    /// `ToString(x)`
+    Text,
 }
 
 impl ArenaOp {
@@ -286,7 +288,8 @@ impl ArenaOp {
             | Self::Domain
             | Self::ModuleDomain
             | Self::Head
-            | Self::Tail => (&[ANY], ANY),
+            | Self::Tail
+            | Self::Text => (&[ANY], ANY),
             Self::Combine(_)
             | Self::Append
             | Self::Concat
@@ -327,7 +330,8 @@ impl ArenaOp {
             | Self::Concat
             | Self::SubSeq
             | Self::Single
-            | Self::Merge => FaultCause::ModuleError,
+            | Self::Merge
+            | Self::Text => FaultCause::ModuleError,
         }
     }
 }

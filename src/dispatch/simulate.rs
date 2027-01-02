@@ -1,9 +1,10 @@
 //! Bind each walk to one startup and publish only the verified result
+use super::effects::searched;
 use super::policy::{FallbackDecision, Policy};
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
-    CPU_REQUEST, CheckEffects, CpuOnly, Engine, ExecModel, Fallback, FallbackKind, MayInterpret,
-    Path, Route, Run, Source, TraceWalks, TrapStage, eligibility, report,
+    CPU_REQUEST, CheckEffects, CpuOnly, ExecModel, Fallback, FallbackKind, MayInterpret, Path,
+    Prepared, Route, Run, Source, TraceWalks, TrapStage, cpu_plan, eligibility, report,
 };
 use crate::cache::{WarmJit, WarmLookup};
 use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::CompileOptions;
-use warpspec_host::{Registers, SeenStates};
+use warpspec_host::{Registers, SeenStates, WalkFound, WalkHandoff};
 use warpspec_interp::{
     self as interp, LiveEffects, Options, ReadyRun, RunConfig, SimOptions, StartupOutcome, Stop,
     WalkKind, WalkPlan,
@@ -125,7 +126,6 @@ fn execute(
         output.start(Path::Interpreter);
         return ready.walk().map(report::Completion::finished);
     };
-    let engine = policy.engine();
     let retry =
         |ready: ReadyRun<'_, LiveEffects>, fallback: Fallback, output: &mut report::Output| {
             output.record_fallback(fallback.kind);
@@ -142,18 +142,15 @@ fn execute(
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
         retry(ready, Fallback::runner(why), output)
     };
-    if ready.writes_behavior_files() {
+    if ready.transcript_needs_interpreter() {
         return retry(
             ready,
             Fallback::new(
-                FallbackKind::Routed(Route::BehaviorFiles),
-                "compiled walks do not emit behavior trace files".into(),
+                FallbackKind::Routed(Route::TlcRuntime),
+                "this walk requires the interpreter for random or host values".into(),
             ),
             output,
         );
-    }
-    if ready.needs_tlc_runtime() {
-        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for TLC runtime operations, properties or seeded draws".into()), output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
@@ -168,10 +165,13 @@ fn execute(
             return retry(ready, Fallback::startup(&e), output);
         }
     };
-    let compilation = engine.compilation(opts);
-    let cache_key = engine.input_key(cache, &ready, &input, opts);
-    let image_key = engine.image(cache_key.as_ref());
-    let source = match engine.warm(cache_key.as_ref(), &input, opts) {
+    let compilation = cpu_plan(opts);
+    let cache_key = crate::engine::input_key(cache, &ready, &input, opts);
+    let image_key = cache_key.as_ref().map(|key| key.key().clone());
+    let source = match cache_key
+        .as_ref()
+        .map_or(WarmLookup::Miss, |key| key.warm_jit(&input, opts))
+    {
         // multi-action walks run `TraceWalk::Ordered`; upgrade a BFS-only cache entry once so
         // subsequent warm simulations load precompiled trace walks directly
         WarmLookup::Hit(warm)
@@ -202,15 +202,11 @@ fn execute(
             Source::Generated(Box::new(package))
         }
     };
-    let Walkable {
-        init_generated,
-        supported,
-    } = Walkable::of(&source)?;
+    let Walkable { init, supported } = Walkable::of(&source)?;
     if !supported {
         return decline(
             ready,
-            "compiled walks require safety checks and a complete initial vector without VIEW"
-                .into(),
+            "compiled walks check no state under VIEW".into(),
             output,
         );
     }
@@ -228,7 +224,7 @@ fn execute(
             } = *warm;
             let ran =
                 super::prepare_cached_jit(&model, artifact, code, &request, &snap, compilation)
-                    .and_then(|prepared| super::run(prepared, &storage, cache, None, output));
+                    .and_then(|prepared| prepared.run(&storage, cache, None, output));
             (ExecModel::Cached(Box::new(model)), ran)
         }
         Source::Generated(package) => {
@@ -239,23 +235,12 @@ fn execute(
                 }
                 Some(_) | None => TraceWalks::OnDemand,
             };
-            let warm = match engine {
-                Engine::Jit => keyed.as_ref().and_then(|keyed| match traces {
-                    TraceWalks::InImage => keyed.cached_with_traced(),
-                    TraceWalks::OnDemand => keyed.cached(),
-                }),
-                Engine::Rustc => None,
-            };
-            let ran = super::prepare(
-                engine,
-                &package,
-                &request,
-                warm,
-                keyed.as_ref(),
-                traces,
-                output,
-            )
-            .and_then(|prepared| super::run(prepared, &storage, cache, keyed.as_ref(), output));
+            let warm = keyed.as_ref().and_then(|keyed| match traces {
+                TraceWalks::InImage => keyed.cached_with_traced(),
+                TraceWalks::OnDemand => keyed.cached(),
+            });
+            let ran = Prepared::of(&package, &request, warm, keyed.as_ref(), traces, output)
+                .and_then(|prepared| prepared.run(&storage, cache, keyed.as_ref(), output));
             drop(keyed);
             (ExecModel::Compiled(package), ran)
         }
@@ -264,79 +249,74 @@ fn execute(
         Ok(ran) => ran.exit,
         Err(Run::Declined(why)) => return decline(ready, why, output),
         Err(Run::Failed(why)) => return Err(Stop::Fault(why)),
-        Err(Run::NoCargo) => return Ok(report::Completion::NoCargo),
     };
-    if let Some(fault) = exit.walk_fault() {
-        let names = match &exec_model {
-            ExecModel::Compiled(p) => {
-                &p.lir()
-                    .ok_or_else(|| Stop::Fault("missing walk module".into()))?
-                    .meta
-                    .invariant_names
-            }
-            ExecModel::Cached(c) => &c.meta.invariant_names,
-        };
-        let which = &fault.which;
-        if fault.generated <= init_generated
-            || names.get(which.index as usize).map(String::as_str) != Some(which.name.as_str())
-        {
+    let behaviors = exit.take_behaviors();
+    let arena = exit.take_arena();
+    if let Some(handoff) = exit.walk_handoff() {
+        if handoff.before.initial != init.generated {
             return Err(Stop::Fault(
-                "walk fault does not match the compiled model".into(),
+                "walk handoff does not match the compiled model".into(),
             ));
         }
-        let finished = ready.walk()?;
-        if !matches!(&finished.report.verdict, interp::Verdict::InvariantError {
-            invariant, at: interp::InvariantErrorAt::Successor(_), ..
-        } if invariant == which.name.as_str())
-            || !finished.simulation.as_ref().is_some_and(|simulation| {
-                let replay = &simulation.stats;
-                replay.initial == Some((init_generated, init_generated))
-                    && replay.states_generated == fault.generated
-                    && replay.failing_trace == Some(fault.behavior)
-            })
-        {
+        if !behaviors.is_empty() {
+            exec_model
+                .install_arena(arena.as_deref())
+                .map_err(Stop::Fault)?;
+        }
+        let resume = interp::Resume {
+            behavior: handoff.behavior,
+            before: handoff.before,
+        };
+        let finished = ready.resume_walk(&bound, &exec_model, resume, &behaviors)?;
+        if !confirmed(handoff, &finished) {
             return Err(Stop::Fault(
-                "walk invariant error disagrees with replay".into(),
+                "compiled walk disagrees with the interpreter's".into(),
             ));
         }
         return Ok(report::Completion::finished(finished));
     }
     if !matches!(exit.claim().outcome(), SearchExit::Stopped(_)) {
         exec_model
-            .install_arena(exit.take_arena().as_deref())
+            .install_arena(arena.as_deref())
             .map_err(Stop::Fault)?;
     }
-    let (claim, regs, seen) = exit.into_parts();
+    let (claim, registers, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(engine, &stop.reason, output)?;
+        let reason = super::claim_decline(&stop.reason, exec_model.places(), output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
-    if !matches!(
-        (regs, seen),
-        (Registers::Unchanged {}, SeenStates::NotTracked {})
-    ) {
+    if !matches!(seen, SeenStates::NotTracked {}) {
         return Err(Stop::Fault(
             "unexpected compiled walk lookup evidence".into(),
         ));
     }
+    let done = match registers {
+        Registers::Unchanged {} => None,
+        made @ (Registers::Recorded(_) | Registers::Unavailable {}) => {
+            match searched(&ready, &input, made)? {
+                Ok(done) => Some(done),
+                Err(why) => return retry(ready, why, output),
+            }
+        }
+    };
     if let SearchExit::Simulate(exit) = claim.outcome()
         && let WalkEnd::Init(WalkInit::Check {
             failure:
                 InitialCheck::Invariant {
+                    which,
                     predicate: Predicate::EncodingOverflow { reason },
                     ..
                 },
             ..
         }) = &exit.end
     {
-        let why = "initial invariant outside the compiled encoding".into();
+        let stage = Some(TrapStage::Invariant);
+        let trap = reason.map(|trap| exec_model.places().trap(trap, stage));
+        let why = report::invariant_overflow(which.name.as_str(), trap.as_ref());
         return retry(
             ready,
-            Fallback::new(
-                FallbackKind::encoding(*reason, Some(TrapStage::Invariant)),
-                why,
-            ),
+            Fallback::new(FallbackKind::encoding(*reason, stage), why),
             output,
         );
     }
@@ -352,7 +332,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, init, claim, done, &behaviors)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -363,33 +343,82 @@ fn execute(
     Ok(report::Completion::searched(finished, evidence))
 }
 
+/// Whether the interpreter ends the handed-over behavior with what compiled code found there
+fn confirmed(handoff: &WalkHandoff, finished: &interp::FinalReport) -> bool {
+    use interp::{InvariantErrorAt, PropertyKind, Verdict};
+    let verdict = &finished.report.verdict;
+    let same = match &handoff.found {
+        WalkFound::Undecided => return true,
+        WalkFound::InitialProperty(which) => matches!(
+            verdict,
+            Verdict::PropertyViolated { kind: PropertyKind::Initial, property } if property == which.name.as_str()
+        ),
+        WalkFound::InvariantRaised { which, generated } => {
+            finished
+                .simulation
+                .as_ref()
+                .is_some_and(|s| s.stats.states_generated == *generated)
+                && matches!(
+                    verdict,
+                    Verdict::InvariantError { invariant, at: InvariantErrorAt::Successor(_), .. }
+                        if invariant == which.name.as_str()
+                )
+        }
+        WalkFound::ActionProperty(which) => matches!(
+            verdict,
+            Verdict::PropertyViolated { kind: PropertyKind::Action | PropertyKind::SafetyTemporal, property }
+                if property == which.name.as_str()
+        ),
+        WalkFound::TemporalProperty(which) => matches!(
+            verdict,
+            Verdict::LivenessViolated { properties, .. }
+                if properties.names().any(|name| name == which.name.as_str())
+        ),
+    };
+    let ended = finished
+        .simulation
+        .as_ref()
+        .and_then(|s| s.stats.failing_trace);
+    let at = match &handoff.found {
+        // TLC reads these before its first behavior, whichever one is replayed
+        WalkFound::InitialProperty(_) => 0,
+        WalkFound::Undecided
+        | WalkFound::InvariantRaised { .. }
+        | WalkFound::ActionProperty(_)
+        | WalkFound::TemporalProperty(_) => handoff.behavior,
+    };
+    same && ended == Some(at)
+}
+
 /// What a model lets compiled walks do, read the same way from either origin
 struct Walkable {
-    init_generated: u64,
-    /// Whether the walks need no more than safety checks and Init's complete vector
+    init: interp::InitCount,
+    /// Whether the walks can check the model's every property
     supported: bool,
 }
 
 impl Walkable {
     fn of(source: &Source) -> Result<Self, Stop> {
-        Ok(match source {
+        let (meta, unsupported) = match source {
             Source::Generated(package) => {
                 let lir = package
                     .lir()
                     .ok_or_else(|| Stop::Fault("probe in simulation".into()))?;
-                Self {
-                    init_generated: lir.meta.init_generated,
-                    supported: !package.checks_liveness()
-                        && matches!(lir.live, warpspec_lir::ir::Liveness::Off)
-                        && lir.meta.walkable_init(),
-                }
+                let unsupported = matches!(lir.live, warpspec_lir::ir::Liveness::Unsupported(_));
+                (&lir.meta, unsupported)
             }
-            Source::Cached(warm) => Self {
-                init_generated: warm.model.meta.init_generated,
-                supported: !warm.model.checks_liveness
-                    && warm.model.meta.liveness.is_none()
-                    && warm.artifact.model.meta().walkable_init(),
+            Source::Cached(warm) => {
+                let unsupported = warm.model.checks_liveness && warm.model.meta.liveness.is_none();
+                (warm.artifact.model.meta(), unsupported)
+            }
+        };
+        let (generated, distinct) = meta.init_counts();
+        Ok(Self {
+            init: interp::InitCount {
+                generated,
+                distinct,
             },
+            supported: !meta.view && !unsupported,
         })
     }
 }

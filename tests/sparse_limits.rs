@@ -135,39 +135,6 @@ fn pruned_trace_holds_all_members_independently_of_the_kept_limit() {
 /// `Keep` no longer proves a capacity, so `--set-cap` gives the room. TLC: Small is violated
 /// after 5 distinct states of 6 generated, at depth 5
 #[test]
-<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
-fn explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer() {
-    for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
-        let v = check(
-            GROW,
-            "CONSTRAINT Keep INVARIANT Small",
-            backend,
-            &["--set-cap", "1", "--no-auto-widen"],
-            1,
-        );
-        assert_eq!(v["result"], "stopped", "{v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow");
-        assert_eq!(v["error"]["cause"]["kind"], "set_cap");
-        assert_eq!(v["error"]["cause"]["at"], "s");
-        for field in ["stats", "trace", "violation"] {
-            assert!(v[field].is_null(), "{v}");
-||||||| 7e32ce302
-fn explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer() {
-    for backend in ["jit", "rustc", "auto"] {
-        let v = check(
-            GROW,
-            "CONSTRAINT Keep INVARIANT Small",
-            backend,
-            &["--set-cap", "1", "--no-auto-widen"],
-            1,
-        );
-        assert_eq!(v["result"], "stopped", "{v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow");
-        assert_eq!(v["error"]["cause"]["kind"], "set_cap");
-        assert_eq!(v["error"]["cause"]["at"], "s");
-        for field in ["stats", "trace", "violation"] {
-            assert!(v[field].is_null(), "{v}");
-=======
 fn a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer() {
     let open = GROW
         .replace("Keep == Cardinality(s) < 3", r"Keep == 5 \notin s")
@@ -175,10 +142,12 @@ fn a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer() {
     let cfg = "CONSTRAINT Keep INVARIANT Small";
     for lock in [&[][..], &["--no-auto-widen"]] {
         let flags = |cap| [&["--set-cap", cap][..], lock].concat();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let v = check(&open, cfg, backend, &flags("1"), 1);
             assert_eq!(v["result"], "stopped", "{v}");
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+            assert_eq!(v["error"]["cause"]["kind"], "set_cap", "{v}");
+            assert_eq!(v["error"]["cause"]["at"], "s", "{v}");
             for field in ["stats", "trace", "violation"] {
                 assert!(v[field].is_null(), "{v}");
             }
@@ -192,7 +161,6 @@ fn a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer() {
                 Some(6),
                 "{backend}: {v}"
             );
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
         }
     }
 }

@@ -1,13 +1,14 @@
 //! What a compiled simulation claims, and its verification: the claimed behavior is walked
 //! again, every state and position compared, before its verdict stands
 
+use std::collections::HashMap;
 use std::time::Instant;
 
-use super::walk::{start_behaviors, walk};
+use super::walk::{Begin, start_behaviors, walk};
 use super::{SimOptions, SimStats, WalkPlan, WalkResult, Walked, mean, rate};
-use crate::check::{Pruner, Stop, Verdict, mismatch, replay_matches};
+use crate::check::{ClaimedRows, Pruner, SearchedEffects, Stop, Verdict, mismatch, replay_matches};
 use crate::error::R;
-use crate::eval::{Machine, Stage};
+use crate::eval::{Machine, Register, Stage};
 use crate::startup::Started;
 use crate::value::Value;
 use warpspec_abi::search_counts::WalkStats;
@@ -56,15 +57,31 @@ pub(super) enum Claimed {
 }
 
 pub(super) struct Witness {
-    pub(super) initial_count: u64,
+    /// Initial states Init generated, and how many of them the CONSTRAINT keeps
+    pub(super) generated: u64,
+    pub(super) kept: u64,
     pub(super) ordinal: u64,
     pub(super) initial: Vec<Value>,
+    /// Whether the claim says what the behavior started from
+    pub(super) start_known: bool,
+    /// The registers as the behavior started, none where startup left them so
+    pub(super) registers: Option<HashMap<Register, Value>>,
     pub(super) steps: Vec<Transition>,
     pub(super) successors: Vec<Transition>,
     pub(super) end: Claimed,
 }
 
 impl Witness {
+    /// Whether drawing the kept state `draw` can give the claimed one, whose place counts the
+    /// pruned states before it
+    pub(super) fn draws(&self, draw: u64) -> bool {
+        let pruned = self.generated.checked_sub(self.kept);
+        let before = self.ordinal.checked_sub(draw);
+        before
+            .zip(pruned)
+            .is_some_and(|(before, pruned)| before <= pruned)
+    }
+
     /// Successors the failing step generated, counting one a constraint raised on
     pub(super) fn generated(&self) -> u64 {
         self.successors.len() as u64 + u64::from(matches!(self.end, Claimed::Constraint(..)))
@@ -93,12 +110,17 @@ impl Witness {
 /// Admitted counts and, only on failure, the behavior to replay
 pub(crate) struct Evidence {
     stats: WalkStats,
+    /// Initial states the CONSTRAINT keeps, which a behavior draws from
+    kept: u64,
     witness: Option<Witness>,
+    done: SearchedEffects,
 }
 
 impl Evidence {
     pub(crate) fn decode(
         exit: &claim::SimulationExit,
+        mut done: SearchedEffects,
+        kept: u64,
         mut decode: impl FnMut(&[u64]) -> Result<Vec<Value>, Stop>,
     ) -> Result<Self, Stop> {
         use claim::{ExpansionFault, InitialCheck, Predicate, SuccessorCheck, WalkEnd, WalkInit};
@@ -107,7 +129,9 @@ impl Evidence {
             WalkEnd::Completed => {
                 return Ok(Self {
                     stats,
+                    kept,
                     witness: None,
+                    done,
                 });
             }
             WalkEnd::Init(WalkInit::Check {
@@ -150,6 +174,12 @@ impl Evidence {
             }
             _ => return Err(invalid()),
         };
+        let start_known = !matches!(done.rows, ClaimedRows::Unsaid);
+        let registers = match (std::mem::take(&mut done.rows), &end) {
+            (ClaimedRows::Each(_), Claimed::Init(_)) => return Err(invalid()),
+            (ClaimedRows::Each(mut rows), _) => rows.pop().map(|row| row.registers),
+            (ClaimedRows::Unsaid | ClaimedRows::Alike, _) => None,
+        };
         let state = decode(&initial.state)?;
         let mut transition = |step: &claim::Step| {
             Ok(Transition {
@@ -159,10 +189,14 @@ impl Evidence {
         };
         Ok(Self {
             stats,
+            kept,
             witness: Some(Witness {
-                initial_count: stats.initial,
+                generated: stats.initial,
+                kept,
                 ordinal: initial.ordinal,
                 initial: state,
+                start_known,
+                registers,
                 steps: steps
                     .iter()
                     .map(&mut transition)
@@ -173,6 +207,7 @@ impl Evidence {
                     .collect::<Result<_, Stop>>()?,
                 end,
             }),
+            done,
         })
     }
 
@@ -185,6 +220,7 @@ impl Evidence {
     ) -> Result<WalkResult, Stop> {
         let stats = self.stats;
         let sim = &plan.options;
+        let temporal_checks = started.plan.as_ref().map_or(0, |plan| plan.checks.len());
         // wire admission binds the completed count and depth bounds to this request
         // with deadlock checks enabled, only a full-depth behavior can complete
         if m.prog.check_deadlock
@@ -212,6 +248,7 @@ impl Evidence {
                 depth,
                 ..sim.clone()
             };
+            let rehearsal = m.rehearse_effects();
             let found = walk(
                 m,
                 started,
@@ -219,8 +256,22 @@ impl Evidence {
                 plan.kind,
                 start,
                 &mut Vec::new(),
-                Some(&w),
+                Begin::Claimed(&w),
             )?;
+            drop(rehearsal);
+            if (self.done.registers.as_ref())
+                .is_some_and(|left| *left != *m.registers.values.borrow())
+            {
+                return Err(invalid());
+            }
+            let prints = match w.end {
+                Claimed::Init(_) => self.done.prints,
+                Claimed::Invariant(_)
+                | Claimed::Deadlock
+                | Claimed::Next(..)
+                | Claimed::Constraint(..) => self.done.prints.past_init(),
+            };
+            m.print_proposed(prints).map_err(crate::check::stop)?;
             // the model asks its constraints as it builds a successor, while TLC's simulator
             // asks its invariants and `[][A]_v` conjuncts first, so on that same successor the
             // replay may find one of those failing instead
@@ -271,11 +322,16 @@ impl Evidence {
             found
         } else {
             m.enter_stage(Stage::Search);
+            m.print_proposed(self.done.prints.past_init())
+                .map_err(crate::check::stop)?;
             start_behaviors(m);
+            if let Some(left) = self.done.registers {
+                *m.registers.values.borrow_mut() = left;
+            }
             WalkResult {
                 verdict: Verdict::Passed,
                 stats: SimStats {
-                    initial: Some((stats.initial, stats.initial)),
+                    initial: Some((stats.initial, self.kept)),
                     ..Default::default()
                 },
                 trace: None,
@@ -284,7 +340,7 @@ impl Evidence {
         };
         let seconds = start.elapsed().as_secs_f64();
         found.stats = SimStats {
-            initial: found.stats.initial.map(|_| (stats.initial, stats.initial)),
+            initial: found.stats.initial.map(|_| (stats.initial, self.kept)),
             traces_completed: stats.completed_walks,
             states_generated: stats.generated,
             max_depth_reached: stats.max_depth_reached,
@@ -292,7 +348,7 @@ impl Evidence {
             failing_trace: found.stats.failing_trace,
             seconds,
             states_per_s: rate(stats.generated, seconds),
-            temporal_checks: 0,
+            temporal_checks,
         };
         Ok(found)
     }

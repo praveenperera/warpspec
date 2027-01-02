@@ -11,7 +11,7 @@ use std::fmt;
 use std::ops::Deref;
 
 use warpspec_abi::RaisedKind;
-use warpspec_abi::wire::claim::Admission;
+use warpspec_abi::wire::claim::{Admission, Unchecked};
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -53,11 +53,27 @@ pub(crate) enum WitnessMismatch {
         invariant: String,
     },
     RegistersMismatch,
+    ClaimedRowCount {
+        expected: usize,
+        actual: usize,
+    },
     SeenStatesMismatch {
         claimed: usize,
         actual: u64,
     },
     SeenStateMissing,
+    /// A continued claim's next line, none where it has no more
+    Print {
+        claimed: Option<Vec<String>>,
+        actual: Vec<String>,
+    },
+    UnmadePrints {
+        count: usize,
+    },
+    UncheckedCount {
+        claimed: Unchecked,
+        count: u64,
+    },
     EmptyExpansionHistory,
     UnsupportedSearchExit,
     ClosingTotalsUnavailable,
@@ -374,6 +390,10 @@ impl fmt::Display for WitnessMismatch {
                 write!(f, "supplied pass state violates invariant {invariant}")
             }
             Self::RegistersMismatch => write!(f, "claimed registers differ from interpreter state"),
+            Self::ClaimedRowCount { expected, actual } => write!(
+                f,
+                "the claim says what {actual} rows of a path of {expected} started from"
+            ),
             Self::SeenStatesMismatch { claimed, actual } => {
                 write!(
                     f,
@@ -403,6 +423,19 @@ impl fmt::Display for WitnessMismatch {
             }
             Self::DiscoveryMissingFromSeen => {
                 write!(f, "discovery state missing from supplied seen set")
+            }
+            Self::Print { claimed, actual } => {
+                write!(
+                    f,
+                    "the claim prints {claimed:?} where the run prints {actual:?}"
+                )
+            }
+            Self::UncheckedCount { claimed, count } => write!(
+                f,
+                "the claim leaves {claimed:?} successors of the failing action unchecked where the run leaves {count}"
+            ),
+            Self::UnmadePrints { count } => {
+                write!(f, "the claim prints {count} lines the run does not come to")
             }
             Self::UnfinishedPassTotals => write!(f, "pass claim totals are not finished"),
             Self::MissingInitialTotals => write!(f, "claim missing initial state totals"),
@@ -800,6 +833,10 @@ impl WitnessMismatch {
     }
 }
 
+/// Why a depth-first claim cannot stand where the search left the failing action's walk early
+pub(super) const CUT_ACTION: &str =
+    "a depth-first action whose effects or errors follow a check that raised";
+
 pub(crate) fn mismatch() -> Fault {
     Fault::Internal(MISMATCH_PREFIX.into())
 }
@@ -897,6 +934,17 @@ pub(super) trait Evidence: Sized {
         split: Option<u64>,
         admission: Admission,
     ) -> R<()>;
+
+    /// Passes a successor of the action `split` which a later error of Next left unchecked
+    fn dropped(&mut self, split: u64) -> R<()>;
+
+    /// Whether the depth-first search left the failing action's walk before its last successor
+    fn cut(&self) -> R<bool>;
+
+    /// Checks that the failing action gave `count` successors after the one that failed, and adds
+    /// the ones the depth-first search did not come to. Those may have effects, which it never
+    /// made, where `observable`
+    fn unchecked(&mut self, count: u64, observable: bool) -> R<()>;
 
     /// Checks that an error generating a successor, or a constraint's error on one, was met in
     /// the action `split`
@@ -1007,6 +1055,21 @@ impl Evidence for Live {
         _: Option<u64>,
         _: Admission,
     ) -> R<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn dropped(&mut self, _: u64) -> R<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn cut(&self) -> R<bool> {
+        Ok(false)
+    }
+
+    #[inline]
+    fn unchecked(&mut self, _: u64, _: bool) -> R<()> {
         Ok(())
     }
 

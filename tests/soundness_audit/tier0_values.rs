@@ -15,18 +15,16 @@
 use serde_json::{Value, json};
 
 use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
-use crate::gen_error_class::{self, Answer, assert_every_run_declined};
+use crate::gen_error_class::Answer;
 use crate::harness::AUTO_COLD;
 use crate::support::{
     Expect, Tlc, arg, assert_every_run, assert_report, assert_tlc, check_fixture_with,
 };
 
-/// No compiled search evaluates an argument that prints again at each use
-const PRINTING_ARGUMENT: Decline = Decline::Generation(
-    "unsupported effect: an argument with effects, which TLC evaluates at each use",
+/// No compiled search makes an effect or reads the level in an ENABLED
+const IN_ENABLED: Decline = Decline::Generation(
+    "unsupported effect: an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED",
 );
-/// No compiled search reads the level
-const LEVEL: Decline = Decline::Generation(r#"unsupported effect: the named TLC register "level""#);
 
 /// Checks the fixture `module` on tier 0 and the default backend, cold and after a compiled
 /// run, asserting each gives `want`, and on every compiled search asked for by name, whose exit
@@ -110,11 +108,7 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Deadlock(&deadlock)));
     }
     // an argument the ENABLED reads twice is evaluated once there, printing once
-    assert_tier0_only(
-        "NestedEnabledReuse",
-        PRINTING_ARGUMENT,
-        &Tlc::Passed((1, 2, 1)),
-    );
+    assert_tier0_only("NestedEnabledReuse", IN_ENABLED, &Tlc::Passed((1, 2, 1)));
     for backend in ["interp", "auto"] {
         let v = assert_tlc("NestedEnabledReuse", backend, &Tlc::Passed((1, 2, 1)));
         assert_eq!(v["prints"], json!(["<<\"p\", 1>>"]), "{backend}: {v}");
@@ -123,15 +117,12 @@ fn a_nested_enabled_never_reads_a_value_kept_for_its_enclosing_successor() {
 
 #[test]
 fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
-    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv. A compiled search asked
-    // for by name declines ToString, whose text comes from a value's Java class
+    // TLCEval(1..2) is the set {1, 2}, so x = 0 fails Inv
     let init = [json!({ "x": 0 })];
-    assert_every_run_declined(
+    assert_every_run(
         "ForceInterval",
         &[],
-        gen_error_class::Decline::ToString,
-        Tlc::Violated("Inv", &init),
-        &Answer::initial(12, &["x = 0"]),
+        &Expect::everywhere(Tlc::Violated("Inv", &init)),
     );
     // TLC shows x = 1..2 as written, and IntervalTrace's two states as intervals.
     for backend in ["interp", AUTO_COLD, "auto"] {
@@ -199,9 +190,17 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     let init = [json!({ "x": 0 })];
     let step = [json!({ "x": 0 }), json!({ "x": 1 })];
     // ENABLED primed level reads the current state's level; ordinary Next reads level + 1
-    assert_tier0_only("EnabledPrimedLevel", LEVEL, &Tlc::Violated("Inv", &init));
-    assert_tier0_only("EnabledNestedLevel", LEVEL, &Tlc::Passed((1, 2, 1)));
-    assert_tier0_only("NextPrimedLevel", LEVEL, &Tlc::Violated("Inv", &step));
+    assert_tier0_only(
+        "EnabledPrimedLevel",
+        IN_ENABLED,
+        &Tlc::Violated("Inv", &init),
+    );
+    assert_tier0_only("EnabledNestedLevel", IN_ENABLED, &Tlc::Passed((1, 2, 1)));
+    assert_every_run(
+        "NextPrimedLevel",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &step)),
+    );
     // [Nat -> {1}] is finite with cardinality 1, which every backend and storage mode counts,
     // though a compiled search holds no such set as a value
     assert_tier0_only(
@@ -252,10 +251,10 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
     // warm and cold auto agree with TLC on ToString(1..3) and CHOOSE over strings
-    assert_tier0_only(
+    assert_every_run(
         "ToStringInterval",
-        Decline::Generation("unsupported feature: the operator ToString"),
-        &Tlc::Passed((1, 2, 1)),
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
     assert_every_run(
         "StringBoundInFunc",

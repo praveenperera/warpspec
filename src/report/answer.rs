@@ -122,7 +122,7 @@ impl Answer {
     }
 
     /// Everything the check printed
-    pub(super) fn prints(&self) -> &PrintLog {
+    pub(crate) fn prints(&self) -> &PrintLog {
         match self {
             Self::Settled(r) => &r.prints,
             Self::Finished(r) => &r.report.prints,
@@ -394,25 +394,32 @@ pub(super) fn has_counterexample(verdict: &Verdict) -> bool {
     }
 }
 
-/// Whether TLC found no successor as it rebuilt the trace's last step, so that it prints only
-/// the states before it while the report keeps the whole path the search found
-fn lacks_final_step(trace: &Trace) -> bool {
-    use RecoveryFailureKind::{NullSuccessor, RecoveredNull};
+/// Whether TLC's printer met no state where the search's path holds one, as it recovered the
+/// initial state or rebuilt the last step, so that it prints only the states before it while
+/// the report keeps the whole path
+fn lacks_states(trace: &Trace) -> bool {
+    use RecoveryFailureKind::{NoMatchingInitialState, NullSuccessor, RecoveredNull};
     trace.recovery.as_ref().is_some_and(|recovery| {
-        matches!(
-            recovery.decided.outcome(),
-            TraceRecoveryOutcome::FailedLikeTlc(failure)
-                if failure.phase() == RecoveryPhase::FinalActionRebuild
-                    && matches!(failure.kind(), NullSuccessor | RecoveredNull)
-        )
+        let TraceRecoveryOutcome::FailedLikeTlc(failure) = recovery.decided.outcome() else {
+            return false;
+        };
+        match failure.phase() {
+            RecoveryPhase::PrefixRecovery => failure.kind() == NoMatchingInitialState,
+            RecoveryPhase::LastStateRecovery
+            | RecoveryPhase::EnginePathRebuild
+            | RecoveryPhase::Formatting => false,
+            RecoveryPhase::FinalActionRebuild => {
+                matches!(failure.kind(), NullSuccessor | RecoveredNull)
+            }
+        }
     })
 }
 
 /// Whether `shown` rows are what TLC prints of a trace of `found` states: one for each, or fewer
-/// where TLC could not rebuild the last step. The states without a row stay in the report as
-/// the search found them
+/// where TLC could not recover the initial state or rebuild the last step. The states without a
+/// row stay in the report as the search found them
 pub(super) fn covers_trace(trace: &Trace, shown: usize, found: usize) -> bool {
-    shown == found || (shown < found && lacks_final_step(trace))
+    shown == found || (shown < found && lacks_states(trace))
 }
 
 /// Checks that each state has the row TLC prints for it, and gives the JSON states their ALIAS.
@@ -532,8 +539,8 @@ fn outcome(v: &Verdict, mode: CheckMode, policy: Option<ContinueExitPolicy>) -> 
             AnswerKind::Violation,
             property.clone(),
         ),
-        Verdict::LivenessViolated { property, .. } => {
-            O::answered(13, AnswerKind::Violation, property.clone())
+        Verdict::LivenessViolated { properties, .. } => {
+            O::answered(13, AnswerKind::Violation, properties.first())
         }
         Verdict::NextError {
             cause: warpspec_interp::NextCause::Incomplete,
@@ -626,8 +633,9 @@ pub(super) fn resolution(
 /// What a check that startup settled would report, for a run that has no answer of its own to give
 pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
     match verdict {
-        Verdict::PropertyViolated { property, .. } | Verdict::LivenessViolated { property, .. } => {
-            format!("property {property} is violated")
+        Verdict::PropertyViolated { property, .. } => format!("property {property} is violated"),
+        Verdict::LivenessViolated { properties, .. } => {
+            format!("property {} is violated", properties.first())
         }
         Verdict::Passed
         | Verdict::Violated { .. }
@@ -877,11 +885,10 @@ mod tests {
             assert_eq!(trace, original);
         }
         let mut v = Verdict::LivenessViolated {
-            property: "Live".into(),
+            properties: warpspec_interp::ViolatedProperties::new(None, "Live"),
             lasso: Lasso {
                 stem: 1,
                 cycle: 1,
-                text: "raw".into(),
                 json: json!({"stem":[raw],"cycle":[raw],"back_to":{"state":2,"action":"Stuttering"}}),
             },
         };

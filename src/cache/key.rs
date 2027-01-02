@@ -79,7 +79,6 @@ impl Sources {
         warpspec_gen::pipeline::types::feed_compiler_input(input, plan, &mut |bytes| {
             hash.update(bytes)
         });
-        field(&mut hash, crate::runner::runtime::Tree::hash());
         field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
         field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
         field(&mut hash, warpspec_cranelift::target_id()?);
@@ -104,11 +103,8 @@ pub(crate) fn pre_startup_key_from_bytes(
     field(&mut hash, cfg.as_os_str().as_encoded_bytes());
     field(&mut hash, cfg_bytes);
     feed_source_options(&mut hash, opts);
-    let plan = crate::dispatch::Engine::Jit
-        .compilation(flags)
-        .cache_projection();
+    let plan = crate::dispatch::cpu_plan(flags).cache_projection();
     field(&mut hash, format!("{plan:?}"));
-    field(&mut hash, crate::runner::runtime::Tree::hash());
     field(&mut hash, warpspec_host::HOST_VERSION.to_le_bytes());
     field(&mut hash, warpspec_cranelift::wscode::FORMAT.to_le_bytes());
     field(
@@ -132,7 +128,7 @@ pub(crate) fn pre_startup_key(
     pre_startup_key_from_bytes(spec, &spec_bytes, cfg, &cfg_bytes, opts, flags)
 }
 
-/// Binds a pre-compile cache key to `package` so cached rustc runners stay cryptographically
+/// Binds a pre-compile cache key to `package` so files written for it stay cryptographically
 /// bound to the compiled package even if sources on disk change between startup and key read
 pub(crate) fn package_key(code_key: &Key, package: &CompiledPackage) -> Key {
     let mut hash = Sha256::new();
@@ -160,9 +156,10 @@ fn finish(mut hash: Sha256, compiler: &str) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::CPU_REQUEST;
     use std::fs;
-    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, RunConfig, StartupOutcome, Stop, startup};
+    use warpspec_gen::pipeline;
+    use warpspec_interp::{RunConfig, StartupOutcome, Stop, startup};
 
     /// The sources a startup of `spec` and `cfg` loads
     fn sources(spec: &Path, cfg: &Path) -> Result<Sources, Stop> {
@@ -237,11 +234,7 @@ mod tests {
                         panic!("expected search");
                     };
                     let snap = ready.snapshot().unwrap().clone();
-                    let input = snap
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                            EffectGrant::Denied,
-                        )))
-                        .unwrap();
+                    let input = snap.compiler_input(CPU_REQUEST).unwrap();
                     let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                     Ok((
                         package_key(&code_a, &package),
@@ -326,11 +319,7 @@ mod tests {
                                 panic!("expected search");
                             };
                             let snap = ready.snapshot().unwrap().clone();
-                            let input = snap
-                                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                                    EffectGrant::Denied,
-                                )))
-                                .unwrap();
+                            let input = snap.compiler_input(CPU_REQUEST).unwrap();
                             let buffered =
                                 sources.input_key(&input, CompilePlan::default()).unwrap();
                             let streaming = sources
@@ -377,5 +366,14 @@ mod tests {
             worker_keys[1].bytes(),
             "specs that observe TLCGet(\"config\").worker at startup must keep distinct cache keys"
         );
+
+        let compiled = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = TLCGet(\"config\").worker\nNext == x' = x\n====\n";
+        let compiled_keys = keys_for(compiled, &[(1, false), (8, false), (8, false)]);
+        assert_ne!(
+            compiled_keys[0].bytes(),
+            compiled_keys[1].bytes(),
+            "code that holds TLCGet(\"config\").worker must keep distinct cache keys"
+        );
+        assert_eq!(compiled_keys[1].bytes(), compiled_keys[2].bytes());
     }
 }

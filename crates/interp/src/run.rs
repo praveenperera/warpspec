@@ -96,22 +96,23 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use warpspec_abi::RunRegister;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::claim;
+use warpspec_abi::wire::{PathRows, ProposedEffects, ProposedPrints, claim};
 use warpspec_sema::startup::{ModelPurpose, PackedModel};
 
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::{Expr, ExprKind, Literal};
 use warpspec_sema::overrides::{JavaOverride, OverrideEffect};
 use warpspec_syntax::ReadPolicy;
 use warpspec_value::canon::{CanonValue, MadeStrings};
 
 use crate::capability::{RunGrant, host_of};
+use crate::check::PrintLog;
 use crate::check::{
-    BoundEvidence, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SeenInput,
-    StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup, conclude,
-    settle_result, stop,
+    BoundEvidence, ClaimedRow, ClaimedRows, Ending, Finalizing, Found, Limits, Lookups, Report,
+    SearchInput, SearchedEffects, SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry,
+    Verdict, WireReplay, after_startup, conclude, settle_result, stop,
 };
-use crate::check::{PrintLog, PrintPhase};
 use crate::config::{AdmittedStack, RunConfig};
 use crate::eval::{Machine, Register, Stage};
 use crate::finalize::{Finalized, Finalizers, Postconditions, finish_search};
@@ -122,7 +123,7 @@ use crate::snapshot::{
     CompileDecline, CompilerInput, StartupOutput, StartupRegister, StartupSnapshot,
 };
 use crate::startup::{Begun, Started, StartupMode, run_startup};
-use crate::value::{Cutoff, Value};
+use crate::value::{Cutoff, Dom, Value};
 
 /// The brand of one run. It is invariant in `'run`, and each run gets a lifetime of its own,
 /// so two runs' brands never unify and nothing branded by one is accepted by another
@@ -345,6 +346,14 @@ impl<'run> VerifiedSearchExit<'run> {
     }
 }
 
+/// How a simulation's behaviors are settled
+enum Walks {
+    /// By a compiled search's evidence
+    Claimed(crate::simulate::Evidence),
+    /// By walking them, all or those another search left
+    Run(Option<crate::Resume>),
+}
+
 /// A finished check with what its finalizers did
 #[derive(Debug)]
 pub struct FinalReport {
@@ -560,6 +569,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             requested: NonZeroU64::new(sim.traces).ok_or_else(|| self.rejected())?,
             selected_walk: sim.replay,
             actions,
+            refuse_draws: sim.refuse_draws,
+            keep_behaviors: sim.file.is_some(),
         };
         request.search = match plan.kind {
             crate::WalkKind::Simulate => claim::Search::Simulate(w),
@@ -568,62 +579,138 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(request)
     }
 
-    /// Verify the runner's counts and decoded counterexample on this startup before finalizing
+    /// The trace files of `behaviors`, the first `completed` ones a compiled search finished
+    fn claimed_files(
+        &self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+        completed: u64,
+        behaviors: &[claim::Path],
+    ) -> Result<Vec<crate::HeldWrite>, Stop> {
+        let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
+        let sim = &plan.options;
+        let Some(prefix) = &sim.file else {
+            return match behaviors {
+                [] => Ok(Vec::new()),
+                _ => Err(self.rejected()),
+            };
+        };
+        if behaviors.len() as u64 != completed {
+            return Err(self.rejected());
+        }
+        let value = self.decoder(input, model.made_strings());
+        let decode = |words: &[u64]| -> Result<Vec<Value>, Stop> {
+            let row = model
+                .decode(&input.input.startup.tree, words)
+                .map_err(|_| self.rejected())?;
+            row.iter().map(value).collect()
+        };
+        let actions = self.m.actions.get().expect("startup split");
+        behaviors
+            .iter()
+            .zip(sim.replay.unwrap_or(0)..)
+            .map(|(path, id)| {
+                let mut states = Vec::with_capacity(path.steps.len() + 1);
+                states.push((decode(&path.initial.state)?, None));
+                for step in &path.steps {
+                    let action = actions
+                        .get(step.occurrence.action as usize)
+                        .ok_or_else(|| self.rejected())?;
+                    states.push((decode(&step.state)?, Some(action.act.name.to_string())));
+                }
+                sim.behavior_file(&self.m, prefix, id, &states)
+                    .map_err(crate::check::stop_without_verdict)
+            })
+            .collect()
+    }
+
+    /// Verify the runner's counts and decoded counterexample on this startup before finalizing.
+    /// `behaviors` are those it completed, where the run writes each to a file. Accepting the
+    /// claim makes what the walks did, none where the model does nothing, and nothing else
+    /// makes it
     pub fn accept_walk(
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
-        init_generated: u64,
+        init: crate::InitCount,
         claim: claim::ExitClaim,
+        done: Option<(CompiledRegisters<'run>, ProposedEffects)>,
+        behaviors: &[claim::Path],
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
             || !model.matches_slots(&claim)
-            || self.writes_behavior_files()
-            || self.needs_tlc_runtime()
+            || self.transcript_needs_interpreter()
         {
             return Err(self.rejected());
         }
         let claim::SearchExit::Simulate(exit) = claim.outcome() else {
             return Err(self.rejected());
         };
-        if init_generated == 0 || exit.stats.initial != init_generated {
+        if init.distinct == 0 || exit.stats.initial != init.generated {
             return Err(self.rejected());
         }
+        let files = self.claimed_files(input, model, exit.stats.completed_walks, behaviors)?;
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, |words| {
+        let done = match done {
+            Some((registers, effects)) => self.decode_effects(registers, effects, false, value)?,
+            None => SearchedEffects::default(),
+        };
+        let evidence = crate::simulate::Evidence::decode(exit, done, init.distinct, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
             row.iter().map(value).collect()
         })?;
-        self.finish_walk(Some(evidence))
+        self.finish_walk(Walks::Claimed(evidence), files)
     }
 
     /// Walk on the machine that evaluated the assumptions, then apply its finalizers once
     pub fn walk(self) -> Result<FinalReport, Stop> {
-        self.finish_walk(None)
+        self.finish_walk(Walks::Run(None), Vec::new())
     }
 
-    fn finish_walk(self, evidence: Option<crate::simulate::Evidence>) -> Result<FinalReport, Stop> {
+    /// As [`Self::walk`], from the first behavior a compiled search left unsettled.
+    /// `behaviors` are those before it, where the run writes each to a file
+    pub fn resume_walk(
+        self,
+        input: &BoundInput<'run, '_>,
+        model: &dyn PackedModel,
+        resume: crate::Resume,
+        behaviors: &[claim::Path],
+    ) -> Result<FinalReport, Stop> {
+        if self.needs_tlc_runtime() {
+            return Err(self.rejected());
+        }
+        let files = self.claimed_files(input, model, resume.before.completed_walks, behaviors)?;
+        self.finish_walk(Walks::Run(Some(resume)), files)
+    }
+
+    fn finish_walk(
+        self,
+        walks: Walks,
+        mut files: Vec<crate::HeldWrite>,
+    ) -> Result<FinalReport, Stop> {
         let m = &self.m;
         let Some(mut context) = m.search.walk.get() else {
             return Err(self.rejected());
         };
         let plan = self.phase.walk.as_ref().ok_or_else(|| self.rejected())?;
         let sim = &plan.options;
-        let mut files = Vec::new();
         let found = settle_result(
             m,
             &self.limits,
-            match evidence {
-                Some(evidence) => evidence.verify(m, *self.phase.started, plan, self.start),
-                None => crate::simulate::search(
+            match walks {
+                Walks::Claimed(evidence) => {
+                    evidence.verify(m, *self.phase.started, plan, self.start)
+                }
+                Walks::Run(resume) => crate::simulate::search(
                     m,
                     *self.phase.started,
                     sim,
                     context.kind,
                     self.start,
                     &mut files,
+                    resume,
                 ),
             },
         )?;
@@ -753,28 +840,47 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
     /// Whether the continued search needs checks or effects absent from the wire history
     pub fn continue_needs_interpreter(&self) -> bool {
         self.prog.continue_search.is_some()
-            && (!self.prog.prop_parts.is_empty() || self.needs_tlc_runtime())
+            && (!self.prog.prop_parts.is_empty()
+                // the search reads what the ALIAS of each trace left, which only the
+                // interpreter evaluates
+                || Finalizers::alias_may_write_registers(self.prog)
+                || self.transcript_needs_interpreter())
     }
 
-    /// Whether TLC's message stream needs the original runtime during search
-    ///
-    /// A compiled claim has no temporal transcript or ordered effects. Composition
-    /// itself only needs the JVM property included in the startup projection.
+    /// Whether the search touches anything of TLC's runtime, prints and registers included
     pub fn needs_tlc_runtime(&self) -> bool {
-        // the wire path has neither a TLC draw transcript nor initial and action property events
-        if let Some(walk) = &self.phase.walk
-            && (walk.options.refuse_draws
-                || !self.phase.started.props.init_props.is_empty()
-                || !self.phase.started.props.action_props.is_empty())
-        {
-            return true;
-        }
-        if self.phase.started.plan.is_some()
+        self.transcript_needs_interpreter() || reach::observes_runtime(&self.m)
+    }
+
+    /// Whether TLC's message stream holds events that no compiled claim carries
+    ///
+    /// A claim carries the prints of its search and where each belongs. It has no temporal
+    /// transcript, draws or host reads. Composition itself only needs the JVM property
+    /// included in the startup projection.
+    pub fn transcript_needs_interpreter(&self) -> bool {
+        // a walk's PROPERTIES print nothing as it runs
+        (self.phase.walk.is_none() && self.phase.started.plan.is_some())
             || matches!(self.snapshot(), Err(CompileDecline::ActionSplit))
-        {
-            return true;
-        }
-        reach::observes_runtime(&self.m)
+            || reach::observes_host(&self.m)
+    }
+
+    /// Whether a walk stops where it depends on a draw of TLC's own
+    pub fn refuses_draws(&self) -> bool {
+        self.phase
+            .walk
+            .as_ref()
+            .is_some_and(|walk| walk.options.refuse_draws)
+    }
+
+    /// How many temporal checks the PROPERTIES need
+    pub fn temporal_checks(&self) -> usize {
+        (self.phase.started.plan.as_ref()).map_or(0, |plan| plan.checks.len())
+    }
+
+    /// Whether the run checks a PROPERTY
+    pub fn checks_properties(&self) -> bool {
+        let Started { props, plan, .. } = &*self.phase.started;
+        plan.is_some() || !props.init_props.is_empty() || !props.action_props.is_empty()
     }
 
     /// Bind a detached projection only if this machine ran its startup
@@ -923,13 +1029,16 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     })
                 })
                 .map_err(|f| after_startup(&self.m, stop(f)))?;
-                self.m.output.prints.enter(PrintPhase::Search);
                 lookups
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
+                self.m
+                    .print_proposed(lookups.done.prints.past_init())
+                    .map_err(|f| after_startup(&self.m, stop(f)))?;
                 let mut stats = stats.install(&self.m);
-                if let Some(regs) = lookups.registers {
+                if let Some(regs) = lookups.done.registers {
                     *self.m.registers.values.borrow_mut() = regs;
+                    *self.m.registers.after_init.borrow_mut() = lookups.done.after_init;
                 }
                 if let SeenInput::Supplied(seen) = lookups.seen {
                     *self.m.seen_states.borrow_mut() = seen;
@@ -948,6 +1057,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 )))
             }
             SearchInput::Compiled(BoundEvidence::Witness(w)) => {
+                w.confirm_prints(&self.m);
                 let history = w
                     .graph(&self.m)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
@@ -1093,10 +1203,12 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
     ) -> Result<BoundClaim<'run>, Stop> {
-        self.bind_claim_with(input, claim, registers, seen, None)
+        let effects = ProposedEffects::default();
+        self.bind_claim_with(input, claim, registers, seen, effects, None)
     }
 
-    /// Bind packed evidence using the same package that supplied the execution contract
+    /// Bind packed evidence using the same package that supplied the execution contract.
+    /// Accepting the claim makes `effects`, and nothing else does
     pub fn bind_packed_claim(
         &self,
         input: &BoundInput<'run, '_>,
@@ -1104,8 +1216,9 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         claim: claim::ExitClaim,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        effects: ProposedEffects,
     ) -> Result<BoundClaim<'run>, Stop> {
-        self.bind_claim_with(input, claim, registers, seen, Some(model))
+        self.bind_claim_with(input, claim, registers, seen, effects, Some(model))
     }
 
     fn bind_claim_with(
@@ -1114,6 +1227,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         claim: claim::ExitClaim,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        effects: ProposedEffects,
         packed: Option<&dyn PackedModel>,
     ) -> Result<BoundClaim<'run>, Stop> {
         let expected = self.request_with(input, packed)?;
@@ -1122,7 +1236,8 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         let claim = matched.claim();
         let made_strings = packed.map_or(MadeStrings::None, PackedModel::made_strings);
         let value = self.decoder(input, made_strings);
-        let lookups = self.decode_lookups(registers, seen, self.counts_witness(claim), value)?;
+        let lookups =
+            self.decode_lookups(registers, seen, effects, self.counts_witness(claim), value)?;
         let states = match packed {
             Some(decode) => {
                 let vars = self.prog.hir.vars.len();
@@ -1204,6 +1319,30 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         self.complete(SearchInput::Compiled(exit.evidence), |_| {})
     }
 
+    /// Ends the run where a compiled search paused, having proposed `prints`: no verdict follows,
+    /// and the lines happen now. Everything the run printed, startup's lines first
+    pub fn pause(self, prints: ProposedPrints) -> Result<PrintLog, Stop> {
+        if !prints.is_empty() && !crate::par::search_uses_impure(&self.m) {
+            return Err(self.rejected());
+        }
+        self.m
+            .print_proposed(prints.past_init())
+            .map_err(|f| after_startup(&self.m, stop(f)))?;
+        Ok(self.startup_prints())
+    }
+
+    /// The stop of a check whose compiled search filled its table, having proposed `prints`, which
+    /// happen now
+    pub fn full_table(self, prints: ProposedPrints) -> Stop {
+        if !prints.is_empty() && !crate::par::search_uses_impure(&self.m) {
+            return self.rejected();
+        }
+        match self.m.print_proposed(prints) {
+            Ok(()) => Stop::TableFull(self.m.output.prints.take()),
+            Err(f) => after_startup(&self.m, stop(f)),
+        }
+    }
+
     fn decoder(
         &self,
         input: &BoundInput<'run, '_>,
@@ -1255,9 +1394,53 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         &self,
         registers: CompiledRegisters<'run>,
         seen: CompiledSeenStates<'run>,
+        effects: ProposedEffects,
         counts_witness: bool,
         value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
     ) -> Result<Lookups, Stop> {
+        let done = self.decode_effects(registers, effects, counts_witness, value)?;
+        if !matches!(seen, CompiledSeenStates::Unused(_))
+            && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
+        {
+            return Err(self.rejected());
+        }
+        let seen = match seen {
+            CompiledSeenStates::Unused(_) => SeenInput::Unused,
+            CompiledSeenStates::Supplied(states) => {
+                let mut decoded = RunSeenStates {
+                    brand: PhantomData,
+                    states: HashSet::with_capacity(states.len()),
+                };
+                for row in states {
+                    if row.len() != self.prog.hir.vars.len()
+                        || !decoded
+                            .states
+                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
+                    {
+                        return Err(self.rejected());
+                    }
+                }
+                SeenInput::Supplied(decoded.states)
+            }
+        };
+        Ok(Lookups { done, seen })
+    }
+
+    /// What a compiled search printed and set, over the registers startup left. `counts_witness`
+    /// says that it counted a `_POSSIBLE` predicate
+    fn decode_effects(
+        &self,
+        registers: CompiledRegisters<'run>,
+        effects: ProposedEffects,
+        counts_witness: bool,
+        value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
+    ) -> Result<SearchedEffects, Stop> {
+        let ProposedEffects {
+            registers: written,
+            after_init,
+            prints,
+            rows,
+        } = effects;
         let registers = match registers {
             CompiledRegisters::Unused(_) => None,
             CompiledRegisters::Supplied(entries) => {
@@ -1293,48 +1476,93 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 Some(map)
             }
         };
-        if !matches!(seen, CompiledSeenStates::Unused(_))
-            && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
-        {
+        // the registers the search wrote, over those startup set
+        let over = |startup: &HashMap<Register, Value>, written: Vec<(i64, i64)>| {
+            let mut all = startup.clone();
+            let mut counts = Vec::new();
+            for (key, v) in written {
+                match RunRegister::of(key).ok_or_else(|| self.rejected())? {
+                    RunRegister::Index(i) => {
+                        all.insert(Register::Index(i64::from(i)), Value::Int(v));
+                    }
+                    RunRegister::Witnesses(place) => counts.push((place, v)),
+                }
+            }
+            if let Some(counts) = self.witness_counts(counts)? {
+                all.insert(self.possible_register(), counts);
+            }
+            Ok::<_, Stop>(all)
+        };
+        let startup = self.m.registers.values.borrow().clone();
+        let rows = match rows {
+            PathRows::Unsaid => ClaimedRows::Unsaid,
+            PathRows::Alike => ClaimedRows::Alike,
+            PathRows::Each(rows) => ClaimedRows::Each(
+                rows.into_iter()
+                    .map(|row| {
+                        Ok(ClaimedRow {
+                            registers: over(&startup, row.registers)?,
+                            earlier: row.earlier,
+                        })
+                    })
+                    .collect::<Result<_, Stop>>()?,
+            ),
+        };
+        let after_init = after_init
+            .map(|written| over(&startup, written))
+            .transpose()?;
+        let registers = registers
+            .map(|startup| over(&startup, written))
+            .transpose()?;
+        let impure = crate::par::search_uses_impure(&self.m);
+        if !impure && !prints.is_empty() {
             return Err(self.rejected());
         }
-        let seen = match seen {
-            CompiledSeenStates::Unused(_) => SeenInput::Unused,
-            CompiledSeenStates::Supplied(states) => {
-                let mut decoded = RunSeenStates {
-                    brand: PhantomData,
-                    states: HashSet::with_capacity(states.len()),
-                };
-                for row in states {
-                    if row.len() != self.prog.hir.vars.len()
-                        || !decoded
-                            .states
-                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
-                    {
-                        return Err(self.rejected());
-                    }
-                }
-                SeenInput::Supplied(decoded.states)
-            }
-        };
         if let Some(regs) = &registers {
-            if !crate::par::search_uses_impure(&self.m)
-                && *regs != *self.m.registers.values.borrow()
-            {
+            if !impure && *regs != *self.m.registers.values.borrow() {
                 return Err(self.rejected());
             }
             // the first predicate counted writes the register, so a search that stopped before
             // it leaves none
-            if self.prog.possible
-                && counts_witness
-                && !regs.contains_key(&Register::Named(
-                    self.prog.interner.atom(crate::check::POSSIBLE_REGISTER),
-                ))
+            if self.prog.possible && counts_witness && !regs.contains_key(&self.possible_register())
             {
                 return Err(self.rejected());
             }
         }
-        Ok(Lookups { registers, seen })
+        Ok(SearchedEffects {
+            registers,
+            after_init,
+            prints,
+            rows,
+        })
+    }
+
+    fn possible_register(&self) -> Register {
+        Register::Named(self.prog.interner.atom(crate::check::POSSIBLE_REGISTER))
+    }
+
+    /// What `_Possible!_Track` leaves in its register once it counted `counts`, each by its
+    /// predicate's place in the cfg, none where it counted nothing
+    fn witness_counts(&self, counts: Vec<(u32, i64)>) -> Result<Option<Value>, Stop> {
+        if counts.is_empty() {
+            return Ok(None);
+        }
+        let preds = self.prog.possible_checks.as_ref().map(|p| &p.preds);
+        let entries = counts
+            .into_iter()
+            .map(|(place, n)| {
+                let pred = preds.and_then(|preds| preds.get(usize::try_from(place).ok()?));
+                match pred.map(|p| &p.literal.kind) {
+                    Some(ExprKind::Lit(Literal::Str(name))) if n >= 0 => {
+                        Ok((Value::Str(self.prog.atom(*name).clone()), Value::Int(n)))
+                    }
+                    Some(_) | None => Err(self.rejected()),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Value::fun(entries, Dom::Listed, self.m.budget())
+            .map(Some)
+            .map_err(stop)
     }
 }
 

@@ -134,18 +134,23 @@ impl<'a> Spec<'a> {
             return self.constructor_at(body, &inner, plan, next);
         }
         if let ExprKind::Local(slot) = &f.kind {
+            let effects = self.effects_of(f, env).any();
             let shared = match lookup(env, *slot)? {
                 (Bound::Lazy(scoped), _) => {
                     self.constructor_at(scoped.expr, &scoped.env, None, next)
                 }
-                (Bound::Let(def), at)
-                    if def.params.is_empty() && !self.facts.effects.at(def.body.id()).any() =>
-                {
+                (Bound::Let(def), at) if def.params.is_empty() => {
                     let plan = self.facts.recursion.local(def);
                     self.constructor_at(&def.body, &at, plan, next)
                 }
                 (Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _) => None,
             }?;
+            // evaluating the constructor evaluates its domains alone, once for the name, and each
+            // application evaluates the body
+            if effects && (shared.binds.iter()).any(|b| self.effects_of(&b.set, &shared.env).any())
+            {
+                return None;
+            }
             // TLC keeps what a name's first use evaluated
             return Some(Constructor {
                 anew: false,
@@ -155,7 +160,7 @@ impl<'a> Spec<'a> {
         if let ExprKind::Call(op, args) = &f.kind
             && (!args.is_empty()
                 || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
-            && !self.facts.effects.op(*op).any()
+            && !self.effects_of(f, env).any()
         {
             let def = &self.input.program.ops[*op];
             let plan = self.facts.recursion.op(*op);
@@ -181,7 +186,7 @@ impl<'a> Spec<'a> {
         target: FunctionTarget,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
         let mut domains = Vec::with_capacity(c.binds.len());
@@ -252,7 +257,7 @@ impl<'a> Spec<'a> {
         key: &'a Expr,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
         // TLC evaluates the domain once for every call the function makes to itself
@@ -405,7 +410,7 @@ impl<'a> Spec<'a> {
     pub(super) fn entered<T>(
         &mut self,
         entry: &Entry<'a>,
-        st: &St,
+        st: &St<'a>,
         f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
     ) -> R<T> {
         self.recurse(entry.plan, entry.body, &entry.env, st, f)
@@ -417,7 +422,7 @@ impl<'a> Spec<'a> {
         c: &Callable<'a>,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
     ) -> R<T> {
         let (body, inner) = self.call_frame(c, args, env)?;
@@ -438,7 +443,7 @@ impl<'a> Spec<'a> {
         plan: Option<RecursionPlan>,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         f: impl FnOnce(&mut Self, &'a Expr, &Env<'a>) -> R<T>,
     ) -> R<T> {
         let Some(plan) = plan else {
@@ -451,7 +456,13 @@ impl<'a> Spec<'a> {
     }
 
     /// Counts the call that enters the body `id` with the arguments in `env`
-    fn enter_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<()> {
+    fn enter_level(
+        &mut self,
+        plan: RecursionPlan,
+        id: ExprId,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<()> {
         let left = self.next_level(plan, id, env, st)?;
         self.levels.push(Level { body: id, left });
         Ok(())
@@ -463,7 +474,7 @@ impl<'a> Spec<'a> {
         plan: RecursionPlan,
         id: ExprId,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<u32>> {
         let deep = |why: &str| {
             Err(Halt::from(DeclineReason::UnboundedRecursion {
@@ -518,7 +529,7 @@ impl<'a> Spec<'a> {
     }
 
     /// What a trial walk, which leaves nothing behind, finds of the argument `slot`
-    fn argument(&mut self, slot: Bound<'a>, plan: RecursionPlan, st: &St) -> R<Argument> {
+    fn argument(&mut self, slot: Bound<'a>, plan: RecursionPlan, st: &St<'a>) -> R<Argument> {
         let of = |s: &mut Self, v: &CoreVal| match v {
             CoreVal::Static(_) => Argument::Known,
             CoreVal::Dynamic(..) => match match plan {

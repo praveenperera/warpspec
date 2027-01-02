@@ -26,7 +26,7 @@ impl<'a> Spec<'a> {
     pub(super) fn part_values(
         &mut self,
         parts: &[(&'a Expr, Env<'a>)],
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<CoreVal>> {
         parts
             .iter()
@@ -57,13 +57,15 @@ impl<'a> Spec<'a> {
         {
             return self.unfold(|s| s.tuple_parts(&def.body, &None, out));
         }
-        if let ExprKind::Local(slot) = &x.kind {
+        // the parts of a name with effects are one value, which TLC computes once
+        if let ExprKind::Local(slot) = &x.kind
+            && !self.effects_of(x, env).any()
+        {
             match lookup(env, *slot) {
                 Some((Bound::Lazy(scoped), _)) => {
                     return self.tuple_parts(scoped.expr, &scoped.env, out);
                 }
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.no_let_effects(def)?;
                     return self.unfold(|s| s.tuple_parts(&def.body, &at, out));
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {}
@@ -79,7 +81,7 @@ impl<'a> Spec<'a> {
         a: &'a Expr,
         v: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<CoreVal> {
         let taken = self.truth(a, env, st, "an action")?;
         self.short(false, taken, |s| s.unchanged_value(v, env, st))
@@ -92,7 +94,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Comparison> {
         if module_set(e) {
             self.set_val(e, env, st)?;
@@ -138,7 +140,7 @@ impl<'a> Spec<'a> {
         recursive: bool,
         binds: &'a [Bind],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Constructor {
         Constructor::of(
             recursive,
@@ -153,7 +155,7 @@ impl<'a> Spec<'a> {
         &self,
         c: &super::super::apply::Constructor<'a>,
         target: FunctionTarget,
-        st: &St,
+        st: &St<'a>,
     ) -> R<bool> {
         if c.recursive || target == FunctionTarget::KeepLazy {
             return Ok(false);
@@ -177,7 +179,7 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let built = self.value(f, env, st)?;
@@ -190,7 +192,7 @@ impl<'a> Spec<'a> {
         &mut self,
         [a, b]: [&'a Expr; 2],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if module_set(b) && !module_set(a) {
@@ -220,7 +222,12 @@ impl<'a> Spec<'a> {
     }
 
     /// The function constructor `e` stands for, where TLC still holds it unbuilt
-    pub(super) fn unbuilt(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> Option<Lambda<'a>> {
+    pub(super) fn unbuilt(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> Option<Lambda<'a>> {
         self.constructor(e, env).filter(|c| {
             !self
                 .construction(c.recursive, c.binds, &c.env, st)
@@ -231,7 +238,7 @@ impl<'a> Spec<'a> {
     fn equal_powersets(
         &mut self,
         [x, y]: [(&'a Expr, Env<'a>); 2],
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let x = self.value(x.0, &x.1, st)?;
@@ -246,7 +253,7 @@ impl<'a> Spec<'a> {
         c: &Lambda<'a>,
         b: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<(CoreVal, CoreVal)> {
         let sets = self.bind_sets(c.binds, &c.env, st, id)?;
@@ -274,7 +281,7 @@ impl<'a> Spec<'a> {
         [a, b]: [&'a Expr; 2],
         [x, y]: [CoreVal; 2],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if sorts::of(&y).is_function() && self.func_kind(st, a, env) == FuncKind::Record {
@@ -310,9 +317,9 @@ impl<'a> Spec<'a> {
         &mut self,
         sides: [&'a Expr; 2],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> Option<[(&'a Expr, Env<'a>); 2]> {
-        let [a, b] = sides.map(|e| self.inspected(e, env, st).power_base());
+        let [a, b] = sides.map(|e| self.inspected(e, env, st, true).power_base());
         Some([a?, b?])
     }
 

@@ -8,7 +8,6 @@ use crate::{
         dumps::{Dumps, StateDump},
     },
 };
-use clap::ValueEnum;
 use std::{
     ffi::OsString,
     fmt,
@@ -32,7 +31,7 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -dfid N  (depth-first safety check on one worker)
   -simulate|-generate [num=N,file=PREFIX,stats=off]
   -depth N  -aril N  (ignored outside simulation and generation)
-  --cpu-backend auto|interp|jit|rustc
+  --cpu-backend auto|interp|jit
   --max-code-mb N  --max-temps N  (0 removes the limit)
   -coverage MIN  -dump FILE  -dump dot[,actionlabels][,colorize] FILE
   -postCondition MOD!OP  (evaluated after the check; repeatable)
@@ -364,9 +363,13 @@ fn parse(
             "-nowarning" => opts.after_assigned = AfterAssigned::Walk,
             "--cpu-backend" => {
                 let v = value("--cpu-backend")?;
-                cpu = Some(
-                    request::Cpu::from_str(&v, true).map_err(|e| bad("--cpu-backend", &v, e))?,
-                );
+                let named = request::Cpu::parse(&format!("--cpu-backend {v}"), &v);
+                cpu = Some(named.map_err(|unknown| match unknown {
+                    request::UnknownCpu::Removed(why) => ArgError::Tlc(why),
+                    request::UnknownCpu::Never => {
+                        bad("--cpu-backend", &v, format!("invalid variant: {v}"))
+                    }
+                })?);
             }
             "--max-code-mb" => {
                 max_code_mb = Some(limit("--max-code-mb", &value("--max-code-mb")?)?)
@@ -597,6 +600,7 @@ fn parse(
         table: Table::Growing,
         spill: None,
         live_spill_ram: request::live_spill_ram(&env).map_err(ArgError::Tlc)?,
+        cache_dir: None,
     };
     let cache = request::Cache::parse(None, None, false, &env).map_err(ArgError::Tlc)?;
     let compile = request::tlc_options(max_code_mb, max_temps).map_err(ArgError::Tlc)?;

@@ -20,16 +20,63 @@ use warpspec_abi::effect_gate::{
     PendingWrite, ProcessPermit, RunEnding, RunHandle, SearchAuthority, SpeculativeRun,
     StartupHandle, StartupOutcome, WorldWritePermit,
 };
+use warpspec_abi::wire::{PathRows, ProposedEffects};
+use warpspec_host::Registers;
 use warpspec_interp::{
-    CommandRunner, EffectObserver, HeldUpdate, HeldWrite, LiveEffects, PendingWrites, ProbeAnswer,
-    ProcessGrant, StartupWrite,
+    CommandRunner, CompiledRegisters, CompilerInput, EffectObserver, HeldUpdate, HeldWrite,
+    LiveEffects, PendingWrites, ProbeAnswer, ProcessGrant, ReadyRun, StartupWrite, Stop,
 };
 
+use super::{Fallback, FallbackKind};
+
 use crate::atomic::{AtomicFile, Installed};
-use crate::runner::runtime::Probe;
+use crate::engine;
+use crate::runner::probe::Probe;
 use crate::tlc::tool::UserOutput;
 
 warpspec_abi::effect_io!();
+
+/// What a compiled search proposes to have printed and set
+pub(super) fn proposed(registers: Registers) -> Result<ProposedEffects, Stop> {
+    match registers {
+        Registers::Unchanged {} => Ok(ProposedEffects {
+            rows: PathRows::Alike,
+            ..ProposedEffects::default()
+        }),
+        Registers::Recorded(effects) => Ok(effects),
+        Registers::Unavailable {} => Err(Stop::Fault(format!(
+            "the {} runner answered without its registers",
+            engine::RUNNER
+        ))),
+    }
+}
+
+/// What a compiled search proposes to have printed and set, for the machine that checks its claim,
+/// with the registers startup left where a finalizer may read one. A register of a kind the
+/// claim cannot carry declines
+pub(super) fn searched<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &CompilerInput<'_>,
+    registers: Registers,
+) -> Result<Result<(CompiledRegisters<'run>, ProposedEffects), Fallback>, Stop> {
+    let effects = proposed(registers)?;
+    let left = match ready.prove_unused() {
+        Some(proof) => CompiledRegisters::Unused(proof),
+        None => {
+            let Ok(entries) = (input.startup.registers.iter())
+                .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return Ok(Err(Fallback::new(
+                    FallbackKind::Unsupported,
+                    "noncanonical startup register".into(),
+                )));
+            };
+            CompiledRegisters::Supplied(entries)
+        }
+    };
+    Ok(Ok((left, effects)))
+}
 
 /// Who holds the check's one gate
 #[derive(Debug)]

@@ -140,7 +140,7 @@ PLATFORM_SHARDS = {"macos": 2, "windows": 2}
 UNIT_TESTS = "warpspec unit tests"
 # the suites those systems compared with the rustc backend when that left pull requests.
 # nightly-soundness.yml compares tlc on Windows, in the job windows-tlc
-PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress", UNIT_TESTS)
+PLATFORM_COMPARED = ("alias", "conform", *PLATFORM_GENERATED, "progress")
 PLATFORM_RUSTC = {"macos": (*PLATFORM_COMPARED, "tlc"), "windows": PLATFORM_COMPARED}
 
 
@@ -154,7 +154,7 @@ class LinuxOnly:
 
 
 LINUX_ONLY_RUSTC = (
-    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors", "upgrade"), ("macos", "windows"),
+    LinuxOnly(("dfid", "metamorphic", "schema", "seq_errors"), ("macos", "windows"),
               "only Linux compared them when the comparison left pull requests"),
 )
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator", "rustc")}
@@ -765,7 +765,7 @@ def command_target(suite: str) -> Target:
 
 
 def rustc_cli_shards(workspace: Workspace) -> list[list[str]]:
-    """The suites outside the sharded ones, and the unit tests, that compare with the rustc backend"""
+    """The suites outside the sharded ones that compare with the rustc backend"""
     suites = sorted(target.suite or UNIT_TESTS for target in workspace.gated_by(TEST_RUSTC)
                     if target.package == CLI
                     and target.suite not in {*GPU_ONLY_SUITES, *(s for s, _ in SHARDED_PARTS.values())})
@@ -1432,7 +1432,7 @@ def left_out(suites: Iterable[str]) -> list[str]:
 def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
-        return [name for name in names if "metal" not in name and "real_rustc" not in name]
+        return [name for name in names if "metal" not in name]
     if part == "rustc-cross_product":
         return [name for name in names if not name.endswith(OTHER_CELLS)]
     return names if part in RUSTC_SHARDS else compared(names)
@@ -1584,9 +1584,8 @@ def platform_shards(system: str) -> list[list[str]]:
 
 def platform_commands(system: str, part: str, shard: str | None) -> Iterator[PlatformCommand]:
     """What one macOS or Windows job runs"""
-    # the real_rustc tests compile a runner with cargo from a cold cache, which takes minutes on
-    # these runners, and Linux runs them. No hosted Mac has a GPU that the Metal tests accept
-    skips = ("--skip", "real_rustc", *(("--skip", "metal") if system == "macos" else ()))
+    # no hosted Mac has a GPU that the Metal tests accept
+    skips = ("--skip", "metal") if system == "macos" else ()
     if part == "rustc":
         yield PlatformCommand((CLI,), suite_flags(PLATFORM_RUSTC[system]), skips)
         return

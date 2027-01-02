@@ -38,15 +38,21 @@ pub(crate) const EVERY_BACKEND: crate::harness::BackendList = crate::harness::Ba
 /// internals, or from the order it explores states in, which the interpreter alone follows
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Decline {
-    /// It prints, sets a register or writes a file as the search runs
-    Effects,
-    /// TLC's output reports events of the search, such as prints, registers or temporal checks,
-    /// which `warpspec tlc` takes from the interpreter alone
+    /// TLC's output reports events of the search, such as temporal checks or random draws, which
+    /// `warpspec tlc` takes from the interpreter alone
     Transcript,
-    /// It calls TLCSet where the search evaluates no action
-    RegisterOutsideWalk,
-    /// The compiler has no plan for the ToString operator
-    ToString,
+    /// It prints, or reads or writes TLC's registers, where the search evaluates an expression as
+    /// often as it likes
+    EffectInCheck,
+    /// An action's `\A` over a set known only at run time has effects, which TLC makes for the
+    /// first member and then from the last to the second
+    EffectInForAll,
+    /// Init or a check of its states reads a register an invariant writes between two of them
+    InitReadsCheck,
+    /// `ToString` of a record TLC may hold in the order it was built or sorted by name
+    HeldRecord,
+    /// A step meets a value TLC may hold in the order it was built or sorted
+    HeldOrder,
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
     /// for its operands
     JavaMethod(&'static str),
@@ -58,14 +64,23 @@ impl Decline {
     /// What the refusal says
     fn message(self) -> String {
         match self {
-            Self::Effects => "the compilation is granted no effects".to_string(),
             Self::Transcript => {
-                "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".to_string()
+                "TLC's output for temporal properties, host reads and random draws requires the interpreter".to_string()
             }
-            Self::RegisterOutsideWalk => {
-                "TLCSet in an invariant, a PROPERTY or the VIEW".to_string()
+            Self::EffectInCheck => {
+                "an effect in the VIEW, a temporal check, a PROPERTY of an initial state or an ENABLED"
+                    .to_string()
             }
-            Self::ToString => "unsupported feature: the operator ToString".to_string(),
+            Self::EffectInForAll => {
+                "an effect in a walk of a set whose order the syntax does not tell".to_string()
+            }
+            Self::InitReadsCheck => {
+                "an Init that reads registers beside an invariant that writes them".to_string()
+            }
+            Self::HeldRecord => {
+                "ToString of a record that TLC may hold, and write, as it was built".to_string()
+            }
+            Self::HeldOrder => "result depends on TLC's Java set enumeration order".to_string(),
             Self::JavaMethod(name) => {
                 format!("{name}, a Java method without a proven operand plan")
             }
@@ -167,13 +182,12 @@ impl<'a> Answer<'a> {
 
     /// The part of the report `v` that holds its counts: the final statistics of a search that
     /// ran to its end (exit 0, or 10 for a POSTCONDITION false after it) or of a `--dfid` run,
-    /// else `stopped_bfs`, the totals where a failure stopped the breadth-first search. The
-    /// runner's own record of them is no substitute
+    /// else the totals where a failure stopped the breadth-first search
     fn totals<'v>(&self, v: &'v Value) -> &'v Value {
         if self.depth_first || matches!(self.exit, 0 | 10) {
             &v["stats"]
         } else {
-            &v["stopped_bfs"]
+            crate::harness::closing(v)
         }
     }
 
@@ -288,6 +302,18 @@ pub(crate) fn assert_verdict_declined(
 }
 
 /// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
+/// whole `answer`, on every backend under exact, `--compact` and `--spill` storage
+pub(crate) fn assert_every_run_answers(
+    module: &str,
+    extra: &[&str],
+    want: Tlc,
+    answer: &Answer<'_>,
+) {
+    for_each_storage(module, extra, |at, _, code, v| answer.assert(at, code, v));
+    assert_every_run(module, extra, &Expect::everywhere(want));
+}
+
+/// Asserts the fixture `module`, checked with the extra flags `extra`, reports `want`, and the
 /// whole `answer`, on the interpreter and the default backend, and that each compiled search
 /// asked for by name declines it for `why` under exact, `--compact` and `--spill` storage
 pub(crate) fn assert_every_run_declined(
@@ -301,6 +327,24 @@ pub(crate) fn assert_every_run_declined(
         tier0: want,
         ..Expect::everywhere(Tlc::Refused)
     };
+    for_each_storage(module, extra, |at, backend, code, v| {
+        if forced(backend) {
+            why.assert(at, code, v);
+        } else {
+            answer.assert(at, code, v);
+        }
+    });
+    assert_every_run(module, extra, &expect);
+}
+
+/// Checks the fixture `module` with the extra flags `extra` on every backend, with exact storage
+/// on all and `--compact` and `--spill` where a compiled search is asked for by name, giving
+/// `inspect` the run's label, backend, exit code and report
+fn for_each_storage(
+    module: &str,
+    extra: &[&str],
+    mut inspect: impl FnMut(&str, &str, Option<i32>, &Value),
+) {
     let dir = tempfile::tempdir().expect("a temp dir");
     for backend in EVERY_BACKEND {
         let spill = dir.path().join(format!("spill-{backend}"));
@@ -320,14 +364,9 @@ pub(crate) fn assert_every_run_declined(
                 .collect();
             let (code, v) = check_fixture_with(module, &args);
             let at = format!("{module} {extra:?} on {backend} {storage:?}");
-            if forced(backend) {
-                why.assert(&at, code, &v);
-            } else {
-                answer.assert(&at, code, &v);
-            }
+            inspect(&at, backend, code, &v);
         }
     }
-    assert_every_run(module, extra, &expect);
 }
 
 fn xs(v: &Value) -> Vec<i64> {

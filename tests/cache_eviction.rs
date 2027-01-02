@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, SystemTime},
 };
 use warpspec_cuda::compile::{CUBIN_CACHE_MAGIC, PTX_CACHE_HEADER};
@@ -24,46 +24,7 @@ fn check_cached(spec: &str, cache: &Path, args: &[&str]) -> (Option<i32>, Value)
     (out.status.code(), harness::json(&out))
 }
 
-/// A cache limit of 0 keeps nothing, so a rustc check builds its runner in a directory of
-/// its own and leaves neither the shared build area nor a runner entry under the cache
-#[test]
-fn a_zero_cache_limit_keeps_no_rustc_build_or_runner() {
-    for (flag, env) in [(true, false), (false, true)] {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
-        let mut cmd = harness::warpspec(&[
-            "check",
-            LOCK,
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--json",
-            "--threads",
-            "1",
-        ]);
-        cmd.arg("--cache-dir").arg(&cache);
-        if flag {
-            cmd.args(["--cache-max", "0"]);
-        }
-        if env {
-            cmd.env("WARPSPEC_CACHE_MAX", "0");
-        }
-        let out = cmd.output().unwrap();
-        let v = harness::json(&out);
-        assert_eq!(out.status.code(), Some(0), "flag {flag}: {v}");
-        assert_eq!(v["cpu_backend"], "rustc", "{v}");
-        assert_eq!(v["stats"]["distinct"], 20, "{v}");
-        assert!(v["cache"].is_null(), "{v}");
-        for area in ["v1/targets", "v1/models"] {
-            assert!(
-                !cache.join(area).exists(),
-                "flag {flag}: {area} was written"
-            );
-        }
-    }
-}
-
-/// A cache limit of 0 keeps no JIT code either: no image is written, so every check compiles
+/// A cache limit of 0 keeps no JIT code: no image is written, so every check compiles
 /// its own, and none names an entry a later check could read
 #[test]
 fn a_zero_cache_limit_keeps_no_jit_code() {
@@ -78,86 +39,6 @@ fn a_zero_cache_limit_keeps_no_jit_code() {
         assert!(v["cache"].is_null(), "{attempt}: {v}");
         assert!(!cache.join("v1/code").exists(), "{attempt}");
     }
-}
-
-/// Two cold rustc checks of one model race for its cache entry: one builds and stamps the
-/// runner, the other waits on the build and runs that runner rather than replace it. A runner
-/// whose bytes its stamp does not name is built again rather than run
-#[test]
-fn racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = dir.path().join("cache");
-    let spawn = || {
-        harness::warpspec(&[
-            "check",
-            LOCK,
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--json",
-            "--threads",
-            "1",
-        ])
-        .arg("--cache-dir")
-        .arg(&cache)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
-    };
-    let racers = [spawn(), spawn()];
-    let reports: Vec<Value> = racers
-        .into_iter()
-        .map(|child| {
-            let out = child.wait_with_output().unwrap();
-            let v = harness::json(&out);
-            assert_eq!(out.status.code(), Some(0), "{v}");
-            assert_eq!(v["cpu_backend"], "rustc", "{v}");
-            assert_eq!(v["stats"]["distinct"], 20, "{v}");
-            assert_eq!(v["stats"]["generated"], 49, "{v}");
-            v
-        })
-        .collect();
-    let mut hits: Vec<bool> = reports
-        .iter()
-        .map(|v| v["cache"]["hit"].as_bool().expect("a cache entry"))
-        .collect();
-    hits.sort();
-    assert_eq!(hits, [false, true], "{reports:?}");
-    assert_eq!(reports[0]["cache"]["key"], reports[1]["cache"]["key"]);
-    assert_eq!(reports[0]["cache"]["dir"], reports[1]["cache"]["dir"]);
-    let entry = Path::new(reports[0]["cache"]["dir"].as_str().unwrap());
-    assert_eq!(
-        fs::read_to_string(entry.join(".warpspec-model")).unwrap(),
-        format!(
-            "warpspec-model\n{}\n",
-            reports[0]["cache"]["key"].as_str().unwrap()
-        )
-    );
-    let stamp = fs::read_to_string(entry.join(".warpspec-runner")).unwrap();
-    assert!(stamp.starts_with("warpspec-runner\n"), "{stamp}");
-    let (code, warm) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
-    assert_eq!(code, Some(0), "{warm}");
-    assert_eq!(warm["cache"]["hit"], true, "{warm}");
-    assert_eq!(warm["cache"]["dir"], reports[0]["cache"]["dir"]);
-    assert_eq!(
-        fs::read_to_string(entry.join(".warpspec-runner")).unwrap(),
-        stamp
-    );
-    let exe = entry.join(format!("runner{}", std::env::consts::EXE_SUFFIX));
-    let bytes = fs::read(&exe).unwrap();
-    fs::write(&exe, &bytes[..bytes.len() / 2]).unwrap();
-    let (code, rebuilt) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
-    assert_eq!(code, Some(0), "{rebuilt}");
-    assert_eq!(rebuilt["cache"]["hit"], false, "{rebuilt}");
-    assert_eq!(rebuilt["stats"]["distinct"], 20, "{rebuilt}");
-    // linkers that timestamp their output give the new runner other bytes, so the check that its
-    // stamp names them is a later check taking it from the cache
-    let (code, kept) = check_cached(LOCK, &cache, &["--cpu-backend", "rustc"]);
-    assert_eq!(code, Some(0), "{kept}");
-    assert_eq!(kept["cache"]["hit"], true, "{kept}");
-    assert_eq!(kept["cache"]["dir"], reports[0]["cache"]["dir"]);
-    assert_eq!(kept["stats"]["distinct"], 20, "{kept}");
 }
 
 /// Only an answer names the cache entry its code came from: a check stopped after the JIT
@@ -625,8 +506,10 @@ fn symlinked_areas_never_contribute_entries_or_lose_files() {
     }
 }
 
+/// A directory old rustc runners were built in counts toward the default limit, which it alone
+/// can pass. The next check to write removes it and keeps its own image
 #[test]
-fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
+fn the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let name = "e".repeat(64);
@@ -638,13 +521,6 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
         .unwrap()
         .set_len(129 << 20)
         .unwrap();
-    for hit in [false, true] {
-        let (exit, report) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
-        assert_eq!(exit, Some(0), "{report}");
-        assert_eq!(report["stats"]["distinct"], 20);
-        assert_eq!(report["stats"]["generated"], 49);
-        assert_eq!(report["cache"]["hit"], hit);
-    }
     let cache = |args: &[&str]| {
         let out = harness::warpspec(&["cache", "--json", "--cache-dir"])
             .arg(root)
@@ -663,10 +539,15 @@ fn the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget() {
             .iter()
             .any(|e| e["area"] == "target" && e["bytes"] == bytes && e["old"] == false)
     );
-    assert_eq!(
-        cache(&["prune", "--target", "--max-bytes", "0"])["removed_bytes"],
-        bytes
-    );
+    let prune = ["prune", "--dry-run", "--target", "--max-bytes", "0"];
+    assert_eq!(cache(&prune)["removed_bytes"], bytes);
+    for hit in [false, true] {
+        let (exit, report) = check_cached(LOCK, root, &["--cpu-backend", "jit"]);
+        assert_eq!(exit, Some(0), "{report}");
+        assert_eq!(report["stats"]["distinct"], 20);
+        assert_eq!(report["stats"]["generated"], 49);
+        assert_eq!(report["cache"]["hit"], hit);
+    }
     assert!(!target.exists());
 }
 

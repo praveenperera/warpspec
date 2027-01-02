@@ -181,7 +181,7 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
                 visit: Visit::Iteration {
                     limit: nz(2),
                     depth: nz(1),
-                    unchecked: 3,
+                    unchecked: Unchecked::Exactly(3),
                 },
                 emissions: vec![child(1)],
             }]),
@@ -194,18 +194,19 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
         };
         let exit = |e| SearchExit::Dfid(DfidExit::ExpansionFailure(e));
         assert_eq!(round(search.clone(), exit(e.clone())), dfid(5, 2));
-        // a walk stops at a constraint's error, short of the vector DFID counts
+        // TLC counts the action's whole vector before the constraint that raises, here on the
+        // second of five successors
         let mut cut = e.clone();
         cut.failure = ExpansionFault::Constraint {
             occurrence: occ(2),
             constraint: ConstraintKind::State,
             fault: fault(),
         };
-        reject(search.clone(), exit(cut));
+        assert_eq!(round(search.clone(), exit(cut)), dfid(6, 2));
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),
-            unchecked: u64::MAX,
+            unchecked: Unchecked::Exactly(u64::MAX),
         };
         reject(search, exit(e));
     }
@@ -526,6 +527,8 @@ fn walks(selected_walk: Option<u64>) -> Search {
         requested: nz(5),
         selected_walk,
         actions: 1,
+        refuse_draws: false,
+        keep_behaviors: false,
     })
 }
 fn sim(initial: u64, generated: u64, completed_walks: u64, end: WalkEnd) -> SearchExit {
@@ -590,7 +593,7 @@ fn simulation_counts_complete_emissions_only_even_when_pruned() {
         successors: vec![],
         failure: ExpansionFault::SuccessorUnassigned {
             occurrence: occ(1),
-            state: PartialState { words: vec![None] },
+            state: Some(PartialState { words: vec![None] }),
         },
     };
     assert_eq!(
@@ -1166,7 +1169,7 @@ fn initial_and_successor_checks_obey_their_own_scan_rules() {
 fn simulation_and_worker_place_unassigned_on_opposite_sides_of_the_increment() {
     let failure = ExpansionFault::SuccessorUnassigned {
         occurrence: occ(0),
-        state: PartialState { words: vec![None] },
+        state: Some(PartialState { words: vec![None] }),
     };
     assert_eq!(
         round(
@@ -1217,7 +1220,7 @@ fn dfid_rebuilds_each_occurrence_in_each_iteration() {
             visit: Visit::Iteration {
                 limit: nz(limit),
                 depth: nz(1),
-                unchecked: 0,
+                unchecked: Unchecked::Exactly(0),
             },
             emissions: vec![emit(0, new(limit))],
         })
@@ -1244,7 +1247,7 @@ fn dfid_marks_require_the_active_stack_and_a_new_iteration_to_reexpand() {
     let iteration = |limit, depth| Visit::Iteration {
         limit: nz(limit),
         depth: nz(depth),
-        unchecked: 0,
+        unchecked: Unchecked::Exactly(0),
     };
     let mut h = history(vec![
         Expansion {
@@ -1461,7 +1464,7 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
     });
     let unassigned = ExpansionFault::SuccessorUnassigned {
         occurrence: occ(2),
-        state: PartialState { words: vec![None] },
+        state: Some(PartialState { words: vec![None] }),
     };
     let raise = |constraint| ExpansionFault::Constraint {
         occurrence: occ(3),

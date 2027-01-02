@@ -20,9 +20,13 @@ pub(super) struct Draw<'a> {
     pub(super) rng: &'a mut Rng,
     pub(super) retries: &'a mut Rng,
     pub(super) refuse: bool,
+    /// Whether the constraints on every candidate may run before the draw, as nothing shows it
+    pub(super) classify: bool,
 }
 
-/// Keep choice and retry draws separate so pruning cannot shift a later kept-state draw
+/// Keep choice and retry draws separate so pruning cannot shift a later kept-state draw. TLC
+/// evaluates the choices it tries and no other, so a step has effects, or constraints that show
+/// when they run, only where it has one choice
 pub(super) fn generate_one(
     m: &Machine<'_>,
     cur: &[Value],
@@ -41,17 +45,13 @@ pub(super) fn generate_one(
             m.budget().tick()?;
             emitted += 1;
             let state: Vec<_> = t.iter().cloned().collect();
-            // only effect-free constraints classify draws; the selected check owns any error
-            let eligible = check_constraint(m, &state, level + 1).and_then(|ok| {
-                if ok {
-                    check_action_constraint(m, cur, &state, level)
-                } else {
-                    Ok(false)
-                }
-            });
+            // the selected check owns any error
+            let eligible = draw.classify
+                && matches!(check_constraint(m, &state, level + 1), Ok(true))
+                && matches!(check_action_constraint(m, cur, &state, level), Ok(true));
             let _level = m.at_level(level);
             let item = (state, act.clone(), cursor.advance(act.split())?);
-            if matches!(eligible, Ok(true)) {
+            if eligible {
                 kept.push(item);
             } else {
                 other.push(Ok(item));
@@ -65,13 +65,8 @@ pub(super) fn generate_one(
             other.push(Err((e, cursor)));
         }
     }
-    if emitted > 1
-        && m.prog
-            .plan
-            .next
-            .as_ref()
-            .is_some_and(|e| m.prog.uses.expr(e).observable())
-    {
+    let next_shows = (m.prog.plan.next.as_ref()).is_some_and(|e| m.prog.uses.expr(e).observable());
+    if emitted > 1 && next_shows || !draw.classify && kept.len() + other.len() > 1 {
         return Err(generation_effects());
     }
     if draw.refuse && kept.len() + other.len() > 1 {

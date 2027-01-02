@@ -205,9 +205,19 @@ pub(crate) struct ResolvedChecks<'p> {
     /// How each PROPERTY only startup could split is checked
     pub(crate) notes: Vec<String>,
     pub(super) schedule: Vec<Entry>,
+    /// Whether `--skip-liveness` left out a `[][A]_v` or temporal conjunct
+    skipped_steps: bool,
 }
 
 impl<'p> ResolvedChecks<'p> {
+    /// Whether TLC refuses a cfg that gives these checks no Next
+    pub(super) fn need_next(&self) -> bool {
+        self.skipped_steps
+            || !(self.invariants.is_empty()
+                && self.action_props.is_empty()
+                && self.temporal.is_empty())
+    }
+
     /// Whether a fixed fingerprint table (`--slots`) bounds the search. It does not when an
     /// initial-state or `[][A]_v` PROPERTY is checked: a full table would stop the run before
     /// the step that fails
@@ -785,7 +795,11 @@ impl<'p> Split<'_, '_, 'p> {
             Property::Invariant(p) => {
                 active(p, ActiveId::Invariant(out.invariants.push(scoped(p))))
             }
-            _ if self.m.prog.skip_liveness => Decision::Disabled,
+            Property::Initial(_) if self.m.prog.skip_liveness => Decision::Disabled,
+            Property::Step(_) | Property::Temporal(_) if self.m.prog.skip_liveness => {
+                out.skipped_steps = true;
+                Decision::Disabled
+            }
             Property::Initial(p) => active(p, ActiveId::Initial(out.init_props.push(scoped(p)))),
             Property::Step(p) => active(p, ActiveId::Action(out.action_props.push(scoped(p)))),
             Property::Temporal(expr) => {

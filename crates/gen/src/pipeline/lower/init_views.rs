@@ -4,6 +4,7 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::{ModuleBuilder, StagedVal};
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Pass};
+use warpspec_lir::{CheckCoverage, MissingChecks};
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
@@ -15,6 +16,10 @@ use super::state::Field;
 use super::stop::{LR, LowerError, Stop, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role, ViewKey, ViewShape};
 use super::{U32, arena, check_arena_sink, init, intern_spec, live, symmetry, words_ty};
+
+/// These modules answer one question at compile time and are never a runner's, so no verdict may
+/// come from them
+const SCRATCH: CheckCoverage = CheckCoverage::Incomplete(MissingChecks::ConfiguredAndPruned);
 
 /// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
 /// schema gives it, or none without a VIEW
@@ -72,7 +77,7 @@ pub(in crate::pipeline) fn initial_views(
     init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), ControlledError> {
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
     l.declare(&mut out)?;
     if let (Some(group), Some(mode)) = (l.symmetry, l.symmetry_mode) {
         symmetry::canon(&mut out, l, group, mode, words)?;
@@ -171,7 +176,9 @@ pub(in crate::pipeline) struct FailingInit {
 
 /// Each initial state the CONSTRAINT prunes that fails an invariant or an initial-state
 /// PROPERTY, which TLC still checks there in that order, evaluated on the LIR interpreter
-/// through the same lowering the search runs. A pruned state the layout cannot hold is declined
+/// through the same lowering the search runs. A pruned state the layout cannot hold is declined.
+/// None where an invariant calls the checker's runtime, as only the search can check the state
+/// then, in its turn of [`Meta::unkeyed_init`](warpspec_lir::ir::Meta::unkeyed_init)
 pub(in crate::pipeline) fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
@@ -182,15 +189,10 @@ pub(in crate::pipeline) fn initial_pruned(
     if init.pruned.is_empty() {
         return Ok(Vec::new());
     }
-    // this evaluator has no runtime at the pruned occurrence's position in Init
     if program.invariants.iter().any(invariant_needs_runtime) {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "a runtime invariant on a pruned initial state".into(),
-        }
-        .into());
+        return Ok(Vec::new());
     }
-    let mut out = ModuleBuilder::with_budget(*budget);
+    let mut out = ModuleBuilder::with_budget(*budget, SCRATCH);
     l.declare(&mut out)?;
     invariants_fn(&mut out, l, program, words)?;
     let properties = program.live.iter().flat_map(|l| l.init_properties());
@@ -303,17 +305,12 @@ pub(in crate::pipeline) fn initial_evidence(
                         let Some(predicate) = input.checks.constraints.get(*index) else {
                             return bug("initial constraint outside the active checks");
                         };
-                        let Some(name) = predicate.name else {
-                            return Err(DeclineRule::InitPartialFault
-                                .with_detail("a raising initial _POSSIBLE tracker")
-                                .into());
-                        };
                         let which = Check {
                             index: u32::try_from(*index).map_err(|_| {
                                 DeclineRule::LoweringCapacityLimit
                                     .with_detail("too many initial constraints")
                             })?,
-                            name: name
+                            name: (predicate.name)
                                 .to_owned()
                                 .try_into()
                                 .map_err(|_| Stop::Bug("empty constraint name".into()))?,

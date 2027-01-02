@@ -523,10 +523,10 @@ pub struct ModelRuntime {
     /// The search runs on one worker, as it writes TLC's registers or draws; Init's writes,
     /// which `start` records, and the search's reads and prints leave it false
     pub one_worker: bool,
-    /// Version 12: the search prints with Print or PrintT, so one worker checks in TLC's
+    /// The search prints with Print or PrintT, so one worker checks in TLC's
     /// order; Init's prints alone, which `start` records, leave it false
     pub prints: bool,
-    /// Version 19: the following recovery fields are available
+    /// The following recovery fields are available
     pub recovery_known: bool,
     /// Init depends on the registers present before it runs
     pub init_reads: bool,
@@ -534,6 +534,41 @@ pub struct ModelRuntime {
     pub seeds: usize,
     /// Inclusive Next effect boundary by slot, empty for an effect-free Next
     pub recovery_through: U32Slice,
+    /// A CONSTRAINT or an ACTION_CONSTRAINT prints, or reads or writes a register
+    pub constraint_effects: bool,
+    /// An invariant does
+    pub invariant_effects: bool,
+    /// Registers used only as counters
+    pub revisits_counters: *const i64,
+    pub n_revisits_counters: usize,
+    /// The tableaux that decide which states TLC's temporal checks expand again, none where
+    /// doing so shows nothing
+    pub revisits_tableaux: *const TableauAbi,
+    pub n_revisits_tableaux: usize,
+}
+
+/// Version 21: the particles of one of TLC's tableau graphs, the first `init` of them initial
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TableauAbi {
+    pub particles: *const ParticleAbi,
+    pub n_particles: usize,
+    pub init: usize,
+    /// Reaching an accepting particle violates a check
+    pub safety: bool,
+}
+
+/// Version 21: one particle of a [`TableauAbi`]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ParticleAbi {
+    /// The state literals it tests in order, `atom << 1 | positive`
+    pub literals: U32Slice,
+    /// The particles it may step to
+    pub next: U32Slice,
+    /// A constant FALSE follows the literals
+    pub blocked: bool,
+    pub accepting: bool,
 }
 
 type InitFn = unsafe extern "C" fn(*mut c_void, EmitState, *mut c_void) -> u32;
@@ -967,11 +1002,9 @@ impl Drop for Installed {
     }
 }
 
-/// The checker's runtime as a new process has it: no register set, no Init effect pending,
-/// level 0 and nothing muted
+/// Leaves this thread no authority over TLC's registers and prints, as a new process has it
 fn fresh_runtime() {
-    crate::rt::begin();
-    crate::rt::set_level(0);
+    drop(crate::rt::Ending::guard());
 }
 
 /// Runs the claim search `request` over the model at `vt`, of `width`, installed for this call
@@ -984,7 +1017,7 @@ fn fresh_runtime() {
 /// # Safety
 /// As [`install_with`], for the duration of the call: `vt`, what it points at and the code its
 /// callbacks run must stay valid until this returns, and are never called after
-pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::Storage) -> Result<crate::HostExit> {
+pub unsafe fn claim_alone(vt: *const ModelVTable, width: Width, code: ModelCode, extras: Extras, request: &warpspec_abi::wire::claim::Request, storage: &crate::ResolvedStorage) -> Result<crate::HostExit> {
     // SAFETY: the caller keeps the table alive for this call
     unsafe { run_alone(vt, width, code, extras, crate::generated::ClaimSearch { model: request.model.as_str(), request, storage }) }
 }
@@ -1066,6 +1099,35 @@ fn intern(s: &str) -> &'static str {
 unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode, extras: Extras) -> Result<Loaded> {
     // SAFETY: the caller's contract
     unsafe { parse_checked(vt, lib, code, extras, None) }
+}
+
+/// # Safety
+/// As `install`
+unsafe fn parse_revisits(r: &ModelRuntime, atoms: usize) -> Result<Option<crate::rt::Revisits>> {
+    // SAFETY: the caller's contract, for every read below
+    let tableaux = unsafe { items(r.revisits_tableaux, r.n_revisits_tableaux, "revisits_tableaux")? };
+    if tableaux.is_empty() {
+        return Ok(None);
+    }
+    let counters = unsafe { items(r.revisits_counters, r.n_revisits_counters, "revisits_counters")? };
+    let mut parsed: Vec<crate::rt::Tableau> = Vec::with_capacity(tableaux.len());
+    for t in tableaux {
+        let particles = unsafe { items(t.particles, t.n_particles, "revisits_tableaux")? };
+        ensure!(t.init <= particles.len(), "a tableau with {} of {} particles initial", t.init, particles.len());
+        let mut of: Vec<crate::rt::Particle> = Vec::with_capacity(particles.len());
+        for p in particles {
+            let literals = unsafe { items(p.literals.ptr, p.literals.len, "a particle's literals")? };
+            let next = unsafe { items(p.next.ptr, p.next.len, "a particle's successors")? };
+            ensure!(literals.iter().all(|&l| ((l >> 1) as usize) < atoms), "a particle tests an atom past the {atoms} state atoms");
+            ensure!(next.iter().all(|&q| (q as usize) < particles.len()), "a particle steps past its tableau");
+            of.push((Vec::leak(literals.to_vec()), p.blocked, Vec::leak(next.to_vec()), p.accepting));
+        }
+        parsed.push((t.init, t.safety, Vec::leak(of)));
+    }
+    Ok(Some(crate::rt::Revisits {
+        counters: Vec::leak(counters.to_vec()),
+        tableaux: Vec::leak(parsed),
+    }))
 }
 
 /// # Safety
@@ -1189,29 +1251,22 @@ unsafe fn parse_checked(
         None
     } else {
         ensure!(vt.runtime.is_aligned(), "the runtime table's pointer is misaligned");
-        // a table before version 12 ends before `prints`, so only its own bytes are read,
-        // and a non-register-writing runtime library is conservatively treated as printing
-        let len = if version < 12 { std::mem::offset_of!(ModelRuntime, prints) } else if version < 19 { std::mem::offset_of!(ModelRuntime, recovery_known) } else { size_of::<ModelRuntime>() };
-        let mut r = std::mem::MaybeUninit::<ModelRuntime>::zeroed();
-        // SAFETY: the caller's contract, now that the version names this layout and its length
-        let r = unsafe {
-            std::ptr::copy_nonoverlapping(vt.runtime.cast::<u8>(), r.as_mut_ptr().cast::<u8>(), len);
-            r.assume_init()
-        };
+        ensure!(version >= 21, "a runtime table of model ABI version {version}, whose calls do not say which loop iteration makes them");
+        // SAFETY: the caller's contract, now that the version names this layout
+        let r = unsafe { *vt.runtime };
         let install = r.install.ok_or_else(|| required("runtime.install"))?;
         let start = r.start.ok_or_else(|| required("runtime.start"))?;
         // SAFETY: the ABI's install contract; the hooks are a static
         unsafe { install(vt.ctx, &crate::rt::HOOKS) };
-        let prints = if version >= 12 { r.prints } else { !r.one_worker };
         let recovery = if r.recovery_known {
             let cuts = r.recovery_through;
             ensure!(cuts.len == 0 || cuts.len == m.n_slots && cuts.len == ids.len(), "recovery effects need one TLC action per slot");
             // SAFETY: the versioned runtime table owns the slice for the library lifetime
             let cuts = unsafe { items(cuts.ptr, cuts.len, "recovery_through")? };
             ensure!(cuts.is_sorted() && cuts.windows(2).zip(ids.windows(2)).all(|(c, a)| a[0] != a[1] || c[0] == c[1]), "inconsistent TLC action effect boundaries");
-            Some(crate::rt::RecoveryEffects { seeds: r.seeds, init_reads: r.init_reads, through: Vec::leak(cuts.to_vec()) })
+            Some(crate::rt::RecoveryEffects { seeds: r.seeds, init_reads: r.init_reads, through: Vec::leak(cuts.to_vec()), checks: crate::rt::CheckUses { constraints: r.constraint_effects, invariants: r.invariant_effects }, revisits: unsafe { parse_revisits(&r, live.state_atoms)? } })
         } else { None };
-        Some((start, crate::rt::RuntimeMeta { one_worker: r.one_worker, prints, recovery, start: dynamic_start }))
+        Some((start, crate::rt::RuntimeMeta { one_worker: r.one_worker, prints: r.prints, recovery, start: dynamic_start }))
     };
     let (pruned, init_pruned) = if vt.pruned.is_null() {
         (None, &[][..])
@@ -3092,7 +3147,7 @@ mod tests {
                     unsafe { install(vt, None, P::meta().code) }.unwrap();
                     let got = outcome(search(&wide, 4, None));
                     assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
-                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() };
+                    let policy = crate::Storage { table: crate::StorageTable::Wide, ..Default::default() }.resolve().unwrap();
                     let refusal = with_dynamic!(D, crate::search::Visited::new::<D>(&policy, crate::search::Numbering::KeysAlone)).err().expect("no wide key");
                     assert_eq!(format!("error: {refusal}"), got);
                     unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
@@ -3255,7 +3310,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         for decode in [true, false] {
-            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap()).unwrap_err();
+            let err = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::standalone(None).unwrap()).unwrap_err();
             assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
         }
     }
@@ -3295,7 +3350,7 @@ mod tests {
                 install(vt, None, P::meta().code).unwrap();
             }
             for decode in [true, false] {
-                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::auto(None).unwrap());
+                let result = crate::liveness::run::<DynamicSpec<1>>(false, 1, decode, true, &crate::liveness::LiveSpill::standalone(None).unwrap());
                 if mismatch {
                     let err = result.unwrap_err();
                     assert_eq!(err.downcast_ref::<crate::HostStop>().unwrap().reason, warpspec_abi::StopReason::Unsupported);
@@ -3347,7 +3402,7 @@ mod tests {
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
         unsafe { install(vt, None, P::meta().code) }.unwrap();
         let got = run(&args(None, true));
-        assert!(got.contains("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported"), "{got}");
+        assert!(got.contains(&warpspec_abi::check_order::MergedTwice.to_string()), "{got}");
     }
 
     /// Failures are settled on the ordered walk, which a table before version 21 has none of, so
@@ -3509,27 +3564,26 @@ mod tests {
             refuse(&|v, _| v.pruned = pruned, "pruned.init_codes holds a code the ABI does not define");
         }
 
-        // version 11's runtime table ends before `prints`, so a non-writing runtime library is
-        // conservatively treated as printing; version 12 reads `prints` directly
+        // the runtime's calls changed in version 21, so a model built for an older one cannot
+        // make them
         unsafe extern "C" fn noop_rt_install(_: *mut c_void, _: *const crate::rt::Hooks) {}
         unsafe extern "C" fn noop_rt_start(_: *mut c_void) {}
-        let rt_prints = |version: u32, one_worker: bool, prints: bool| {
+        let with_runtime = |version: u32| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
-            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker, prints, recovery_known: false, init_reads: false, seeds: 0, recovery_through: u32s(&[]) }));
+            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker: false, prints: true, recovery_known: false, init_reads: false, seeds: 0, recovery_through: u32s(&[]), constraint_effects: false, invariant_effects: false, revisits_counters: std::ptr::null(), n_revisits_counters: 0, revisits_tableaux: std::ptr::null(), n_revisits_tableaux: 0 }));
             unsafe {
                 (*vt).abi_version = version;
                 (*vt).runtime = rt;
                 (*vt).invariant_failed = None;
                 (*vt).successors_batch = None;
             }
-            let loaded = unsafe { parse(vt, None, ModelCode::Library(0), Extras::default()) }.expect("a runtime table");
-            let r = loaded.meta.runtime.expect("runtime meta");
-            (r.one_worker, r.prints)
+            unsafe { parse(vt, None, ModelCode::Library(0), Extras::default()) }
         };
-        assert_eq!(rt_prints(11, false, false), (false, true));
-        assert_eq!(rt_prints(11, true, true), (true, false));
-        assert_eq!(rt_prints(12, false, false), (false, false));
-        assert_eq!(rt_prints(12, false, true), (false, true));
+        let loaded = with_runtime(21).expect("a runtime table");
+        let runtime = loaded.meta.runtime.expect("the model's runtime");
+        assert!((runtime.one_worker, runtime.prints) == (false, true) && runtime.recovery.is_none());
+        let why = with_runtime(20).err().expect("an older runtime table").to_string();
+        assert!(why.contains("a runtime table of model ABI version 20"), "{why}");
 
         // temporal PROPERTIES under SYMMETRY load: `liveness.rs` checks them over every state
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
@@ -3641,7 +3695,7 @@ mod tests {
             seen_states: false,
             search: Search::Bfs,
         };
-        let storage = crate::Storage::default();
+        let storage = crate::Storage::default().resolve().unwrap();
         let run = |unanswered| {
             let arena = ModelIntern {
                 export: Some(noop_export),
@@ -3997,7 +4051,7 @@ mod tests {
                 ModelCode::Library(0),
                 Extras::default(),
                 &req,
-                &crate::Storage::default(),
+                &crate::Storage::default().resolve().unwrap(),
             )
         }
         .expect_err("claim_alone must refuse while another model is installed");

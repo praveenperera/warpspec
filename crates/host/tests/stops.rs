@@ -3,88 +3,50 @@
 //! what TLC meets first with one worker, or with no answer where a table fills before that;
 //! `--no-deadlock` drops deadlocks without a rebuild
 
-#[path = "support/runner.rs"]
-mod runner;
+mod support;
 
-use std::path::PathBuf;
-
-use runner::warpspec_host;
 use serde_json::Value;
+use support::runner::warpspec_host;
+use support::{End, Job, fresh, path};
+use warpspec_abi::CapacityKind;
+use warpspec_abi::wire::claim::{Completion, InitFault, InitialCheck, Stop};
 
-/// The host's exit, stdout and stderr for `args`
-fn host(args: &[&str]) -> (bool, String, String) {
-    let out = warpspec_host().args(args).output().expect("run warpspec-host");
-    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
-}
-
-fn spill_dir(name: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stops").join(name);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-/// The CPU searches' extra arguments, by name
-fn modes(model: &str) -> Vec<(&'static str, Vec<String>)> {
-    let dir = spill_dir(model).to_string_lossy().into_owned();
-    let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+/// `model`'s safety search in each storage, by name
+fn modes(model: &str) -> Vec<(&'static str, Job)> {
+    let dir = fresh("stops", model);
+    let job = || Job::new(model).request(|r| r.liveness = false);
     vec![
-        ("plain, 1 thread", s(&["--threads", "1"])),
-        ("plain, 4 threads", s(&["--threads", "4"])),
-        ("compact", s(&["--threads", "4", "--compact", "65536"])),
-        ("spill", [s(&["--threads", "4", "--compact", "16", "--slots", "64", "--spill"]), vec![dir], s(&["--spill-ram", "0"])].concat()),
+        ("plain, 1 thread", job().workers(1)),
+        ("plain, 4 threads", job().workers(4)),
+        ("compact", job().workers(4).flags(&["--compact", "65536"])),
+        ("spill", job().workers(4).flags(&["--compact", "16", "--slots", "64", "--spill", path(&dir), "--spill-ram", "0"])),
     ]
 }
 
-/// `gen-cpu-bfs --model model` in `mode` with `extra`
-fn run(model: &str, mode: &[String], extra: &[&str]) -> (bool, String, String) {
-    let mut args = vec!["gen-cpu-bfs", "--model", model, "--skip-liveness"];
-    args.extend(mode.iter().map(String::as_str));
-    args.extend(extra);
-    host(&args)
-}
-
-/// The `checker error:` line of a stopped run
-fn error(stderr: &str) -> Option<String> {
-    stderr.lines().find_map(|l| l.split_once("checker error: ")).map(|(_, e)| e.trim_end_matches("\u{1b}[0m").to_string())
-}
-
-/// The trace JSON a stopped run prints on stdout
-fn trace(stdout: &str) -> Value {
-    stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or(Value::Null)
+/// The storage of a claim search no flag places
+fn default_storage() -> warpspec_host::ResolvedStorage {
+    warpspec_host::Storage::default().resolve().unwrap()
 }
 
 #[test]
 fn deadlock_outranks_a_deeper_invariant_in_every_search() {
-    for (name, mode) in modes("trace_deadinv") {
-        let (ok, stdout, stderr) = run("trace_deadinv", &mode, &[]);
-        assert!(!ok, "{name}");
-        assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name}: {stderr}");
-        let t = trace(&stdout);
-        assert_eq!(t["violation"]["kind"], "deadlock", "{name}: {t}");
-        assert_eq!(t["trace"].as_array().map(Vec::len), Some(2), "{name}: {t}");
-
+    for (name, job) in modes("trace_deadinv") {
+        let (what, trace) = job.run().safety();
+        assert_eq!((what.as_str(), trace.len()), ("deadlock", 2), "{name}");
         // without the deadlock the invariant one level deeper stops the run
-        let (ok, stdout, stderr) = run("trace_deadinv", &mode, &["--no-deadlock"]);
-        assert!(!ok, "{name}");
-        assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{name}: {stderr}");
-        assert_eq!(trace(&stdout)["trace"].as_array().map(Vec::len), Some(3), "{name}");
+        let (what, trace) = job.no_deadlock().run().safety();
+        assert_eq!((what.as_str(), trace.len()), ("invariant Inv", 3), "{name}");
     }
 }
 
 #[test]
 fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
     // level 60 holds 1891 states, so several workers share it; repeat to vary which one
-    // meets the error in Next first
-    for (name, mode) in modes("trace_samelevel") {
+    // meets the error in Next first. TLC meets a = 60's Inv before c = 60's error in Next
+    for (name, job) in modes("trace_samelevel") {
         for _ in 0..4 {
-            let (ok, stdout, stderr) = run("trace_samelevel", &mode, &[]);
-            assert!(!ok, "{name}");
-            // TLC meets a = 60's Inv before c = 60's
-            // error in Next, so the run stops on Inv alone, as TLC does
-            assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{name}: {stderr}");
-            let t = trace(&stdout);
-            assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "Inv"}), "{name}");
-            assert_eq!(t["trace"].as_array().map(Vec::len), Some(62), "{name}");
+            let (what, trace) = job.run().safety();
+            assert_eq!((what.as_str(), trace.len()), ("invariant Inv", 62), "{name}");
         }
     }
 }
@@ -93,54 +55,45 @@ fn invariant_outranks_an_error_in_next_whichever_worker_found_them() {
 fn no_deadlock_runs_on_in_every_search() {
     // TraceDeadlock's processes deadlock after two steps; without the check the search ends
     // with TLC's counts for CHECK_DEADLOCK FALSE
-    let mut counts = Vec::new();
-    for (name, mode) in modes("trace_deadlock") {
-        let (ok, _, stderr) = run("trace_deadlock", &mode, &[]);
-        assert!(!ok && error(&stderr).as_deref() == Some("deadlock"), "{name}: {stderr}");
-        let (ok, stdout, stderr) = run("trace_deadlock", &mode, &["--no-deadlock"]);
-        assert!(ok, "{name}: {stderr}");
-        let v: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-        counts.push((name, v["distinct"].as_u64().unwrap(), v["generated_all"].as_u64().unwrap(), v["depth"].as_u64().unwrap()));
+    for (name, job) in modes("trace_deadlock") {
+        assert_eq!(job.run().safety().0, "deadlock", "{name}");
+        // TLC v1.8.0 with CHECK_DEADLOCK FALSE: 15 states generated, 13 distinct, depth 7
+        assert_eq!(job.no_deadlock().run().passed(), (13, 15, 7), "{name}");
     }
 
-    // TLC v1.8.0 with CHECK_DEADLOCK FALSE: 15 states generated, 13 distinct, depth 7
-    assert!(counts.iter().all(|c| (c.1, c.2, c.3) == (13, 15, 7)), "{counts:?}");
-
     // the depth-first search too; its distinct count matches TLC's -dfid
-    let dfid = |extra: &[&str]| host(&[&["gen-cpu-dfid", "--model", "trace_deadlock", "--max-depth", "10", "--skip-liveness"], extra].concat());
-    let (ok, _, stderr) = dfid(&[]);
-    assert!(!ok && error(&stderr).as_deref() == Some("deadlock"), "{stderr}");
-    let (ok, stdout, stderr) = dfid(&["--no-deadlock"]);
-    assert!(ok, "{stderr}");
-    let v: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-    assert_eq!((v["distinct"].as_u64(), v["dfid"]["complete"].as_bool(), v["dfid"]["deadlock"].as_bool()), (Some(13), Some(true), Some(false)), "{v}");
+    let dfid = Job::new("trace_deadlock")
+        .request(|r| r.search = Search::Dfid { bound: 10.try_into().unwrap(), max_set_size: 1_000_000.try_into().unwrap() });
+    let stopped = dfid.run();
+    let SearchExit::Dfid(DfidExit::ExpansionFailure(stop)) = stopped.claim.outcome() else { panic!("{stopped:?}") };
+    assert_eq!(stop.failure, ExpansionFault::Deadlock);
+    let whole = dfid.no_deadlock().run();
+    let SearchExit::Dfid(DfidExit::Finished { completion, counts, .. }) = whole.claim.outcome() else { panic!("{whole:?}") };
+    assert_eq!((completion, counts.distinct), (&Completion::Exhausted, 13));
 }
 
 #[test]
 fn a_full_table_ends_the_search_before_a_later_deadlock() {
     // x = 0 has five successors, more than four slots hold. x = 1, after it in the same level,
     // deadlocks, which the search never gets to, so it has no answer
-    let dir = spill_dir("trace_widedead").to_string_lossy().into_owned();
-    let exact = ["--slots", "4"];
-    let compact = ["--compact", "16", "--slots", "4"];
-    let spill = [&compact[..], &["--spill", &dir, "--spill-ram", "0"]].concat();
-    for (name, sizes) in [("exact", &exact[..]), ("compact", &compact[..]), ("spill", &spill[..])] {
-        for threads in ["1", "4"] {
-            let mode = |sizes: &[&str]| [&["--threads", threads], sizes].concat().into_iter().map(String::from).collect::<Vec<_>>();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(sizes), &[]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("table full"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert!(t["violation"].is_null() && t["trace"].is_null(), "{name} on {threads} threads: {t}");
-
+    let dir = fresh("stops", "trace_widedead");
+    let storages: [(&str, &[&str]); 3] = [
+        ("exact", &[]),
+        ("compact", &["--compact", "16"]),
+        ("spill", &["--compact", "16", "--spill", path(&dir), "--spill-ram", "0"]),
+    ];
+    for (name, flags) in storages {
+        for workers in [1, 4] {
+            let sized = |slots: &str| Job::new("trace_widedead").workers(workers).flags(flags).flags(&["--slots", slots]).run();
+            let full = sized("4").end();
+            assert!(
+                matches!(&full, End::Stopped(Stop::Capacity { limit: CapacityKind::TableFull, .. })),
+                "{name} on {workers} threads: {full:?}"
+            );
             // with room for them the deadlock stops it
-            let roomy: Vec<&str> = sizes.iter().map(|&a| if a == "4" { "64" } else { a }).collect();
-            let (ok, stdout, stderr) = run("trace_widedead", &mode(&roomy), &[]);
-            assert!(!ok, "{name}");
-            assert_eq!(error(&stderr).as_deref(), Some("deadlock"), "{name} on {threads} threads: {stderr}");
-            let t = trace(&stdout);
-            assert_eq!(t["trace"].as_array().map(Vec::len), Some(1), "{name}: {t}");
-            assert_eq!(t["trace"][0]["vars"]["x"], 1, "{name}: {t}");
+            let (what, trace) = sized("64").safety();
+            assert_eq!(what, "deadlock", "{name} on {workers} threads");
+            assert_eq!(trace, [serde_json::json!({"x": 1})], "{name} on {workers} threads");
         }
     }
 }
@@ -150,69 +103,54 @@ fn failed_initial_invariant_outranks_a_full_table() {
     // a level table of one slot has room for x = 0, the first initial state, which fails
     // NonZero, and not for x = 1; Init's walk checks the initial states in TLC's order before
     // the compact search seeds its table, so the run stops on NonZero before the table fills
-    let (ok, stdout, stderr) = run("trace_initinv", &["--threads", "1", "--compact", "16", "--slots", "1"].map(String::from), &[]);
-    assert!(!ok);
-    assert_eq!(error(&stderr).as_deref(), Some("invariant violated: NonZero"), "{stderr}");
-    let t = trace(&stdout);
-    assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "NonZero"}), "{t}");
-    assert_eq!(t["trace"][0]["vars"]["x"], 0, "{t}");
+    let (what, trace) = Job::new("trace_initinv").workers(1).flags(&["--compact", "16", "--slots", "1"]).run().safety();
+    assert_eq!(what, "invariant NonZero");
+    assert_eq!(trace, [serde_json::json!({"x": 0})]);
 }
 
 #[test]
 fn an_invariant_failed_before_the_table_fills_is_the_answer() {
     // x = 0 has five successors, all failing Small, and a table of four slots. The search
     // checks each as it finds it, so it stops at the first, as TLC does
-    let dir = spill_dir("trace_widenext").to_string_lossy().into_owned();
-    let compact = ["--threads", "1", "--compact", "16", "--slots", "4"];
-    let spill = [&compact[..], &["--spill", &dir, "--spill-ram", "0"]].concat();
-    for (name, mode) in [("compact", &compact[..]), ("spill", &spill[..])] {
-        let (ok, stdout, stderr) = run("trace_widenext", &mode.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &[]);
-        assert!(!ok, "{name}");
-        assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Small"), "{name}: {stderr}");
-        let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "invariant", "name": "Small"}), "{name}: {t}");
+    let dir = fresh("stops", "trace_widenext");
+    for (name, spill) in [("compact", &[][..]), ("spill", &["--spill", path(&dir), "--spill-ram", "0"])] {
+        let ran = Job::new("trace_widenext").workers(1).flags(&["--compact", "16", "--slots", "4"]).flags(spill).run();
+        let (what, trace) = ran.safety();
+        assert_eq!(what, "invariant Small", "{name}");
         // TLC v1.8.0: x = 0, then its first successor
-        let xs: Vec<_> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
-        assert_eq!(xs, [0, 2], "{name}: {t}");
+        assert_eq!(trace, [serde_json::json!({"x": 0}), serde_json::json!({"x": 2})], "{name}");
     }
 }
 
 /// The checked-in snapshot of a model lowered before the ordered walk says that an action
-/// raised but not which build did, so a search that meets it stops with no answer. The
-/// fixtures above and `an_error_in_next_prints_its_trace` have the walk
+/// raised but not which build did, so a search that meets it stops with no answer
 #[test]
 fn a_snapshot_without_the_ordered_walk_gives_no_answer_at_an_error() {
-    for (name, mode) in modes("trace_overflow") {
-        let (ok, stdout, stderr) = run("trace_overflow", &mode, &[]);
-        assert!(!ok, "{name}");
-        assert_eq!(error(&stderr).as_deref(), Some("missing original build evidence"), "{name}: {stderr}");
-        let t = trace(&stdout);
-        assert!(t["violation"].is_null() && t["trace"].is_null() && t["distinct"].is_null(), "{name}: {t}");
+    for (name, job) in modes("trace_overflow") {
+        let ran = job.run();
+        let End::Stopped(Stop::Internal { message }) = ran.end() else { panic!("{name}: {ran:?}") };
+        assert_eq!(message.as_str(), "missing original build evidence", "{name}");
+        assert_eq!(ran.claim.unverified_totals(), ClosingTotals::Unavailable, "{name}");
     }
 }
 
-/// A model whose VIEW fails on an initial state (`INIT_ERROR`, specs/regress/ViewEvalError.tla)
-/// stops once Init's states before it are checked, as TLC exits 75 with its totals there; an
-/// invariant one of those states violates is reported first, with its trace
+/// A model whose VIEW fails on an initial state (specs/regress/ViewEvalError.tla) stops once
+/// Init's states before it are checked, as TLC exits 75 with its totals there; an invariant one
+/// of those states violates is reported first, with its trace
 #[test]
 fn an_initial_states_failing_view_stops_after_inits_level() {
-    for threads in ["1", "4"] {
-        let mode = ["--threads".to_string(), threads.to_string()];
-        let (ok, stdout, stderr) = run("view_init_error", &mode, &[]);
-        assert!(!ok, "{threads} threads");
-        assert_eq!(error(&stderr).as_deref(), Some(warpspec_host::generated::INIT_VIEW_ERROR), "{threads} threads: {stderr}");
-        // no trace, and TLC's totals inside Init (2026.12.05, -workers 1): 2 states generated,
-        // 1 distinct, 1 left on the queue, depth 1
-        let t = trace(&stdout);
-        assert_eq!(t.get("trace"), None, "{threads} threads: {t}");
-        assert_eq!(t["stopped_bfs"], serde_json::json!({"depth": 1, "distinct": 1, "generated": 2, "init": null, "queue": 1}), "{threads} threads: {t}");
+    for workers in [1, 4] {
+        let ran = Job::new("view_init_error").workers(workers).run();
+        let SearchExit::Bfs(BfsExit::InitFailure(init)) = ran.claim.outcome() else { panic!("{ran:?}") };
+        assert!(matches!(init.failure, InitFault::Check(InitialCheck::View { .. })), "{:?}", init.failure);
+        // TLC's totals inside Init (2026.12.05, -workers 1): 2 states generated, 1 distinct,
+        // 1 left on the queue, depth 1
+        let ClosingTotals::Bfs(t) = ran.claim.unverified_totals() else { panic!("{ran:?}") };
+        assert_eq!((t.generated, t.distinct, t.queue, t.diameter), (2, 1, 1, 1), "{workers} workers");
 
-        let (ok, stdout, stderr) = run("view_init_inv", &mode, &[]);
-        assert!(!ok, "{threads} threads");
-        assert_eq!(error(&stderr).as_deref(), Some("invariant violated: Inv"), "{threads} threads: {stderr}");
-        let t = trace(&stdout);
-        assert_eq!(t["violation"]["name"], "Inv", "{threads} threads: {t}");
-        assert_eq!(t["trace"].as_array().map(|s| s.iter().map(|s| s["vars"]["x"].clone()).collect::<Vec<_>>()), Some(vec![Value::from(1)]), "{threads} threads: {t}");
+        let (what, trace) = Job::new("view_init_inv").workers(workers).run().safety();
+        assert_eq!(what, "invariant Inv", "{workers} workers");
+        assert_eq!(trace, [serde_json::json!({"x": 1})], "{workers} workers");
     }
 }
 
@@ -240,7 +178,7 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
         seen_states: true,
         search,
     };
-    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &Default::default())
+    let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(model, &request, &default_storage())
         .unwrap();
     let child = warpspec_host()
         .env(
@@ -255,7 +193,7 @@ fn claimed(model: &str, search: Search, liveness: bool) -> ExitClaim {
     let envelope: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(envelope["version"], warpspec_host::HOST_VERSION);
     assert_eq!(envelope.as_object().unwrap().len(), 9);
-    assert_eq!(envelope["walk_fault"], Value::Null);
+    assert_eq!(envelope["walk_handoff"], Value::Null);
     assert!(envelope.get("index").is_some());
     assert!(envelope.get("arena").is_some());
     assert!(envelope.get("checkpoint").is_some());
@@ -311,7 +249,7 @@ fn a_named_installed_model_only_answers_its_own_requests() {
     let bytes = warpspec_host::generated_claim::<warpspec_host::generated::Models>(
         "trace_initinv",
         &request,
-        &Default::default(),
+        &default_storage(),
     )
     .unwrap();
     assert_eq!(child.stdout, bytes);
@@ -382,6 +320,8 @@ fn original_init_stops_before_the_next_check() {
         requested: 2.try_into().unwrap(),
         selected_walk: None,
         actions: 1,
+        refuse_draws: false,
+        keep_behaviors: false,
     };
     for search in [Search::Simulate(walks.clone()), Search::Generate(walks)] {
         let claim = both("trace_initinv", search);
@@ -526,8 +466,11 @@ fn recorded_registers_and_invalid_state_sets() {
         SearchExit::Bfs(BfsExit::Finished { totals, roots: 1 }),
     )
     .unwrap();
-    let registers = || Registers::Recorded {
-        entries: vec![(3, -8)],
+    let registers = || {
+        Registers::Recorded(warpspec_abi::wire::ProposedEffects {
+            registers: vec![(3, -8)],
+            ..Default::default()
+        })
     };
     for states in [
         vec![vec![1]],
@@ -540,7 +483,7 @@ fn recorded_registers_and_invalid_state_sets() {
     }
     let run = HostExit::admit(claim, registers(), SeenStates::Verify {}).unwrap();
     let wire: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
-    assert_eq!(wire["registers"]["entries"], serde_json::json!([[3, -8]]));
+    assert_eq!(wire["registers"]["registers"], serde_json::json!([[3, -8]]));
     assert_eq!(wire["seen_states"]["kind"], "verify");
 }
 
@@ -562,14 +505,16 @@ fn search_mode<M: warpspec_host::generated::Registry>(model: &str, words: u64, s
         seen_states: true,
         search,
     };
-    M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap()
+    M::with(model, warpspec_host::generated::ClaimSearch { model, request: &request, storage: &default_storage() }).unwrap().unwrap()
 }
 
 #[test]
 fn runtime_claim_records_startup_registers() {
     let (claim, registers, _) = search_model::<Models>("register_model", 1).into_parts();
     assert!(matches!(claim.outcome(), SearchExit::Bfs(BfsExit::InitFailure(_))));
-    assert_eq!(registers, warpspec_host::Registers::Recorded { entries: vec![(3, -8)] });
+    let warpspec_host::Registers::Recorded(effects) = registers else { panic!("{registers:?}") };
+    assert_eq!(effects.registers, [(3, -8)]);
+    assert!(effects.prints.is_empty());
 }
 
 #[test]
@@ -620,7 +565,7 @@ fn a_string_named_model_binds_to_its_claim_name() {
     // the claim names the model by that string, and the run settles without rewriting it
     let run = ordered_claim("1:0123abcd");
     assert_eq!(run.claim().request().model.as_str(), "1:0123abcd");
-    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { model: run.claim().request().model.as_str(), request: run.claim().request(), storage: &Default::default() }).is_err());
+    assert!(ordered::Models::with("ordered_family", warpspec_host::generated::ClaimSearch { model: run.claim().request().model.as_str(), request: run.claim().request(), storage: &default_storage() }).is_err());
 }
 
 #[test]
@@ -755,7 +700,7 @@ fn parallel_parents_without_an_ordered_walk_report_missing_evidence() {
         seen_states: false,
         search: Search::Bfs,
     };
-    let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() };
+    let storage = warpspec_host::Storage { workers: Some(2.try_into().unwrap()), ..Default::default() }.resolve().unwrap();
     let run = Models::with("missing_walk", ClaimSearch { model: "missing_walk", request: &request, storage: &storage }).unwrap().unwrap();
     let SearchExit::Stopped(stop) = run.claim().outcome() else { panic!("{run:?}") };
     assert!(matches!(&stop.reason, Stop::Internal { message } if message.as_str() == "missing original build evidence"), "{stop:?}");
@@ -784,7 +729,7 @@ fn depth_limits_on_branching_models_match_tlc() {
                 max_set_size: 1_000_000.try_into().unwrap(),
             },
         };
-        let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &Default::default() }).unwrap().unwrap();
+        let exit = Builtins::with(model, ClaimSearch { model, request: &request, storage: &default_storage() }).unwrap().unwrap();
         let claim = exit.claim();
         assert_eq!(claim.unverified_totals(), ClosingTotals::Dfid(DfidCounts { generated, distinct }), "{model}: {:?}", claim.outcome());
         assert!(matches!(claim.outcome(), SearchExit::Dfid(DfidExit::Finished { completion: Completion::BoundReached, .. })));

@@ -93,16 +93,6 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
     for (site, defs, cfg, error, bfs, counts, dfid, dfid_counts, trace) in sites {
         for (kind, key) in keys {
             let name = format!("Get{kind}{site}");
-            let decline = match (site, kind) {
-                ("Kept" | "Pruned" | "ActionConstraint", _) => {
-                    Decline::Runner("unsupported construct in compiled model")
-                }
-                (_, "Negative") => Decline::Generation("a negative TLC register"),
-                ("Constraint", "StateBool" | "StateSet") => {
-                    Decline::Generation("a register key known only at run time")
-                }
-                _ => Decline::Generation("a register key that is neither an integer nor a string"),
-            };
             let (tla, cfg) = write_spec(
                 dir.path(),
                 &name,
@@ -116,17 +106,13 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                     }
                     let (code, v) = check(&tla, &cfg, backend, &mode);
                     let at = format!("{name} {mode:?} {backend}");
-                    if forced(backend) || !mode.is_empty() {
-                        assert_declined(&at, code, &v, decline);
-                        continue;
-                    }
                     Answer::new(bfs, counts).trace(trace).assert(&at, code, &v);
                     assert_eq!(v["error"]["kind"], error, "{at}: {v}");
                 }
                 let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "3".into()]);
                 let at = format!("{name} dfid {backend}");
-                if forced(backend) {
-                    assert_declined(&at, code, &v, decline);
+                if forced(backend) && site == "Init" {
+                    assert_declined(&at, code, &v, Decline::Runner("incomplete Init batch"));
                     continue;
                 }
                 // TLC prints no depth here
@@ -135,6 +121,39 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
                     .trace(trace)
                     .depth_first();
                 answer.assert(&at, code, &v);
+            }
+        }
+    }
+}
+
+/// An invariant reads a Java property on a successor CONSTRAINT prunes, which the check evaluates
+/// again for its witness. TLC 2026.11.28 raises Java's error for the empty name (exit 75), and
+/// gives the key itself for a name the JVM does not have, which breaks the invariant (exit 12)
+#[test]
+fn a_property_is_read_again_on_a_pruned_successor() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let defs = "Init == x = 0\nNext == x' = x + 1\nKeep == x < 1\n\
+                Inv == x = 0 \\/ TLCGet(@K@) = \"\"";
+    for (name, key, exit) in [
+        ("PrunedEmptyKey", "\"-D\"", 75),
+        ("PrunedUnknownKey", "\"-Dnope\"", 12),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(name, defs, key),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nINVARIANT Inv\n",
+        );
+        for backend in EVERY_BACKEND {
+            for mode in modes(dir.path(), name) {
+                if backend == "interp" && !mode.is_empty() {
+                    continue;
+                }
+                let (code, v) = check(&tla, &cfg, backend, &mode);
+                let at = format!("{name} {mode:?} {backend}");
+                Answer::new(exit, (1, 2, 1))
+                    .trace(&["x = 0", "x = 1"])
+                    .assert(&at, code, &v);
             }
         }
     }
@@ -159,10 +178,6 @@ fn a_key_that_prints_is_evaluated_once() {
     );
     for backend in EVERY_BACKEND {
         let (code, v) = check(&tla, &cfg, backend, &[]);
-        if forced(backend) {
-            crate::gen_error_class::Decline::Effects.assert(backend, code, &v);
-            continue;
-        }
         let answer = Answer::new(0, (1, 2, 1)).prints(&["<<\"c\", 1>>  \"-Dnope\""]);
         answer.assert(backend, code, &v);
     }

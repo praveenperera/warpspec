@@ -1,10 +1,11 @@
 //! The domains a binder ranges over and the locals each of its members opens
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
+use super::super::value::Demand;
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
@@ -49,8 +50,46 @@ impl<'a> Spec<'a> {
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        self.bound_sets(binds, env, st, id, |s, set| {
+            s.value_by(set, env, st, Demand::Listed)
+        })
+    }
+
+    /// [`Self::bind_sets`] for a quantifier of Init. TLC lists every domain before it binds a
+    /// member, so a lazy set's test that fails ends the walk before any state
+    pub(in crate::pipeline::specialize) fn listed_sets(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<Vec<CoreVal>> {
+        self.bound_sets(binds, env, st, id, |s, set| {
+            let whole = match s.attempt(|s| s.value_by(set, env, st, Demand::Listed)) {
+                Err(Halt::Decline(whole)) => whole,
+                r => return r,
+            };
+            let listed = s.attempt(|s| {
+                let stream = s.stream(set, env, st)?;
+                s.exhaust(&stream, st, set.id())
+            });
+            match listed {
+                Ok(()) | Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
+                Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
+            }
+        })
+    }
+
+    fn bound_sets(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
         st: &St,
         id: Option<ExprId>,
+        mut value: impl FnMut(&mut Self, &'a Expr) -> R<CoreVal>,
     ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
@@ -60,7 +99,7 @@ impl<'a> Spec<'a> {
                 Some(_) | None => {
                     let v = match self.kept_domains.get(&b.set.id()) {
                         Some(kept) => CoreVal::Static(kept.clone()),
-                        None => self.value(&b.set, env, st)?,
+                        None => value(self, &b.set)?,
                     };
                     self.enumerable(v, id)?
                 }
@@ -72,7 +111,7 @@ impl<'a> Spec<'a> {
 
     /// A decline of a tuple of names bound to a member TLC may hold as a function on `1..n`,
     /// which it refuses to take apart. Only CHOOSE and a function's application convert it
-    pub(super) fn binds_tuples(&self, st: &St, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
+    pub(super) fn binds_tuples(&self, st: &St<'a>, binds: &'a [Bind], env: &Env<'a>) -> R<()> {
         let mut bounds = binds.iter().filter(|b| b.tuple);
         let refused = bounds.find(|b| !lists_tuples(self.input, self.form_scope(st), &b.set, env));
         match refused {
@@ -92,7 +131,7 @@ impl<'a> Spec<'a> {
         &mut self,
         binds: &'a [Bind],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Vec<Domain>> {
         self.binds_tuples(st, binds, env)?;
@@ -108,7 +147,7 @@ impl<'a> Spec<'a> {
                     self.walked_interval(lo, hi, at)?
                 }
                 _ => {
-                    let v = self.value(&b.set, env, st)?;
+                    let v = self.value_by(&b.set, env, st, Demand::Listed)?;
                     Domain::Set(self.enumerable(v, id)?)
                 }
             };
@@ -118,7 +157,12 @@ impl<'a> Spec<'a> {
     }
 
     /// `lo..hi`, a set where both bounds are known and few enough members lie between them
-    fn walked_interval(&mut self, lo: CoreVal, hi: CoreVal, id: Option<ExprId>) -> R<Domain> {
+    pub(super) fn walked_interval(
+        &mut self,
+        lo: CoreVal,
+        hi: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<Domain> {
         let lo = self.integer(lo, FaultCause::EvalError, id)?;
         let hi = self.integer(hi, FaultCause::EvalError, id)?;
         let (Some(l), Some(h)) = (static_int(&lo), static_int(&hi)) else {
@@ -204,7 +248,11 @@ impl<'a> Spec<'a> {
         &mut self,
         domains: Vec<Domain>,
     ) -> (IterPlan, Vec<CoreVal>) {
-        let (bounds, members) = domains.into_iter().map(|d| self.bound(d)).unzip();
+        let (bounds, members): (Vec<PlanBound>, Vec<_>) =
+            domains.into_iter().map(|d| self.bound(d)).unzip();
+        if let [only] = bounds.as_slice() {
+            self.b.varies_in(only.elem, self.frames.loops);
+        }
         (IterPlan { bounds }, members)
     }
 

@@ -11,6 +11,9 @@
 //!   union puts its reducible side first (repeats included) or keeps written order; a lazy
 //!   `\cap`, `\` or filter enumerates the set it narrows, repeats included, keeping the members
 //!   its test admits; a quantifier ranges over the normalized set
+//! - TLC tests a member of a lazy set as it reaches it, once the members before it are states.
+//!   Where some test fails or needs the run, the stream carries the test
+//!   ([`Stream::Tested`]) and each member's own path runs it
 //! - Membership in `Nat`, `Int`, an interval, `SUBSET`, a function set, a record set or a
 //!   filter evaluates the set's parts once, eagerly, and then tests the member against them,
 //!   so a range or a field set with effects runs once. A record set walks the candidate's
@@ -20,12 +23,15 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+mod arms;
 mod binds;
+mod chosen;
 mod filter;
 mod masks;
 mod members;
 mod stream;
 mod structure;
+mod walk;
 
 use crate::pipeline::DeclineRule;
 use filter::union;
@@ -39,6 +45,7 @@ use super::env::{
     Bound, Callable, Env, LazyArgument, Scoped, Source, let_frame_untracked, lookup,
     push_untracked, push_untracked_from, track_env,
 };
+use super::value::{comparable, contains_model};
 use super::varying::varies;
 use super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_bool, too_large, unsupported};
 use crate::pipeline::analysis::{
@@ -52,7 +59,7 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::types::DeclineReason;
 
 pub(super) use binds::TupleWidth;
-pub(super) use stream::Stream;
+pub(super) use stream::{Members, Stream, Test};
 pub(super) use structure::ranked_fields;
 
 /// The frames a membership shape's sets are specialized in: a LET definition of no arguments
@@ -142,15 +149,20 @@ impl<'a> ShapeFrames<'a> for Env<'a> {
         let Some(frame) = at else {
             return Origin::Unknown;
         };
-        match &frame.from {
+        let held = match frame.slots.get(slot.idx as usize) {
+            Some(Bound::Val(v)) => Some(sorts::of(&v.value)),
+            Some(Bound::Lazy(_) | Bound::Op(_) | Bound::Let(_)) | None => None,
+        };
+        match (&frame.from, held) {
             // even a set-free value selected by EXCEPT can have a form-sensitive domain
-            Source::PartOf(update, outer) => Origin::PartOf(*update, outer.clone()),
-            _ if matches!(frame.slots.get(slot.idx as usize), Some(Bound::Val(v)) if !holds_set(&sorts::of(&v.value))) => {
-                Origin::Settled
-            }
-            Source::Startup => Origin::Settled,
-            Source::MemberOf(scoped) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
-            Source::Unknown => Origin::Unknown,
+            (Source::PartOf(update, outer), _) => Origin::PartOf(*update, outer.clone()),
+            (_, Some(s)) if !holds_set(&s) => match functionless(&s) {
+                true => Origin::Functionless,
+                false => Origin::Settled,
+            },
+            (Source::Startup, _) => Origin::Settled,
+            (Source::MemberOf(scoped), _) => Origin::MemberOf(scoped.expr, scoped.env.clone()),
+            (Source::Unknown, _) => Origin::Unknown,
         }
     }
 }
@@ -174,6 +186,7 @@ pub(super) fn member_frames<'a>(binds: &'a [Bind], env: &Env<'a>) -> Env<'a> {
 }
 
 /// A set as membership tests it, its parts evaluated
+#[derive(Clone)]
 pub(super) enum SetVal<'a> {
     Value(CoreVal),
     /// A set TLC may hold lazily without a syntactic structure this pass decomposes: testing
@@ -257,7 +270,7 @@ impl<'a> Spec<'a> {
     // how TLC holds a set
 
     /// How TLC holds the set `e` evaluates to
-    pub(super) fn form(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> SetClass {
+    pub(super) fn form(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> SetClass {
         set_form(
             self.input,
             self.form_scope(st),
@@ -268,7 +281,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether TLC lists the set `e` evaluates to, and every set inside it, canonically
-    pub(super) fn computed(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> bool {
+    pub(super) fn computed(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> bool {
         computed(
             self.input,
             self.form_scope(st),
@@ -279,7 +292,7 @@ impl<'a> Spec<'a> {
     }
 
     /// How TLC represents the function `e` evaluates to
-    pub(super) fn func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
+    pub(super) fn func_kind(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> FuncKind {
         func_kind(
             self.input,
             self.form_scope(st),
@@ -292,7 +305,7 @@ impl<'a> Spec<'a> {
     /// How TLC represents the function reached at `depth` before this update
     pub(super) fn func_kind_at(
         &self,
-        st: &St,
+        st: &St<'a>,
         update: ExceptUpdate<'a>,
         env: &Env<'a>,
         depth: usize,
@@ -308,7 +321,7 @@ impl<'a> Spec<'a> {
     }
 
     /// How TLC represents every function member of the set `e`
-    pub(super) fn member_func_kind(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> FuncKind {
+    pub(super) fn member_func_kind(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> FuncKind {
         member_func_kind(
             self.input,
             self.form_scope(st),
@@ -319,7 +332,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Whether enumerating `e` yields each member once without repeats
-    pub(super) fn enumerates_distinct(&self, st: &St, e: &'a Expr, env: &Env<'a>) -> bool {
+    pub(super) fn enumerates_distinct(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>) -> bool {
         enumerates_distinct(
             self.input,
             self.form_scope(st),
@@ -334,7 +347,7 @@ impl<'a> Spec<'a> {
     /// untracked frames created along the way
     pub(super) fn unwrap_set_tracked(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         env: &Env<'a>,
     ) -> Option<(&'a Expr, Env<'a>)> {
@@ -346,7 +359,13 @@ impl<'a> Spec<'a> {
     /// Whether TLC lists the evaluated value `v` of `e`, and every set inside it, canonically.
     /// A static empty set whose expression is proven TLC-reducible (`SetEnumValue` or
     /// `IntervalValue`) has zero members, so it is listed and contains no unlisted inner sets
-    pub(super) fn computed_val(&self, st: &St, e: &'a Expr, env: &Env<'a>, v: &CoreVal) -> bool {
+    pub(super) fn computed_val(
+        &self,
+        st: &St<'a>,
+        e: &'a Expr,
+        env: &Env<'a>,
+        v: &CoreVal,
+    ) -> bool {
         self.computed(st, e, env)
             || (matches!(v, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
                 && self.form(st, e, env).reduces() == Some(true))
@@ -417,7 +436,7 @@ impl<'a> Spec<'a> {
         domains: (&'a [Bind], Vec<CoreVal>),
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (binds, sets) = domains;
@@ -517,31 +536,66 @@ impl<'a> Spec<'a> {
     }
 
     /// The set `e` denotes as membership tests it, decomposed by the single `SetForm` owner
-    pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
-        let form = self.inspected(e, env, st);
+    pub(super) fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
+        let form = self.inspected(e, env, st, true);
         self.form_val(form, st)
     }
 
-    /// How TLC represents the set `e` denotes
+    /// [`Self::set_val`] of the set a `\cap`, `\` or `\subseteq` tests members against. TLC
+    /// compares each with the members of a written set in their order, so it need not sort them
+    pub(super) fn tested_set(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<SetVal<'a>> {
+        if let ExprKind::SetEnum(members) = &e.kind
+            && self.never_sorts(e, env, st)?
+        {
+            return Ok(SetVal::Listed(self.each_value(members, env, st)?));
+        }
+        self.set_val(e, env, st)
+    }
+
+    /// Whether `e` writes out members no order of TLC's compares, such as a number and a string
+    pub(super) fn never_sorts(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<bool> {
+        let ExprKind::SetEnum(members) = &e.kind else {
+            return Ok(false);
+        };
+        if members.len() < 2 {
+            return Ok(false);
+        }
+        let values = match self.trial(|s| s.each_value(members, env, st)) {
+            Ok(values) => values,
+            Err(Halt::Fails(_) | Halt::Decline(_)) => return Ok(false),
+            Err(halted @ Halt::Halted(_)) => return Err(halted),
+        };
+        if (members.iter().zip(&values)).any(|(x, v)| self.may_be_unlisted(st, x, env, v)) {
+            return Ok(false);
+        }
+        let sorts: Vec<_> = values.iter().map(sorts::of).collect();
+        let told = |sort: &Sort| !sorts::has_dynamic(sort) && !contains_model(sort);
+        Ok((sorts.iter().enumerate()).any(|(i, a)| {
+            (sorts[..i].iter()).any(|b| told(a) && told(b) && !comparable(a, b, self.types))
+        }))
+    }
+
+    /// How TLC represents the set `e` denotes, evaluated `fresh` or read from a value it kept
     pub(super) fn inspected(
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
+        fresh: bool,
     ) -> SetForm<'a, Env<'a>> {
         let form = inspect_set(
             self.input,
             self.form_scope(st),
             &self.facts.effects,
             self.active_frozen(),
-            e,
-            env,
+            (e, env),
+            fresh,
         );
         form.for_each_frame(&mut |f| track_env(&mut self.frames, f));
         form
     }
 
-    fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<SetVal<'a>> {
+    fn form_val(&mut self, form: SetForm<'a, Env<'a>>, st: &St<'a>) -> R<SetVal<'a>> {
         self.charge(1)?;
         match form {
             SetForm::SharedDomain => unsupported(

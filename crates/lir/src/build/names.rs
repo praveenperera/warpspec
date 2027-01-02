@@ -116,6 +116,9 @@ pub(crate) fn is_non_live_model_hook(name: &str) -> bool {
     matches!(
         name,
         "successors"
+            | "initial_states"
+            | "initial_constraint"
+            | "initial_view_fault"
             | "invariants_hold"
             | "invariant_failed"
             | "fingerprint"

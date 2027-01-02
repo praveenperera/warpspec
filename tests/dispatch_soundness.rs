@@ -490,39 +490,19 @@ Inv == 19 * 500 \notin s",
             assert_eq!(v["cpu_backend"], "interp", "{v}");
             assert_eq!(counts(&v), totals, "{v}");
         }
-<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
         for (cpu, flags) in crate::harness::active_rows(
             [
-                ("jit", &[][..]),
-                ("rustc", &[]),
-                ("auto", &["--compact", "32"]),
-                ("auto", &["--spill", spill.to_str().unwrap()]),
-                ("auto", &[flag, "1"]),
-                (AUTO_COLD, &[flag, "1"]),
+                ("jit", default_room),
+                ("rustc", default_room),
+                ("jit", &flag),
+                ("auto", &["--compact", "32", flag[0], flag[1]]),
+                (
+                    "auto",
+                    &["--spill", spill.to_str().unwrap(), flag[0], flag[1]],
+                ),
             ],
             |row| row.0,
         ) {
-||||||| 7e32ce302
-        for (cpu, flags) in [
-            ("jit", &[][..]),
-            ("rustc", &[]),
-            ("auto", &["--compact", "32"]),
-            ("auto", &["--spill", spill.to_str().unwrap()]),
-            ("auto", &[flag, "1"]),
-            (AUTO_COLD, &[flag, "1"]),
-        ] {
-=======
-        for (cpu, flags) in [
-            ("jit", default_room),
-            ("rustc", default_room),
-            ("jit", &flag),
-            ("auto", &["--compact", "32", flag[0], flag[1]]),
-            (
-                "auto",
-                &["--spill", spill.to_str().unwrap(), flag[0], flag[1]],
-            ),
-        ] {
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
             let flags = [&["--no-auto-widen"][..], flags].concat();
             let v = check(dir.path(), body, cfg, cpu, &flags, 1);
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
@@ -539,31 +519,15 @@ Init == x = 0 /\ y = 1
 Next == x + y < 81 /\ x' = y /\ y' = x + 2
 Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")"#;
     let cfg = "CHECK_DEADLOCK FALSE\nPOSTCONDITION Post";
-<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
     for (cpu, flags, exit) in crate::harness::active_rows(
         [
             (AUTO_COLD, &["--no-auto-widen"][..], 0),
             ("jit", &["--no-auto-widen"], 1),
             ("rustc", &["--no-auto-widen"], 1),
-            ("auto", &["--no-auto-widen", "--int-bits", "5"], 1),
+            (AUTO_COLD, &["--no-auto-widen", "--int-bits", "5"], 0),
         ],
         |row| row.0,
     ) {
-||||||| 7e32ce302
-    for (cpu, flags, exit) in [
-        (AUTO_COLD, &["--no-auto-widen"][..], 0),
-        ("jit", &["--no-auto-widen"], 1),
-        ("rustc", &["--no-auto-widen"], 1),
-        ("auto", &["--no-auto-widen", "--int-bits", "5"], 1),
-    ] {
-=======
-    for (cpu, flags, exit) in [
-        (AUTO_COLD, &["--no-auto-widen"][..], 0),
-        (AUTO_COLD, &["--no-auto-widen", "--int-bits", "5"], 0),
-        ("jit", &["--no-auto-widen"], 1),
-        ("rustc", &["--no-auto-widen"], 1),
-    ] {
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
         let dir = tempfile::tempdir().unwrap();
         let v = check(dir.path(), body, cfg, cpu, flags, exit);
         let rows = fs::read_to_string(dir.path().join("events.csv")).unwrap();

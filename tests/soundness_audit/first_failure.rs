@@ -9,7 +9,6 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
 use crate::harness::{AUTO_COLD, closing, json, repo, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -112,18 +111,9 @@ fn a_failed_step_stops_the_search_before_a_later_error() {
     let spill = dir.path().join("spill");
     let spill = arg(&spill);
     for b in BACKENDS.into_iter().chain(["interp"]) {
-        for (module, property, decline) in [
-            ("LivePureOrder", "Prop", None),
-            (
-                "LivePureOrderCdot",
-                "CdotProp",
-                Some(Decline::Generation(
-                    "an action-level or temporal form as a value",
-                )),
-            ),
-        ] {
+        for (module, property) in [("LivePureOrder", "Prop"), ("LivePureOrderCdot", "CdotProp")] {
             for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
-                if !extra.is_empty() && (b == "interp" || (b == AUTO_COLD && decline.is_some())) {
+                if !extra.is_empty() && b == "interp" {
                     continue;
                 }
                 let spec = regress.join(format!("{module}.tla"));
@@ -141,10 +131,6 @@ fn a_failed_step_stops_the_search_before_a_later_error() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{module} {b} {extra:?}: {v}");
-                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
-                    assert_declined(&at, out.status.code(), &v, why);
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(13), "{at}");
                 assert_eq!(v["violation"]["property"], property, "{at}");
                 assert_eq!(trace(&v), [json!({"x": 0}), json!({"x": 1})], "{at}");
@@ -384,7 +370,6 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (1u64, 2u64),
             [json!({"x": 0}), json!({"x": 1})],
             true,
-            None,
         ),
         (
             "CdotEarlyStop",
@@ -393,23 +378,16 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
             (2u64, 3u64),
             [json!({"x": 0}), json!({"x": 2})],
             false,
-            Some(Decline::Generation(
-                "action composition with checks on the outer step",
-            )),
         ),
     ];
     for b in BACKENDS.into_iter().chain(["interp"]) {
-        for (name, tla, cfg, want_totals, want_trace, pruned_last, decline) in &cases {
+        for (name, tla, cfg, want_totals, want_trace, pruned_last) in &cases {
             for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
-                if !extra.is_empty() && (b == "interp" || (b == AUTO_COLD && decline.is_some())) {
+                if !extra.is_empty() && b == "interp" {
                     continue;
                 }
                 let (code, v) = check(dir.path(), name, tla, cfg, b, extra);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                if let Some(why) = decline.filter(|_| forces_compiled(b)) {
-                    assert_declined(&at, code, &v, why);
-                    continue;
-                }
                 assert_eq!(code, Some(13), "{at}");
                 assert_eq!(v["violation"]["property"], "P", "{at}");
                 assert_eq!(totals(&v), *want_totals, "{at}");
@@ -822,19 +800,8 @@ fn reading_the_level_keeps_the_first_failing_liveness_atom() {
             }
             let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, cfg, b, extra);
             let at = format!("NextLevel {b} {extra:?}");
-            // spill requires a compiled search even under automatic selection
-            if forces_compiled(b) || !extra.is_empty() {
-                let message = if forces_compiled(b) {
-                    r#"unsupported effect: the named TLC register "level""#
-                } else {
-                    r#"compact tables, spill budgets and fixed frontiers require a compiled CPU search. Compilation stopped because unsupported effect: the named TLC register "level""#
-                };
-                assert_declined(&at, code, &v, Decline::Generation(message));
-                assert_eq!(v["error"]["message"], message, "{at}: {v}");
-            } else {
-                assert_atom_error(&at, code, &v, "StateGoal: state predicate 0", (2, 2, 1));
-                assert_eq!(closing(&v)["depth"], 2, "{at}: {v}");
-            }
+            assert_atom_error(&at, code, &v, "StateGoal: state predicate 0", (2, 2, 1));
+            assert_eq!(closing(&v)["depth"], 2, "{at}: {v}");
         }
     }
 }

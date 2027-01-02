@@ -11,3 +11,8 @@
 # case = "RuntimePrint"
 # modes = ["jit"]  # none for an option list
 # reason = "why losing this answer is accepted for now"
+
+[[change]]
+case = "EncodingOverflow"
+row_sha256 = "3b42bd43fea0016d34ed022424c2d175aa561790f2393e87297979e790f2d697"
+reason = "only the comment in EncodingOverflow.tla changed: a search now gives x the six bits its guard proves, where the comment said five. TLC and v0.4.0 ran again on the new file and answered as before in every mode"
