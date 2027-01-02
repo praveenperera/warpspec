@@ -368,11 +368,6 @@ pub const RUSTC_TESTS: &[RustcTest] = &[
     },
     RustcTest {
         path: "tests/check.rs",
-        test: "a_build_with_the_cache_off_compiles_the_model",
-        reason: "tests that the reference keeps the runner it builds",
-    },
-    RustcTest {
-        path: "tests/check.rs",
         test: "second_run_reuses_the_cached_rustc_runner",
         reason: "tests the cached runner",
     },
