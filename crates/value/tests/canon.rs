@@ -771,7 +771,23 @@ fn structural_kind_clashes_raise_only_where_tlc_always_faults() {
             cmp(&listed, x, y),
             Err(CheckError::Tlc(OpFault::KindClash { .. }))
         ));
-        // either may be a set TLC has yet to list, which it compares by its parts
+        // no set TLC has yet to list has such members, so it lists both
+        assert!(matches!(
+            t.eq(x, y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+    }
+    // [1..2 -> {0}] and [BOOLEAN -> BOOLEAN] differ in size once listed. Before that TLC
+    // compares their domains, which is its error
+    let on_ints = v.set(vec![v.seq(vec![v.int(0), v.int(0)])]);
+    let bools = [false, true];
+    let on_bools = v.set(
+        (bools.iter().flat_map(|a| bools.map(|b| (*a, b))))
+            .map(|(a, b)| v.fun(vec![(t.bool(false), t.bool(a)), (t.bool(true), t.bool(b))]))
+            .collect(),
+    );
+    for (x, y) in [(&on_ints, &on_bools), (&on_bools, &on_ints)] {
+        assert_eq!(eq(&listed, x, y), Ok(false));
         assert!(matches!(
             t.eq(x, y),
             Err(CheckError::Decline(Decline::Incomparable { .. }))

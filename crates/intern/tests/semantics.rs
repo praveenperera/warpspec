@@ -772,8 +772,11 @@ fn function_and_record_operators() {
     assert_eq!(a.rt_func_merge(ra, rb), Ok(r));
     assert_eq!(a.rt_override(st("a"), i(1)), Ok(ra));
     assert_eq!(a.rt_func_merge(a.empty_seq(), f), Ok(f));
-    // a record and a function on integers do not merge: their keys' sorts do not join
-    assert!(matches!(a.rt_func_merge(r, s3), Err(RtError::Decline(_))));
+    // TLC asks an integer key whether it equals a string one, which is its error
+    assert!(matches!(
+        a.rt_func_merge(r, s3),
+        Err(RtError::Tlc(OpFault::KindClash { .. }))
+    ));
 }
 
 #[test]
