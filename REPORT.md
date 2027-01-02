@@ -1,15 +1,17 @@
-READY: a363683112c9725e11e7295205690a30379601fd
+READY: e6b703844677cf2bb57e48227daf5ae5f51bab35
 Mode: 1 "permissionMode":"auto"
 
 # Status now (2027-01-02, continued by a new session)
 
 **What it closes:** everything given to this branch: outputs never overwrite inputs, `doctor`, `cache status`, cache ownership, the restored v0.4.0 tests, `--gpu-report` for specs with no behavior, `stats.seconds` as the search alone, and the warning for a cache that cannot be used. No product code is in progress. The branch can be merged at this commit.
 
-**Checks that ran:** see "Checks of the second round" and "Checks" below. fmt, clippy, `check-arch` and `check-internal-ids` passed at `03ded9ea`; only test files changed since.
+**New since `a3636831`:** `a25a8d3d` fixes a fault in the run times that a fresh review of the diff found. On a warm run, workers that waited for one compile, and a compile that waited for another, each added the same time. So `build_s` came out too large and `seconds` too small. The time now counts once. The new unit test `compile_time_counts_once_for_workers_that_wait_or_nest` fails on the old code (451 ms counted in 51 ms). `e6b70384` moves one comment.
 
-**Still running or missing:** the rest of `tests/check.rs` (97 of 227 ran), 60 filtered `soundness_audit` tests, the root suites `compiled_admission`, `dispatch_soundness`, `dispatch_faults`, `tlc_ints`, and the gates on the last commit. Results follow here.
+**Checks at `e6b70384` so far, all pass:** `warpspec` unit tests 206, `search_time` 7, `warm_traced_cache` 7, `code_cache` 18, `cold_selection` 5, `cache_warning` 7. Everything else below ran at the commits named there.
 
-**Not a loss of this branch, but open:** `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` fail here and on the base commit, and v0.4.0 answered both.
+**Running at `e6b70384`, results follow here:** all of `tests/check.rs`, 60 filtered `soundness_audit` tests, `compiled_admission`, `dispatch_soundness`, `dispatch_faults`, `tlc_ints`, the other suites this change reaches, fmt, clippy, `check-arch`, `check-internal-ids` and the `crates/host` tests.
+
+**Not a loss of this branch, but open:** `a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `random_walks_check_several_temporal_properties` (`tests/check.rs`) fail here and on the base commit, and v0.4.0 answered both.
 
 **For the merge:** `cloud/cranelift-only` will conflict in `src/cache/**`, `src/cache.rs`, `src/dispatch.rs`, `doctor` and their tests. I have not merged the base or any other branch.
 
