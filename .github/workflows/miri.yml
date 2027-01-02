@@ -104,6 +104,11 @@ jobs:
           # the names an installed model hands the host live for the rest of the process
           MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- compiled::tests
           MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::bad_tables_are_refused model_abi::tests::a_version_reads_only_its_own_fields model_abi::tests::a_version_without_overflow_next_leaves_a_rebuild_unknown
+      - name: Check sessions over a compiled model table
+        run: |
+          set -euo pipefail
+          unset CARGO_TARGET_DIR
+          MIRIFLAGS=-Zmiri-ignore-leaks cargo miri test --locked --manifest-path crates/host/Cargo.toml --features dynamic --lib -- --exact model_abi::tests::session::a_session_searches_a_table_and_frees_it model_abi::tests::session::a_session_that_panics_frees_its_table model_abi::tests::session::a_refused_table_is_never_searched
 
   miri-tableau:
     needs: plan
