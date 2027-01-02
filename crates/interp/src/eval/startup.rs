@@ -115,6 +115,19 @@ impl<'p> Machine<'p> {
         self.startup.environment_loaded.get()
     }
 
+    /// Whether startup printed, queued or made a world write, touched a TLC register,
+    /// initialized IOUtils' environment, or consumed a clock or random draw
+    pub(crate) fn startup_had_effects(&self) -> bool {
+        self.output.prints.len() != 0
+            || !self.output.pending_writes.borrow().is_empty()
+            || !self.registers.values.borrow().is_empty()
+            || self.registers.writes.get() != 0
+            || self.output.changed_world.get()
+            || self.io_utils_initialized()
+            || !self.draw_position().is_zero()
+            || !matches!(self.random.draws.get(), crate::eval::Draws::None)
+    }
+
     /// Starts this machine where another of the same run left IOUtils: initialized there, its
     /// environment's names are already among those this machine's interner was seeded with
     pub(crate) fn thaw_io_utils(&self, initialized: bool) {

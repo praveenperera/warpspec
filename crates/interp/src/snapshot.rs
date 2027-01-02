@@ -69,7 +69,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree
 
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
-use crate::eval::{Draws, Fold, Machine, Queue, Register, RootEntry};
+use crate::eval::{Fold, Machine, Queue, Register, RootEntry};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value};
 use crate::reach::{Reached, searched_exprs};
@@ -414,13 +414,7 @@ impl FrozenSemanticStore {
             transferable(v)?;
             registers.push((k, encode(&mut buf, v)));
         }
-        let had_effects = m.output.prints.len() != 0
-            || !m.output.pending_writes.borrow().is_empty()
-            || !regs.is_empty()
-            || m.output.changed_world.get()
-            || m.io_utils_initialized()
-            || !m.draw_position().is_zero()
-            || !matches!(m.random.draws.get(), Draws::None);
+        let had_effects = m.startup_had_effects();
         Ok(FrozenSemanticStore {
             names,
             buf,

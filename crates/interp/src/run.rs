@@ -219,9 +219,45 @@ pub struct StartupReport {
     pub notes: Vec<String>,
     /// The temporal PROPERTIES under a SYMMETRY, where startup listed them
     pub under_symmetry: Option<UnderSymmetry>,
+    had_effects: bool,
+    observed_run_config: bool,
+    source_deps: Arc<SourceDeps>,
 }
 
 impl StartupReport {
+    /// Reconstructs a pure passing settled report from a verified warm cache entry
+    pub fn cached_pass(
+        messages: crate::CheckMessages,
+        notes: Vec<String>,
+        under_symmetry: Option<UnderSymmetry>,
+    ) -> Self {
+        Self {
+            messages,
+            verdict: Verdict::Passed,
+            prints: PrintLog::default(),
+            notes,
+            under_symmetry,
+            had_effects: false,
+            observed_run_config: false,
+            source_deps: Arc::default(),
+        }
+    }
+
+    /// Whether startup printed, wrote, touched registers, initialized IOUtils, or made a draw
+    pub fn had_effects(&self) -> bool {
+        self.had_effects
+    }
+
+    /// Whether startup read `TLCGet("config")`
+    pub fn observed_run_config(&self) -> bool {
+        self.observed_run_config
+    }
+
+    /// The source files and absent shadow paths startup loaded
+    pub fn source_deps(&self) -> &Arc<SourceDeps> {
+        &self.source_deps
+    }
+
     /// The same report without the lines the spec printed, for a caller that shows none of them
     pub fn without_prints(mut self) -> Self {
         self.prints = PrintLog::default();
@@ -493,12 +529,17 @@ fn begin<'run, C: RunGrant, T>(
             verdict,
             under_symmetry,
         } => {
+            let had_effects = m.startup_had_effects();
+            let observed_run_config = m.startup.observed_run_config.get();
             return run(StartupOutcome::Settled(StartupReport {
                 messages: m.output.messages.take(),
                 verdict,
                 prints: m.output.prints.take(),
                 notes,
                 under_symmetry,
+                had_effects,
+                observed_run_config,
+                source_deps: Arc::clone(&prog.source_deps),
             }));
         }
         Begun::Searching(started) => started,
