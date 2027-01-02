@@ -6,13 +6,13 @@ use std::cmp::Ordering;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
-use warpspec_value::canon::{self, CanonValue, CheckError, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, CheckError, Held, Node, OpError, ops};
 
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
 use super::super::sets::TupleWidth;
 use super::super::value::{Demand, all_static, comparable};
-use super::super::{R, Spec, St, members, sorts, unsupported};
+use super::super::{R, Spec, St, is_set, members, sorts, unsupported};
 use super::Listing;
 use crate::pipeline::analysis::{Application, application};
 use crate::pipeline::core_ir::{
@@ -30,6 +30,20 @@ enum Sorting {
 
 /// The most members whose every pair is compared to tell whether TLC can sort them
 const SORTED_PAIRWISE: usize = 64;
+
+/// The members of `v` where it is a set, in no order where TLC fails to sort them
+fn listed(v: &CanonValue) -> Option<&[CanonValue]> {
+    match v.node() {
+        Node::Set(xs) | Node::Unsorted(xs) => Some(xs),
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => None,
+    }
+}
 
 impl<'a> Spec<'a> {
     /// In UNION `{f[x] : x \in S}`, a local `f == [x \in S |-> body]` needs no
@@ -180,8 +194,8 @@ impl<'a> Spec<'a> {
             return fails(self);
         }
         match self.tree.set(members.to_vec()) {
-            Ok(_) => return Ok(()),
-            Err(OpError::Decline(_) | OpError::Tlc(_)) => {}
+            Ok(set) if !matches!(set.node(), Node::Unsorted(_)) => return Ok(()),
+            Ok(_) | Err(OpError::Decline(_) | OpError::Tlc(_)) => {}
             Err(e @ OpError::Stop(_)) => return self.op(Err(e), id),
         }
         match self.sorting(members) {
@@ -200,15 +214,17 @@ impl<'a> Spec<'a> {
         if members.len() > SORTED_PAIRWISE {
             return Sorting::Depends;
         }
+        let told = self.told();
         let mut each = true;
         let mut before = vec![vec![]; members.len()];
         for (i, x) in members.iter().enumerate() {
             for (j, y) in members.iter().enumerate().skip(i + 1) {
-                match canon::compare_to(self.tree, x, y) {
-                    Ok(Ordering::Less) => before[j].push(i),
-                    Ok(Ordering::Greater) => before[i].push(j),
-                    Ok(Ordering::Equal) | Err(CheckError::Decline(_)) => return Sorting::Depends,
-                    Err(CheckError::Tlc(_)) => each = false,
+                match (canon::cmp(&told, x, y), canon::cmp(&told, y, x)) {
+                    (Ok(Ordering::Less), Ok(Ordering::Greater)) => before[j].push(i),
+                    (Ok(Ordering::Greater), Ok(Ordering::Less)) => before[i].push(j),
+                    (Err(CheckError::Tlc(_)), Err(CheckError::Tlc(_))) => each = false,
+                    // a pair told apart by which of the two TLC asks, or not at all
+                    (Ok(_) | Err(_), Ok(_) | Err(_)) => return Sorting::Depends,
                 }
             }
         }
@@ -272,23 +288,44 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        let member = sorts::elem(&sorts::elem(&sorts::of(&v)));
+        if comparable(&member, &member, self.types) {
+            return self.flattened(v, sets, env, st, d, id);
+        }
+        // TLC lists a union at once only where it lists each of the sets
+        let held = Held {
+            intervals: !self.union_walk(sets, env, st).reducible(),
+            ..self.held(st, sets, env)
+        };
+        self.holding_all([held], |s| s.flattened(v, sets, env, st, d, id))
+    }
+
+    fn flattened(
+        &mut self,
+        v: CoreVal,
+        sets: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         let walk = self.union_walk(sets, env, st);
         let (value, listed) = match v {
             CoreVal::Static(s) => {
                 // a part that is no set is listed by nothing, so it has no members to charge
-                let parts = members(&s).unwrap_or_default();
+                let parts = listed(&s).unwrap_or_default();
                 let sizes: Vec<u64> = (parts.iter())
-                    .filter_map(|part| members(part).map(|xs| xs.len() as u64))
+                    .filter_map(|part| listed(part).map(|xs| xs.len() as u64))
                     .collect();
                 // TLC keeps a UNION lazily where a member is no set
-                let all_sets = members(&s).is_some() && sizes.len() == parts.len();
+                let all_sets = is_set(&s) && sizes.len() == parts.len();
                 let raising = match all_sets || d.tests_empty() {
                     true => self.raising,
                     false => self.raising.entry(),
                 };
                 let charge = walk.charge_each(&sizes);
                 let listed = self.charge_union(walk, charge, id)?;
-                let r = ops::big_union::<_, OpError>(self.tree, &s);
+                let r = ops::big_union::<_, OpError>(&self.told(), &s);
                 let all = self.raising(raising, |s| s.op(r, id))?;
                 (CoreVal::Static(all), listed)
             }
@@ -357,6 +394,17 @@ impl<'a> Spec<'a> {
         &mut self,
         args: &'a [Expr],
         [f, g]: [CoreVal; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        self.holding(args, env, st, |s| s.merge_values(args, [f, g], id))
+    }
+
+    fn merge_values(
+        &mut self,
+        args: &'a [Expr],
+        [f, g]: [CoreVal; 2],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let limit = self.vector_limit();
@@ -367,7 +415,7 @@ impl<'a> Spec<'a> {
             };
             let most = size(left).zip(size(right)).map(|(n, m)| n + m);
             if most.is_some_and(|n| n > limit) {
-                let merged = ops::merge_fcn::<_, OpError>(self.tree, left, right).ok();
+                let merged = ops::merge_fcn::<_, OpError>(&self.told(), left, right).ok();
                 let entries = merged.as_ref().and_then(size);
                 if entries.is_none_or(|n| n > limit) {
                     return Err(DeclineReason::UnboundedSet {
@@ -379,7 +427,7 @@ impl<'a> Spec<'a> {
                 }
             }
             return self.folded(&[f, g], "a merge of functions", id, |s, v| {
-                ops::merge_fcn::<_, OpError>(s.tree, &v[0], &v[1])
+                ops::merge_fcn::<_, OpError>(&s.told(), &v[0], &v[1])
             });
         }
         let Some(entries) = self.merged_most(args, [&f, &g], id)? else {
@@ -548,9 +596,9 @@ impl<'a> Spec<'a> {
         if let (CoreVal::Static(x), CoreVal::Static(y)) = (&a, &b) {
             self.count_operands(op, [&a, &b], reduces, listing, id)?;
             let r = match op {
-                SetOp::Union => ops::union::<_, OpError>(self.tree, x, y),
-                SetOp::Intersect => ops::intersect::<_, OpError>(self.tree, x, y),
-                SetOp::Difference => ops::diff::<_, OpError>(self.tree, x, y),
+                SetOp::Union => ops::union::<_, OpError>(&self.told(), x, y),
+                SetOp::Intersect => ops::intersect::<_, OpError>(&self.told(), x, y),
+                SetOp::Difference => ops::diff::<_, OpError>(&self.told(), x, y),
             };
             return self.op(r, id).map(CoreVal::Static);
         }

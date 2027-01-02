@@ -363,17 +363,41 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
     ) -> R<CoreVal> {
-        let folded = self.fold_steps(seed.into(), source, id, |s, acc| {
+        self.fold_loop_as(sorts::of(&seed), seed, source, id, f)
+    }
+
+    /// [`Spec::fold_loop`] of an accumulator that starts out in the sort `sort`, which covers
+    /// the seed
+    pub(in crate::pipeline::specialize) fn fold_loop_as(
+        &mut self,
+        sort: Sort,
+        seed: CoreVal,
+        source: FoldSource,
+        id: Option<ExprId>,
+        f: impl Fn(&mut Self, CoreVal) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let folded = self.fold_steps_as(sort, seed.into(), source, id, |s, acc| {
             f(s, acc.value).map(Evaluated::from)
         })?;
         Ok(folded.value)
     }
 
+    fn fold_steps(
+        &mut self,
+        seed: Evaluated,
+        source: FoldSource,
+        id: Option<ExprId>,
+        f: impl Fn(&mut Self, Evaluated) -> R<Evaluated>,
+    ) -> R<Evaluated> {
+        self.fold_steps_as(sorts::of(&seed.value), seed, source, id, f)
+    }
+
     /// A fold whose body `f` runs per member of `source`. The body is specialized on wider
     /// accumulators, and on ones that may repeat more entries, until it gives back no more than
     /// it took
-    fn fold_steps(
+    fn fold_steps_as(
         &mut self,
+        sort: Sort,
         seed: Evaluated,
         source: FoldSource,
         id: Option<ExprId>,
@@ -383,7 +407,7 @@ impl<'a> Spec<'a> {
             repeats: seed.repeats(),
             reduces: seed.reduces,
             func: seed.func,
-            sort: sorts::of(&seed.value),
+            sort,
             shape: self.shape(&seed.value),
         };
         let mut round = 0;

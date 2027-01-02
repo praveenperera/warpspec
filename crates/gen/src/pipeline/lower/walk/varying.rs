@@ -8,6 +8,7 @@
 use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, BuildError, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, LazySet};
+use warpspec_value::canon::Held;
 
 use super::graph::Graph;
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
@@ -62,7 +63,7 @@ impl Ctx<'_> {
     pub(super) fn on_arena(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        op: ArenaOp,
+        (op, held): (ArenaOp, Held),
         args: &[CoreVal],
         site: FaultSiteId,
     ) -> LR<StagedVal> {
@@ -78,13 +79,15 @@ impl Ctx<'_> {
             Ok(ArenaFn::MemLazy)
         };
         let f = match op {
-            ArenaOp::Eq => {
+            ArenaOp::Eq { reflexive: false } => ArenaFn::Eq,
+            ArenaOp::Eq { reflexive: true } => {
                 let x = b.share("left_handle", xs[0].clone())?;
                 let y = b.share("right_handle", xs[1].clone())?;
                 let equal = b.let_val("equal", same_handle(&x, &y)?)?;
+                let xs = vec![x, y, StagedVal::u32(held.bits())];
                 carry(|held| {
                     b.if_then(equal.get().logical_not()?, |b| {
-                        let checked = held.hold(self.arena(b, ArenaFn::Eq, vec![x, y], site))?;
+                        let checked = held.hold(self.arena(b, ArenaFn::Eq, xs, site))?;
                         b.assign_local(&equal, checked)
                     })
                 })?;
@@ -96,6 +99,7 @@ impl Ctx<'_> {
             ArenaOp::IsABag => ArenaFn::IsABag,
             ArenaOp::In => ArenaFn::Mem,
             ArenaOp::SubsetEq => ArenaFn::Subseteq,
+            ArenaOp::IsInjective => ArenaFn::IsInjective,
             ArenaOp::Combine(SetOp::Union) => ArenaFn::Union,
             ArenaOp::Combine(SetOp::Intersect) => ArenaFn::Inter,
             ArenaOp::Combine(SetOp::Difference) => ArenaFn::Diff,
@@ -132,6 +136,9 @@ impl Ctx<'_> {
             ArenaOp::Single => ArenaFn::Single,
             ArenaOp::Merge => ArenaFn::FuncMerge,
         };
+        if f.compares() {
+            xs.push(StagedVal::u32(held.bits()));
+        }
         self.arena(b, f, xs, site)
     }
 
@@ -503,10 +510,15 @@ impl Ctx<'_> {
         arg: StagedVal,
         parents: &[StagedLocal],
     ) -> LR<StagedVal> {
-        if parents.is_empty() {
-            return self.arena(b, op, vec![arg], None);
+        let mut args = vec![arg];
+        // a register form lists its parts in order, each comparable with the next
+        if op.compares() {
+            args.push(StagedVal::u32(Held::ANY.bits()));
         }
-        let result = b.let_val("arena", StagedVal::arena(op, vec![arg])?)?;
+        if parents.is_empty() {
+            return self.arena(b, op, args, None);
+        }
+        let result = b.let_val("arena", StagedVal::arena(op, args)?)?;
         carry(|held| {
             b.guard(result.get().field(1)?, |b| {
                 for parent in parents.iter().rev() {
@@ -633,7 +645,8 @@ impl Ctx<'_> {
                 let dom = self.arena(b, ArenaFn::Domain, vec![x.clone()], site)?;
                 self.each_whole(b, ArenaFn::Members, dom, site, &|b, _, key| {
                     let at = self.known(b, key.clone(), *k, site)?;
-                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key], site)?;
+                    let any = StagedVal::u32(Held::ANY.bits());
+                    let part = self.arena(b, ArenaFn::Apply, vec![x.clone(), key, any], site)?;
                     let part = self.typed(b, part, r, site)?;
                     b.assign(out.place().field(1)?.index(at.clone())?, part)?;
                     let (place, held) = (out.place().field(0)?, out.get().field(0)?);

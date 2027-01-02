@@ -9,8 +9,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use warpspec_sema::hir::{BuiltinId, VarId};
-use warpspec_value::canon::{CanonValue, Node, OpError, Tree, ops};
+use warpspec_value::canon::{self, CanonValue, Node, OpError, Told, Tree, ops};
 
+use super::value::comparable;
 use super::{Spec, sorts};
 use crate::pipeline::analysis::{
     BitCall, MAX_SET_BITS, ProvenShape, ProvenShapes, RecursionPlan, Row, Shape, Span, joined,
@@ -294,7 +295,7 @@ fn holds_integers(sort: &Sort) -> bool {
 /// Adds the integers in every set inside `v`
 fn set_members_of(v: &CanonValue, out: &mut Option<SetIntegers>) {
     match v.node() {
-        Node::Set(xs) => xs.iter().for_each(|x| match x.node() {
+        Node::Set(xs) | Node::Unsorted(xs) => xs.iter().for_each(|x| match x.node() {
             Node::Int(i) => *out = Some(SetIntegers::with(out.take(), i, i)),
             _ => set_members_of(x, out),
         }),
@@ -378,6 +379,22 @@ fn always_compares(shapes: &ProvenShapes<'_>, a: ProvenShape, b: ProvenShape) ->
             Compared::Never | Compared::Sometimes => true,
             Compared::Unknown => false,
         },
+    }
+}
+
+/// Whether no value of `a` is or holds a set TLC fails to sort
+fn always_sorts(shapes: &ProvenShapes<'_>, a: ProvenShape) -> bool {
+    match shapes.get(a) {
+        Shape::Bottom | Shape::Int(_) | Shape::Atoms(_) => true,
+        Shape::Value(v) => shapes.tree.eq(v, v) == Ok(true),
+        Shape::Set { elem, .. } => always_compares(shapes, *elem, *elem),
+        Shape::Seq { elem, .. } => always_sorts(shapes, *elem),
+        Shape::Tuple(xs) => xs.iter().all(|x| always_sorts(shapes, *x)),
+        Shape::Records(rows) => rows
+            .iter()
+            .all(|row| row.0.iter().all(|(_, x)| always_sorts(shapes, *x))),
+        Shape::Fun { range, .. } | Shape::Map { range, .. } => always_sorts(shapes, *range),
+        Shape::Dynamic => false,
     }
 }
 
@@ -711,6 +728,35 @@ impl Spec<'_> {
         compared(&self.shapes, a, b)
     }
 
+    /// The tree, for operations on the values compared now
+    pub(super) fn told(&self) -> Told<'_, Tree> {
+        Told::new(self.tree, self.functions)
+    }
+
+    /// Whether `v` is and holds no set TLC fails to sort
+    pub(super) fn always_sorted(&mut self, v: &CoreVal) -> bool {
+        let sort = sorts::of(v);
+        if comparable(&sort, &sort, self.types) {
+            return true;
+        }
+        let v = self.shape(v);
+        always_sorts(&self.shapes, v)
+    }
+
+    /// TLC's equality of two values, one of them held whole
+    pub(super) fn whole_eq(
+        &mut self,
+        xs: [CoreVal; 2],
+        id: Option<warpspec_sema::hir::ExprId>,
+    ) -> super::R<CoreVal> {
+        if let [CoreVal::Static(a), CoreVal::Static(b)] = &xs {
+            let equal = self.op(canon::eq(&self.told(), a, b), id)?;
+            return Ok(self.bool(equal));
+        }
+        let reflexive = xs.iter().any(|x| self.always_sorted(x));
+        self.on_arena(ArenaOp::Eq { reflexive }, xs, id)
+    }
+
     /// Whether two temporaries are equal exactly where their registers are: they have one form,
     /// and TLC fails to compare no two values they may hold
     pub(super) fn same_register(&mut self, a: &CoreVal, b: &CoreVal) -> bool {
@@ -771,9 +817,10 @@ impl Spec<'_> {
         use BuiltinId as B;
         let xs: Vec<ProvenShape> = args.iter().map(|x| self.shape(x)).collect();
         let b = match op {
-            ArenaOp::Eq
+            ArenaOp::Eq { .. }
             | ArenaOp::In
             | ArenaOp::SubsetEq
+            | ArenaOp::IsInjective
             | ArenaOp::IsEmptySet
             | ArenaOp::IsSet
             | ArenaOp::InNatSeq

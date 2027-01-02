@@ -55,7 +55,8 @@ impl Value {
             Node::Int(i) => Ok(Value::Int(i64::from(i))),
             Node::Str(s) => Ok(Value::Str(interner.atom(s.as_str()))),
             Node::Model(m) => Ok(Value::Model(interner.atom(m.as_str()))),
-            Node::Set(xs) => {
+            // sorting an unsorted set raises the error TLC does
+            Node::Set(xs) | Node::Unsorted(xs) => {
                 let members = b.try_collect(xs.iter().map(|x| Self::from_canon(x, interner, b)))?;
                 Value::set_unsized(members, b, true)
             }

@@ -7,7 +7,9 @@ use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use super::super::env::Env;
 use super::super::undo::Trial;
 use super::super::value::{Demand, all_static};
-use super::super::{Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
+use super::super::{
+    Halt, R, Spec, St, is_set, members, sorts, static_bool, static_int, unsupported,
+};
 use super::choice::{Arm, Choice};
 use crate::pipeline::analysis::{LazySet, SetClass, SetForm};
 use crate::pipeline::core_ir::{CoreVal, SetOp, Sort};
@@ -478,7 +480,7 @@ impl<'a> Spec<'a> {
         if parts.iter().any(infinite) {
             for (set, env) in sets {
                 let set = self.told_quietly(|s| s.value(set, env, st))?;
-                if matches!(set, Some(CoreVal::Static(v)) if members(&v).is_some()) {
+                if matches!(set, Some(CoreVal::Static(v)) if is_set(&v)) {
                     return Ok(Some(false));
                 }
             }
@@ -583,7 +585,7 @@ impl<'a> Spec<'a> {
         let set = match &v {
             // TLC calls a tuple or a record finite, and some functions it holds
             _ if sorts::kind_of(&v) == Some(sorts::Kind::Function) => None,
-            CoreVal::Static(c) => Some(members(c).is_some()),
+            CoreVal::Static(c) => Some(is_set(c)),
             CoreVal::Dynamic(_, Sort::Set(_)) => Some(true),
             CoreVal::Dynamic(..) => (sorts::kind_of(&v).is_some()).then_some(false),
         };

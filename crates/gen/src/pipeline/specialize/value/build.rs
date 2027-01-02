@@ -18,8 +18,9 @@ use super::super::sets::{
 use super::super::undo::Trial;
 use super::super::varying::varies;
 use super::super::{
-    Fails, Halt, R, Spec, St, members, sorts, static_bool, static_int, unsupported,
+    Fails, Halt, R, Spec, St, is_set, members, sorts, static_bool, static_int, unsupported,
 };
+use super::access::Room;
 use super::compare::{comparable, may_be_model, mixed};
 use super::quantify::{CHOOSE_NONE, unrolled_sets};
 use super::{Demand, is_always_set};
@@ -70,9 +71,13 @@ impl<'a> Spec<'a> {
         if d.lists_whole()
             && let Some(members) = all_static(&vs)
         {
-            self.sorted_together(&members, id)?;
+            self.holding(xs, env, st, |s| s.sorted_together(&members, id))?;
         }
-        let set = self.make_set(vs, id)?;
+        let sort = sorts::join_all(vs.iter().map(sorts::of));
+        let set = match comparable(&sort, &sort, self.types) {
+            true => self.make_set(vs, id)?,
+            false => self.holding(xs, env, st, |s| s.make_set(vs, id))?,
+        };
         self.demanded(Evaluated::new(set, raw).reducible(true), d, id)
     }
 
@@ -100,7 +105,9 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some(cs) = all_static(&vs) {
-            return self.op(self.tree.set(cs), id).map(CoreVal::Static);
+            return self
+                .op(ops::set::<_, OpError>(&self.told(), cs), id)
+                .map(CoreVal::Static);
         }
         if (self.order == super::super::OperandOrder::OnDemand || vs.len() < 2)
             && self.needs_arena(&vs.iter().collect::<Vec<_>>())
@@ -260,7 +267,13 @@ impl<'a> Spec<'a> {
         self.compared(&sort, &sort, id, |s| {
             !s.computed(st, body, &member_frames(binds, env))
         })?;
-        Ok(Evaluated::bounded(self.make_set(vs, id)?, listed))
+        let set = match comparable(&sort, &sort, self.types) {
+            true => self.make_set(vs, id)?,
+            false => self.holding([body], &member_frames(binds, env), st, |s| {
+                s.make_set(vs, id)
+            })?,
+        };
+        Ok(Evaluated::bounded(set, listed))
     }
 
     /// `[x \in S |-> e]` built whole: its domains, then the body at each context in order
@@ -320,7 +333,8 @@ impl<'a> Spec<'a> {
                 return self.make_seq(xs, id);
             } else {
                 let most = (self.range_of(&upper).hi).and_then(|hi| u32::try_from(hi.max(0)).ok());
-                return self.sequence_walk(upper, most, id, |s, i, acc| {
+                let room = self.room_for(most);
+                return self.sequence_walk(upper, room, id, |s, i, acc| {
                     let inner = s.push_env(env, vec![Bound::value(i)]);
                     let x = s.raising(raising, |s| s.value(body, &inner, st))?;
                     s.extend(true, acc, x, id)
@@ -419,7 +433,7 @@ impl<'a> Spec<'a> {
             return Ok(false);
         }
         let v = self.or_declined(|s| s.value(e, &env, st))?;
-        Ok(matches!(v, Some(CoreVal::Static(v)) if members(&v).is_none()))
+        Ok(matches!(v, Some(CoreVal::Static(v)) if !is_set(&v)))
     }
 
     /// The `n` for which `keys` are `1..n`, the positions of a sequence
@@ -450,7 +464,8 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let id = Some(body.id());
         let most = static_int(&n).and_then(|n| u32::try_from(n.max(0)).ok());
-        self.sequence_walk(n, most, id, |s, i, acc| {
+        let room = self.room_for(most);
+        self.sequence_walk(n, room, id, |s, i, acc| {
             let inner = s.raising(raising, |s| s.bind_loop(binds, vec![i], width, env, id))?;
             let x = s.raising(raising, |s| s.value(body, &inner, st))?;
             s.extend(true, acc, x, id)
@@ -1603,7 +1618,7 @@ impl<'a> Spec<'a> {
                     let empty_fn = s.op(s.tree.seq(Vec::new()), id)?;
                     return s.op(s.tree.set(vec![empty_fn]), id).map(CoreVal::Static);
                 }
-                if !matches!(rj.node(), Node::Set(_)) {
+                if !is_set(rj) {
                     return s.not_at_once(demand, id);
                 }
                 let keys = keys.to_vec();

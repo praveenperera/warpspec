@@ -31,17 +31,21 @@ fn configured_processes_keep_a_listed_domain() {
     });
 }
 
-/// TLC cannot sort a domain of numbers and a string, nor of a typed model value and a string, so
-/// Init fails before it gives a state
+/// TLC fails to sort the domain `q \cup {"client"}` before the first state, which the compiler
+/// finds out too: Init has no state to compile
 #[test]
-fn interval_replacements_and_typed_model_mismatches_still_decline() {
+fn interval_replacements_and_typed_model_mismatches_fail_in_init() {
     on_checker_stack(|| {
         for (binding, why) in [
             ("q <- Ids", Decline::InitialEvaluation),
             ("q = {Q_a}", Decline::Identity),
         ] {
             let cfg = format!("CONSTANT {binding}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE");
-            Case::new("Client", CLIENT, &cfg).declines(End::InitError, (0, 0, 0), why);
+            Case::new("Client", CLIENT, &cfg).declines(
+                End::InitError,
+                (0, 0, 0),
+                Decline::InitialEvaluation,
+            );
         }
     });
 }

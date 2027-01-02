@@ -68,7 +68,7 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Expr, ExprId, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
-use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
+use warpspec_value::canon::{AdmissionError, CanonValue, Held, Node, Read, Reader, Tree};
 
 use super::admission::order_sensitive;
 use super::analysis;
@@ -380,11 +380,13 @@ pub(crate) struct Spec<'a> {
     depth: u32,
     types: ModelTypes,
     /// Every model value a run may name, none where some constant has no canonical form
-    models: Option<CanonValue>,
+    models: Option<Rc<[CanonValue]>>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
     /// Whether TLC may not have listed the set a member is being tested against
     doubted: bool,
+    /// Which classes TLC may hold the functions of the values compared now in
+    functions: Held,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
     /// Init and its constraints, where registers are read at run time
     regs: Option<BTreeMap<StartupRegister, RegisterValue>>,
@@ -461,7 +463,11 @@ impl<'a> Spec<'a> {
             depth: 0,
             unlisted: false,
             doubted: false,
-            types: ModelTypes::of(models.as_ref(), input.names.iter().chain(input.made_models)),
+            functions: Held::ANY,
+            types: ModelTypes::of(
+                models.as_deref(),
+                input.names.iter().chain(input.made_models),
+            ),
             models,
             regs: None,
             int_registers: BTreeSet::new(),
@@ -763,6 +769,11 @@ pub(crate) fn members(v: &CanonValue) -> Option<Vec<CanonValue>> {
         Node::Set(xs) => Some(xs.to_vec()),
         _ => None,
     }
+}
+
+/// Whether `v` is a set, also one TLC fails to sort
+pub(crate) fn is_set(v: &CanonValue) -> bool {
+    matches!(v.node(), Node::Set(_) | Node::Unsorted(_))
 }
 
 /// The parts of a static tuple, or none for a value that is no tuple

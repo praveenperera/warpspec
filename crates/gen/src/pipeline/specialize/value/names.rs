@@ -216,7 +216,7 @@ impl<'a> Spec<'a> {
                 | Demand::Sorted
                 | Demand::SameKind
                 | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(..) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
@@ -230,7 +230,7 @@ impl<'a> Spec<'a> {
             _ if self.target == FunctionTarget::KeepLazy => None,
             // the members an assignment walks depend on how the set is written, Evaluated
             // returns a discarded placeholder, and untracked analysis frames have no FrameId
-            (Demand::Assignment | Demand::Injectivity(_) | Demand::Evaluated, _) | (_, None) => {
+            (Demand::Assignment | Demand::Injectivity(..) | Demand::Evaluated, _) | (_, None) => {
                 None
             }
             (
@@ -455,10 +455,11 @@ impl<'a> Spec<'a> {
         args: &'a [Expr],
         env: &Env<'a>,
     ) -> R<(&'a Expr, Env<'a>)> {
-        let (params, body, outer): (&[u32], &'a Expr, Env<'a>) = match c {
+        type Body<'a> = (&'a [u32], &'a [bool], &'a Expr, Env<'a>);
+        let (params, once, body, outer): Body<'a> = match c {
             Callable::Global(id) => {
                 let op = &self.input.program.ops[*id];
-                (&op.params, &op.body, None)
+                (&op.params, &op.read_once, &op.body, None)
             }
             Callable::Lambda(l, lenv) => {
                 if args.len() != l.params as usize {
@@ -468,10 +469,10 @@ impl<'a> Spec<'a> {
                     );
                 }
                 let arity = vec![0; l.params as usize];
-                let slots = self.arg_slots(&arity, args, env)?;
+                let slots = self.arg_slots(&arity, &[], args, env)?;
                 return Ok((&l.body, self.push_env(lenv, slots)));
             }
-            Callable::Let(def, fenv) => (&def.params, &def.body, fenv.clone()),
+            Callable::Let(def, fenv) => (&def.params, &[], &def.body, fenv.clone()),
         };
         if params.len() != args.len() {
             return unsupported(
@@ -479,15 +480,21 @@ impl<'a> Spec<'a> {
                 "an operator applied to the wrong number of arguments",
             );
         }
-        let slots = self.arg_slots(params, args, env)?;
+        let slots = self.arg_slots(params, once, args, env)?;
         Ok((body, self.push_env(&outer, slots)))
     }
 
-    /// How each argument of `args` binds a parameter of arity `params`: an operator for an
-    /// operator parameter, otherwise the argument itself, specialized where the body uses it
-    fn arg_slots(&mut self, params: &[u32], args: &'a [Expr], env: &Env<'a>) -> R<Vec<Bound<'a>>> {
+    /// How each argument of `args` binds a parameter of arity `params`, which the body reads
+    /// `once`: an operator for an operator parameter, otherwise the argument itself, specialized where the body uses it
+    fn arg_slots(
+        &mut self,
+        params: &[u32],
+        once: &[bool],
+        args: &'a [Expr],
+        env: &Env<'a>,
+    ) -> R<Vec<Bound<'a>>> {
         let mut out = Vec::with_capacity(args.len());
-        for (&arity, a) in params.iter().zip(args) {
+        for (i, (&arity, a)) in params.iter().zip(args).enumerate() {
             if arity > 0 {
                 out.push(Bound::Op(self.callable(a, env)?));
                 continue;
@@ -501,7 +508,10 @@ impl<'a> Spec<'a> {
                     },
                 )));
             }
-            out.push(Bound::Lazy(LazyArgument::new(a, env, self.loops)));
+            let once = once.get(i) == Some(&true);
+            out.push(Bound::Lazy(
+                LazyArgument::new(a, env, self.loops).read_once(once),
+            ));
         }
         Ok(out)
     }

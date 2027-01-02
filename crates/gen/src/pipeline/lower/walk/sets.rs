@@ -13,7 +13,9 @@ use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::coerce::Conversion;
 use super::{Ctx, row_sort, u64v};
-use crate::pipeline::core_ir::{Block, Collect, CoreBinOp, CoreVal, IterPlan, SetOp, SetSource};
+use crate::pipeline::core_ir::{
+    Block, Collect, CoreBinOp, CoreVal, IterPlan, SetExpr, SetOp, SetSource,
+};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
 
@@ -500,7 +502,7 @@ impl<'m> Ctx<'m> {
     pub(super) fn set(
         &self,
         b: &mut BlockBuilder<'_, '_>,
-        source: &SetSource,
+        SetExpr { source, held, .. }: &SetExpr,
         rep: &Rep,
     ) -> LR<StagedVal> {
         let u = self.u();
@@ -518,7 +520,8 @@ impl<'m> Ctx<'m> {
                     return bug("an operation on sets held whole outside the arena");
                 }
             }
-            return self.arena(b, ArenaFn::SetOfVec, vec![out.get()], None);
+            let xs = vec![out.get(), StagedVal::u32(held.bits())];
+            return self.arena(b, ArenaFn::SetOfVec, xs, None);
         }
         let elem = self.elem_rep(rep)?;
         if let SetSource::Combine(op, x, y) = source

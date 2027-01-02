@@ -29,7 +29,9 @@ use super::bags::Combine;
 use super::env::Env;
 use super::value::{Demand, all_static, comparable, is_always_set};
 use super::varying::ModelTypes;
-use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
+use super::{
+    Halt, Mode, R, Spec, St, is_set, members, sorts, static_bool, static_int, unsupported,
+};
 use crate::pipeline::admission::Decline;
 use crate::pipeline::analysis::{BagCall, BitCall, FoldMethod, SetClass, unplanned_builtin};
 use crate::pipeline::core_ir::{
@@ -99,7 +101,8 @@ impl<'a> Spec<'a> {
             return self.function_domain(operand, env, st, Demand::Value, id);
         }
         if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
-            return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
+            let held = self.held(st, operand, env);
+            return self.value_by(operand, env, st, Demand::Injectivity(e.id(), held));
         }
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
@@ -341,7 +344,11 @@ impl<'a> Spec<'a> {
                         .zip(&vals)
                         .all(|(a, v)| s.computed_val(st, a, env, v))
                 })?;
-                self.subseteq(arg(0), arg(1), id)
+                let members = sorts.map(|sort| sorts::elem(&sort));
+                match comparable(&members[0], &members[1], self.types) {
+                    true => self.subseteq(arg(0), arg(1), id),
+                    false => self.holding(args, env, st, |s| s.subseteq(arg(0), arg(1), id)),
+                }
             }
             B::Subset => unreachable!("handled by power_of"),
             B::BigUnion => self
@@ -384,7 +391,7 @@ impl<'a> Spec<'a> {
                 ),
             },
             B::IsFiniteSet => match arg(0) {
-                CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
+                CoreVal::Static(s) if is_set(&s) => Ok(self.bool(true)),
                 // a tuple or record is finite to TLC, and a function it keeps by its rule is not
                 v if sorts::kind_of(&v) == Some(sorts::Kind::Function) => {
                     unsupported(DeclineRule::LazyValue, "IsFiniteSet of a function")
@@ -440,7 +447,7 @@ impl<'a> Spec<'a> {
             }
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
-            B::AtAt => self.merge(args, [arg(0), arg(1)], id),
+            B::AtAt => self.merge(args, [arg(0), arg(1)], env, st, id),
             B::ColonGt if all_static(&vals).is_none() => {
                 self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id)
             }

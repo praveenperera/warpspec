@@ -26,7 +26,7 @@ use names::Entered;
 use warpspec_abi::FaultCause;
 use warpspec_sema::builtin::Replay;
 use warpspec_sema::hir::{BuiltinId, ConstId, Expr, ExprId, ExprKind, Literal, Name, OpId, VarId};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, Held};
 
 use super::entries::{Evaluated, RawEntries};
 use super::env::Env;
@@ -80,7 +80,7 @@ pub(super) enum Demand {
     /// invariant error bit cannot claim `NotBoolean` during replay
     Invariant,
     /// IsInjective distinguishes a record set from its enumerated value.
-    Injectivity(ExprId),
+    Injectivity(ExprId, Held),
 }
 
 impl Demand {
@@ -246,8 +246,8 @@ impl Demand {
             // an Evaluated walk returns a dummy placeholder and must never satisfy another use
             (Self::Evaluated, _) => false,
             // assignment streams inspect set syntax rather than reusing a cached value
-            (Self::Assignment | Self::Injectivity(_), _)
-            | (_, Self::Assignment | Self::Injectivity(_)) => false,
+            (Self::Assignment | Self::Injectivity(..), _)
+            | (_, Self::Assignment | Self::Injectivity(..)) => false,
             // a dominating evaluation already produced the value and raised any errors
             (
                 Self::Value
@@ -400,10 +400,11 @@ impl<'a> Spec<'a> {
                 "a lazy set that may repeat members inside an assignment value",
             );
         }
-        match Entered::of(e, st) {
-            Some(entered) => self.entered_value(entered, e, env, st, d),
-            None => self.form_value(e, env, st, d),
-        }
+        // what is known of the values compared now says nothing of those `e` compares
+        self.holding_any(|s| match Entered::of(e, st) {
+            Some(entered) => s.entered_value(entered, e, env, st, d),
+            None => s.form_value(e, env, st, d),
+        })
     }
 
     /// The value of a form that has it whole, before the demand
@@ -436,14 +437,14 @@ impl<'a> Spec<'a> {
             }
             // A literal is a TLC TupleValue, which visits pairs in position order.
             ExprKind::Tuple(xs)
-                if let Demand::Injectivity(call) = d
+                if let Demand::Injectivity(call, held) = d
                     && xs.len() <= 16 =>
             {
-                return self.tuple_injective(xs, env, st, call);
+                return self.tuple_injective(xs, env, st, (call, held));
             }
-            ExprKind::RecordSet(fs) if let Demand::Injectivity(call) = d => {
+            ExprKind::RecordSet(fs) if let Demand::Injectivity(call, held) = d => {
                 return self
-                    .record_set_injective(fs, env, st, Some(call))
+                    .holding_all([held], |s| s.record_set_injective(fs, env, st, Some(call)))
                     .map(Evaluated::from);
             }
             // values
@@ -577,10 +578,10 @@ impl<'a> Spec<'a> {
         xs: &'a [Expr],
         env: &Env<'a>,
         st: &St,
-        call: ExprId,
+        (call, held): (ExprId, Held),
     ) -> R<Evaluated> {
         let vs = self.each_value(xs, env, st)?;
-        self.pairwise_injective(&vs, Some(call))
+        self.holding_all([held], |s| s.pairwise_injective(&vs, Some(call)))
             .map(Evaluated::from)
     }
 
@@ -627,7 +628,9 @@ impl<'a> Spec<'a> {
             | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
             Demand::Invariant => self.invariant_boolean(v, id),
-            Demand::Injectivity(call) => self.is_injective(v, Some(call)),
+            Demand::Injectivity(call, held) => {
+                self.holding_all([held], |s| s.is_injective(v, Some(call)))
+            }
         }
     }
 

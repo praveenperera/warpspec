@@ -7,6 +7,7 @@ use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetDef, LetGroup, LocalSlot, VarId};
 use warpspec_sema::startup::CompilerInput;
+use warpspec_value::canon::Held;
 
 use super::super::recursion::RecursionPlans;
 use super::class::bound;
@@ -14,8 +15,8 @@ use super::frozen::ConstProps;
 use super::sorts::SlotSorts;
 use super::variables::Given;
 use super::{
-    Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, Origin, ShapeFrames, ValueForm, VarForms,
-    WitnessForms,
+    Asked, DEPTH, ExceptUpdate, Forms, FrozenVars, HeldClass, Origin, ShapeFrames, ValueForm,
+    VarForms, WitnessForms,
 };
 
 /// Which assignments a form query reads. Inside a prime, even a plain variable
@@ -144,6 +145,28 @@ impl<'v> FormScope<'v> {
         frames: &F,
     ) -> bool {
         Forms::new(input, self, None, Asked::FewRepeats).settled(e, frames, DEPTH)
+    }
+
+    /// Which classes TLC may hold the functions in the value of `e` in,
+    /// and whether it may not have listed a set there
+    pub(crate) fn held<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> Held {
+        let may = |asked| !Forms::new(input, self, None, asked).settled(e, frames, DEPTH);
+        Held {
+            records: may(Asked::Without(HeldClass::Record)),
+            functions_on_strings: may(Asked::Without(HeldClass::OnStrings)),
+            functions_on_intervals: may(Asked::NonInterval),
+            functions_on_indices: may(Asked::Without(HeldClass::OnIndices)),
+            tuples: may(Asked::Without(HeldClass::Tuple)),
+            functions_on_lists: may(Asked::Without(HeldClass::OnList)),
+            unlisted: may(Asked::Keyed),
+            disordered: self.stored.disorders,
+            intervals: true,
+        }
     }
 
     /// Whether TLC lists `e` and every set in it as an enumeration

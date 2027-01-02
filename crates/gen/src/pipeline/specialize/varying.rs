@@ -7,13 +7,14 @@
 
 use crate::pipeline::DeclineRule;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
-use super::{R, Spec, sorts, unsupported};
+use super::{R, Spec, is_set, sorts, unsupported};
 use crate::pipeline::analysis::{ProvenShape, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, Sort, Stmt,
@@ -32,18 +33,21 @@ pub(super) fn varies(v: &CoreVal) -> bool {
     matches!(v, CoreVal::Dynamic(_, sort) if sorts::has_dynamic(sort))
 }
 
-/// The set of every model value a run of `cfg` may name, none where startup kept one of its
+/// Every model value a run of `cfg` may name, none where startup kept one of its
 /// constants in no canonical form
 pub(super) fn model_values<'t>(
     tree: &Tree,
     cfg: impl Iterator<Item = Option<&'t CanonValue>>,
     made: &[String],
-) -> Option<CanonValue> {
+) -> Option<Rc<[CanonValue]>> {
     fn models(v: &CanonValue, out: &mut Vec<CanonValue>) {
         match v.node() {
+            Node::Model(_) if out.contains(v) => {}
             Node::Model(_) => out.push(v.clone()),
             Node::Bool(_) | Node::Int(_) | Node::Str(_) => {}
-            Node::Set(xs) | Node::Seq(xs) => xs.iter().for_each(|x| models(x, out)),
+            Node::Set(xs) | Node::Unsorted(xs) | Node::Seq(xs) => {
+                xs.iter().for_each(|x| models(x, out))
+            }
             Node::Rec(fs) => fs.iter().for_each(|(_, x)| models(x, out)),
             Node::Fun(kv) => kv.iter().for_each(|(k, x)| {
                 models(k, out);
@@ -56,9 +60,9 @@ pub(super) fn model_values<'t>(
         models(v?, &mut out);
     }
     for name in made {
-        out.push(tree.model(tree.names().get(name)?).ok()?);
+        models(&tree.model(tree.names().get(name)?).ok()?, &mut out);
     }
-    tree.set(out).ok()
+    Some(out.into())
 }
 
 /// The types of the model values a run may name, which TLC reads from their names. It stops
@@ -74,10 +78,10 @@ pub(crate) enum ModelTypes {
 impl ModelTypes {
     /// The types of `models` where they are known, or else of every name the spec states
     pub(super) fn of<'n>(
-        models: Option<&CanonValue>,
+        models: Option<&[CanonValue]>,
         names: impl Iterator<Item = &'n String>,
     ) -> Self {
-        let types: BTreeSet<char> = match models.and_then(super::members) {
+        let types: BTreeSet<char> = match models {
             Some(models) => (models.iter())
                 .filter_map(|m| match m.node() {
                     Node::Model(m) => m.model_type(),
@@ -187,7 +191,16 @@ impl Spec<'_> {
             format!("{op:?} of values TLC fails on"),
             id,
         );
-        Ok(self.bind(CoreExpr::Arena { op, args, site }, result))
+        let held = self.functions;
+        Ok(self.bind(
+            CoreExpr::Arena {
+                op,
+                held,
+                args,
+                site,
+            },
+            result,
+        ))
     }
 
     /// [`Self::on_arena`] where TLC may answer a value of another kind rather than fail, so a
@@ -204,7 +217,7 @@ impl Spec<'_> {
     /// Whether the value `v` is a set
     pub(super) fn is_set(&mut self, v: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
         let known = match v {
-            CoreVal::Static(c) => Some(matches!(c.node(), Node::Set(_))),
+            CoreVal::Static(c) => Some(is_set(c)),
             CoreVal::Dynamic(_, Sort::Set(_) | Sort::Bottom) => Some(true),
             CoreVal::Dynamic(
                 _,
@@ -235,9 +248,9 @@ impl Spec<'_> {
         let open = self.shapes.open(shape);
         match self.shapes.get(open) {
             Shape::Set { .. } => Some(true),
-            Shape::Value(c) => Some(matches!(c.node(), Node::Set(_))),
+            Shape::Value(c) => Some(is_set(c)),
             Shape::Atoms(all) => {
-                let sets = all.iter().filter(|c| matches!(c.node(), Node::Set(_)));
+                let sets = all.iter().filter(|c| is_set(c));
                 match sets.count() {
                     0 => Some(false),
                     n if n == all.len() => Some(true),
@@ -317,9 +330,10 @@ impl Spec<'_> {
                 "a value of varying shape where some constant has no canonical form",
             );
         };
-        if super::members(&models).is_some_and(|xs| xs.is_empty()) {
+        if models.is_empty() {
             return Ok(self.bool(false));
         }
+        let models = self.op(self.tree.set(models.to_vec()), id)?;
         self.on_arena(ArenaOp::In, [x.clone(), CoreVal::Static(models)], id)
     }
 

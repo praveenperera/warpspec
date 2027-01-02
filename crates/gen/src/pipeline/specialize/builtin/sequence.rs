@@ -239,8 +239,7 @@ impl<'a> Spec<'a> {
                 "SubSeq of a value whose sort is no sequence",
             );
         }
-        let shape = self.shape(&s);
-        let cap = self.shapes.run(shape).1;
+        let room = self.room(&s);
         let one = CoreVal::Static(self.tree.int(1));
         let len = self.length(&s, id)?;
         // TLC tests that both bounds are integers, in this order, before it returns the empty
@@ -267,7 +266,7 @@ impl<'a> Spec<'a> {
                 b.arith(CoreBinOp::Add, span, one.clone(), id)
             },
         )?;
-        self.sequence_walk(taken, cap, id, |b, i, acc| {
+        self.sequence_walk(taken, room, id, |b, i, acc| {
             let past = b.arith(CoreBinOp::Add, m.clone(), i, id)?;
             let at = b.arith(CoreBinOp::Sub, past, one.clone(), id)?;
             let x = b.apply(s.clone(), at, id)?;

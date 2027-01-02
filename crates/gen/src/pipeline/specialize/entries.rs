@@ -1277,6 +1277,25 @@ impl<'a> Spec<'a> {
                 return self.combine_right_choice(op, (left, left_env), &choice, st, d, id);
             }
         }
+        let held = [
+            self.held(st, left, left_env),
+            self.held(st, right, right_env),
+        ];
+        self.holding_all(held, |s| {
+            s.combine_settled(op, (left, left_env), (right, right_env), st, d, id)
+        })
+    }
+
+    /// `op` on two sets neither of which is left to choose
+    fn combine_settled(
+        &mut self,
+        op: SetOp,
+        (left, left_env): (&'a Expr, &Env<'a>),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         let forms = [
             self.value_class(st, left, left_env),
             self.value_class(st, right, right_env),
@@ -1579,7 +1598,7 @@ impl<'a> Spec<'a> {
                 self.input.config.max_set_size,
                 |x, target| {
                     ops::mem::<_, OpError>(
-                        self.tree,
+                        &self.told(),
                         x,
                         match target {
                             Target::Receiver => left,

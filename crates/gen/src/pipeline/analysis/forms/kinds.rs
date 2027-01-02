@@ -9,7 +9,7 @@ use warpspec_value::canon::{CanonValue, Node};
 use super::super::recursion::constant;
 use super::class::{Basis, SetClass, ValueClass, bound};
 use super::scope::Slots;
-use super::{Asked, ExceptUpdate, Forms, Inside, LazyForm, Origin, ShapeFrames};
+use super::{Asked, DEPTH, ExceptUpdate, Forms, HeldClass, Inside, LazyForm, Origin, ShapeFrames};
 
 /// How TLC represents a function's domain for `EXCEPT` key checks and `toRcd()` conversion
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -646,10 +646,187 @@ impl<'a, 'v> Forms<'a, 'v> {
         }
     }
 
+    /// Whether TLC holds no function it builds on the set `keys` in `class`
+    pub(super) fn keeps_out_of<F: ShapeFrames<'a>>(
+        &self,
+        class: HeldClass,
+        keys: &'a Expr,
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        match class {
+            HeldClass::Record | HeldClass::Tuple => true,
+            HeldClass::OnStrings | HeldClass::OnIndices => {
+                self.lacks_keys_of(class, (keys, false), frames, depth)
+            }
+            HeldClass::OnList => {
+                self.class(keys, frames, depth) == SetClass::Interval
+                    || self.never_empty(keys, frames, depth)
+                        && self.lacks_keys_of(class, (keys, false), frames, depth)
+            }
+        }
+    }
+
+    /// Whether the set `e` has a member
+    fn never_empty<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F, depth: u32) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        if let Some(set) = constant(self.input, e) {
+            return matches!(set.node(), Node::Set(xs) | Node::Unsorted(xs) if !xs.is_empty());
+        }
+        if let Some((body, inner)) = self.follow(e, frames) {
+            return self.never_empty(body, &inner, next);
+        }
+        match &e.kind {
+            ExprKind::SetEnum(xs) => !xs.is_empty(),
+            ExprKind::SetMap(_, binds) => {
+                binds.iter().all(|b| self.never_empty(&b.set, frames, next))
+            }
+            ExprKind::Builtin(BuiltinId::Boolean | BuiltinId::Subset, _) => true,
+            ExprKind::Builtin(BuiltinId::Union, xs) => {
+                xs.iter().any(|x| self.never_empty(x, frames, next))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a function with this key is none of `class`
+    fn is_key_out(class: HeldClass, key: &CanonValue) -> bool {
+        match class {
+            HeldClass::Record | HeldClass::Tuple => true,
+            HeldClass::OnStrings => !matches!(key.node(), Node::Str(_)),
+            // a nonempty sequence has the key 1
+            HeldClass::OnIndices => !matches!(key.node(), Node::Int(1)),
+            HeldClass::OnList => !matches!(key.node(), Node::Int(_)),
+        }
+    }
+
+    /// Whether the set `keys` has no member that would put a function on it in `class`, nor,
+    /// where `split`, a member a name may stand for a part of
+    fn lacks_keys_of<F: ShapeFrames<'a>>(
+        &self,
+        class: HeldClass,
+        (keys, split): (&'a Expr, bool),
+        frames: &F,
+        depth: u32,
+    ) -> bool {
+        let Some(next) = self.next(depth) else {
+            return false;
+        };
+        let of = |x: &'a Expr| self.lacks_keys_of(class, (x, split), frames, next);
+        if let Some(keys) = constant(self.input, keys) {
+            return match keys.node() {
+                Node::Set(xs) | Node::Unsorted(xs) => (xs.iter()).all(|x| {
+                    Self::is_key_out(class, x)
+                        && !(split
+                            && matches!(x.node(), Node::Seq(_) | Node::Rec(_) | Node::Fun(_)))
+                }),
+                _ => true,
+            };
+        }
+        if let Some((body, inner)) = self.follow(keys, frames) {
+            return self.lacks_keys_of(class, (body, split), &inner, next);
+        }
+        let key = |x: &'a Expr, frames: &F| {
+            self.key_kept_out(class, x, frames)
+                && !(split && self.resolve(x, frames).is_none_or(|(x, _)| !is_atom(x)))
+        };
+        match &keys.kind {
+            ExprKind::SetEnum(xs) => xs.iter().all(|x| key(x, frames)),
+            ExprKind::SetMap(body, binds) => key(body, &bound(frames, binds)),
+            ExprKind::SetFilter(b, _) => of(&b.set),
+            ExprKind::Product(_) | ExprKind::RecordSet(_) | ExprKind::FuncSet(..) => !split,
+            ExprKind::If(_, a, b) => of(a) && of(b),
+            ExprKind::Builtin(b, args) => match (b, args.as_slice()) {
+                (BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet, _) => {
+                    class == HeldClass::OnStrings
+                }
+                (BuiltinId::Boolean | BuiltinId::Subset, _) => true,
+                (BuiltinId::Seq, _) => !split,
+                (BuiltinId::Union, [a, b]) => of(a) && of(b),
+                (BuiltinId::Intersect, [a, b]) => of(a) || of(b),
+                (BuiltinId::SetMinus, [a, _]) => of(a),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether TLC holds no function it builds on the one key `key` in `class`
+    pub(super) fn key_kept_out<F: ShapeFrames<'a>>(
+        &self,
+        class: HeldClass,
+        key: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        if matches!(class, HeldClass::Record | HeldClass::Tuple) {
+            return true;
+        }
+        let Some((key, at)) = self.resolve(key, frames) else {
+            return false;
+        };
+        let no_integer = class == HeldClass::OnStrings;
+        match &key.kind {
+            ExprKind::Lit(Literal::Str(_)) => class != HeldClass::OnStrings,
+            ExprKind::Lit(Literal::Int(i)) => {
+                no_integer || class == HeldClass::OnIndices && *i != 1
+            }
+            ExprKind::Lit(Literal::Bool(_))
+            | ExprKind::Tuple(_)
+            | ExprKind::Record(_)
+            | ExprKind::SetEnum(_)
+            | ExprKind::SetMap(..)
+            | ExprKind::SetFilter(..)
+            | ExprKind::FuncCons(..) => true,
+            ExprKind::Builtin(
+                BuiltinId::Plus
+                | BuiltinId::Minus
+                | BuiltinId::Times
+                | BuiltinId::Div
+                | BuiltinId::Mod
+                | BuiltinId::Neg
+                | BuiltinId::Len
+                | BuiltinId::Cardinality,
+                _,
+            ) => no_integer,
+            ExprKind::Const(c) => (self.input.startup.cfg.get(c.index()))
+                .and_then(|v| v.as_ref().ok())
+                .is_some_and(|v| Self::is_key_out(class, v)),
+            ExprKind::Local(slot) => match at.source(*slot) {
+                Origin::MemberOf(set, outer) => {
+                    self.lacks_keys_of(class, (set, true), &outer, DEPTH)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The expression the names and calls of `e` stand for
+    fn resolve<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F) -> Option<(&'a Expr, F)> {
+        let mut at = (e, frames.clone());
+        for _ in 0..DEPTH {
+            match self.follow(at.0, &at.1) {
+                Some(next) => at = next,
+                None => return Some(at),
+            }
+        }
+        None
+    }
+
     /// Whether no function on `keys` is one TLA+ calls a sequence
     pub(super) fn no_sequence(&self, keys: &Expr) -> bool {
         let one = |x: &CanonValue| matches!(x.node(), Node::Int(1));
         constant(self.input, keys)
             .is_some_and(|k| matches!(k.node(), Node::Set(xs) if !xs.iter().any(one)))
     }
+}
+
+/// Whether the syntax shows that `e` gives no function
+fn is_atom(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Lit(_) | ExprKind::SetEnum(_) | ExprKind::SetMap(..) | ExprKind::SetFilter(..)
+    )
 }

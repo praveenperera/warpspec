@@ -386,7 +386,7 @@ impl Walk<'_> {
             return Err(bad(format!("{h} refers to a missing model value")));
         }
         let children: Vec<Handle> = match v {
-            ArenaVal::Set(xs) | ArenaVal::Seq(xs) => xs.to_vec(),
+            ArenaVal::Set(xs) | ArenaVal::Unsorted(xs) | ArenaVal::Seq(xs) => xs.to_vec(),
             ArenaVal::Record(fs) => fs.iter().map(|&(_, x)| x).collect(),
             ArenaVal::Func(kv) => kv.iter().flat_map(|&(k, x)| [k, x]).collect(),
             _ => Vec::new(),
@@ -402,6 +402,9 @@ impl Walk<'_> {
             ArenaVal::Str(_) => SortId::STR,
             ArenaVal::Model(m) => a.sorts.model(model_type(a.model_name(*m))),
             ArenaVal::Set(xs) => CheckedSet::sorted(&restored, xs.to_vec())
+                .map_err(not_canonical)?
+                .sort(),
+            ArenaVal::Unsorted(xs) => CheckedSet::unsorted(&restored, xs.to_vec())
                 .map_err(not_canonical)?
                 .sort(),
             ArenaVal::Seq(xs) => CheckedSeq::new(&restored, xs.to_vec())
@@ -694,6 +697,10 @@ impl Snapshot {
                         o.u8(4);
                         o.handles(xs);
                     }
+                    ArenaVal::Unsorted(xs) => {
+                        o.u8(8);
+                        o.handles(xs);
+                    }
                     ArenaVal::Seq(xs) => {
                         o.u8(5);
                         o.handles(xs);
@@ -785,6 +792,7 @@ impl Snapshot {
                                 .collect::<Result<_, SnapshotError>>()?,
                         )
                     }
+                    8 => ArenaVal::Unsorted(r.handles()?),
                     t => return Err(bad(format!("unknown value tag {t}"))),
                 });
             }

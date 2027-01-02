@@ -10,15 +10,14 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::{
-    Build, CheckError, ComparablePair, Decline, Name, NameTable, Node, OpError, Read, ResourceStop,
-    Sealed, SortId, Sorts, Store, TableId, ops, write_tlc,
+    Build, CheckError, Decline, Name, NameTable, Node, OpError, Read, ResourceStop, Sealed, SortId,
+    Sorts, Store, TableId, cmp, eq, ops, order::listed, write_tlc,
 };
 
 /// An immutable canonical value that owns its parts: the form the compiler sees a constant in
 ///
 /// `==` and hashing are of the values themselves, since each has one form: whether two values
-/// are one value, not TLC's `=`, which only a [`Tree`] answers, for a pair it proves
-/// comparable. `Display` prints the value as TLC does
+/// are one value, not TLC's `=`, which a [`Tree`] answers. `Display` prints the value as TLC does
 #[derive(Clone)]
 pub struct CanonValue(Rc<Inner>);
 
@@ -35,6 +34,7 @@ enum Repr {
     Str(Name),
     Model(Name),
     Set(Box<[CanonValue]>),
+    Unsorted(Box<[CanonValue]>),
     Seq(Box<[CanonValue]>),
     Rec(Box<[(Name, CanonValue)]>),
     Fun(Box<[(CanonValue, CanonValue)]>),
@@ -105,6 +105,7 @@ macro_rules! impl_canon_read {
                     Repr::Str(s) => Node::Str(s),
                     Repr::Model(m) => Node::Model(m),
                     Repr::Set(xs) => Node::Set(xs),
+                    Repr::Unsorted(xs) => Node::Unsorted(xs),
                     Repr::Seq(xs) => Node::Seq(xs),
                     Repr::Rec(fs) => Node::Rec(fs),
                     Repr::Fun(kv) => Node::Fun(kv),
@@ -245,16 +246,26 @@ impl Tree {
         ops::function(self, graph)
     }
 
-    /// TLC's order on `a` and `b`: TLC's error where their kinds clash, declined where they
-    /// are otherwise not proven comparable
+    /// TLC's order on `a` and `b`, or its error, as [`super::compare`] says
     pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, CheckError> {
-        Ok(ComparablePair::new(self, "compare", a, b)?.cmp())
+        cmp(self, a, b)
     }
 
-    /// TLC's equality on `a` and `b`: TLC's error where their kinds clash, declined where
-    /// they are otherwise not proven comparable
+    /// Whether TLC orders every two of `xs`, so that it can sort any set of them
+    pub fn orders_all<'v>(&self, xs: impl IntoIterator<Item = &'v CanonValue>) -> bool {
+        self.sorts
+            .join_all(xs.into_iter().map(CanonValue::sort))
+            .is_some()
+    }
+
+    /// `xs` once each, in an order that agrees with TLC's on every two it orders
+    pub fn listed(&self, xs: &[CanonValue]) -> Vec<CanonValue> {
+        listed(self, xs)
+    }
+
+    /// TLC's equality on `a` and `b`, or its error, as [`super::compare`] says
     pub fn eq(&self, a: &CanonValue, b: &CanonValue) -> Result<bool, CheckError> {
-        super::eq(self, a, b)
+        eq(self, a, b)
     }
 }
 
@@ -306,6 +317,14 @@ impl Build for Tree {
         _: Sealed,
     ) -> Result<CanonValue, ResourceStop> {
         Ok(self.value(sort, Repr::Set(members.into())))
+    }
+
+    fn store_unsorted(
+        &self,
+        members: &[CanonValue],
+        _: Sealed,
+    ) -> Result<CanonValue, ResourceStop> {
+        Ok(self.value(SortId::UNSORTED_SET, Repr::Unsorted(members.into())))
     }
 
     fn store_seq(
