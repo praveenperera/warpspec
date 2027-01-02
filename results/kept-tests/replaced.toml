@@ -727,3 +727,24 @@ test = "warpspec/upgrade::release_without_a_working_generator_is_refused"
 change = "deleted"
 code_gone = ["t"]
 reason = "The second binary, tla-gpu-gen, is no longer part of a release; the same rule for a broken or wrong-version warpspec is tested"
+
+[[replaced]]
+test = "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers"
+change = "deleted"
+protected_by = [
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_a",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_b",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_ab",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::node_c",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_ac",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_bc",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::nodes_abc",
+    "warpspec-tableau/lib::product::tests::induced_subsets_match_promise_and_fairness_quantifiers::every_nonempty_subset_has_a_test",
+]
+reason = "One test looped over the seven node subsets. Each subset now has a test that checks the same promises, fairness rules and steps, and the last requires all seven"
+
+[[replaced]]
+test = "xtask/workflows::nightly_runs_every_adversarial_template_with_community_modules"
+change = "deleted"
+protected_by = ["xtask/workflows::nightly_fuzzing_shares_one_build_across_every_campaign"]
+reason = "The matrix must still list every adversarial template. CommunityModules is now installed once, in the job whose tools every campaign unpacks, and that step must still have no condition"
