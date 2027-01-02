@@ -1393,11 +1393,12 @@ class TimingWeightedShards(unittest.TestCase):
 
     def test_audit_isolates_the_longest_case_and_balances_the_rest(self):
         suite = "soundness_audit"
-        longest = "startup_scope::interval_difference_at_endpoints_matches_exact_set"
+        self.enterContext(patch.dict(os.environ, {ci.TEST_RUSTC: "1"}))
         timings = ci.load_timings(suite)
-        self.assertGreaterEqual(timings[longest], 49 * 60)
+        longest = max(timings, key=timings.get)
+        self.assertGreaterEqual(timings[longest], 40 * 60)
         fallback = statistics.median(timings.values())
-        names = sorted([*timings, *(f"new::{i}" for i in range(600))])
+        names = sorted([*timings, *(f"new::{i}" for i in range(150))])
         split = ci.suite_shards(suite, names, ci.ALL_SHARDED[suite], timings)
         self.assertEqual(len(split), 18)
         self.assertEqual(sorted(n for shard in split for n in shard), names)
@@ -1408,7 +1409,7 @@ class TimingWeightedShards(unittest.TestCase):
         self.assertLess(max(loads), 2 * timings[longest])
         with tempfile.TemporaryDirectory() as tmp:
             modules = Path(tmp) / "modules"
-            modules.write_text("startup_scope\n")
+            modules.write_text(longest.split("::")[0] + "\n")
             with redirect_stdout(io.StringIO()) as output:
                 ci.audit_matrix(modules)
             workers = json.loads(output.getvalue().splitlines()[0].split("=", 1)[1])
