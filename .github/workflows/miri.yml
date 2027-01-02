@@ -116,4 +116,74 @@ jobs:
         run: |
           set -euo pipefail
           unset CARGO_TARGET_DIR
-          cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --skip promise_automata_accept_the_expansions_lassos --skip promise_automaton_stops_at_max_nodes_before_product_blowup --skip a_failing_tick_stops_the_schedule_build_at_once --skip an_expansion_accepts_the_lassos_its_nested_formula_holds_on --skip a_deeply_nested_leads_to_expands_within_a_small_budget
+          skip=(
+            --skip promise_automata_accept_the_expansions_lassos
+            --skip promise_automaton_stops_at_max_nodes_before_product_blowup
+            --skip a_failing_tick_stops_the_schedule_build_at_once
+            --skip an_expansion_accepts_the_lassos_its_nested_formula_holds_on
+            --skip a_deeply_nested_leads_to_expands_within_a_small_budget
+          )
+          # Compile once, verify the 4 shards partition the exact non-skipped test set via --list
+          # before running Miri, then run 4 independent Miri processes across the runner's 4 vCPUs.
+          # Miri interprets Rust threads serially in one process, so parallelism needs separate processes.
+          cargo miri test --locked --no-run -p warpspec-tableau --no-default-features --lib
+          prefix=product::tests::induced_subsets_match_promise_and_fairness_quantifiers_
+          shard1=(--exact "${prefix}nodes_abc" "${prefix}node_b")
+          shard2=(--exact "${prefix}nodes_ab" "${prefix}node_a")
+          shard3=(--exact "${prefix}nodes_ac" "${prefix}nodes_bc" "${prefix}node_c")
+          shard4=(--skip "$prefix" "${skip[@]}")
+          list_tests() {
+            cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- --list "$@" \
+              | sed -n 's/: test$//p'
+          }
+          list_tests "${skip[@]}" | sort >"$RUNNER_TEMP/miri-expected.list"
+          : >"$RUNNER_TEMP/miri-shards.list"
+          for id in 1 2 3 4; do
+            case "$id" in
+              1) args=("${shard1[@]}") ;;
+              2) args=("${shard2[@]}") ;;
+              3) args=("${shard3[@]}") ;;
+              4) args=("${shard4[@]}") ;;
+            esac
+            list_tests "${args[@]}" >"$RUNNER_TEMP/miri-shard-$id.list"
+            count=$(wc -l <"$RUNNER_TEMP/miri-shard-$id.list")
+            if [ "$count" -le 0 ]; then
+              echo "miri-tableau shard $id matched 0 tests" >&2
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/miri-shard-$id.list" >>"$RUNNER_TEMP/miri-shards.list"
+          done
+          sort "$RUNNER_TEMP/miri-shards.list" >"$RUNNER_TEMP/miri-shards.sorted"
+          if ! diff -u "$RUNNER_TEMP/miri-expected.list" "$RUNNER_TEMP/miri-shards.sorted"; then
+            echo "miri-tableau shards do not match the exact non-skipped test set" >&2
+            exit 1
+          fi
+          run_shard() {
+            local id="$1"
+            shift
+            cargo miri test --locked -p warpspec-tableau --no-default-features --lib -- "$@" \
+              >"$RUNNER_TEMP/miri-tableau-$id.log" 2>&1
+          }
+          run_shard 1 "${shard1[@]}" &
+          p1=$!
+          run_shard 2 "${shard2[@]}" &
+          p2=$!
+          run_shard 3 "${shard3[@]}" &
+          p3=$!
+          run_shard 4 "${shard4[@]}" &
+          p4=$!
+          status=0
+          for pid in "$p1" "$p2" "$p3" "$p4"; do
+            wait "$pid" || status=1
+          done
+          for id in 1 2 3 4; do
+            echo "=== miri-tableau shard $id ==="
+            cat "$RUNNER_TEMP/miri-tableau-$id.log"
+            expected=$(wc -l <"$RUNNER_TEMP/miri-shard-$id.list")
+            passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed;.*/\1/p' "$RUNNER_TEMP/miri-tableau-$id.log" | awk '{s+=$1} END {print s+0}')
+            if [ "$passed" -ne "$expected" ] || [ "$passed" -le 0 ]; then
+              echo "miri-tableau shard $id passed $passed, expected $expected" >&2
+              status=1
+            fi
+          done
+          exit "$status"

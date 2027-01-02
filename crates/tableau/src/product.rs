@@ -741,7 +741,7 @@ mod decisions {
     }
 
     impl Component {
-        fn rules(&self, promises: usize, clauses: usize) -> Rules {
+        pub fn rules(&self, promises: usize, clauses: usize) -> Rules {
             let sets = self.promises[..promises]
                 .iter()
                 .map(|mask| (0..3).filter(move |q| mask & (1 << q) != 0));
@@ -754,8 +754,12 @@ mod decisions {
         }
 
         /// Promises decide only whether the edge sweep starts, never what it owes
+        #[cfg(kani)]
         pub fn gate(&self, nodes: u8, promises: usize, clauses: usize) -> bool {
-            let rules = self.rules(promises, clauses);
+            self.gate_with(&self.rules(promises, clauses), nodes, promises, clauses)
+        }
+
+        pub fn gate_with(&self, rules: &Rules, nodes: u8, promises: usize, clauses: usize) -> bool {
             let mut states = rules.component(nodes.count_ones() as usize, true).unwrap();
             for q in 0..3 {
                 if nodes & (1 << q) != 0 {
@@ -785,7 +789,16 @@ mod decisions {
         }
 
         pub fn check(&self, nodes: u8, promises: usize, clauses: usize) -> Judgment {
-            let rules = self.rules(promises, clauses);
+            self.check_with(&self.rules(promises, clauses), nodes, promises, clauses)
+        }
+
+        pub fn check_with(
+            &self,
+            rules: &Rules,
+            nodes: u8,
+            promises: usize,
+            clauses: usize,
+        ) -> Judgment {
             let internal = |ends: u8| ends != 0 && ends & !nodes == 0;
             let looped = self
                 .edges
@@ -988,39 +1001,103 @@ mod tests {
         }
     }
 
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers() {
-        for nodes in 1..8 {
-            for a in 0..8 {
-                for b in 0..8 {
-                    let mut c = decisions::Component {
-                        promises: [a, b],
-                        enabled: [a, b],
-                        strong: 0,
-                        edges: [(1, 0), (2, 0), (4, 0), (0, 0)],
-                    };
-                    for promises in 0..=2 {
-                        c.check(nodes, promises, 0);
+    /// Exhaustively checks one induced node subset mask (`nodes` in `1..8`) across all
+    /// `a, b in 0..8`, `promises in 0..=2`, `strong in 0..4`, `taken in 0..16`, `clauses in 1..=2`.
+    /// Builds the 8 fairness `Rules` fixtures once per subset and checks `gate` once per
+    /// `(a, b, strong, clauses)` because `gate` never inspects edge `taken` bits.
+    fn check_induced_subset(nodes: u8) {
+        let fairness_rules: [[Rules; 2]; 4] = std::array::from_fn(|strong| {
+            let base = decisions::Component {
+                promises: [7, 7],
+                enabled: [0, 0],
+                strong: strong as u8,
+                edges: [(0, 0); 4],
+            };
+            [base.rules(2, 1), base.rules(2, 2)]
+        });
+        for a in 0..8 {
+            for b in 0..8 {
+                let mut c = decisions::Component {
+                    promises: [a, b],
+                    enabled: [a, b],
+                    strong: 0,
+                    edges: [(1, 0), (2, 0), (4, 0), (0, 0)],
+                };
+                for promises in 0..=2 {
+                    c.check(nodes, promises, 0);
+                }
+                c.promises = [7, 7];
+                for strong in 0..4 {
+                    c.strong = strong;
+                    for clauses in 1..=2 {
+                        c.gate_with(
+                            &fairness_rules[strong as usize][clauses - 1],
+                            nodes,
+                            2,
+                            clauses,
+                        );
                     }
-                    c.promises = [7, 7];
-                    for strong in 0..4 {
-                        c.strong = strong;
-                        for taken in 0..16 {
-                            c.edges = [
-                                (1, taken & 3),
-                                (3, taken >> 2),
-                                (6, taken & 3),
-                                (5, taken >> 2),
-                            ];
-                            for clauses in 1..=2 {
-                                c.check(nodes, 2, clauses);
-                                c.gate(nodes, 2, clauses);
-                            }
+                    for taken in 0..16 {
+                        c.edges = [
+                            (1, taken & 3),
+                            (3, taken >> 2),
+                            (6, taken & 3),
+                            (5, taken >> 2),
+                        ];
+                        for clauses in 1..=2 {
+                            c.check_with(
+                                &fairness_rules[strong as usize][clauses - 1],
+                                nodes,
+                                2,
+                                clauses,
+                            );
                         }
                     }
                 }
             }
         }
+    }
+
+    const INDUCED_NODE_MASKS: [u8; 7] = [0b001, 0b010, 0b011, 0b100, 0b101, 0b110, 0b111];
+
+    #[test]
+    fn induced_subset_masks_cover_every_nonempty_subset() {
+        assert_eq!(INDUCED_NODE_MASKS.as_slice(), &(1..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_node_a() {
+        check_induced_subset(INDUCED_NODE_MASKS[0]);
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_node_b() {
+        check_induced_subset(INDUCED_NODE_MASKS[1]);
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_ab() {
+        check_induced_subset(INDUCED_NODE_MASKS[2]);
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_node_c() {
+        check_induced_subset(INDUCED_NODE_MASKS[3]);
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_ac() {
+        check_induced_subset(INDUCED_NODE_MASKS[4]);
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_bc() {
+        check_induced_subset(INDUCED_NODE_MASKS[5]);
+    }
+
+    #[test]
+    fn induced_subsets_match_promise_and_fairness_quantifiers_nodes_abc() {
+        check_induced_subset(INDUCED_NODE_MASKS[6]);
     }
 
     #[test]
