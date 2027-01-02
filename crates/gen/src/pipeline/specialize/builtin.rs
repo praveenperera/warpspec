@@ -145,13 +145,14 @@ impl<'a> Spec<'a> {
             _ => {}
         }
         // a subset test against a non-reducible set, an interval, or of a set TLC lists in an
-        // order of its own, walks the left set's members one at a time in TLC's order through
-        // the single SetForm owner
+        // order of its own or never sorts, walks the left set's members one at a time in TLC's
+        // order through the single SetForm owner
         if let (B::Subseteq, [left, right]) = (b, args) {
             let right_class = self.form(st, right, env);
             if right_class.reduces() != Some(true)
                 || right_class == SetClass::Interval
                 || !self.form(st, left, env).lists_canonically()
+                || self.never_sorts(right, env, st)?
             {
                 return self.subset_of(left, right, env, st, id);
             }
