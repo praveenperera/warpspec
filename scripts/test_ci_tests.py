@@ -19,7 +19,7 @@ import textwrap
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -140,6 +140,7 @@ class FastLocal(unittest.TestCase):
             with self.subTest(path), patch.object(ci, "changed_since", return_value={path}), \
                     patch.object(ci, "read_edit", return_value=ci_slice.Edit("", frozenset(), frozenset())), \
                     patch.object(ci, "run_checks", return_value=True), \
+                    patch.object(ci, "run_static", return_value=True), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
                 if message:
                     with self.assertRaises(SystemExit):
@@ -251,6 +252,7 @@ class FastLocal(unittest.TestCase):
                 self.assertIn("rust", self.slice_plan(name))
                 with patch.object(ci, "changed_since", return_value={name}), \
                         patch.object(ci, "sliced", return_value=ci.Slice()), \
+                        patch.object(ci, "run_static", return_value=True), \
                         patch.object(ci.subprocess, "run", run), self.assertRaises(SystemExit):
                     ci.main(["slice", "--base", "master"])
                 self.assertEqual(ran, [rules])
@@ -322,6 +324,74 @@ class FastLocal(unittest.TestCase):
         self.assertEqual(sorted(built), sorted((*command, "--no-run") for command in tested))
         # a second build of them here would take a level of its own
         self.assertNotRegex(step, r"cargo test .*(-p \S*warpspec-|crates/)")
+
+    def test_the_static_checks_are_those_of_the_quick_gate(self):
+        text = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        [gate] = re.findall(r"^  quick-gate:\n(.*?)^  [a-z-]+:\n", text, re.M | re.S)
+        # one command a line, with a folded or continued one joined
+        gate = re.sub(r"\s*\\?\n\s+", " ", gate).replace('"', "")
+        gate = re.sub(r"cargo run --locked --quiet --profile ci-test --manifest-path xtask/Cargo.toml --", "xtask", gate)
+        with patch.dict(os.environ, PR_TITLE="A title"):
+            checks = [*ci.repository_checks("$BASE_SHA"), *ci.format_checks()]
+        self.assertEqual(len(checks), 9)
+        for check in checks:
+            command = " ".join(check.command).replace("cargo xtask", "xtask").replace("$BASE_SHA..HEAD", "${BASE_SHA}..${HEAD_SHA}")
+            self.assertIn(command, gate)
+        workflow = (ci.ROOT / ".github/workflows/pr-fast-feedback.yml").read_text()
+        [step] = [s for s in workflow.split("\n      - ") if s.startswith("name: Run the tests this change reaches\n")]
+        self.assertIn("PR_TITLE: ${{ github.event.pull_request.title }}", step)
+
+    def test_xtask_counts_as_built_only_when_nothing_has_to_be_compiled(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)):
+            package = Path(tmp) / "xtask"
+            source = package / "src/main.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("fn main() {}")
+            (package / "Cargo.toml").write_text('[package]\nname = "xtask"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n')
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUST"))}
+            build = ("cargo", "build", "--quiet", "--manifest-path", str(package / "Cargo.toml"))
+            with patch.dict(os.environ, {**env, "CARGO_TARGET_DIR": str(package / "target")}, clear=True):
+                subprocess.run((*build[:2], "--manifest-path", build[-1], "--offline"), check=True, capture_output=True)
+                self.assertTrue(ci.xtask_is_built())
+                source.write_text('fn main() { println!("new") }')
+                self.assertFalse(ci.xtask_is_built())
+                # the refused build left nothing that passes for one
+                self.assertFalse(ci.xtask_is_built())
+
+    def test_every_static_check_answers_beside_the_tests(self):
+        """Each fault is reported, whatever the others and the tests say"""
+        script = "import sys; print(sys.argv[1]); sys.exit(int(sys.argv[2]))"
+
+        def fake(name, code):
+            return ci.Check(name, "the repository", (sys.executable, "-c", script, f"said by {name}", str(int(code))))
+
+        for tested, faults in ((True, ()), (False, ()), (True, ("a", "c")), (False, ("b",))):
+            with patch.object(ci, "changed_since", return_value={"src/main.rs"}), \
+                    patch.object(ci, "sliced", return_value=ci_slice.Slice()), \
+                    patch.object(ci, "slice_checks", return_value=iter(())), \
+                    patch.object(ci, "require_answer"), \
+                    patch.object(ci, "run_checks", return_value=tested), \
+                    patch.object(ci, "xtask_is_built", return_value=True), \
+                    patch.object(ci, "format_checks", return_value=iter(())), \
+                    patch.object(ci, "repository_checks",
+                                 return_value=iter([fake(name, name in faults) for name in "abc"])), \
+                    patch.dict(os.environ, GITHUB_ACTIONS="false"), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as log:
+                with (nullcontext() if tested and not faults else self.assertRaises(SystemExit)):
+                    ci.run_slice("base")
+            for name in "abc":
+                self.assertEqual(f'"check": "{name}"' in log.getvalue(), name in faults)
+                self.assertEqual(f"\nsaid by {name}\n" in log.getvalue(), name in faults)
+                self.assertIn(f"{'FAILED' if name in faults else 'ok'} {name} ", log.getvalue())
+
+    def test_without_a_current_xtask_only_the_formatting_is_checked(self):
+        for paths, ran in (({"xtask/src/lib.rs"}, 3), ({"README.md"}, 0)):
+            with patch.object(ci, "xtask_is_built", return_value=False), \
+                    patch.object(ci, "run_beside", return_value=True) as run, \
+                    redirect_stderr(io.StringIO()) as log:
+                self.assertTrue(ci.run_static("base", paths))
+            self.assertEqual([call.args[0].name for call in run.call_args_list], ["fmt"] * ran)
+            self.assertIn("left to quick-gate in ci.yml", log.getvalue())
 
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
