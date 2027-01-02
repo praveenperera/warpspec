@@ -31,11 +31,11 @@ use warpspec_lir::{
     meta::ViewMode,
 };
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Platform {
-    Metal,
     Cuda,
+    Metal,
 }
 
 impl From<Backend> for Platform {
@@ -267,7 +267,12 @@ impl Route {
 
 /// The compiler and device a GPU run uses
 pub(super) fn target(cuda: Option<CudaBackend>) -> Backend {
-    match (platform(cuda), cuda) {
+    target_on(platform(cuda), cuda)
+}
+
+/// The compiler a run on `platform` uses, whether or not this system has that GPU
+pub(super) fn target_on(platform: Platform, cuda: Option<CudaBackend>) -> Backend {
+    match (platform, cuda) {
         (Platform::Metal, _) => Backend::Metal,
         (Platform::Cuda, Some(CudaBackend::Nvrtc)) => Backend::Cuda(CudaCompiler::Nvrtc),
         (Platform::Cuda, Some(CudaBackend::Ptx) | None) => Backend::Cuda(CudaCompiler::DirectPtx),

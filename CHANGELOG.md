@@ -87,6 +87,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
 - Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.
 - File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories.
+- `warpspec check --gpu-report=cuda` and `--gpu-report=metal` report on that GPU from any system. A Linux machine can say whether a Mac's GPU would take a spec. Without a value the report is for the GPU a check on the system uses, as before.
 
 ### Speed and memory
 

@@ -1,5 +1,6 @@
-//! `warpspec check --gpu-report`: whether the GPU backend can check a spec, every reason it
-//! cannot with its place, and this machine's GPU, without checking anything
+//! `warpspec check --gpu-report`: whether a GPU backend can check a spec, every reason it
+//! cannot with its place, and this machine's GPU, without checking anything. Every build holds
+//! the compilers of both backends, so it answers for either
 //!
 //! The blockers come from the same compiler, admission and flag rules a check runs through
 //! ([`Survey`], [`eligibility`]), so a spec the report calls eligible is one a check starts on
@@ -7,10 +8,10 @@
 //! written: a spec whose startup needs either stops the report ([`Withheld`]). What startup
 //! prints is never shown, even where it stops or settles the check
 
-use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
-use crate::device::ConstraintNames;
+use super::{CheckEffects, CpuOnly, Plan, eligibility, eligibility::Platform, simulate};
+use crate::device::{self, ConstraintNames};
 use crate::report;
-use crate::request::{Backend, CudaBackend, Mode, Output as Format, Request};
+use crate::request::{Backend, Mode, Output as Format, Request};
 use serde::Serialize;
 use std::path::{Path, PathBuf, absolute};
 use std::process::ExitCode;
@@ -87,12 +88,23 @@ enum Surveyed {
     Blocked(Vec<Blocker>),
 }
 
-/// Reports on the check `r` asks for, in place of making it
-pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCode {
+/// Reports on the check `r` asks for, in place of making it, on `asked` or else the GPU the
+/// check would use
+pub(super) fn run(
+    mut r: Request,
+    asked: Option<Platform>,
+    plan: &Plan,
+    output: report::Output,
+) -> ExitCode {
     let cuda = match r.backend {
         Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda,
         Backend::Cpu(_) => None,
     };
+    let target = match asked {
+        Some(platform) => eligibility::target_on(platform, cuda),
+        None => eligibility::target(cuda),
+    };
+    let platform = Platform::from(target);
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the report's effects: {e}"))),
@@ -120,7 +132,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         cfg: &r.cfg,
         libraries: options.clone(),
         plan,
-        cuda,
+        target,
         compile: r.compile,
         walks: walk.is_some(),
     };
@@ -147,7 +159,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         Ok(Surveyed::Settled(answer)) => return output.show(Ok(answer), Vec::new(), &effects),
         Err(stop) => return output.show(Err(stop.without_prints()), Vec::new(), &effects),
     };
-    let device = device(cuda);
+    let device = usable(platform);
     match format {
         Format::Json => {
             let json = Json {
@@ -155,7 +167,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
                 kind: "gpu_report",
                 schema_version: 1,
                 version: env!("CARGO_PKG_VERSION"),
-                backend: eligibility::platform(cuda),
+                backend: platform,
                 spec: shown(&r.spec),
                 cfg: shown(&r.cfg),
                 eligible: blockers.is_empty(),
@@ -171,7 +183,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
                 Err(e) => return output.stop(Stop::Fault(format!("write the report: {e}"))),
             }
         }
-        Format::Text { .. } => print(eligibility::platform(cuda), &blockers, &device),
+        Format::Text { .. } => print(platform, &blockers, &device),
     }
     ExitCode::SUCCESS
 }
@@ -183,7 +195,7 @@ struct Json<'a> {
     kind: &'static str,
     schema_version: u32,
     version: &'static str,
-    backend: eligibility::Platform,
+    backend: Platform,
     spec: String,
     cfg: String,
     eligible: bool,
@@ -198,7 +210,7 @@ struct Device<'a> {
     blocker: Option<&'a Blocker>,
 }
 
-fn print(platform: eligibility::Platform, blockers: &[Blocker], device: &Result<String, Blocker>) {
+fn print(platform: Platform, blockers: &[Blocker], device: &Result<String, Blocker>) {
     let name = platform.title();
     match blockers.len() {
         0 => println!("GPU eligible: yes ({name})"),
@@ -238,13 +250,12 @@ fn shown(path: &Path) -> String {
         .to_string()
 }
 
-/// The GPU a check on this machine would run on
-fn device(cuda: Option<CudaBackend>) -> Result<String, Blocker> {
+/// The GPU of `platform` a check on this machine would run on
+fn usable(platform: Platform) -> Result<String, Blocker> {
     if let Some(off) = eligibility::no_gpu_env() {
         return Err(off);
     }
-    let platform = eligibility::platform(cuda);
-    if platform == eligibility::Platform::Cuda
+    if platform == Platform::Cuda
         && let Some(arch) = std::env::var_os("WARPSPEC_ARCH").filter(|a| !a.is_empty())
     {
         let arch = arch.to_string_lossy();
@@ -264,7 +275,7 @@ struct Report<'a> {
     cfg: &'a Path,
     libraries: interp::Options,
     plan: &'a Plan,
-    cuda: Option<CudaBackend>,
+    target: device::Backend,
     compile: CompileOptions,
     walks: bool,
 }
@@ -357,8 +368,7 @@ impl Report<'_> {
         } else {
             ready.packed_request(&bound, &package)
         }?;
-        let target = eligibility::target(self.cuda);
-        match crate::device::admit_package(target, &package, request, constraints) {
+        match device::admit_package(self.target, &package, request, constraints) {
             Ok(()) => Ok(found),
             Err(stop) => match stop.decline_blocker() {
                 Some(why) => Ok(vec![why]),
@@ -455,7 +465,7 @@ impl Report<'_> {
             (_, OverrideEffect::State) => "reads the running search",
             (_, OverrideEffect::Pure) => "runs in Java",
         };
-        let kernels = eligibility::platform(self.cuda).title();
+        let kernels = Platform::from(self.target).title();
         Blocker::new(
             Kind::CpuOnlyBuiltin,
             format!(

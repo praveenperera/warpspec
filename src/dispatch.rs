@@ -85,8 +85,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
             return output.stop(stop);
         }
     };
-    if r.features.gpu_report {
-        return gpu_report::run(r, &plan, output);
+    if let Some(platform) = r.features.gpu_report {
+        return gpu_report::run(r, platform, &plan, output);
     }
     if r.features.build_only {
         return match crate::cache::Store::for_check(&r, &pinned) {
