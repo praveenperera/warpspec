@@ -1,9 +1,9 @@
 //! What TLC holds of a function startup kept unbuilt, at each operation that can tell
 //!
 //! TLC keeps `[x \in S |-> e]` unbuilt over a set it does not list, until an operation reads
-//! the whole function. From then on every holder of it reads its graph. Two operations tell
-//! the forms apart: a lookup at a key longer than the function's bounds, and an `EXCEPT` at a
-//! key whose test against the domain fails. Every other operation gives the same answer, so
+//! the whole function. From then on every holder of it reads its graph. Three operations tell
+//! the forms apart: a lookup at a key longer than the function's bounds, an `EXCEPT` at a key
+//! whose test against the domain fails, and such a test of `DOMAIN` itself. Every other operation gives the same answer, so
 //! none asks here.
 //!
 //! The syntax settles the form in two cases. Where no expression of the check hands the whole
@@ -48,7 +48,7 @@ pub(crate) struct KeptFunctions {
     functions: HashMap<OpId, Function>,
     /// Those some operation of the check may build
     read_whole: HashSet<OpId>,
-    /// Those TLC has built wherever it evaluates the application or `EXCEPT`
+    /// Those TLC has built wherever it evaluates the application, `EXCEPT` or `DOMAIN`
     built_before: HashMap<ExprId, Owners>,
 }
 
@@ -449,7 +449,7 @@ struct Order<'a> {
     input: &'a CompilerInput<'a>,
     /// What is built before every call of a definition
     called: HashMap<OpId, Owners>,
-    /// What is built before every visit of an application or `EXCEPT`
+    /// What is built before every visit of an application, `EXCEPT` or `DOMAIN`
     before: HashMap<ExprId, Owners>,
 }
 
@@ -496,7 +496,7 @@ impl Order<'_> {
             ExprKind::Call(op, _) | ExprKind::OpRef(op) if !kept(self.input, *op) => {
                 meet(&mut self.called, *op, before);
             }
-            ExprKind::App(..) | ExprKind::Except(..) => {
+            ExprKind::App(..) | ExprKind::Except(..) | ExprKind::Builtin(BuiltinId::Domain, _) => {
                 meet(&mut self.before, e.id(), before);
             }
             _ => {}

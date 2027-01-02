@@ -8,14 +8,13 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::apply::{Constructor, TupleUse};
 use super::super::env::{Bound, Env, Source};
 use super::super::sets::SetVal;
-use super::super::sites::Raising;
 use super::super::varying::varies;
 use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsupported};
 use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
 use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys, Held};
-use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort, stmts_need_runtime};
+use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
 
 /// What the first key of an EXCEPT is tested against
 enum Receiver<'a> {
@@ -35,10 +34,10 @@ enum Part<'a> {
     At(usize),
 }
 
-enum UpdateBase<'c, 'a> {
+enum UpdateBase {
     InDomain(CoreVal),
-    /// Built or not, with the constructor where the syntax names one
-    Open(CoreVal, Option<&'c Constructor<'a>>),
+    /// Built or not
+    Open(CoreVal),
     Listed(CoreVal),
 }
 
@@ -132,7 +131,6 @@ impl<'a> Spec<'a> {
                     "an EXCEPT with an empty path",
                 );
             };
-            let agreed = |s: &Self, c| s.agreed_keys(kind, &fv, key, c).is_some();
             let inside = match &receiver {
                 Receiver::Unbuilt(c) => {
                     if ups.len() > 1 {
@@ -151,14 +149,13 @@ impl<'a> Spec<'a> {
                     Some(self.in_bounds(c, key, st, id)?)
                 }
                 // the two forms take the same keys wherever neither test fails
-                Receiver::Either(c)
-                    if !agreed(self, Some(c))
-                        && let Some(graph) = kind.converted().graph_keys() =>
-                {
-                    self.unsettled(|s| s.has_key(&fv, graph, key, id))?;
+                Receiver::Either(c) => {
+                    if let Some(graph) = kind.converted().graph_keys() {
+                        self.unsettled(|s| s.has_key(&fv, graph, key, id))?;
+                    }
                     Some(self.unsettled(|s| s.in_bounds(c, key, st, id))?)
                 }
-                Receiver::Either(_) | Receiver::Built | Receiver::Value => None,
+                Receiver::Built | Receiver::Value => None,
             };
             fv = match (inside, &receiver) {
                 (Some(inside), _) => self.cond(
@@ -169,11 +166,8 @@ impl<'a> Spec<'a> {
                 (None, Receiver::Built) => {
                     self.except_at(UpdateBase::Listed(fv), update, &keys, env, st, id)?
                 }
-                (None, Receiver::Either(c) | Receiver::Unbuilt(c)) => {
-                    self.except_at(UpdateBase::Open(fv, Some(c)), update, &keys, env, st, id)?
-                }
-                (None, Receiver::Value) => {
-                    self.except_at(UpdateBase::Open(fv, None), update, &keys, env, st, id)?
+                (None, Receiver::Value | Receiver::Either(_) | Receiver::Unbuilt(_)) => {
+                    self.except_at(UpdateBase::Open(fv), update, &keys, env, st, id)?
                 }
             };
         }
@@ -266,28 +260,11 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// Runs `f`, a test TLC makes only of a function it has not built, where the syntax does not
-    /// tell whether it has. An error in the test stops the run
-    fn unsettled<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        self.open();
-        let r = self.raising(Raising::Unsettled, f);
-        let stmts = self.close();
-        let v = r?;
-        if stmts_need_runtime(&stmts) {
-            return unsupported(
-                DeclineRule::LazyValue,
-                "a runtime test of the key of a possibly unconverted lazy function",
-            );
-        }
-        stmts.into_iter().for_each(|s| self.b.push(s));
-        Ok(v)
-    }
-
     /// One update of an EXCEPT at the path `keys`: where the path leaves the function's
     /// domain TLC evaluates no new value and keeps the function as it is
     fn except_at(
         &mut self,
-        base: UpdateBase<'_, 'a>,
+        base: UpdateBase,
         clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
         env: &Env<'a>,
@@ -304,12 +281,12 @@ impl<'a> Spec<'a> {
         let (f, graph) = match base {
             UpdateBase::InDomain(f) => (f, None),
             UpdateBase::Listed(f) => (f, Some(GraphKeys::Listed)),
-            UpdateBase::Open(f, c) => {
+            UpdateBase::Open(f) => {
                 let depth = clause.path.len() - keys.len();
                 let kind = self.func_kind_at(st, clause, env, depth);
                 let Some(kind) = kind
                     .graph_keys()
-                    .or_else(|| self.agreed_keys(kind, &f, k, c))
+                    .or_else(|| self.agreed_keys(kind, &f, k))
                     .or_else(|| {
                         (depth == 0
                             && self.exact_tuple_key(&f, k)
@@ -387,7 +364,7 @@ impl<'a> Spec<'a> {
                 );
                 s.value(x, &xenv, st)?
             } else {
-                s.except_at(UpdateBase::Open(at, None), clause, rest, env, st, id)?
+                s.except_at(UpdateBase::Open(at), clause, rest, env, st, id)?
             };
             s.except_one(f.clone(), k.clone(), new, id)
         };

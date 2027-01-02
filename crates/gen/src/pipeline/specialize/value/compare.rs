@@ -633,38 +633,24 @@ impl<'a> Spec<'a> {
     }
 
     /// The key test of a function TLC may hold as a lambda or a graph, where no test of `k`
-    /// against its domain can raise, so both answer alike. Only a function of one bound reads
-    /// a tuple key whole in both forms, which the constructor `c` tells
+    /// against its domain can raise, so both answer alike
     pub(super) fn agreed_keys(
         &self,
         kind: FuncKind,
         f: &CoreVal,
         k: &CoreVal,
-        c: Option<&Lambda<'a>>,
     ) -> Option<GraphKeys> {
         if kind == FuncKind::LazyListed {
             return Some(GraphKeys::Listed);
         }
-        let dom = match sorts::of(f) {
-            f @ (Sort::Seq(_)
-            | Sort::Tuple(_)
-            | Sort::Record(_)
-            | Sort::Variants(_)
-            | Sort::Function { .. }) => sorts::domain(&f),
-            _ => return None,
+        let ks = sorts::of(k);
+        let Sort::Function { dom, .. } = sorts::of(f) else {
+            return None;
         };
-        let takes = |b: &Bind, x: &Sort| {
-            !b.tuple || matches!(x, Sort::Tuple(xs) if xs.len() == b.n as usize)
-        };
-        let whole = match (sorts::of(k), &dom, c.map(|c| c.binds)) {
-            (key, _, Some([b])) => takes(b, &key),
-            (Sort::Tuple(xs), Sort::Tuple(_), Some(binds)) => {
-                xs.len() == binds.len() && binds.iter().zip(&xs).all(|(b, x)| takes(b, x))
-            }
-            (Sort::Seq(_) | Sort::Tuple(_), _, _) | (_, Sort::Seq(_) | Sort::Tuple(_), _) => false,
-            _ => true,
-        };
-        (whole && self.keyed_alike(k, &dom)).then_some(GraphKeys::Mixed)
+        (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+            && matches!(ks, Sort::Set(_) | Sort::Model | Sort::Bool)
+            && self.keyed_alike(k, &dom))
+        .then_some(GraphKeys::Mixed)
     }
 
     /// Whether TLC finds the key `k` among those of sort `dom` by value alone

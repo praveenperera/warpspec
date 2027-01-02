@@ -1,10 +1,11 @@
 //! How TLC holds the set an expression gives, and whether it lists one member twice
 
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, Literal, OpId};
 use warpspec_sema::overrides::BagCheck;
 use warpspec_value::canon::CanonValue;
 
+use super::super::callgraph::kept;
 use super::super::effects::EffectFacts;
 use super::kinds::FuncKind;
 use super::{Asked, Forms, LazyForm, MAX_REPEATS, SetForm, ShapeFrames, unwrap_set};
@@ -447,6 +448,15 @@ impl<'a, 'v> Forms<'a, 'v> {
             return self.enumerates_distinct(&b.set, effects, &env, next);
         }
         false
+    }
+
+    /// The definition `e` names whose value startup keeps
+    pub(super) fn kept_call(&self, e: &Expr) -> Option<OpId> {
+        match &e.kind {
+            ExprKind::Label(x) => self.kept_call(x),
+            ExprKind::Call(op, args) if args.is_empty() && kept(self.input, *op) => Some(*op),
+            _ => None,
+        }
     }
 
     pub(super) fn domain_source<F: ShapeFrames<'a>>(
