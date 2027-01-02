@@ -424,8 +424,15 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
     );
     for backend in ["jit", "rustc"] {
         for threads in ["1", "4"] {
-            // --auto-ram spills into the temporary directory
+            // --auto-ram spills into the cache, and nothing into the temporary directory. Only
+            // the JIT has a cache of its own, as a runner's dependencies take long to compile
             let dir = spill_dir(&format!("symwrap-spill-{backend}-{threads}"));
+            let own = spill_dir(&format!("symwrap-cache-{backend}-{threads}"));
+            let cache = if backend == "jit" {
+                own.clone()
+            } else {
+                cache_dir()
+            };
             let passes = |cfg: &str, tlc: (u64, u64, u64), extra: &[&str]| {
                 let base = [
                     "check",
@@ -440,6 +447,7 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                 ];
                 let out = warpspec(&[&base[..], extra].concat())
                     .env("TMPDIR", &dir)
+                    .env("WARPSPEC_CACHE_DIR", &cache)
                     .output()
                     .expect("run warpspec");
                 let v = json(&out);
@@ -452,6 +460,8 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                     0,
                     "{at}"
                 );
+                let spilled = std::fs::read_dir(own.join("v1/spill"));
+                assert_eq!(spilled.map_or(0, |left| left.count()), 0, "{at}");
                 v
             };
             for (cfg, tlc) in [(short, (41, 42, 41)), (long, (401, 402, 401))] {
@@ -464,6 +474,7 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
                 assert_eq!(index["kind"], "spill", "{v}");
                 assert!(index["flushes"].as_u64().expect("flushes") > 0, "{v}");
             }
+            assert_eq!(own.join("v1/spill").is_dir(), backend == "jit");
         }
     }
 }
@@ -12533,22 +12544,24 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
     use std::process::Stdio;
 
     let log = target().join("inproc_spill_signal.log");
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
-        let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
+    let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    // in the user's directory, and in the cache where the user names none
+    for (sig, named) in signals.into_iter().zip([true, false].into_iter().cycle()) {
+        let home = fresh_dir(&format!("inproc-spill-sig{sig}"));
+        let spill = if named {
+            home.clone()
+        } else {
+            home.join("v1/spill")
+        };
         std::fs::create_dir_all(&spill).expect("spill dir");
-        let mut cmd = warpspec(&[
-            "check",
-            "tests/specs/Slow.tla",
-            "--cpu",
-            "--threads",
-            "2",
-            "--compact",
-            "1024",
-            "--spill",
-            spill.to_str().expect("utf-8"),
-            "--spill-ram",
-            "0",
-        ]);
+        let home = home.to_str().expect("utf-8");
+        let placed = if named {
+            vec!["--compact", "1024", "--spill", home, "--spill-ram", "0"]
+        } else {
+            vec!["--auto-ram", "64K", "--cache-dir", home]
+        };
+        let base = ["check", "tests/specs/Slow.tla", "--cpu", "--threads", "2"];
+        let mut cmd = warpspec(&[&base[..], &placed].concat());
         default_signals(&mut cmd);
         let mut child = cmd
             .stdout(Stdio::null())

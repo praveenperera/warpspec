@@ -609,6 +609,7 @@ fn parse(
             table: Table::Growing,
             spill: None,
             live_spill_ram,
+            cache_dir: None,
         },
         backend: Backend::Cpu(cpu),
         cpu_choice,

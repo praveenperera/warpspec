@@ -66,20 +66,8 @@ impl LiveSpill {
             Err(std::env::VarError::NotPresent) => crate::storage::graph_alone(crate::memory::MemorySnapshot::capture()),
             Err(e) => bail!("WARPSPEC_LIVE_SPILL_RAM: {e}"),
         };
-        Ok(Self { dir: dir.unwrap_or_else(default_spill_root), ram })
+        Ok(Self { dir: dir.unwrap_or_else(|| crate::storage::spill_dir(None)), ram })
     }
-}
-
-/// `spill` under the directory `warpspec check` caches in by default: `$WARPSPEC_CACHE_DIR`,
-/// `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec` (`%LOCALAPPDATA%\warpspec` on
-/// Windows), as a runner started on its own has no `--cache-dir` to go by. The system temp
-/// directory only when none of these is set, as it may be memory
-pub fn default_spill_root() -> std::path::PathBuf {
-    use std::path::PathBuf;
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = if cfg!(windows) { var("LOCALAPPDATA").map(|d| d.join("warpspec")) } else { var("HOME").map(|d| d.join(".cache").join("warpspec")) };
-    let root = var("WARPSPEC_CACHE_DIR").or_else(|| var("XDG_CACHE_HOME").map(|d| d.join("warpspec"))).or(home).unwrap_or_else(std::env::temp_dir);
-    root.join("spill")
 }
 
 /// What one expansion worker produced: per expanded state its successors, each with its

@@ -46,14 +46,14 @@ pub struct AutoArgs {
     #[arg(long, value_name = "BYTES", value_parser = parse_bytes, conflicts_with_all = ["slots", "compact"])]
     pub auto_ram: Option<u64>,
     /// Where such a run spills, in a directory of its own removed when it ends [default: the
-    /// system temp directory]
+    /// spill directory of warpspec's default cache]
     #[arg(long, value_name = "DIR", conflicts_with_all = ["slots", "compact"])]
     pub auto_spill_dir: Option<PathBuf>,
 }
 
 impl AutoArgs {
     fn memory(&self) -> Memory {
-        Memory::Spill { dir: self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir), ram: self.auto_ram }
+        Memory::Spill { dir: self.auto_spill_dir.clone().unwrap_or_else(|| crate::storage::spill_dir(None)), ram: self.auto_ram }
     }
 }
 

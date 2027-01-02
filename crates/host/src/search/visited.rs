@@ -826,7 +826,7 @@ impl Visited {
     /// sorted runs bounded to the remaining RAM headroom (`cfg.ram - old_bytes`), flushing any
     /// excess straight to disk while the old store is still alive so peak index memory stays
     /// within the configured budget, then drops the old store and restores `cfg.ram`
-    fn move_to_files(&mut self) -> Result<(), IndexStop> {
+    pub(super) fn move_to_files(&mut self) -> Result<(), IndexStop> {
         if matches!(self.store, Store::Runs(_)) {
             return Ok(());
         }

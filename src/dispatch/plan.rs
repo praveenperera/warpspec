@@ -339,6 +339,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         workers: NonZeroUsize::new(workers as usize),
         memory,
         live_ram: r.storage.live_spill_ram,
+        cache: crate::cache::root(r.storage.cache_dir.clone()).ok(),
         checkpoint,
         graph: graph.is_some(),
     }

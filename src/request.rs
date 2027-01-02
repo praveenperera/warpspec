@@ -549,6 +549,8 @@ pub(crate) struct Storage {
     pub table: Table,
     pub spill: Option<Spill>,
     pub live_spill_ram: Option<u64>,
+    /// `--cache-dir`, which takes a search's files under `--no-cache` too
+    pub cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -739,8 +741,8 @@ impl Check {
             (None, None) => Table::Growing,
         };
         let live_spill_ram = live_spill_ram(&env).map_err(err)?;
-        let cache =
-            Cache::parse(self.cache_dir, self.cache_max, self.no_cache, &env).map_err(err)?;
+        let cache = Cache::parse(self.cache_dir.clone(), self.cache_max, self.no_cache, &env)
+            .map_err(err)?;
         let mut dumps = dumps::Dumps::try_from(self.dumps).map_err(err)?;
         if self.no_trace {
             dumps.drop_traces();
@@ -757,6 +759,7 @@ impl Check {
                     ram: self.spill_ram,
                 }),
                 live_spill_ram,
+                cache_dir: self.cache_dir.clone(),
             },
             backend,
             cpu_choice: CpuChoice::Required,

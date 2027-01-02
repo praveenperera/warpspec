@@ -125,6 +125,58 @@ fn tables(dir: &std::path::Path) -> Vec<(&'static str, Storage)> {
     ]
 }
 
+/// The index, the states and the lineage log each make a directory where the run's files go, when
+/// they outgrow their shares and not before
+#[test]
+fn each_store_makes_its_files_where_the_run_s_go() {
+    use super::frontier::Discovered;
+    use super::lineage::Lineage;
+    use super::visited::{Numbering, Visited};
+    use crate::generated::trace_hanoi::Params;
+
+    let _runtime = crate::rt::test_support::runtime_alone();
+    let root = std::env::temp_dir().join(format!("warpspec-store-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ram = 256 << 10;
+    let cache = root.join("cache");
+    let cases = [
+        (Memory::AutoRam(ram), cache.join("v1/spill")),
+        (Memory::Spill { dir: root.join("user"), ram: Some(ram) }, root.join("user")),
+    ];
+    for (memory, dir) in cases {
+        let storage = Storage { table: Table::Exact, memory, cache: Some(cache.clone()), ..Default::default() }.resolve().unwrap();
+        let made = || std::fs::read_dir(&dir).map_or(0, |found| found.count());
+
+        let mut index = Visited::new::<Params>(&storage, Numbering::KeysAlone).unwrap();
+        let mut states = Discovered::<Params>::new(storage.state_spill().as_ref()).unwrap();
+        let mut log = Lineage::new(storage.lineage_spill().as_ref()).unwrap();
+        for id in 0..8 {
+            index.admit::<Params>(id, &[id]).unwrap();
+            states.push(&Params::load(&[id])).unwrap();
+            log.push_root(id, id as u32).unwrap();
+        }
+        assert_eq!(made(), 0, "{}: nothing outgrew its share", dir.display());
+
+        for id in 8..6000 {
+            index.admit::<Params>(id, &[id]).unwrap();
+        }
+        index.move_to_files().unwrap();
+        assert_eq!(made(), 1, "{}: the index", dir.display());
+        for id in 8..40_000 {
+            states.push(&Params::load(&[id])).unwrap();
+        }
+        assert_eq!(made(), 2, "{}: the states", dir.display());
+        for parent in 0..400_000 {
+            log.push(parent, 0).unwrap();
+        }
+        assert_eq!(made(), 3, "{}: the log", dir.display());
+
+        drop((index, states, log));
+        assert_eq!(made(), 0, "{}: left behind", dir.display());
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn every_model_answers_the_same_on_any_workers_table_and_span() {
     let _runtime = crate::rt::test_support::runtime_alone();

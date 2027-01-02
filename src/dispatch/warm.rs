@@ -362,6 +362,8 @@ impl<'a> Eligible<'a> {
             workers: _,
             memory: _,
             live_ram: _,
+            // where the files go changes no answer
+            cache: _,
         } = storage;
         let walk = match (mode, walk) {
             (Mode::Bfs, None) => None,
