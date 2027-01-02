@@ -259,6 +259,17 @@ impl LiveModel {
         self.tableau
     }
 
+    /// Ors the state atoms of the PROPERTIES' initial predicates that hold in `s` into `out`,
+    /// evaluating no other atom; None for a model without `live_init`, else as
+    /// [`LiveModel::live_state`]
+    pub fn live_init(&self, s: &[u64], out: &mut [u64]) -> Option<u32> {
+        assert_eq!(s.len(), self.words, "a state of the model's width");
+        assert_eq!(out.len(), self.state_words, "a word per 64 state atoms");
+        // SAFETY: `s` holds one state and `out` every state atom's bit
+        self.init
+            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr(), out.as_mut_ptr()) })
+    }
+
     /// Ors the state atoms the tableaux read that hold in `s` into `out`, evaluating no other
     /// atom; None for a model without `live_tableau`, else as [`LiveModel::live_state`]
     pub fn live_tableau(&self, s: &[u64], out: &mut [u64]) -> Option<u32> {

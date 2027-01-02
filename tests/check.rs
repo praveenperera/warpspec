@@ -6829,16 +6829,17 @@ Next == UNCHANGED <<x, y>>
             "{text}"
         );
 
-        // an action PROPERTY violation keeps no within-depth order on Metal, so --gpu refuses
-        // it and the default backend hands it to the CPU runner for TLC's first failure
-        let action = [
+        // TLC: 5 states generated, 4 distinct
+        let action = run(&[
             "check",
             "specs/regress/LiveCounter.tla",
             "specs/regress/LiveCounterAction.cfg",
-        ];
-        let why = "the GPU liveness pass cannot tell which failure TLC reports first: at depth 4 a step violates OnlyInc";
-        gpu_refuses(&action, ("runner", why), "liveness");
-        let v = cpu_answers(&action, 13, "liveness");
+            "--gpu",
+            "--json",
+        ]);
+        let v = json(&action);
+        assert_eq!(action.status.code(), Some(13), "{v}");
+        assert_eq!(v["backend"], "metal", "{v}");
         assert_eq!(v["violation"]["kind"], "action", "{v}");
         assert_eq!(v["violation"]["property"], "OnlyInc", "{v}");
         assert_eq!(
@@ -6887,24 +6888,46 @@ Next == UNCHANGED <<x, y>>
         );
     }
 
-    /// The invariant a safety search finds violated is not the failure TLC reports first where
-    /// a PROPERTY's initial predicate failed before it, so the CPU checks the model, with a
-    /// `--frontier` the GPU search has no use for or without one
+    fn assert_initial_p(v: &Value) {
+        assert_eq!(v["violation"]["kind"], "initial", "{v}");
+        assert_eq!(v["violation"]["property"], "P", "{v}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+
+    /// The GPU search has no use for a `--frontier`, so the CPU checks a model given one
     #[test]
     fn an_unsized_liveness_pass_goes_to_the_cpu() {
         for cfg in ["LiveFrontier", "LiveFrontierInit"] {
             let cfg = format!("tests/specs/{cfg}.cfg");
-            let args = ["check", "tests/specs/LiveFrontier.tla", &cfg];
-            let sized = [&args[..], &["--frontier", "1"]].concat();
-            gpu_refuses_flag(&sized, "--frontier");
-            let why = "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own";
-            gpu_refuses(&args, ("runner", why), "liveness");
-            for (args, blocker) in [(&sized[..], "mode"), (&args[..], "liveness")] {
-                let v = cpu_answers(args, 13, blocker);
-                assert_eq!(v["violation"]["kind"], "initial", "{v}");
-                assert_eq!(v["violation"]["property"], "P", "{v}");
-                assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{v}");
-            }
+            let args = [
+                "check",
+                "tests/specs/LiveFrontier.tla",
+                &cfg,
+                "--frontier",
+                "1",
+            ];
+            gpu_refuses_flag(&args, "--frontier");
+            assert_initial_p(&cpu_answers(&args, 13, "mode"));
+        }
+    }
+
+    /// A PROPERTY's initial predicate fails before the invariant the GPU search finds violated,
+    /// as in TLC
+    #[test]
+    fn an_initial_property_fails_before_the_gpu_search_s_invariant() {
+        for cfg in ["LiveFrontier", "LiveFrontierInit"] {
+            let cfg = format!("tests/specs/{cfg}.cfg");
+            let out = run(&[
+                "check",
+                "tests/specs/LiveFrontier.tla",
+                &cfg,
+                "--gpu",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(13), "{v}");
+            assert_eq!(v["backend"], "metal", "{v}");
+            assert_initial_p(&v);
         }
     }
 

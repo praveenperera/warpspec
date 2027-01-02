@@ -2,7 +2,7 @@
 //!
 //! A level-synchronous search knows which level stopped, not which failure TLC's serial
 //! search meets first, and its counts at a stop reach partway into that level. So a stop at a
-//! check is resolved only through the ordered trace walk (`warpspec_trace::reconstruct_ordered`),
+//! check is resolved only through the ordered trace walk (`warpspec_trace::reconstruct_checked`),
 //! whose checked prefix becomes the claim's history and whose counts become its totals. A
 //! drained search claims its own closing totals, with the distinct roots the ordered Init
 //! stream gives. A full buffer is a stop with no answer. Anything the device, its metadata or
@@ -21,7 +21,7 @@ use warpspec_abi::wire::claim::{
     ClaimError, Edge as ClaimEdge, Emission, EngineStop, ExitClaim, Expansion, ExpansionExit,
     ExpansionFault, Fault, History, InitExit, InitFault, InitTail, InitialCheck, Lasso, LassoExit,
     Later, Node, PartialState, Predicate, Progress, SearchExit, Standing, Stop as ClaimStop,
-    SuccessorCheck, TemporalStatus, TrapStage, Visit,
+    SuccessorCheck, TemporalNextExit, TemporalStatus, TrapStage, Visit,
 };
 use warpspec_abi::{
     DecodedPrunedCode, InvFailureKind, NO_SITE, RaisedKind, SiteRef, TRUNCATED_SITE, TrapReason,
@@ -36,9 +36,10 @@ use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
     Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, LaterBuild, LaterStanding,
-    OrderedEnd, OrderedPath, reconstruct_graph, reconstruct_ordered,
+    OrderedEnd, OrderedPath, reconstruct_checked, reconstruct_graph,
 };
 
+use super::properties::{AtomStop, PropertyChecks, PropertyFailure};
 use super::sim::{WalkDecline, WalkMismatch};
 use super::{DeviceRequest, Metadata, Mismatch, cpu_blocker};
 
@@ -262,7 +263,8 @@ impl DeviceStop {
                 | Evidence::Index
                 | Evidence::Site(_)
                 | Evidence::Lasso(_)
-                | Evidence::UnknownRaised,
+                | Evidence::UnknownRaised
+                | Evidence::Atom,
             )
             | Self::Metadata(
                 Metadata::Init(_) | Metadata::UnnamedInvariant(_) | Metadata::NoSlots,
@@ -361,6 +363,8 @@ pub enum Evidence {
     Lasso(&'static str),
     /// A failure whose raised kind is unknown
     UnknownRaised,
+    /// A liveness atom's code names no check of the model
+    Atom,
 }
 
 impl fmt::Display for Evidence {
@@ -406,6 +410,7 @@ impl fmt::Display for Evidence {
             Self::Site(s) => write!(f, "overflow site {s:#x} names no encoding stop"),
             Self::Lasso(why) => write!(f, "checker error: the GPU's temporal counterexample {why}"),
             Self::UnknownRaised => f.write_str("an evaluation error of unknown kind"),
+            Self::Atom => f.write_str("a liveness atom's code names no check"),
         }
     }
 }
@@ -653,7 +658,18 @@ where
                 PassEnd::Cycle { check, walk } => {
                     lasso(request, totals, check, &walk, &mut *open()?)
                 }
-                PassEnd::Unordered(why) => return Err(DeviceStop::Liveness(why)),
+                PassEnd::Unordered(why) => {
+                    let mut checks = PropertyChecks::of(request, || why.clone())?;
+                    let mut tracer = open()?;
+                    match first_failure(request, &mut *tracer, &mut checks) {
+                        Ok(path) => ordered(request, Reported::Property, &path, &mut checks),
+                        // the walk fails no check in the order it knows
+                        Err(DeviceStop::Evidence(Evidence::Unreached(_))) => {
+                            return Err(DeviceStop::Liveness(why));
+                        }
+                        Err(stop) => return Err(stop),
+                    }
+                }
                 PassEnd::Contradicted => {
                     return Err(Evidence::Lasso("met a check the drained search passed").into());
                 }
@@ -697,22 +713,31 @@ where
             }
             // a PROPERTY may fail before this check, and TLC's liveness step after it decides
             // how TLC reports it
-            if meta.live() {
-                return Err(DeviceStop::Liveness(
-                    "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own".into(),
-                ));
-            }
-            let mut tracer = open()?;
-            if tracer.action_ids().is_empty() {
-                return Err(Evidence::DisplayOnly.into());
-            }
-            let path = reconstruct_ordered(&mut *tracer, request.trace_limit().get())
-                .map_err(trace_error)?;
-            ordered(request, stop, &path)
+            let mut checks = PropertyChecks::of(request, || {
+                "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own".into()
+            })?;
+            let path = first_failure(request, &mut *open()?, &mut checks)?;
+            ordered(request, Reported::Search(stop), &path, &mut checks)
         }
     }?;
     exit.device = Some(outcome.device);
     Ok(exit)
+}
+
+/// The path to the first failure of the search in TLC's order, among the search's own checks
+/// and `checks`
+fn first_failure<X: Expand>(
+    request: &DeviceRequest<'_>,
+    tracer: &mut X,
+    checks: &mut PropertyChecks<'_>,
+) -> Result<OrderedPath<PropertyFailure>, DeviceStop>
+where
+    X::Error: TraceExpandError,
+{
+    if tracer.action_ids().is_empty() {
+        return Err(Evidence::DisplayOnly.into());
+    }
+    reconstruct_checked(tracer, request.trace_limit().get(), checks).map_err(trace_error)
 }
 
 fn trace_error<E: TraceExpandError>(e: TraceError<E>) -> DeviceStop {
@@ -1140,34 +1165,70 @@ fn candidate(state: &[u64], admission: ClaimAdmission) -> ClaimCandidate {
     }
 }
 
-/// Resolves a stop at a check through the ordered walk `path`
+/// What a device that found a failure said of it
+#[derive(Clone, Copy)]
+enum Reported {
+    /// The search stopped at one of its own checks, which the PROPERTIES' are not among
+    Search(Stop),
+    /// The search passed its own checks, and the liveness pass found a PROPERTY that fails
+    Property,
+}
+
+/// Resolves a failure the device `reported` through the ordered walk `path`, which made
+/// `checks` too
 fn ordered(
     request: &DeviceRequest<'_>,
-    stop: Stop,
-    path: &OrderedPath,
+    reported: Reported,
+    path: &OrderedPath<PropertyFailure>,
+    checks: &mut PropertyChecks<'_>,
 ) -> Result<DeviceExit, DeviceStop> {
-    let ordered_at = matches!(path.end, OrderedEnd::Init).then_some(InitCutoff {
+    let in_init = path.rows().is_empty();
+    let ordered_at = in_init.then_some(InitCutoff {
         generated: path.roots().len() as u64,
         distinct: path.counts.distinct,
     });
-    if ordered_at != stop.init {
-        return Err(Disagreement::Place {
-            device: stop.init,
+    let agree = |placed: bool, device: Option<InitCutoff>| match placed {
+        true => Ok(()),
+        false => Err(DeviceStop::from(Disagreement::Place {
+            device,
             ordered: ordered_at,
-        }
-        .into());
-    }
-    let (outcome, bits) = match path.end {
-        OrderedEnd::Init => init_failure(request, path)?,
-        OrderedEnd::Successor | OrderedEnd::Deadlock => expansion_failure(request, path)?,
+        })),
     };
-    if stop.err & bits == 0 {
-        return Err(Disagreement::Kind {
+    let found = |stop: Stop, bits: u64| match stop.err & bits {
+        0 => Err(DeviceStop::from(Disagreement::Kind {
             reported: stop.err,
             ordered: bits,
+        })),
+        _ => Ok(()),
+    };
+    let outcome = match (&path.end, reported) {
+        (OrderedEnd::Init | OrderedEnd::Successor | OrderedEnd::Deadlock, Reported::Property) => {
+            return Err(Disagreement::EarlyFailure.into());
         }
-        .into());
-    }
+        (OrderedEnd::Init, Reported::Search(stop)) => {
+            agree(ordered_at == stop.init, stop.init)?;
+            let (outcome, bits) = init_failure(request, path)?;
+            found(stop, bits)?;
+            outcome
+        }
+        (OrderedEnd::Successor | OrderedEnd::Deadlock, Reported::Search(stop)) => {
+            agree(ordered_at == stop.init, stop.init)?;
+            let (outcome, bits) = expansion_failure(request, path, checks)?;
+            found(stop, bits)?;
+            outcome
+        }
+        (OrderedEnd::Property(failure), Reported::Property) => {
+            property_failure(path, failure, checks)?
+        }
+        // TLC meets the PROPERTY's failure no later than the one the device stopped at
+        (OrderedEnd::Property(failure), Reported::Search(stop)) => {
+            if let Some(device) = stop.init {
+                let earlier = ordered_at.is_some_and(|at| at.generated <= device.generated);
+                agree(earlier, stop.init)?;
+            }
+            property_failure(path, failure, checks)?
+        }
+    };
     let exit = match outcome {
         Settled::Answer(exit) => *exit,
         Settled::Encoding {
@@ -1183,15 +1244,15 @@ fn ordered(
                     )
                 })
                 .ok_or(Evidence::Site(site))?;
-            let progress = match path.end {
-                OrderedEnd::Init => Progress::InitPrefix(InitPrefix {
+            let progress = if in_init {
+                Progress::InitPrefix(InitPrefix {
                     emitted: path.counts.initial,
                     inserted: path.counts.distinct,
-                }),
-                OrderedEnd::Successor | OrderedEnd::Deadlock if path.counts.reachable() => {
-                    Progress::WorkerStop(path.counts)
-                }
-                OrderedEnd::Successor | OrderedEnd::Deadlock => Progress::Unavailable,
+                })
+            } else if path.counts.reachable() {
+                Progress::WorkerStop(path.counts)
+            } else {
+                Progress::Unavailable
             };
             return stopped(
                 request,
@@ -1227,12 +1288,18 @@ enum Settled {
     },
 }
 
+impl Settled {
+    fn answer(exit: BfsExit) -> Self {
+        Self::Answer(Box::new(exit))
+    }
+}
+
 fn settled<T>(
     failure: Failure<T>,
-    answer: impl FnOnce(T) -> BfsExit,
+    answer: impl FnOnce(T) -> Result<Settled, DeviceStop>,
 ) -> Result<(Settled, u64), DeviceStop> {
     Ok(match failure {
-        Failure::Check { check, bits } => (Settled::Answer(Box::new(answer(check))), bits),
+        Failure::Check { check, bits } => (answer(check)?, bits),
         Failure::Encoding {
             site,
             reason,
@@ -1249,9 +1316,98 @@ fn settled<T>(
     })
 }
 
+/// The stop of an atom that gives no answer of TLC's
+fn atom_stop(stop: AtomStop) -> Result<Settled, DeviceStop> {
+    match stop {
+        AtomStop::Trap(reason) => Ok(Settled::Encoding {
+            site: NO_SITE,
+            reason,
+            stage: Some(TrapStage::Property),
+        }),
+        AtomStop::Unclassified(atom) => Err(DeviceStop::Liveness(format!(
+            "evaluating the liveness atom {atom} raised an error of unknown kind"
+        ))),
+        AtomStop::Invalid => Err(Evidence::Atom.into()),
+    }
+}
+
+/// The exit of a search whose first failure is a PROPERTY's
+fn property_failure(
+    path: &OrderedPath<PropertyFailure>,
+    failure: &PropertyFailure,
+    checks: &mut PropertyChecks<'_>,
+) -> Result<Settled, DeviceStop> {
+    let exit = match failure {
+        PropertyFailure::Initial(check) => {
+            let (last, before) = path
+                .roots()
+                .split_last()
+                .ok_or(Evidence::Ordered("an Init failure with no initial state"))?;
+            let mut checked = passed_roots(before)?;
+            // a tableau's atom raises before the state's invariants are checked
+            checked.push(match &last.result {
+                Candidate::Kept {
+                    state,
+                    key: Admission::New,
+                    ..
+                } => candidate(state, ClaimAdmission::New),
+                other => passed(other)?,
+            });
+            BfsExit::InitFailure(InitExit {
+                failure: InitFault::Check(check.clone()),
+                checked,
+                tail: InitTail::Immediate,
+            })
+        }
+        PropertyFailure::Successor(check) => {
+            let failure = ExpansionFault::Check(check.clone());
+            return stopped_expansion(path, checks, passed_history(path)?, failure);
+        }
+        PropertyFailure::Expanded(raised) => BfsExit::TemporalNext(TemporalNextExit {
+            history: passed_history(path)?,
+            raised: raised.clone(),
+        }),
+        PropertyFailure::Stopped(stop) => return atom_stop(stop.clone()),
+    };
+    Ok(Settled::answer(exit))
+}
+
+/// The search through its last row, every one of whose builds passed
+fn passed_history(path: &OrderedPath<PropertyFailure>) -> Result<History, DeviceStop> {
+    Ok(History {
+        roots: passed_roots(path.roots())?,
+        rows: passed_rows(path.rows())?,
+    })
+}
+
+/// The exit of a search `failure` stopped on the last row, with the liveness step TLC still
+/// makes on the state whose expansion failed
+fn stopped_expansion(
+    path: &OrderedPath<PropertyFailure>,
+    checks: &mut PropertyChecks<'_>,
+    history: History,
+    failure: ExpansionFault,
+) -> Result<Settled, DeviceStop> {
+    let (source, initial) = path
+        .expanded()
+        .ok_or(Evidence::Ordered("a failure on no expanded state"))?;
+    let row = path
+        .rows()
+        .last()
+        .ok_or(Evidence::Ordered("a successor failure with no expansion"))?;
+    match checks.stopped_step(source, initial, row) {
+        Ok(step) => Ok(Settled::answer(BfsExit::ExpansionFailure(ExpansionExit {
+            history,
+            failure,
+            step,
+        }))),
+        Err(stop) => atom_stop(stop),
+    }
+}
+
 fn init_failure(
     request: &DeviceRequest<'_>,
-    path: &OrderedPath,
+    path: &OrderedPath<PropertyFailure>,
 ) -> Result<(Settled, u64), DeviceStop> {
     let (last, before) = path
         .roots()
@@ -1319,11 +1475,11 @@ fn init_failure(
         }
     };
     settled(failure, |failure| {
-        BfsExit::InitFailure(InitExit {
+        Ok(Settled::answer(BfsExit::InitFailure(InitExit {
             failure,
             checked,
             tail: InitTail::Immediate,
-        })
+        })))
     })
 }
 
@@ -1409,7 +1565,8 @@ fn emission(e: &Edge, candidate: ClaimCandidate) -> Emission {
 
 fn expansion_failure(
     request: &DeviceRequest<'_>,
-    path: &OrderedPath,
+    path: &OrderedPath<PropertyFailure>,
+    checks: &mut PropertyChecks<'_>,
 ) -> Result<(Settled, u64), DeviceStop> {
     let roots = passed_roots(path.roots())?;
     let (last, before) = path
@@ -1418,7 +1575,7 @@ fn expansion_failure(
         .ok_or(Evidence::Ordered("a successor failure with no expansion"))?;
     let mut rows = passed_rows(before)?;
     let parent = before.len() as u64;
-    let failure = match path.end {
+    let failure = match &path.end {
         OrderedEnd::Deadlock => {
             if !last.is_empty() {
                 return Err(Evidence::Ordered("a deadlock with successors").into());
@@ -1434,8 +1591,8 @@ fn expansion_failure(
                 bits: ERR_DEADLOCK,
             }
         }
-        OrderedEnd::Init => {
-            return Err(Evidence::Ordered("an Init failure read as an expansion").into());
+        OrderedEnd::Init | OrderedEnd::Property(_) => {
+            return Err(Evidence::Ordered("another failure read as an expansion's").into());
         }
         OrderedEnd::Successor => {
             let (failing, prefix) = last
@@ -1460,11 +1617,7 @@ fn expansion_failure(
         }
     };
     settled(failure, |failure| {
-        BfsExit::ExpansionFailure(ExpansionExit {
-            history: History { roots, rows },
-            failure,
-            step: None,
-        })
+        stopped_expansion(path, checks, History { roots, rows }, failure)
     })
 }
 

@@ -29,6 +29,8 @@ pub mod cuda;
 #[allow(dead_code, unused_imports)]
 #[path = "device/metal.rs"]
 pub mod metal;
+#[path = "device/properties.rs"]
+mod properties;
 #[path = "device/result.rs"]
 mod result;
 #[path = "device/sim.rs"]

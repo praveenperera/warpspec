@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::path::Path;
 
-use device::{ConstraintNames, DeviceExit, DeviceRequest, DeviceStop, settle};
+use device::{ConstraintNames, DeviceExit, DeviceRequest, DeviceStop, PassEnd, settle_with};
 use warpspec_abi::check_order::{CheckMode, later_invariant_error_exit};
 use warpspec_cranelift::{CompiledModel, TracedModel};
 use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
@@ -24,8 +24,8 @@ use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use warpspec_gpu::bfs::PlainOutcome;
 use warpspec_gpu::{SearchError, Totals, resolve_init_stop};
 use warpspec_interp::{
-    CompiledRegisters, CompiledSeenStates, InvariantErrorAt, Limits, Options, Report, RunConfig,
-    StartupOutcome, Verdict, startup,
+    CompiledRegisters, CompiledSeenStates, InvariantErrorAt, Limits, Options, PropertyKind, Report,
+    RunConfig, StartupOutcome, Verdict, startup,
 };
 use warpspec_lir::meta::{InitError, ModelMeta, Stop, first_failure};
 use warpspec_lir::{Dialect, RunnableGpu};
@@ -191,7 +191,11 @@ impl Expand for Device<'_> {
     }
 }
 
-/// The interpreter's report of the claim a GPU search of `spec` under `cfg` settles into
+/// What the liveness pass reports of a PROPERTY that fails: not which failure TLC meets first
+const FAILS: &str = "a PROPERTY fails";
+
+/// The interpreter's report of the claim a GPU search of `spec` under `cfg` settles into, its
+/// liveness pass reporting [`FAILS`] where the search itself drains
 fn settled(spec: &Path, cfg: &Path) -> Result<Report, DeviceStop> {
     let config = RunConfig::recorded(Options::default(), Limits::default());
     startup(spec, cfg, config, |out| {
@@ -212,7 +216,9 @@ fn settled(spec: &Path, cfg: &Path) -> Result<Report, DeviceStop> {
         let request =
             DeviceRequest::for_runnable(claim, &gpu, ConstraintNames::default(), limit).unwrap();
         let search = device.search();
-        let exit: DeviceExit = match settle(&request, Ok(search), &mut device) {
+        let pass = |_| Ok(PassEnd::Unordered(FAILS.into()));
+        let settled = settle_with(&request, Ok(search), || Ok(&mut device), pass);
+        let exit: DeviceExit = match settled {
             Ok(exit) => exit,
             Err(stop) => return Ok(Err(stop)),
         };
@@ -291,4 +297,261 @@ fn an_invariant_that_raises_answers_as_tlc() {
         );
         assert!(report.trace.is_some(), "{cfg}");
     }
+}
+
+/// The check a report says failed first
+fn failed(verdict: &Verdict) -> (&'static str, &str) {
+    match verdict {
+        Verdict::Violated { invariant } => ("invariant", invariant),
+        Verdict::PropertyViolated {
+            kind: PropertyKind::Initial,
+            property,
+        } => ("initial predicate", property),
+        Verdict::PropertyViolated {
+            kind: PropertyKind::Action,
+            property,
+        } => ("step", property),
+        Verdict::InitPropertyError { atom, .. } => ("initial predicate raised", atom),
+        Verdict::InitTemporalError { atom, .. } => ("atom raised in Init", atom),
+        Verdict::ActionPropertyError { property, .. } => ("step raised", property),
+        Verdict::LivenessError { atom, .. } => ("atom raised", atom),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The search and the liveness pass each report a failure of a level. The ordered walk makes
+/// the PROPERTIES' checks among the search's own, so the first failure is TLC's. TLC counts no
+/// states where a check is false on an initial state
+#[test]
+fn a_model_with_properties_answers_as_tlc() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/regress");
+    for (spec, cfg, check, counts) in [
+        // a check of the search fails too, and TLC meets one of them first
+        (
+            "LiveInitOrder",
+            "LiveInitOrder",
+            ("initial predicate", "NotZero"),
+            None,
+        ),
+        (
+            "LiveInitOrder",
+            "LiveInitOrderKeptInv",
+            ("invariant", "NotZero"),
+            None,
+        ),
+        (
+            "LiveSafetyOrder",
+            "LiveSafetyOrder",
+            ("invariant", "Second"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveSafetyOrder",
+            "LiveSafetyOrderDead",
+            ("invariant", "Check"),
+            Some((3, 3)),
+        ),
+        (
+            "EnabledInstanceTlc",
+            "EnabledInstanceTlc",
+            ("invariant", "Invariant1"),
+            None,
+        ),
+        // only a PROPERTY fails, on an initial state
+        (
+            "CfgOverrideDefined",
+            "CfgOverrideDefinedProp",
+            ("initial predicate", "A"),
+            None,
+        ),
+        (
+            "LiveInitOrder",
+            "LiveInitOrderFalse",
+            ("initial predicate", "NotZero"),
+            None,
+        ),
+        (
+            "LiveReview",
+            "LiveReviewInitMany",
+            ("initial predicate", "NoZero"),
+            None,
+        ),
+        (
+            "LiveCounter",
+            "LiveCounterInit",
+            (
+                "initial predicate",
+                "line 22, col 15 to line 22, col 19 of module LiveCounter",
+            ),
+            None,
+        ),
+        (
+            "InitPropError",
+            "InitPropError",
+            ("initial predicate raised", "P: initial predicate"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveInitOrder",
+            "LiveInitOrderError",
+            ("initial predicate raised", "FailsOnZero: initial predicate"),
+            Some((1, 1)),
+        ),
+        (
+            "SearchOrder",
+            "SearchOrderLiveFails",
+            ("atom raised in Init", "LiveFails: state predicate 0"),
+            Some((1, 1)),
+        ),
+        // on a step
+        (
+            "LiveActionOrder",
+            "LiveActionOrder",
+            ("step", "Second"),
+            Some((2, 2)),
+        ),
+        (
+            "LivePureOrder",
+            "LivePureOrder",
+            ("step", "Prop"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveReview",
+            "LiveReviewActionFirst",
+            ("step", "NoStep"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveReview",
+            "LiveReviewMixed",
+            ("step", "NoStep"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveReview",
+            "LiveReviewNamed",
+            ("step", "NoStep"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveCounter",
+            "LiveCounterAction",
+            ("step", "OnlyInc"),
+            Some((5, 4)),
+        ),
+        ("BoxFork", "BoxForkFail", ("step", "Fails"), Some((8, 8))),
+        (
+            "ActionWitnessOrder",
+            "ActionWitnessOrder",
+            ("step raised", "Prop"),
+            Some((3, 3)),
+        ),
+        // as TLC's liveness step expands a state
+        (
+            "LiveBoxOrder",
+            "LiveBoxOrderConst",
+            ("atom raised", "Const: [A]_v"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveBoxOrder",
+            "LiveBoxOrderSame",
+            ("atom raised", "Same: [A]_v"),
+            Some((4, 4)),
+        ),
+        (
+            "LiveSquareOrder",
+            "LiveSquareOrder",
+            ("atom raised", "Square: [A]_v"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveFairWalk",
+            "LiveFairWalk",
+            ("atom raised", "fairness 0 (WF): ENABLED <<A>>_v"),
+            Some((2, 1)),
+        ),
+        (
+            "LiveStepEval",
+            "LiveStepEvalReached",
+            ("atom raised", "fairness 0 (WF): <<A>>_v"),
+            Some((2, 2)),
+        ),
+        (
+            "LiveSourceAtom",
+            "LiveSourceAtom",
+            ("atom raised", "Goal: state predicate 0"),
+            Some((5, 4)),
+        ),
+    ] {
+        let spec = dir.join(spec).with_extension("tla");
+        let report = settled(&spec, &dir.join(cfg).with_extension("cfg"))
+            .unwrap_or_else(|stop| panic!("{cfg}: {stop:?}"));
+        assert_eq!(failed(&report.verdict), check, "{cfg}");
+        if let Some(counts) = counts {
+            assert_eq!(
+                (report.stats.generated, report.stats.distinct),
+                counts,
+                "{cfg}"
+            );
+        }
+    }
+}
+
+/// A check that fails on Init's second state, or on its first before another fails on its
+/// second, ends the check where TLC stops. TLC prints the state a false check fails on, and
+/// for one that raises only the states it counted
+#[test]
+fn a_failure_on_an_initial_state_keeps_its_place() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/ptx/fixtures");
+    let run = |model: &str| {
+        let spec = dir.join(model).with_extension("tla");
+        settled(&spec, &spec.with_extension("cfg"))
+            .unwrap_or_else(|stop| panic!("{model}: {stop:?}"))
+    };
+    for (model, check, state) in [
+        (
+            "PropCounts",
+            (
+                "initial predicate",
+                "line 6, col 7 to line 6, col 11 of module PropCounts",
+            ),
+            "x = 1",
+        ),
+        ("InitOrderLive", ("invariant", "B"), "x = 0"),
+    ] {
+        let report = run(model);
+        assert_eq!(failed(&report.verdict), check, "{model}");
+        let trace = report.trace.expect("a trace");
+        let states: Vec<&str> = trace
+            .text
+            .lines()
+            .filter(|l| l.starts_with("x = "))
+            .collect();
+        assert_eq!(states, [state], "{model}");
+    }
+
+    let raised = run("KeptPropError");
+    assert_eq!(
+        failed(&raised.verdict),
+        ("initial predicate raised", "P: initial predicate")
+    );
+    assert_eq!((raised.stats.generated, raised.stats.distinct), (2, 2));
+    assert!(raised.trace.is_none());
+}
+
+/// A failure the pass reports but no check of the ordered walk makes stays unanswered
+#[test]
+fn a_property_failure_the_ordered_walk_never_meets_is_declined() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/regress");
+    let stop = settled(
+        &dir.join("LiveBoxOrder.tla"),
+        &dir.join("LiveBoxOrderSub.cfg"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&stop, DeviceStop::Liveness(why) if why == FAILS),
+        "{stop:?}"
+    );
 }
