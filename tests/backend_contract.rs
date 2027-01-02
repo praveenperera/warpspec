@@ -1,4 +1,7 @@
 //! The same Cut checks and witnesses through each forced runner
+
+#[path = "support/harness.rs"]
+mod harness;
 #[path = "../src/runner.rs"]
 pub mod runner;
 use serde_json::{Value, json};
@@ -56,7 +59,7 @@ fn check_spec(
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(format!("{name}.tla")), tla).unwrap();
     fs::write(dir.path().join(format!("{name}.cfg")), cfg).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    let mut cmd = Command::new(harness::program_for(args));
     // tier 0 answers models this small before a cold JIT is built, so with it on, the engine
     // that answers depends on what the code cache already holds
     cmd.current_dir(dir.path())
@@ -357,7 +360,7 @@ fn cuda_compilers() {
 fn text_output_reports_decline_note_and_forced_refusal_hint() {
     let dir = fixture("");
     let run_text = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        Command::new(harness::program_for(args))
             .current_dir(dir.path())
             .args(["check", "Cut.tla"])
             .args(args)
@@ -457,7 +460,7 @@ fn text_output_reports_decline_note_and_forced_refusal_hint() {
 fn forced_refusal_and_automatic_fallback() {
     let check_with_gpu_env = |cfg: &str, args: &[&str], no_gpu: bool, exit: i32| -> Value {
         let dir = fixture(cfg);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program_for(args));
         cmd.current_dir(dir.path())
             .args(["check", "Cut.tla", "--json"])
             .args(args)

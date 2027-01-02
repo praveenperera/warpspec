@@ -1,5 +1,8 @@
 #![cfg(unix)]
 //! Failed tools, unsupported startup operations and genuine specification errors
+
+#[path = "support/harness.rs"]
+mod harness;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
@@ -48,7 +51,7 @@ fn check_with_cargo(cargo: Cargo, source: &str, config: &str, backend: &str, exi
     )
     .unwrap();
     fs::write(dir.path().join("M.cfg"), config).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    let out = Command::new(harness::program(backend))
         .current_dir(dir.path())
         .args([
             "check",
@@ -215,7 +218,7 @@ fn merged_view_predicates_cannot_prove_or_disprove_a_property() {
         ] {
             for mode in [&[][..], &["--no-trace"]] {
                 let cache = tempfile::tempdir().unwrap();
-                let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                let out = Command::new(harness::program_for(backend))
                     .args([
                         "check",
                         &format!("specs/regress/{name}.tla"),

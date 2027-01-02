@@ -1,6 +1,9 @@
 //! Compact known small value representations: order independence, finite-domain sequences,
 //! mixed-length tuple enumerations, backend/storage parity, and runtime encoding traps
 
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 #[path = "support/parity.rs"]
 mod parity;
 
@@ -142,7 +145,7 @@ fn write_case(module: &str, body: &str, cfg: &str) -> tempfile::TempDir {
 }
 
 fn run_cli(dir: &Path, module: &str, backend: &str, extra: &[&str]) -> (i32, Value) {
-    let out = Command::new(cli_binary())
+    let out = Command::new(reference::checker(backend, cli_binary()))
         .current_dir(dir)
         .args([
             "check",

@@ -19,7 +19,7 @@ fn write_case(dir: &TempDir, name: &str, body: &str, cfg: &str) -> (String, Stri
 }
 
 fn run_check(tla: &str, cfg: &str, cpu_backend: &str, extra: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    Command::new(harness::program(cpu_backend))
         .args([
             "check",
             tla,
@@ -186,7 +186,7 @@ fn run_check_cached(
     cache_dir: &std::path::Path,
     extra: &[&str],
 ) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    Command::new(harness::program(cpu_backend))
         .args([
             "check",
             tla,

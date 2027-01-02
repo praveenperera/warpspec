@@ -1,5 +1,8 @@
 //! Counts and traces for pure action composition, with TLC's cdot property enabled.
 
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,7 +71,7 @@ fn check_mode(
             if backend == "interp" && !storage.is_empty() {
                 continue;
             }
-            let out = Command::new(cli())
+            let out = Command::new(reference::checker(backend, cli()))
                 .current_dir(root)
                 .args([
                     "check",
@@ -243,7 +246,7 @@ Next == {next}
         )
         .unwrap();
         for backend in ["jit", "rustc"] {
-            let out = Command::new(cli())
+            let out = Command::new(reference::checker(backend, cli()))
                 .current_dir(root)
                 .args([
                     "check",

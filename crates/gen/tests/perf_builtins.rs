@@ -1,5 +1,8 @@
 //! Community module predicates and unions over a locally constructed function.
 
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 #[path = "support/parity.rs"]
 mod parity;
 
@@ -134,7 +137,7 @@ fn check_matrix(
             if backend == "interp" && storage != "exact" {
                 continue;
             }
-            let mut cmd = Command::new(binary);
+            let mut cmd = Command::new(reference::checker(backend, binary));
             cmd.current_dir(dir.path()).args([
                 "check",
                 &tla,

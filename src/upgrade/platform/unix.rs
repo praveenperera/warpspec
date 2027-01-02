@@ -43,11 +43,7 @@ pub(in super::super) fn command_files(
 }
 
 /// Renames the new binary over the old one atomically, which needs no backup
-pub(in super::super) fn swap(
-    staged: &Path,
-    dest: &Path,
-    _backup: &Path,
-) -> Result<(), SwapError> {
+pub(in super::super) fn swap(staged: &Path, dest: &Path, _backup: &Path) -> Result<(), SwapError> {
     dest_exists(dest)?;
     fs::rename(staged, dest).map_err(|e| SwapError {
         message: format!("replace {}: {e}", dest.display()),

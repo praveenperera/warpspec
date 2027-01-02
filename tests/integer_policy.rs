@@ -119,7 +119,7 @@ fn each_mode(tla: &str, cfg: &str, tlc: i32, verify: impl Fn(&str, bool, &Value)
     fs::write(dir.path().join("Policy.cfg"), cfg).unwrap();
     for backend in ["interp", "jit", "rustc", "auto"] {
         for compat in [false, true] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+            let mut cmd = Command::new(harness::program(backend));
             cmd.current_dir(dir.path()).args([
                 "check",
                 "Policy.tla",

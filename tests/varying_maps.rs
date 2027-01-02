@@ -5,6 +5,7 @@
 //! `WARPSPEC_LIVE_TLC=1` runs again beside the engines
 #[path = "support/harness.rs"]
 mod harness;
+use harness::SelectCpu;
 
 use std::{fs, path::PathBuf, process::Command};
 
@@ -74,7 +75,8 @@ impl Model {
         let mut cmd = warpspec(&["check"]);
         cmd.arg(&self.tla)
             .arg(&self.cfg)
-            .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
+            .args(["--cpu", "--threads", "1"])
+            .cpu_backend_arg(backend)
             .args(extra)
             .env("WARPSPEC_CACHE_DIR", harness::cache_dir());
         cmd

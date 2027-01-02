@@ -3,6 +3,7 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+use harness::SelectCpu;
 
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -18,7 +19,7 @@ const WIDE_PLANE: (u64, u64) = (128_962_403, 160_801);
 const WIDE_INTERVAL: &str = "0.01";
 
 fn tlc(args: &[&str], interval: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    Command::new(harness::program_for(args))
         .arg("tlc")
         .args(args)
         .env("WARPSPEC_NO_GPU", "1")
@@ -306,7 +307,7 @@ fn a_simulations_initial_states_come_before_its_first_progress() {
             .args(["-depth", "50", "tests/specs/tlc/Plane"])
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_TIER0", "off")
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
             .current_dir(repo())
             .output()

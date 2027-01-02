@@ -3,6 +3,9 @@
 //! `RUSTC` pointing at `/nonexistent`) and verifies JIT, `VIEW`, >64-word states, interned
 //! values, liveness, and Tier-0 end to end
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -291,7 +294,7 @@ fn sigterm_during_ioexec_kills_child_process() {
         .expect("write spec");
         std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program(backend));
         cmd.args([
             "check",
             spec.to_str().expect("utf-8"),

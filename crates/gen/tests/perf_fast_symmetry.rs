@@ -3,6 +3,9 @@
 //! Counts and counterexample traces were confirmed with pinned `tools/tla2tools.jar`
 //! (`faafd17`) using `-workers 1 -cleanup -noGenerateSpecTE`
 
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 #[path = "support/parity.rs"]
 mod parity;
 
@@ -436,7 +439,7 @@ AsymInv == p4 \notin s /\ <<p4, 18>> \notin m
         for (storage_name, storage_flags) in &storages {
             let run_cli = |name: &str, extra: &[&str]| -> CliEnd {
                 let _ = fs::remove_dir_all(&spill);
-                let mut cmd = Command::new(&binary);
+                let mut cmd = Command::new(reference::checker(backend, &binary));
                 cmd.current_dir(dir.path())
                     .args([
                         "check",

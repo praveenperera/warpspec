@@ -1741,7 +1741,8 @@ fn a_pruned_runtime_tree_is_rewritten() {
     let check = |spec: &str, backend: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         cmd.env("WARPSPEC_TIER0", "off");
-        cmd.args(["check", spec, "--cpu", "--cpu-backend", backend, "--json"])
+        cmd.args(["check", spec, "--cpu", "--json"])
+            .cpu_backend_arg(backend)
             .arg("--cache-dir")
             .arg(cache.path())
             .current_dir(repo());
@@ -1788,17 +1789,11 @@ fn a_pruned_runtime_tree_is_rewritten() {
             std::thread::spawn(move || {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
                 cmd.env("WARPSPEC_TIER0", "off");
-                cmd.args([
-                    "check",
-                    "tests/specs/Jugs.tla",
-                    "--cpu",
-                    "--cpu-backend",
-                    "rustc",
-                    "--json",
-                ])
-                .arg("--cache-dir")
-                .arg(&cache_dir)
-                .current_dir(repo());
+                cmd.args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
+                    .cpu_backend_arg("rustc")
+                    .arg("--cache-dir")
+                    .arg(&cache_dir)
+                    .current_dir(repo());
                 barrier.wait();
                 json(&cmd.output().expect("run warpspec"))
             })
@@ -7589,14 +7584,8 @@ fn cargo_build_target_config_still_runs_this_spec() {
 
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .env("WARPSPEC_TIER0", "off")
-        .args([
-            "check",
-            "tests/specs/Jugs.tla",
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--json",
-        ])
+        .args(["check", "tests/specs/Jugs.tla", "--cpu", "--json"])
+        .cpu_backend_arg("rustc")
         .arg("--cache-dir")
         .arg(&cache)
         .env_remove("WARPSPEC_CACHE_DIR")
@@ -8587,10 +8576,11 @@ mod continue_search {
         // a cache of its own, so no runner an earlier check built with cargo stands in
         let cache = tempfile::tempdir().expect("temp dir");
         let check = |spec: &str, backend: &str| {
-            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            let out = Command::new(harness::program(backend))
                 .env("WARPSPEC_TIER0", "off")
                 .args(["check", spec, "--cpu", "--continue", "--json"])
-                .args(["--cpu-backend", backend, "--cache-dir"])
+                .arg("--cache-dir")
+                .cpu_backend_arg(backend)
                 .arg(cache.path())
                 .env("PATH", &path)
                 .env_remove("WARPSPEC_CACHE_DIR")
@@ -16610,7 +16600,8 @@ Next == x < 2 /\\ x' = x + 1
                 std::fs::write(dir.path().join(&config), cfg).unwrap();
                 let out = warpspec(&["check", &tla, &config, mode])
                     .args(["--num-traces", "1", "--depth", "5", "--seed", "1"])
-                    .args(["--cpu", "--cpu-backend", backend, "--json"])
+                    .args(["--cpu", "--json"])
+                    .cpu_backend_arg(backend)
                     .current_dir(dir.path())
                     .output()
                     .expect("run warpspec");

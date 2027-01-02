@@ -1,5 +1,8 @@
 //! Check temporary set comparisons and the pruned trace with the installed CPU backends.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::path::Path;
 
 enum Expected {
@@ -16,7 +19,7 @@ fn check(folder: &Path, spec: &str, cfg: &str, expected: Expected) {
         ("jit", "compact"),
         ("jit", "spill"),
     ] {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = std::process::Command::new(harness::program(backend));
         cmd.arg("check")
             .arg(folder.join(format!("{spec}.tla")))
             .arg(folder.join(format!("{cfg}.cfg")))

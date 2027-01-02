@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[path = "reference.rs"]
+mod reference;
+use reference::checker;
+
 /// The repository root
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -144,24 +148,73 @@ fn keep_cold<'c>(cmd: &'c mut Command, backend: &str) -> &'c mut Command {
     cmd
 }
 
+/// The program that checks on `backend`, as [`checker`] picks it
+pub fn program(backend: &str) -> &'static Path {
+    checker(backend, Path::new(env!("CARGO_BIN_EXE_warpspec")))
+}
+
+/// The backend `args` name with `--cpu-backend`
+fn named_backend<S: AsRef<str>>(args: &[S]) -> Option<&str> {
+    let named = args.windows(2).find(|w| w[0].as_ref() == "--cpu-backend")?;
+    Some(named[1].as_ref())
+}
+
+/// [`program`] for the backend `args` name
+pub fn program_for<S: AsRef<str>>(args: &[S]) -> &'static Path {
+    program(named_backend(args).unwrap_or("auto"))
+}
+
+/// Moves `cmd` to the program that checks on `backend`. A `Command` cannot name another
+/// program, nor show its standard streams or hooks, so a test sets those after the backend
+fn run_on(cmd: &mut Command, backend: &str) {
+    let program = program(backend);
+    if cmd.get_program() == program {
+        return;
+    }
+    let mut moved = Command::new(program);
+    moved.args(cmd.get_args());
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => moved.env(name, value),
+            None => moved.env_remove(name),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        moved.current_dir(dir);
+    }
+    *cmd = moved;
+}
+
 /// Selects the CPU backend a test names on a command, the only way a test passes one to a
-/// command it builds itself, so an [`AUTO_COLD`] check stays cold
+/// command it builds itself, so an [`AUTO_COLD`] check stays cold and a `rustc` one runs the
+/// reference. Call it before setting the command's standard streams
 pub trait SelectCpu {
     /// Selects `backend` through `WARPSPEC_CPU_BACKEND`
     fn cpu_backend_env(&mut self, backend: &str) -> &mut Self;
     /// Selects `backend` through `--cpu-backend`
     fn cpu_backend_arg(&mut self, backend: &str) -> &mut Self;
+    /// Adds `args`, which may name a backend with `--cpu-backend`
+    fn args_on(&mut self, args: &[&str]) -> &mut Self;
 }
 
 impl SelectCpu for Command {
     fn cpu_backend_env(&mut self, backend: &str) -> &mut Self {
+        run_on(self, backend);
         self.env("WARPSPEC_CPU_BACKEND", cli_backend(backend));
         keep_cold(self, backend)
     }
 
     fn cpu_backend_arg(&mut self, backend: &str) -> &mut Self {
+        run_on(self, backend);
         self.args(["--cpu-backend", cli_backend(backend)]);
         keep_cold(self, backend)
+    }
+
+    fn args_on(&mut self, args: &[&str]) -> &mut Self {
+        if let Some(backend) = named_backend(args) {
+            run_on(self, backend);
+        }
+        self.args(args)
     }
 }
 
@@ -170,7 +223,7 @@ pub fn warpspec(args: &[&str]) -> Command {
     let cold = args
         .windows(2)
         .any(|w| w[0] == "--cpu-backend" && w[1] == AUTO_COLD);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    let mut cmd = Command::new(program_for(args));
     cmd.args(args.iter().map(|a| cli_backend(a)))
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")

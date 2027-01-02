@@ -1,5 +1,8 @@
 //! Check compiled size before and after optimization and through each target emitter
 
+#[path = "support/harness.rs"]
+mod harness;
+
 #[path = "support/capped.rs"]
 mod capped;
 
@@ -216,7 +219,7 @@ fn only_automatic_selection_recovers_from_expansion_limit() {
     .unwrap();
     std::fs::write(path.with_extension("cfg"), "INIT Init NEXT Next").unwrap();
     for engine in ["auto", "jit", "rustc"] {
-        let out = capped::limited(env!("CARGO_BIN_EXE_warpspec"))
+        let out = capped::limited(harness::program(engine))
             .arg("check")
             .arg(&path)
             .args(["--cpu", "--threads", "1", "--cpu-backend", engine, "--json"])

@@ -1,4 +1,8 @@
 //! CLI answers pinned against TLC with one worker
+
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Command, sync::OnceLock};
 
@@ -45,7 +49,7 @@ fn run(extra: &str, cfg: &str, backend: &str, exit: i32) -> Value {
         format!("INIT Init\nNEXT Next\n{cfg}\n"),
     )
     .unwrap();
-    let mut cmd = Command::new(binary());
+    let mut cmd = Command::new(reference::checker(backend, binary()));
     cmd.arg("check").arg(spec).arg("--json");
     if backend == "gpu" {
         cmd.arg("--gpu");
@@ -125,7 +129,7 @@ Next == x' \in Z \cup {1}"#,
         )
         .unwrap();
         for backend in ["jit", "rustc", "auto", "interp"] {
-            let out = Command::new(binary())
+            let out = Command::new(reference::checker(backend, binary()))
                 .args(["check", "--json", "--cpu", "--cpu-backend", backend])
                 .arg(&spec)
                 .output()
@@ -162,7 +166,7 @@ Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
     )
     .unwrap();
     for backend in ["jit", "rustc", "auto"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
@@ -295,7 +299,7 @@ fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
     )
     .unwrap();
     let run_backend = |backend: &str, exit: i32| -> Value {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
@@ -335,7 +339,7 @@ fn initial_invariant_violation_omits_closing_totals() {
     )
     .unwrap();
     for backend in ["auto", "jit", "rustc", "interp"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
@@ -378,7 +382,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
     )
     .unwrap();
     for backend in ["auto", "jit", "rustc", "interp"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&seen_spec)
             .output()
@@ -410,7 +414,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
     .unwrap();
     let mut interp_trace: Option<Value> = None;
     for backend in ["interp", "auto", "jit", "rustc"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&inv_spec)
             .output()
@@ -453,7 +457,7 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
     .unwrap();
     let mut pruned_interp_trace: Option<Value> = None;
     for backend in ["interp", "auto", "jit", "rustc"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&pruned_spec)
             .output()
@@ -507,7 +511,7 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
     .unwrap();
 
     for backend in ["interp", "auto"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args(["check", "--json", "--cpu", "--cpu-backend", backend])
             .arg(&spec)
             .output()
@@ -521,7 +525,7 @@ fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_req
     }
 
     for backend in ["jit", "rustc"] {
-        let out = Command::new(binary())
+        let out = Command::new(reference::checker(backend, binary()))
             .args([
                 "check",
                 "--json",
@@ -582,7 +586,7 @@ fn fold_report(spec: &str, cfg: &str, backend: &str, exit: i32) -> Value {
         format!("INIT Init\nNEXT Next\n{cfg}\n"),
     )
     .unwrap();
-    let mut command = Command::new(binary());
+    let mut command = Command::new(reference::checker(backend, binary()));
     command.arg("check").arg(path).args([
         "--json",
         "--cpu",

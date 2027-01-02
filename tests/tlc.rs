@@ -7,6 +7,7 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+use harness::SelectCpu;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2409,7 +2410,7 @@ fn possible_reads_as_tlcs() {
 fn possible_counts_rejects_non_integer_entries_and_sums_main_thread_writes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let run_check = |backend: &str, threads: &str, tla: &Path, cfg: &Path| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        let out = Command::new(harness::program(backend))
             .args([
                 "check",
                 "--cpu",
@@ -2559,7 +2560,7 @@ fn domain_of_tuple_prints_as_interval() {
         ("rustc", true, false),
     ];
     for (backend, tier0_off, must_answer) in backends {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program(backend));
         cmd.args([
             "check",
             "--cpu",
@@ -2605,7 +2606,7 @@ fn domain_of_tuple_prints_as_interval() {
     let plain_expected =
         serde_json::json!(["1..2", "1..2", "{1, 2, 7}", "1..2", "1..2", "{1, 2, 7}"]);
     for (backend, tier0_off, must_answer) in backends {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program(backend));
         cmd.args([
             "check",
             "--cpu",
@@ -2653,7 +2654,7 @@ fn domain_of_tuple_prints_as_interval() {
     std::fs::write(&shadow_cfg, "INIT Init\nNEXT Next\n").expect("write LocalTlcEvalShadow.cfg");
     let shadow_expected = serde_json::json!(["1..2", "1..2"]);
     for (backend, tier0_off, must_answer) in backends {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program(backend));
         cmd.args([
             "check",
             "--cpu",
@@ -2729,7 +2730,7 @@ fn random_element_function_domain_is_listed() {
         ("jit", true),
         ("rustc", true),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        let mut cmd = Command::new(harness::program(backend));
         cmd.args([
             "check",
             "--cpu",
@@ -3777,7 +3778,7 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("WARPSPEC_CACHE_DIR", cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_CPU_BACKEND", backend)
+        .cpu_backend_env(backend)
         .current_dir(dir)
         .output()
         .expect("run warpspec tlc")
@@ -6878,7 +6879,7 @@ Step == ~(x = 2 /\ x' = 3)
             let ours = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(args)
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(dir)
@@ -7032,7 +7033,7 @@ fn nowarning_walks_next_after_every_variable_is_assigned() {
                 .arg("tlc")
                 .args(flags)
                 .arg(spec)
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -7316,7 +7317,7 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
                 .arg("tlc")
                 .args(["-tool", "-workers", "1", spec_path])
-                .env("WARPSPEC_CPU_BACKEND", backend)
+                .cpu_backend_env(backend)
                 .env("WARPSPEC_CACHE_DIR", cache_dir())
                 .env("WARPSPEC_NO_GPU", "1")
                 .current_dir(repo())
@@ -7477,7 +7478,7 @@ fn a_quantifier_lists_its_set_under_max_set_size() {
                 "10",
                 "crates/interp/tests/specs/QuantSetCapSmall",
             ])
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())
@@ -7512,7 +7513,7 @@ fn incomplete_initial_state_formats_as_tlc_2102_without_totals() {
                 "crates/interp/tests/specs/InitUnassigned.cfg",
                 "crates/interp/tests/specs/InitUnassigned.tla",
             ])
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
             .current_dir(repo())

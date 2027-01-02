@@ -1,5 +1,8 @@
 //! The state words, their decoder and the producing arena travel together
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::{fs, path::Path, process::Command, sync::Arc};
 
 use serde_json::Value as Json;
@@ -52,7 +55,7 @@ fn closing(v: &Json) -> &Json {
 }
 
 fn check_with(engine: &str, args: &[&str], pause: bool, code: i32, tier0: Tier0) -> Json {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    let mut cmd = Command::new(harness::program(engine));
     for name in [
         "WARPSPEC_TIER0",
         "WARPSPEC_TIER0_RACE",
@@ -499,7 +502,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
     .unwrap();
 
     // uninterrupted run warms the rustc runner cache and records the oracle verdict, counts and trace
-    let base_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    let base_out = Command::new(harness::program("rustc"))
         .args(["check"])
         .arg(&spec)
         .arg(&cfg)
@@ -521,7 +524,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         let ck_dir = tempfile::tempdir().unwrap();
         let lock = ck_dir.path().join("lock");
         let mut child = ReapChild::new(
-            Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            Command::new(harness::program("rustc"))
                 .args(["check"])
                 .arg(&spec)
                 .arg(&cfg)
@@ -571,7 +574,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         assert!(paused["checkpoint"]["depth"].as_u64().unwrap() >= 1);
         assert!(ck_dir.path().join("manifest.json").exists());
 
-        let resumed_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        let resumed_out = Command::new(harness::program(recover_engine))
             .args(["check"])
             .arg(&spec)
             .arg(&cfg)
@@ -605,7 +608,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
     {
         let ck_dir = tempfile::tempdir().unwrap();
         let mut child = ReapChild::new(
-            Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            Command::new(harness::program("rustc"))
                 .args(["check"])
                 .arg(&spec)
                 .arg(&cfg)
@@ -644,7 +647,7 @@ fn signals_pause_rustc_runner_and_recover_uninterrupted_result() {
         assert!(paused["checkpoint"]["depth"].as_u64().unwrap() >= 1);
         assert!(ck_dir.path().join("manifest.json").exists());
 
-        let resumed_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        let resumed_out = Command::new(harness::program("rustc"))
             .args(["check"])
             .arg(&spec)
             .arg(&cfg)

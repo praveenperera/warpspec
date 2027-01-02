@@ -1,5 +1,8 @@
 //! One-worker TLC counts for closed scalar domains, whole histories and symmetry
 
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 #[path = "support/parity.rs"]
 mod parity;
 
@@ -378,7 +381,7 @@ fn cpu_modes_keep_the_exit_code_and_the_exact_trace() {
             ("jit", &["--compact", "1024"]),
             ("jit", &["--spill", "spill", "--spill-ram", "256M"]),
         ] {
-            let output = Command::new(&binary)
+            let output = Command::new(reference::checker(backend, &binary))
                 .current_dir(dir.path())
                 .args([
                     "check",

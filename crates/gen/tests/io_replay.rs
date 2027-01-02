@@ -6,6 +6,9 @@
 //! with CommunityModules, one worker and `-fp 0`, or a refusal that names what warpspec
 //! cannot reproduce, with nothing after startup done
 
+#[path = "../../../tests/support/reference.rs"]
+mod reference;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -55,7 +58,7 @@ fn workdir(spec: &str, cfg: &str, setup: impl FnOnce(&Path)) -> tempfile::TempDi
 
 /// The exit code and JSON report of checking the spec in `dir` on `backend`, with no GPU
 fn check(dir: &Path, backend: &str) -> (Option<i32>, Value) {
-    let out = Command::new(binary())
+    let out = Command::new(reference::checker(backend, binary()))
         .args([
             "check",
             "Rp.tla",

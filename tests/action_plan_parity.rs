@@ -1,6 +1,9 @@
 //! Cross-backend TLC parity for action plans: promoted `[]P` with LET captures,
 //! LET-captured actions, and multi-slot actions with duplicate labels.
 
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::fs;
 use std::process::Command;
 
@@ -24,7 +27,7 @@ fn check(case: &Case<'_>, backend: &str, expected_backend: &str) -> Vec<Value> {
     fs::write(&spec, case.tla).unwrap();
     fs::write(&conf, case.cfg).unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+    let out = Command::new(harness::program(backend))
         .current_dir(dir.path())
         .args([
             "check",

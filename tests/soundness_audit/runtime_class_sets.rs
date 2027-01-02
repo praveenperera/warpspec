@@ -16,7 +16,7 @@ use crate::evaluation_order::{
     Answer, Decline, assert_answer, assert_declined, assert_verdict_declined, forces_compiled,
 };
 use crate::gen_error_class::EVERY_BACKEND;
-use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, json, run, stdout};
+use crate::harness::{AUTO_COLD, SelectCpu, cache_dir, counts, gen_cmd, json, run, stdout};
 use crate::support::{
     BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdicts, check, modes,
     write_spec,
@@ -674,7 +674,7 @@ fn check_set_size(
                 },
             )
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .output()
             .expect("run warpspec tlc");
         let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
@@ -770,7 +770,7 @@ fn an_interned_union_past_max_set_size_is_never_passed() {
             .arg(&spec)
             .env("WARPSPEC_CACHE_DIR", cache_dir())
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", backend)
+            .cpu_backend_env(backend)
             .output()
             .expect("run warpspec tlc");
         let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
