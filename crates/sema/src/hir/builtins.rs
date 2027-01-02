@@ -378,15 +378,6 @@ impl JavaNative {
         format!("{}!{}", op.module, op.name)
     }
 
-    /// Whether it gives the record of `exitValue`, `stdout` and `stderr` the Java builds
-    pub fn gives_result_record(self) -> bool {
-        use JavaNative::*;
-        matches!(
-            self,
-            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate | Serialize | Deserialize
-        )
-    }
-
     /// Whether TLC's Java may intern a string that is not among its arguments' and that `read`
     /// does not know from the parsed spec. An operator not shown here to make none may make one,
     /// and the first call of any IOUtils method interns the whole environment

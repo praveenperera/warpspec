@@ -30,10 +30,10 @@ impl<'p> Machine<'p> {
     }
 
     /// The record IOUtils' process and serialization operators give, its fields in the Java's
-    /// order, which [`Machine::result_order`] has found to be TLC's where it is taken whole
+    /// order. Every such record holds one static array of those names
     pub(super) fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
         let i = &self.prog.interner;
-        Value::insertion_record(
+        Value::shared_names_record(
             vec![
                 (i.atom("exitValue"), Value::Int(exit)),
                 (i.atom("stdout"), Value::Str(i.atom(stdout))),
@@ -41,22 +41,6 @@ impl<'p> Machine<'p> {
             ],
             self.budget(),
         )
-    }
-
-    /// Refuses `op`'s result record taken whole where TLC's order of the names `exitValue`,
-    /// `stdout`, `stderr` is not the Java's. Every such record shares one static array of
-    /// those names, which normalizing any of them sorts in place under all the others, whose
-    /// values then pair with the wrong names
-    pub(super) fn result_order(&self, op: JavaNative) -> R<()> {
-        let i = &self.prog.interner;
-        let names = [i.atom("exitValue"), i.atom("stdout"), i.atom("stderr")];
-        if names[0] < names[1] && names[1] < names[2] {
-            return Ok(());
-        }
-        Err(Fault::unsupported(format!(
-            "{}'s result record taken whole, which TLC holds with its fields in the Java's order exitValue, stdout, stderr, unlike its order of those names here (reading one field is computed)",
-            op.name()
-        )))
     }
 
     /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted

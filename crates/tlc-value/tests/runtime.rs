@@ -943,18 +943,24 @@ fn file_records_preserve_order_until_csv_deep_normalizes_nested_values() {
         formats::csv_write_record(&outer, ";", true, B).unwrap(),
         format!("a;b{NEWLINE}0;[a |-> 2, b |-> 1]{NEWLINE}")
     );
-    // TLC's rows share one array of names, so normalizing the first sorts the second's
-    // names under its values: TLC reads `Rows[2].a` as the file's `b` column
+    // sorting one record in place would put the other's values under the wrong names where
+    // TLC's Java built both on one array of names. Only that is refused: a print sorts a copy
     let (a, b) = (i.atom("a"), i.atom("b"));
+    let fields = |names: [&warpspec_sema::Atom; 2]| vec![(names[0].clone(), Int(1)), (names[1].clone(), Int(2))];
+    let shared = Value::shared_names_record(fields([&b, &a]), B).unwrap();
     assert!(matches!(
-        formats::csv_names_shared(&[b.clone(), a.clone()], 2),
-        Err(Fault::Unsupported(m)) if m.contains("sharing one array of names")
+        shared.normalize_order_in(B),
+        Err(Fault::Unsupported(m)) if m.contains("shares with other records")
     ));
-    assert_eq!(
-        formats::csv_names_shared(&[b.clone(), a.clone()], 1),
-        Ok(())
-    );
-    assert_eq!(formats::csv_names_shared(&[a, b], 2), Ok(()));
+    let printed = shared.with_print_copy(B, |v, b| v.to_tla_string(b));
+    assert_eq!(printed.unwrap(), "[a |-> 2, b |-> 1]");
+    assert_eq!(shared.to_tla_string(B).unwrap(), "[b |-> 1, a |-> 2]");
+    assert!(warpspec_tlc_value::fingerprinted(&shared).is_err());
+    let sorted = Value::shared_names_record(fields([&a, &b]), B).unwrap();
+    let own = Value::insertion_record(fields([&b, &a]), B).unwrap();
+    for record in [sorted, own] {
+        record.normalize_order_in(B).unwrap();
+    }
     let attrs = formats::json_file_value(r#"{"b":"1","a":"2"}"#, "attrs", &i, B).unwrap();
     let root = Value::rec(
         vec![
@@ -1059,7 +1065,7 @@ fn canonical_storage_never_publishes_comparison_side_effects() {
     assert!(!eq(&u, &model, B).unwrap());
     assert_eq!(u.normalization(), Normalization::Normalized);
     let held = Value::Lazy(Lazy::Held(Items::small(vec![Int(1)]), lhs.clone()).into());
-    warpspec_tlc_value::fingerprinted(&held);
+    warpspec_tlc_value::fingerprinted(&held).unwrap();
     assert_eq!(lhs.normalization(), Normalization::Normalized);
     let invalid = lazy(Lazy::Union(set(vec![lazy(Lazy::Nat)])));
     assert!(matches!(invalid.to_tla_string(B), Err(Fault::Sourced(_))));

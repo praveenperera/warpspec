@@ -277,7 +277,9 @@ fn expand_one_parent(
         return Err(HandBack);
     }
     if prog.plan.view.is_none() {
-        s.iter().for_each(value::fingerprinted);
+        if let Err(f) = s.iter().try_for_each(value::fingerprinted) {
+            return Ok(ParentResult::refused(out, fault_to_send(m, f)));
+        }
     }
 
     let Successors {
@@ -754,7 +756,9 @@ fn judge_state(w: Worker<'_, '_>, wire: &[u8], depth: u64) -> InvResult {
         Err(f) => return InvResult::Fault(fault_to_send(m, f)),
     };
     if prog.plan.view.is_none() {
-        s.iter().for_each(value::fingerprinted);
+        if let Err(f) = s.iter().try_for_each(value::fingerprinted) {
+            return InvResult::Fault(fault_to_send(m, f));
+        }
     }
     let judged = eval_invariants(m, w.props, St::Full(&s), depth);
     if prog.interner.ranked() > w.base_ranked {

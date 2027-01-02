@@ -185,8 +185,8 @@ pub(crate) fn state_key<'p>(
     if perms.is_empty() {
         // TLC fingerprints the state, which lists the filters and unions it holds
         match &rebuilt {
-            Some(state) => state.iter().for_each(value::fingerprinted),
-            None => t.values().for_each(value::fingerprinted),
+            Some(state) => state.iter().try_for_each(value::fingerprinted)?,
+            None => t.values().try_for_each(value::fingerprinted)?,
         }
         return Ok(StateKey {
             key: None,
@@ -241,7 +241,7 @@ pub(crate) fn state_key<'p>(
         });
     }
     // without a VIEW, TLC fingerprints every variable of `minvals`, listing the filters it holds
-    built.iter().for_each(value::fingerprinted);
+    built.iter().try_for_each(value::fingerprinted)?;
     let best = Value::tuple(Items::small_shared(orbit.state));
     Ok(StateKey {
         key: Some(order::settle_listed(best, budget)?),
@@ -299,7 +299,7 @@ fn view_key<'p>(m: &Machine<'p>, view: &'p Expr, t: St<'_>) -> R<Settled> {
 fn fingerprint(v: Value, budget: Budget<'_>) -> R<Settled> {
     let key = order::settle_listed(v, budget)?;
     unfingerprintable(&key, budget)?;
-    value::fingerprinted(&key);
+    value::fingerprinted(&key)?;
     Ok(key)
 }
 

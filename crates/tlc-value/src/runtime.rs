@@ -200,6 +200,19 @@ impl Value {
         })
     }
 
+    /// [`Self::insertion_record`] for a record whose Java array of field names other records
+    /// hold too, as the rows of one `CSVRead` and every result of an IOUtils process do. Out of
+    /// TLC's order of the names, it cannot be normalized in place ([`Order::shared_names`])
+    pub fn shared_names_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
+        Self::ordered_record(fields, b, |slots| {
+            if slots.is_identity() {
+                Order::Sorted
+            } else {
+                Order::shared_names(slots)
+            }
+        })
+    }
+
     fn ordered_record(
         fields: Vec<(crate::Atom, Self)>,
         b: Budget<'_>,

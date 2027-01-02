@@ -140,7 +140,7 @@ impl<'p> Machine<'p> {
         // TLC calls `s1.fingerPrint()` before checking `theFPSet.contains(...)`, which
         // caches lazy filter enumerations inside `s1` only when PickSuccessor actually runs.
         for v in &next_vals {
-            crate::value::fingerprinted(v);
+            crate::value::fingerprinted(v)?;
         }
         // an ALIAS reads the fingerprint set the search left, where a pruned successor is not
         if self.seen_states.borrow().contains(&next_vals) {

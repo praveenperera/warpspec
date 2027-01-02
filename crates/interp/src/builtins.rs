@@ -36,7 +36,6 @@ use warpspec_value::integer::Division;
 
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Env, Machine};
-use crate::java::Taken;
 use crate::value::{Dom, Items, Lazy, Value};
 
 pub(crate) use sets::{Keeps, subset_of};
@@ -73,7 +72,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         if let BuiltinId::Java(op) = bi {
-            return self.java_call(op, args, env, cx, Taken::Whole);
+            return self.java_call(op, args, env, cx);
         }
         self.admit_builtin(bi, args, env, cx)?;
         let ev = |i: usize| self.eval(&args[i], env, cx);

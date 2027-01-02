@@ -85,7 +85,7 @@ impl ValueFp64 {
                 _ => {
                     let xs = v.members(budget)?;
                     // Fingerprinting a SetPredValue in TLC caches its listing.
-                    crate::fingerprinted(v);
+                    crate::fingerprinted(v)?;
                     let mut fp = f.set_value(fp, size(xs.len(), budget)?);
                     for x in xs.iter() {
                         fp = self.extend(fp, x, budget)?;

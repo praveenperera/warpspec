@@ -15912,30 +15912,6 @@ fn a_model_value_key_on_an_initial_tuple_is_tlcs_error() {
 /// process run at startup already sees
 #[test]
 fn community_io_and_visualization_match_tlc() {
-    // columns out of TLC's order of their names ("b" comes before "a" in CommunityIO, whose
-    // strings TLC interned in that order) make a record the interpreter does not lay out as
-    // TLC does, so it stops at that read, with what ran before it done. The same reads with the
-    // columns in TLC's order pass on both, below
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let fixture = |f: &str| std::fs::read_to_string(repo().join("tests/specs").join(f)).expect(f);
-    let write = |f: &str, text: &str| std::fs::write(dir.path().join(f), text).expect(f);
-    write("CommunityIO.tla", &fixture("CommunityIO.tla"));
-    write("CommunityIO.cfg", &fixture("CommunityIO.cfg"));
-    let out = warpspec(&["check", "CommunityIO.tla", "--cpu", "--json"])
-        .current_dir(dir.path())
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    let why = (
-        "generation",
-        "CSVRead of 3 lines whose columns are not in TLC's order of their names",
-    );
-    assert_stopped("CommunityIO", &out, &v, why);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    let csv = std::fs::read_to_string(dir.path().join("out.csv")).expect("out.csv");
-    assert_eq!(csv, "1#\"x\"\nb#a\n{1, 2}#7\n");
-    assert!(!dir.path().join("note.txt").exists());
-
     for spec in [
         "CommunityIO",
         "CommunityViz",
@@ -15955,31 +15931,6 @@ fn community_io_and_visualization_match_tlc() {
             )
             .expect("copy the fixture");
         }
-        if spec == "CommunityIO" {
-            let mut text = fixture("CommunityIO.tla");
-            for (from, to, times) in [
-                (r#"CSVRead(<<"a", "b">>"#, r#"CSVRead(<<"b", "a">>"#, 3),
-                (
-                    r#"r[1].a = "1" /\ r[1].b = "\"x\"""#,
-                    r#"r[1].b = "1" /\ r[1].a = "\"x\"""#,
-                    1,
-                ),
-                (
-                    r#"r[2].a = "b" /\ r[2].b = "a""#,
-                    r#"r[2].b = "b" /\ r[2].a = "a""#,
-                    1,
-                ),
-                (
-                    r#"r[3].a = "{1, 2}" /\ r[3].b = "7""#,
-                    r#"r[3].b = "{1, 2}" /\ r[3].a = "7""#,
-                    1,
-                ),
-            ] {
-                assert_eq!(text.matches(from).count(), times, "{from}");
-                text = text.replace(from, to);
-            }
-            std::fs::write(dir.path().join("CommunityIO.tla"), text).expect("write the fixture");
-        }
         let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
             .current_dir(dir.path())
             .output()
@@ -15996,7 +15947,7 @@ fn community_io_and_visualization_match_tlc() {
             assert_eq!(read("note.txt"), "hello\nmore");
             assert!(
                 text.contains(
-                    "<<[b |-> \"1\", a |-> \"\\\"x\\\"\"], [b |-> \"b\", a |-> \"a\"], [b |-> \"{1, 2}\", a |-> \"7\"]>>"
+                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
                 ),
                 "{text}"
             );
@@ -16077,8 +16028,7 @@ fn community_io_and_visualization_match_tlc() {
 }
 
 /// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
-/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `ExecShapeBuilt`, which TLC passes, is
-/// refused (1) rather than printed in an order that may not be TLC's
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails
 #[test]
 fn review_fixtures_exit_as_tlc_does() {
     let mut wrong = Vec::new();
@@ -16094,7 +16044,7 @@ fn review_fixtures_exit_as_tlc_does() {
         // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
         ("ChiSquareZero", 10),
         // records Java builds print in its order, records the spec writes in TLC's
-        ("ExecShapeBuilt", 1),
+        ("ExecShapeBuilt", 0),
         ("ExecShapeLiteral", 10),
         ("CounterExampleLiteral", 10),
         // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
@@ -16167,10 +16117,6 @@ fn review_fixtures_exit_as_tlc_does() {
         if out.status.code() != Some(code) {
             let exit = out.status.code();
             wrong.push(format!("{spec}: {exit:?}, want {code}: {}", stdout(&out)));
-        }
-        if spec == "ExecShapeBuilt" {
-            let text = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
-            assert!(text.contains("result record taken whole"), "{text}");
         }
         if spec == "TextErrors" {
             assert_eq!(

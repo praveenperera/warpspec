@@ -94,6 +94,17 @@ pub struct NormFlag(Cell<bool>);
 pub struct Written {
     slots: Slots,
     flag: Rc<NormFlag>,
+    names: Names,
+}
+
+/// Who holds the Java array of field names a record's `normalize()` sorts in place
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Names {
+    /// The record alone
+    Own,
+    /// Other records too, so sorting one moves the names under the values of the others. The
+    /// interpreter does not follow that: a [`Normalizer`] refuses such a record
+    Shared,
 }
 
 impl Written {
@@ -112,6 +123,8 @@ impl Written {
         Self {
             slots: self.slots.clone(),
             flag: Rc::new(NormFlag(Cell::new(self.normalized()))),
+            // TLC copies the names of a record it copies, for a print or an EXCEPT
+            names: Names::Own,
         }
     }
 }
@@ -140,6 +153,18 @@ impl Order {
         Order::Written(Written {
             slots,
             flag: Rc::new(NormFlag(Cell::new(false))),
+            names: Names::Own,
+        })
+    }
+
+    /// A record that shares its array of field names with others, out of TLC's order of the
+    /// names. Reading its fields, printing it and copying it are as for any record, and
+    /// normalizing it in place is refused
+    pub(crate) fn shared_names(slots: Slots) -> Self {
+        Order::Written(Written {
+            slots,
+            flag: Rc::new(NormFlag(Cell::new(false))),
+            names: Names::Shared,
         })
     }
 
@@ -149,6 +174,7 @@ impl Order {
         Order::Written(Written {
             slots: Slots::identity(len),
             flag: Rc::new(NormFlag(Cell::new(true))),
+            names: Names::Own,
         })
     }
 
@@ -375,6 +401,14 @@ impl<'a> Normalizer<'a> {
     pub(crate) fn normalize(self, order: &Order) -> R<()> {
         match order {
             Order::Written(w) if !w.normalized() => {
+                match w.names {
+                    Names::Own => {}
+                    Names::Shared => {
+                        return Err(Fault::unsupported(
+                            "sorting the fields of a record that CSVRead or an IOUtils operator built out of TLC's order of their names, which TLC's Java does by reordering the array of names it shares with other records",
+                        ));
+                    }
+                }
                 if self.refuse {
                     return Err(Fault::unsupported(
                         "function or record normalization depends on evaluation order",
@@ -552,25 +586,27 @@ pub fn kept_form(
 /// Records that TLC has listed each filter or union it lists to fingerprint `v`, a value of a
 /// state it fingerprints: one the state holds as it is, or as a member of a set, function or held
 /// set it lists, but not one a held set was built from, which TLC walks without listing
-pub fn fingerprinted(v: &Value) {
-    let _ = v
-        .order()
-        .map_or(Ok(()), |order| Normalizer::permanent().normalize(order));
+pub fn fingerprinted(v: &Value) -> R<()> {
+    if let Some(order) = v.order() {
+        Normalizer::permanent().normalize(order)?;
+    }
     crate::val::mark_converted(v);
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
-        Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
-        Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
-            fingerprinted(k);
-            fingerprinted(x);
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            Ok(())
+        }
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().try_for_each(fingerprinted),
+        Value::Rec(fs, _) => fs.iter().try_for_each(|(_, x)| fingerprinted(x)),
+        Value::Fun(kv, _) => kv.iter().try_for_each(|(k, x)| {
+            fingerprinted(k)?;
+            fingerprinted(x)
         }),
         Value::Lazy(l) => match &**l {
             Lazy::Held(xs, _) => {
                 l.mark_permutations_listed();
-                xs.iter().for_each(fingerprinted);
+                xs.iter().try_for_each(fingerprinted)
             }
-            Lazy::Unreduced(xs, ..) => xs.iter().for_each(fingerprinted),
+            Lazy::Unreduced(xs, ..) => xs.iter().try_for_each(fingerprinted),
             // TLC lists none of these to fingerprint the state, so none holds a listing to mark
             Lazy::Any
             | Lazy::Perms(_)
@@ -588,7 +624,7 @@ pub fn fingerprinted(v: &Value) {
             | Lazy::Diff(..)
             | Lazy::Union(_)
             | Lazy::Filter(_)
-            | Lazy::FailedFilter(..) => {}
+            | Lazy::FailedFilter(..) => Ok(()),
         },
     }
 }
@@ -659,7 +695,11 @@ impl StampWalk {
             Order::Written(w) if w.normalized() => return,
             Order::Written(w) => {
                 self.pending = self.pending.saturating_add(1);
-                (1u8, Some(&w.slots))
+                let tag = match w.names {
+                    Names::Own => 1u8,
+                    Names::Shared => 2,
+                };
+                (tag, Some(&w.slots))
             }
             Order::Unbuilt => (3, None),
             Order::Unsortable(_) => (4, None),
@@ -952,6 +992,7 @@ fn listed_lazy(v: &mut Value, l: &LazySet, n: Normalizer<'_>, b: Budget<'_>) -> 
 const WIRE_SORTED: u8 = 0;
 const WIRE_WRITTEN: u8 = 1;
 const WIRE_WRITTEN_NORMALIZED: u8 = 2;
+const WIRE_SHARED_NAMES: u8 = 3;
 const WIRE_UNBUILT: u8 = 4;
 const WIRE_UNSORTABLE: u8 = 5;
 
@@ -980,7 +1021,10 @@ pub fn encode_order(order: &Order, out: &mut Vec<u8>) {
         Order::Sorted => out.push(WIRE_SORTED),
         Order::Written(w) if w.normalized() => out.push(WIRE_WRITTEN_NORMALIZED),
         Order::Written(w) => {
-            out.push(WIRE_WRITTEN);
+            out.push(match w.names {
+                Names::Own => WIRE_WRITTEN,
+                Names::Shared => WIRE_SHARED_NAMES,
+            });
             slots(out, &w.slots);
         }
         Order::Unbuilt => out.push(WIRE_UNBUILT),
@@ -1004,6 +1048,7 @@ pub fn decode_order(input: &mut &[u8], len: usize, b: Budget<'_>) -> R<Order> {
     Ok(match read_u8(input)? {
         WIRE_SORTED => Order::Sorted,
         WIRE_WRITTEN => Order::written(slots(input)?),
+        WIRE_SHARED_NAMES => Order::shared_names(slots(input)?),
         WIRE_WRITTEN_NORMALIZED => Order::written_normalized(len),
         WIRE_UNBUILT => Order::Unbuilt,
         WIRE_UNSORTABLE => Order::Unsortable(decode_tlc_error(input)?),
@@ -1017,7 +1062,7 @@ pub fn skip_order(input: &mut &[u8], len: usize) -> R<bool> {
     let tag = read_u8(input)?;
     match tag {
         WIRE_SORTED | WIRE_WRITTEN_NORMALIZED | WIRE_UNBUILT => {}
-        WIRE_WRITTEN => {
+        WIRE_WRITTEN | WIRE_SHARED_NAMES => {
             take(input, len.saturating_mul(4))?;
         }
         WIRE_UNSORTABLE => {

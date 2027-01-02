@@ -620,14 +620,14 @@ fn membership_in_a_lazy_set_tests_the_sets_tlc_built_it_from() {
         member(&odd, &xs[0], B),
         Err(Fault::Unsupported(_))
     ));
-    fingerprinted(&state);
+    fingerprinted(&state).unwrap();
     assert!(!member(&odd, &xs[0], B).unwrap());
     // a product held inside a value still tests each component
     let held = Value::seq(vec![square()], B).unwrap();
     let Value::Seq(hs, _) = &held else {
         panic!("a tuple: {held}")
     };
-    fingerprinted(&held);
+    fingerprinted(&held).unwrap();
     assert!(matches!(member(&odd, &hs[0], B), Err(Fault::Sourced(_))));
 }
 
