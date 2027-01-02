@@ -603,12 +603,13 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, (init.distinct, claim.seconds()), |words| {
-            let row = model
-                .decode(&input.input.startup.tree, words)
-                .map_err(|_| self.rejected())?;
-            value(&row)
-        })?;
+        let evidence =
+            crate::simulate::Evidence::decode(exit, (init.distinct, claim.seconds()), |words| {
+                let row = model
+                    .decode(&input.input.startup.tree, words)
+                    .map_err(|_| self.rejected())?;
+                value(&row)
+            })?;
         self.finish_walk(Some(evidence))
     }
 
