@@ -1603,6 +1603,15 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                 }
             }
+            // Tool.getNextStates looks the variable up, so one the first action of a composition
+            // left unassigned stays so. Tool.enabled evaluates it instead
+            &Part::Variable(i)
+                if !self.sink.witness()
+                    && self.next[i.index()].is_none()
+                    && matches!(self.s, St::Partial(s) if s[i.index()].is_none()) =>
+            {
+                self.unchanged(more, k, act)
+            }
             &Part::Variable(i) => {
                 // TLC evaluates the variable before it looks at the successor, so one Init
                 // has not assigned is an error whether or not the action primed it
