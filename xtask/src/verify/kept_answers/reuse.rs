@@ -46,7 +46,8 @@ pub(super) fn saved(dir: &Path, commit: &CommitSha) -> Result<PathBuf> {
         dir.display(),
         built.commit
     );
-    let bin = dir.join(BINARY);
+    // each run starts it in a directory of its own
+    let bin = std::path::absolute(dir.join(BINARY))?;
     ensure!(
         digest(&bin)? == built.binary_sha256,
         "{} is not the binary that was built",
