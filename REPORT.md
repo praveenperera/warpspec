@@ -23,6 +23,11 @@ Plain commits on `cloud/jit-comparisons`, no merges and no rewritten history. Th
 | `9cf90a33` | the refusal of a handle order under VIEW has its typed reason again (`SymmetryViewOmitted` failed before) |
 | `a70b9d78` | clippy: wildcard arms and two more lints left by earlier commits of this branch |
 | `f848f101`, `c32ec047`, `c0133463` | tests: the v0.4.0 assertions of `fingerprint.rs` are back, and the new module `unlike_values` |
+| `b90cf0f5` | a set its program could not sort is restored from a snapshot as it was |
+| `7ac24496` | `{s \in {{x, 1}, {"a"}} : ...}` ended with "compiler defect: InvalidSet" |
+| `f14b9d1e` | `[d1 -> r] = [d2 -> r]` asks the right one of the two domains |
+| `2edcd4f4` | false claims on `jit`, which stopped the **default** engine too, in three places. (1) An error that prints a set sorts the set first, so `Len({x, TRUE})` in `Next` is exit 75, not the method's 255. (2) A domain, a function's keys and a set of functions stay as written until TLC lists them: `<<DOMAIN [z \in {x, "a"} \|-> 1], 2>>[2]` is `2` (v0.4.0 wrongly 75), `Cardinality([{x, TRUE} -> {1}])` is 1. (3) `f @@ g` asks each key of `g` about those of `f` through `Compared`, so unlike keys give TLC's 75 in place of a stop |
+| `8cdc1040` | 24 rows for the above in `unlike_values` |
 
 ## Where it stands
 
@@ -43,7 +48,9 @@ About 700 neighbours of my own on `jit` and `interp`: no wrong answer.
 
 ## Losses still open
 
-v0.4.0's forced `jit` gives TLC's whole answer and the branch stops. The default answers all of them.
+v0.4.0's forced `jit` gives TLC's whole answer and the branch stops. The default answers all of them. Found by comparing 840 specs of my own with TLC and v0.4.0.
+
+0. Keys or entries of a function that fail only if TLC builds it, inside `IF`, `EXCEPT`, a tuple or a `LET` (`FE_*`, `FG_*`, `FK_exc`). `Assert(FALSE, {x, TRUE})` (`EC_asrt`, TLC 76).
 
 1. A VIEW with a set of two kinds built at run time: `<<{FALSE, x}, x>>`, `{FALSE, x}`, `{{FALSE, 1}}` beside a state value, `{FALSE} \cup {x}` (`Wb0`, `Wc0`, `Wf0`, `Wj0`).
 2. `EXCEPT` with a key of another kind, or an unknown one, on members of several shapes: `ea_MkkA`, `ea_MkkS`, `ea_MkkT`, `eb_IwIvk1`, `eb_IwIvkA`, `eb_TeRck1`, `eb_LeRck1`, `ec_Lzk1`, `ec_LzkA`, `ed2_Lzk1`, `ed2_LzkA`.
@@ -54,9 +61,6 @@ v0.4.0's forced `jit` gives TLC's whole answer and the branch stops. The default
 
 ## Checks
 
-On the code of `f848f101`: `cargo fmt --all -- --check`, clippy `-D warnings` for the workspace, `check-arch` and `check-internal-ids` pass. gen `--lib` (45), `pipeline_specialize` (84) and `symmetry` (10) pass; the last had all its tests pass just before the commit. Running: `unlike_values`, `fingerprint`, the other gen targets.
-
-Clippy for `xtask` fails at `xtask/src/sentinel.rs:518`, which this branch does not touch: rustc 1.100.1 wants a type for the closure argument `pass`. I left it.
 
 ## Next, in order
 
