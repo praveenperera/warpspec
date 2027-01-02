@@ -3,10 +3,19 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "../crates/gen/tests/support/parity.rs"]
+mod parity;
+#[path = "support/pipeline.rs"]
+mod pipeline;
 
+use std::fs;
 use std::path::Path;
 
-use harness::{counts, json, run};
+use harness::{active_backends, cache_dir, counts, json, run, tier0, warpspec};
+use pipeline::Fixture;
+use serde_json::{Value, json};
+use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant};
+use warpspec_lir::VerifiedModule;
 
 /// Writes `<name>.tla` and `<name>.cfg` inside `dir` and returns the `.tla` path
 fn write_spec(dir: &Path, name: &str, body: &str, cfg: &str) -> std::path::PathBuf {
@@ -218,6 +227,345 @@ Asym == ~f[<<B,A>>]";
                     }
                 }
             }
+        }
+    }
+}
+
+fn uses_table_loop(m: &VerifiedModule) -> bool {
+    m.consts.iter().any(|c| c.name == "SYMMETRY_IMAGES")
+}
+
+#[derive(Debug, PartialEq)]
+enum CliEnd {
+    Ok((u64, u64, u64)),
+    Violates(String, (u64, u64, u64), Vec<Value>),
+    Full,
+}
+
+fn parse_cli_end(code: Option<i32>, report: &Value) -> CliEnd {
+    match (code, report["result"].as_str()) {
+        (Some(0), Some("ok")) => CliEnd::Ok((
+            report["stats"]["distinct"].as_u64().expect("distinct"),
+            report["stats"]["generated"].as_u64().expect("generated"),
+            report["stats"]["depth"].as_u64().expect("depth"),
+        )),
+        (Some(12), Some("violation")) => {
+            let counts = if !report["stopped_bfs"].is_null() {
+                &report["stopped_bfs"]
+            } else {
+                &report["compiled_bfs"]
+            };
+            CliEnd::Violates(
+                report["violation"]["property"]
+                    .as_str()
+                    .expect("property")
+                    .to_owned(),
+                (
+                    counts["distinct"].as_u64().expect("violation distinct"),
+                    counts["generated"].as_u64().expect("violation generated"),
+                    counts["depth"].as_u64().expect("violation depth"),
+                ),
+                report["trace"]
+                    .as_array()
+                    .expect("trace")
+                    .iter()
+                    .map(|s| s["tla"].clone())
+                    .collect(),
+            )
+        }
+        (Some(1), Some("stopped")) if report["error"]["kind"] == "capacity" => CliEnd::Full,
+        _ => panic!("unexpected CLI outcome ({code:?}): {report}"),
+    }
+}
+
+/// Asymmetric invariants over single- and multi-word `BitSet` states under S4 agree across
+/// `auto`, `jit`, and `rustc` and across exact, `--compact`, and `--spill` storage modes
+/// (including tight `--slots` tables)
+#[test]
+fn asymmetric_invariants_with_bitsets_agree_across_backends_and_storage() {
+    let holds_tla = r"---- MODULE SymBitSetAsymHolds ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3, p4
+P == {p1, p2, p3, p4}
+All == {<<p, k>> : p \in P, k \in 1..18}
+Base == {<<p, k>> : p \in P, k \in 1..17}
+VARIABLES q, s, m
+Sym == Permutations(P)
+TypeOK == q \in 0..2 /\ s \subseteq P /\ m \subseteq All
+Init == q \in 0..1 /\ s = {} /\ m = Base
+Next ==
+  \/ q = 0 /\ q' = 2 /\ s' = {p1} /\ m' = Base \cup {<<p1, 18>>}
+  \/ q = 1 /\ q' = 2 /\ \E p \in {p2, p3, p4} : s' = {p} /\ m' = Base \cup {<<p, 18>>}
+AsymInv == p2 \notin s /\ <<p4, 18>> \notin m
+====
+";
+    let violated_tla = r"---- MODULE SymBitSetAsymViolated ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3, p4
+P == {p1, p2, p3, p4}
+All == {<<p, k>> : p \in P, k \in 1..18}
+Base == {<<p, k>> : p \in P, k \in 1..17}
+VARIABLES step, s, m
+Sym == Permutations(P)
+TypeOK == step \in 0..2 /\ s \subseteq P /\ m \subseteq All
+Init == step = 0 /\ s = {p1} /\ m = Base \cup {<<p1, 18>>}
+Next ==
+  /\ step = 0
+  /\ step' = 1
+  /\ \E p \in {p2, p3, p4} : s' = {p} /\ m' = Base \cup {<<p, 18>>}
+AsymInv == s = {p1} /\ <<p1, 18>> \in m
+====
+";
+    let overflow_tla = r"---- MODULE SymBitSetOverflowOrbit ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3, p4
+P == {p1, p2, p3, p4}
+All == {<<p, k>> : p \in P, k \in 1..18}
+Base == {<<p, k>> : p \in P, k \in 1..17}
+VARIABLES q, i, s, m
+Sym == Permutations(P)
+TypeOK == q \in 0..2 /\ i \in 0..3 /\ s \subseteq P /\ m \subseteq All
+Init == q \in 0..1 /\ i = 0 /\ s = {} /\ m = Base
+Wide == q = 0 /\ q' = 2 /\ i' \in 1..3 /\ s' = {p1} /\ m' = Base \cup {<<p1, 18>>}
+Copy == q = 1 /\ q' = 2 /\ i' = 3 /\ s' = {p4} /\ m' = Base \cup {<<p4, 18>>}
+Next == Wide \/ Copy
+AsymInv == p4 \notin s /\ <<p4, 18>> \notin m
+====
+";
+    let cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3 p4 = p4\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT AsymInv\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+
+    // confirm all three specs compile onto the packed multi-word bitset symmetry path
+    for (name, tla) in [
+        ("SymBitSetAsymHolds", holds_tla),
+        ("SymBitSetAsymViolated", violated_tla),
+        ("SymBitSetOverflowOrbit", overflow_tla),
+    ] {
+        let body = tla
+            .lines()
+            .filter(|l| !l.starts_with("----") && !l.starts_with("===="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compiled = parity::Case::new(name, &body, cfg)
+            .compile_only()
+            .unwrap_or_else(|e| panic!("{name} declined: {e:?}"));
+        let lir = compiled.lir();
+        assert!(lir.meta.words >= 2, "{name}");
+        assert!(lir.meta.symmetry, "{name} should keep symmetry");
+        assert!(
+            !uses_table_loop(lir),
+            "{name} should use packed symmetry canonicalization without SYMMETRY_IMAGES"
+        );
+        assert!(lir.intern.is_none(), "{name} should stay arena-free");
+        compiled.runs_on_gpus();
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spill = dir.path().join("spill");
+    let spill_str = spill.to_str().expect("UTF-8 spill path").to_owned();
+    for (name, tla) in [
+        ("SymBitSetAsymHolds", holds_tla),
+        ("SymBitSetAsymViolated", violated_tla),
+        ("SymBitSetOverflowOrbit", overflow_tla),
+    ] {
+        fs::write(dir.path().join(format!("{name}.tla")), tla).expect("write tla");
+        fs::write(dir.path().join(format!("{name}.cfg")), cfg).expect("write cfg");
+    }
+
+    let mut reference_violated: Option<CliEnd> = None;
+
+    let storages: [(&str, Vec<&str>); 3] = [
+        ("exact", vec![]),
+        ("compact", vec!["--compact", "64"]),
+        (
+            "spill",
+            vec!["--compact", "64", "--spill", &spill_str, "--spill-ram", "0"],
+        ),
+    ];
+
+    for backend in active_backends(&["auto", "jit", "rustc"]) {
+        for (storage_name, storage_flags) in &storages {
+            let run_cli = |name: &str, extra: &[&str]| -> CliEnd {
+                let _ = fs::remove_dir_all(&spill);
+                let mut cmd = tier0(&[
+                    "check",
+                    &format!("{name}.tla"),
+                    &format!("{name}.cfg"),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ]);
+                cmd.current_dir(dir.path())
+                    .args(storage_flags)
+                    .args(extra)
+                    .env("WARPSPEC_NO_GPU", "1")
+                    .env("CUDA_VISIBLE_DEVICES", "")
+                    .env("WARPSPEC_CACHE_DIR", cache_dir());
+                let out = cmd.output().expect("run warpspec CLI");
+                let report = json(&out);
+                parse_cli_end(out.status.code(), &report)
+            };
+
+            let got_holds = run_cli("SymBitSetAsymHolds", &[]);
+            assert_eq!(
+                got_holds,
+                CliEnd::Ok((3, 6, 2)),
+                "SymBitSetAsymHolds {backend} {storage_name}"
+            );
+
+            for slots in [&[][..], &["--slots", "4"], &["--slots", "2"]] {
+                let got_viol = run_cli("SymBitSetAsymViolated", slots);
+                match &got_viol {
+                    CliEnd::Violates(prop, counts, trace) => {
+                        assert_eq!(prop, "AsymInv");
+                        assert_eq!(
+                            *counts,
+                            (2, 2, 2),
+                            "SymBitSetAsymViolated counts {backend} {storage_name} {slots:?}"
+                        );
+                        assert_eq!(trace.len(), 2);
+                        assert_eq!(trace[0]["step"], json!("0"));
+                        assert_eq!(trace[0]["s"], json!("{p1}"));
+                        let m0 = trace[0]["m"].as_str().expect("m0");
+                        assert!(m0.contains("<<p1, 18>>") && !m0.contains("<<p2, 18>>"));
+                        assert_eq!(trace[1]["step"], json!("1"));
+                        assert_eq!(trace[1]["s"], json!("{p2}"));
+                        let m1 = trace[1]["m"].as_str().expect("m1");
+                        assert!(m1.contains("<<p2, 18>>") && !m1.contains("<<p1, 18>>"));
+                        if let Some(want) = &reference_violated {
+                            assert_eq!(
+                                &got_viol, want,
+                                "SymBitSetAsymViolated {backend} {storage_name} {slots:?}"
+                            );
+                        } else {
+                            reference_violated = Some(got_viol);
+                        }
+                    }
+                    CliEnd::Full if *storage_name == "spill" && !slots.is_empty() => {}
+                    other => panic!(
+                        "SymBitSetAsymViolated {backend} {storage_name} {slots:?}: {other:?}"
+                    ),
+                }
+
+                let got_over = run_cli("SymBitSetOverflowOrbit", slots);
+                if slots.is_empty() {
+                    assert_eq!(
+                        got_over,
+                        CliEnd::Ok((5, 6, 2)),
+                        "SymBitSetOverflowOrbit {backend} {storage_name}"
+                    );
+                } else {
+                    assert!(
+                        got_over == CliEnd::Ok((5, 6, 2)) || got_over == CliEnd::Full,
+                        "SymBitSetOverflowOrbit {backend} {storage_name} {slots:?}: {got_over:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn full_symmetric_function_canonicalization_matches_interpreter() {
+    let orbits = (
+        "SymFunOrbits",
+        r"CONSTANT N
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> 0]
+Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]",
+        "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nINIT Init\nNEXT Next",
+    );
+    let asym_hit = (
+        "SymFunAsymHit",
+        r"CONSTANT N, n1, n2, n3
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> IF n = n1 THEN 1 ELSE 0]
+Next == \E n \in N : f[n] = 1 /\ f' = [f EXCEPT ![n] = 2]
+Inv == f[n1] < 2",
+        "CONSTANT N = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nCONSTANT n3 = n3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    );
+    let asym_pass = (
+        "SymFunAsymPass",
+        r"CONSTANT N, n1, n2, n3
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> IF n = n1 THEN 1 ELSE 0]
+Next == \E n \in N : f[n] = 1 /\ f' = [f EXCEPT ![n] = 2]
+Inv == f[n3] < 2",
+        "CONSTANT N = {n1, n2, n3}\nCONSTANT n1 = n1\nCONSTANT n2 = n2\nCONSTANT n3 = n3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE",
+    );
+    let with_view = (
+        "SymFunView",
+        r"CONSTANT N
+VARIABLE f
+Sym == Permutations(N)
+Init == f = [n \in N |-> 0]
+Next == \E n \in N : f' = [f EXCEPT ![n] = (@ + 1) % 3]
+V == f",
+        "CONSTANT N = {n1, n2, n3}\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next",
+    );
+    let wrap = |name: &str, body: &str| {
+        format!("---- MODULE {name} ----\nEXTENDS Naturals, TLC\n{body}\n====\n")
+    };
+    let req = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
+    let orbits_pkg = Fixture::load(orbits.0, &wrap(orbits.0, orbits.1), orbits.2)
+        .unwrap()
+        .compile(req, CompileOptions::default())
+        .unwrap();
+    assert!(
+        !uses_table_loop(orbits_pkg.lir().unwrap()),
+        "expected S_3 sorting network without SYMMETRY_IMAGES table"
+    );
+    let view_pkg = Fixture::load(with_view.0, &wrap(with_view.0, with_view.1), with_view.2)
+        .unwrap()
+        .compile(req, CompileOptions::default())
+        .unwrap();
+    assert!(
+        uses_table_loop(view_pkg.lir().unwrap()),
+        "expected VIEW + SYMMETRY to use TLC-ordered group loop"
+    );
+    for ((name, body, cfg), expected_exit, expected_distinct) in [
+        (orbits, 0, Some(10)),
+        (asym_hit, 12, None),
+        (asym_pass, 0, Some(2)),
+        (with_view, 0, Some(10)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = write_spec(dir.path(), name, body, cfg);
+        let mut results = Vec::new();
+        for backend in ["jit", "interp"] {
+            let out = warpspec(&[
+                "check",
+                "--json",
+                "--cpu-backend",
+                backend,
+                spec.to_str().unwrap(),
+            ])
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .output()
+            .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{name} ({backend}): {out:?}"
+            );
+            let r = json(&out);
+            if let Some(d) = expected_distinct {
+                assert_eq!(r["stats"]["distinct"], d, "{name} ({backend}): {r}");
+            } else {
+                assert_eq!(r["violation"]["property"], "Inv", "{name} ({backend}): {r}");
+            }
+            results.push(r);
+        }
+        if expected_distinct.is_some() {
+            assert_eq!(
+                results[0]["stats"]["generated"], results[1]["stats"]["generated"],
+                "{name}: generated mismatch"
+            );
         }
     }
 }

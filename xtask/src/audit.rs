@@ -1112,6 +1112,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
         for (package, test) in [
             ("warpspec-gen", "pipeline_specialize"),
             ("warpspec-gen", "pipeline_e2e"),
+            ("warpspec", "pipeline_cli"),
         ] {
             let mut cmd = Command::new("cargo");
             cmd.current_dir(root).args(["test", "--locked"]);

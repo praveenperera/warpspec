@@ -120,11 +120,14 @@ RUSTC_SHARDS = {"rustc-check": 4, "rustc-cli": 4, "rustc-tlc": 1, "rustc-cross_p
 WINDOWS_TLC_SHARDS = 3
 MACOS_TLC_SHARDS = 2
 
-# The suites every change that differs by system runs there, and all that the full batch runs
-# beside tlc.rs
+# The suites a change that differs by system runs there. The full batch also runs the longer ones,
+# the generator's tests that start the command line, and tlc.rs
+# The times recorded for PLATFORM_GENERATED are estimates until a full batch has run them
 PLATFORM_CORE = ("alias", "cache_doctor", "code_cache", "conform", "dfid", "metamorphic", "progress",
                  "schema", "seq_errors", "single_binary", "warm_traced_cache")
-PLATFORM_CLI = (*PLATFORM_CORE, "cache_eviction", "upgrade")
+PLATFORM_SLOW = ("cache_eviction", "upgrade")
+PLATFORM_GENERATED = ("io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
+PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
 # The jobs they share, each of which builds warpspec: 11 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
 PLATFORM_SHARDS = {"macos": 2, "windows": 3}
@@ -1263,7 +1266,7 @@ def platform_commands(system: str, part: str, shard: str | None) -> Iterator[Pla
         if system == "macos":
             yield PlatformCommand(("warpspec-gen",), ("--lib",))
         yield PlatformCommand(("warpspec-cachefile",))
-        units = [UNIT_TESTS, *([METAL, *PLATFORM_CORE] if system == "macos" else PLATFORM_CLI)]
+        units = [UNIT_TESTS, *PLATFORM_CORE, *([METAL] if system == "macos" else PLATFORM_SLOW)]
     else:
         k = parse_shard(f"{system}-{part}", shard, PLATFORM_SHARDS[system])
         units = platform_shards(system)[k - 1]

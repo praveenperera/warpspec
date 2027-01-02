@@ -922,6 +922,31 @@ class RustcComparison(unittest.TestCase):
                              readers)
         self.assertNotIn("sany", readers)
 
+    def gated_with(self, source):
+        """The readers once xtask's library holds `source`"""
+        mutant = ci_impact.Workspace(ci.ROOT)
+        path = "xtask/src/lib.rs"
+        mutant.text[path] += source
+        return mutant.gated_by(ci.TEST_RUSTC) - self.workspace.gated_by(ci.TEST_RUSTC)
+
+    def test_code_that_reads_the_variable_is_a_reader(self):
+        constant = f'const ENGINES: &str = "{ci.TEST_RUSTC}";\n'
+        for source in (f'fn on() -> bool {{ std::env::var("{ci.TEST_RUSTC}").is_ok() }}\n',
+                       f'fn on() -> bool {{ env::var_os(\n    "{ci.TEST_RUSTC}",\n).is_some() }}\n',
+                       f'const ON: Option<&str> = option_env!("{ci.TEST_RUSTC}");\n',
+                       constant + "fn on() -> bool { env::var(Self::ENGINES).is_ok() }\n",
+                       "fn on() -> bool { harness::test_rustc_enabled() }\n"):
+            self.assertIn(ci.Target("xtask", None), self.gated_with(source), source)
+
+    def test_code_that_sets_the_variable_for_a_command_is_not(self):
+        constant = f'const ENGINES: &str = "{ci.TEST_RUSTC}";\n'
+        for source in (f'fn run(cmd: &mut Command) {{ cmd.env("{ci.TEST_RUSTC}", "1"); }}\n',
+                       constant + 'fn run(cmd: &mut Command) { cmd.env(Self::ENGINES, "1"); }\n',
+                       f'fn on() {{ unsafe {{ env::set_var("{ci.TEST_RUSTC}", "1") }} }}\n',
+                       f'const SCRIPT: &str = "[ \\"${ci.TEST_RUSTC}\\" = 1 ] || exit 1";\n',
+                       f"/// Sets `{ci.TEST_RUSTC}=1`\nfn run() {{}}\n"):
+            self.assertEqual(self.gated_with(source), frozenset(), source)
+
     def test_every_reader_has_a_job_that_turns_the_comparison_on(self):
         ci.validate_rustc(self.workspace, self.workflows)
         for job in ci.linux_matrix(soundness_only=True):
@@ -999,8 +1024,9 @@ class PlatformSuites(unittest.TestCase):
         ci.validate_platforms(self.workspace, self.workflow, self.recorded)
         for job in ("macos", "windows"):
             self.assertLessEqual({"warpspec-gen/symmetry", "warpspec/conform", "warpspec/tlc",
-                                  "warpspec/cache_eviction"}, set(self.recorded[job]))
-            self.assertNotIn("warpspec/symmetry", self.recorded[job])
+                                  "warpspec/cache_eviction", "warpspec/symmetry", "warpspec/pipeline_cli"},
+                                 set(self.recorded[job]))
+            self.assertNotIn("warpspec/widen", self.recorded[job])
             self.assertFalse([s for s in self.recorded[job] if s.startswith("warpspec-metal/")])
 
     def test_a_suite_moved_without_a_job_is_refused(self):

@@ -1484,6 +1484,7 @@ dependencies = [
  "warpspec-modules",
  "warpspec-pcal",
  "warpspec-ptx",
+ "warpspec-sema",
  "warpspec-store",
  "warpspec-syntax",
  "warpspec-tableau",
