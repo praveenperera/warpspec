@@ -2,7 +2,7 @@
 //! workers settled together as one step, and each other row through [`ordered_row`]
 
 use std::collections::VecDeque;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use color_eyre::eyre::{Result, ensure, eyre};
 use warpspec_abi::check_order::{CheckMode, Fate};
@@ -631,56 +631,17 @@ impl<P: Spec> Search<'_, P> {
         {
             return Ok(refusal("missing depth-first action replay evidence", Progress::Unavailable));
         }
-        if !self.rows.listed {
-            let path = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
-            let step = match &mut self.live {
-                None => None,
-                Some(recorder) => {
-                    let next = match step(recorder) {
-                        Ok(next) => next,
-                        Err(e) => return refused(e),
-                    };
-                    self.seen.liveness = Some(recorder.stats());
-                    Some(match next {
-                        Next::Passed => StoppedStep::Passed,
-                        Next::Atom(raised) => match raised_step_on::<P>(&path.last.emissions, state, &raised) {
-                            Ok(raised) => StoppedStep::Raised(raised),
-                            Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
-                        },
-                        Next::Safety { .. } => {
-                            return Ok(refusal(
-                                "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
-                                Progress::Unavailable,
-                            ));
-                        }
-                    })
-                }
-            };
+        let path = match self.rows.listed {
+            true => None,
+            false => Some(stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?),
+        };
+        let step = match self.stopped_step(path.as_ref(), index, state, step)? {
+            ControlFlow::Continue(step) => step,
+            ControlFlow::Break(exit) => return Ok(exit),
+        };
+        if let Some(path) = path {
             return Ok(SearchExit::Bfs(BfsExit::ExpansionStop(ExpansionStop { path, failure, step })));
         }
-        let step = match &mut self.live {
-            None => None,
-            Some(recorder) => {
-                let next = match step(recorder) {
-                    Ok(next) => next,
-                    Err(e) => return refused(e),
-                };
-                self.seen.liveness = Some(recorder.stats());
-                Some(match next {
-                    Next::Passed => StoppedStep::Passed,
-                    Next::Atom(raised) => match raised_step::<P>(&self.history, index, state, &raised) {
-                        Ok(raised) => StoppedStep::Raised(raised),
-                        Err(stop) => return stopped(self.seen, stop, Progress::Unavailable),
-                    },
-                    Next::Safety { .. } => {
-                        return Ok(refusal(
-                            "a safety-temporal violation the liveness step met after the search stopped, which TLC reports as a second error",
-                            Progress::Unavailable,
-                        ));
-                    }
-                })
-            }
-        };
         let exit = ExpansionExit { history: self.history, failure, step };
         Ok(match self.rows.mode {
             CheckMode::Dfid => SearchExit::Dfid(DfidExit::ExpansionFailure(exit)),
@@ -690,6 +651,61 @@ impl<P: Spec> Search<'_, P> {
             }),
             CheckMode::Bfs | CheckMode::Simulate | CheckMode::Generate | CheckMode::Conform => SearchExit::Bfs(BfsExit::ExpansionFailure(exit)),
         })
+    }
+
+    /// How TLC's liveness step ended on `state`, the last row, whose expansion a failure
+    /// stopped, or the exit that leaves the failure with no claim. `path` leads to the row where
+    /// no history lists it
+    fn stopped_step(
+        &mut self,
+        path: Option<&StopPath>,
+        index: usize,
+        state: &P::St,
+        step: impl FnOnce(&mut Recorder<P>) -> Result<Next<P::St>>,
+    ) -> Result<ControlFlow<SearchExit, Option<StoppedStep>>> {
+        let Some(recorder) = &mut self.live else { return Ok(ControlFlow::Continue(None)) };
+        let next = match step(recorder) {
+            Ok(next) => next,
+            Err(e) => return refused(e).map(ControlFlow::Break),
+        };
+        self.seen.liveness = Some(recorder.stats());
+        let step = match next {
+            Next::Passed => StoppedStep::Passed,
+            Next::Atom(raised) => {
+                let raised = match path {
+                    Some(path) => raised_step_on::<P>(&path.last.emissions, state, &raised),
+                    None => raised_step::<P>(&self.history, index, state, &raised),
+                };
+                match raised {
+                    Ok(raised) => StoppedStep::Raised(raised),
+                    Err(stop) => return stopped(self.seen, stop, Progress::Unavailable).map(ControlFlow::Break),
+                }
+            }
+            // TLC goes past the first failure to this one, which then sets the exit
+            Next::Safety { .. } if self.rows.mode == CheckMode::Continue => {
+                return Ok(ControlFlow::Break(refusal(
+                    "a safety-temporal violation of a continued search whose step met a failure first",
+                    Progress::Unavailable,
+                )));
+            }
+            Next::Safety { check, path } => {
+                let (property, path) = self.finite_claim(check, &path)?;
+                StoppedStep::Violated { property, path }
+            }
+        };
+        Ok(ControlFlow::Continue(Some(step)))
+    }
+
+    /// The finite counterexample through discoveries `path` to temporal check `check`, as a claim
+    /// states it
+    fn finite_claim(&self, check: usize, path: &[u32]) -> Result<(claim::Check, claim::Path)> {
+        let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
+        if !self.rows.listed {
+            return Ok((property, finite_path_from_lineage::<P>(&self.lineage, self.table, path)?));
+        }
+        let states = path.iter().map(|&id| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+        let path = finite_path(&self.history, path, &states).ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
+        Ok((property, path))
     }
 
     /// The exit of a search that met a finite counterexample `path` to temporal check `check`
@@ -704,11 +720,9 @@ impl<P: Spec> Search<'_, P> {
         row_emissions: (u64, Vec<Emission>),
         row_before: Passed,
     ) -> Result<SearchExit> {
-        let property = named_check(check, P::meta().live.checks[check].0).ok_or_else(|| eyre!("missing temporal property"))?;
         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
+        let (property, path) = self.finite_claim(check, path)?;
         if self.rows.listed {
-            let states = path.iter().map(|&id| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-            let path = finite_path(&self.history, path, &states).ok_or_else(|| eyre!("a finite temporal counterexample leaves the search"))?;
             return Ok(SearchExit::Bfs(BfsExit::SafetyTemporal(FiniteTemporalExit {
                 history: self.history,
                 property,
@@ -717,7 +731,6 @@ impl<P: Spec> Search<'_, P> {
             })));
         }
         let stop = stop_path::<P>(&self.lineage, self.table, index as u64, Some(state), row_emissions, row_before)?;
-        let path = finite_path_from_lineage::<P>(&self.lineage, self.table, path)?;
         Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop { stop, property, path, status })))
     }
 

@@ -539,23 +539,11 @@ impl<P: Spec> Recorder<P> {
                 next.push(*s);
             }
             let (graph, trackers) = (&self.core.graph, &mut self.core.trackers);
-            // TLC reports a finite counterexample once the step's other solutions ran
-            let mut found: Option<(usize, Vec<u32>)> = None;
-            let outcome = walk_next_state_solutions::<P, ()>(s, initial, &next, |k| {
-                match (trackers.step_checks(graph, src, k)?, &found) {
-                    (None, _) => Ok(None),
-                    (Some(hit), None) => {
-                        found = Some(hit);
-                        Ok(None)
-                    }
-                    (Some(_), Some(_)) => Err(second_error()),
-                }
-            })?;
-            match (outcome, found) {
-                (NextStateOutcome::Atom(raised), None) => return Ok(Next::Atom(raised)),
-                (NextStateOutcome::Atom(_), Some(_)) => return Err(second_error()),
-                (_, Some((check, path))) => return Ok(Next::Safety { check, path }),
-                (NextStateOutcome::Ok | NextStateOutcome::Early(()), None) => {}
+            // TLC throws once it reported a finite counterexample, so no later solution runs
+            match walk_next_state_solutions::<P, _>(s, initial, &next, |k| trackers.step_checks(graph, src, k))? {
+                NextStateOutcome::Atom(raised) => return Ok(Next::Atom(raised)),
+                NextStateOutcome::Early((check, path)) => return Ok(Next::Safety { check, path }),
+                NextStateOutcome::Ok => {}
             }
             // TLC's step reads every atom a state's own expansion can raise, so an error it
             // never reached would leave a bit of the graph undefined
@@ -577,14 +565,6 @@ impl<P: Spec> Recorder<P> {
     pub(crate) fn finish(self, threads: usize, generated: Generated) -> Result<(Option<Cycle>, LivenessStats)> {
         self.core.finish(threads, generated, replays::<P>)
     }
-}
-
-/// A liveness step with two errors, both of which TLC reports
-fn second_error() -> color_eyre::eyre::Report {
-    crate::HostStop::unsupported(
-        "a liveness step that meets a safety-temporal violation and another error, both of which TLC reports",
-    )
-    .into()
 }
 
 fn stats(meta: &'static SpecMeta, mem: &Mem, states: usize, edges: usize, checked: Option<ProductStats>) -> LivenessStats {

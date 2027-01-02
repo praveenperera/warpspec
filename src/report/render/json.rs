@@ -167,6 +167,9 @@ fn answer(output: &Output, finished: &Finished<'_>) -> Value {
             | Verdict::ActionPropertyError { .. } => {}
         }
     }
+    if let Some(property) = a.also_violated() {
+        out["also_violated"] = json!(property);
+    }
     match a.check_trace() {
         Some(CheckTrace::Initial(state)) if *display == TraceDisplay::Shown => {
             out["trace"] =

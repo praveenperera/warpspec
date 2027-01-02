@@ -23,6 +23,7 @@ use crate::value::Value;
 
 use crate::check::failure::Failure;
 use crate::check::initial::InitAtomError;
+use crate::check::liveness_step::SecondError;
 use crate::check::search::Search;
 use crate::check::verdict::{CheckRaised, Verdict};
 pub(super) use claimed::{ReplayDepth, SearchTotals};
@@ -936,12 +937,7 @@ pub(super) trait Evidence: Sized {
 
     /// How the claimed search's liveness step on `from` ended after a failure stopped its
     /// expansion
-    fn stopped_step<'p>(
-        &self,
-        m: &Machine<'p>,
-        plan: &Plan<'p>,
-        from: &List<Value>,
-    ) -> R<Expansion>;
+    fn stopped_step<'p>(s: &Search<'_, 'p, Self>, plan: &Plan<'p>, from: u32) -> R<SecondError>;
 
     /// Checks the temporal predicate that raised on an initial state, where Init's first pass
     /// stops before the state's own checks
@@ -1056,7 +1052,7 @@ impl Evidence for Live {
         Ok(None)
     }
 
-    fn stopped_step<'p>(&self, _: &Machine<'p>, _: &Plan<'p>, _: &List<Value>) -> R<Expansion> {
+    fn stopped_step<'p>(_: &Search<'_, 'p, Self>, _: &Plan<'p>, _: u32) -> R<SecondError> {
         // only a claimed search leaves its liveness step to the evidence
         Err(WitnessMismatch::LiveStoppedStep.into_fault())
     }

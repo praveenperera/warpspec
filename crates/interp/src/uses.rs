@@ -400,6 +400,9 @@ pub(crate) enum PlanRefusal {
     /// TLC runs Init, Next and the tableau again to recover a trace the check does not walk
     /// live, and that walk may print, write or see other values
     Recovery,
+    /// After a stop, TLC reports a finite counterexample its liveness step meets as a second
+    /// error, whose trace, ALIAS and POSTCONDITIONs the check does not evaluate
+    SecondReport,
 }
 
 impl std::fmt::Display for PlanRefusal {
@@ -418,6 +421,11 @@ impl std::fmt::Display for PlanRefusal {
             Self::Recovery => {
                 "trace recovery the check does not walk live, where TLC's walk of Init, Next and \
                  the tableau prints, writes or can see other values"
+            }
+            Self::SecondReport => {
+                "a safety-temporal violation the liveness step met after the search stopped, \
+                 which TLC reports as a second error, where recovering its trace or evaluating \
+                 the temporal PROPERTIES, the ALIAS or a POSTCONDITION on it prints or writes"
             }
         })
     }
@@ -531,6 +539,17 @@ impl ExecutionPlan {
     pub(crate) fn property_naming(&self) -> Result<(), PlanRefusal> {
         match self.temporal.observable() || self.may_differ(self.temporal, self.all_phases()) {
             true => Err(PlanRefusal::PropertyNaming),
+            false => Ok(()),
+        }
+    }
+
+    /// TLC's report of a finite counterexample after a stop recovers its trace, names the
+    /// property and evaluates the ALIAS and the POSTCONDITIONs on it. The first error keeps the
+    /// exit, and an error of the report is dropped, so only its effects can change the answer
+    pub(crate) fn second_report(&self) -> Result<(), PlanRefusal> {
+        self.property_naming()?;
+        match self.recovery.with(self.finalizers).observable() {
+            true => Err(PlanRefusal::SecondReport),
             false => Ok(()),
         }
     }

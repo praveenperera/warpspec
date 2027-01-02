@@ -203,6 +203,7 @@ impl WireReplay {
                         &expected[b as usize],
                         occurrence,
                         i as u64 + 1,
+                        s.checks,
                     )?;
                     // a closing edge must not replace the first occurrence of an equal state
                     if b as usize == states.len() {
@@ -375,6 +376,7 @@ impl Search<'_, '_, Claimed> {
         want: &[Value],
         occurrence: &claim::Occurrence,
         level: u64,
+        checks: Checks,
     ) -> R<(Label, WitnessState)> {
         let mut next = vec![None; from.len()];
         let mut cursor = Cursor::default();
@@ -400,7 +402,7 @@ impl Search<'_, '_, Claimed> {
                 },
             )?;
             let state = self.witness_state(t, level + 1)?;
-            if self.checks == Checks::All {
+            if checks == Checks::All {
                 let kept = St::Full(&state.values);
                 check(
                     self.invariants(kept, level + 1)?.is_none()
@@ -437,7 +439,8 @@ impl Search<'_, '_, Claimed> {
                     .edges
                     .get(i - 1)
                     .ok_or_else(|| WitnessMismatch::MissingStemEdge { step: i - 1 }.into_fault())?;
-                let (label, state) = self.witness_edge(from, &expected, occurrence, i as u64)?;
+                let (label, state) =
+                    self.witness_edge(from, &expected, occurrence, i as u64, self.checks)?;
                 (Some(label), state)
             } else {
                 (None, self.witness_root(stem.ordinal, &expected)?)
@@ -465,6 +468,14 @@ impl Search<'_, '_, Claimed> {
     }
 }
 
+/// A claimed finite temporal counterexample, walked by Init and Next
+struct FiniteWalk {
+    /// The property TLC names
+    property: String,
+    root: WitnessState,
+    steps: Vec<(Label, WitnessState)>,
+}
+
 /// The path of a finite temporal counterexample, over the witness's own nodes
 struct FinitePath {
     property: String,
@@ -473,7 +484,7 @@ struct FinitePath {
     actions: Vec<Label>,
 }
 
-impl Search<'_, '_, Claimed> {
+impl<'p> Search<'_, 'p, Claimed> {
     /// The claimed finite counterexample to a temporal PROPERTY, checked step by step against
     /// Init, Next and the tableau of its safety part
     pub(in crate::check) fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
@@ -487,7 +498,62 @@ impl Search<'_, '_, Claimed> {
             return Err(WitnessMismatch::ExpectedSafetyTemporalTerminal.into_fault());
         };
         // the walk below keeps states in the search the claim is held by
-        let (path, claimed) = (path.clone(), property.clone());
+        let path = path.clone();
+        let plan = &self
+            .live
+            .as_ref()
+            .ok_or_else(|| WitnessMismatch::MissingLivenessPlan.into_fault())?
+            .plan;
+        let walk = self.finite_walk(plan, property, &path, self.checks)?;
+        let mut ids = HashMap::new();
+        let mut nodes = Vec::with_capacity(path.steps.len() + 1);
+        let mut actions = Vec::with_capacity(path.steps.len());
+        let id = self.witness_node(walk.root, None)?;
+        ids.insert(path.initial.state.as_slice(), id);
+        nodes.push(id);
+        for (i, (step, (label, state))) in path.steps.iter().zip(walk.steps).enumerate() {
+            let id = match ids.entry(step.state.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(known) => *known.get(),
+                std::collections::hash_map::Entry::Vacant(new) => {
+                    *new.insert(self.witness_node(state, Some((nodes[i], label.clone())))?)
+                }
+            };
+            nodes.push(id);
+            actions.push(label);
+        }
+        self.install_claim();
+        *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
+        self.evidence.0.confirm_lookups(self)?;
+        Ok(FinitePath {
+            property: walk.property,
+            nodes,
+            actions,
+        })
+    }
+
+    /// The property TLC names for the claimed finite counterexample `path` to `claimed` that
+    /// its liveness step met after the search stopped. Any step of it may be the one whose check
+    /// stopped the search, so the walk asks for no safety check. It repeats evaluations of the
+    /// search, so it refuses one with an effect
+    pub(super) fn second_violation(
+        &self,
+        plan: &Plan<'p>,
+        claimed: &claim::Check,
+        path: &claim::Path,
+    ) -> R<String> {
+        let _effects = self.m.defer(self.exec.verification());
+        Ok(self
+            .finite_walk(plan, claimed, path, Checks::Temporal)?
+            .property)
+    }
+
+    fn finite_walk(
+        &self,
+        plan: &Plan<'p>,
+        claimed: &claim::Check,
+        path: &claim::Path,
+        checks: Checks,
+    ) -> R<FiniteWalk> {
         // the live step reaches the sink through concrete successors, which a graph of views
         // does not keep
         check(self.prog.plan.view.is_none(), || {
@@ -500,34 +566,17 @@ impl Search<'_, '_, Claimed> {
             .into_fault()
         })?;
         let root = self.witness_root(ordinal, &self.evidence.0.decode(&path.initial.state)?)?;
-        let mut ids = HashMap::new();
-        let mut nodes = Vec::with_capacity(path.steps.len() + 1);
-        let mut actions = Vec::with_capacity(path.steps.len());
-        let id = self.witness_node(root, None)?;
-        ids.insert(path.initial.state.as_slice(), id);
-        nodes.push(id);
+        let mut steps: Vec<(Label, WitnessState)> = Vec::with_capacity(path.steps.len());
         for (i, step) in path.steps.iter().enumerate() {
-            let from = nodes[i];
             let (label, state) = self.witness_edge(
-                &self.nodes[from as usize].state,
+                &steps.last().map_or(&root, |(_, s)| s).values,
                 &self.evidence.0.decode(&step.state)?,
                 &step.occurrence,
                 i as u64 + 1,
+                checks,
             )?;
-            let id = match ids.entry(step.state.as_slice()) {
-                std::collections::hash_map::Entry::Occupied(known) => *known.get(),
-                std::collections::hash_map::Entry::Vacant(new) => {
-                    *new.insert(self.witness_node(state, Some((from, label.clone())))?)
-                }
-            };
-            nodes.push(id);
-            actions.push(label);
+            steps.push((label, state));
         }
-        let plan = &self
-            .live
-            .as_ref()
-            .ok_or_else(|| WitnessMismatch::MissingLivenessPlan.into_fault())?
-            .plan;
         let index = claimed.index as usize;
         let check_entry = plan.checks.get(index).ok_or_else(|| {
             WitnessMismatch::MissingSafetyTemporalProperty {
@@ -542,9 +591,9 @@ impl Search<'_, '_, Claimed> {
                 actual: check_entry.property.clone(),
             }
         })?;
-        let states: Vec<&[Value]> = nodes
-            .iter()
-            .map(|&id| &*self.nodes[id as usize].state)
+        let states: Vec<&[Value]> = std::iter::once(&root)
+            .chain(steps.iter().map(|(_, s)| s))
+            .map(|s| &*s.values)
             .collect();
         check(plan.ends_badly(self.m, index, &states), || {
             WitnessMismatch::SafetyTemporalDidNotFail {
@@ -561,13 +610,10 @@ impl Search<'_, '_, Claimed> {
             .ok_or_else(|| WitnessMismatch::MissingSafetyTemporalSchedule { index }.into_fault())?
             .property
             .clone();
-        self.install_claim();
-        *self.m.registers.after_init.borrow_mut() = Some(self.m.registers.values.borrow().clone());
-        self.evidence.0.confirm_lookups(self)?;
-        Ok(FinitePath {
+        Ok(FiniteWalk {
             property,
-            nodes,
-            actions,
+            root,
+            steps,
         })
     }
 

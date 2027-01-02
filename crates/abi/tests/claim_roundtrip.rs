@@ -1891,6 +1891,10 @@ fn a_failed_expansion_carries_only_the_liveness_step_its_search_makes() {
         StoppedStep::Passed,
         StoppedStep::Raised(raised_step(real(2))),
         StoppedStep::Raised(raised_step(Edge::Stutter {})),
+        StoppedStep::Violated {
+            property: check(),
+            path: path(1),
+        },
     ];
     let mut unchecked = request(Search::Bfs);
     unchecked.liveness = false;
@@ -1903,6 +1907,17 @@ fn a_failed_expansion_carries_only_the_liveness_step_its_search_makes() {
     // the step leaves the parent of the last row, by a successor of that row
     let elsewhere = StoppedStep::Raised(raised_step(real(1)));
     reject(Search::Bfs, exit(Some(elsewhere)));
+    // a second violation walks the search's own steps
+    let mut off = path(1);
+    off.steps[0].state = vec![9];
+    let property = check();
+    reject(
+        Search::Bfs,
+        exit(Some(StoppedStep::Violated {
+            property,
+            path: off,
+        })),
+    );
 }
 
 #[test]

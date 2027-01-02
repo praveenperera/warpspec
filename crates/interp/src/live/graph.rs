@@ -476,27 +476,11 @@ impl<'p> Recorder<'p> {
         rows.start(m, self.pending.len(), self.ew + self.dw)?;
         let mut result = Ok(Expansion::Complete);
         for si in 0..self.tlc.len() {
-            let r = self.run_solution(m, si, from, level, &mut rows, regen);
-            match (&result, r) {
-                (_, Ok(Expansion::Complete)) => {}
-                // TLC reports a safety-temporal violation once the step's other solutions
-                // ran, so their prints and writes come first
-                (Ok(Expansion::Complete), Ok(hit @ Expansion::SafetyHit { .. })) => {
-                    result = Ok(hit);
-                }
-                // TLC reports a later solution's error beside the violation, two errors
-                (Ok(Expansion::SafetyHit { .. }), Ok(_) | Err(_)) => {
-                    result = Err(Fault::unsupported(
-                        "a liveness step that meets a safety-temporal violation and another \
-                         error, both of which TLC reports",
-                    ));
-                    break;
-                }
-                // an atom's error ends the step (`TableauLiveChecker` throws it)
-                (_, r) => {
-                    result = r;
-                    break;
-                }
+            result = self.run_solution(m, si, from, level, &mut rows, regen);
+            // `TableauLiveChecker` throws after it reports a violation, as an atom's error does,
+            // so neither leaves a later solution to run
+            if !matches!(result, Ok(Expansion::Complete)) {
+                break;
             }
         }
         self.store_edges(m, &rows)?;

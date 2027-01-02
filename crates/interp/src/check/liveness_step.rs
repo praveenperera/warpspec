@@ -272,7 +272,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             _ if self.cont.is_some() => return Ok(Replay::Quiet),
             f => f.keeps_call_stack(),
         };
-        let expanded = match &self.unrecorded {
+        let second = match &self.unrecorded {
             // the second search over every state evaluates no liveness step on this one, so
             // whether TLC's step there raises, prints or writes is unknown after any stop
             Some(Unrecorded::Symmetry(_)) => {
@@ -280,52 +280,53 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     "the liveness step after a stop under SYMMETRY needs the reduced graph",
                 ));
             }
-            Some(Unrecorded::Claimed(plan)) => {
-                let state = &self.nodes[from as usize].state;
-                self.evidence.stopped_step(self.m, plan, state)?
-            }
+            Some(Unrecorded::Claimed(plan)) => E::stopped_step(self, plan, from)?,
             None if self.live.is_none() => return Ok(Replay::Quiet),
             None => {
                 let m = self.m;
                 let step = || self.liveness_step(from, false);
-                m.output.prints.within(PrintPhase::Liveness, step)?
+                match m.output.prints.within(PrintPhase::Liveness, step)? {
+                    Expansion::Complete => SecondError::None,
+                    Expansion::SafetyHit { property, .. } => SecondError::Violation(property),
+                    Expansion::AtomFault { fault, .. } => SecondError::Atom(fault),
+                }
             }
         };
-        Ok(match expanded {
-            Expansion::AtomFault {
-                fault: AtomFault::Raised(_),
-                ..
-            } if keeps => Replay::Skipped,
+        Ok(match second {
+            SecondError::None | SecondError::Atom(AtomFault::AfterEval(_)) => Replay::Quiet,
+            SecondError::Atom(AtomFault::Raised(_)) if keeps => Replay::Skipped,
             // TLC prints the call stack of a retry of the step after the trace, which words a
             // diagnostic only, and keeps the first failure's exit; the retry evaluates the
             // temporal PROPERTIES again, which changes nothing where they do nothing observable
-            Expansion::AtomFault {
-                fault: AtomFault::Raised(_),
-                ..
-            } if !self.exec.temporal.observable() => Replay::Quiet,
-            Expansion::AtomFault {
-                fault: AtomFault::Raised(_),
-                ..
-            } => {
+            SecondError::Atom(AtomFault::Raised(_)) if !self.exec.temporal.observable() => {
+                Replay::Quiet
+            }
+            SecondError::Atom(AtomFault::Raised(_)) => {
                 return Err(Fault::unsupported(
                     "a liveness atom raising after the search stopped, where TLC's retry of \
                      the step evaluates temporal PROPERTIES that print or write again",
                 ));
             }
-            // TLC reports the violation as a second error after the first one's trace
-            Expansion::SafetyHit { .. } => {
-                return Err(Fault::unsupported(
-                    "a safety-temporal violation the liveness step met after the search \
-                     stopped, which TLC reports as a second error",
-                ));
+            // TLC reports the violation after the first error's trace, and keeps the first
+            // error's exit and call stack
+            SecondError::Violation(property) => {
+                self.exec
+                    .second_report()
+                    .map_err(|r| Fault::unsupported(r.to_string()))?;
+                self.m.output.messages.borrow_mut().also_violated = Some(property);
+                Replay::Quiet
             }
-            Expansion::Complete
-            | Expansion::AtomFault {
-                fault: AtomFault::AfterEval(_),
-                ..
-            } => Replay::Quiet,
         })
     }
+}
+
+/// What TLC's liveness step met on a state whose expansion a failure had stopped
+pub(super) enum SecondError {
+    None,
+    /// The finite violation of this temporal property
+    Violation(String),
+    /// A temporal predicate raised
+    Atom(AtomFault),
 }
 
 /// What TLC's liveness revisit of an expanded state runs again through the search: Next,

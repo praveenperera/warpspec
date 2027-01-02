@@ -17,7 +17,7 @@ use crate::check::failure::{FailedPart, Failure};
 use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
-use crate::check::liveness_step::Unrecorded;
+use crate::check::liveness_step::{SecondError, Unrecorded};
 use crate::check::report::{InitCount, Stats};
 use crate::check::search::{Explored, Search};
 use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
@@ -359,23 +359,21 @@ impl Evidence for Claimed {
         }))
     }
 
-    // the claim's own search refuses a safety-temporal violation there, and no compiled
-    // temporal PROPERTY prints or writes
-    fn stopped_step<'p>(
-        &self,
-        m: &Machine<'p>,
-        plan: &Plan<'p>,
-        from: &List<Value>,
-    ) -> R<Expansion> {
-        let Terminal::Expansion { step, .. } = self.0.terminal()? else {
+    // no compiled temporal PROPERTY prints or writes
+    fn stopped_step<'p>(s: &Search<'_, 'p, Self>, plan: &Plan<'p>, from: u32) -> R<SecondError> {
+        let w = &s.evidence.0;
+        let Terminal::Expansion { step, .. } = w.terminal()? else {
             return Err(WitnessMismatch::StoppedStepWithoutExpansion.into_fault());
         };
         Ok(match step {
-            Some(claim::StoppedStep::Passed) => Expansion::Complete,
-            Some(claim::StoppedStep::Raised(raised)) => Expansion::AtomFault {
-                atom: raised.atom.name.as_str().to_owned(),
-                fault: self.0.atom_fault(m, plan, from, raised)?,
-            },
+            Some(claim::StoppedStep::Passed) => SecondError::None,
+            Some(claim::StoppedStep::Raised(raised)) => {
+                let from = &s.nodes[from as usize].state;
+                SecondError::Atom(w.atom_fault(s.m, plan, from, raised)?)
+            }
+            Some(claim::StoppedStep::Violated { property, path }) => {
+                SecondError::Violation(s.second_violation(plan, property, path)?)
+            }
             None => {
                 return Err(Fault::unsupported(
                     "the liveness step after a stop, which the compiled search did not make",

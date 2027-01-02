@@ -842,6 +842,7 @@ impl Tlc<'_> {
             Message::Found(_) => {}
             Message::Unrecovered(error) => s.unrecovered(*error),
             Message::Unresolved(unresolved) => s.unresolved(unresolved),
+            Message::AlsoViolated(property) => s.failure(&Failure::TemporalProperty(property)),
             Message::Walked(walked) => s.walked(walked),
             Message::Completed => s.emit(
                 2193,

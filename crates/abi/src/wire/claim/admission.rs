@@ -683,8 +683,14 @@ impl<'a> AdmissionContext<'a> {
             None => {}
             Some(step) => {
                 require(self.request.liveness && stepped)?;
-                if let StoppedStep::Raised(raised) = step {
-                    self.raised_on(exit.path.end_state(), raised)?;
+                match step {
+                    StoppedStep::Passed => {}
+                    StoppedStep::Raised(raised) => {
+                        self.raised_on(exit.path.end_state(), raised)?;
+                    }
+                    StoppedStep::Violated { property, path } => {
+                        self.stopped_walk(&exit.path, property, path)?;
+                    }
                 }
             }
         }
@@ -710,14 +716,25 @@ impl<'a> AdmissionContext<'a> {
         if let ClosingTotals::Bfs(b) = totals {
             counts((b.queue == 0) == (exit.status == TemporalStatus::Complete))?;
         }
-        self.name(List::Temporal, &exit.property)?;
-        counts(exit.path.initial.ordinal < exit.stop.before.level.initial)?;
-        self.state(&exit.path.initial.state)?;
-        for step in &exit.path.steps {
+        self.stopped_walk(&exit.stop, &exit.property, &exit.path)?;
+        Ok(totals)
+    }
+
+    /// Admits a finite counterexample of a search that holds only the path to its last row
+    fn stopped_walk(
+        &mut self,
+        stop: &StopPath,
+        property: &'a Check,
+        path: &'a Path,
+    ) -> ResultOf<()> {
+        self.name(List::Temporal, property)?;
+        counts(path.initial.ordinal < stop.before.level.initial)?;
+        self.state(&path.initial.state)?;
+        for step in &path.steps {
             self.state(&step.state)?;
             step.occurrence.admit(&mut self.index)?;
         }
-        Ok(totals)
+        Ok(())
     }
 
     fn cycle_stop(&mut self, exit: &'a LassoStop) -> ResultOf<ClosingTotals> {
@@ -746,8 +763,13 @@ impl<'a> AdmissionContext<'a> {
             None => {}
             Some(step) => {
                 require(self.request.liveness && stepped)?;
-                if let StoppedStep::Raised(raised) = step {
-                    self.raised(&exit.history, raised)?;
+                match step {
+                    StoppedStep::Passed => {}
+                    StoppedStep::Raised(raised) => self.raised(&exit.history, raised)?,
+                    StoppedStep::Violated { property, path } => {
+                        self.name(List::Temporal, property)?;
+                        self.graph.path(path, &exit.history)?;
+                    }
                 }
             }
         }

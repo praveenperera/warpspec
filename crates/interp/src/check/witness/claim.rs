@@ -289,6 +289,12 @@ impl WireReplay {
             ExpansionSource::History(h) => history(h, add),
             ExpansionSource::StopPath(sp) => stop_path(sp, add),
         };
+        let walk = |path: &claim::Path, add: &mut dyn FnMut(&[u64])| {
+            add(&path.initial.state);
+            for step in &path.steps {
+                add(&step.state);
+            }
+        };
         let partial = |p: &claim::PartialState, add: &mut dyn FnMut(&[u64])| {
             if let Some(words) = p.words.iter().copied().collect::<Option<Vec<u64>>>() {
                 add(&words);
@@ -306,9 +312,14 @@ impl WireReplay {
                 }
             }
             Terminal::Expansion {
-                source, failure, ..
+                source,
+                failure,
+                step,
             } => {
                 source_states(source, &mut add);
+                if let Some(claim::StoppedStep::Violated { path, .. }) = step {
+                    walk(path, &mut add);
+                }
                 match failure {
                     claim::ExpansionFault::SuccessorUnassigned { state, .. } => {
                         partial(state, &mut add);
@@ -334,10 +345,7 @@ impl WireReplay {
             Terminal::TemporalNext { source, .. } => source_states(source, &mut add),
             Terminal::SafetyTemporal { source, path, .. } => {
                 source_states(source, &mut add);
-                add(&path.initial.state);
-                for step in &path.steps {
-                    add(&step.state);
-                }
+                walk(path, &mut add);
             }
             Terminal::Cycle { source, lasso, .. } => {
                 source_states(source, &mut add);
