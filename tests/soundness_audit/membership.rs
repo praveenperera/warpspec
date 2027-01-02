@@ -47,6 +47,9 @@ const UNPLANNED: Stop = Stop::Runner("unsupported builtin in compiled model");
 pub(crate) const EMPTY_INTERVAL: Stop = Stop::Identity(
     "testing an empty function whose domain may be an interval against a record set",
 );
+/// An empty set that one write keeps by its parts and another lists
+pub(crate) const EMPTY_PARTS: Stop =
+    Stop::Identity("membership in a set TLC may keep by parts an empty set does not show");
 pub(crate) const MIXED: Stop =
     Stop::Runner("comparison of mixed value kinds depends on TLC's Java class order");
 
@@ -1480,7 +1483,7 @@ fn membership_keeps_set_representation_and_comparison_order() {
             f: Some(("((SUBSET {1}) \\ {{}, {1}})", "f")),
             ..Step::new("StoredDiff", r"m \notin f", Tlc::Errs)
         },
-        MIXED,
+        EMPTY_PARTS,
         &[json!({"f":"{}","v":"0"}), json!({"f":"{}","v":"1"})],
     );
     declined_step(

@@ -12,7 +12,7 @@ use crate::evaluation_order::{
 };
 use crate::gen_error_class::{check_every_mode, forced_run};
 use crate::harness::{AUTO_COLD, counts};
-use crate::membership::MIXED;
+use crate::membership::{EMPTY_PARTS, MIXED};
 use crate::support::{
     BACKENDS, between, check, check_all_modes, modes, stopped_counts, tier0_on, tlc, write_module,
 };
@@ -53,7 +53,9 @@ Inv == IF v = 0 THEN TRUE ELSE {1} \in f";
         json!({"v": "1", "f": "{{2}}"}),
     ];
     let want = Answer::violated("Inv", (2, 2, 2), &trace);
-    check_all_modes_declined(dir.path(), name, &module(name, body), CFG, MIXED, want);
+    check_every_mode(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_answer(at, code, v, &want);
+    });
 }
 
 /// TLC 2.19: no error, 2 distinct states, 2 generated, depth 2. `t.payload = cur` in the
@@ -734,7 +736,12 @@ fn unknown_stored_set_forms_refuse_and_function_stored_intervals_keep_rep() {
         );
         let trace = [json!({"v": "0", "f": first}), json!({"v": "1", "f": last})];
         let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
-        check_all_modes_declined(dir.path(), name, &tla, unknown_cfg, MIXED, want);
+        let why = if name == "NonEmptyProdVsEnumRecQuery" {
+            MIXED
+        } else {
+            EMPTY_PARTS
+        };
+        check_all_modes_declined(dir.path(), name, &tla, unknown_cfg, why, want);
     }
 
     // function application returning an interval vs a listed set
@@ -886,7 +893,9 @@ Inv == IF v = 0 THEN TRUE ELSE m \notin f[2]";
 Next == v = 0 /\ v' = 1 /\ UNCHANGED f
 Inv == IF v = 0 THEN TRUE ELSE {1} \in f.a /\ {} \in f.a";
     let passed = Answer::passed((2, 2, 2));
-    check_all_modes_declined(dir.path(), name, &module(name, body), CFG, MIXED, passed);
+    check_every_mode(dir.path(), name, &module(name, body), CFG, |at, code, v| {
+        assert_answer(at, code, v, &passed);
+    });
     let name = "NestedSubsetRuntimeKey";
     let body = r"Init == v = 0 /\ f = [i \in 1..2 |-> SUBSET {i}]
 Next == v < 2 /\ v' = v + 1 /\ UNCHANGED f

@@ -60,7 +60,6 @@ fn check_steps<'a>(dir: &Path, cases: impl IntoIterator<Item = Step<'a>>) {
         let reason = match case.name {
             "ApplyExceptOnSet"
             | "ApplyExceptOnInterval"
-            | "ApplyNestedReturned"
             | "FailedNestedExcept"
             | "ApplyLazyRecordFcnKey"
             | "NestedExceptDiscarded"
@@ -1780,17 +1779,9 @@ fn an_error_at_the_applied_key_is_still_raised() {
         for (name, init, defs, state) in cases {
             let (code, v) = check(dir.path(), name, init, "UNCHANGED v", defs, b);
             if name == "TakenArm" {
-                if forces_compiled(b) {
-                    assert_declined(name, code, &v, UNBUILT);
-                } else {
-                    // division fails before TLC attaches the initial state
-                    assert_answer(
-                        name,
-                        code,
-                        &v,
-                        &Answer::invariant_error(75, "Inv", (2, 2, 1), &[]),
-                    );
-                }
+                // division fails before TLC attaches the initial state
+                let want = Answer::invariant_error(75, "Inv", (2, 2, 1), &[]);
+                assert_answer(name, code, &v, &want);
             } else {
                 assert_answer(
                     name,
@@ -1871,17 +1862,6 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
         ),
     ];
     for (name, defs) in &passing {
-        if *name == "WideIf" {
-            check_all_modes_declined(
-                dir.path(),
-                name,
-                &module(name, defs),
-                cfg,
-                FAILING_ENTRY,
-                Answer::passed((1, 2, 1)),
-            );
-            continue;
-        }
         check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(v["result"], "ok", "{at}: {v}");
@@ -1889,31 +1869,22 @@ fn a_key_too_wide_to_enumerate_is_applied_at_the_domain() {
         });
     }
     let outside = [
+        // the division fails before TLC attaches the state
         (
             "WideIfOutside",
             format!("{chosen}\nInv == v \\in 0..5000 /\\ F[v + 1] = 1"),
+            vec![],
         ),
         (
             "WideOutside",
             r"Inv == v \in 0..5000 /\ [i \in {0, 1} |-> 1][v + 2] = 1".to_string(),
+            vec![json!({"v": "0"})],
         ),
     ];
-    for (name, defs) in &outside {
-        if *name == "WideIfOutside" {
-            check_all_modes_declined(
-                dir.path(),
-                name,
-                &module(name, defs),
-                cfg,
-                FAILING_ENTRY,
-                Answer::invariant_error(75, "Inv", (1, 1, 1), &[]),
-            );
-            continue;
-        }
+    for (name, defs, trace) in &outside {
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), trace);
         check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
-            assert_eq!(code, Some(75), "{at}: {v}");
-            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-            assert_eq!(v["trace"][0]["tla"]["v"], json!("0"), "{at}: {v}");
+            assert_answer(at, code, v, &want);
         });
     }
 }
