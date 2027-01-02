@@ -11,14 +11,12 @@ use crate::request::{Backend, Cpu, Depth, Request, Seed, Walk};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::process::ExitCode;
 use std::time::Instant;
-use warpspec_abi::wire::claim::{
-    ExitClaim, InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit,
-};
+use warpspec_abi::wire::claim::{InitialCheck, Predicate, SearchExit, WalkEnd, WalkInit};
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, FinalReport, LiveEffects, Options, ReadyRun, RunConfig, SimOptions,
-    StartupOutcome, Stop, WalkKind, WalkPlan,
+    self as interp, LiveEffects, Options, ReadyRun, RunConfig, SimOptions, StartupOutcome, Stop,
+    WalkKind, WalkPlan,
 };
 
 pub(super) fn check(
@@ -145,13 +143,12 @@ fn execute(
     let decline = |ready: ReadyRun<'_, LiveEffects>, why: String, output: &mut report::Output| {
         retry(ready, Fallback::runner(why), output)
     };
-    // the interpreter writes the files, so compiled walks would only add to its work
-    if ready.writes_behavior_files() && policy.may_interpret().is_some() {
+    if ready.writes_behavior_files() {
         return retry(
             ready,
             Fallback::new(
                 FallbackKind::Routed(Route::BehaviorFiles),
-                "the interpreter writes a behavior trace file for each walk".into(),
+                "compiled walks do not emit behavior trace files".into(),
             ),
             output,
         );
@@ -361,12 +358,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = if ready.writes_behavior_files() {
-        drop(done);
-        written(ready, &claim)?
-    } else {
-        ready.accept_walk(&bound, &exec_model, init_generated, claim, done)?
-    };
+    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim, done)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }
@@ -375,42 +367,6 @@ fn execute(
         ..Default::default()
     };
     Ok(report::Completion::searched(finished, evidence))
-}
-
-/// The answer to compiled walks whose behaviors go to files. The interpreter walks each again to
-/// write it, makes the effects of the walks, and has to end as `claim` says they did
-fn written(ready: ReadyRun<'_, LiveEffects>, claim: &ExitClaim) -> Result<FinalReport, Stop> {
-    let SearchExit::Simulate(claimed) = claim.outcome() else {
-        return Err(Stop::Fault("a walk claimed another search".into()));
-    };
-    let finished = ready.walk()?;
-    let agrees = finished.simulation.as_ref().is_some_and(|walks| {
-        let (walked, claimed_stats) = (&walks.stats, &claimed.stats);
-        walked.traces_completed == claimed_stats.completed_walks
-            && match claimed.end {
-                WalkEnd::Completed => {
-                    walked.failing_trace.is_none()
-                        && walked.states_generated == claimed_stats.generated
-                        && walked.max_depth_reached == claimed_stats.max_depth_reached
-                }
-                // workers past the failing behavior may have generated more states
-                WalkEnd::EmptyInit
-                | WalkEnd::AllPrunedInit
-                | WalkEnd::Init(_)
-                | WalkEnd::Failure { .. }
-                | WalkEnd::TemporalEvalError { .. }
-                | WalkEnd::Lasso(_)
-                | WalkEnd::SafetyTemporal { .. } => {
-                    !matches!(finished.report.verdict, interp::Verdict::Passed)
-                }
-            }
-    });
-    match agrees {
-        true => Ok(finished),
-        false => Err(Stop::Fault(
-            "compiled walks disagree with the walks written to files".into(),
-        )),
-    }
 }
 
 /// What a model lets compiled walks do, read the same way from either origin

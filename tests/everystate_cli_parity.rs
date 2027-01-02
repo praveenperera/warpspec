@@ -156,17 +156,34 @@ fn simulate_file_prefix_writes_valid_tla_modules() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
 
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in ["jit", "rustc"] {
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let sim_opt = format!("num=3,file={}", out_dir.path().join("sim").display());
+        let args = ["-workers", "1", "-simulate", &sim_opt, "TwoVar"];
+        let out = tlc_on(backend, dir.path(), &args);
+        assert_declined(&out, "compiled walks do not emit behavior trace files");
+        let files = std::fs::read_dir(out_dir.path()).expect("out_dir").count();
+        assert_eq!(files, 0, "{backend}: a refused walk wrote a trace file");
+    }
+    for backend in ["interp", AUTO_COLD] {
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("sim");
         let sim_opt = format!("num=3,file={}", prefix.display());
-        let mut args = vec!["-workers", "1", "-simulate", &sim_opt, "-depth", "4"];
-        // a compiled engine has no transcript of the draws a fixed seed asks for
-        if matches!(backend, "interp" | AUTO_COLD) {
-            args.extend(["-seed", "42"]);
-        }
-        args.push("TwoVar");
-        let out = tlc_on(backend, dir.path(), &args);
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                &sim_opt,
+                "-depth",
+                "4",
+                "-seed",
+                "42",
+                "TwoVar",
+            ],
+        );
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
         assert!(
