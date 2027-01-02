@@ -731,6 +731,7 @@ fn run(
                 .search_with(storage)
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
             drop(drivers);
+            output.spent_building(jit.compiled_on_demand());
             let internal_stop = matches!(
                 exit.claim().outcome(),
                 SearchExit::Stopped(warpspec_abi::wire::claim::EngineStop {

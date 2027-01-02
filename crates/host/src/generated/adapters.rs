@@ -111,6 +111,10 @@ impl<P: Spec> Spec for Wide<P> {
         P::step_fault(s, t)
     }
 
+    fn compiled_on_demand() -> core::time::Duration {
+        P::compiled_on_demand()
+    }
+
     fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32 {
         P::atom_fault(s, t, k)
     }

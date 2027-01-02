@@ -86,6 +86,32 @@ fn a_compiled_search_leaves_compiling_out_of_its_time() {
     }
 }
 
+/// The JIT compiles its walk of a first or a failing state only once the search calls for it. The
+/// search waits for that code, and its time goes to `build_s` all the same
+#[test]
+fn code_compiled_during_the_search_is_no_part_of_its_time() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (spec, result) in [("BagVarRecord", "ok"), ("AliasLevel", "violation")] {
+        // the search takes a few hundredths of the build, and waited for about half of it. A
+        // busy machine can stop any one search for longer than it runs
+        let shares = [0, 1, 2].map(|round| {
+            let cache = dir.path().join(format!("{spec}{round}"));
+            let spec = format!("specs/regress/{spec}.tla");
+            let v = report(&spec, &cache, &["--cpu-backend", "jit"]);
+            assert_eq!(v["result"], result, "{v}");
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+            assert!(compiled(&v), "{v}");
+            let t = &v["timings"];
+            assert!(seconds(&t["search_s"]) > 0.0, "{v}");
+            seconds(&t["search_s"]) / seconds(&t["build_s"])
+        });
+        assert!(
+            shares.iter().any(|&share| share < 0.2),
+            "{spec}: {shares:?}"
+        );
+    }
+}
+
 /// The interpreter compiles nothing, and its search starts after the ASSUMEs, which here take
 /// most of the check
 #[test]

@@ -161,6 +161,11 @@ pub trait Spec: 'static {
     /// `s`, a step atom on `s -> t`. `live_state` and `live_step` report only that an atom
     /// raised; 0 when none of its checks fails or the model cannot tell
     fn atom_fault(s: &Self::St, t: &Self::St, k: u32) -> u32;
+    /// How long the model has compiled code on demand since it was loaded, which is no part of
+    /// a search that waited for it. Only a model the JIT compiled in this process does so
+    fn compiled_on_demand() -> core::time::Duration {
+        core::time::Duration::ZERO
+    }
     /// Variable `i` of `s` as a TLA+ value
     fn decode_var(s: &Self::St, i: usize) -> Result<trace::Val>;
     /// Variable `i` of `s` as TLA+ text

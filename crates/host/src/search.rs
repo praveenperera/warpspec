@@ -174,6 +174,27 @@ pub(crate) fn run<P: Spec>(seen: &mut Discoveries<P>, request: &Request, storage
 
 /// [`run`] checking `properties`, with Init evidence as `evidence` asks and the spans of a
 /// parallel search sized as `sizes` says
+/// Times a search alone. A model compiled in this process may compile code only once the search
+/// calls for it, as the JIT does for its trace walks, and that time is not the search's
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SearchClock {
+    began: Instant,
+    compiled: fn() -> Duration,
+    /// What the model had compiled when the search began
+    before: Duration,
+}
+
+impl SearchClock {
+    pub(crate) fn start<P: Spec>() -> Self {
+        Self { began: Instant::now(), compiled: P::compiled_on_demand, before: P::compiled_on_demand() }
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        let compiling = (self.compiled)().saturating_sub(self.before);
+        self.began.elapsed().saturating_sub(compiling)
+    }
+}
+
 pub(crate) fn run_sized<P: Spec>(
     seen: &mut Discoveries<P>,
     request: &Request,
@@ -192,9 +213,9 @@ pub(crate) fn run_sized<P: Spec>(
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
     };
-    let searching = Instant::now();
-    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, searching)?;
-    seen.elapsed = searching.elapsed();
+    let clock = SearchClock::start::<P>();
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, clock)?;
+    seen.elapsed = clock.elapsed();
     seen.index = Some(table.summary());
     Ok(exit)
 }
@@ -209,7 +230,7 @@ fn begin<P: Spec>(
     evidence: InitEvidence,
     route: Option<Route>,
     sizes: Option<Sizes>,
-    searching: Instant,
+    clock: SearchClock,
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
@@ -220,7 +241,7 @@ fn begin<P: Spec>(
             storage.table == crate::StorageTable::Wide,
         )?;
     }
-    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume(searching));
+    let resume = seen.checkpoint.as_mut().and_then(|ck| ck.take_resume(clock));
     // recovery installs the saved arena first. A fresh run seeds here, before Init
     if let Some(why) = meta.intern.and_then(|h| (h.unanswered)()) {
         return Ok(why.into_stop(Progress::BeforeInit));

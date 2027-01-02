@@ -446,7 +446,7 @@ impl Output {
     /// already started
     pub(crate) fn spent_building(&mut self, build: Duration) {
         if let Some(model) = &mut self.model {
-            model.build = build;
+            model.build += build;
         }
         if let Some(started) = &mut self.path {
             started.at += build;
