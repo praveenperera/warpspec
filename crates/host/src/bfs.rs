@@ -22,8 +22,8 @@ use crate::checkpoint::{CheckpointArgs, Session};
 use crate::storage::{BucketCount, Storage, Table, default_ram};
 use crate::fair::LiveEngine;
 use crate::generated::{
-    Cause, Cutoff, GenArgs, LevelCut, Narrow, RUNTIME_OPERATORS, RaisedOn, ReplayArgs, Spec, Stopped, Wide, WithModel,
-    exploring_again, fp128_refused, init_error, parse_inv_failure, peak_rss, summary, traced, unknown_totals,
+    Cause, Cutoff, GenArgs, InitEffects, LevelCut, Narrow, RUNTIME_OPERATORS, RaisedOn, ReplayArgs, Spec, Stopped, Wide, WithModel,
+    exploring_again, fp128_refused, init_error, parse_inv_failure, peak_rss, rt_begin, summary, traced, unknown_totals,
     view_liveness_ok,
 };
 use crate::init_order::{Gate, stop_first};
@@ -267,7 +267,10 @@ impl CpuBfs<'_> {
                 .unwrap_or_else(|| Err(fp128_refused("the coloring liveness pass (--liveness-engine coloring or cross)")))
         };
         match args.liveness_engine {
-            LiveEngine::Tarjan => crate::liveness::run::<P>(false, threads, decode, deadlock, &spill()?),
+            LiveEngine::Tarjan => {
+                let threads = rt_begin::<P>(threads, InitEffects::InOrder)?;
+                crate::liveness::run::<P>(false, threads, decode, deadlock, &spill()?)
+            }
             // the other passes expand states out of the search's order, some more than once
             LiveEngine::Coloring | LiveEngine::Cross if P::meta().runtime.is_some() => {
                 Err(eyre!("{RUNTIME_OPERATORS}, which only the tarjan liveness pass runs as TLC does; use --liveness-engine tarjan"))
