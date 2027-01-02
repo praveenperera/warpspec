@@ -136,7 +136,7 @@ fn a_case_of_each_macro_that_writes_tests_is_in_the_inventory() {
     }
     assert_eq!(
         macros,
-        ["case_tests", "cell_tests", "successor_cases"]
+        ["case_tests", "cell_tests", "products", "successor_cases"]
             .map(str::to_owned)
             .into(),
         "add a case of a new macro below"
@@ -155,6 +155,12 @@ fn a_case_of_each_macro_that_writes_tests_is_in_the_inventory() {
         "successor_cases! {\n    a_new_case => Case {\n        site: Site::Next,\n        raise: Raise::Core,\n        tlc: [75, 255, 255],\n    },\n",
     );
     assert!(on_both(&successor, 2), "{successor:?}");
+    let product = suites.with(
+        "soundness_audit/symmetry_factors.rs",
+        "products! {\n",
+        "products! {\n    sets_of_2_and_2: \"Sets22\", [2, 2],\n        r\"Permutations(S1) \\cup Permutations(S2)\" => (9, 25, 5);\n",
+    );
+    assert!(on_both(&product, 1), "{product:?}");
     let cell = suites.with(
         "cross_product.rs",
         "    packed_on_jit: ",
