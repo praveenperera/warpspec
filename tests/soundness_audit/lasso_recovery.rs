@@ -66,6 +66,11 @@ const ALIAS: &str = "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS A\n";
 const ALIASPOST: &str = "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS A\nPOSTCONDITION Post\n";
 const SPECAP: &str = "SPECIFICATION Spec\nPROPERTY Prop\nALIAS A\nPOSTCONDITION Post\n";
 
+/// The case whose search uses nothing a compiled one declines: the interpreter evaluates its
+/// ALIAS and POSTCONDITION once the search has ended
+const ALIAS_RECORDS: &str =
+    "TLC's CounterExample of a safety-temporal violation holds the ALIAS's records";
+
 const CASES: &[Case] = &[
     Case {
         name: "a self-loop to a state equal to its source hides the stutter under a VIEW",
@@ -451,7 +456,7 @@ const CASES: &[Case] = &[
     },
     // TLC's liveness checker records the counterexample under the ALIAS, `[x |-> 0, a |-> TRUE]`
     Case {
-        name: "TLC's CounterExample of a safety-temporal violation holds the ALIAS's records",
+        name: ALIAS_RECORDS,
         defs: "Init == x = 0\n\
                Next == (x < 2 /\\ x' = x + 1) \\/ (x = 2 /\\ x' = 2)\n\
                A == [x |-> x, a |-> TRUE]\n\
@@ -790,13 +795,10 @@ fn lasso_recovery_and_view_successors_follow_tlc() {
         for backend in ["interp", "jit", "rustc", AUTO_COLD] {
             let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
             let at = format!("{} on {backend}", case.name);
-            // every case uses ToString, PrintT, TLCSet, TLCGet, ALIAS, or POSTCONDITION,
-            // which compiled searches decline while AUTO_COLD answers on tier 0
-            let Some(want) = case
-                .answer
-                .as_ref()
-                .filter(|_| !matches!(backend, "jit" | "rustc"))
-            else {
+            // every other case uses ToString, PrintT, TLCSet, TLCGet, ALIAS, or POSTCONDITION as
+            // compiled searches decline while AUTO_COLD answers on tier 0
+            let declined = matches!(backend, "jit" | "rustc") && case.name != ALIAS_RECORDS;
+            let Some(want) = case.answer.as_ref().filter(|_| !declined) else {
                 super::tableau_constants::refused(code, &v, &at);
                 continue;
             };
