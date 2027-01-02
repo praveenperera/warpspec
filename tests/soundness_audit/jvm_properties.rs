@@ -693,13 +693,15 @@ fn typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot() 
     for (i, (key, reason)) in refused.into_iter().enumerate() {
         let name = format!("Prop{i}");
         let tla = format!(
-            "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-D{key}\")\nNext == UNCHANGED x\nInv == x = \"sentinel\"\n====\n"
+            "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\n\
+             ASSUME TLCGet(\"-D{key}\") = \"sentinel\"\n\
+             Init == x = 0\nNext == UNCHANGED x\n====\n"
         );
         let (spec, conf) = write_spec(
             dir.path(),
             &name,
             &tla,
-            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
         for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
             let (code, v) =
@@ -715,12 +717,14 @@ fn typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot() 
         }
     }
 
-    let cdot_tla = "---- MODULE NativeCdot ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\")\nNext == UNCHANGED x\nInv == x = \"true\"\n====\n";
+    let cdot_tla = "---- MODULE NativeCdot ----\nEXTENDS TLC\nVARIABLE x\n\
+        ASSUME TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") = \"true\"\n\
+        Init == x = 0\nNext == UNCHANGED x\n====\n";
     let (spec, conf) = write_spec(
         dir.path(),
         "NativeCdot",
         cdot_tla,
-        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
     for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
         let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
