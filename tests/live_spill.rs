@@ -53,11 +53,11 @@ fn assert_spilled_in(cache: &Path, at: &str) {
 }
 
 /// The report without what differs from run to run or between the spilled and the in-memory
-/// pass: timings, rates, the cache's state, the state index and the spill's own fields, which it
-/// returns
+/// pass: timings, rates, the cache's state, the state index, the storage option's own object and
+/// the spill's own fields, which it returns
 fn comparable(mut v: Value) -> (Value, Value) {
     let o = v.as_object_mut().expect("a JSON object");
-    for k in ["timings", "cache", "runner_log"] {
+    for k in ["timings", "cache", "runner_log", "storage"] {
         o.remove(k);
     }
     // a run that stopped before the search has no stats and no runner report
@@ -537,7 +537,10 @@ fn an_ordered_search_knows_states_in_spilled_runs() {
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     let noted = |v: &Value| {
         let notes = v["notes"].as_array().expect("notes").iter();
-        let about = |n: &&Value| n.as_str().is_some_and(|n| n.starts_with("--spill had no"));
+        let about = |n: &&Value| {
+            n.as_str()
+                .is_some_and(|n| n.starts_with("--spill-ram wrote no file"))
+        };
         notes.filter(about).count()
     };
     assert_eq!(noted(&v), 1, "{v}");

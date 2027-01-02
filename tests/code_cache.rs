@@ -469,51 +469,44 @@ Small == x < 4
 fn auto_compact_encoding_limit_stops_with_encoding_overflow_not_unsupported() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let spec = root.join("Overflow.tla");
-    let cfg = root.join("Overflow.cfg");
-    fs::write(
-        &spec,
-        "\
----- MODULE Overflow ----
-EXTENDS Naturals
-VARIABLE x
-Init == x = 0
-Next == x' = x + 1
-====
-",
-    )
-    .unwrap();
-    fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
-
-    let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .current_dir(root)
-        .env("WARPSPEC_TIER0", "off")
-        .args([
-            "check",
-            "Overflow.tla",
-            "Overflow.cfg",
-            "--cpu",
-            "--cpu-backend",
-            "auto",
-            "--compact",
-            "64",
-            "--int-bits",
-            "4",
-            "--no-auto-widen",
-            "--no-cache",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let json: Value =
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
-    assert_eq!(json["result"], "stopped", "{json}");
-    assert_eq!(
-        json["error"]["kind"], "encoding_overflow",
-        "encoding limit under auto + --compact must report encoding_overflow, not unsupported: {json}"
-    );
-    assert!(json["error"]["reason"].is_null(), "{json}");
+    let check = |next: &str, backend: &str| {
+        let module = format!(
+            "---- MODULE Overflow ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+             Next == x' = {next}\n====\n"
+        );
+        fs::write(root.join("Overflow.tla"), module).unwrap();
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        fs::write(root.join("Overflow.cfg"), cfg).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(root)
+            .env("WARPSPEC_TIER0", "off")
+            .args(["check", "Overflow.tla", "Overflow.cfg", "--cpu"])
+            .args(["--cpu-backend", backend, "--compact", "64"])
+            .args(["--int-bits", "4", "--no-auto-widen", "--no-cache", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let json: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+        assert_eq!(json["result"], "stopped", "{json}");
+        assert!(json["stats"].is_null(), "{json}");
+        json
+    };
+    let (unbounded, bounded) = ("x + 1", "IF x < 100 THEN x + 1 ELSE x");
+    // a proven bound past the width asked for stops the check, and so does a value that leaves
+    // the encoding of an engine nothing else may stand in for
+    for (next, backend) in [(bounded, "auto"), (bounded, "jit"), (unbounded, "jit")] {
+        let json = check(next, backend);
+        assert_eq!(
+            json["error"]["kind"], "encoding_overflow",
+            "encoding limit under {backend} + --compact must report encoding_overflow, not unsupported: {json}"
+        );
+        assert!(json["error"]["reason"].is_null(), "{json}");
+    }
+    // where no bound is proven, the interpreter goes on past the encoding to the option's limit
+    let json = check(unbounded, "auto");
+    assert_eq!(json["error"]["kind"], "capacity", "{json}");
+    assert_eq!(json["cpu_backend"], "interp", "{json}");
 }
 
 #[test]

@@ -268,9 +268,15 @@ fn check_search_string_trace(body: &str, cfg: &str, first: Value, last: Value) {
             assert!(v[field].is_null(), "{field}: {v}");
         }
     }
-    let v = check(dir.path(), body, cfg, "auto", &["--compact", "32"], 1);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    assert!(v["cpu_backend"].is_null());
+    let spill = dir.path().join("spill");
+    for flags in [
+        &["--compact", "32"][..],
+        &["--spill", spill.to_str().unwrap()],
+    ] {
+        let v = check(dir.path(), body, cfg, "auto", flags, 12);
+        verify(&v);
+        assert_eq!(counts(&v), (4, 4, 2));
+    }
     let out = warpspec(&[
         "check",
         "M.tla",
@@ -470,8 +476,14 @@ Next == x < 100 /\ x' = x + 1",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
-        for cpu in [AUTO_COLD, "auto"] {
-            let v = check(dir.path(), body, cfg, cpu, &["--no-auto-widen"], 0);
+        for (cpu, flags) in [
+            (AUTO_COLD, &[][..]),
+            ("auto", &[]),
+            ("auto", &["--compact", "32"]),
+            ("auto", &["--spill", spill.to_str().unwrap()]),
+        ] {
+            let flags = [&["--no-auto-widen"][..], flags].concat();
+            let v = check(dir.path(), body, cfg, cpu, &flags, 0);
             assert_eq!(v["cpu_backend"], "interp");
             assert_eq!(counts(&v), totals);
         }
@@ -479,9 +491,8 @@ Next == x < 100 /\ x' = x + 1",
             [
                 ("jit", &[][..]),
                 ("rustc", &[]),
-                ("auto", &["--compact", "32"]),
-                ("auto", &["--spill", spill.to_str().unwrap()]),
                 ("auto", &[flag, "1"]),
+                ("auto", &[flag, "1", "--compact", "32"]),
                 (AUTO_COLD, &[flag, "1"]),
             ],
             |row| row.0,

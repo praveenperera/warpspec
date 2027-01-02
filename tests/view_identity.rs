@@ -89,8 +89,8 @@ enum Compiled {
 use Compiled::{Answers, Declines, Unsettled};
 
 /// Runs `module`, which TLC ends with `tlc_exit` after two states, on every backend in every
-/// storage mode it has. `interpreted` is the interpreter's exit, and `auto`'s where nothing
-/// asks for a compiled search. A compact run declines every VIEW
+/// storage mode it has. `interpreted` is the interpreter's exit, and `auto`'s where the
+/// compiler gives no answer. A compact run declines every VIEW
 fn answers_as_tlc_or_stops(
     module: &str,
     config: &str,
@@ -116,6 +116,8 @@ fn answers_as_tlc_or_stops(
                         ("interp", _) => 1,
                         (_, Storage::Compact) if viewed => 1,
                         _ if compiled == Answers => tlc_exit,
+                        // the interpreter takes over under the option too
+                        (AUTO_COLD, _) => interpreted,
                         _ => 1,
                     };
                     let report = check_module(backend, module, config, exit, extra);
