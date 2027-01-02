@@ -840,8 +840,36 @@ class Preflight(unittest.TestCase):
         check_edit = ci.pr_plan({"tests/check.rs", "tests/widen.rs"})
         parts = [j["part"] for j in check_edit["matrix"]["include"]]
         self.assertEqual(parts, ["cli", *["check"] * ci.SHARDED["check"]])
-        # neither platform's core job runs these suites
-        self.assertFalse(check_edit["run_macos"] or check_edit["run_windows"])
+        # neither platform's core job runs these suites, and a Mac builds the Metal tests of the first
+        self.assertEqual(check_edit["macos_matrix"], [ci.METAL_JOB])
+        self.assertFalse(check_edit["run_windows"])
+
+    def test_a_change_to_a_test_the_metal_job_builds_selects_it(self):
+        def planned(path):
+            return ci.METAL_JOB in ci.pr_plan({path})["macos_matrix"]
+
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        commands = re.findall(r"^ +(cargo test .* --no-run .*)$", workflow.split("\n  macos:\n")[1], re.M)
+        built = {suite for command in commands for suite in re.findall(r"--test (\w+)", command)}
+        self.assertLessEqual({"metal_matrix", "metal_package"}, built)
+        for suite in sorted(path.stem for path in (ci.ROOT / "tests").glob("*.rs")):
+            self.assertEqual(planned(f"tests/{suite}.rs"), suite in built, suite)
+        for path, selected in [("crates/metal/src/runtime.rs", True), ("crates/metal/tests/golden.rs", True),
+                               # metal_package compiles the first, and no Metal test the second
+                               ("src/device.rs", True), ("src/report.rs", False),
+                               ("crates/gen/src/pipeline/analysis.rs", False)]:
+            self.assertEqual(planned(path), selected, path)
+
+        # the plan follows the job, with no list of its own
+        workspace = ci.workspace_at(ci.ROOT)
+        claim = workspace.claim("tests/metal_package.rs")
+        for old, new in [(" --test metal_package", ""), (" --no-run -p warpspec ", " -p warpspec ")]:
+            self.assertIn(old, commands[1])
+            job = "\n".join(f"          {command}" for command in (commands[0], commands[1].replace(old, new)))
+            left = workspace.built_by(job)
+            self.assertIn(ci.Target(ci.METAL, "golden"), left)
+            with patch.object(ci, "metal_build", return_value=left):
+                self.assertEqual(ci.focused_plan(workspace, claim)["macos_matrix"], [])
 
     def test_validate_test_coverage_rejects_unrun_host_suite(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()

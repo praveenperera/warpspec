@@ -112,7 +112,7 @@ SKIPS = (
          "shard 1 stands for the rest when a change only links into the command", BATCH),
     Skip("macOS suites", lambda job: job.job == "macos",
          "`core` for code that differs by system or a changed core suite, with only the unit "
-         "tests of the generator; `metal-build` for the Metal crate",
+         "tests of the generator; `metal-build` for the Metal crate and the suites the job builds",
          "Linux runs the same tests, and no job runs the Metal ones (see the holes below)", BATCH),
     Skip("Windows suites", lambda job: job.job == "windows",
          "`core` for code that differs by system or a changed core suite",
