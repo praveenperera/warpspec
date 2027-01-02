@@ -1,5 +1,9 @@
 WORKING
 
+# Second round: GPU report, search time, cache warning
+
+On top of the accepted `4f22e5a1`. All three tasks are written and pushed; the final checks are running.
+
 # Output safety, `doctor`, `cache status` and cache ownership
 
 Branch `cloud/cli-reports`, base `7e32ce302792ae7a87953215552dada455f66dd8`.
@@ -22,7 +26,7 @@ Also fixed on the way:
 - `cache prune --max-age -3` names the option again.
 - `xtask`'s tests did not compile with rustc 1.100.1 (`xtask/src/sentinel.rs`, one missing type).
 
-## Differences from v0.4.0 that the owner should decide
+## Differences from v0.4.0, accepted by the owner
 
 | Difference | v0.4.0 | This branch | Why it stands |
 |---|---|---|---|
@@ -30,7 +34,6 @@ Also fixed on the way:
 | `missing_runtime_fails_the_doctor` | Exit 1, and `check` refused too | Reported, exit 0 | Only `--cpu-backend rustc` reads these sources, and that backend is leaving |
 | `a_running_check_keeps_its_cache` | `cache clean` was refused while any check ran | It is refused only while a check reads or publishes | The check has what it needs by then; a test cleans beside a running check |
 | `gen` with an `OUT` that does not exist and has no extension | Wrote a file | Makes a directory | Already a tested contract of this branch (`tests/gen_outputs.rs`) |
-| A cache directory that cannot be used | `check --cpu-backend jit` named the problem on stderr, exit 0 | Runs without the cache and says nothing, exit 0 | Not changed here. `doctor` names it |
 | `legacy` build directory `runner/` at the cache root | Did not exist | Shown as `other`, kept | It has no marker, so nothing proves who wrote it |
 
 ## Decisions
@@ -90,7 +93,6 @@ New tests shown failing without their fix: the output rule (the base build repla
 - The unfiltered `soundness_audit`, `cross_product`, the completion panel, the corpus comparison and the release-only checks.
 - Anything on macOS, Windows, Metal or an NVIDIA GPU. So the doctor's Metal and NVIDIA lines, the Windows cache directory and letter case on real case-insensitive disks are tested only as functions.
 - The root suites this change does not reach.
-- The default check of `EWD998PCal` with N = 3: stopped after 100 s here, no answer. v0.4.0 answers it with "ok".
 
 ## `results/release-inventory.json`
 
