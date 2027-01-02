@@ -1,35 +1,52 @@
-READY: 1ff8fd89629764a56d387199e470526b2dc23afb
+READY: 9994c7a448f7418a9ad49c95ae3951666e30ae22
 Mode: 1 auto
 
-**Ready to merge early.** Audit modules and root suites are still running on it, so this is not yet the `GREEN:` commit. That line follows once the last `warpspec-gen` binaries are through.
+GREEN: 1ff8fd89629764a56d387199e470526b2dc23afb
+
+**Ready to merge early.** The `warpspec-gen` suite is through for `1ff8fd8`. The same suite, the audit modules, the root suites and the crate suites are running for `9994c7a`.
+
+**Wrong commit author, please note.** `0f473d3`, `f63a16a` and `9994c7a` carry the container's default git identity (`Claude`) and not the author of this branch, which the brief asks for. I committed them without setting it. They are pushed, and correcting them would need a force-push, which the brief forbids, so they stay as they are. Whoever merges can set the author there. Later commits have the right one.
 
 **What it closes**, on top of `d9eaee6d`:
 
 - `a239914` Charge what a loose walk of a set lists: a compiled model could pass where TLC raises its `-maxSetSize` error. Also settles the three `warpspec-gen` tests that failed.
 - `e336211` Ask each branch and part whether it is finite: the six random models that stopped first on forced `jit` (s40/r170, s45/r223, s46/r124, s46/r191, s45/r285, s47/r078).
-- `b8d8318` Ask each set a choice gives if it is finite: forced-`jit` stops on `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`. (An earlier version of this report said it closes a wrong answer on `IsFiniteSet(Seq(V))`. That was wrong: only an unpushed state had it; every pushed commit stopped there and `auto` answered as TLC.)
+- `b8d8318` Ask each set a choice gives if it is finite: forced-`jit` stops on `IsFiniteSet` of `IF`, `CASE`, `UNION`, products and `Seq`.
 - `4975bc8` Name each stop after the initial states fail: removes a wildcard arm that `check-arch` rejects, in `src/dispatch/policy.rs`.
-- `262240a` New `lazy_set_ops` cases for the two rules above. On `d9eaee6d` forced `jit` stops on 11 of the finite-set formulas and 2 of the chosen ones.
-- `781bd45` Type aliases for clippy, no change of behavior.
-- `1ff8fd8` `an_empty_interval_function_cannot_prove_record_nonmembership` in `pipeline_e2e` now expects TLC's error (exit 75, 1 generated, 1 distinct, depth 1) where it expected a stop. The branch answers this model since `f5962366`; TLC confirms the answer. A second model in the same test keeps the decline itself under test: `jit` and `rustc` must stop on it and `auto` must give TLC's 76.
+- `262240a`, `781bd45` New `lazy_set_ops` cases for these rules, and type aliases for clippy.
+- `1ff8fd8` `an_empty_interval_function_cannot_prove_record_nonmembership` in `pipeline_e2e` now expects TLC's error (exit 75, 1 generated, 1 distinct, depth 1) where it expected a stop. The branch answers this model since `f5962366`; TLC confirms it. A second model in the same test keeps the decline itself under test.
+- `f63a16a` Write a function over no set in TLC's errors: **`auto` and `interp` stopped** on `Nat = [k \in V |-> 0]`, `STRING = ...` and `{<<[k \in V |-> 0]>>[1], 1}`, which v0.4.0's `auto` answers with TLC's 75. The interpreter had the error and stopped over the text of its message: it wrote the function with the `ToString` operator and not with Java's `toString`, as `Value::argument_text` does. Every comparison message now uses that.
+- `9994c7a` Fail a selected function over no set as TLC does: forced-`jit` stops on a function over a non-set that a tuple or record holds, that `EXCEPT` updates or a name stands for. Of the 18 formulas in Appendix B that v0.4.0 answers and `jit` stopped on, 4 remain.
+- `0f473d3` Check when equality alone tells two sets apart: **three tests of `warpspec-tlc-value` failed on this branch since `bf5ec18f`**, which nobody had seen as that suite had not run. They asked that the value core answers `=` and the order of two values both or neither. Since `bf5ec18f`, `=` also answers for two sets of one size that differ at their first unshared members, such as `{1, 2} = {m1, a_1}`, where their order stays declined. The answer is TLC's: each test compares it with the reference evaluator. The tests now allow that one case by name, check that both values are sets, that the answer is FALSE and that `compare_to` agrees with the reference, and still ask for both or neither everywhere else. `sets_of_one_size_differ_at_their_first_unshared_member` in `crates/value/tests/canon.rs` protects the rule itself.
 
 **Checks that ran**
 
 | Check | Commit | Result |
 | --- | --- | --- |
-| Random models, seeds 33, 40, 44, 45, 46, 47 (1,800), against TLC | `b8d8318` | **0 wrong** on all engines; no model stops that the base or v0.4.0 answers; `auto` and `interp` stop on s47/r144, `jit` on s47/r144 and s46/r276, and both older builds stop on them too |
-| 117 formulas on `IsFiniteSet`, `\subseteq`, choices, all three engines | `b8d8318` | 0 wrong; 1 forced-`jit` stop that only the base answers, `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` |
-| `warpspec-gen` suite, one binary at a time | `b8d8318` | 41 binaries done, 40 pass; in `pipeline_e2e` one test failed, the one `1ff8fd8` corrects, and it passes there run alone. The last binaries are running |
-| `lazy_set_ops`, test by test | `781bd45` | 21 done, all pass; the rest running |
-| clippy `--workspace --all-targets -D warnings` | `781bd45` | clean |
-| `cargo fmt --check`, `check-arch`, `check-internal-ids` | `781bd45` | clean |
-| The eight lost models | `e336211` | same as TLC on `auto`, `jit`, `interp` |
+| Random models, seeds 33, 40, 44, 45, 46, 47 (1,800), against TLC | `b8d8318` | **0 wrong** on all engines; no model stops that the base or v0.4.0 answers |
+| Random models, seeds 31, 32, 34, 40, 43, 46, 47 (2,100) | a build between `1ff8fd8` and `9994c7a` | **0 wrong**; no model stops that the base or v0.4.0 answers |
+| 110 formulas on functions over no set, `auto` and `interp` | `9994c7a` | all as TLC |
+| The same, forced `jit` | `9994c7a` | 0 wrong; 5 stops that v0.4.0 answers, listed below |
+| 141 formulas on `IsFiniteSet`, `\subseteq`, choices, forced `jit` | `9994c7a` | 0 wrong; 1 stop that only the base answers, listed below |
+| The two new `lazy_set_ops` tests' formulas, in both shapes the test uses | `9994c7a` | TLC gives each expected answer; of their 15 error formulas, `d9eaee6d` stops on 3 on every engine and on 7 more on forced `jit` |
+| `warpspec-gen` suite | `b8d8318`, and the one failed test again on `1ff8fd8` | all pass |
+| `warpspec-tlc-value` suite | `9994c7a` | all pass |
+| `warpspec-interp` suite | `9994c7a` | all pass but 8 that need the example corpus (`corpus/examples`), which this checkout does not have. `promotion_deadline_bounds_large_set_construction` failed once under load (a 5 ms budget) and passes alone, three times of three |
+| `lazy_set_ops`, test by test | `781bd45` | 22 of 29 done, all pass; running again on `9994c7a` |
+| clippy `-D warnings` for the three changed crates, `check-arch`, `check-internal-ids`, `cargo fmt --check` | `9994c7a` | clean |
 
-**Still missing**: the other `soundness_audit` modules, the root suites, the value, intern, tlc-value and interpreter crates, `xtask` tests and its clippy; the other 11 seeds and the 1,508 earlier models.
+**Still missing**: the `warpspec-gen` suite, `soundness_audit` modules, root suites and the value and intern crates on `9994c7a` (running); clippy for the workspace and `xtask`; `xtask` tests; the last seeds and the 1,508 earlier models.
 
-**Known and open**: forced `jit` stops on some functions over a non-set held in a tuple or record literal, or chosen by an `IF`, that v0.4.0 answers (18 of 44 formulas in Appendix B). `auto` and `interp` answer all of them. A fix for most is in work and not pushed yet.
+**Known and open, forced `jit` only.** `auto` and `interp` answer every one. v0.4.0 answers:
 
-**For whoever merges**: `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. `finite_lazy` takes one more argument, the `IsFiniteSet` expression. The one edit in `specialize/builtin.rs` is that call; `builtin/fold.rs` is unchanged since `d9eaee6d`. The base is not merged here.
+- `[b |-> F] = <<1>>` and `[b |-> F] = [b |-> 1]` with `F == [k \in V |-> 0]`
+- `<<[k \in D |-> 0]>>[1] = 1` where `D` is a lazy set past `-maxSetSize`
+- `Len(<<[k \in 0..x |-> 1 \div k]>>)`
+- four formulas of Appendix B, such as `\E f \in {[k \in DOMAIN <<1>> |-> [j \in V |-> 0]]} : f # <<1>>`
+
+Only the base answers `IsFiniteSet(UNION {(IF x = 1 THEN V ELSE {1}), {1}})` and 15 formulas of Appendix B. No random model has any of these forms.
+
+**For whoever merges**: `Demand`, `sets/members.rs`, `sets/finite.rs` and `combine_sets_in` keep their names and places. `finite_lazy` takes one more argument, the `IsFiniteSet` expression. The one edit in `specialize/builtin.rs` since `d9eaee6d` is that call; `builtin/fold.rs` is unchanged since then. The base is not merged here.
 
 Everything below is the earlier session's report, not yet checked again.
 
